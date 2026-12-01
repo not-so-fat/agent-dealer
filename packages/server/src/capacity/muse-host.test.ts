@@ -653,6 +653,77 @@ test("NOT-273: the serve child spawns with an explicit cwd under the managed dat
   }
 });
 
+test("NOT-728: the serve child spawns with TMPDIR/TMP/TEMP on a per-instance scratch root, removed on shutdown", async () => {
+  const { EventEmitter } = await import("node:events");
+  const seen: Array<{ options: { env?: NodeJS.ProcessEnv } }> = [];
+  const hangingChild = () => {
+    const events = new EventEmitter();
+    const fake = {
+      stdin: { write: () => true, on: () => ({}) },
+      stdout: { on: () => ({}) },
+      stderr: { on: () => ({}) },
+      on: events.on.bind(events),
+      kill: () => {
+        fake.exitCode = 0;
+        queueMicrotask(() => events.emit("close"));
+        return true;
+      },
+      exitCode: null as number | null,
+    };
+    return fake as unknown as import("node:child_process").ChildProcess;
+  };
+  const host = new MuseCapacityHost({
+    command: process.execPath,
+    args: [FAKE],
+    env: { META_API_KEY: "test-fake-key", TMPDIR: "/stale-tmpdir" },
+    timeoutMs: 100,
+    spawnImpl: ((command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+      seen.push({ options });
+      return hangingChild();
+    }) as unknown as typeof import("node:child_process").spawn,
+  });
+  const keepalive = setInterval(() => {}, 10);
+  try {
+    assert.equal((await host.readUsage()).status, "missing");
+    assert.equal(seen.length, 1, "exactly one serve spawn");
+    const env = seen[0]!.options.env ?? {};
+    const { TMPDIR, TMP, TEMP } = env;
+    assert.equal(typeof TMPDIR, "string");
+    assert.equal(TMP, TMPDIR);
+    assert.equal(TEMP, TMPDIR);
+    assert.ok(
+      TMPDIR.startsWith(`${os.tmpdir()}${path.sep}agent-dealer-session-muse-serve-`),
+      `scratch root under the shared tmpdir, got ${TMPDIR}`
+    );
+    assert.ok(fs.statSync(TMPDIR).isDirectory(), "the scratch root exists while the host runs");
+    // Two instances never share a root: a second host mints its own.
+    const other = new MuseCapacityHost({
+      command: process.execPath,
+      args: [FAKE],
+      env: { META_API_KEY: "test-fake-key" },
+      timeoutMs: 100,
+      spawnImpl: ((command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+        seen.push({ options });
+        return hangingChild();
+      }) as unknown as typeof import("node:child_process").spawn,
+    });
+    try {
+      assert.equal((await other.readUsage()).status, "missing");
+      const otherTmp = seen[1]!.options.env?.TMPDIR;
+      assert.equal(typeof otherTmp, "string");
+      assert.notEqual(otherTmp, TMPDIR);
+      assert.ok(fs.existsSync(otherTmp as string));
+    } finally {
+      await other.shutdown();
+      assert.equal(fs.existsSync(seen[1]!.options.env?.TMPDIR as string), false);
+    }
+  } finally {
+    await host.shutdown();
+    clearInterval(keepalive);
+  }
+  assert.equal(fs.existsSync(seen[0]!.options.env?.TMPDIR as string), false, "shutdown removes the scratch root");
+});
+
 test("no credential short-circuits to missing without spawning", async () => {
   const noAuthDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-muse-host-noauth-"));
   const env: NodeJS.ProcessEnv = { ...process.env, FAKE_MSP_MODE: "persistent-full" };

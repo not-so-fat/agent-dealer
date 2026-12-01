@@ -90,12 +90,18 @@
 // resolved both times); the decision above is final for NOT-270's scope.
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CapacityUnavailableReason, RuntimeCapacityResponse } from "@agent-dealer/shared";
 import { MUSE_CLI_ENV, resolveMuseAuthFile, resolveMuseBin } from "../cli-env.js";
 import { getDataDir } from "../db/index.js";
+import {
+  ensureSessionScratchDir,
+  removeSessionScratchDir,
+  sessionScratchEnvVars,
+} from "../session-scratch.js";
 import { parseMuseVersion } from "../adapters/muse-capability.js";
 import { buildMuseBaseSettings } from "../runners/muse-config.js";
 import {
@@ -339,6 +345,13 @@ export class MuseCapacityHost {
    * shutdown.
    */
   private serveHome: MuseServeHome | null = null;
+  /**
+   * NOT-728: this host instance's scratch id (`muse-serve-<pid>-<uuid>`, unique
+   * per instance so two servers sharing /tmp never clobber each other). The
+   * `muse serve` child runs with TMPDIR/TMP/TEMP pointing at it; removed on
+   * shutdown, swept at startup as an unknown-session orphan after a crash.
+   */
+  private serveScratchId: string | null = null;
 
   constructor(opts: MuseHostOptions = {}) {
     this.opts = { ...opts };
@@ -363,17 +376,34 @@ export class MuseCapacityHost {
   }
 
   /**
+   * NOT-728: this host instance's scratch dir, created lazily and re-ensured on
+   * every spawn (a crash-sweep may have removed it). Null when creation fails —
+   * the host then launches with the inherited temp dirs, never blocked.
+   */
+  private ensureServeScratch(): string | null {
+    try {
+      this.serveScratchId ??= `muse-serve-${process.pid}-${randomUUID()}`;
+      return ensureSessionScratchDir(this.serveScratchId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Env for the host subprocess: the server-owned XDG home always wins over
    * inherited ambient config (the server process itself may run under an
    * operator XDG home), so the host never inherits ambient MCP servers,
    * subagents, or workflows. Only an explicit XDG override in `opts.env`
-   * (tests) still wins.
+   * (tests) still wins. NOT-728: likewise the instance scratch root always
+   * wins for TMPDIR/TMP/TEMP, so serve sessions share one removable root.
    */
   private mergedEnv(): NodeJS.ProcessEnv {
     const home = this.ensureServeHome();
     const env = { ...process.env, ...this.opts.env };
     if (this.opts.env?.XDG_CONFIG_HOME === undefined) env.XDG_CONFIG_HOME = home.configHome;
     if (this.opts.env?.XDG_DATA_HOME === undefined) env.XDG_DATA_HOME = home.dataHome;
+    const scratch = this.ensureServeScratch();
+    if (scratch) Object.assign(env, sessionScratchEnvVars(scratch));
     return env;
   }
 
@@ -893,6 +923,10 @@ export class MuseCapacityHost {
         // Best-effort cleanup only.
       }
     }
+    // NOT-728: same for the instance scratch root (a later spawn re-ensures it).
+    const scratchId = this.serveScratchId;
+    this.serveScratchId = null;
+    if (scratchId) removeSessionScratchDir(scratchId);
     if (!child || child.exitCode !== null) return;
     const closed = await new Promise<boolean>((resolve) => {
       if (child.exitCode !== null) {

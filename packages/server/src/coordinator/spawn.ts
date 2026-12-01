@@ -196,7 +196,8 @@ async function spawnWorker(
       BIN_FOR[runtime](),
       args,
       cwd,
-      { logPath, timeoutMs, env: mcpEnv, signal, onSpawn, runtime, stdin: attemptDir ? undefined : prompt }
+      // NOT-728: the session scratch root as TMPDIR/TMP/TEMP for every worker CLI.
+      { logPath, timeoutMs, env: mcpEnv, signal, onSpawn, runtime, sessionId, stdin: attemptDir ? undefined : prompt }
     );
     return { exitCode, transcript: extractResultTranscript(logPath, runtime, transcript), logPath, timedOut };
   } finally {
