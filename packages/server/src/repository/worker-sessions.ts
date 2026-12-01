@@ -2,6 +2,11 @@
 import type { CreateWorkerSessionInput, WorkerSession, WorkerSessionRole, WorkerSessionStatus } from "@agent-dealer/shared";
 import { v4 as uuid } from "uuid";
 import { getDb } from "../db/index.js";
+import {
+  TERMINAL_WORKER_SESSION_STATUSES,
+  ensureSessionScratchDir,
+  removeSessionScratchDir,
+} from "../session-scratch.js";
 
 interface WorkerSessionRow {
   id: string;
@@ -157,6 +162,14 @@ export function startSession(id: string): WorkerSession | null {
     )
     .run(now, now, now, id);
   if (info.changes === 0) return null;
+  // NOT-728: the session's scratch root. Best-effort — a scratch failure must never
+  // fail the start (every spawn re-ensures it anyway, which also covers a restart
+  // that swept the dir while the session stayed `running`).
+  try {
+    ensureSessionScratchDir(id);
+  } catch (err) {
+    console.error("[worker-sessions] session scratch", id, err);
+  }
   return getWorkerSession(id);
 }
 
@@ -314,12 +327,18 @@ export interface CompleteSessionPatch {
   worktreePath?: string | null;
 }
 
-const SESSION_TERMINAL = ["done", "failed", "timed_out", "cancelled"] as const;
+const SESSION_TERMINAL = [...TERMINAL_WORKER_SESSION_STATUSES] as Array<
+  Extract<WorkerSessionStatus, "done" | "failed" | "timed_out" | "cancelled">
+>;
 
 /**
  * Finalises a session — but only from a non-terminal state. If recovery already marked a
  * zombie attempt's session `failed`, that attempt's own late completion is a no-op and
  * returns the row unchanged, so it can't overwrite recovery's error/timestamp.
+ *
+ * NOT-728: every terminal transition also removes the session's scratch dir
+ * best-effort (success, failure, abort, infra failure and restart recovery all
+ * funnel through here), so worker debris never outlives the session.
  */
 export function completeSession(id: string, patch: CompleteSessionPatch): WorkerSession {
   const current = getWorkerSession(id);
@@ -352,5 +371,12 @@ export function completeSession(id: string, patch: CompleteSessionPatch): Worker
     });
   const updated = getWorkerSession(id);
   if (!updated) throw new Error(`Worker session vanished: ${id}`);
+  // NOT-728: the session is terminal — its scratch root is garbage. Best-effort and
+  // never throwing (removeSessionScratchDir only deletes the exact prefixed path).
+  try {
+    removeSessionScratchDir(id);
+  } catch (err) {
+    console.error("[worker-sessions] session scratch cleanup", id, err);
+  }
   return updated;
 }
