@@ -6,13 +6,13 @@ Run queued coding work through governed agent workflows and step in only for rea
 
 [Watch the 90-second overview](https://www.youtube.com/watch?v=ZbB7nTjdyUU) — Agent Dealer runs the queue; Agent Deck supplies portable context.
 
-agent-dealer is an issue queue and execution control plane for coding agents: bind an **Agent profile**, run an **issue** through one **workflow template** on the **Task coordinator**, and monitor or approve via the **GUI / API** (or CLI). Today the shipping coding path is Dev-review — a developer agent implements in its own git worktree and opens a pull request, a reviewer agent reviews the diff, and the loop repeats until the work merges or something genuinely needs a human. Every session, finding, cost, and decision lands on one durable issue record in SQLite. Pair it with [Agent Deck](https://github.com/not-so-fat/agent_deck) and every session starts with the right tools, keys, and playbooks.
+agent-dealer is an issue queue and execution control plane for coding agents: bind an **Agent profile**, run an **issue** through one **workflow template** on the **Task coordinator**, and monitor or approve via the **GUI / API** (or CLI). Today the shipping coding path is Dev-review — a developer agent implements in its own git worktree and opens a pull request, a reviewer agent reviews the diff, and the loop repeats until the work merges or something genuinely needs a human. Every session, finding, cost, and decision lands on one durable issue record in SQLite. Worker sessions use their configured [Agent Deck](https://github.com/not-so-fat/agent-deck) for tools, keys, and playbooks.
 
 ## Architecture (three modules)
 
 | Module | Role |
 |--------|------|
-| **Agent profile** | Runtime (Claude / Codex / Cursor), model, workspace, optional Agent Deck — reusable config, not a durable persona |
+| **Agent profile** | Runtime (Claude / Codex / Cursor), model, workspace, required Agent Deck for worker execution — reusable config, not a durable persona |
 | **Task coordinator** | One issue → one workflow template → worker sessions, human gates, audit trail. Same HTTP API for GUI, CLI, and agents |
 | **GUI / API** | Create, start, monitor, resolve — thin clients over the Task coordinator |
 
@@ -60,11 +60,11 @@ Your calendar is full; your backlog does not care. Small, well-specified issues 
 4. **Review** — a read-only reviewer session assesses the diff against the acceptance criteria and returns findings; changes route back to the developer
 5. **Finish** — approve → auto-merge (the default), or, for an issue that opted out, park a final-review human action for you; blockers become human actions on the Issues home
 
-Works without Agent Deck too (no deck = degraded mode; playbooks optional).
+Developer and reviewer workers require [Agent Deck](https://github.com/not-so-fat/agent-deck). Both profiles must have a `deckId`. If Agent Deck is unreachable, Dealer defers the launch. See the [agent-operated Dev-review guide](docs/AGENT_OPERATED_DEV_REVIEW.md) for profile setup and an end-to-end CLI walkthrough.
 
 ## Quick start
 
-Prerequisites: Node.js 20+ · [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude` on PATH) · [GitHub CLI](https://cli.github.com) (`gh`, authenticated — draft PRs + auto-merge) · [Agent Deck](https://github.com/not-so-fat/agent_deck) optional · `LINEAR_API_KEY` optional (manual issues work without it)
+Prerequisites: Node.js 20+ · [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude` on PATH) · [GitHub CLI](https://cli.github.com) (`gh`, authenticated — draft PRs + auto-merge) · [Agent Deck](https://github.com/not-so-fat/agent-deck) for developer and reviewer workers · `LINEAR_API_KEY` optional (manual issues work without it)
 
 **Friend path (required host tools before first issue kick):**
 
@@ -140,11 +140,11 @@ Production (git): see [docs/PROD_SETUP.md](docs/PROD_SETUP.md) — API **2221**,
 
 ### P0 proof script
 
-Batch-run Linear issue IDs via Claude without the dashboard:
+This standalone script runs Linear issue IDs directly through Claude. Set `DECK_ID` to include an explicit deck binding in the prompt.
 
 ```bash
 # Edit scripts/fixtures/issue-ids.example.txt (or your own file)
-export DECK_ID=optional-uuid
+# export DECK_ID=<deck-uuid>
 export PLAYBOOK_ID=optional-id
 npm run p0 -- scripts/fixtures/issue-ids.example.txt
 ```
