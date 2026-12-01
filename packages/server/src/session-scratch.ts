@@ -3,17 +3,23 @@
 // NOT-728: per-session scratch roots for worker CLIs. Every developer/reviewer worker
 // session gets `<os.tmpdir()>/agent-dealer-session-<sessionId>` (mode 0700), and every
 // CLI spawned for that session — claude, codex, cursor, muse exec (via spawnCli's
-// `sessionId` option) and the `muse serve` host — runs with TMPDIR/TMP/TEMP pointing
-// at it. Test suites and builds inside workers then leave their debris inside one
-// directory Dealer owns, instead of scattering `dealer-*` / `botmancers-*-ci-test-*`
-// entries across the shared /tmp (NOT-717: the agent box root disk filled to 100%).
+// `sessionId` option) and a worker-session-bound `muse serve` host — runs with
+// TMPDIR/TMP/TEMP pointing at it. Test suites and builds inside workers then leave
+// their debris inside one directory Dealer owns, instead of scattering `dealer-*` /
+// `botmancers-*-ci-test-*` entries across the shared /tmp (NOT-717: the agent box
+// root disk filled to 100%).
 //
 // Lifecycle:
 // - created by `startSession` and re-ensured by every `spawnCli` call for the session
-//   (a server restart may have swept it while the session stayed `running`);
+//   (a server restart may have swept it while the session stayed `running`),
+//   and by a worker-session-bound `muse serve` host before it spawns;
+//   creation throws on failure and the spawn path fails before spawning rather
+//   than silently running a worker with inherited temp variables;
 // - removed best-effort by `completeSession` on every terminal transition;
 // - orphans (terminal or unknown session, older than 1 hour, no live recorded pid)
-//   are swept at server startup (index.ts) — crash recovery for unclean exits;
+//   are swept at server startup (index.ts) — crash recovery for unclean exits.
+//   A session lookup that throws fails closed (the dir is kept): only a
+//   successful unknown-record result counts as unknown;
 // - `AGENT_DEALER_KEEP_SESSION_SCRATCH=1` keeps everything for debugging.
 //
 // The Muse sandbox already leaves the server's os.tmpdir() writable and TMPDIR is on
@@ -66,22 +72,85 @@ export function sessionScratchDir(sessionId: string, tmpRoot: string = os.tmpdir
 }
 
 /**
- * Creates (or reuses) the session's scratch dir with mode 0700. A symlink already
- * sitting at the path is unlinked first so children can never be redirected outside
- * it. Throws on failure — callers on the spawn path treat that as best-effort (log
- * and launch without the override) so a scratch problem never blocks a session.
+ * Creates (or reuses) the session's scratch dir with mode 0700. Throws on failure —
+ * callers on the spawn path fail before spawning rather than running a worker with
+ * inherited temp variables.
+ *
+ * The path is predictable (`<tmpRoot>/agent-dealer-session-<sessionId>`), so every
+ * safety decision here is made on a file descriptor, never on the path: the dir is
+ * opened with O_NOFOLLOW|O_DIRECTORY (a symlink swapped in at the last moment fails
+ * the open instead of redirecting us), ownership and privateness are read with
+ * fstat (a preexisting dir owned by another user is refused, never reused), the
+ * mode is forced with fchmod (a path-based chmod would follow a swapped symlink
+ * and change an outside target), and the path is re-lstat'd afterwards to prove it
+ * still names the validated directory. A symlink already sitting at the path is
+ * unlinked and creation retried (bounded); anything else occupying the path fails
+ * closed.
  */
 export function ensureSessionScratchDir(sessionId: string, tmpRoot: string = os.tmpdir()): string {
   const dir = sessionScratchDir(sessionId, tmpRoot);
-  try {
-    if (fs.lstatSync(dir).isSymbolicLink()) fs.unlinkSync(dir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  const openFlags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      // Non-recursive: tmpRoot must already exist; never mkdir -p under /tmp.
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    let fd: number;
+    try {
+      fd = fs.openSync(dir, openFlags);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ELOOP" || code === "ENOTDIR") {
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(dir);
+        } catch {
+          continue; // Vanished under us — retry the mkdir.
+        }
+        if (st.isSymbolicLink()) {
+          try {
+            fs.unlinkSync(dir);
+          } catch (unlinkErr) {
+            if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") throw unlinkErr;
+          }
+          continue;
+        }
+        throw new Error(`Refusing session scratch path occupied by a non-directory: ${dir}`);
+      }
+      throw err;
+    }
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isDirectory()) {
+        throw new Error(`Refusing session scratch path that is not a directory: ${dir}`);
+      }
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        throw new Error(
+          `Refusing to reuse session scratch dir owned by uid ${st.uid} (expected ${process.getuid()}): ${dir}`
+        );
+      }
+      // Descriptor-based: even if the path is swapped after the open, this chmod
+      // lands on the validated directory, never on an outside target. mkdir's mode
+      // is masked by the umask and ignored for an existing dir — force it.
+      fs.fchmodSync(fd, 0o700);
+      // The path must still name the validated directory — a post-open swap (the
+      // dir replaced by a symlink) fails closed instead of returning a redirect.
+      const lst = fs.lstatSync(dir);
+      const rst = fs.fstatSync(fd);
+      if (lst.isSymbolicLink() || lst.dev !== rst.dev || lst.ino !== rst.ino) {
+        throw new Error(`Refusing session scratch path that changed during setup: ${dir}`);
+      }
+      if ((rst.mode & 0o077) !== 0) {
+        throw new Error(`Refusing session scratch dir that is not private: ${dir}`);
+      }
+      return dir;
+    } finally {
+      fs.closeSync(fd);
+    }
   }
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // mkdir's mode is masked by the umask and ignored for an existing dir — force it.
-  fs.chmodSync(dir, 0o700);
-  return dir;
+  throw new Error(`Could not establish session scratch dir (contended path): ${dir}`);
 }
 
 /** The three vars every worker child receives (all three: tools read different ones). */
@@ -146,8 +215,9 @@ export interface SweepSessionScratchOpts {
  * Startup sweep for crash orphans: removes `agent-dealer-session-*` dirs whose
  * session is terminal or unknown, which are older than `recentMs`, and which no
  * live recorded pid owns. A `running`/`queued` session, a recent mtime, a live
- * recorded pid, or the keep-flag each independently spare a dir. Entries that are
- * not real directories (files, symlinks) are never touched.
+ * recorded pid, the keep-flag, or a session lookup that throws each independently
+ * spare a dir (a failed lookup is not an unknown session — it fails closed).
+ * Entries that are not real directories (files, symlinks) are never touched.
  */
 export function sweepSessionScratchDirs(opts: SweepSessionScratchOpts = {}): {
   removed: string[];
@@ -188,11 +258,14 @@ export function sweepSessionScratchDirs(opts: SweepSessionScratchOpts = {}): {
       continue;
     }
     const sessionId = name.slice(SESSION_SCRATCH_PREFIX.length);
-    let session: ScratchSessionRecord | null = null;
+    let session: ScratchSessionRecord | null;
     try {
       session = sessionId ? getSession(sessionId) : null;
     } catch {
-      session = null;
+      // A lookup failure (a down database) is not an unknown session — fail
+      // closed and keep the dir for the next startup.
+      skipped.push(dir);
+      continue;
     }
     if (session && !TERMINAL_WORKER_SESSION_STATUSES.has(session.status)) {
       skipped.push(dir);

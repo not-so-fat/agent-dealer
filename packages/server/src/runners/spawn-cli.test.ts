@@ -564,6 +564,59 @@ test("spawnCli sessionId overrides a caller-supplied TMPDIR", async (t) => {
   }
 });
 
+// NOT-728: a scratch failure throws before any child exists — the session fails
+// instead of silently running with inherited temp variables.
+test("spawnCli with an unusable sessionId fails before spawning (no child, no fallback)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "worker.cjs");
+  fs.writeFileSync(bin, `#!${process.execPath}\nrequire("node:fs").writeFileSync("receipt.json", "spawned");\n`, {
+    mode: 0o700,
+  });
+  const cwd = path.join(dir, "work");
+  fs.mkdirSync(cwd);
+  const logPath = path.join(dir, "out.ndjson");
+
+  await assert.rejects(
+    spawnCli("test-run-scratch-fail", bin, [], cwd, { logPath, timeoutMs: 5000, sessionId: "../escape" }),
+    /session scratch for \.\.\/escape failed/
+  );
+  assert.equal(fs.existsSync(path.join(cwd, "receipt.json")), false, "no child was spawned");
+  assert.equal(fs.existsSync(logPath), false, "the spawn never started");
+});
+
+test("spawnCli fails before spawning when the scratch root cannot be created", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "worker.cjs");
+  fs.writeFileSync(bin, `#!${process.execPath}\nrequire("node:fs").writeFileSync("receipt.json", "spawned");\n`, {
+    mode: 0o700,
+  });
+  const cwd = path.join(dir, "work");
+  fs.mkdirSync(cwd);
+  const logPath = path.join(dir, "out.ndjson");
+  // A file where the temp root should be: every scratch mkdir under it fails.
+  const notADir = path.join(dir, "not-a-dir");
+  fs.writeFileSync(notADir, "x");
+
+  const previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = notADir;
+  try {
+    await assert.rejects(
+      spawnCli("test-run-scratch-nodir", bin, [], cwd, {
+        logPath,
+        timeoutMs: 5000,
+        sessionId: "00000000-0000-4000-8000-000000000732",
+      }),
+      /session scratch for .* failed/
+    );
+  } finally {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+  }
+  assert.equal(fs.existsSync(path.join(cwd, "receipt.json")), false, "no child was spawned");
+});
+
 // NOT-728: legacy callers without sessionId see byte-for-byte the old environment.
 test("spawnCli without sessionId leaves the child environment unchanged", async () => {
   const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-")), "out.ndjson");

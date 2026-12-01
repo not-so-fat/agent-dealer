@@ -31,6 +31,7 @@ import {
   museUuidv7,
 } from "../capacity/muse.js";
 import { foldServeViewItems, runMuseServeTurn } from "./muse-serve-session.js";
+import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
 
 const { migrate } = await import("../db/index.js");
 const { clearAllCapacitySnapshots, listCapacitySnapshots } = await import(
@@ -343,6 +344,58 @@ test("foldServeViewItems skips other turns and unknown kinds", () => {
       { name: "read", outcome: null, error: null },
     ]
   );
+});
+
+test("NOT-728: a serve turn with workerSessionId binds the host and uses the session scratch root", async (t) => {
+  const workerSessionId = "00000000-0000-4000-8000-000000000736";
+  const expected = sessionScratchDir(workerSessionId);
+  t.after(() => removeSessionScratchDir(workerSessionId));
+  const host = new MuseCapacityHost(hostOpts("serve-turn-full"));
+  try {
+    const turn = await runMuseServeTurn({
+      host,
+      prompt: "do the thing",
+      model: "test-model-x",
+      cwd: fs.mkdtempSync(path.join(os.tmpdir(), "muse-ws-")),
+      timeoutMs: 10_000,
+      workerSessionId,
+    });
+    assert.equal(turn.admitted, true);
+    assert.equal(host.boundWorkerSessionId(), workerSessionId);
+    assert.ok(
+      fs.statSync(expected).isDirectory(),
+      "the bound host re-ensures the worker session scratch root at spawn"
+    );
+  } finally {
+    await host.shutdown();
+  }
+  assert.ok(fs.existsSync(expected), "shutdown keeps the session root — completeSession removes it");
+});
+
+test("NOT-728: a serve turn for a conflicting worker session is not admitted and never starts", async (t) => {
+  const bound = "00000000-0000-4000-8000-000000000737";
+  const other = "00000000-0000-4000-8000-000000000738";
+  t.after(() => {
+    removeSessionScratchDir(bound);
+    removeSessionScratchDir(other);
+  });
+  const host = new MuseCapacityHost({ ...hostOpts("serve-turn-full"), sessionId: bound });
+  try {
+    const turn = await runMuseServeTurn({
+      host,
+      prompt: "do the thing",
+      model: "test-model-x",
+      cwd: fs.mkdtempSync(path.join(os.tmpdir(), "muse-ws-")),
+      timeoutMs: 10_000,
+      workerSessionId: other,
+    });
+    assert.equal(turn.admitted, false, "fail closed — exec fallback stays safe");
+    assert.equal(host.connectionEpoch, 0, "no spawn happened");
+    assert.equal(host.boundWorkerSessionId(), bound);
+    assert.equal(fs.existsSync(sessionScratchDir(other)), false, "no scratch root for the refused session");
+  } finally {
+    await host.shutdown();
+  }
 });
 
 test("shutdown releases a well-behaved host without hanging", async () => {

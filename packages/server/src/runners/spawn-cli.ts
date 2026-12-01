@@ -173,22 +173,27 @@ export async function spawnCli(
      * at it — in both `exactEnv` modes, winning over any caller-supplied value,
      * so every spawn for the session (resumes, repair attempts included) shares
      * one scratch root that `completeSession` removes. Unset (legacy `Run`
-     * callers) leaves the environment exactly as before. A scratch failure never
-     * blocks the spawn: it is logged and the child launches without the override.
+     * callers) leaves the environment exactly as before. A scratch failure
+     * throws before any child exists — the session fails instead of silently
+     * running with inherited temp variables and scattering debris in /tmp.
      */
     sessionId?: string;
   }
 ): Promise<SpawnCliResult> {
   // NOT-225: Node rejects a raw NUL in argv before a process exists.
   const argv = sanitizeArgv(args);
-  // NOT-728: per-session scratch root, best-effort — resolved before the spawn
-  // slot is taken so a slow filesystem never holds it.
+  // NOT-728: per-session scratch root — resolved before the spawn slot is taken
+  // so a slow filesystem never holds it. A failure throws here, before any
+  // child exists: the session fails instead of silently running with
+  // inherited temp variables.
   let scratchEnv: { TMPDIR: string; TMP: string; TEMP: string } | undefined;
   if (opts.sessionId !== undefined) {
     try {
       scratchEnv = sessionScratchEnvVars(ensureSessionScratchDir(opts.sessionId));
     } catch (err) {
-      console.error(`[spawn-cli] session scratch for ${opts.sessionId}`, err);
+      throw new Error(`session scratch for ${opts.sessionId} failed: ${(err as Error).message}`, {
+        cause: err,
+      });
     }
   }
   if (opts.runtime) {

@@ -52,6 +52,90 @@ test("ensureSessionScratchDir replaces a symlink at the path instead of followin
   assert.equal(fs.readFileSync(path.join(outside, "keep.txt"), "utf8"), "keep");
 });
 
+test("ensureSessionScratchDir repairs a preexisting lax dir to 0700 instead of trusting it", (t) => {
+  const root = makeTmpRoot(t);
+  const dir = path.join(root, `${SESSION_SCRATCH_PREFIX}lax`);
+  fs.mkdirSync(dir);
+  fs.chmodSync(dir, 0o777);
+  fs.writeFileSync(path.join(dir, "keep.txt"), "keep");
+  assert.equal(ensureSessionScratchDir("lax", root), dir);
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.readFileSync(path.join(dir, "keep.txt"), "utf8"), "keep");
+});
+
+test("ensureSessionScratchDir refuses a path occupied by a regular file", (t) => {
+  const root = makeTmpRoot(t);
+  const file = path.join(root, `${SESSION_SCRATCH_PREFIX}file`);
+  fs.writeFileSync(file, "not a dir");
+  assert.throws(() => ensureSessionScratchDir("file", root), /non-directory/);
+  assert.equal(fs.readFileSync(file, "utf8"), "not a dir");
+});
+
+test("ensureSessionScratchDir replaces a symlink to an outside dir without chmodding the target", (t) => {
+  const root = makeTmpRoot(t);
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  fs.chmodSync(outside, 0o755);
+  fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
+  fs.symlinkSync(outside, path.join(root, `${SESSION_SCRATCH_PREFIX}linked-dir`));
+  const dir = ensureSessionScratchDir("linked-dir", root);
+  assert.ok(fs.lstatSync(dir).isDirectory() && !fs.lstatSync(dir).isSymbolicLink());
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(outside).mode & 0o777, 0o755);
+  assert.equal(fs.readFileSync(path.join(outside, "keep.txt"), "utf8"), "keep");
+});
+
+test("ensureSessionScratchDir survives a symlink swapped in between mkdir and chmod", (t) => {
+  const root = makeTmpRoot(t);
+  const target = path.join(root, `${SESSION_SCRATCH_PREFIX}swapped`);
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  fs.chmodSync(outside, 0o755);
+  // Deterministic stand-in for a same-user swap in the mkdir→chmod window: the
+  // first mkdir succeeds, then the fresh dir is replaced by a symlink to an
+  // outside dir before ensure's open runs. A path-based chmod would follow the
+  // link and change the outside target; the descriptor-based setup must unlink
+  // the link, re-create the dir, and leave the target untouched.
+  const realMkdir = fs.mkdirSync;
+  let swapped = false;
+  const swapImpl = ((p: fs.PathLike, o?: fs.MakeDirectoryOptions) => {
+    const created = (realMkdir as (p: fs.PathLike, o?: fs.MakeDirectoryOptions) => string | undefined)(p, o);
+    if (!swapped && String(p) === target) {
+      swapped = true;
+      fs.rmdirSync(target);
+      fs.symlinkSync(outside, target);
+    }
+    return created;
+  }) as unknown as typeof fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", swapImpl);
+  const dir = ensureSessionScratchDir("swapped", root);
+  assert.equal(swapped, true);
+  assert.ok(fs.lstatSync(dir).isDirectory() && !fs.lstatSync(dir).isSymbolicLink());
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(outside).mode & 0o777, 0o755, "the outside target is never chmodded");
+});
+
+test("ensureSessionScratchDir refuses a dir owned by another user", (t) => {
+  if (typeof process.getuid !== "function") {
+    t.skip("uid ownership is unavailable on this platform");
+    return;
+  }
+  const root = makeTmpRoot(t);
+  const dir = path.join(root, `${SESSION_SCRATCH_PREFIX}owned`);
+  fs.mkdirSync(dir);
+  // Our own dir, but the server is suddenly someone else — reuse must fail.
+  // (Manual stub: `getuid` is optional on the Process type, so `t.mock.method`
+  // cannot target it.)
+  const realUid = process.getuid();
+  const realGetuid = process.getuid;
+  process.getuid = () => realUid + 1;
+  t.after(() => {
+    process.getuid = realGetuid;
+  });
+  assert.throws(() => ensureSessionScratchDir("owned", root), /owned by uid/);
+  assert.ok(fs.statSync(dir).isDirectory());
+});
+
 test("sessionScratchDir rejects ids that could escape the tmp root", () => {
   for (const bad of ["", "..", ".", "a/b", "a\\b", "../x", "a\0b"]) {
     assert.throws(() => sessionScratchDir(bad, os.tmpdir()), /unsafe session scratch id/);
@@ -168,11 +252,21 @@ test("sweep keeps everything under AGENT_DEALER_KEEP_SESSION_SCRATCH=1", (t) => 
   assert.ok(fs.existsSync(orphan));
 });
 
-test("sweep skips non-directories and survives a throwing lookup", (t) => {
+test("sweep skips non-directories", (t) => {
   const root = makeTmpRoot(t);
   const file = path.join(root, `${SESSION_SCRATCH_PREFIX}not-a-dir`);
   fs.writeFileSync(file, "x");
   const orphan = makeAgedDir(root, `${SESSION_SCRATCH_PREFIX}orphan`, HOUR + 5_000);
+  const result = sweepSessionScratchDirs({ tmpDir: root, now: Date.now(), recentMs: HOUR });
+  assert.deepEqual(result.removed, [orphan]);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.readFileSync(file, "utf8"), "x");
+});
+
+test("sweep fails closed when the session lookup throws: the dir is kept, not treated as unknown", (t) => {
+  const root = makeTmpRoot(t);
+  const orphan = makeAgedDir(root, `${SESSION_SCRATCH_PREFIX}orphan`, HOUR + 5_000);
+  fs.writeFileSync(path.join(orphan, "evidence.txt"), "keep me");
   const result = sweepSessionScratchDirs({
     tmpDir: root,
     now: Date.now(),
@@ -181,7 +275,7 @@ test("sweep skips non-directories and survives a throwing lookup", (t) => {
       throw new Error("db gone");
     },
   });
-  assert.deepEqual(result.removed, [orphan]);
-  assert.equal(fs.existsSync(orphan), false);
-  assert.equal(fs.readFileSync(file, "utf8"), "x");
+  assert.deepEqual(result.removed, []);
+  assert.deepEqual(result.skipped, [orphan]);
+  assert.equal(fs.readFileSync(path.join(orphan, "evidence.txt"), "utf8"), "keep me");
 });
