@@ -343,7 +343,12 @@ const SESSION_TERMINAL = [...TERMINAL_WORKER_SESSION_STATUSES] as Array<
 export function completeSession(id: string, patch: CompleteSessionPatch): WorkerSession {
   const current = getWorkerSession(id);
   if (!current) throw new Error(`Worker session not found: ${id}`);
-  if ((SESSION_TERMINAL as readonly string[]).includes(current.status)) return current;
+  if ((SESSION_TERMINAL as readonly string[]).includes(current.status)) {
+    // Abort can record cancellation before the worker exits and recreates its scratch.
+    // A late completion cleans it up again while preserving the original terminal row.
+    removeSessionScratchDir(id);
+    return current;
+  }
   const now = new Date().toISOString();
   getDb()
     .prepare(`
@@ -373,10 +378,6 @@ export function completeSession(id: string, patch: CompleteSessionPatch): Worker
   if (!updated) throw new Error(`Worker session vanished: ${id}`);
   // NOT-728: the session is terminal — its scratch root is garbage. Best-effort and
   // never throwing (removeSessionScratchDir only deletes the exact prefixed path).
-  try {
-    removeSessionScratchDir(id);
-  } catch (err) {
-    console.error("[worker-sessions] session scratch cleanup", id, err);
-  }
+  removeSessionScratchDir(id);
   return updated;
 }

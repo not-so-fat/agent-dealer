@@ -69,6 +69,37 @@ test("completeSession does not overwrite an already-terminal session", () => {
   assert.match(again.errorJson ?? "", /recovered/);
 });
 
+test("late completion clears scratch recreated while an aborted worker exits", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-tmpdir-"));
+  const previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = tmpRoot;
+  t.after(() => {
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const { id } = createWorkerSession({
+    issueId,
+    role: "developer",
+    round: 1,
+    agentId: BUILTIN_AGENT_CLAUDE_ID,
+    runtime: "claude_code",
+  });
+  startSession(id);
+  const scratch = sessionScratchDir(id);
+  assert.ok(fs.existsSync(scratch));
+  const aborted = completeSession(id, { status: "cancelled", errorJson: '{"reason":"aborted"}' });
+  assert.equal(fs.existsSync(scratch), false);
+
+  fs.mkdirSync(scratch, { mode: 0o700 });
+  fs.writeFileSync(path.join(scratch, "late-output"), "output during shutdown");
+
+  const completed = completeSession(id, { status: "done", exitCode: 0 });
+  assert.deepEqual(completed, aborted);
+  assert.equal(fs.existsSync(scratch), false);
+});
+
 // NOT-728: the session scratch lifecycle, under an overridden os.tmpdir() so no
 // production /tmp path is touched. Every terminal status removes the dir.
 for (const status of ["done", "failed", "timed_out", "cancelled"] as const) {
