@@ -22,6 +22,8 @@ import { runDeveloperEffect } from "./coordinator/developer-effect.js";
 import { runReviewerEffect } from "./coordinator/reviewer-effect.js";
 import { registerStaticUi } from "./static-ui.js";
 import { cleanupOrphanedWorkerMcpConfig } from "./paths.js";
+import { getWorkerSession } from "./repository/worker-sessions.js";
+import { sweepSessionScratchDirs } from "./session-scratch.js";
 import { registerHostAwakeShutdownCleanup } from "./power/host-awake-lifecycle.js";
 import { ensureSleepTimerCheckedAtStartup } from "./power/sleep-timer.js";
 import net from "node:net";
@@ -88,6 +90,15 @@ async function main(): Promise<void> {
 
   migrate();
   cleanupOrphanedWorkerMcpConfig();
+  // NOT-728: crash orphans of per-session scratch roots (`completeSession` removes
+  // its own on every clean terminal transition; this only sees unclean exits).
+  // Runs after migrate() — the sweep reads session status from the database.
+  const scratchSweep = sweepSessionScratchDirs({ getSession: (id) => getWorkerSession(id) });
+  if (scratchSweep.removed.length > 0) {
+    console.log(
+      `[startup] session scratch sweep: removed ${scratchSweep.removed.length}, kept ${scratchSweep.skipped.length}`
+    );
+  }
 
   // NOT-369: one-time AC sleep-timer advice (never changes settings; never sudo).
   const sleepNotice = ensureSleepTimerCheckedAtStartup();

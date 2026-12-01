@@ -338,6 +338,15 @@ function museCronProhibitionSection(): string[] {
   ];
 }
 
+/**
+ * NOT-728: one sentence in both worker prompts — the session runs with a
+ * per-session `$TMPDIR` that Dealer deletes when the session ends, so scratch
+ * (test output, temp checkouts, downloads) goes there while everything the PR
+ * must carry stays in the worktree.
+ */
+export const SESSION_SCRATCH_PROMPT_LINE =
+  "Use `$TMPDIR` for scratch (it is deleted when the session ends) and keep deliverables in the worktree.";
+
 function agentDeckSection(
   worktreePath: string | undefined,
   deckId: string | null | undefined
@@ -440,6 +449,8 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
 
   parts.push(
     `## Required`,
+    // NOT-728: the session's scratch root — deleted when the session ends.
+    SESSION_SCRATCH_PROMPT_LINE,
     // NOT-315: the coordinator provisions dependencies before the session spawns —
     // the sandbox has no network, so an in-session install can never work.
     `Dependencies are installed; do not run npm install (no network).`,
@@ -770,6 +781,8 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
 
   parts.push(...guidanceSection(input.guidance));
   parts.push(...agentDeckSection(input.worktreePath, input.deckId));
+  // NOT-728: same session scratch root as the developer lane.
+  parts.push(SESSION_SCRATCH_PROMPT_LINE);
   parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha));
 
   return parts.join("\n");

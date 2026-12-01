@@ -691,11 +691,12 @@ test("NOT-728: the serve child spawns with TMPDIR/TMP/TEMP on a per-instance scr
     assert.equal(typeof TMPDIR, "string");
     assert.equal(TMP, TMPDIR);
     assert.equal(TEMP, TMPDIR);
+    const scratchRoot = TMPDIR as string;
     assert.ok(
-      TMPDIR.startsWith(`${os.tmpdir()}${path.sep}agent-dealer-session-muse-serve-`),
-      `scratch root under the shared tmpdir, got ${TMPDIR}`
+      scratchRoot.startsWith(`${os.tmpdir()}${path.sep}agent-dealer-session-muse-serve-`),
+      `scratch root under the shared tmpdir, got ${scratchRoot}`
     );
-    assert.ok(fs.statSync(TMPDIR).isDirectory(), "the scratch root exists while the host runs");
+    assert.ok(fs.statSync(scratchRoot).isDirectory(), "the scratch root exists while the host runs");
     // Two instances never share a root: a second host mints its own.
     const other = new MuseCapacityHost({
       command: process.execPath,

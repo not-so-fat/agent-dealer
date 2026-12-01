@@ -24,6 +24,8 @@ for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
       const dir = fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
       const sessionId = "00000000-0000-4000-8000-000000000635";
+      // NOT-728: the spawn under test creates the session scratch dir — remove it.
+      t.after(() => removeSessionScratchDir(sessionId));
       const cwd = path.join(dir, "worktrees", `${sessionId}-${role}`);
       fs.mkdirSync(cwd, { recursive: true });
       const bin = path.join(dir, "worker.cjs");
