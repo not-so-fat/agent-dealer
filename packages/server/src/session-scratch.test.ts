@@ -52,15 +52,16 @@ test("ensureSessionScratchDir replaces a symlink at the path instead of followin
   assert.equal(fs.readFileSync(path.join(outside, "keep.txt"), "utf8"), "keep");
 });
 
-test("ensureSessionScratchDir repairs a preexisting lax dir to 0700 instead of trusting it", (t) => {
+test("ensureSessionScratchDir refuses a preexisting lax dir instead of chmodding and reusing it", (t) => {
   const root = makeTmpRoot(t);
   const dir = path.join(root, `${SESSION_SCRATCH_PREFIX}lax`);
   fs.mkdirSync(dir);
   fs.chmodSync(dir, 0o777);
-  fs.writeFileSync(path.join(dir, "keep.txt"), "keep");
-  assert.equal(ensureSessionScratchDir("lax", root), dir);
-  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
-  assert.equal(fs.readFileSync(path.join(dir, "keep.txt"), "utf8"), "keep");
+  fs.writeFileSync(path.join(dir, "planted.txt"), "planted while writable");
+  assert.throws(() => ensureSessionScratchDir("lax", root), /non-private/);
+  // Refused, never laundered: the mode and the planted entry are untouched.
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o777);
+  assert.equal(fs.readFileSync(path.join(dir, "planted.txt"), "utf8"), "planted while writable");
 });
 
 test("ensureSessionScratchDir refuses a path occupied by a regular file", (t) => {

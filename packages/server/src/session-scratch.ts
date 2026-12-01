@@ -80,22 +80,29 @@ export function sessionScratchDir(sessionId: string, tmpRoot: string = os.tmpdir
  * safety decision here is made on a file descriptor, never on the path: the dir is
  * opened with O_NOFOLLOW|O_DIRECTORY (a symlink swapped in at the last moment fails
  * the open instead of redirecting us), ownership and privateness are read with
- * fstat (a preexisting dir owned by another user is refused, never reused), the
- * mode is forced with fchmod (a path-based chmod would follow a swapped symlink
- * and change an outside target), and the path is re-lstat'd afterwards to prove it
- * still names the validated directory. A symlink already sitting at the path is
- * unlinked and creation retried (bounded); anything else occupying the path fails
- * closed.
+ * fstat, and the path is re-lstat'd afterwards to prove it still names the
+ * validated directory. A symlink already sitting at the path is unlinked and
+ * creation retried (bounded); anything else occupying the path fails closed.
+ *
+ * A directory this call created is normalized to 0700 with descriptor-based fchmod
+ * (mkdir's mode is masked by the umask; a path-based chmod would follow a swapped
+ * symlink and change an outside target). A preexisting directory is never chmodded:
+ * it is reused only when it is already server-owned and already mode 0700 —
+ * anything another user planted while it was lax must never be laundered into a
+ * trusted scratch root by chmodding it private after the fact.
  */
 export function ensureSessionScratchDir(sessionId: string, tmpRoot: string = os.tmpdir()): string {
   const dir = sessionScratchDir(sessionId, tmpRoot);
   const openFlags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
   for (let attempt = 0; attempt < 5; attempt++) {
+    let created = false;
     try {
       // Non-recursive: tmpRoot must already exist; never mkdir -p under /tmp.
       fs.mkdirSync(dir, { mode: 0o700 });
+      created = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      created = false;
     }
     let fd: number;
     try {
@@ -131,10 +138,22 @@ export function ensureSessionScratchDir(sessionId: string, tmpRoot: string = os.
           `Refusing to reuse session scratch dir owned by uid ${st.uid} (expected ${process.getuid()}): ${dir}`
         );
       }
-      // Descriptor-based: even if the path is swapped after the open, this chmod
-      // lands on the validated directory, never on an outside target. mkdir's mode
-      // is masked by the umask and ignored for an existing dir — force it.
-      fs.fchmodSync(fd, 0o700);
+      if (created) {
+        // Descriptor-based: even if the path is swapped after the open, this
+        // chmod lands on the validated directory, never on an outside target.
+        // Only a directory created by this invocation is normalized (mkdir's
+        // mode is masked by the umask).
+        fs.fchmodSync(fd, 0o700);
+      } else {
+        // Preexisting: reuse only when already private. Never chmod-and-trust —
+        // a server-owned lax dir may hold entries another user planted while it
+        // was writable, and fchmod would launder them into a trusted root.
+        if ((st.mode & 0o777) !== 0o700) {
+          throw new Error(
+            `Refusing to reuse non-private session scratch dir (mode ${(st.mode & 0o777).toString(8)}): ${dir}`
+          );
+        }
+      }
       // The path must still name the validated directory — a post-open swap (the
       // dir replaced by a symlink) fails closed instead of returning a redirect.
       const lst = fs.lstatSync(dir);
@@ -142,8 +161,14 @@ export function ensureSessionScratchDir(sessionId: string, tmpRoot: string = os.
       if (lst.isSymbolicLink() || lst.dev !== rst.dev || lst.ino !== rst.ino) {
         throw new Error(`Refusing session scratch path that changed during setup: ${dir}`);
       }
-      if ((rst.mode & 0o077) !== 0) {
-        throw new Error(`Refusing session scratch dir that is not private: ${dir}`);
+      if (created) {
+        if ((rst.mode & 0o077) !== 0) {
+          throw new Error(`Refusing session scratch dir that is not private: ${dir}`);
+        }
+      } else if ((rst.mode & 0o777) !== 0o700) {
+        throw new Error(
+          `Refusing to reuse non-private session scratch dir (mode ${(rst.mode & 0o777).toString(8)}): ${dir}`
+        );
       }
       return dir;
     } finally {
