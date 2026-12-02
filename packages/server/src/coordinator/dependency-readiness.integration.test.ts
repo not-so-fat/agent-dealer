@@ -241,6 +241,119 @@ test("blocker merges: the entry is admitted on the next tick, with no unblock ev
   assert.equal(getQueuedEntryForIssue(dependent.id), null);
 });
 
+// --- NOT-734: the blocker reaches done through a confirmed external merge ---
+
+test("NOT-734: a blocker merged externally during review releases its dependent through normal admission", async () => {
+  const { abortIssueAsync } = await import("./commands.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { setPrStateReaderForTests, resetExternalMergeForTests } = await import("./external-merge.js");
+  try {
+    setCapacityPolicyForTests(() => 2);
+    const upstream = seedIssue({ source: "linear", externalId: "lin-up" });
+    const dependent = seedIssue({ source: "linear", externalId: "lin-dep" });
+    enqueueIssue(upstream.id);
+    enqueueIssue(dependent.id);
+    // The Linear edges never change throughout this test — every snapshot the
+    // provider serves must be this same unsatisfied list, so the release below
+    // can only come from the dealer `done`, never from edited blockers.
+    const linearEdges: BlockerState[][] = [];
+    setBlockersProviderForTests(async (issues) => {
+      const served = new Map(
+        issues.map((i) => [
+          i.externalId!,
+          i.externalId === "lin-dep"
+            ? [blocker({ id: "lin-up", identifier: "NOT-UP", stateName: "In Progress", stateType: "started" })]
+            : [],
+        ])
+      );
+      linearEdges.push(JSON.parse(JSON.stringify(served.get("lin-dep") ?? [])) as BlockerState[]);
+      return served;
+    });
+
+    assert.equal((await admitNext())?.issueId, upstream.id);
+    transitionIssue(upstream.id, "reviewing", { prNumber: 7, headSha: "abc123" });
+
+    assert.equal(await admitNext(), null);
+    assert.equal(waitReason(dependent.id), "waiting on NOT-UP (reviewing)");
+
+    // A hand merge lands the PR outside Dealer; the abort confirms it, so the
+    // blocker finishes as done with its review work resolved like any abort.
+    setPrStateReaderForTests(async () => "MERGED");
+    const aborted = await abortIssueAsync(upstream.id, "yusuke");
+    assert.deepEqual(aborted, { ok: true, issueStatus: "done", alreadyClosed: false });
+
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, dependent.id);
+    assert.equal(getIssue(dependent.id)!.status, "developing");
+    assert.equal(getQueuedEntryForIssue(dependent.id), null);
+    assert.ok(linearEdges.length >= 1, "expected the provider to serve the edges at least once");
+    for (const snapshot of linearEdges) {
+      assert.deepEqual(
+        snapshot,
+        [blocker({ id: "lin-up", identifier: "NOT-UP", stateName: "In Progress", stateType: "started" })],
+        "no Linear edge was added, removed, or edited to release the dependent"
+      );
+    }
+  } finally {
+    resetExternalMergeForTests();
+  }
+});
+
+test("NOT-734: a blocker aborted with an unmerged, missing, or unreadable PR stays closed and keeps its dependent parked", async () => {
+  const { abortIssueAsync } = await import("./commands.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { setPrStateReaderForTests, resetExternalMergeForTests } = await import("./external-merge.js");
+  try {
+    setCapacityPolicyForTests(() => 2);
+    const cases: Array<{ name: string; prNumber: number | null; read: () => Promise<unknown> }> = [
+      { name: "open", prNumber: 7, read: async () => "OPEN" },
+      { name: "closed-unmerged", prNumber: 7, read: async () => "CLOSED" },
+      {
+        name: "missing",
+        prNumber: null,
+        read: async () => {
+          throw new Error("must not be called without a PR number");
+        },
+      },
+      {
+        name: "unreadable",
+        prNumber: 7,
+        read: async () => {
+          throw new Error("gh pr view failed: network down");
+        },
+      },
+    ];
+    for (const setup of cases) {
+      resetTables();
+      const upstream = seedIssue({ source: "linear", externalId: "lin-up" });
+      const dependent = seedIssue({ source: "linear", externalId: "lin-dep" });
+      enqueueIssue(upstream.id);
+      enqueueIssue(dependent.id);
+      provideBlockers({
+        "lin-dep": [
+          blocker({ id: "lin-up", identifier: "NOT-UP", stateName: "In Progress", stateType: "started" }),
+        ],
+      });
+
+      assert.equal((await admitNext())?.issueId, upstream.id, setup.name);
+      transitionIssue(upstream.id, "reviewing", {
+        ...(setup.prNumber != null ? { prNumber: setup.prNumber } : {}),
+        headSha: "abc123",
+      });
+
+      setPrStateReaderForTests(async () => setup.read());
+      const aborted = await abortIssueAsync(upstream.id, "yusuke");
+      assert.deepEqual(aborted, { ok: true, issueStatus: "closed", alreadyClosed: false }, setup.name);
+
+      assert.equal(await admitNext(), null, setup.name);
+      assert.equal(waitReason(dependent.id), "waiting on NOT-UP (closed)", setup.name);
+      assert.equal(getQueuedEntryForIssue(dependent.id)?.state, "queued", setup.name);
+    }
+  } finally {
+    resetExternalMergeForTests();
+  }
+});
+
 test("skip-ahead: a blocked head entry is skipped and a later eligible entry is admitted in the same tick", async () => {
   const blocked = seedIssue({ source: "linear", externalId: "lin-head", title: "Blocked head" });
   const free = seedIssue({ source: "linear", externalId: "lin-tail", title: "Eligible tail" });
