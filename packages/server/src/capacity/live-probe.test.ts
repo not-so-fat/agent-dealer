@@ -675,7 +675,7 @@ describe("live-probe real probers", { concurrency: false }, () => {
     });
     assert.equal(exhausted.status, "capped");
     assert.ok(exhausted.resetAt);
-    assert.match(exhausted.providerMessage!, /primary/);
+    assert.match(exhausted.providerMessage!, /^codex 5-hour window exhausted/);
     const auth = await probeCodexLiveCapacity({
       ...base,
       env: { FAKE_CODEX_MODE: "auth-error", FAKE_CODEX_NOW_MS: String(now) },
