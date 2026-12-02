@@ -3,10 +3,12 @@ import { CreateAgentInput, UpdateAgentInput, Runtime } from "@agent-dealer/share
 import {
   createAgent,
   deleteAgent,
+  getAgent,
   listAgents,
   updateAgent,
 } from "../repository/agents.js";
-import { listAgentsWithHealth } from "../adapters/agent-health.js";
+import { invalidateRuntimeHealthCache, listAgentsWithHealth } from "../adapters/agent-health.js";
+import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import { fetchDecks } from "../adapters/agent-deck.js";
 import { testAgentDeckConnection } from "../adapters/agent-deck.js";
 import {
@@ -223,6 +225,37 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const ok = deleteAgent(id);
     if (!ok) return reply.status(404).send({ error: "Agent not found" });
     return { ok: true };
+  });
+
+  // NOT-733: force a fresh live capacity probe for one agent's runtime and
+  // return the refreshed health row. Clears a stale cap (account switch,
+  // early reset) without restarting Dealer; unknown keeps the stored wait.
+  app.post("/api/agents/:id/recheck-capacity", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = getAgent(id);
+    if (!agent) return reply.status(404).send({ error: "Agent not found" });
+    const resolved = await resolveRuntimeAvailability(agent.runtime, { force: true });
+    invalidateRuntimeHealthCache(agent.runtime);
+    const [withHealth] = await listAgentsWithHealth([agent]);
+    // No probe runs when there is no stored cap (or an account switch
+    // invalidated it) — both resolve available.
+    const probe = resolved.probe ?? {
+      status: "available" as const,
+      accountId: resolved.accountId,
+      resetAt: null,
+      providerMessage: resolved.providerMessage,
+      observedAt: resolved.observedAt,
+    };
+    return {
+      agent: withHealth,
+      probe: {
+        status: probe.status,
+        accountId: probe.accountId,
+        observedAt: probe.observedAt,
+        resetAt: probe.resetAt,
+        providerMessage: probe.providerMessage,
+      },
+    };
   });
 
   app.get("/api/agent-deck/status", async () => testAgentDeckConnection());
