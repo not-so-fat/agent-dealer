@@ -7,11 +7,17 @@
 // motivated this ticket), the new account must not inherit the old account's
 // wait. Every identity below is:
 // - local and cheap (a small JSON file read, never a subprocess or network),
-// - sanitized before it leaves this module (masked email or truncated opaque
-//   id — token/secret-shaped values are never read, persisted, or logged),
 // - best-effort: null (unknown) when no file or no identifier is present.
 //   Unknown never invalidates a stored cap; the live capacity probe is the
 //   backstop for identity-less runtimes.
+//
+// Two views of one login (round 2): the masked display label
+// (`currentAccountIdentity`) is all the API, UI, and logs ever see, while the
+// stable full key (`currentAccountKey`) is what rows persist and comparisons
+// use. The masked label must never be compared for equality — distinct
+// emails such as `operator@example.com` and `other@example.com` collapse to
+// the same `o***@example.com` display. Token/secret-shaped values are never
+// read, persisted, or logged under either view.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -40,6 +46,8 @@ const IDENTITY_KEYS = [
   "accountId",
   "accountUuid",
   "account_uuid",
+  "login_owner_id",
+  "loginOwnerId",
   "user_id",
   "userId",
   "user",
@@ -48,21 +56,42 @@ const IDENTITY_KEYS = [
   "sub",
 ] as const;
 
-/** Nested objects tolerated one level deep (same key allowlist applies). */
-const NESTED_KEYS = ["user", "account", "auth", "data"] as const;
+/**
+ * Nested containers searched recursively (same key allowlist applies at every
+ * level). `tokens` carries the observed Codex `account_id`/`login_owner_id`
+ * beside secrets that are never allowlisted; `providers.meta` carries the
+ * observed Muse `user_email`.
+ */
+const NESTED_KEYS = ["user", "account", "auth", "data", "tokens", "providers", "meta"] as const;
+
+/** Recursion bound for nested-container search (providers.meta.user_email is depth 2). */
+const MAX_IDENTITY_DEPTH = 3;
 
 const EMAIL_LIKE_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._@+~-]*$/;
 const MAX_IDENTITY_LEN = 64;
+/** Comparison keys keep far more than the display label so truncation cannot collide them. */
+const MAX_KEY_LEN = 128;
 
 function stripControls(value: string): string {
   return value.replace(/[\x00-\x1f\x7f]/g, "").trim();
 }
 
+/** Validate an allowlisted field's raw value without masking or display truncation. */
+function cleanRawIdentity(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = stripControls(raw);
+  if (!clean) return null;
+  if (clean.includes("@") && !EMAIL_LIKE_RE.test(clean) && !SAFE_ID_RE.test(clean)) return null;
+  if (!clean.includes("@") && !SAFE_ID_RE.test(clean)) return null;
+  return clean;
+}
+
 /**
  * Mask `operator@example.com` as `o***@example.com`. Non-email ids pass
  * through truncated (they are opaque account/user ids, never secrets —
- * callers must only feed allowlisted identifier fields here).
+ * callers must only feed allowlisted identifier fields here). Display-only:
+ * never compare masked labels for equality (distinct accounts collide).
  */
 export function sanitizeAccountIdentity(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -77,26 +106,36 @@ export function sanitizeAccountIdentity(raw: unknown): string | null {
   return clean.slice(0, MAX_IDENTITY_LEN);
 }
 
-function identityFromObject(value: unknown): string | null {
+/**
+ * Stable comparison/persistence key for one login: full lowercased email or
+ * full opaque id. Unlike the masked display label, distinct accounts never
+ * share a key (up to a 128-char truncation no real identifier reaches).
+ */
+export function normalizeAccountKey(raw: unknown): string | null {
+  const clean = cleanRawIdentity(raw);
+  if (!clean) return null;
+  const key = clean.includes("@") && EMAIL_LIKE_RE.test(clean) ? clean.toLowerCase() : clean;
+  return key.slice(0, MAX_KEY_LEN);
+}
+
+/** First allowlisted identifier under `value` (raw, unmasked); null when none. */
+function rawIdentityFromObject(value: unknown, depth = 0): string | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const obj = value as Record<string, unknown>;
   for (const key of IDENTITY_KEYS) {
-    const id = sanitizeAccountIdentity(obj[key]);
+    const id = cleanRawIdentity(obj[key]);
     if (id) return id;
   }
+  if (depth >= MAX_IDENTITY_DEPTH) return null;
   for (const nested of NESTED_KEYS) {
-    const child = obj[nested];
-    if (!child || typeof child !== "object" || Array.isArray(child)) continue;
-    for (const key of IDENTITY_KEYS) {
-      const id = sanitizeAccountIdentity((child as Record<string, unknown>)[key]);
-      if (id) return id;
-    }
+    const id = rawIdentityFromObject(obj[nested], depth + 1);
+    if (id) return id;
   }
   return null;
 }
 
-/** Read one JSON file and extract only allowlisted identifier fields. */
-export function identityFromAuthFile(filePath: string): string | null {
+/** Read one JSON file (null when missing, huge, or malformed). */
+function readAuthJson(filePath: string): unknown {
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, "utf8");
@@ -104,13 +143,21 @@ export function identityFromAuthFile(filePath: string): string | null {
     return null;
   }
   if (raw.length > 1024 * 1024) return null;
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    return JSON.parse(raw) as unknown;
   } catch {
     return null;
   }
-  return identityFromObject(parsed);
+}
+
+/** Read one JSON file and extract the masked display label. */
+export function identityFromAuthFile(filePath: string): string | null {
+  return sanitizeAccountIdentity(rawIdentityFromObject(readAuthJson(filePath)));
+}
+
+/** Read one JSON file and extract the stable comparison key. */
+export function accountKeyFromAuthFile(filePath: string): string | null {
+  return normalizeAccountKey(rawIdentityFromObject(readAuthJson(filePath)));
 }
 
 function codexAuthFilePath(): string {
@@ -123,7 +170,7 @@ function cursorAgentAuthFilePath(): string {
   return path.join(process.env.HOME ?? os.homedir(), CURSOR_AGENT_DEFAULT_RELATIVE_PATH);
 }
 
-/** Test seam — per-runtime identity stub. Null restores file-backed reads. */
+/** Test seam — per-runtime raw identity stub (key + label derive from it). Null restores file reads. */
 let identityStubForTests: Partial<Record<Runtime, string | null>> | null = null;
 
 export function setAccountIdentityForTests(stub: Partial<Record<Runtime, string | null>> | null): void {
@@ -131,12 +178,13 @@ export function setAccountIdentityForTests(stub: Partial<Record<Runtime, string 
 }
 
 /**
- * Current sanitized account identity for a runtime, or null when unknown.
+ * Current masked display label for a runtime, or null when unknown.
  * Synchronous and local-only: file reads, never subprocess or network.
+ * Display-only — comparisons use {@link currentAccountKey}.
  */
 export function currentAccountIdentity(runtime: Runtime): string | null {
   if (identityStubForTests && runtime in identityStubForTests) {
-    return identityStubForTests[runtime] ?? null;
+    return sanitizeAccountIdentity(identityStubForTests[runtime]);
   }
   switch (runtime) {
     case "codex_local":
@@ -150,4 +198,64 @@ export function currentAccountIdentity(runtime: Runtime): string | null {
     default:
       return null;
   }
+}
+
+/**
+ * Current stable comparison key for a runtime, or null when unknown.
+ * Full lowercased email or full opaque id — what rows persist and what
+ * account-switch comparisons use. Never leaves the server unwrapped:
+ * API/UI/log surfaces show {@link currentAccountIdentity} instead.
+ */
+export function currentAccountKey(runtime: Runtime): string | null {
+  if (identityStubForTests && runtime in identityStubForTests) {
+    return normalizeAccountKey(identityStubForTests[runtime]);
+  }
+  switch (runtime) {
+    case "codex_local":
+      return accountKeyFromAuthFile(codexAuthFilePath());
+    case "claude_code":
+      return accountKeyFromAuthFile(claudeCacheFilePath());
+    case "cursor_local":
+      return accountKeyFromAuthFile(cursorAgentAuthFilePath());
+    case "muse_code":
+      return accountKeyFromAuthFile(resolveMuseAuthFile());
+    default:
+      return null;
+  }
+}
+
+/** Mask a persisted key (or legacy label, idempotently) for display/logs. */
+export function displayAccountIdentity(stored: string | null): string | null {
+  return sanitizeAccountIdentity(stored);
+}
+
+/** Round-1 rows persisted the masked display label — recognizable by the mask. */
+function isMaskedIdentityLabel(value: string): boolean {
+  return value.includes("***");
+}
+
+export type StoredAccountRelation = "same" | "different" | "unknown";
+
+/**
+ * Relate a persisted cap account to whoever is logged in now.
+ *
+ * - `unknown` (either side missing) never invalidates; the live probe decides.
+ * - Current rows hold full keys: exact comparison, no collisions.
+ * - Round-1 rows hold masked labels. Masking is deterministic, so a
+ *   display-label match is the same account (the key is adopted on the next
+ *   write) and anything else is a different account. Same-label collisions
+ *   (`operator@` vs `other@`) resolve as `same` — the safe direction: the
+ *   stored wait is kept and the live probe clears it once capacity verifies.
+ *   Round-1 opaque ids truncated at 64 chars are adopted on prefix match.
+ */
+export function compareStoredAccount(stored: string | null, runtime: Runtime): StoredAccountRelation {
+  if (!stored) return "unknown";
+  const key = currentAccountKey(runtime);
+  if (!key) return "unknown";
+  if (stored === key) return "same";
+  if (isMaskedIdentityLabel(stored)) {
+    return stored === currentAccountIdentity(runtime) ? "same" : "different";
+  }
+  if (key.slice(0, MAX_IDENTITY_LEN) === stored) return "same";
+  return "different";
 }

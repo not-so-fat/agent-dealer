@@ -7,7 +7,7 @@
 
 import fs from "node:fs";
 import type { Runtime } from "@agent-dealer/shared";
-import { currentAccountIdentity } from "../capacity/account-identity.js";
+import { currentAccountKey } from "../capacity/account-identity.js";
 import { usageCapFallbackCooldownMs } from "../coordinator/usage-cap-config.js";
 import { recordRuntimeAvailability } from "../repository/runtime-availability.js";
 import { parseCodexJsonl } from "./codex-jsonl.js";
@@ -322,7 +322,7 @@ export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs =
     limitType: cap.limitType,
     // NOT-733: bind the observation to whoever is logged in now, so an
     // account switch invalidates it instead of inheriting the wait.
-    accountId: currentAccountIdentity(runtime),
+    accountId: currentAccountKey(runtime),
     providerMessage: cap.providerMessage,
   });
   return cap;
@@ -346,7 +346,7 @@ export function recordUsageCapFromEvents(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
-    accountId: currentAccountIdentity(runtime),
+    accountId: currentAccountKey(runtime),
     providerMessage: cap.providerMessage,
   });
   return cap;
@@ -377,7 +377,7 @@ export function recordMuseUsageCap(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
-    accountId: currentAccountIdentity("muse_code"),
+    accountId: currentAccountKey("muse_code"),
     providerMessage: cap.providerMessage,
   });
   return cap;

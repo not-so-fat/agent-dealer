@@ -167,7 +167,7 @@ export const RecheckCapacityResult = z.object({
   agent: AgentWithHealth,
   probe: z.object({
     status: LiveCapacityProbeStatus,
-    /** Sanitized identity the probe ran under (null = unknown). */
+    /** Masked display label the probe ran under (null = unknown). */
     accountId: z.string().nullable(),
     observedAt: z.string(),
     /** Fresh provider reset when the probe established one. */

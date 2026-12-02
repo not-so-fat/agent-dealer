@@ -30,7 +30,7 @@ export interface RecordRuntimeAvailabilityInput {
   providerResetAt?: string | null;
   /** Structured provider limit type (e.g. Claude `rateLimitType`); never parsed from prose. */
   limitType?: string | null;
-  /** NOT-733: sanitized account identity the observation belongs to (never credentials). */
+  /** NOT-733: stable account key the observation belongs to (never credentials; masked at display). */
   accountId?: string | null;
   /** NOT-733: provider-verbatim cap message when one was captured. */
   providerMessage?: string | null;
@@ -41,7 +41,7 @@ export interface ActiveRuntimeCap {
   reason: string;
   providerResetAt: string | null;
   limitType: string | null;
-  /** NOT-733: sanitized cap account (null = unknown). */
+  /** NOT-733: stable cap-account key (null = unknown; masked at display). */
   accountId: string | null;
   /** NOT-733: provider-verbatim message (null when none was captured). */
   providerMessage: string | null;

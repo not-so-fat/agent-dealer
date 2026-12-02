@@ -13,8 +13,13 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ac
 
 const {
   sanitizeAccountIdentity,
+  normalizeAccountKey,
   identityFromAuthFile,
+  accountKeyFromAuthFile,
   currentAccountIdentity,
+  currentAccountKey,
+  displayAccountIdentity,
+  compareStoredAccount,
   setAccountIdentityForTests,
 } = await import("./account-identity.js");
 
@@ -128,5 +133,99 @@ describe("account-identity", { concurrency: false }, () => {
     setAccountIdentityForTests({ codex_local: "o***@old.example", claude_code: null });
     assert.equal(currentAccountIdentity("codex_local"), "o***@old.example");
     assert.equal(currentAccountIdentity("claude_code"), null);
+  });
+
+  test("keys keep the full identifier while labels mask it", () => {
+    assert.equal(normalizeAccountKey("operator@example.com"), "operator@example.com");
+    assert.equal(normalizeAccountKey("  Ada@Example.COM\n"), "ada@example.com");
+    assert.equal(normalizeAccountKey("user_01HQ8X"), "user_01HQ8X");
+    assert.equal(normalizeAccountKey("has spaces in it"), null);
+    assert.equal(normalizeAccountKey(42), null);
+    // Masking an already-masked label is idempotent (round-1 stubs keep working).
+    assert.equal(sanitizeAccountIdentity("o***@example.com"), "o***@example.com");
+    assert.equal(displayAccountIdentity("operator@example.com"), "o***@example.com");
+    assert.equal(displayAccountIdentity(null), null);
+  });
+
+  test("distinct emails sharing a masked label get distinct keys", () => {
+    const file = (email: string) => tmpJson({ email });
+    assert.equal(identityFromAuthFile(file("operator@example.com")), "o***@example.com");
+    assert.equal(identityFromAuthFile(file("other@example.com")), "o***@example.com");
+    assert.equal(accountKeyFromAuthFile(file("operator@example.com")), "operator@example.com");
+    assert.equal(accountKeyFromAuthFile(file("other@example.com")), "other@example.com");
+  });
+
+  test("codex identity reads tokens.account_id / tokens.login_owner_id beside secrets", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-codex-tokens-"));
+    const authFile = path.join(home, "auth.json");
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({
+        tokens: {
+          id_token: "eyJzZWNyZXQ.secret",
+          access_token: "sk-secret",
+          refresh_token: "rt-secret",
+          account_id: "acc_codex_123",
+        },
+      })
+    );
+    process.env.AGENT_DEALER_CODEX_AUTH_FILE = authFile;
+    assert.equal(currentAccountKey("codex_local"), "acc_codex_123");
+    assert.equal(currentAccountIdentity("codex_local"), "acc_codex_123");
+
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({ tokens: { login_owner_id: "owner_456", id_token: "secret" } })
+    );
+    assert.equal(currentAccountKey("codex_local"), "owner_456");
+
+    // Secrets alone still yield null — tokens add containers, not keys.
+    fs.writeFileSync(
+      authFile,
+      JSON.stringify({ tokens: { id_token: "secret", access_token: "secret" } })
+    );
+    assert.equal(currentAccountKey("codex_local"), null);
+    assert.equal(currentAccountIdentity("codex_local"), null);
+  });
+
+  test("muse identity reads providers.meta.user_email", () => {
+    const configHome = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-muse-prov-"));
+    fs.mkdirSync(path.join(configHome, "muse"), { recursive: true });
+    fs.writeFileSync(
+      path.join(configHome, "muse", "auth.json"),
+      JSON.stringify({ providers: { meta: { user_email: "muse-op@example.com" } } })
+    );
+    process.env.XDG_CONFIG_HOME = configHome;
+    assert.equal(currentAccountKey("muse_code"), "muse-op@example.com");
+    assert.equal(currentAccountIdentity("muse_code"), "m***@example.com");
+  });
+
+  test("stored-key comparison distinguishes colliding labels and tolerates unknowns", () => {
+    setAccountIdentityForTests({ codex_local: "other@example.com" });
+    // Same masked label as the stored account, but a different login.
+    assert.equal(
+      sanitizeAccountIdentity("operator@example.com"),
+      currentAccountIdentity("codex_local")
+    );
+    assert.equal(compareStoredAccount("operator@example.com", "codex_local"), "different");
+    setAccountIdentityForTests({ codex_local: "operator@example.com" });
+    assert.equal(compareStoredAccount("operator@example.com", "codex_local"), "same");
+    // Unknown on either side never invalidates.
+    assert.equal(compareStoredAccount(null, "codex_local"), "unknown");
+    setAccountIdentityForTests({ codex_local: null });
+    assert.equal(compareStoredAccount("operator@example.com", "codex_local"), "unknown");
+  });
+
+  test("round-1 masked rows compare safely against current logins", () => {
+    // Exact legacy label match: same account (key adopted on next write).
+    setAccountIdentityForTests({ codex_local: "operator@example.com" });
+    assert.equal(compareStoredAccount("o***@example.com", "codex_local"), "same");
+    // Same-label collision resolves as same — the safe direction: the wait
+    // is kept and the live probe clears it once capacity verifies.
+    setAccountIdentityForTests({ codex_local: "other@example.com" });
+    assert.equal(compareStoredAccount("o***@example.com", "codex_local"), "same");
+    // Masking is deterministic, so a different label is a different account.
+    setAccountIdentityForTests({ codex_local: "newguy@different.com" });
+    assert.equal(compareStoredAccount("o***@example.com", "codex_local"), "different");
   });
 });
