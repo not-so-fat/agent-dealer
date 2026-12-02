@@ -36,7 +36,13 @@ const { recordMuseUsageCap } = await import("../runners/usage-cap.js");
 const {
   runtimeAvailability,
   clearAllRuntimeAvailability,
+  recordRuntimeAvailability,
+  readRuntimeCapRow,
 } = await import("../repository/runtime-availability.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
 
 migrate();
 // NOT-277: health never runs the real (billed) Muse capability probe in tests.
@@ -894,6 +900,144 @@ test("NOT-195: github_unreachable marks the agent unhealthy so admission/review 
   const result = await healthForAgent(agent, true, new Map(), true, null, gh);
   assert.equal(result.healthy, false);
   assert.equal(result.issues.some((i) => i.code === "github_unreachable"), true);
+});
+
+// ---------------------------------------------------------------------------
+// NOT-733: the health surface re-checks live capacity before honoring a
+// stored cap. Available clears, unknown honors (with cap account/observedAt/
+// provider message), and an account switch clears without probing.
+// ---------------------------------------------------------------------------
+
+/** Health for a codex agent with a logged-in CLI stub and a resolvable deck. */
+async function codexHealthWithCap() {
+  const deckId = randomUUID();
+  const agent = createAgent({ name: "codex-capped", runtime: "codex_local", deckId });
+  const deckAccessResult: DeckAccessResult = { ok: true, decks: [{ id: deckId, name: "d" }] };
+  return withEnv(
+    "CODEX_CLI",
+    stubCli("codex", "codex-login-status-logged-in.txt", 0),
+    () => healthForAgent(agent, true, undefined, true, deckAccessResult, NO_GITHUB)
+  );
+}
+
+function not733Probe(status: "available" | "capped" | "unknown") {
+  return () => ({
+    status,
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: status === "unknown" ? "probe timed out" : null,
+    observedAt: new Date().toISOString(),
+  });
+}
+
+test("NOT-733: stored cap + available probe clears the usage_capped issue", async () => {
+  clearAllRuntimeAvailability();
+  clearAgentHealthCaches();
+  resetLiveProbeStateForTests();
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(not733Probe("available"));
+  try {
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "codex_local usage capped — stale",
+      accountId: "o***@example.com",
+    });
+    const result = await codexHealthWithCap();
+    assert.equal(result.issues.some((i) => i.code === "usage_capped"), false);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllRuntimeAvailability();
+    clearAgentHealthCaches();
+  }
+});
+
+test("NOT-733: stored cap + unknown probe honors the cap with account, observedAt, and provider message", async () => {
+  clearAllRuntimeAvailability();
+  clearAgentHealthCaches();
+  resetLiveProbeStateForTests();
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(not733Probe("unknown"));
+  try {
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "codex_local usage capped — primary window exhausted",
+      accountId: "o***@example.com",
+      providerMessage: "primary window exhausted",
+    });
+    const result = await codexHealthWithCap();
+    const issue = result.issues.find((i) => i.code === "usage_capped");
+    assert.ok(issue, "expected usage_capped to be honored on unknown probe");
+    assert.equal(issue!.capAccount, "o***@example.com");
+    assert.equal(issue!.providerMessage, "primary window exhausted");
+    assert.ok(issue!.capObservedAt);
+    assert.ok(Number.isFinite(Date.parse(issue!.capObservedAt!)));
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllRuntimeAvailability();
+    clearAgentHealthCaches();
+  }
+});
+
+test("NOT-733: account switch clears the stored cap without probing", async () => {
+  clearAllRuntimeAvailability();
+  clearAgentHealthCaches();
+  resetLiveProbeStateForTests();
+  setAccountIdentityForTests({ codex_local: "n***@new.example" });
+  let calls = 0;
+  setLiveProbeForTests(() => {
+    calls += 1;
+    return not733Probe("capped")();
+  });
+  try {
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "codex_local usage capped — old account",
+      accountId: "o***@old.example",
+    });
+    const result = await codexHealthWithCap();
+    assert.equal(result.issues.some((i) => i.code === "usage_capped"), false);
+    assert.equal(calls, 0);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllRuntimeAvailability();
+    clearAgentHealthCaches();
+  }
+});
+
+test("NOT-733: expired cap + available probe clears on the timed recheck", async () => {
+  clearAllRuntimeAvailability();
+  clearAgentHealthCaches();
+  resetLiveProbeStateForTests();
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(not733Probe("available"));
+  try {
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() - 60_000).toISOString(),
+      reason: "codex_local usage capped — reset passed",
+      accountId: "o***@example.com",
+    });
+    const result = await codexHealthWithCap();
+    assert.equal(result.issues.some((i) => i.code === "usage_capped"), false);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllRuntimeAvailability();
+    clearAgentHealthCaches();
+  }
 });
 
 }); // describe agent-health (serial)
