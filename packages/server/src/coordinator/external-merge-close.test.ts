@@ -137,6 +137,7 @@ test("sync close with an explicit merged pre-read lands as done without any gh c
 
   const result = resolveHumanActionAndAdvance(actionId, "yusuke", "close", {
     externalMergeState: "merged",
+    externalMergePrNumber: 7,
   });
 
   assert.equal(result.ok, true);
@@ -576,6 +577,107 @@ test("NOT-734: abort from reviewing preserves close behavior for open, closed-un
       });
     }
   }
+});
+
+test("NOT-734 round 2: a worker handoff that swaps the PR number while the merge read is pending keeps the abort at closed", async () => {
+  const issueId = newIssue();
+  assert.equal(startWorkflow(issueId).ok, true);
+  transitionIssue(issueId, "developing", { prNumber: 11 });
+  const item = leaseForTest(issueId);
+
+  const seen: number[] = [];
+  let resolveGh!: (raw: unknown) => void;
+  let readerEntered!: () => void;
+  const entered = new Promise<void>((r) => (readerEntered = r));
+  setPrStateReaderForTests(async ({ number }) => {
+    seen.push(number);
+    readerEntered();
+    return new Promise<unknown>((r) => (resolveGh = r));
+  });
+
+  const abortPromise = abortIssueAsync(issueId, "yusuke");
+  await entered;
+
+  // The leased developer hands off cleanly while the `gh` read is still
+  // pending, replacing PR 11 with PR 99 and moving the issue to reviewing.
+  const handoff = await applyCompletion(item.id, item.leaseToken!, {
+    kind: "clean_handoff",
+    branch: "issue-1",
+    headSha: "abc123",
+    baseSha: "base1",
+    prNumber: 99,
+    prUrl: "https://gh/pr/99",
+  });
+  assert.equal(handoff.applied, true);
+  assert.equal(getIssue(issueId)!.prNumber, 99);
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+
+  // GitHub confirms only the old PR — the abort must not launder that into a
+  // MERGED verdict for the replacement.
+  resolveGh("MERGED");
+  const result = await abortPromise;
+
+  assert.deepEqual(seen, [11], "the read must have checked the pre-handoff PR number");
+  assert.deepEqual(result, { ok: true, issueStatus: "closed", alreadyClosed: false });
+  assert.equal(getIssue(issueId)!.status, "closed");
+  assert.equal(getIssue(issueId)!.prNumber, 99, "the handoff's PR number survives the abort");
+  assert.deepEqual(payloadOf(issueId, "issue.closed"), {
+    reason: "aborted_by_user",
+    prNumber: 99,
+    checkedPrNumber: 11,
+    prState: "MERGED",
+    prNumberChanged: true,
+  });
+  assert.ok(
+    !listWorkflowEventsForIssue(issueId).some((e) => e.type === "issue.completed"),
+    "no issue.completed may be emitted for an unconfirmed PR"
+  );
+});
+
+test("NOT-734 round 2: a merged pre-read bound to a stale PR number — or to no number — stays closed", () => {
+  const staleAbortId = newIssue();
+  assert.equal(startWorkflow(staleAbortId).ok, true);
+  transitionIssue(staleAbortId, "reviewing", { prNumber: 99, headSha: "abc123" });
+  const staleAborted = abortIssue(staleAbortId, "yusuke", { killProcess: () => true }, {
+    externalMergeState: "merged",
+    externalMergePrNumber: 11,
+  });
+  assert.deepEqual(staleAborted, { ok: true, issueStatus: "closed", alreadyClosed: false });
+  assert.deepEqual(payloadOf(staleAbortId, "issue.closed"), {
+    reason: "aborted_by_user",
+    prNumber: 99,
+    checkedPrNumber: 11,
+    prState: "MERGED",
+    prNumberChanged: true,
+  });
+
+  // A merged state with no binding fails closed too — the confirmation must
+  // name the PR it checked.
+  const unboundId = newIssue();
+  assert.equal(startWorkflow(unboundId).ok, true);
+  transitionIssue(unboundId, "reviewing", { prNumber: 99, headSha: "abc123" });
+  const unbound = abortIssue(unboundId, "yusuke", { killProcess: () => true }, {
+    externalMergeState: "merged",
+  });
+  assert.deepEqual(unbound, { ok: true, issueStatus: "closed", alreadyClosed: false });
+
+  const { issueId, actionId } = parkedIssueWithPr(99);
+  const closed = resolveHumanActionAndAdvance(actionId, "yusuke", "close", {
+    externalMergeState: "merged",
+    externalMergePrNumber: 11,
+  });
+  assert.equal(closed.ok, true);
+  if (!closed.ok) return;
+  assert.equal(closed.issueStatus, "closed");
+  assert.equal(getIssue(issueId)!.status, "closed");
+  assert.deepEqual(payloadOf(issueId, "issue.closed"), {
+    prNumber: 99,
+    checkedPrNumber: 11,
+    prState: "MERGED",
+    prNumberChanged: true,
+  });
+  assert.equal(payloadOf(issueId, "human_action.resolved")?.prNumberChanged, true);
+  assert.ok(!listWorkflowEventsForIssue(issueId).some((e) => e.type === "issue.completed"));
 });
 
 test("blockerVerdict still ignores Linear Done for a Dealer-tracked blocker with live work", () => {
