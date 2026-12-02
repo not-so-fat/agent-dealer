@@ -2451,6 +2451,59 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   clearAllRuntimeAvailability();
 });
 
+test("NOT-733 round 7: an old-account cap result after a mid-session switch is dropped — no row, prompt retry", async () => {
+  const { fileURLToPath } = await import("node:url");
+  const { clearAllRuntimeAvailability, readRuntimeCapRow } = await import(
+    "../repository/runtime-availability.js"
+  );
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  clearAllRuntimeAvailability();
+  setAccountIdentityForTests({ claude_code: "old-operator@example.com" });
+
+  try {
+    const issueId = await makeIssue();
+    const capLog = path.join(process.env.AGENT_DEALER_HOME!, `round7-race-${issueId}.ndjson`);
+    const fixture = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../runners/fixtures/claude-rate-limit-rejected.ndjson"
+    );
+    fs.copyFileSync(fixture, capLog);
+
+    let call = 0;
+    const switchThenCapCrash: SpawnFn = async () => {
+      call++;
+      if (call === 1) {
+        // The operator switches accounts while the old session is still
+        // running; its capped result is handled only after the switch.
+        setAccountIdentityForTests({ claude_code: "new-operator@example.com" });
+        return { exitCode: 1, transcript: "boom", logPath: capLog, timedOut: false };
+      }
+      return { exitCode: 0, transcript: "continue", logPath: "/dev/null", timedOut: false };
+    };
+
+    registerEffectHandler("developer", (ctx) =>
+      runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: switchThenCapCrash, github: fakeGithub() })
+    );
+    startWorkflow(issueId);
+    await pump(1);
+
+    assert.equal(
+      readRuntimeCapRow("claude_code"),
+      null,
+      "old-account cap must not persist against the new login"
+    );
+
+    // No cap deferral: the retry requeues promptly into the live capacity
+    // gate instead of waiting out the old account's reset (a parked cap
+    // would need the manual available_at reset the NOT-117 test performs).
+    await pump(1);
+    assert.equal(call, 2, "session must retry promptly instead of waiting out the old account reset");
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
+  }
+});
+
 function writeVerificationLog(opts: { command: string; output: string; isError?: boolean }): string {
   const logPath = path.join(
     process.env.AGENT_DEALER_HOME!,

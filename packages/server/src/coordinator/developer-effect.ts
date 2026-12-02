@@ -94,6 +94,7 @@ import { emitCheckpointObserved, emitRetryReuse } from "./checkpoint.js";
 import { syncIssueBaseBranch } from "./sync-issue-base-branch.js";
 import { emitAgentCompleted, emitAgentStarted } from "./agent-boundaries.js";
 import { recordMuseUsageCap, recordUsageCapFromLog } from "../runners/usage-cap.js";
+import { currentAccountKey } from "../capacity/account-identity.js";
 import { recordClaudeCapacityFromLog } from "../capacity/claude-events.js";
 import { reasonForDirtyWorktree, reasonForSessionCrash } from "./failure-reason.js";
 import {
@@ -1592,6 +1593,10 @@ export async function runDeveloperEffect(
     });
 
     const spawnStartedAt = Date.now();
+    // NOT-733 round 7: the login this worker session runs as. An operator
+    // account switch while it runs must not re-key its cap onto the new
+    // login — the snapshot travels into cap persistence below.
+    const workerAccountKey = currentAccountKey(runtime);
     const agentModel = snapshot?.model ?? null;
     let agentPid: number | null = null;
     let spawned;
@@ -1845,8 +1850,10 @@ export async function runDeveloperEffect(
     }
 
     const usageCap = spawned.muse
-      ? recordMuseUsageCap(spawned.muse.failure)
-      : recordUsageCapFromLog(spawned.logPath, runtime);
+      ? recordMuseUsageCap(spawned.muse.failure, Date.now(), { observedAccountKey: workerAccountKey })
+      : recordUsageCapFromLog(spawned.logPath, runtime, Date.now(), {
+          observedAccountKey: workerAccountKey,
+        });
     // NOT-248: naturally observed Claude unified windows become capacity
     // snapshots. Observational and best-effort — never fails the session
     // effect, never launches a probe, never touches NOT-111 cap rows.

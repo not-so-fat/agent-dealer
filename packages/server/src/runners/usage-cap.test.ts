@@ -301,6 +301,134 @@ test("recorded caps carry the current sanitized account identity and provider me
   }
 });
 
+// NOT-733 round 7: a cap observed under one login must never persist against
+// another after a mid-session account switch. The stale observation is
+// dropped (null, no row) on every record path — log, events, and Muse.
+test("stale session-start snapshots drop the observation on every record path", async () => {
+  const { setAccountIdentityForTests, currentAccountKey } = await import(
+    "../capacity/account-identity.js"
+  );
+  const { readRuntimeCapRow } = await import("../repository/runtime-availability.js");
+  const nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+  setAccountIdentityForTests({
+    claude_code: "old-operator@example.com",
+    codex_local: "old-operator@example.com",
+    cursor_local: "old-operator@example.com",
+    muse_code: "old-operator@example.com",
+  });
+  // Session-start snapshots, captured adjacent to spawn.
+  const old = {
+    claude_code: currentAccountKey("claude_code"),
+    codex_local: currentAccountKey("codex_local"),
+    cursor_local: currentAccountKey("cursor_local"),
+    muse_code: currentAccountKey("muse_code"),
+  };
+  // The operator switches accounts while the old sessions are still running.
+  setAccountIdentityForTests({
+    claude_code: "new-operator@example.com",
+    codex_local: "new-operator@example.com",
+    cursor_local: "new-operator@example.com",
+    muse_code: "new-operator@example.com",
+  });
+  try {
+    assert.equal(
+      recordUsageCapFromEvents(parseNdjson(claudeFixture), "claude_code", nowMs, {
+        observedAccountKey: old.claude_code,
+      }),
+      null
+    );
+    assert.equal(readRuntimeCapRow("claude_code"), null);
+
+    const codexEvents = [{ type: "turn.failed", error: { message: "usage limit reached, try later" } }];
+    assert.equal(
+      recordUsageCapFromEvents(codexEvents, "codex_local", nowMs, {
+        observedAccountKey: old.codex_local,
+      }),
+      null
+    );
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+
+    const cursorRaw =
+      '{"type":"result","is_error":true,"result":"failed"}\n--- stderr ---\nError: usage limit reached for this account\n';
+    const logPath = path.join(process.env.AGENT_DEALER_HOME!, "round7-stale-cursor.ndjson");
+    fs.writeFileSync(logPath, cursorRaw);
+    assert.equal(
+      recordUsageCapFromLog(logPath, "cursor_local", nowMs, { observedAccountKey: old.cursor_local }),
+      null
+    );
+    assert.equal(readRuntimeCapRow("cursor_local"), null);
+
+    assert.equal(
+      recordMuseUsageCap({ kind: "usage_cap", message: "usage limit reached" }, nowMs, {
+        observedAccountKey: old.muse_code,
+      }),
+      null
+    );
+    assert.equal(readRuntimeCapRow("muse_code"), null);
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
+// NOT-733 round 7: a late old-account completion must not overwrite a
+// current-account row; a matching snapshot persists under the snapshot key;
+// unknown on either side keeps the previous behavior.
+test("stale observations never overwrite a current-account row; matching snapshots persist", async () => {
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  const { readRuntimeCapRow, runtimeCapVersion } = await import("../repository/runtime-availability.js");
+  const nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+  setAccountIdentityForTests({
+    claude_code: "new-operator@example.com",
+    codex_local: "new-operator@example.com",
+    cursor_local: null,
+    muse_code: "new-operator@example.com",
+  });
+  try {
+    assert.ok(
+      recordUsageCapFromEvents(parseNdjson(claudeFixture), "claude_code", nowMs, {
+        observedAccountKey: "new-operator@example.com",
+      })
+    );
+    assert.equal(readRuntimeCapRow("claude_code")?.accountId, "new-operator@example.com");
+    const before = readRuntimeCapRow("claude_code")!;
+    const versionBefore = runtimeCapVersion("claude_code");
+
+    // The old-account session completes after the switch: dropped, row untouched.
+    assert.equal(
+      recordUsageCapFromEvents(parseNdjson(claudeFixture), "claude_code", nowMs, {
+        observedAccountKey: "old-operator@example.com",
+      }),
+      null
+    );
+    const after = readRuntimeCapRow("claude_code")!;
+    assert.equal(after.accountId, "new-operator@example.com");
+    assert.equal(after.unavailableUntil, before.unavailableUntil);
+    assert.equal(after.observedAt, before.observedAt);
+    assert.equal(runtimeCapVersion("claude_code"), versionBefore, "stale write must not bump the row");
+
+    // Unknown snapshot (identity-less runtime at spawn) records under the current login.
+    const codexEvents = [{ type: "turn.failed", error: { message: "usage limit reached, try later" } }];
+    assert.ok(
+      recordUsageCapFromEvents(codexEvents, "codex_local", nowMs, { observedAccountKey: null })
+    );
+    assert.equal(readRuntimeCapRow("codex_local")?.accountId, "new-operator@example.com");
+
+    // Unknown current login keeps the session-start snapshot instead of dropping.
+    const cursorRaw =
+      '{"type":"result","is_error":true,"result":"failed"}\n--- stderr ---\nError: usage limit reached for this account\n';
+    const logPath = path.join(process.env.AGENT_DEALER_HOME!, "round7-unknown-cursor.ndjson");
+    fs.writeFileSync(logPath, cursorRaw);
+    assert.ok(
+      recordUsageCapFromLog(logPath, "cursor_local", nowMs, {
+        observedAccountKey: "old-operator@example.com",
+      })
+    );
+    assert.equal(readRuntimeCapRow("cursor_local")?.accountId, "old-operator@example.com");
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
 // NOT-181: Muse's cap comes from the parsed failure kind; NOT-439: a provider reset in the
 // message is preserved, otherwise the fallback cooldown applies.
 test("recordMuseUsageCap records muse_code availability only for a usage_cap failure", () => {

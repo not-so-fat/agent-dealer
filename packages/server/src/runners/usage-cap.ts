@@ -364,10 +364,47 @@ export function detectUsageCapFromLog(
   return detectUsageCapFromRawLog(fs.readFileSync(logPath, "utf8"), runtime, nowMs);
 }
 
+export interface RecordUsageCapOptions {
+  /**
+   * NOT-733 round 7: the stable account key captured when the worker session
+   * started (`currentAccountKey` adjacent to `deps.spawn`). The cap belongs
+   * to that login: when both it and the current login are known and differ,
+   * the operator switched accounts mid-session, so the old-account
+   * observation is dropped (null, nothing persisted) instead of being
+   * re-keyed onto the new login — and the new login is never deferred until
+   * the old account's reset. Unknown on either side keeps the previous
+   * behavior (the live probe is the backstop for identity-less runtimes).
+   */
+  observedAccountKey?: string | null;
+}
+
+/**
+ * NOT-733 round 7: true when the login changed between session start and
+ * result handling with both sides known. Mirrors the live probe's own
+ * keyBefore/keyAfter fence (capacity/live-probe.ts).
+ */
+function observationAccountStale(runtime: Runtime, observedAccountKey?: string | null): boolean {
+  if (observedAccountKey == null) return false;
+  const current = currentAccountKey(runtime);
+  if (current == null) return false;
+  return current !== observedAccountKey;
+}
+
 /** Persist a cap row when detected; returns the detection or null. */
-export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs = Date.now()): UsageCapDetection | null {
+export function recordUsageCapFromLog(
+  logPath: string,
+  runtime: Runtime,
+  nowMs = Date.now(),
+  opts?: RecordUsageCapOptions
+): UsageCapDetection | null {
   const cap = detectUsageCapFromLog(logPath, runtime, nowMs);
   if (!cap) return null;
+  if (observationAccountStale(runtime, opts?.observedAccountKey)) {
+    console.warn(
+      `[usage-cap] ${runtime} account changed mid-session — old-account cap observation discarded`
+    );
+    return null;
+  }
   recordRuntimeAvailability({
     runtime,
     unavailableUntil: cap.unavailableUntil,
@@ -377,7 +414,10 @@ export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs =
     limitType: cap.limitType,
     // NOT-733: bind the observation to whoever is logged in now, so an
     // account switch invalidates it instead of inheriting the wait.
-    accountId: currentAccountKey(runtime),
+    // Round 7: prefer the explicit session-start snapshot when the caller
+    // carried one (it equals the current login unless a switch happened,
+    // which returns above).
+    accountId: opts?.observedAccountKey ?? currentAccountKey(runtime),
     providerMessage: cap.providerMessage,
   });
   return cap;
@@ -387,13 +427,20 @@ export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs =
 export function recordUsageCapFromEvents(
   events: StreamEvent[],
   runtime: Runtime,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts?: RecordUsageCapOptions
 ): UsageCapDetection | null {
   const cap =
     runtime === "codex_local"
       ? codexCapFromEvents(events, runtime, nowMs)
       : extractUsageCapFromEvents(events, runtime, nowMs);
   if (!cap) return null;
+  if (observationAccountStale(runtime, opts?.observedAccountKey)) {
+    console.warn(
+      `[usage-cap] ${runtime} account changed mid-session — old-account cap observation discarded`
+    );
+    return null;
+  }
   recordRuntimeAvailability({
     runtime,
     unavailableUntil: cap.unavailableUntil,
@@ -401,7 +448,7 @@ export function recordUsageCapFromEvents(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
-    accountId: currentAccountKey(runtime),
+    accountId: opts?.observedAccountKey ?? currentAccountKey(runtime),
     providerMessage: cap.providerMessage,
   });
   return cap;
@@ -415,9 +462,16 @@ export function recordUsageCapFromEvents(
  */
 export function recordMuseUsageCap(
   failure: { kind: string; message: string } | null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts?: RecordUsageCapOptions
 ): UsageCapDetection | null {
   if (failure?.kind !== "usage_cap") return null;
+  if (observationAccountStale("muse_code", opts?.observedAccountKey)) {
+    console.warn(
+      "[usage-cap] muse_code account changed mid-session — old-account cap observation discarded"
+    );
+    return null;
+  }
   const until = resolveUnavailableUntil({ text: failure.message }, nowMs);
   const display = capDisplayMessage(failure.message, until.providerResetAt);
   const cap: UsageCapDetection = {
@@ -434,7 +488,7 @@ export function recordMuseUsageCap(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
-    accountId: currentAccountKey("muse_code"),
+    accountId: opts?.observedAccountKey ?? currentAccountKey("muse_code"),
     providerMessage: cap.providerMessage,
   });
   return cap;

@@ -819,6 +819,50 @@ test("session_failed: the reviewer process exits non-zero", async () => {
   assert.equal(getIssue(issueId)!.status, "needs_human");
 });
 
+test("NOT-733 round 7: an old-account cap result after a mid-session switch is dropped, not persisted", async () => {
+  const { fileURLToPath } = await import("node:url");
+  const { clearAllRuntimeAvailability, readRuntimeCapRow } = await import(
+    "../repository/runtime-availability.js"
+  );
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  clearAllRuntimeAvailability();
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+
+  const capLog = path.join(process.env.AGENT_DEALER_HOME!, `round7-reviewer-race-${issueId}.ndjson`);
+  const fixture = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../runners/fixtures/claude-rate-limit-rejected.ndjson"
+  );
+  fs.copyFileSync(fixture, capLog);
+
+  setAccountIdentityForTests({ claude_code: "old-operator@example.com" });
+  try {
+    const switchThenCapCrash: ReviewerSpawnFn = async () => {
+      // The operator switches accounts while the old session is still
+      // running; its capped result is handled only after the switch.
+      setAccountIdentityForTests({ claude_code: "new-operator@example.com" });
+      return { exitCode: 1, transcript: "boom", logPath: capLog, timedOut: false };
+    };
+    registerEffectHandler("reviewer", (ctx) =>
+      runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: switchThenCapCrash, github })
+    );
+    await pump(1);
+
+    assert.equal(
+      readRuntimeCapRow("claude_code"),
+      null,
+      "old-account cap must not persist against the new login"
+    );
+    const rev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "reviewer")!;
+    assert.equal(rev.status, "failed", "stale cap must not divert the crash path into a cap deferral");
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
+  }
+});
+
 test("session_failed: the reviewer's own wall-clock timeout is folded into session_failed (no separate timed_out kind for reviewers)", async () => {
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
