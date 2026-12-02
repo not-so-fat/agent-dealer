@@ -173,10 +173,11 @@ function remainingOf(window: { usedPercent?: number | null; usedFraction?: numbe
 }
 
 /**
- * Codex verdict from one fresh `account/rateLimits/read`. Critical 5H/1W
- * windows decide when present (they gate turns); otherwise every reported
- * window counts. Any exhausted window (remaining 0) means capped; no
- * windows at all means unknown, never available.
+ * Codex verdict from one fresh `account/rateLimits/read`. Only the critical
+ * 5H/1W pair gates turns: a verified exhausted critical window means capped;
+ * a complete pair with headroom means available; anything else — a partial
+ * pair, non-critical-only buckets, or no usable windows — is unknown, never
+ * available. Non-critical buckets never decide on their own.
  */
 export function mapCodexReadToProbe(
   read: Pick<CodexAppServerReadResult, "windows" | "unavailable">,
@@ -185,29 +186,29 @@ export function mapCodexReadToProbe(
 ): LiveProbeResult {
   const observedAt = new Date(nowMs).toISOString();
   const critical = read.windows.filter((w) => w.criticalRole === "five_hour" || w.criticalRole === "weekly");
-  const considered = critical.length > 0 ? critical : read.windows;
-  let exhausted: { bucket: string; resetAt: string | null } | null = null;
-  let usable = 0;
-  for (const w of considered) {
-    const remaining = remainingOf(w);
-    if (remaining === null) continue;
-    usable += 1;
-    if (remaining <= 0 && !exhausted) {
-      exhausted = { bucket: w.providerBucket, resetAt: w.resetAt ?? null };
-    }
-  }
+  const withRemaining = critical.map((w) => ({ window: w, remaining: remainingOf(w) }));
+  const exhausted = withRemaining.find((c) => c.remaining !== null && c.remaining <= 0);
   if (exhausted) {
-    const e = exhausted as { bucket: string; resetAt: string | null };
+    const bucket = exhausted.window.providerBucket;
+    const resetAt = exhausted.window.resetAt ?? null;
     return {
       status: "capped",
       accountId,
-      resetAt: e.resetAt,
-      providerMessage: `codex ${e.bucket} window exhausted${e.resetAt ? ` — resets ${e.resetAt}` : ""}`,
+      resetAt,
+      providerMessage: `codex ${bucket} window exhausted${resetAt ? ` — resets ${resetAt}` : ""}`,
       observedAt,
     };
   }
-  if (usable > 0) {
+  const roles = new Set(
+    withRemaining
+      .filter((c) => c.remaining !== null && c.remaining > 0)
+      .map((c) => c.window.criticalRole)
+  );
+  if (roles.has("five_hour") && roles.has("weekly")) {
     return { status: "available", accountId, resetAt: null, providerMessage: null, observedAt };
+  }
+  if (withRemaining.some((c) => c.remaining !== null && c.remaining > 0)) {
+    return unknownResult(accountId, "codex capacity reading incomplete (5H/1W pair required)", nowMs);
   }
   const reason = read.unavailable[0]?.reason ?? "missing";
   const message =

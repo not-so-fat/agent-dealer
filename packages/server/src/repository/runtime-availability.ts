@@ -111,32 +111,30 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
     });
 }
 
-/** Clear a runtime row once its unavailable_until has passed (lazy cleanup on read). */
-function clearExpired(runtime: Runtime, nowMs = Date.now()): void {
-  getDb()
-    .prepare("DELETE FROM runtime_availability WHERE runtime = ? AND unavailable_until <= ?")
-    .run(runtime, new Date(nowMs).toISOString());
-}
-
-/** The active cap row for a runtime, or null once it has expired (lazily cleared). */
+/**
+ * NOT-733 round 3: the active cap row for a runtime, or null once it has
+ * expired. Expired rows are HIDDEN here, never deleted: a plain capacity
+ * read (the UI polls GET /api/runtime-capacity every 5s) must not remove
+ * the observation out from under the live resolver, or elapsed time alone
+ * would imply capacity on the next admission/resume. Only a verified live
+ * verdict (or an account switch) clears via clearRuntimeAvailability().
+ */
 export function activeRuntimeCap(runtime: Runtime, nowMs = Date.now()): ActiveRuntimeCap | null {
-  clearExpired(runtime, nowMs);
   const row = getDb()
     .prepare("SELECT * FROM runtime_availability WHERE runtime = ?")
     .get(runtime) as RuntimeAvailabilityRow | undefined;
   if (!row) return null;
   const untilMs = Date.parse(row.unavailable_until);
   if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
-    getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
     return null;
   }
   return rowToCap(row);
 }
 
 /**
- * NOT-733: raw cap row without expiry cleanup. The live re-check needs to
+ * NOT-733: raw cap row including expired rows. The live re-check needs to
  * distinguish "no row" from "expired row" (expired re-probes; absent admits),
- * which the lazy-deleting read above cannot express.
+ * which the expiry-hiding read above cannot express.
  */
 export function readRuntimeCapRow(runtime: Runtime): ActiveRuntimeCap | null {
   const row = getDb()

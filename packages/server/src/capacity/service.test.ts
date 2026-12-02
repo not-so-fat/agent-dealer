@@ -364,7 +364,9 @@ test("NOT-440: overlay is absent at and after unavailableUntil; history is kept"
     const capRows = getDb()
       .prepare("SELECT COUNT(*) AS n FROM runtime_availability WHERE runtime = 'muse_code'")
       .get() as { n: number };
-    assert.equal(capRows.n, 0, "lazy cleanup cleared the expired cap row");
+    // NOT-733 round 3: the overlay hides, but the observation row persists
+    // for the live resolver — a capacity poll must not delete it.
+    assert.equal(capRows.n, 1, "expired cap row survives the capacity read");
     assert.deepEqual(runtimeAvailability("muse_code", atMs), { available: true });
   }
 });

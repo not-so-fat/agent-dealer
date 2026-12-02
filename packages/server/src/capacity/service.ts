@@ -11,7 +11,8 @@
 //
 // NOT-440: an active hard cap (the same `runtime_availability` row that blocks
 // admission) rides alongside the windows as `activeCap`; stored snapshots are
-// never rewritten, and the overlay disappears with the row's lazy cleanup.
+// never rewritten, and the overlay hides past unavailableUntil without
+// deleting the row (NOT-733 round 3: the live resolver still re-probes it).
 
 import type {
   CapacityCapWindowRole,

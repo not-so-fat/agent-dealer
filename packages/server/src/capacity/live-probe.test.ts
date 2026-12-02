@@ -15,6 +15,7 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-li
 
 const { migrate } = await import("../db/index.js");
 const {
+  activeRuntimeCap,
   recordRuntimeAvailability,
   readRuntimeCapRow,
   clearAllRuntimeAvailability,
@@ -180,6 +181,38 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.ok(untilMs > before && untilMs <= before + 65_000);
     // The short wait is durable and visible, not a silent in-memory hold.
     assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resolved.until);
+  });
+
+  test("round 3: a capacity-snapshot poll hides but never deletes an expired cap", async () => {
+    const { getRuntimeCapacitySnapshot } = await import("./service.js");
+    const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+    const now = Date.now();
+    recordCap("codex_local", { untilDeltaMs: -60_000 });
+    recordCapacitySnapshots("codex_local", [
+      {
+        windowKey: "five_hour",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 50,
+        observedAt: new Date(now).toISOString(),
+        source: "supported_protocol",
+      },
+    ]);
+    // The UI poll path: overlay hides, the observation row survives.
+    assert.equal(activeRuntimeCap("codex_local", now), null);
+    assert.ok(readRuntimeCapRow("codex_local"), "activeRuntimeCap must not delete the expired row");
+    const snap = getRuntimeCapacitySnapshot(now);
+    assert.equal(snap.runtimes.find((r) => r.runtime === "codex_local")?.activeCap, null);
+    assert.ok(readRuntimeCapRow("codex_local"), "getRuntimeCapacitySnapshot must not delete the expired row");
+    // And the next admission/resume still re-probes instead of admitting on elapsed time.
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "unknown", providerMessage: "timed out" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(calls, 1, "expired row re-probes after the poll — time alone never admits");
+    assert.equal(resolved.available, false);
   });
 
   test("sustained unknown past expiry never admits; re-deferral backs off bounded", async () => {
@@ -487,6 +520,71 @@ describe("live-probe mappers", { concurrency: false }, () => {
       NOW
     );
     assert.equal(out.status, "unknown");
+  });
+
+  test("codex round 3: 5H-only reading is unknown (weekly not verified)", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" })],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+    assert.match(out.providerMessage!, /incomplete/);
+  });
+
+  test("codex round 3: unparsable weekly alongside healthy 5H is unknown", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" })],
+        unavailable: [{ windowKey: "w2", providerBucket: "secondary", providerLabel: "s", reason: "unparsable" }],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("codex round 3: non-critical-only buckets are unknown even with headroom", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({ providerBucket: "extra/primary", usedPercent: 40, resetAt: RESET, criticalRole: null }),
+          codexWindow({ providerBucket: "extra/secondary", usedPercent: 12, resetAt: RESET, criticalRole: null }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("codex round 3: non-critical-only exhaustion never caps on its own", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [codexWindow({ providerBucket: "extra/primary", usedPercent: 100, resetAt: RESET, criticalRole: null })],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("codex round 3: single verified gating window exhausted still caps", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [codexWindow({ providerBucket: "primary", usedPercent: 100, resetAt: RESET, criticalRole: "five_hour" })],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "capped");
+    assert.equal(out.resetAt, RESET);
   });
 
   test("fresh pair: exhausted 5H caps, complete headroom is available, partial is unknown", () => {
