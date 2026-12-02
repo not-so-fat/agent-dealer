@@ -3,6 +3,8 @@
 // NOT-111: durable per-runtime (account-level) usage-cap state. Runners write when they
 // observe a hard cap; coordinator and queue admission read via runtimeAvailability().
 // NOT-440: the capacity read model reads the same row via activeRuntimeCap().
+// NOT-733: observations carry a sanitized account identity + provider message so a
+// live re-check can tell an account switch from a still-capped account.
 
 import type { Runtime, RuntimeAvailability } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
@@ -15,6 +17,8 @@ interface RuntimeAvailabilityRow {
   observed_at: string;
   provider_reset_at: string | null;
   limit_type: string | null;
+  account_id: string | null;
+  provider_message: string | null;
 }
 
 export interface RecordRuntimeAvailabilityInput {
@@ -26,6 +30,10 @@ export interface RecordRuntimeAvailabilityInput {
   providerResetAt?: string | null;
   /** Structured provider limit type (e.g. Claude `rateLimitType`); never parsed from prose. */
   limitType?: string | null;
+  /** NOT-733: stable account key the observation belongs to (never credentials; masked at display). */
+  accountId?: string | null;
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
+  providerMessage?: string | null;
 }
 
 export interface ActiveRuntimeCap {
@@ -33,24 +41,61 @@ export interface ActiveRuntimeCap {
   reason: string;
   providerResetAt: string | null;
   limitType: string | null;
+  /** NOT-733: stable cap-account key (null = unknown; masked at display). */
+  accountId: string | null;
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
+  providerMessage: string | null;
+  /** NOT-733: when the observation was recorded (fences in-flight probes). */
+  observedAt: string;
+}
+
+function rowToCap(row: RuntimeAvailabilityRow): ActiveRuntimeCap {
+  return {
+    unavailableUntil: row.unavailable_until,
+    reason: row.reason,
+    providerResetAt: row.provider_reset_at,
+    limitType: row.limit_type,
+    accountId: row.account_id,
+    providerMessage: row.provider_message,
+    observedAt: row.observed_at,
+  };
+}
+
+/**
+ * NOT-733: in-memory observation version per runtime. Bumped on every record
+ * and clear so an in-flight live probe can fence against a newer observation
+ * that landed mid-probe (same-millisecond `observed_at` ties can't fence).
+ */
+const runtimeCapVersions = new Map<Runtime, number>();
+
+/** NOT-733: current observation version for fencing (tests may reset via clear). */
+export function runtimeCapVersion(runtime: Runtime): number {
+  return runtimeCapVersions.get(runtime) ?? 0;
+}
+
+function bumpRuntimeCapVersion(runtime: Runtime): void {
+  runtimeCapVersions.set(runtime, runtimeCapVersion(runtime) + 1);
 }
 
 /** Upsert the latest cap observation for a runtime (one row per runtime). */
 export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput): void {
   const now = new Date().toISOString();
+  bumpRuntimeCapVersion(input.runtime);
   getDb()
     .prepare(
       `
       INSERT INTO runtime_availability
-        (runtime, unavailable_until, reason, evidence_json, observed_at, provider_reset_at, limit_type)
-      VALUES (@runtime, @unavailable_until, @reason, @evidence_json, @observed_at, @provider_reset_at, @limit_type)
+        (runtime, unavailable_until, reason, evidence_json, observed_at, provider_reset_at, limit_type, account_id, provider_message)
+      VALUES (@runtime, @unavailable_until, @reason, @evidence_json, @observed_at, @provider_reset_at, @limit_type, @account_id, @provider_message)
       ON CONFLICT(runtime) DO UPDATE SET
         unavailable_until = excluded.unavailable_until,
         reason = excluded.reason,
         evidence_json = excluded.evidence_json,
         observed_at = excluded.observed_at,
         provider_reset_at = excluded.provider_reset_at,
-        limit_type = excluded.limit_type
+        limit_type = excluded.limit_type,
+        account_id = excluded.account_id,
+        provider_message = excluded.provider_message
     `
     )
     .run({
@@ -61,34 +106,48 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
       observed_at: now,
       provider_reset_at: input.providerResetAt ?? null,
       limit_type: input.limitType ?? null,
+      account_id: input.accountId ?? null,
+      provider_message: input.providerMessage ?? null,
     });
 }
 
-/** Clear a runtime row once its unavailable_until has passed (lazy cleanup on read). */
-function clearExpired(runtime: Runtime, nowMs = Date.now()): void {
-  getDb()
-    .prepare("DELETE FROM runtime_availability WHERE runtime = ? AND unavailable_until <= ?")
-    .run(runtime, new Date(nowMs).toISOString());
-}
-
-/** The active cap row for a runtime, or null once it has expired (lazily cleared). */
+/**
+ * NOT-733 round 3: the active cap row for a runtime, or null once it has
+ * expired. Expired rows are HIDDEN here, never deleted: a plain capacity
+ * read (the UI polls GET /api/runtime-capacity every 5s) must not remove
+ * the observation out from under the live resolver, or elapsed time alone
+ * would imply capacity on the next admission/resume. Only a verified live
+ * verdict (or an account switch) clears via clearRuntimeAvailability().
+ */
 export function activeRuntimeCap(runtime: Runtime, nowMs = Date.now()): ActiveRuntimeCap | null {
-  clearExpired(runtime, nowMs);
   const row = getDb()
     .prepare("SELECT * FROM runtime_availability WHERE runtime = ?")
     .get(runtime) as RuntimeAvailabilityRow | undefined;
   if (!row) return null;
   const untilMs = Date.parse(row.unavailable_until);
   if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
-    getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
     return null;
   }
-  return {
-    unavailableUntil: row.unavailable_until,
-    reason: row.reason,
-    providerResetAt: row.provider_reset_at,
-    limitType: row.limit_type,
-  };
+  return rowToCap(row);
+}
+
+/**
+ * NOT-733: raw cap row including expired rows. The live re-check needs to
+ * distinguish "no row" from "expired row" (expired re-probes; absent admits),
+ * which the expiry-hiding read above cannot express.
+ */
+export function readRuntimeCapRow(runtime: Runtime): ActiveRuntimeCap | null {
+  const row = getDb()
+    .prepare("SELECT * FROM runtime_availability WHERE runtime = ?")
+    .get(runtime) as RuntimeAvailabilityRow | undefined;
+  if (!row) return null;
+  return rowToCap(row);
+}
+
+/** NOT-733: drop one runtime's cap row (live probe proved capacity / account changed). */
+export function clearRuntimeAvailability(runtime: Runtime): void {
+  getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
+  bumpRuntimeCapVersion(runtime);
 }
 
 /**
@@ -104,4 +163,5 @@ export function runtimeAvailability(runtime: Runtime, nowMs = Date.now()): Runti
 /** Test helper — wipe all cap rows. */
 export function clearAllRuntimeAvailability(): void {
   getDb().exec("DELETE FROM runtime_availability");
+  runtimeCapVersions.clear();
 }

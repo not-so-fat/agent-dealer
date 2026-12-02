@@ -1,5 +1,5 @@
 // packages/server/src/coordinator/recovery.test.ts
-import { test, before, beforeEach } from "node:test";
+import { test, before, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -27,11 +27,29 @@ const {
   refreshHeartbeat} = await import("../repository/work-items.js");
 const { startWorkflow } = await import("./commands.js");
 const { recoverCoordinator } = await import("./recovery.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
 
 const FUTURE = () => Date.now() + 3_600_000; // a clock well past any test lease
 
 before(() => migrate());
-beforeEach(() => getDb().exec("DELETE FROM work_items"));
+beforeEach(() => {
+  getDb().exec("DELETE FROM work_items");
+  // NOT-733: stored caps are re-checked live — default to unknown (honor the row).
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+});
+afterEach(() => {
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 
 function newIssue(maxReviewRounds = 3, maxInfraAttempts = 3): string {
   return createIssue({
@@ -340,4 +358,52 @@ test("NOT-333: recovery re-enqueues exactly once for an issue stranded in review
     listWorkItemsForIssue(strandedId).filter((i) => i.kind === "reviewer" && i.status === "pending").length,
     1
   );
+});
+
+test("NOT-733: an expired lease on a runtime with live capacity reclaims instead of deferring for cap", async () => {
+  const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
+    "../repository/runtime-availability.js"
+  );
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  clearAllRuntimeAvailability();
+  setAccountIdentityForTests({ claude_code: "o***@example.com" });
+  // Override the file-default unknown stub: the probe sees live capacity.
+  setLiveProbeForTests(async () => ({
+    status: "available",
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: null,
+    observedAt: new Date().toISOString(),
+  }));
+  try {
+    const issueId = newIssue();
+    startWorkflow(issueId);
+    const devItem = listWorkItemsForIssue(issueId)[0];
+
+    const claimed = claimWorkItem("crashed", { leaseMs: 1 })!;
+    const session = createWorkerSession({
+      issueId,
+      role: "developer",
+      round: 1,
+      agentId: BUILTIN_AGENT_CLAUDE_ID,
+      runtime: "claude_code"});
+    startSession(session.id);
+    assert.equal(bindWorkItemSession(devItem.id, session.id, claimed.leaseToken!), true);
+
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: new Date(Date.now() + 3_600_000).toISOString(),
+      reason: "claude_code usage capped — stale",
+      accountId: "o***@example.com"});
+
+    const res = await recoverCoordinator({ now: FUTURE() });
+    assert.deepEqual(res.deferredForCap, [], "live capacity must not re-defer the crashed lease");
+    assert.deepEqual(res.reclaimed, [devItem.id]);
+    assert.equal(getWorkItem(devItem.id)!.status, "pending");
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllRuntimeAvailability();
+  }
 });

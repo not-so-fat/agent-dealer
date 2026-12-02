@@ -21,6 +21,7 @@ import type {
   LinearIntakeConfigView,
   LinearIntakeMetadata,
   QueueMoveTarget,
+  RecheckCapacityResult,
   ReportFilterState,
   RuntimeCapacityResponse,
   SourceAttachmentRecord,
@@ -149,6 +150,12 @@ export async function updateAgent(id: string, body: UpdateAgentInput): Promise<A
 export async function deleteAgent(id: string): Promise<void> {
   const res = await fetch(`${API}/api/agents/${id}`, { method: "DELETE" });
   if (!res.ok) throw new Error(await res.text());
+}
+
+export async function recheckAgentCapacity(id: string): Promise<RecheckCapacityResult> {
+  const res = await fetch(`${API}/api/agents/${id}/recheck-capacity`, { method: "POST" });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return res.json();
 }
 
 export async function fetchRuntimeModels(

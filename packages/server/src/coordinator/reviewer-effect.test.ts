@@ -41,6 +41,21 @@ const { claimReviewPublication, recordReviewPublishFailed } = await import("../r
 const { startWorkflow } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
@@ -53,8 +68,15 @@ type GithubFn = typeof realGithubAdapter;
 before(() => migrate());
 // review_publications rows FK-reference work_items — deleted first, or the delete below
 // (needed between tests since each makes its own issue/work items) fails the constraint.
-beforeEach(() => getDb().exec("DELETE FROM review_publications; DELETE FROM work_items;"));
-after(() => resetEffectHandlers());
+beforeEach(() => {
+  getDb().exec("DELETE FROM review_publications; DELETE FROM work_items;");
+  stubUnknownLiveProbe();
+});
+after(() => {
+  resetEffectHandlers();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 
 let repo: string;
 let remote: string;
@@ -795,6 +817,50 @@ test("session_failed: the reviewer process exits non-zero", async () => {
   await pump(1);
 
   assert.equal(getIssue(issueId)!.status, "needs_human");
+});
+
+test("NOT-733 round 7: an old-account cap result after a mid-session switch is dropped, not persisted", async () => {
+  const { fileURLToPath } = await import("node:url");
+  const { clearAllRuntimeAvailability, readRuntimeCapRow } = await import(
+    "../repository/runtime-availability.js"
+  );
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  clearAllRuntimeAvailability();
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+
+  const capLog = path.join(process.env.AGENT_DEALER_HOME!, `round7-reviewer-race-${issueId}.ndjson`);
+  const fixture = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../runners/fixtures/claude-rate-limit-rejected.ndjson"
+  );
+  fs.copyFileSync(fixture, capLog);
+
+  setAccountIdentityForTests({ claude_code: "old-operator@example.com" });
+  try {
+    const switchThenCapCrash: ReviewerSpawnFn = async () => {
+      // The operator switches accounts while the old session is still
+      // running; its capped result is handled only after the switch.
+      setAccountIdentityForTests({ claude_code: "new-operator@example.com" });
+      return { exitCode: 1, transcript: "boom", logPath: capLog, timedOut: false };
+    };
+    registerEffectHandler("reviewer", (ctx) =>
+      runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: switchThenCapCrash, github })
+    );
+    await pump(1);
+
+    assert.equal(
+      readRuntimeCapRow("claude_code"),
+      null,
+      "old-account cap must not persist against the new login"
+    );
+    const rev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "reviewer")!;
+    assert.equal(rev.status, "failed", "stale cap must not divert the crash path into a cap deferral");
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
+  }
 });
 
 test("session_failed: the reviewer's own wall-clock timeout is folded into session_failed (no separate timed_out kind for reviewers)", async () => {

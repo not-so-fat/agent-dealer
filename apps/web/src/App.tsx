@@ -216,7 +216,14 @@ export default function App() {
             <Route
               path="/agents"
               element={
-                <AgentsPage agents={agents} agentDeckOnline={agentDeckOnline} onRefresh={refreshAgents} />
+                <AgentsPage
+                  agents={agents}
+                  agentDeckOnline={agentDeckOnline}
+                  onRefresh={refreshAgents}
+                  onAgentUpdated={(updated) =>
+                    setAgents((prev) => prev.map((a) => (a.id === updated.id ? updated : a)))
+                  }
+                />
               }
             />
             <Route path="/reports/execution" element={<ExecutionReportPage />} />

@@ -37,6 +37,21 @@ const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import("
 const { startWorkflow, resolveHumanActionAndAdvance } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 const { runDeveloperEffect, extractPrDescription } = await import("./developer-effect.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
 const { realGithubAdapter, ChecksUnreadableError } = await import("../adapters/github.js");
@@ -47,8 +62,15 @@ type GithubFn = typeof realGithubAdapter;
 before(() => migrate());
 // NOT-220's test runs reviewer effects, which record review_publications rows keyed
 // by work item — they must go before work_items or the FK blocks every later test.
-beforeEach(() => getDb().exec("DELETE FROM review_publications; DELETE FROM work_items"));
-after(() => resetEffectHandlers());
+beforeEach(() => {
+  getDb().exec("DELETE FROM review_publications; DELETE FROM work_items");
+  stubUnknownLiveProbe();
+});
+after(() => {
+  resetEffectHandlers();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 
 let repo: string;
 let remote: string;
@@ -2427,6 +2449,59 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   assert.match(prompts[1]!, /do not re-implement from scratch/i);
   assert.equal(git(repo, "rev-parse", branch), tipAfterFirst, "resume must not mint a parallel tip");
   clearAllRuntimeAvailability();
+});
+
+test("NOT-733 round 7: an old-account cap result after a mid-session switch is dropped — no row, prompt retry", async () => {
+  const { fileURLToPath } = await import("node:url");
+  const { clearAllRuntimeAvailability, readRuntimeCapRow } = await import(
+    "../repository/runtime-availability.js"
+  );
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  clearAllRuntimeAvailability();
+  setAccountIdentityForTests({ claude_code: "old-operator@example.com" });
+
+  try {
+    const issueId = await makeIssue();
+    const capLog = path.join(process.env.AGENT_DEALER_HOME!, `round7-race-${issueId}.ndjson`);
+    const fixture = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../runners/fixtures/claude-rate-limit-rejected.ndjson"
+    );
+    fs.copyFileSync(fixture, capLog);
+
+    let call = 0;
+    const switchThenCapCrash: SpawnFn = async () => {
+      call++;
+      if (call === 1) {
+        // The operator switches accounts while the old session is still
+        // running; its capped result is handled only after the switch.
+        setAccountIdentityForTests({ claude_code: "new-operator@example.com" });
+        return { exitCode: 1, transcript: "boom", logPath: capLog, timedOut: false };
+      }
+      return { exitCode: 0, transcript: "continue", logPath: "/dev/null", timedOut: false };
+    };
+
+    registerEffectHandler("developer", (ctx) =>
+      runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: switchThenCapCrash, github: fakeGithub() })
+    );
+    startWorkflow(issueId);
+    await pump(1);
+
+    assert.equal(
+      readRuntimeCapRow("claude_code"),
+      null,
+      "old-account cap must not persist against the new login"
+    );
+
+    // No cap deferral: the retry requeues promptly into the live capacity
+    // gate instead of waiting out the old account's reset (a parked cap
+    // would need the manual available_at reset the NOT-117 test performs).
+    await pump(1);
+    assert.equal(call, 2, "session must retry promptly instead of waiting out the old account reset");
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
+  }
 });
 
 function writeVerificationLog(opts: { command: string; output: string; isError?: boolean }): string {

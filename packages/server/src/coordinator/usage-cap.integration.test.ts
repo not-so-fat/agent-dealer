@@ -32,6 +32,9 @@ const { startWorkflow } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
 const { recordUsageCapFromLog } = await import("../runners/usage-cap.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
 
 before(() => migrate());
 beforeEach(() => {
@@ -48,8 +51,21 @@ beforeEach(() => {
     DELETE FROM issues;
     DELETE FROM runtime_availability;
   `);
+  // NOT-733: stored caps are re-checked live — default to unknown (honor the row).
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
 });
-after(() => resetEffectHandlers());
+after(() => {
+  resetEffectHandlers();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 
 async function pump(max = 10): Promise<void> {
   for (let i = 0; i < max; i++) {

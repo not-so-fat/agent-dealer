@@ -48,6 +48,21 @@ const { runtimeAvailability } = await import("../repository/runtime-availability
 const { startWorkflow } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
@@ -71,8 +86,13 @@ beforeEach(() => {
   process.env.MUSE_SENTINEL = "must-not-reach-child";
   process.env.CODEX_HOME = path.join(HOME_SCRATCH, "codex-home-sentinel");
   process.env.DEALER_MUSE_SENTINEL = "must-not-reach-child";
+  stubUnknownLiveProbe();
 });
-afterEach(() => restoreEnv());
+afterEach(() => {
+  restoreEnv();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 after(() => {
   resetEffectHandlers();
   delete process.env.DEVELOPER_TIMEOUT_MS;

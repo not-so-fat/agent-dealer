@@ -61,6 +61,16 @@ export const AgentHealthIssue = z.object({
     "github_unreachable",
   ]),
   message: z.string(),
+  /**
+   * NOT-733: sanitized account identity the `usage_capped` observation belongs
+   * to (masked email or truncated opaque id; never credentials). Null/omitted
+   * renders as "unknown". Only set on `usage_capped` issues.
+   */
+  capAccount: z.string().nullable().optional(),
+  /** NOT-733: when the `usage_capped` observation was recorded (ISO-8601). */
+  capObservedAt: z.string().optional(),
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
+  providerMessage: z.string().nullable().optional(),
 });
 export type AgentHealthIssue = z.infer<typeof AgentHealthIssue>;
 
@@ -147,6 +157,25 @@ export const AgentsSnapshot = z.object({
   issueCount: z.number(),
 });
 export type AgentsSnapshot = z.infer<typeof AgentsSnapshot>;
+
+/** NOT-733: live capacity probe verdict — never guesses from auth or cache. */
+export const LiveCapacityProbeStatus = z.enum(["available", "capped", "unknown"]);
+export type LiveCapacityProbeStatus = z.infer<typeof LiveCapacityProbeStatus>;
+
+/** NOT-733: `POST /api/agents/:id/recheck-capacity` response. */
+export const RecheckCapacityResult = z.object({
+  agent: AgentWithHealth,
+  probe: z.object({
+    status: LiveCapacityProbeStatus,
+    /** Masked display label the probe ran under (null = unknown). */
+    accountId: z.string().nullable(),
+    observedAt: z.string(),
+    /** Fresh provider reset when the probe established one. */
+    resetAt: z.string().nullable(),
+    providerMessage: z.string().nullable(),
+  }),
+});
+export type RecheckCapacityResult = z.infer<typeof RecheckCapacityResult>;
 
 // The effective execution defaults for a profile.
 //

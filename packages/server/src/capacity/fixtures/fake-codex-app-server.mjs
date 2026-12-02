@@ -5,7 +5,7 @@
 // mode), so adapter tests never touch a live provider.
 //
 // Env:
-//   FAKE_CODEX_MODE: ok | mirror | auth-error | malformed | hang | exit-nonzero | crash | no-method
+//   FAKE_CODEX_MODE: ok | mirror | exhausted | auth-error | malformed | hang | exit-nonzero | crash | no-method
 //   FAKE_CODEX_RECORD: path of a file to append one JSON line per received message
 //   FAKE_CODEX_NOW_MS: fixed clock for deterministic resetsAt (default Date.now())
 //
@@ -82,6 +82,23 @@ function mirrorPayload() {
           windowDurationMins: 10080,
           resetsAt: epochSec(2 * 24 * 3600_000),
         },
+      },
+    },
+  };
+}
+
+function exhaustedPayload() {
+  return {
+    rateLimits: {
+      primary: {
+        usedPercent: 100,
+        windowDurationMins: 300,
+        resetsAt: epochSec(2 * 3600_000),
+      },
+      secondary: {
+        usedPercent: 12.5,
+        windowDurationMins: 10080,
+        resetsAt: epochSec(3 * 24 * 3600_000),
       },
     },
   };
@@ -192,7 +209,12 @@ function handleRequest(msg) {
       method: "account/rateLimits/updated",
       params: { rateLimits: { primary: { usedPercent: 41, windowDurationMins: 300, resetsAt: epochSec(2 * 3600_000) } } },
     });
-    send({ jsonrpc: "2.0", id: msg.id, result: mode === "mirror" ? mirrorPayload() : okPayload() });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result:
+        mode === "mirror" ? mirrorPayload() : mode === "exhausted" ? exhaustedPayload() : okPayload(),
+    });
     return;
   }
   send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "method not found" } });

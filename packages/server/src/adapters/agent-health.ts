@@ -27,7 +27,7 @@ import {
   type AgentDeckMcpRegistration,
   type DeckAccessResult,
 } from "./agent-deck.js";
-import { runtimeAvailability } from "../repository/runtime-availability.js";
+import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import {
   museCapabilityCheckInFlight,
   museCapabilityIssues,
@@ -43,14 +43,23 @@ const RUNTIME_LABEL: Record<Runtime, string> = {
   muse_code: "Muse Code",
 };
 
-function capHealthIssues(runtime: Runtime): AgentHealthIssue[] {
-  const avail = runtimeAvailability(runtime);
+/**
+ * NOT-733: the stored cap re-checked live before it is reported. An account
+ * switch clears immediately; live capacity clears on probe; unknown honors
+ * the stored row. The issue carries the cap account (or unknown),
+ * observedAt, and provider message for the Agents surface + re-check button.
+ */
+async function capHealthIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
+  const avail = await resolveRuntimeAvailability(runtime);
   if (avail.available) return [];
-  const until = new Date(avail.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const until = new Date(avail.until!).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return [
     {
       code: "usage_capped",
       message: `${RUNTIME_LABEL[runtime]} capped until ${until}`,
+      capAccount: avail.accountId,
+      capObservedAt: avail.observedAt,
+      providerMessage: avail.providerMessage,
     },
   ];
 }
@@ -197,7 +206,16 @@ function runCommand(
  * which resets it for tests).
  */
 export function invalidateMuseHealthCache(): void {
-  runtimeIssueCache.delete("muse_code");
+  invalidateRuntimeHealthCache("muse_code");
+}
+
+/**
+ * NOT-733: drop one runtime's cached issues — the forced capacity re-check
+ * calls this so the fresh verdict is seen on the next health read instead of
+ * after the 60s TTL.
+ */
+export function invalidateRuntimeHealthCache(runtime: Runtime): void {
+  runtimeIssueCache.delete(runtime);
 }
 
 /** Exported for tests — clears the shared github + runtime health caches and soft-fail streak. */
@@ -585,7 +603,7 @@ async function githubIssues(): Promise<AgentHealthIssue[]> {
 }
 
 async function runtimeIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
-  const capIssues = capHealthIssues(runtime);
+  const capIssues = await capHealthIssues(runtime);
   const cached = runtimeIssueCache.get(runtime);
   const ttl = cached?.softProbeFailure ? SOFT_PROBE_CACHE_MS : RUNTIME_CACHE_MS;
   if (cached && Date.now() - cached.at < ttl) {

@@ -6,7 +6,7 @@ import AgentConfigFields, {
   permissionOverride,
   type AgentConfigValue,
 } from "../AgentConfigFields";
-import { createAgent, deleteAgent, updateAgent } from "../api";
+import { createAgent, deleteAgent, recheckAgentCapacity, updateAgent } from "../api";
 import { runtimeLabel } from "../lib/display";
 import { agentPhaseBudgetFromJson, budgetFormEmpty, phaseBudgetFromForm } from "../lib/budgetForm";
 import Badge from "../components/ui/Badge";
@@ -19,6 +19,8 @@ type Props = {
   agents: AgentWithHealth[];
   agentDeckOnline: boolean;
   onRefresh: () => void;
+  /** NOT-733: apply the re-checked row immediately (the full refresh follows). */
+  onAgentUpdated?: (agent: AgentWithHealth) => void;
 };
 
 const emptyConfig = (): AgentConfigValue => ({
@@ -31,7 +33,24 @@ const emptyConfig = (): AgentConfigValue => ({
   allowWorktreeWrite: true,
 });
 
-export default function AgentsPage({ agents, agentDeckOnline, onRefresh }: Props) {
+/**
+ * NOT-733 round 4: the re-check note for one probe verdict. Unknown keeps the
+ * stored wait only when the refreshed row still carries a cap — a healthy
+ * agent (or an old-account cap just invalidated) has no wait to keep, and
+ * must not claim one was kept.
+ */
+export function recheckNoteFor(
+  status: "available" | "capped" | "unknown",
+  stillCapped: boolean
+): string {
+  if (status === "available") return "Capacity available — cap cleared.";
+  if (status === "capped") return "Still capped — updated from the provider.";
+  return stillCapped
+    ? "Capacity unknown — kept the stored wait."
+    : "Capacity unknown — no stored wait.";
+}
+
+export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgentUpdated }: Props) {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
   const [config, setConfig] = useState<AgentConfigValue>(emptyConfig());
@@ -39,6 +58,8 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh }: Props
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editConfig, setEditConfig] = useState<AgentConfigValue>(emptyConfig());
+  const [rechecking, setRechecking] = useState<Record<string, boolean>>({});
+  const [recheckNote, setRecheckNote] = useState<Record<string, string>>({});
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -124,6 +145,29 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh }: Props
       alert(String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // NOT-733: force a fresh live probe for one agent's runtime (account switch,
+  // early reset) and refresh the row from the result.
+  const recheck = async (agent: AgentWithHealth) => {
+    setRechecking((m) => ({ ...m, [agent.id]: true }));
+    setRecheckNote((m) => ({ ...m, [agent.id]: "" }));
+    try {
+      const result = await recheckAgentCapacity(agent.id);
+      onAgentUpdated?.(result.agent);
+      onRefresh();
+      setRecheckNote((m) => ({
+        ...m,
+        [agent.id]: recheckNoteFor(
+          result.probe.status,
+          result.agent.issues.some((i) => i.code === "usage_capped")
+        ),
+      }));
+    } catch (err) {
+      setRecheckNote((m) => ({ ...m, [agent.id]: `Re-check failed: ${String(err)}` }));
+    } finally {
+      setRechecking((m) => ({ ...m, [agent.id]: false }));
     }
   };
 
@@ -229,6 +273,35 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh }: Props
                       <li key={i}>· {issue.message}</li>
                     ))}
                   </ul>
+                )}
+                {agent.issues
+                  .filter((issue) => issue.code === "usage_capped")
+                  .map((issue, i) => (
+                    <div key={`cap-${i}`} className="text-sm text-white/60 space-y-1.5 pt-1">
+                      <p>
+                        Cap account: {issue.capAccount ?? "unknown"}
+                        {issue.capObservedAt && (
+                          <> · Observed: {new Date(issue.capObservedAt).toLocaleString()}</>
+                        )}
+                      </p>
+                      {issue.providerMessage && <p className="text-white/50">{issue.providerMessage}</p>}
+                    </div>
+                  ))}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={busy || rechecking[agent.id]}
+                    onClick={() => recheck(agent)}
+                    aria-label={`Re-check capacity for ${agent.name}`}
+                    className="btn-ghost text-sm px-3 py-1.5"
+                  >
+                    {rechecking[agent.id] ? "Re-checking…" : "Re-check capacity"}
+                  </button>
+                </div>
+                {recheckNote[agent.id] && (
+                  <p role="status" className="text-sm text-white/70">
+                    {recheckNote[agent.id]}
+                  </p>
                 )}
               </div>
             </div>

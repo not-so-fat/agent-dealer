@@ -27,7 +27,7 @@ const { listWorkerSessionsForIssue, createWorkerSession, startSession, getWorker
 const { listWorkItemsForIssue, claimWorkItem, getWorkItem, bindWorkItemSession } = await import(
   "../repository/work-items.js"
 );
-const { startWorkflow, applyCompletion, resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+const { startWorkflow, applyCompletion, resolveHumanActionAndAdvanceAsync, capWaitForIssue } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator, activeAttemptCount, startCoordinatorLoop, stopCoordinatorLoop } =
   await import("./worker-loop.js");
@@ -36,6 +36,25 @@ const { ReviewerResult } = await import("./reviewer-result.js");
 const { setMergePrForTests, clearFinalizeInflightForTests } = await import("./auto-merge.js");
 const { stubManagedCloneForTests } = await import("../adapters/managed-repo.js");
 const { setAdmissionHealthCheckerForTests } = await import("./admission.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
+  "../repository/runtime-availability.js"
+);
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 
 before(() => migrate());
 // claimWorkItem / recovery scan the whole table (one loop in production); start each
@@ -46,10 +65,13 @@ beforeEach(() => {
   setMergePrForTests(async () => ({ ok: true }));
   stubManagedCloneForTests("acme/app");
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  stubUnknownLiveProbe();
 });
 afterEach(() => {
   resetEffectHandlers();
   setAdmissionHealthCheckerForTests(null);
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
 });
 
 function newIssue(maxReviewRounds = 3): string {
@@ -443,5 +465,128 @@ test("NOT-156: reviewer unhealthy at review start parks with reviewer wait reaso
   } finally {
     if (prevBackoff === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
     else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBackoff;
+  }
+});
+
+function not733Probe(status: "available" | "capped" | "unknown") {
+  return async () => ({
+    status,
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: null,
+    observedAt: new Date().toISOString(),
+  });
+}
+
+test("NOT-733: pre-spawn gate probes — available proceeds despite a stored cap", async () => {
+  setAccountIdentityForTests({ claude_code: "o***@example.com" });
+  setLiveProbeForTests(not733Probe("available"));
+  try {
+    const issueId = newIssue();
+    let spawns = 0;
+    registerEffectHandler("developer", async () => {
+      spawns += 1;
+      return cleanHandoff();
+    });
+    registerEffectHandler("reviewer", async () => approvedVerdict);
+    startWorkflow(issueId);
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "claude_code usage capped — stale",
+      accountId: "o***@example.com",
+    });
+    await pump();
+    assert.equal(spawns, 1, "live capacity proceeds past the stale row");
+    assert.equal(listWorkItemsForIssue(issueId)[0]!.status, "done");
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
+  }
+});
+
+test("NOT-733: a resumed cap-wait re-defers on unknown and proceeds on available", async () => {
+  setAccountIdentityForTests({ claude_code: "o***@example.com" });
+  try {
+    const issueId = newIssue();
+    let spawns = 0;
+    registerEffectHandler("developer", async () => {
+      spawns += 1;
+      return cleanHandoff();
+    });
+    registerEffectHandler("reviewer", async () => approvedVerdict);
+    startWorkflow(issueId);
+    // The runner observed a cap and the completion deferred the item (capWait).
+    const until = new Date(Date.now() + 300_000).toISOString();
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: until,
+      reason: "claude_code usage capped — five_hour limit rejected",
+      accountId: "o***@example.com",
+    });
+    const claimed = claimWorkItem("seed", { leaseMs: 60_000 })!;
+    await applyCompletion(claimed.id, claimed.leaseToken!, {
+      kind: "usage_capped",
+      until,
+      reason: "claude_code usage capped — five_hour limit rejected",
+    });
+    assert.ok(capWaitForIssue(issueId), "the completion parks the issue in capWait");
+
+    // Resume comes back claimable (reset passed / operator resumed).
+    const makeClaimable = () =>
+      getDb().prepare("UPDATE work_items SET available_at = ? WHERE issue_id = ?").run(
+        new Date(Date.now() - 1000).toISOString(),
+        issueId
+      );
+
+    // Unknown probe: the resumed run returns to capWait, spending nothing.
+    makeClaimable();
+    await pump();
+    assert.equal(spawns, 0);
+    assert.ok(capWaitForIssue(issueId), "unknown keeps the resumed run waiting");
+    assert.equal(getWorkItem(listWorkItemsForIssue(issueId)[0]!.id)!.attemptCount, 0);
+
+    // Available probe: the same resumed run proceeds without a restart.
+    setLiveProbeForTests(not733Probe("available"));
+    resetLiveProbeStateForTests();
+    makeClaimable();
+    await pump();
+    assert.equal(spawns, 1);
+    assert.equal(listWorkItemsForIssue(issueId)[0]!.status, "done");
+    assert.equal(capWaitForIssue(issueId), null);
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
+  }
+});
+
+test("NOT-733: account switch lets a leased item proceed past the old cap", async () => {
+  setAccountIdentityForTests({ claude_code: "n***@new.example" });
+  let calls = 0;
+  setLiveProbeForTests(async () => {
+    calls += 1;
+    return not733Probe("capped")();
+  });
+  try {
+    const issueId = newIssue();
+    let spawns = 0;
+    registerEffectHandler("developer", async () => {
+      spawns += 1;
+      return cleanHandoff();
+    });
+    registerEffectHandler("reviewer", async () => approvedVerdict);
+    startWorkflow(issueId);
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "claude_code usage capped — old account",
+      accountId: "o***@old.example",
+    });
+    await pump();
+    assert.equal(spawns, 1);
+    assert.equal(calls, 0, "invalidation needs no probe");
+  } finally {
+    setAccountIdentityForTests(null);
+    clearAllRuntimeAvailability();
   }
 });

@@ -30,7 +30,7 @@ import { getIssue, incrementIssueInfraAttempts, listIssues, transitionIssue } fr
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
-import { runtimeAvailability } from "../repository/runtime-availability.js";
+import { resolveRuntimeAvailability, type ResolvedAvailability } from "../capacity/live-probe.js";
 import {
   deferWorkItem,
   enqueueWorkItem,
@@ -289,20 +289,35 @@ function reclaimPayloadJson(item: WorkItem, reason: string, republish: Publishab
 }
 
 /**
+ * NOT-733: resolve the crashed lease's runtime against live capacity. Runs
+ * outside the reclaim transaction (probes are async subprocess/network reads
+ * that must never hold a DB transaction open).
+ */
+async function capVerdictForRecovery(item: WorkItem): Promise<ResolvedAvailability | null> {
+  const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
+  if (!session?.runtime) return null;
+  return resolveRuntimeAvailability(session.runtime);
+}
+
+/**
  * A crashed-worker lease belongs to a runtime known usage-capped (its own runner observed
  * the cap and wrote runtime_availability, but the coordinator crashed before applying the
  * usage_capped completion) — defer it like a live deferral instead of spending an
  * attempt/infra retry on it.
  */
-function deferExpiredLeaseForCap(item: WorkItem, token: string, nowIso: string): boolean {
+function deferExpiredLeaseForCap(
+  item: WorkItem,
+  token: string,
+  nowIso: string,
+  avail: ResolvedAvailability | null
+): boolean {
   const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
   if (!session?.runtime) return false;
-  const avail = runtimeAvailability(session.runtime);
-  if (avail.available) return false;
+  if (!avail || avail.available) return false;
 
   const deferred = deferWorkItem(item.id, token, {
-    availableAt: avail.until,
-    error: { kind: "usage_capped", until: avail.until, reason: avail.reason },
+    availableAt: avail.until!,
+    error: { kind: "usage_capped", until: avail.until!, reason: avail.reason! },
     revertAttemptCount: true,
     onlyIfExpiredBefore: nowIso,
   });
@@ -328,12 +343,12 @@ function deferExpiredLeaseForCap(item: WorkItem, token: string, nowIso: string):
           sessionId: deferred.workerSessionId ?? "",
           worktreePath: session.worktreePath,
         }),
-        reason: avail.reason,
-        until: avail.until,
+        reason: avail.reason!,
+        until: avail.until!,
         outcome: "usage_capped",
       },
     });
-    const untilLabel = new Date(avail.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const untilLabel = new Date(avail.until!).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     transitionIssue(issue.id, issue.status, {
       currentOwner: role,
       currentIntent: `${role === "developer" ? "Developer" : "Reviewer"} deferred — ${avail.reason} (until ${untilLabel})`,
@@ -529,10 +544,14 @@ export async function recoverCoordinator(opts?: {
     // what the successor will publish.
     const republish = await republishTargetFor(item);
     const reason = reclaimReason(item, republish);
+    // NOT-733: live capacity verdict before the CAS — a crashed lease on a
+    // runtime with fresh capacity (or a switched account) reclaims instead of
+    // re-deferring on the stale row.
+    const capVerdict = await capVerdictForRecovery(item);
 
     try {
       const kind = getDb().transaction((): "reclaimed" | "republished" | "dead" | "lost" | "deferred" => {
-        if (deferExpiredLeaseForCap(item, token, nowIso)) return "deferred";
+        if (deferExpiredLeaseForCap(item, token, nowIso, capVerdict)) return "deferred";
 
         // NOT-128: which budget bounds this loop. A presumed-dead reclaim is an infra
         // failure — the same bucket routing.ts puts an observed `session_failed` in — so it

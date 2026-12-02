@@ -435,6 +435,13 @@ export function migrate(): void {
   if (!runtimeAvailCols.some((c) => c.name === "limit_type")) {
     db.exec("ALTER TABLE runtime_availability ADD COLUMN limit_type TEXT");
   }
+  // NOT-733 round 4: sanitized cap account + allowlisted message for re-checks.
+  if (!runtimeAvailCols.some((c) => c.name === "account_id")) {
+    db.exec("ALTER TABLE runtime_availability ADD COLUMN account_id TEXT");
+  }
+  if (!runtimeAvailCols.some((c) => c.name === "provider_message")) {
+    db.exec("ALTER TABLE runtime_availability ADD COLUMN provider_message TEXT");
+  }
 
   // NOT-245: normalized capacity snapshots for databases created before
   // schema.sql declared the table (same upgrade-path pattern as queue_entries).

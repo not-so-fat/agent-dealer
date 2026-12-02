@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import type { Runtime } from "@agent-dealer/shared";
+import { currentAccountKey } from "../capacity/account-identity.js";
 import { usageCapFallbackCooldownMs } from "../coordinator/usage-cap-config.js";
 import { recordRuntimeAvailability } from "../repository/runtime-availability.js";
 import { parseCodexJsonl } from "./codex-jsonl.js";
@@ -22,6 +23,62 @@ export interface UsageCapDetection {
   providerResetAt: string | null;
   /** Structured provider limit type (NOT-440), e.g. Claude `rateLimitType`; null when unreported. */
   limitType: string | null;
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
+  providerMessage: string | null;
+}
+
+/**
+ * NOT-733 round 4: strict allowlist for the cap display surface.
+ *
+ * `providerMessage` and the Codex/Muse reason detail are derived ONLY from a
+ * recognized cap category plus a separately parsed provider reset. Raw
+ * provider response / stderr surrounding text is never surfaced: stderr
+ * carrying an Authorization header before `quota exceeded` must not persist
+ * any credential in `provider_message` or `reason`.
+ */
+const CAP_DISPLAY_CATEGORIES: Array<{ re: RegExp; label: string }> = [
+  { re: /billing_error|billing error/i, label: "billing error" },
+  { re: /subscription\s*limit/i, label: "subscription limit reached" },
+  { re: /quota\s*exceeded/i, label: "quota exceeded" },
+  { re: /rate[\s_-]*limit(?:ed)?/i, label: "rate limit exceeded" },
+  { re: /usage[\s_-]*limit/i, label: "usage limit reached" },
+  // Muse classifiers match bare `quota` / `429` (muse-code-jsonl.ts,
+  // muse-serve-session.ts) — map them to the same canonical labels.
+  { re: /\bquota\b/i, label: "quota exceeded" },
+  { re: /\b429\b/, label: "rate limit exceeded" },
+];
+
+/** Canonical cap category for already-classified cap text; never raw input. */
+export function capCategoryLabel(text: string): string {
+  for (const { re, label } of CAP_DISPLAY_CATEGORIES) {
+    if (re.test(text)) return label;
+  }
+  return "usage limit reached";
+}
+
+/** Allowlisted display message: category plus a separately parsed reset. */
+export function capDisplayMessage(text: string, resetAt: string | null): string {
+  const label = capCategoryLabel(text);
+  return resetAt ? `${label} — resets ${resetAt}` : label;
+}
+
+/**
+ * Structured limit types (Claude `rateLimitType`) are single fields, not
+ * prose, but can still contain an opaque credential. Only known quota
+ * identifiers pass through. Other values fall back to the plan label.
+ */
+const CAP_LIMIT_TYPES = new Set([
+  "five_hour",
+  "seven_day",
+  "weekly",
+  "seven_day_sonnet",
+  "seven_day_opus",
+  "overage",
+]);
+
+export function safeLimitType(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  return CAP_LIMIT_TYPES.has(raw) ? raw : null;
 }
 
 /** Structured / result-error prose — no bare "limit reached" (NOT-117). */
@@ -115,13 +172,15 @@ function signalFromRateLimitInfo(
     },
     nowMs
   );
-  const rawLimitType = info.rateLimitType ?? info.rate_limit_type;
-  const limitType = typeof rawLimitType === "string" && rawLimitType ? rawLimitType : null;
+  const limitType = safeLimitType(info.rateLimitType ?? info.rate_limit_type);
+  const detail = `${limitType ?? "plan"} limit rejected`;
+  const display = until.providerResetAt ? `${detail} — resets ${until.providerResetAt}` : detail;
   return {
     ...until,
-    reason: capReason(runtime, `${limitType ?? "plan"} limit rejected`),
+    reason: capReason(runtime, display),
     evidence: { ...evidence, rate_limit_info: info },
     limitType,
+    providerMessage: display,
   };
 }
 
@@ -134,10 +193,11 @@ function signalFromApiRetry(e: StreamEvent, runtime: Runtime, nowMs: number): Us
   if (err !== "billing_error") return null;
   return {
     unavailableUntil: fallbackUntil(nowMs),
-    reason: capReason(runtime, err.replace("_", " ")),
+    reason: capReason(runtime, "billing error"),
     evidence: { event: e },
     providerResetAt: null,
     limitType: null,
+    providerMessage: "billing error",
   };
 }
 
@@ -145,11 +205,13 @@ function signalFromResultError(e: StreamEvent, runtime: Runtime, nowMs: number):
   if (e.type !== "result" || !e.is_error) return null;
   const text = typeof e.result === "string" ? e.result : "";
   if (!CAP_ERROR_RE.test(text)) return null;
+  const until = resolveUnavailableUntil({ text }, nowMs);
   return {
-    ...resolveUnavailableUntil({ text }, nowMs),
+    ...until,
     limitType: null,
     reason: capReason(runtime, "session ended with cap error"),
     evidence: { result: text.slice(0, 500) },
+    providerMessage: capDisplayMessage(text, until.providerResetAt),
   };
 }
 
@@ -188,20 +250,26 @@ function codexCapFromEvents(events: StreamEvent[], runtime: Runtime, nowMs: numb
         msg = String((err as { message?: unknown }).message ?? "");
       }
       if (CAP_ERROR_RE.test(msg)) {
+        const until = resolveUnavailableUntil({ text: msg }, nowMs);
+        const display = capDisplayMessage(msg, until.providerResetAt);
         return {
-          ...resolveUnavailableUntil({ text: msg }, nowMs),
+          ...until,
           limitType: null,
-          reason: capReason(runtime, msg.slice(0, 120) || "turn failed"),
+          reason: capReason(runtime, display),
           evidence: { turn_failed: err },
+          providerMessage: display,
         };
       }
     }
     if (e.type === "error" && typeof e.message === "string" && CAP_ERROR_RE.test(e.message)) {
+      const until = resolveUnavailableUntil({ text: e.message }, nowMs);
+      const display = capDisplayMessage(e.message, until.providerResetAt);
       return {
-        ...resolveUnavailableUntil({ text: e.message }, nowMs),
+        ...until,
         limitType: null,
-        reason: capReason(runtime, e.message.slice(0, 120)),
+        reason: capReason(runtime, display),
         evidence: { error: e.message },
+        providerMessage: display,
       };
     }
   }
@@ -274,11 +342,13 @@ export function detectUsageCapFromRawLog(raw: string, runtime: Runtime, nowMs = 
     if (sessionEndedSuccessfully(events, runtime)) return null;
     const haystack = textFallbackHaystack(raw, events);
     if (CAP_FALLBACK_RE.test(haystack)) {
+      const until = resolveUnavailableUntil({ text: haystack }, nowMs);
       return {
-        ...resolveUnavailableUntil({ text: haystack }, nowMs),
+        ...until,
         limitType: null,
         reason: capReason(runtime, "stderr/log matched usage-cap pattern"),
         evidence: { matched: haystack.slice(0, 300) },
+        providerMessage: capDisplayMessage(haystack, until.providerResetAt),
       };
     }
   }
@@ -294,10 +364,47 @@ export function detectUsageCapFromLog(
   return detectUsageCapFromRawLog(fs.readFileSync(logPath, "utf8"), runtime, nowMs);
 }
 
+export interface RecordUsageCapOptions {
+  /**
+   * NOT-733 round 7: the stable account key captured when the worker session
+   * started (`currentAccountKey` adjacent to `deps.spawn`). The cap belongs
+   * to that login: when both it and the current login are known and differ,
+   * the operator switched accounts mid-session, so the old-account
+   * observation is dropped (null, nothing persisted) instead of being
+   * re-keyed onto the new login — and the new login is never deferred until
+   * the old account's reset. Unknown on either side keeps the previous
+   * behavior (the live probe is the backstop for identity-less runtimes).
+   */
+  observedAccountKey?: string | null;
+}
+
+/**
+ * NOT-733 round 7: true when the login changed between session start and
+ * result handling with both sides known. Mirrors the live probe's own
+ * keyBefore/keyAfter fence (capacity/live-probe.ts).
+ */
+function observationAccountStale(runtime: Runtime, observedAccountKey?: string | null): boolean {
+  if (observedAccountKey == null) return false;
+  const current = currentAccountKey(runtime);
+  if (current == null) return false;
+  return current !== observedAccountKey;
+}
+
 /** Persist a cap row when detected; returns the detection or null. */
-export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs = Date.now()): UsageCapDetection | null {
+export function recordUsageCapFromLog(
+  logPath: string,
+  runtime: Runtime,
+  nowMs = Date.now(),
+  opts?: RecordUsageCapOptions
+): UsageCapDetection | null {
   const cap = detectUsageCapFromLog(logPath, runtime, nowMs);
   if (!cap) return null;
+  if (observationAccountStale(runtime, opts?.observedAccountKey)) {
+    console.warn(
+      `[usage-cap] ${runtime} account changed mid-session — old-account cap observation discarded`
+    );
+    return null;
+  }
   recordRuntimeAvailability({
     runtime,
     unavailableUntil: cap.unavailableUntil,
@@ -305,6 +412,13 @@ export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs =
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
+    // NOT-733: bind the observation to whoever is logged in now, so an
+    // account switch invalidates it instead of inheriting the wait.
+    // Round 7: prefer the explicit session-start snapshot when the caller
+    // carried one (it equals the current login unless a switch happened,
+    // which returns above).
+    accountId: opts?.observedAccountKey ?? currentAccountKey(runtime),
+    providerMessage: cap.providerMessage,
   });
   return cap;
 }
@@ -313,13 +427,20 @@ export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs =
 export function recordUsageCapFromEvents(
   events: StreamEvent[],
   runtime: Runtime,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts?: RecordUsageCapOptions
 ): UsageCapDetection | null {
   const cap =
     runtime === "codex_local"
       ? codexCapFromEvents(events, runtime, nowMs)
       : extractUsageCapFromEvents(events, runtime, nowMs);
   if (!cap) return null;
+  if (observationAccountStale(runtime, opts?.observedAccountKey)) {
+    console.warn(
+      `[usage-cap] ${runtime} account changed mid-session — old-account cap observation discarded`
+    );
+    return null;
+  }
   recordRuntimeAvailability({
     runtime,
     unavailableUntil: cap.unavailableUntil,
@@ -327,6 +448,8 @@ export function recordUsageCapFromEvents(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
+    accountId: opts?.observedAccountKey ?? currentAccountKey(runtime),
+    providerMessage: cap.providerMessage,
   });
   return cap;
 }
@@ -339,14 +462,24 @@ export function recordUsageCapFromEvents(
  */
 export function recordMuseUsageCap(
   failure: { kind: string; message: string } | null,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  opts?: RecordUsageCapOptions
 ): UsageCapDetection | null {
   if (failure?.kind !== "usage_cap") return null;
+  if (observationAccountStale("muse_code", opts?.observedAccountKey)) {
+    console.warn(
+      "[usage-cap] muse_code account changed mid-session — old-account cap observation discarded"
+    );
+    return null;
+  }
+  const until = resolveUnavailableUntil({ text: failure.message }, nowMs);
+  const display = capDisplayMessage(failure.message, until.providerResetAt);
   const cap: UsageCapDetection = {
-    ...resolveUnavailableUntil({ text: failure.message }, nowMs),
+    ...until,
     limitType: null,
-    reason: capReason("muse_code", failure.message.slice(0, 120) || "usage cap"),
+    reason: capReason("muse_code", display),
     evidence: { muse_failure: failure },
+    providerMessage: display,
   };
   recordRuntimeAvailability({
     runtime: "muse_code",
@@ -355,6 +488,8 @@ export function recordMuseUsageCap(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
+    accountId: opts?.observedAccountKey ?? currentAccountKey("muse_code"),
+    providerMessage: cap.providerMessage,
   });
   return cap;
 }

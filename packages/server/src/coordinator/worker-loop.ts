@@ -43,7 +43,7 @@ import { recoverCoordinator } from "./recovery.js";
 import { observeClockJump } from "./clock-jump.js";
 import { admitNext, checkRoleAgentHealthy } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
-import { runtimeAvailability } from "../repository/runtime-availability.js";
+import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
 import {
   deferLeasedWorkItemForUsageCap,
@@ -220,12 +220,14 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
 
   const runtime = snapshot?.runtime ?? null;
   if (runtime) {
-    const avail = runtimeAvailability(runtime);
+    // NOT-733: re-check live capacity before re-deferring on a stored cap —
+    // a resumed run after an account switch must not return straight to capWait.
+    const avail = await resolveRuntimeAvailability(runtime);
     if (!avail.available) {
       const cap: UsageCappedOutcome = {
         kind: "usage_capped",
-        until: avail.until,
-        reason: avail.reason,
+        until: avail.until!,
+        reason: avail.reason!,
       };
       const deferResult = deferLeasedWorkItemForUsageCap(claimed, leaseToken, cap, issue, instance);
       if (deferResult.deferred) return;
