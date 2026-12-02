@@ -189,13 +189,13 @@ export function mapCodexReadToProbe(
   const withRemaining = critical.map((w) => ({ window: w, remaining: remainingOf(w) }));
   const exhausted = withRemaining.find((c) => c.remaining !== null && c.remaining <= 0);
   if (exhausted) {
-    const bucket = exhausted.window.providerBucket;
+    const windowLabel = exhausted.window.criticalRole === "weekly" ? "weekly" : "5-hour";
     const resetAt = exhausted.window.resetAt ?? null;
     return {
       status: "capped",
       accountId,
       resetAt,
-      providerMessage: `codex ${bucket} window exhausted${resetAt ? ` — resets ${resetAt}` : ""}`,
+      providerMessage: `codex ${windowLabel} window exhausted${resetAt ? ` — resets ${resetAt}` : ""}`,
       observedAt,
     };
   }

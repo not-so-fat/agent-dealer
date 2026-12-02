@@ -64,17 +64,21 @@ export function capDisplayMessage(text: string, resetAt: string | null): string 
 
 /**
  * Structured limit types (Claude `rateLimitType`) are single fields, not
- * prose — but they are still provider-supplied, so only a tight charset
- * passes through to `limit_type` / display. Anything else reads as `plan`
- * and persists as null.
+ * prose, but can still contain an opaque credential. Only known quota
+ * identifiers pass through. Other values fall back to the plan label.
  */
-const SAFE_LIMIT_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CAP_LIMIT_TYPES = new Set([
+  "five_hour",
+  "seven_day",
+  "weekly",
+  "seven_day_sonnet",
+  "seven_day_opus",
+  "overage",
+]);
 
 export function safeLimitType(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const clean = raw.replace(/[\x00-\x1f\x7f]/g, "").trim();
-  if (!clean || !SAFE_LIMIT_TYPE_RE.test(clean)) return null;
-  return clean;
+  return CAP_LIMIT_TYPES.has(raw) ? raw : null;
 }
 
 /** Structured / result-error prose — no bare "limit reached" (NOT-117). */

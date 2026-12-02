@@ -486,19 +486,17 @@ test("NOT-733 round 4: Muse failure with secrets still preserves the parsed rese
 
 test("NOT-733 round 4: a secret-shaped structured limit type never reaches the display surface", () => {
   const nowMs = Date.parse("2026-01-01T00:00:00.000Z");
-  const raw = JSON.stringify({
-    type: "rate_limit_event",
-    rate_limit_info: {
-      status: "rejected",
-      resetsAt: 1784283600,
-      rateLimitType: `Bearer ${ROUND4_SECRET_BEFORE}`,
-    },
-  });
-  const cap = detectUsageCapFromNdjson(raw, "claude_code", nowMs);
-  assert.ok(cap);
-  assert.equal(cap!.limitType, null);
-  assert.match(cap!.providerMessage ?? "", /^plan limit rejected/);
-  assertRound4Clean(cap!);
+  for (const rateLimitType of [`Bearer ${ROUND4_SECRET_BEFORE}`, ROUND4_SECRET_BEFORE]) {
+    const raw = JSON.stringify({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1784283600, rateLimitType },
+    });
+    const cap = detectUsageCapFromNdjson(raw, "claude_code", nowMs);
+    assert.ok(cap);
+    assert.equal(cap.limitType, null);
+    assert.match(cap.providerMessage ?? "", /^plan limit rejected/);
+    assertRound4Clean(cap);
+  }
 
   const sane = detectUsageCapFromNdjson(
     JSON.stringify({

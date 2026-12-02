@@ -465,11 +465,12 @@ describe("live-probe mappers", { concurrency: false }, () => {
     } as never;
   }
 
-  test("codex: exhausted critical window caps with its reset", () => {
+  test("codex: exhausted critical window caps with its reset and no raw bucket identifier", () => {
+    const opaqueBucket = "synthetic-secret-bucket";
     const out = mapCodexReadToProbe(
       {
         windows: [
-          codexWindow({ providerBucket: "primary", usedPercent: 100, resetAt: RESET, criticalRole: "five_hour" }),
+          codexWindow({ providerBucket: opaqueBucket, usedPercent: 100, resetAt: RESET, criticalRole: "five_hour" }),
           codexWindow({ providerBucket: "secondary", usedPercent: 12, resetAt: RESET, criticalRole: "weekly" }),
         ],
         unavailable: [],
@@ -479,7 +480,8 @@ describe("live-probe mappers", { concurrency: false }, () => {
     );
     assert.equal(out.status, "capped");
     assert.equal(out.resetAt, RESET);
-    assert.match(out.providerMessage!, /primary/);
+    assert.equal(out.providerMessage, `codex 5-hour window exhausted — resets ${RESET}`);
+    assert.ok(!out.providerMessage!.includes(opaqueBucket));
   });
 
   test("codex: headroom on every critical window is available", () => {
