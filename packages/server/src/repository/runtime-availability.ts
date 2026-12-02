@@ -61,9 +61,26 @@ function rowToCap(row: RuntimeAvailabilityRow): ActiveRuntimeCap {
   };
 }
 
+/**
+ * NOT-733: in-memory observation version per runtime. Bumped on every record
+ * and clear so an in-flight live probe can fence against a newer observation
+ * that landed mid-probe (same-millisecond `observed_at` ties can't fence).
+ */
+const runtimeCapVersions = new Map<Runtime, number>();
+
+/** NOT-733: current observation version for fencing (tests may reset via clear). */
+export function runtimeCapVersion(runtime: Runtime): number {
+  return runtimeCapVersions.get(runtime) ?? 0;
+}
+
+function bumpRuntimeCapVersion(runtime: Runtime): void {
+  runtimeCapVersions.set(runtime, runtimeCapVersion(runtime) + 1);
+}
+
 /** Upsert the latest cap observation for a runtime (one row per runtime). */
 export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput): void {
   const now = new Date().toISOString();
+  bumpRuntimeCapVersion(input.runtime);
   getDb()
     .prepare(
       `
@@ -132,6 +149,7 @@ export function readRuntimeCapRow(runtime: Runtime): ActiveRuntimeCap | null {
 /** NOT-733: drop one runtime's cap row (live probe proved capacity / account changed). */
 export function clearRuntimeAvailability(runtime: Runtime): void {
   getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
+  bumpRuntimeCapVersion(runtime);
 }
 
 /**
@@ -147,4 +165,5 @@ export function runtimeAvailability(runtime: Runtime, nowMs = Date.now()): Runti
 /** Test helper — wipe all cap rows. */
 export function clearAllRuntimeAvailability(): void {
   getDb().exec("DELETE FROM runtime_availability");
+  runtimeCapVersions.clear();
 }

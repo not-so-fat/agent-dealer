@@ -1,0 +1,590 @@
+// packages/server/src/capacity/live-probe.test.ts
+//
+// NOT-733: a stored cap is re-checked live before it is honored. Tri-state
+// probes (available/capped/unknown) with account-switch invalidation,
+// throttle + single-flight coalescing, mid-probe fencing, and a
+// grace-bounded unknown-past-expiry path.
+import { describe, test, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { Runtime } from "@agent-dealer/shared";
+
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-liveprobe-"));
+
+const { migrate } = await import("../db/index.js");
+const {
+  recordRuntimeAvailability,
+  readRuntimeCapRow,
+  clearAllRuntimeAvailability,
+} = await import("../repository/runtime-availability.js");
+const { clearAllCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+const { setAccountIdentityForTests } = await import("./account-identity.js");
+const {
+  resolveRuntimeAvailability,
+  probeRuntimeCapacity,
+  setLiveProbeForTests,
+  resetLiveProbeStateForTests,
+  mapCodexReadToProbe,
+  mapFreshPairToProbe,
+  mapClaudeProbeToProbe,
+  mapCursorBillingToProbe,
+  mapMuseReadToProbe,
+  probeCodexLiveCapacity,
+  probeClaudeLiveCapacity,
+  probeCursorLiveCapacity,
+  probeMuseLiveCapacity,
+} = await import("./live-probe.js");
+import type { LiveProbeResult } from "./live-probe.js";
+
+migrate();
+
+const FAKE_CODEX = new URL("./fixtures/fake-codex-app-server.mjs", import.meta.url).pathname;
+const FAKE_MUSE = new URL("./fixtures/fake-muse-serve.mjs", import.meta.url).pathname;
+
+const ENV_KEYS = [
+  "AGENT_DEALER_LIVE_PROBE_INTERVAL_MS",
+  "AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS",
+  "AGENT_DEALER_LIVE_PROBE_UNKNOWN_GRACE",
+  "AGENT_DEALER_LIVE_PROBE_CAPPED_FALLBACK_MS",
+  "AGENT_DEALER_CURSOR_INDIVIDUAL_CAPACITY",
+  "AGENT_DEALER_CLAUDE_CACHE_FILE",
+  "META_API_KEY",
+] as const;
+const savedEnv = new Map<string, string | undefined>();
+
+function stubProbe(result: Partial<LiveProbeResult> & { status: LiveProbeResult["status"] }) {
+  return () => ({
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: null,
+    observedAt: new Date().toISOString(),
+    ...result,
+  });
+}
+
+function recordCap(
+  runtime: Runtime,
+  opts: { untilDeltaMs?: number; accountId?: string | null; reason?: string } = {}
+): void {
+  recordRuntimeAvailability({
+    runtime,
+    unavailableUntil: new Date(Date.now() + (opts.untilDeltaMs ?? 30 * 60_000)).toISOString(),
+    reason: opts.reason ?? `${runtime} usage capped — synthetic cap`,
+    accountId: opts.accountId === undefined ? "o***@example.com" : opts.accountId,
+  });
+}
+
+beforeEach(async () => {
+  for (const k of ENV_KEYS) savedEnv.set(k, process.env[k]);
+  clearAllRuntimeAvailability();
+  clearAllCapacitySnapshots();
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(null);
+  setAccountIdentityForTests(null);
+  // The /usage probe re-reads the cache file — never the ambient login.
+  process.env.AGENT_DEALER_CLAUDE_CACHE_FILE = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), "dealer-liveprobe-claude-")),
+    "absent.json"
+  );
+  const { resetMuseCapacityHostForTests } = await import("./muse-host.js");
+  await resetMuseCapacityHostForTests();
+});
+
+afterEach(async () => {
+  for (const k of ENV_KEYS) {
+    const v = savedEnv.get(k);
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  savedEnv.clear();
+  setLiveProbeForTests(null);
+  setAccountIdentityForTests(null);
+  resetLiveProbeStateForTests();
+  const { resetMuseCapacityHostForTests } = await import("./muse-host.js");
+  await resetMuseCapacityHostForTests();
+});
+
+describe("live-probe resolve", { concurrency: false }, () => {
+  test("no stored cap admits without probing", async () => {
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "capped" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, false);
+    assert.equal(calls, 0);
+  });
+
+  test("stored cap + available probe clears the row and admits", async () => {
+    recordCap("codex_local");
+    setLiveProbeForTests(stubProbe({ status: "available" }));
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("stored cap + capped probe updates the row with the fresh reset", async () => {
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000 });
+    const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+    setLiveProbeForTests(
+      stubProbe({ status: "capped", resetAt, providerMessage: "primary window exhausted" })
+    );
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.until, resetAt);
+    assert.match(resolved.reason!, /primary window exhausted/);
+    assert.equal(resolved.providerMessage, "primary window exhausted");
+    assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resetAt);
+  });
+
+  test("stored cap + unknown probe honors the stored cap (never implies capacity)", async () => {
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000, reason: "codex_local usage capped — stay" });
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "timed out" }));
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.reason, "codex_local usage capped — stay");
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "unknown");
+  });
+
+  test("expired cap + available probe clears and admits (timed recheck)", async () => {
+    recordCap("codex_local", { untilDeltaMs: -60_000 });
+    setLiveProbeForTests(stubProbe({ status: "available" }));
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("expired cap + unknown probe re-defers short instead of admitting", async () => {
+    process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS = "60_000";
+    recordCap("codex_local", { untilDeltaMs: -60_000 });
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "timed out" }));
+    const before = Date.now();
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.match(resolved.reason!, /re-checking shortly/);
+    const untilMs = Date.parse(resolved.until!);
+    assert.ok(untilMs > before && untilMs <= before + 65_000);
+    // The short wait is durable and visible, not a silent in-memory hold.
+    assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resolved.until);
+  });
+
+  test("sustained unknown past expiry admits after the grace bound", async () => {
+    process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_GRACE = "2";
+    process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS = "1000";
+    recordCap("cursor_local", { untilDeltaMs: -60_000 });
+    setLiveProbeForTests(stubProbe({ status: "unknown" }));
+    // Each short re-check expires before the next resolve, so every resolve
+    // re-probes (expiry bypasses the throttle) and casts a grace vote.
+    const t0 = Date.now();
+    assert.equal((await resolveRuntimeAvailability("cursor_local", { nowMs: t0 })).available, false);
+    assert.equal((await resolveRuntimeAvailability("cursor_local", { nowMs: t0 + 1500 })).available, false);
+    const third = await resolveRuntimeAvailability("cursor_local", { nowMs: t0 + 3000 });
+    assert.equal(third.available, true);
+    assert.match(third.providerMessage!, /sustained re-checks/);
+    assert.equal(readRuntimeCapRow("cursor_local"), null);
+  });
+
+  test("account change invalidates the old cap without probing", async () => {
+    recordCap("codex_local", { accountId: "o***@old.example" });
+    setAccountIdentityForTests({ codex_local: "n***@new.example" });
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "capped" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(calls, 0);
+    assert.match(resolved.providerMessage!, /account changed/);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("unknown identity never invalidates — the probe decides", async () => {
+    // Stored cap with no account: a current identity must not clear it.
+    recordCap("claude_code", { accountId: null });
+    setAccountIdentityForTests({ claude_code: "c***@example.com" });
+    setLiveProbeForTests(stubProbe({ status: "capped", resetAt: new Date(Date.now() + 3600_000).toISOString() }));
+    assert.equal((await resolveRuntimeAvailability("claude_code")).available, false);
+    // Current identity unknown: probe-available still clears.
+    resetLiveProbeStateForTests();
+    setAccountIdentityForTests({ claude_code: null });
+    setLiveProbeForTests(stubProbe({ status: "available", accountId: null }));
+    assert.equal((await resolveRuntimeAvailability("claude_code")).available, true);
+  });
+
+  test("non-forced probes throttle; forced re-checks always probe", async () => {
+    recordCap("codex_local");
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "unknown" })();
+    });
+    const first = await resolveRuntimeAvailability("codex_local");
+    assert.equal(first.probed, true);
+    const second = await resolveRuntimeAvailability("codex_local");
+    assert.equal(second.probed, false);
+    assert.equal(calls, 1);
+    const forced = await resolveRuntimeAvailability("codex_local", { force: true });
+    assert.equal(forced.probed, true);
+    assert.equal(calls, 2);
+  });
+
+  test("overlapping probes coalesce onto one flight", async () => {
+    let calls = 0;
+    let release!: (v: LiveProbeResult) => void;
+    const gate = new Promise<LiveProbeResult>((resolve) => {
+      release = resolve;
+    });
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return gate;
+    });
+    const a = probeRuntimeCapacity("muse_code");
+    const b = probeRuntimeCapacity("muse_code");
+    release(stubProbe({ status: "available" })());
+    const [ra, rb] = await Promise.all([a, b]);
+    assert.equal(calls, 1);
+    assert.deepEqual(ra, rb);
+  });
+
+  test("a newer cap recorded mid-probe discards the stale available verdict", async () => {
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000, reason: "codex_local usage capped — old" });
+    setLiveProbeForTests(() => {
+      recordCap("codex_local", { untilDeltaMs: 60 * 60_000, reason: "codex_local usage capped — new" });
+      return stubProbe({ status: "available" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.match(resolved.reason!, /new/);
+  });
+
+  test("an account change mid-probe discards the stale capped verdict", async () => {
+    recordCap("codex_local", { accountId: "o***@old.example" });
+    setAccountIdentityForTests({ codex_local: "o***@old.example" });
+    setLiveProbeForTests(() => {
+      setAccountIdentityForTests({ codex_local: "n***@new.example" });
+      return stubProbe({ status: "capped", resetAt: new Date(Date.now() + 3600_000).toISOString() })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("account invalidation applies consistently to every runtime", async () => {
+    const runtimes: Runtime[] = ["codex_local", "claude_code", "cursor_local", "muse_code"];
+    for (const runtime of runtimes) {
+      recordCap(runtime, { accountId: "o***@old.example" });
+    }
+    setAccountIdentityForTests({
+      codex_local: "n***@new.example",
+      claude_code: "n***@new.example",
+      cursor_local: "n***@new.example",
+      muse_code: "n***@new.example",
+    });
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "capped" })();
+    });
+    for (const runtime of runtimes) {
+      const resolved = await resolveRuntimeAvailability(runtime);
+      assert.equal(resolved.available, true, `${runtime} invalidates on account change`);
+      assert.equal(readRuntimeCapRow(runtime), null, `${runtime} row cleared`);
+    }
+    assert.equal(calls, 0);
+  });
+});
+
+describe("live-probe mappers", { concurrency: false }, () => {
+  const NOW = Date.now();
+  const RESET = new Date(NOW + 3600_000).toISOString();
+
+  function codexWindow(over: Record<string, unknown>) {
+    return {
+      windowKey: "w",
+      providerBucket: "primary",
+      providerLabel: "primary",
+      source: "supported_protocol",
+      ...over,
+    } as never;
+  }
+
+  test("codex: exhausted critical window caps with its reset", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({ providerBucket: "primary", usedPercent: 100, resetAt: RESET, criticalRole: "five_hour" }),
+          codexWindow({ providerBucket: "secondary", usedPercent: 12, resetAt: RESET, criticalRole: "weekly" }),
+        ],
+        unavailable: [],
+      },
+      "o***@example.com",
+      NOW
+    );
+    assert.equal(out.status, "capped");
+    assert.equal(out.resetAt, RESET);
+    assert.match(out.providerMessage!, /primary/);
+  });
+
+  test("codex: headroom on every critical window is available", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" }),
+          codexWindow({ providerBucket: "secondary", usedFraction: 0.125, resetAt: RESET, criticalRole: "weekly" }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "available");
+  });
+
+  test("codex: exhausted non-critical bucket does not cap a healthy critical pair", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({ providerBucket: "primary", usedPercent: 40, criticalRole: "five_hour" }),
+          codexWindow({ providerBucket: "secondary", usedPercent: 12, criticalRole: "weekly" }),
+          codexWindow({ providerBucket: "extra/primary", usedPercent: 100, criticalRole: null }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "available");
+  });
+
+  test("codex: no windows is unknown, never available", () => {
+    const out = mapCodexReadToProbe(
+      { windows: [], unavailable: [{ windowKey: "s", providerBucket: "a", providerLabel: "a", reason: "missing" }] },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("fresh pair: exhausted 5H caps, complete headroom is available, partial is unknown", () => {
+    const reset = RESET;
+    const capped = mapFreshPairToProbe(
+      "claude_code",
+      [
+        { remainingPercent: 0, resetAt: reset, criticalRole: "five_hour" },
+        { remainingPercent: 80, resetAt: reset, criticalRole: "weekly" },
+      ],
+      null,
+      NOW,
+      "unknown"
+    );
+    assert.equal(capped.status, "capped");
+    assert.equal(capped.resetAt, reset);
+    const available = mapFreshPairToProbe(
+      "muse_code",
+      [
+        { remainingPercent: 40, resetAt: reset, criticalRole: "five_hour" },
+        { remainingPercent: 75, resetAt: reset, criticalRole: "weekly" },
+      ],
+      null,
+      NOW,
+      "unknown"
+    );
+    assert.equal(available.status, "available");
+    const partial = mapFreshPairToProbe(
+      "claude_code",
+      [{ remainingPercent: 40, resetAt: reset, criticalRole: "five_hour" }],
+      null,
+      NOW,
+      "partial verdict"
+    );
+    assert.equal(partial.status, "unknown");
+    assert.equal(partial.providerMessage, "partial verdict");
+  });
+
+  test("claude: failed probe maps to unknown with a static cause", () => {
+    const out = mapClaudeProbeToProbe({ ok: false, failureKind: "timeout", windowsUpdated: [] }, null, NOW);
+    assert.equal(out.status, "unknown");
+    assert.match(out.providerMessage!, /timed out/);
+  });
+
+  test("cursor billing: exhausted caps, headroom is available, failures are unknown", () => {
+    const cycleEnd = new Date(NOW + 7 * 24 * 3600_000).toISOString();
+    assert.equal(
+      mapCursorBillingToProbe({ failure: null, remainingPercent: 0, cycleEnd, unavailableReason: null }, null, NOW)
+        .status,
+      "capped"
+    );
+    assert.equal(
+      mapCursorBillingToProbe({ failure: null, remainingPercent: 55, cycleEnd, unavailableReason: null }, null, NOW)
+        .status,
+      "available"
+    );
+    assert.equal(
+      mapCursorBillingToProbe({ failure: { kind: "unavailable" }, remainingPercent: 55, cycleEnd, unavailableReason: null }, null, NOW)
+        .status,
+      "unknown"
+    );
+    assert.equal(
+      mapCursorBillingToProbe({ failure: null, remainingPercent: null, cycleEnd, unavailableReason: null }, null, NOW)
+        .status,
+      "unknown"
+    );
+  });
+
+  test("muse: unobserved host is unknown, never available", () => {
+    assert.equal(mapMuseReadToProbe({ status: "missing" }, null, NOW).status, "unknown");
+    const unsupported = mapMuseReadToProbe({ status: "failure", reason: "unsupported" }, null, NOW);
+    assert.equal(unsupported.status, "unknown");
+    assert.match(unsupported.providerMessage!, /without usage surface/);
+  });
+});
+
+describe("live-probe real probers", { concurrency: false }, () => {
+  test("codex via fake app-server: ok is available, exhausted caps, auth-error is unknown", async () => {
+    const now = Date.now();
+    const base = { command: process.execPath, args: [FAKE_CODEX], timeoutMs: 10_000, nowMs: now };
+    const ok = await probeCodexLiveCapacity({ ...base, env: { FAKE_CODEX_MODE: "ok", FAKE_CODEX_NOW_MS: String(now) } });
+    assert.equal(ok.status, "available");
+    const exhausted = await probeCodexLiveCapacity({
+      ...base,
+      env: { FAKE_CODEX_MODE: "exhausted", FAKE_CODEX_NOW_MS: String(now) },
+    });
+    assert.equal(exhausted.status, "capped");
+    assert.ok(exhausted.resetAt);
+    assert.match(exhausted.providerMessage!, /primary/);
+    const auth = await probeCodexLiveCapacity({
+      ...base,
+      env: { FAKE_CODEX_MODE: "auth-error", FAKE_CODEX_NOW_MS: String(now) },
+    });
+    assert.equal(auth.status, "unknown");
+  });
+
+  function claudeUsageNdjson(now: number, fiveHourPercent: number, weeklyPercent: number): string {
+    const reset = new Date(now + 3600_000).toISOString();
+    const lines = [
+      { type: "system", subtype: "init", apiKeySource: "none" },
+      { type: "assistant", local_command_run: { command: "usage" } },
+      {
+        type: "assistant",
+        timestamp: new Date(now).toISOString(),
+        usage_report: {
+          rate_limits: {
+            limits: [
+              { kind: "session", percent: fiveHourPercent, resets_at: reset },
+              { kind: "weekly_all", percent: weeklyPercent, resets_at: reset },
+            ],
+          },
+        },
+      },
+      { type: "result", total_cost_usd: 0 },
+    ];
+    return lines.map((l) => JSON.stringify(l)).join("\n");
+  }
+
+  test("claude via stubbed /usage runner: headroom is available, 100% caps", async () => {
+    const now = Date.now();
+    const run = (five: number, weekly: number) =>
+      probeClaudeLiveCapacity({
+        nowMs: now,
+        timeoutMs: 10_000,
+        runner: async () => ({
+          stdout: claudeUsageNdjson(now, five, weekly),
+          exitCode: 0,
+          timedOut: false,
+          spawnError: null,
+        }),
+      });
+    const { clearAllCapacitySnapshots: clearSnaps } = await import("../repository/runtime-capacity.js");
+    clearSnaps();
+    assert.equal((await run(37.5, 12)).status, "available");
+    clearSnaps();
+    const capped = await run(100, 12);
+    assert.equal(capped.status, "capped");
+    assert.match(capped.providerMessage!, /5-hour/);
+  });
+
+  test("claude via stubbed runner: timeout is unknown", async () => {
+    const out = await probeClaudeLiveCapacity({
+      timeoutMs: 10_000,
+      runner: async () => ({ stdout: "", exitCode: null, timedOut: true, spawnError: null }),
+    });
+    assert.equal(out.status, "unknown");
+    assert.match(out.providerMessage!, /timed out/);
+  });
+
+  test("cursor without the opt-in is unknown and touches nothing", async () => {
+    delete process.env.AGENT_DEALER_CURSOR_INDIVIDUAL_CAPACITY;
+    const out = await probeCursorLiveCapacity({
+      fetchImpl: async () => {
+        throw new Error("HTTP must not be attempted while disabled");
+      },
+      loadCredential: () => {
+        throw new Error("credential must not be read while disabled");
+      },
+    });
+    assert.equal(out.status, "unknown");
+    assert.match(out.providerMessage!, /not enabled/);
+  });
+
+  test("cursor via stubbed dashboard: exhausted caps, headroom is available", async () => {
+    process.env.AGENT_DEALER_CURSOR_INDIVIDUAL_CAPACITY = "experimental";
+    const { CURSOR_INDIVIDUAL_USAGE_PATHS } = await import("./cursor-individual.js");
+    const run = (totalPercentUsed: number) =>
+      probeCursorLiveCapacity({
+        timeoutMs: 10_000,
+        loadCredential: () => ({
+          status: "found",
+          source: "agent",
+          path: "/tmp/fake-auth.json",
+          format: "token",
+          authHeader: "fake-user%3A%3Afake-token",
+        }),
+        fetchImpl: async (url: string) => {
+          assert.ok(url.includes(CURSOR_INDIVIDUAL_USAGE_PATHS[0]));
+          return {
+            status: 200,
+            headers: {},
+            text: async () =>
+              JSON.stringify({
+                individualUsage: {
+                  plan: { totalPercentUsed, cycleEnd: new Date(Date.now() + 86400_000).toISOString() },
+                },
+              }),
+          };
+        },
+      });
+    const capped = await run(100);
+    assert.equal(capped.status, "capped");
+    const available = await run(42);
+    assert.equal(available.status, "available");
+  });
+
+  test("muse via fake serve host: observed pair is available, missing is unknown", async () => {
+    const { getMuseCapacityHost, resetMuseCapacityHostForTests } = await import("./muse-host.js");
+    const now = Date.now();
+    await resetMuseCapacityHostForTests();
+    getMuseCapacityHost({
+      command: process.execPath,
+      args: [FAKE_MUSE],
+      env: { ...process.env, META_API_KEY: "test-fake-key", FAKE_MSP_MODE: "full", FAKE_MSP_NOW_MS: String(now) },
+      timeoutMs: 10_000,
+    });
+    assert.equal((await probeMuseLiveCapacity({ nowMs: now })).status, "available");
+    await resetMuseCapacityHostForTests();
+    getMuseCapacityHost({
+      command: process.execPath,
+      args: [FAKE_MUSE],
+      env: { ...process.env, META_API_KEY: "test-fake-key", FAKE_MSP_MODE: "missing", FAKE_MSP_NOW_MS: String(now) },
+      timeoutMs: 10_000,
+    });
+    assert.equal((await probeMuseLiveCapacity({ nowMs: now })).status, "unknown");
+    await resetMuseCapacityHostForTests();
+  });
+});
