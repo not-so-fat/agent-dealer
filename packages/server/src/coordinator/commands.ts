@@ -2553,9 +2553,10 @@ export function resolveHumanActionAndAdvance(
   // code is on the base branch, so dependents must be released. Only a confirmed merge
   // upgrades; open / closed-unmerged / unreadable ("unknown") / no pre-read all stay
   // closed. The PR number gates the upgrade so a merged state can never apply to an
-  // issue that never had a PR, and the status-machine gate keeps it to statuses with
-  // a →done edge (close actions park at needs_human/final_review, both of which have
-  // one) so the upgrade can never throw inside the transaction.
+  // issue that never had a PR. NOT-734: every active status carries a →done edge, so
+  // the status-machine gate below always passes here — it stays as defense-in-depth
+  // so a future table edit degrades to closed-with-an-explanation instead of throwing
+  // inside the transaction.
   const prMerged =
     outcome.workflowOutcome === "closed" && opts?.externalMergeState === "merged" && issue.prNumber != null;
   const externallyMerged = prMerged && canTransitionIssue(issue.status, "done");
@@ -3146,11 +3147,14 @@ export function abortIssue(
     // NOT-196: aborting an issue whose PR already merged outside Dealer lands it as
     // done so dependents are released. Only a confirmed merge upgrades — an unreadable
     // state ("unknown") or no PR keeps today's `closed`, with the unknown case noted
-    // in the event. The PR number gates the upgrade, as in the resolve path, and the
-    // status-machine gate keeps it to statuses with a →done edge (abort, unlike the
-    // resolve path, can fire from any status — e.g. developing — where no such edge
-    // exists; there the abort stays closed but the event still names the merged PR so
-    // the operator can see why, and a follow-up could add the edge).
+    // in the event. The PR number gates the upgrade, as in the resolve path.
+    // NOT-734: abort can fire from any status (e.g. developing/reviewing mid-flight),
+    // so every active status carries a →done edge and the upgrade below always passes
+    // here — a PR merged by hand during review lands as done with outstanding work
+    // resolved exactly like any other abort (cancelled items fence the late worker
+    // result via the lease-token CAS / completed instance). The status-machine gate
+    // stays as defense-in-depth: without it a future table edit would throw inside
+    // this transaction instead of degrading to closed-with-an-explanation.
     const prMerged = opts?.externalMergeState === "merged" && issue.prNumber != null;
     const externallyMerged = prMerged && canTransitionIssue(issue.status, "done");
     const finalStatus = externallyMerged ? "done" : "closed";
