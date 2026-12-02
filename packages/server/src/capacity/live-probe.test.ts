@@ -403,6 +403,32 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.deepEqual(ra, rb);
   });
 
+  test("forced recheck after account switch does not share the old account's in-flight cap probe", async () => {
+    setAccountIdentityForTests({ codex_local: "old@example.com" });
+    recordCap("codex_local", { accountId: "old@example.com" });
+    let calls = 0;
+    let releaseOld!: (result: LiveProbeResult) => void;
+    const oldResult = new Promise<LiveProbeResult>((resolve) => {
+      releaseOld = resolve;
+    });
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return calls === 1 ? oldResult : stubProbe({ status: "available" })();
+    });
+
+    const oldProbe = probeRuntimeCapacity("codex_local");
+    setAccountIdentityForTests({ codex_local: "other@example.com" });
+    const recheck = resolveRuntimeAvailability("codex_local", { force: true });
+    releaseOld(stubProbe({ status: "capped" })());
+    const [old, fresh] = await Promise.all([oldProbe, recheck]);
+
+    assert.equal(calls, 2);
+    assert.equal(old.status, "unknown");
+    assert.equal(fresh.probe?.status, "available");
+    assert.equal(fresh.available, true);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
   test("a newer cap recorded mid-probe discards the stale available verdict", async () => {
     recordCap("codex_local", { untilDeltaMs: 30 * 60_000, reason: "codex_local usage capped — old" });
     setLiveProbeForTests(() => {

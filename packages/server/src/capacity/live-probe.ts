@@ -16,7 +16,7 @@
 //   so a timeout or transport error alone never implies capacity:
 //   unknown honors a still-valid stored cap, and re-probes (short re-defer)
 //   once the stored reset has passed.
-// - Overlapping probes coalesce (single-flight per runtime) and non-forced
+// - Overlapping probes for one runtime and account coalesce, and non-forced
 //   probes run at most once per interval; an operator/forced re-check always
 //   probes fresh.
 // - An in-flight probe is fenced against newer cap observations and account
@@ -492,6 +492,7 @@ export function setLiveProbeForTests(fn: LiveProbeFn | null): void {
 }
 
 interface RuntimeProbeState {
+  accountKey: string | null;
   inFlight: Promise<LiveProbeResult> | null;
   last: { at: number; result: LiveProbeResult } | null;
   /** Consecutive unknown verdicts applied past the stored reset (backoff streak; never admits). */
@@ -501,9 +502,10 @@ interface RuntimeProbeState {
 const probeState = new Map<Runtime, RuntimeProbeState>();
 
 function stateFor(runtime: Runtime): RuntimeProbeState {
+  const accountKey = currentAccountKey(runtime);
   let s = probeState.get(runtime);
-  if (!s) {
-    s = { inFlight: null, last: null, unknownAfterExpiry: 0 };
+  if (!s || s.accountKey !== accountKey) {
+    s = { accountKey, inFlight: null, last: null, unknownAfterExpiry: 0 };
     probeState.set(runtime, s);
   }
   return s;
@@ -528,8 +530,8 @@ async function runRealProbe(runtime: Runtime, nowMs: number, timeoutMs: number):
 }
 
 /**
- * One fresh capacity probe for a runtime. Overlapping callers share the
- * in-flight probe; the verdict is cached for the throttle window.
+ * One fresh capacity probe for the current account. Only callers for the
+ * same runtime and account share an in-flight probe or its cached verdict.
  */
 export async function probeRuntimeCapacity(
   runtime: Runtime,
@@ -540,11 +542,15 @@ export async function probeRuntimeCapacity(
   const nowMs = Date.now();
   const timeoutMs = opts?.timeoutMs ?? liveProbeTimeoutMs();
   const run = (async (): Promise<LiveProbeResult> => {
-    if (liveProbeStubForTests) return liveProbeStubForTests(runtime, { timeoutMs });
-    if (liveProbeSkippedForTests()) {
-      return unknownResult(currentAccountIdentity(runtime), "live probe skipped in tests", nowMs);
+    const result = liveProbeStubForTests
+      ? await liveProbeStubForTests(runtime, { timeoutMs })
+      : liveProbeSkippedForTests()
+        ? unknownResult(currentAccountIdentity(runtime), "live probe skipped in tests", nowMs)
+        : await runRealProbe(runtime, nowMs, timeoutMs);
+    if (stateFor(runtime) !== s) {
+      return unknownResult(currentAccountIdentity(runtime), "account changed during capacity probe", Date.now());
     }
-    return runRealProbe(runtime, nowMs, timeoutMs);
+    return result;
   })();
   s.inFlight = run;
   try {
