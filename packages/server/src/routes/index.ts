@@ -237,8 +237,8 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const resolved = await resolveRuntimeAvailability(agent.runtime, { force: true });
     invalidateRuntimeHealthCache(agent.runtime);
     const [withHealth] = await listAgentsWithHealth([agent]);
-    // No probe runs when there is no stored cap (or an account switch
-    // invalidated it) — both resolve available.
+    // A forced resolve always probes (even with no stored cap), so the
+    // probe is set — the synthesis below is a defensive fallback only.
     const probe = resolved.probe ?? {
       status: "available" as const,
       accountId: resolved.accountId,

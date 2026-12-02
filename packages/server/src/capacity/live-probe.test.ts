@@ -20,12 +20,13 @@ const {
   clearAllRuntimeAvailability,
 } = await import("../repository/runtime-availability.js");
 const { clearAllCapacitySnapshots } = await import("../repository/runtime-capacity.js");
-const { setAccountIdentityForTests } = await import("./account-identity.js");
+const { setAccountIdentityForTests, sanitizeAccountIdentity } = await import("./account-identity.js");
 const {
   resolveRuntimeAvailability,
   probeRuntimeCapacity,
   setLiveProbeForTests,
   resetLiveProbeStateForTests,
+  unknownRecheckDelayMs,
   mapCodexReadToProbe,
   mapFreshPairToProbe,
   mapClaudeProbeToProbe,
@@ -46,7 +47,7 @@ const FAKE_MUSE = new URL("./fixtures/fake-muse-serve.mjs", import.meta.url).pat
 const ENV_KEYS = [
   "AGENT_DEALER_LIVE_PROBE_INTERVAL_MS",
   "AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS",
-  "AGENT_DEALER_LIVE_PROBE_UNKNOWN_GRACE",
+  "AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MAX_MS",
   "AGENT_DEALER_LIVE_PROBE_CAPPED_FALLBACK_MS",
   "AGENT_DEALER_CURSOR_INDIVIDUAL_CAPACITY",
   "AGENT_DEALER_CLAUDE_CACHE_FILE",
@@ -181,20 +182,30 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resolved.until);
   });
 
-  test("sustained unknown past expiry admits after the grace bound", async () => {
-    process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_GRACE = "2";
+  test("sustained unknown past expiry never admits; re-deferral backs off bounded", async () => {
     process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS = "1000";
+    process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MAX_MS = "3000";
+    assert.equal(unknownRecheckDelayMs(1), 1000);
+    assert.equal(unknownRecheckDelayMs(2), 2000);
+    assert.equal(unknownRecheckDelayMs(3), 3000);
+    assert.equal(unknownRecheckDelayMs(30), 3000);
     recordCap("cursor_local", { untilDeltaMs: -60_000 });
     setLiveProbeForTests(stubProbe({ status: "unknown" }));
     // Each short re-check expires before the next resolve, so every resolve
-    // re-probes (expiry bypasses the throttle) and casts a grace vote.
-    const t0 = Date.now();
-    assert.equal((await resolveRuntimeAvailability("cursor_local", { nowMs: t0 })).available, false);
-    assert.equal((await resolveRuntimeAvailability("cursor_local", { nowMs: t0 + 1500 })).available, false);
-    const third = await resolveRuntimeAvailability("cursor_local", { nowMs: t0 + 3000 });
-    assert.equal(third.available, true);
-    assert.match(third.providerMessage!, /sustained re-checks/);
-    assert.equal(readRuntimeCapRow("cursor_local"), null);
+    // re-probes (expiry bypasses the throttle) — and every one must hold.
+    let now = Date.now();
+    const delays: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const resolved = await resolveRuntimeAvailability("cursor_local", { nowMs: now });
+      assert.equal(resolved.available, false, `unknown #${i + 1} must not admit`);
+      assert.match(resolved.reason!, /re-checking shortly/);
+      const untilMs = Date.parse(resolved.until!);
+      delays.push(untilMs - now);
+      assert.equal(readRuntimeCapRow("cursor_local")?.unavailableUntil, resolved.until);
+      now = untilMs + 1;
+    }
+    assert.deepEqual(delays, [1000, 2000, 3000, 3000, 3000, 3000, 3000, 3000]);
+    assert.ok(readRuntimeCapRow("cursor_local"), "the wait is still stored after sustained unknown");
   });
 
   test("account change invalidates the old cap without probing", async () => {
@@ -209,6 +220,105 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.equal(resolved.available, true);
     assert.equal(calls, 0);
     assert.match(resolved.providerMessage!, /account changed/);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("distinct emails sharing a masked label do not inherit each other's cap", async () => {
+    assert.equal(
+      sanitizeAccountIdentity("operator@example.com"),
+      sanitizeAccountIdentity("other@example.com"),
+      "the masked labels collide — the keys must not"
+    );
+    recordCap("codex_local", { accountId: "operator@example.com" });
+    setAccountIdentityForTests({ codex_local: "other@example.com" });
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "capped" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(calls, 0);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("forced recheck with no stored cap records a live capped verdict", async () => {
+    setAccountIdentityForTests({ codex_local: "operator@example.com" });
+    let calls = 0;
+    const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "capped", resetAt, providerMessage: "fresh cap" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local", { force: true });
+    assert.equal(calls, 1);
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "capped");
+    assert.equal(resolved.until, resetAt);
+    // The row persists the stable key; the surface shows the masked label.
+    assert.equal(readRuntimeCapRow("codex_local")?.accountId, "operator@example.com");
+    assert.equal(resolved.accountId, "o***@example.com");
+  });
+
+  test("forced recheck with no stored cap reports available without writing", async () => {
+    setAccountIdentityForTests({ codex_local: "operator@example.com" });
+    let calls = 0;
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "available", accountId: "o***@example.com" })();
+    });
+    const resolved = await resolveRuntimeAvailability("codex_local", { force: true });
+    assert.equal(calls, 1);
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "available");
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("forced recheck with no stored cap reports unknown without opening a wait", async () => {
+    setAccountIdentityForTests({ cursor_local: "operator@example.com" });
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "timed out" }));
+    const resolved = await resolveRuntimeAvailability("cursor_local", { force: true });
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "unknown");
+    assert.equal(resolved.providerMessage, "timed out");
+    assert.equal(readRuntimeCapRow("cursor_local"), null);
+  });
+
+  test("forced recheck after an account switch probes the new account", async () => {
+    recordCap("codex_local", { accountId: "operator@example.com" });
+    setAccountIdentityForTests({ codex_local: "other@example.com" });
+    // New account is capped too: the fresh verdict records a new row for it.
+    let calls = 0;
+    const resetAt = new Date(Date.now() + 3600_000).toISOString();
+    setLiveProbeForTests(() => {
+      calls += 1;
+      return stubProbe({ status: "capped", resetAt, providerMessage: "new account capped" })();
+    });
+    const capped = await resolveRuntimeAvailability("codex_local", { force: true });
+    assert.equal(calls, 1, "forced recheck probes even after invalidation");
+    assert.equal(capped.available, false);
+    assert.equal(capped.until, resetAt);
+    assert.equal(readRuntimeCapRow("codex_local")?.accountId, "other@example.com");
+    assert.equal(capped.accountId, "o***@example.com");
+    // New account has capacity: the probe clears.
+    resetLiveProbeStateForTests();
+    setLiveProbeForTests(stubProbe({ status: "available", accountId: "o***@example.com" }));
+    const cleared = await resolveRuntimeAvailability("codex_local", { force: true });
+    assert.equal(cleared.available, true);
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("forced recheck after an account switch reports unknown without a new wait", async () => {
+    recordCap("codex_local", { accountId: "operator@example.com" });
+    setAccountIdentityForTests({ codex_local: "other@example.com" });
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "timed out" }));
+    const resolved = await resolveRuntimeAvailability("codex_local", { force: true });
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "unknown");
+    assert.equal(resolved.available, true);
     assert.equal(readRuntimeCapRow("codex_local"), null);
   });
 

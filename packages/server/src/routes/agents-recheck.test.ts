@@ -123,26 +123,89 @@ test("forced recheck with a capped probe updates cap metadata on the row", async
   assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resetAt);
 });
 
-test("forced recheck after an account switch clears without probing", async () => {
+test("forced recheck after an account switch probes the new account", async () => {
   const agent = createAgent({ name: "codex-switched", runtime: "codex_local", deckId: randomUUID() });
   recordRuntimeAvailability({
     runtime: "codex_local",
     unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
     reason: "codex_local usage capped — old account",
-    accountId: "o***@old.example",
+    accountId: "old-operator@example.com",
   });
-  setAccountIdentityForTests({ codex_local: "n***@new.example" });
+  setAccountIdentityForTests({ codex_local: "new-operator@example.com" });
+  // New account is capped too: the fresh verdict records a new row for it.
+  const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
   let calls = 0;
   setLiveProbeForTests(async () => {
     calls += 1;
-    return probe("capped")();
+    return probe("capped", { resetAt, providerMessage: "new account capped" })();
   });
+  const app = await buildApp();
+  const capped = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
+  assert.equal(capped.statusCode, 200);
+  const cappedBody = RecheckCapacityResult.parse(capped.json());
+  assert.equal(calls, 1, "forced recheck probes even after invalidation");
+  assert.equal(cappedBody.probe.status, "capped");
+  const issue = cappedBody.agent.issues.find((i) => i.code === "usage_capped");
+  assert.ok(issue);
+  assert.equal(issue!.capAccount, "n***@example.com");
+  assert.equal(issue!.providerMessage, "new account capped");
+  assert.equal(readRuntimeCapRow("codex_local")?.accountId, "new-operator@example.com");
+
+  // New account has capacity: the probe clears the fresh row.
+  setLiveProbeForTests(probe("available"));
+  const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
+  assert.equal(res.statusCode, 200);
+  const body = RecheckCapacityResult.parse(res.json());
+  assert.equal(body.probe.status, "available");
+  assert.equal(body.agent.issues.some((i) => i.code === "usage_capped"), false);
+  assert.equal(readRuntimeCapRow("codex_local"), null);
+});
+
+test("forced recheck after an account switch reports unknown without a new wait", async () => {
+  const agent = createAgent({ name: "codex-unknown", runtime: "codex_local", deckId: randomUUID() });
+  recordRuntimeAvailability({
+    runtime: "codex_local",
+    unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+    reason: "codex_local usage capped — old account",
+    accountId: "old-operator@example.com",
+  });
+  setAccountIdentityForTests({ codex_local: "new-operator@example.com" });
+  setLiveProbeForTests(probe("unknown", { providerMessage: "timed out" }));
+  const app = await buildApp();
+  const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
+  assert.equal(res.statusCode, 200);
+  const body = RecheckCapacityResult.parse(res.json());
+  assert.equal(body.probe.status, "unknown");
+  assert.equal(body.agent.issues.some((i) => i.code === "usage_capped"), false);
+  assert.equal(readRuntimeCapRow("codex_local"), null);
+});
+
+test("forced recheck with no stored cap records a live capped verdict", async () => {
+  setAccountIdentityForTests({ codex_local: "operator@example.com" });
+  const agent = createAgent({ name: "codex-fresh", runtime: "codex_local", deckId: randomUUID() });
+  const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+  setLiveProbeForTests(probe("capped", { resetAt, providerMessage: "live cap found" }));
+  const app = await buildApp();
+  const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
+  assert.equal(res.statusCode, 200);
+  const body = RecheckCapacityResult.parse(res.json());
+  assert.equal(body.probe.status, "capped");
+  const issue = body.agent.issues.find((i) => i.code === "usage_capped");
+  assert.ok(issue);
+  assert.equal(issue!.capAccount, "o***@example.com");
+  assert.equal(issue!.providerMessage, "live cap found");
+  assert.equal(readRuntimeCapRow("codex_local")?.accountId, "operator@example.com");
+});
+
+test("forced recheck with no stored cap leaves a healthy row alone", async () => {
+  setAccountIdentityForTests({ codex_local: "operator@example.com" });
+  const agent = createAgent({ name: "codex-healthy", runtime: "codex_local", deckId: randomUUID() });
+  setLiveProbeForTests(probe("available"));
   const app = await buildApp();
   const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
   assert.equal(res.statusCode, 200);
   const body = RecheckCapacityResult.parse(res.json());
   assert.equal(body.probe.status, "available");
-  assert.equal(calls, 0);
   assert.equal(body.agent.issues.some((i) => i.code === "usage_capped"), false);
   assert.equal(readRuntimeCapRow("codex_local"), null);
 });

@@ -10,7 +10,7 @@
 // cap resolves through this module instead of reading the row directly:
 //
 // - Account switch wins immediately: a stored cap tagged with a different
-//   sanitized identity than the current login is invalidated without probing.
+//   stable account key than the current login is invalidated without probing.
 // - Otherwise a cheap, bounded, per-runtime probe re-checks the account that
 //   is logged in *now*. Probes are tri-state — available / capped / unknown —
 //   so a timeout or transport error alone never implies capacity:
@@ -21,9 +21,13 @@
 //   probes fresh.
 // - An in-flight probe is fenced against newer cap observations and account
 //   changes: if either lands mid-probe, the stale verdict is discarded.
-// - Sustained unknown past expiry eventually admits (grace-bounded): without
-//   it a runtime whose probe can never answer (e.g. Cursor without the
-//   dashboard opt-in) would wedge past every reset instead of resuming.
+// - Unknown past expiry re-defers on a bounded backoff, forever: elapsed
+//   time plus repeated timeouts or transport failures alone never imply
+//   capacity, so only a verified available (or a real account switch)
+//   clears a stored wait.
+// - A forced re-check always probes the current account fresh — even when
+//   the stored cap just invalidated on an account switch, and even when no
+//   cap row exists (a live capped verdict then records a fresh row).
 //
 // A cached capacity reading or a successful CLI auth check alone never
 // establishes capacity — each prober below performs a fresh authoritative
@@ -41,7 +45,12 @@ import {
   runtimeCapVersion,
 } from "../repository/runtime-availability.js";
 import { listCapacitySnapshots } from "../repository/runtime-capacity.js";
-import { currentAccountIdentity } from "./account-identity.js";
+import {
+  compareStoredAccount,
+  currentAccountIdentity,
+  currentAccountKey,
+  displayAccountIdentity,
+} from "./account-identity.js";
 import {
   readCodexAppServerCapacity,
   type CodexAppServerReadResult,
@@ -62,7 +71,7 @@ export type LiveProbeStatus = "available" | "capped" | "unknown";
 
 export interface LiveProbeResult {
   status: LiveProbeStatus;
-  /** Sanitized identity the probe ran under (null = unknown). */
+  /** Masked display label the probe ran under (null = unknown). */
   accountId: string | null;
   /** Fresh provider reset when the probe established one. */
   resetAt: string | null;
@@ -77,7 +86,7 @@ export interface ResolvedAvailability {
   until?: string;
   /** Set when !available. */
   reason?: string;
-  /** Cap account when !available, else the current identity (either may be null). */
+  /** Masked cap-account label when !available, else the current label (either may be null). */
   accountId: string | null;
   observedAt: string;
   providerMessage: string | null;
@@ -104,19 +113,29 @@ export function liveProbeMinIntervalMs(): number {
   return num("AGENT_DEALER_LIVE_PROBE_INTERVAL_MS", 60_000);
 }
 
-/** Short re-defer once a stored reset has passed but the probe is unknown. */
+/** Base re-defer once a stored reset has passed but the probe is unknown. */
 export function unknownRecheckMs(): number {
   return num("AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS", 60_000);
 }
 
+/** Upper bound for the unknown-past-expiry re-deferral backoff. */
+export function unknownRecheckMaxMs(): number {
+  return Math.max(
+    unknownRecheckMs(),
+    num("AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MAX_MS", 30 * 60_000)
+  );
+}
+
 /**
- * Consecutive unknown-after-expiry probes before the wait admits anyway.
- * A single transport flake never clears a wait; a probe that can never
- * answer (Cursor without the dashboard opt-in) must not wedge past every
- * reset either.
+ * Bounded exponential backoff over consecutive unknown-past-expiry probes:
+ * base, 2x, 4x … capped at the max. Unknown never admits — the wait only
+ * shortens or clears on a verified probe verdict.
  */
-export function unknownAfterExpiryGrace(): number {
-  return Math.max(1, Math.floor(num("AGENT_DEALER_LIVE_PROBE_UNKNOWN_GRACE", 15)));
+export function unknownRecheckDelayMs(streak: number): number {
+  const base = unknownRecheckMs();
+  if (!(base > 0)) return unknownRecheckMaxMs();
+  const shift = Math.min(Math.max(Math.floor(streak) - 1, 0), 5);
+  return Math.min(base * 2 ** shift, unknownRecheckMaxMs());
 }
 
 /** Fallback horizon when a probe reports capped with no provider reset. */
@@ -474,7 +493,7 @@ export function setLiveProbeForTests(fn: LiveProbeFn | null): void {
 interface RuntimeProbeState {
   inFlight: Promise<LiveProbeResult> | null;
   last: { at: number; result: LiveProbeResult } | null;
-  /** Consecutive unknown verdicts applied past the stored reset (grace-bounded). */
+  /** Consecutive unknown verdicts applied past the stored reset (backoff streak; never admits). */
   unknownAfterExpiry: number;
 }
 
@@ -554,10 +573,94 @@ function honoredFromRow(
     available: false,
     until: row.unavailableUntil,
     reason: row.reason,
-    accountId: row.accountId,
+    // Rows persist stable keys — the surface only ever sees the masked label.
+    accountId: displayAccountIdentity(row.accountId),
     observedAt: row.observedAt,
     providerMessage: row.providerMessage,
     ...extra,
+  };
+}
+
+/**
+ * Forced re-check with no stored cap to honor (absent, or just invalidated
+ * on an account switch): probe the current account fresh. A live capped
+ * verdict records a fresh row for the current account; available — or
+ * unknown with nothing to honor — reports without writing. Unknown alone
+ * never opens a wait: a probe that can never answer (Cursor without the
+ * dashboard opt-in) must not wedge a healthy agent on one click.
+ */
+async function resolveForcedFreshProbe(runtime: Runtime, nowMs: number): Promise<ResolvedAvailability> {
+  const keyBefore = currentAccountKey(runtime);
+  const versionBefore = runtimeCapVersion(runtime);
+  const result = await probeRuntimeCapacity(runtime);
+
+  // Fence: an observation that landed mid-probe wins over the fresh verdict.
+  if (runtimeCapVersion(runtime) !== versionBefore) {
+    const freshRow = readRuntimeCapRow(runtime);
+    if (!freshRow) {
+      return {
+        available: true,
+        accountId: currentAccountIdentity(runtime),
+        observedAt: new Date(nowMs).toISOString(),
+        providerMessage: null,
+        probed: true,
+        probe: result,
+      };
+    }
+    return honoredFromRow(freshRow, { probed: true, probe: result });
+  }
+  const freshRow = readRuntimeCapRow(runtime);
+  if (freshRow) {
+    return honoredFromRow(freshRow, { probed: true, probe: result });
+  }
+  const keyAfter = currentAccountKey(runtime);
+  const identity = currentAccountIdentity(runtime);
+  if (keyBefore && keyAfter && keyAfter !== keyBefore) {
+    // The login changed mid-probe: the verdict belongs to the old account,
+    // so it is reported, not recorded.
+    return {
+      available: true,
+      accountId: identity,
+      observedAt: new Date(nowMs).toISOString(),
+      providerMessage: "account changed during probe — verdict discarded",
+      probed: true,
+      probe: result,
+    };
+  }
+
+  if (result.status === "capped") {
+    const resetMs = result.resetAt ? Date.parse(result.resetAt) : Number.NaN;
+    const hasFreshReset = Number.isFinite(resetMs) && resetMs > nowMs;
+    const until = hasFreshReset
+      ? result.resetAt!
+      : new Date(nowMs + probeCappedFallbackMs()).toISOString();
+    const reason = `${runtime} usage capped — ${result.providerMessage ?? "live probe reports no remaining capacity"}`;
+    recordRuntimeAvailability({
+      runtime,
+      unavailableUntil: until,
+      reason,
+      providerResetAt: hasFreshReset ? result.resetAt : null,
+      limitType: null,
+      accountId: currentAccountKey(runtime),
+      providerMessage: result.providerMessage,
+    });
+    const updated = readRuntimeCapRow(runtime) ?? {
+      unavailableUntil: until,
+      reason,
+      accountId: currentAccountKey(runtime),
+      observedAt: new Date(nowMs).toISOString(),
+      providerMessage: result.providerMessage,
+    };
+    return honoredFromRow(updated, { probed: true, probe: result });
+  }
+
+  return {
+    available: true,
+    accountId: result.accountId ?? identity,
+    observedAt: result.observedAt,
+    providerMessage: result.status === "unknown" ? result.providerMessage : null,
+    probed: true,
+    probe: result,
   };
 }
 
@@ -571,38 +674,48 @@ export async function resolveRuntimeAvailability(
   opts?: ResolveOptions
 ): Promise<ResolvedAvailability> {
   const nowMs = opts?.nowMs ?? Date.now();
+  const force = opts?.force === true;
   const s = stateFor(runtime);
-  const row = readRuntimeCapRow(runtime);
-  const identity = currentAccountIdentity(runtime);
+  let row = readRuntimeCapRow(runtime);
 
-  // Account switch wins without probing: the stored cap belongs to whoever
-  // was logged in when it was observed.
-  if (row && row.accountId && identity && row.accountId !== identity) {
+  // Account switch wins: the stored cap belongs to whoever was logged in
+  // when it was observed. Comparison is on stable keys (legacy-aware);
+  // unknown on either side never invalidates — the probe decides below.
+  if (row && compareStoredAccount(row.accountId, runtime) === "different") {
+    const before = displayAccountIdentity(row.accountId);
     clearRuntimeAvailability(runtime);
     s.last = null;
     s.unknownAfterExpiry = 0;
+    const identity = currentAccountIdentity(runtime);
     console.warn(
-      `[live-probe] ${runtime} account changed (${row.accountId} -> ${identity}) — stored cap invalidated`
+      `[live-probe] ${runtime} account changed (${before} -> ${identity}) — stored cap invalidated`
     );
-    return {
-      available: true,
-      accountId: identity,
-      observedAt: new Date(nowMs).toISOString(),
-      providerMessage: `account changed from ${row.accountId} — previous cap invalidated`,
-      probed: false,
-      probe: null,
-    };
+    if (!force) {
+      return {
+        available: true,
+        accountId: identity,
+        observedAt: new Date(nowMs).toISOString(),
+        providerMessage: `account changed from ${before} — previous cap invalidated`,
+        probed: false,
+        probe: null,
+      };
+    }
+    // Forced: fall through and probe the current account fresh.
+    row = null;
   }
 
   if (!row) {
-    return {
-      available: true,
-      accountId: identity,
-      observedAt: new Date(nowMs).toISOString(),
-      providerMessage: null,
-      probed: false,
-      probe: null,
-    };
+    if (!force) {
+      return {
+        available: true,
+        accountId: currentAccountIdentity(runtime),
+        observedAt: new Date(nowMs).toISOString(),
+        providerMessage: null,
+        probed: false,
+        probe: null,
+      };
+    }
+    return resolveForcedFreshProbe(runtime, nowMs);
   }
 
   const untilMs = Date.parse(row.unavailableUntil);
@@ -615,6 +728,7 @@ export async function resolveRuntimeAvailability(
     return honoredFromRow(row, { probed: false, probe: lastProbe.result });
   }
 
+  const keyBefore = currentAccountKey(runtime);
   const versionBefore = runtimeCapVersion(runtime);
   const result = await probeRuntimeCapacity(runtime);
 
@@ -645,16 +759,16 @@ export async function resolveRuntimeAvailability(
       probe: result,
     };
   }
-  const freshIdentity = currentAccountIdentity(runtime);
-  if (freshIdentity && identity && freshIdentity !== identity) {
+  const keyAfter = currentAccountKey(runtime);
+  if (keyBefore && keyAfter && keyAfter !== keyBefore) {
     clearRuntimeAvailability(runtime);
     s.last = null;
     s.unknownAfterExpiry = 0;
     return {
       available: true,
-      accountId: freshIdentity,
+      accountId: currentAccountIdentity(runtime),
       observedAt: new Date(nowMs).toISOString(),
-      providerMessage: `account changed from ${identity} — previous cap invalidated`,
+      providerMessage: `account changed from ${displayAccountIdentity(keyBefore)} — previous cap invalidated`,
       probed: true,
       probe: result,
     };
@@ -665,7 +779,7 @@ export async function resolveRuntimeAvailability(
     s.unknownAfterExpiry = 0;
     return {
       available: true,
-      accountId: result.accountId ?? identity,
+      accountId: result.accountId ?? currentAccountIdentity(runtime),
       observedAt: result.observedAt,
       providerMessage: null,
       probed: true,
@@ -689,13 +803,13 @@ export async function resolveRuntimeAvailability(
       reason,
       providerResetAt: Number.isFinite(resetMs) && resetMs > nowMs ? result.resetAt : row.providerResetAt,
       limitType: row.limitType,
-      accountId: result.accountId ?? identity,
+      accountId: currentAccountKey(runtime),
       providerMessage: result.providerMessage,
     });
     const updated = readRuntimeCapRow(runtime) ?? {
       unavailableUntil: until,
       reason,
-      accountId: result.accountId ?? identity,
+      accountId: currentAccountKey(runtime),
       observedAt: new Date(nowMs).toISOString(),
       providerMessage: result.providerMessage,
     };
@@ -703,29 +817,14 @@ export async function resolveRuntimeAvailability(
   }
 
   // Unknown: a still-valid stored cap stays honored; past the reset the wait
-  // re-probes on a short horizon instead of treating the timeout as capacity.
-  // Sustained unknown past expiry eventually admits (grace-bounded).
+  // re-defers on a bounded backoff instead of treating the timeout as
+  // capacity. Unknown never admits — only a verified available verdict (or a
+  // real account switch) clears a stored wait.
   if (!expired) {
     return honoredFromRow(row, { probed: true, probe: result });
   }
   s.unknownAfterExpiry += 1;
-  if (s.unknownAfterExpiry > unknownAfterExpiryGrace()) {
-    const streak = s.unknownAfterExpiry;
-    clearRuntimeAvailability(runtime);
-    s.unknownAfterExpiry = 0;
-    console.warn(
-      `[live-probe] ${runtime} probe unknown past expiry ${streak} times — admitting after grace`
-    );
-    return {
-      available: true,
-      accountId: result.accountId ?? identity,
-      observedAt: result.observedAt,
-      providerMessage: "capacity unknown past reset — admitted after sustained re-checks",
-      probed: true,
-      probe: result,
-    };
-  }
-  const until = new Date(nowMs + unknownRecheckMs()).toISOString();
+  const until = new Date(nowMs + unknownRecheckDelayMs(s.unknownAfterExpiry)).toISOString();
   const reason = `${runtime} capacity unknown — re-checking shortly`;
   recordRuntimeAvailability({
     runtime,
@@ -733,13 +832,13 @@ export async function resolveRuntimeAvailability(
     reason,
     providerResetAt: null,
     limitType: null,
-    accountId: result.accountId ?? identity,
+    accountId: currentAccountKey(runtime),
     providerMessage: result.providerMessage,
   });
   const updated = readRuntimeCapRow(runtime) ?? {
     unavailableUntil: until,
     reason,
-    accountId: result.accountId ?? identity,
+    accountId: currentAccountKey(runtime),
     observedAt: new Date(nowMs).toISOString(),
     providerMessage: result.providerMessage,
   };
