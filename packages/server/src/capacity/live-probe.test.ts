@@ -82,7 +82,14 @@ beforeEach(async () => {
   clearAllCapacitySnapshots();
   resetLiveProbeStateForTests();
   setLiveProbeForTests(null);
-  setAccountIdentityForTests(null);
+  // Default identities match recordCap() rows — ambient login files on the
+  // test host must never trigger account-change invalidation.
+  setAccountIdentityForTests({
+    codex_local: "o***@example.com",
+    claude_code: "o***@example.com",
+    cursor_local: "o***@example.com",
+    muse_code: "o***@example.com",
+  });
   // The /usage probe re-reads the cache file — never the ambient login.
   process.env.AGENT_DEALER_CLAUDE_CACHE_FILE = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "dealer-liveprobe-claude-")),

@@ -587,6 +587,9 @@ test("a muse probe that fails for any other reason is runtime_unknown, not a gue
 test("NOT-439: persisted muse provider reset renders the exact boundary, not the fallback", async () => {
   clearAllRuntimeAvailability();
   clearAgentHealthCaches();
+  resetLiveProbeStateForTests();
+  // NOT-733: the health read re-checks live — pin unknown so the stored row is honored.
+  setLiveProbeForTests(not733Probe("unknown"));
   try {
     // Pinned incident replay: the provider said resets-at 18:59:01Z while the
     // old fallback stored 18:46:20.154Z. Timezone-safe assertions on the
@@ -635,6 +638,8 @@ test("NOT-439: persisted muse provider reset renders the exact boundary, not the
       `expected health message ${JSON.stringify(issue!.message)} to render ${expectedRendering}`
     );
   } finally {
+    setLiveProbeForTests(null);
+    resetLiveProbeStateForTests();
     clearAllRuntimeAvailability();
     clearAgentHealthCaches();
   }

@@ -52,6 +52,22 @@ const {
 const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
   "./dependencies.js"
 );
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 
 before(() => migrate());
 
@@ -77,6 +93,7 @@ beforeEach(() => {
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
+  stubUnknownLiveProbe();
 });
 
 afterEach(() => {
@@ -84,6 +101,8 @@ afterEach(() => {
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
   getDb().prepare("DELETE FROM intake_settings WHERE key = 'admission.maxActiveIssues'").run();
 });
 
@@ -1470,4 +1489,79 @@ test("NOT-239: a tick that admitted first makes a late close refuse", async () =
   if (late.ok) throw new Error("expected the late close to refuse");
   assert.equal(late.code, 409);
   assert.equal(getIssue(issue.id)!.status, "developing");
+});
+
+function not733Probe(status: "available" | "capped" | "unknown", resetAt: string | null = null) {
+  return async () => ({
+    status,
+    accountId: "o***@example.com",
+    resetAt,
+    providerMessage: status === "capped" ? "primary window exhausted" : null,
+    observedAt: new Date().toISOString(),
+  });
+}
+
+test("NOT-733: stored cap + available probe admits without a restart", async () => {
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(not733Probe("available"));
+  try {
+    const issue = readyIssue("recheck-admit", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "codex_local usage capped — stale",
+      accountId: "o***@example.com",
+    });
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, issue.id);
+    assert.equal(getIssue(issue.id)!.status, "developing");
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
+test("NOT-733: stored cap + capped probe parks with the fresh reset", async () => {
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+  setLiveProbeForTests(not733Probe("capped", resetAt));
+  try {
+    const issue = readyIssue("recheck-park", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "codex_local usage capped — stale",
+      accountId: "o***@example.com",
+    });
+    assert.equal(await admitNext(), null);
+    assert.equal(getIssue(issue.id)!.status, "ready");
+    assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
+test("NOT-733: account switch admits past the previous account's cap", async () => {
+  setAccountIdentityForTests({ codex_local: "n***@new.example" });
+  let calls = 0;
+  setLiveProbeForTests(async () => {
+    calls += 1;
+    return not733Probe("capped")();
+  });
+  try {
+    const issue = readyIssue("recheck-switch", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "codex_local usage capped — old account",
+      accountId: "o***@old.example",
+    });
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, issue.id);
+    assert.equal(calls, 0, "invalidation needs no probe");
+  } finally {
+    setAccountIdentityForTests(null);
+  }
 });

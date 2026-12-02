@@ -41,6 +41,21 @@ const { claimReviewPublication, recordReviewPublishFailed } = await import("../r
 const { startWorkflow } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
@@ -53,8 +68,15 @@ type GithubFn = typeof realGithubAdapter;
 before(() => migrate());
 // review_publications rows FK-reference work_items — deleted first, or the delete below
 // (needed between tests since each makes its own issue/work items) fails the constraint.
-beforeEach(() => getDb().exec("DELETE FROM review_publications; DELETE FROM work_items;"));
-after(() => resetEffectHandlers());
+beforeEach(() => {
+  getDb().exec("DELETE FROM review_publications; DELETE FROM work_items;");
+  stubUnknownLiveProbe();
+});
+after(() => {
+  resetEffectHandlers();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 
 let repo: string;
 let remote: string;

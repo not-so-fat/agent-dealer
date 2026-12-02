@@ -37,7 +37,7 @@ import {
   setQueueWaitReason,
   type QueueEntryView,
 } from "../repository/queue-entries.js";
-import { runtimeAvailability } from "../repository/runtime-availability.js";
+import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import { getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import { listWorkItemsForIssue, type WorkItem } from "../repository/work-items.js";
 import {
@@ -271,14 +271,16 @@ function issueReadinessRule(issue: Issue): EligibilityResult {
   return { ok: true };
 }
 
-function runtimeAvailableRule(issue: Issue): EligibilityResult {
+async function runtimeAvailableRule(issue: Issue): Promise<EligibilityResult> {
   // NOT-156: only the developer runtime gates admit; reviewer caps are enforced at lease
   // time in the worker loop (same place as role health for the active work item).
+  // NOT-733: the stored cap is re-checked live before it parks the queue — an
+  // account switch or fresh capacity admits without a restart.
   const agentId = issue.developerAgentId;
   if (!agentId) return { ok: true };
   const agent = getAgent(agentId);
   if (!agent) return { ok: true };
-  const avail = runtimeAvailability(agent.runtime);
+  const avail = await resolveRuntimeAvailability(agent.runtime);
   if (!avail.available) {
     return {
       ok: false,

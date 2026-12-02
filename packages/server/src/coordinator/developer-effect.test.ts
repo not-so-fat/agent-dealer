@@ -37,6 +37,21 @@ const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import("
 const { startWorkflow, resolveHumanActionAndAdvance } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
+  "../capacity/live-probe.js"
+);
+
+/** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
+function stubUnknownLiveProbe(): void {
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: null,
+    resetAt: null,
+    providerMessage: "default test stub",
+    observedAt: new Date().toISOString(),
+  }));
+}
 const { runDeveloperEffect, extractPrDescription } = await import("./developer-effect.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
 const { realGithubAdapter, ChecksUnreadableError } = await import("../adapters/github.js");
@@ -47,8 +62,15 @@ type GithubFn = typeof realGithubAdapter;
 before(() => migrate());
 // NOT-220's test runs reviewer effects, which record review_publications rows keyed
 // by work item — they must go before work_items or the FK blocks every later test.
-beforeEach(() => getDb().exec("DELETE FROM review_publications; DELETE FROM work_items"));
-after(() => resetEffectHandlers());
+beforeEach(() => {
+  getDb().exec("DELETE FROM review_publications; DELETE FROM work_items");
+  stubUnknownLiveProbe();
+});
+after(() => {
+  resetEffectHandlers();
+  setLiveProbeForTests(null);
+  resetLiveProbeStateForTests();
+});
 
 let repo: string;
 let remote: string;
