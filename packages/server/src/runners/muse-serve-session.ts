@@ -77,6 +77,17 @@ export interface MuseServeTurnInput {
    * this fires, an error must fail loudly, never fall back to exec.
    */
   onAdmitted?: (sessionId: string) => void;
+  /**
+   * NOT-728: the Dealer worker session this turn runs for. The caller-owned
+   * host is bound to it before it starts, so the `muse serve` child runs with
+   * TMPDIR/TMP/TEMP pointing at that session's scratch root (removed by
+   * `completeSession`, never by host shutdown). When the host is already bound
+   * to a different session — or already connected unbound, so its environment
+   * is fixed — the turn is not admitted (exec fallback stays safe) rather
+   * than running with the wrong temp root. Unset (the capacity probe) leaves
+   * the host exactly as constructed.
+   */
+  workerSessionId?: string;
 }
 
 export interface MuseServeTurnResult {
@@ -226,6 +237,11 @@ export async function runMuseServeTurn(input: MuseServeTurnInput): Promise<MuseS
   if (!input.prompt.trim()) throw new Error("muse: prompt must not be empty");
   if (input.prompt.startsWith("-")) throw new Error("muse: prompt must not start with '-'");
   const { host } = input;
+  // NOT-728: bind before the host starts — a binding conflict fails closed
+  // (unadmitted, exec fallback safe) instead of running with the wrong root.
+  if (input.workerSessionId !== undefined && !host.bindWorkerSession(input.workerSessionId)) {
+    return unadmitted();
+  }
   const rpcTimeoutMs = Math.min(input.rpcTimeoutMs ?? 30_000, input.timeoutMs);
   const started = await host.ensureStarted();
   if (!started) return unadmitted();

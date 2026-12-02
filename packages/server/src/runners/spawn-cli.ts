@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Run } from "@agent-dealer/shared";
 import { getTemporalLogsDir } from "../paths.js";
+import { ensureSessionScratchDir, sessionScratchEnvVars } from "../session-scratch.js";
 import {
   acquireSpawnSlot,
   killRunProcess,
@@ -166,10 +167,35 @@ export async function spawnCli(
       isTerminalLine: (line: string) => boolean;
       graceMs: number;
     };
+    /**
+     * NOT-728: the worker session this CLI runs for. When set, the session's
+     * scratch dir is (re)created and the child receives TMPDIR/TMP/TEMP pointing
+     * at it — in both `exactEnv` modes, winning over any caller-supplied value,
+     * so every spawn for the session (resumes, repair attempts included) shares
+     * one scratch root that `completeSession` removes. Unset (legacy `Run`
+     * callers) leaves the environment exactly as before. A scratch failure
+     * throws before any child exists — the session fails instead of silently
+     * running with inherited temp variables and scattering debris in /tmp.
+     */
+    sessionId?: string;
   }
 ): Promise<SpawnCliResult> {
   // NOT-225: Node rejects a raw NUL in argv before a process exists.
   const argv = sanitizeArgv(args);
+  // NOT-728: per-session scratch root — resolved before the spawn slot is taken
+  // so a slow filesystem never holds it. A failure throws here, before any
+  // child exists: the session fails instead of silently running with
+  // inherited temp variables.
+  let scratchEnv: { TMPDIR: string; TMP: string; TEMP: string } | undefined;
+  if (opts.sessionId !== undefined) {
+    try {
+      scratchEnv = sessionScratchEnvVars(ensureSessionScratchDir(opts.sessionId));
+    } catch (err) {
+      throw new Error(`session scratch for ${opts.sessionId} failed: ${(err as Error).message}`, {
+        cause: err,
+      });
+    }
+  }
   if (opts.runtime) {
     // Linux MAX_ARG_STRLEN includes the terminating NUL. Measure UTF-8 bytes.
     const oversized = argv.findIndex((arg) => Buffer.byteLength(arg) >= 128 * 1024);
@@ -316,7 +342,11 @@ export async function spawnCli(
         // MCP config, agent-deck-bind.ts) are added on top of, never in place of, the
         // process env the CLI itself needs to run — unless the caller asked for the exact
         // environment (NOT-278: the Muse exec lane's approved attempt.env, stdin key).
-        env: opts.exactEnv ? { ...opts.env } : { ...process.env, ...opts.env },
+        // NOT-728: the session scratch override wins in both modes (spreading over
+        // opts.env last) so a stale caller TMPDIR can never defeat the session root.
+        env: opts.exactEnv
+          ? { ...opts.env, ...scratchEnv }
+          : { ...process.env, ...opts.env, ...scratchEnv },
         stdio: opts.stdin === undefined ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
       });
       // The stdin payload is written once and closed right after

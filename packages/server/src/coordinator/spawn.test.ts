@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { roleCeiling } from "@agent-dealer/shared";
 import { assertReviewerReadOnly } from "./permissions.js";
 import { realDeveloperSpawn, realReviewerSpawn } from "./spawn.js";
+import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
 
 const BIN_ENV = {
   codex_local: "CODEX_CLI",
@@ -23,6 +24,8 @@ for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
       const dir = fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
       const sessionId = "00000000-0000-4000-8000-000000000635";
+      // NOT-728: the spawn under test creates the session scratch dir — remove it.
+      t.after(() => removeSessionScratchDir(sessionId));
       const cwd = path.join(dir, "worktrees", `${sessionId}-${role}`);
       fs.mkdirSync(cwd, { recursive: true });
       const bin = path.join(dir, "worker.cjs");
@@ -76,6 +79,51 @@ fs.writeFileSync("receipt.json", JSON.stringify(receipt));
         assert.equal(fs.existsSync(receipt.promptFile), false);
         assert.equal(receipt.inputBytes, runtime === "muse_code" ? Buffer.byteLength("test-key\n") : 0);
       }
+    });
+  }
+}
+
+// NOT-728: every worker CLI — claude, codex, cursor via the merged env, muse exec
+// via the exact attempt env — runs with TMPDIR/TMP/TEMP = the session scratch dir.
+for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
+  for (const role of runtime === "muse_code" ? ["developer"] as const : ["developer", "reviewer"] as const) {
+    test(`${runtime} ${role} child receives the session scratch TMPDIR/TMP/TEMP`, async (t) => {
+      // Muse refuses attempts under system temp directories.
+      const scratch = runtime === "muse_code" ? path.resolve(import.meta.dirname, "../../../..") : os.tmpdir();
+      const dir = fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const sessionId = "00000000-0000-4000-8000-000000000731";
+      t.after(() => removeSessionScratchDir(sessionId));
+      const cwd = path.join(dir, "worktrees", `${sessionId}-${role}`);
+      fs.mkdirSync(cwd, { recursive: true });
+      const bin = path.join(dir, "worker.cjs");
+      fs.writeFileSync(bin, `#!${process.execPath}\nrequire("node:fs").writeFileSync("receipt.json", JSON.stringify({ TMPDIR: process.env.TMPDIR ?? null, TMP: process.env.TMP ?? null, TEMP: process.env.TEMP ?? null }));\n`, { mode: 0o700 });
+      const env = {
+        [BIN_ENV[runtime]]: bin,
+        AGENT_DEALER_HOME: dir,
+        XDG_CONFIG_HOME: path.join(dir, "operator-config"),
+        META_API_KEY: "test-key",
+      };
+      for (const [key, value] of Object.entries(env)) {
+        const previous = process.env[key];
+        process.env[key] = value;
+        t.after(() => {
+          if (previous === undefined) delete process.env[key];
+          else process.env[key] = previous;
+        });
+      }
+
+      const spawn = role === "reviewer" ? realReviewerSpawn : realDeveloperSpawn;
+      await spawn({
+        runtime, cwd, sessionId, prompt: "scratch probe", policy: roleCeiling(role), model: null,
+        logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
+        deckId: "test-deck", agentDeckUrl: "http://127.0.0.1:1111/mcp",
+      });
+      const receipt = JSON.parse(fs.readFileSync(path.join(cwd, "receipt.json"), "utf8"));
+      const expected = sessionScratchDir(sessionId);
+      assert.equal(receipt.TMPDIR, expected);
+      assert.equal(receipt.TMP, expected);
+      assert.equal(receipt.TEMP, expected);
     });
   }
 }

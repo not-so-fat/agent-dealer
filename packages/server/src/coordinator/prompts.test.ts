@@ -891,3 +891,10 @@ test("NOT-384: no visual evidence produces byte-for-byte the same reviewer promp
   assert.doesNotMatch(without, /## Visual evidence/);
   assert.equal(buildReviewerPrompt({ ...reviewerBase, visualEvidence: undefined }), without);
 });
+
+test("NOT-728: developer and reviewer prompts send scratch to $TMPDIR and deliverables to the worktree", () => {
+  const developer = buildDeveloperPrompt({ taskSnapshot, round: 1 });
+  assert.match(developer, /Use `\$TMPDIR` for scratch \(it is deleted when the session ends\) and keep deliverables in the worktree\./);
+  const reviewer = buildReviewerPrompt(reviewerBase);
+  assert.match(reviewer, /Use `\$TMPDIR` for scratch \(it is deleted when the session ends\) and keep deliverables in the worktree\./);
+});

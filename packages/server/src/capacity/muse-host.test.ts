@@ -39,6 +39,7 @@ import {
   museRefreshThrottleMs,
   noteMuseCapacityFailure,
 } from "./muse.js";
+import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
 const { migrate } = await import("../db/index.js");
 const { clearAllCapacitySnapshots, listCapacitySnapshots } = await import(
   "../repository/runtime-capacity.js"
@@ -649,6 +650,137 @@ test("NOT-273: the serve child spawns with an explicit cwd under the managed dat
     assert.equal(resolveMuseHostCwd(), dir, "default cwd is the dedicated data-dir home");
   } finally {
     await host.shutdown();
+    clearInterval(keepalive);
+  }
+});
+
+test("NOT-728: a session-bound serve child spawns with the worker session scratch root, kept on shutdown", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const sessionId = "00000000-0000-4000-8000-000000000733";
+  const expected = sessionScratchDir(sessionId);
+  t.after(() => removeSessionScratchDir(sessionId));
+  const seen: Array<{ options: { env?: NodeJS.ProcessEnv } }> = [];
+  const hangingChild = () => {
+    const events = new EventEmitter();
+    const fake = {
+      stdin: { write: () => true, on: () => ({}) },
+      stdout: { on: () => ({}) },
+      stderr: { on: () => ({}) },
+      on: events.on.bind(events),
+      kill: () => {
+        fake.exitCode = 0;
+        queueMicrotask(() => events.emit("close"));
+        return true;
+      },
+      exitCode: null as number | null,
+    };
+    return fake as unknown as import("node:child_process").ChildProcess;
+  };
+  const host = new MuseCapacityHost({
+    command: process.execPath,
+    args: [FAKE],
+    sessionId,
+    env: { META_API_KEY: "test-fake-key", TMPDIR: "/stale-tmpdir" },
+    timeoutMs: 100,
+    spawnImpl: ((command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+      seen.push({ options });
+      return hangingChild();
+    }) as unknown as typeof import("node:child_process").spawn,
+  });
+  const keepalive = setInterval(() => {}, 10);
+  try {
+    assert.equal((await host.readUsage()).status, "missing");
+    assert.equal(seen.length, 1, "exactly one serve spawn");
+    const env = seen[0]!.options.env ?? {};
+    assert.equal(env.TMPDIR, expected, "the session root wins over the stale caller TMPDIR");
+    assert.equal(env.TMP, expected);
+    assert.equal(env.TEMP, expected);
+    assert.ok(fs.statSync(expected).isDirectory(), "the scratch root exists while the host runs");
+    assert.equal(fs.statSync(expected).mode & 0o777, 0o700);
+  } finally {
+    await host.shutdown();
+    clearInterval(keepalive);
+  }
+  assert.ok(
+    fs.existsSync(expected),
+    "shutdown keeps the session root — completeSession removes it, never host shutdown"
+  );
+});
+
+test("NOT-728: a session-less serve child inherits the temp dirs with no scratch override", async () => {
+  const { EventEmitter } = await import("node:events");
+  const seen: Array<{ options: { env?: NodeJS.ProcessEnv } }> = [];
+  const hangingChild = () => {
+    const events = new EventEmitter();
+    const fake = {
+      stdin: { write: () => true, on: () => ({}) },
+      stdout: { on: () => ({}) },
+      stderr: { on: () => ({}) },
+      on: events.on.bind(events),
+      kill: () => {
+        fake.exitCode = 0;
+        queueMicrotask(() => events.emit("close"));
+        return true;
+      },
+      exitCode: null as number | null,
+    };
+    return fake as unknown as import("node:child_process").ChildProcess;
+  };
+  const host = new MuseCapacityHost({
+    command: process.execPath,
+    args: [FAKE],
+    env: { META_API_KEY: "test-fake-key", TMPDIR: "/stale-tmpdir" },
+    timeoutMs: 100,
+    spawnImpl: ((command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
+      seen.push({ options });
+      return hangingChild();
+    }) as unknown as typeof import("node:child_process").spawn,
+  });
+  const keepalive = setInterval(() => {}, 10);
+  try {
+    assert.equal((await host.readUsage()).status, "missing");
+    assert.equal(seen.length, 1, "exactly one serve spawn");
+    const env = seen[0]!.options.env ?? {};
+    assert.equal(env.TMPDIR, "/stale-tmpdir", "capacity/probe hosts inherit, exactly as before");
+    assert.equal(env.TMP, process.env.TMP);
+    assert.equal(env.TEMP, process.env.TEMP);
+    for (const value of [env.TMPDIR, env.TMP, env.TEMP]) {
+      assert.equal(typeof value !== "string" || !value.includes("agent-dealer-session"), true);
+    }
+  } finally {
+    await host.shutdown();
+    clearInterval(keepalive);
+  }
+});
+
+test("NOT-728: bindWorkerSession binds once before start and refuses conflicts and live hosts", async (t) => {
+  const bound = "00000000-0000-4000-8000-000000000734";
+  const other = "00000000-0000-4000-8000-000000000735";
+  t.after(() => {
+    removeSessionScratchDir(bound);
+    removeSessionScratchDir(other);
+  });
+  const host = new MuseCapacityHost(hostOpts("persistent-full"));
+  try {
+    assert.equal(host.boundWorkerSessionId(), null);
+    assert.equal(host.bindWorkerSession(bound), true);
+    assert.equal(host.boundWorkerSessionId(), bound);
+    assert.equal(host.bindWorkerSession(bound), true, "rebinding the same session is fine");
+    assert.equal(host.bindWorkerSession(other), false, "a second session is refused");
+    assert.equal(host.boundWorkerSessionId(), bound);
+  } finally {
+    await host.shutdown();
+  }
+  // A live host's environment was fixed at spawn: binding after connect fails.
+  const live = new MuseCapacityHost(hostOpts("persistent-full"));
+  const keepalive = setInterval(() => {}, 10);
+  try {
+    assert.equal((await live.readUsage()).status, "observed");
+    assert.equal(live.isConnected(), true);
+    assert.equal(live.bindWorkerSession(other), false);
+    assert.equal(live.boundWorkerSessionId(), null);
+  } finally {
+    await live.shutdown();
     clearInterval(keepalive);
   }
 });

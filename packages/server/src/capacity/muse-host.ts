@@ -96,6 +96,7 @@ import path from "node:path";
 import type { CapacityUnavailableReason, RuntimeCapacityResponse } from "@agent-dealer/shared";
 import { MUSE_CLI_ENV, resolveMuseAuthFile, resolveMuseBin } from "../cli-env.js";
 import { getDataDir } from "../db/index.js";
+import { ensureSessionScratchDir, sessionScratchEnvVars } from "../session-scratch.js";
 import { parseMuseVersion } from "../adapters/muse-capability.js";
 import { buildMuseBaseSettings } from "../runners/muse-config.js";
 import {
@@ -142,6 +143,16 @@ export interface MuseHostOptions {
    * version is unknown (null).
    */
   readVersion?: () => Promise<string | null>;
+  /**
+   * NOT-728: the Dealer worker session this host runs for. When set, the `muse
+   * serve` child runs with TMPDIR/TMP/TEMP pointing at that session's scratch
+   * root (`<tmp>/agent-dealer-session-<sessionId>`), created by `startSession`
+   * and re-ensured here — and removed by `completeSession`, never by host
+   * shutdown. Unset (capacity reads, the capacity probe) leaves the temp dirs
+   * inherited, exactly as before: a host must never invent a session root of
+   * its own, or one scratch area would be shared across worker sessions.
+   */
+  sessionId?: string;
 }
 
 function readResolvedMuseVersion(): Promise<string | null> {
@@ -339,9 +350,38 @@ export class MuseCapacityHost {
    * shutdown.
    */
   private serveHome: MuseServeHome | null = null;
+  /**
+   * NOT-728: the Dealer worker session this host runs for (from
+   * `MuseHostOptions.sessionId`, or bound later via `bindWorkerSession` before
+   * the host starts). Null for session-less hosts (capacity reads, the probe),
+   * which inherit the ambient temp dirs unchanged.
+   */
+  private workerSessionId: string | null;
 
   constructor(opts: MuseHostOptions = {}) {
     this.opts = { ...opts };
+    this.workerSessionId = opts.sessionId ?? null;
+  }
+
+  /** The worker session this host runs for, or null when session-less. */
+  boundWorkerSessionId(): string | null {
+    return this.workerSessionId;
+  }
+
+  /**
+   * NOT-728: bind a caller-owned host to a worker session before it starts, so
+   * the `muse serve` child runs with that session's scratch root. Returns false
+   * — and the caller must not run the turn (fail closed, exec fallback stays
+   * safe) — when the host is already bound to a different session, or when it
+   * is already connected: a live host's environment was fixed at spawn and
+   * cannot adopt a session root after the fact.
+   */
+  bindWorkerSession(sessionId: string): boolean {
+    if (this.workerSessionId === sessionId) return true;
+    if (this.workerSessionId !== null) return false;
+    if (this.isConnected()) return false;
+    this.workerSessionId = sessionId;
+    return true;
   }
 
   /** True while a live child backs this host. */
@@ -367,13 +407,20 @@ export class MuseCapacityHost {
    * inherited ambient config (the server process itself may run under an
    * operator XDG home), so the host never inherits ambient MCP servers,
    * subagents, or workflows. Only an explicit XDG override in `opts.env`
-   * (tests) still wins.
+   * (tests) still wins. NOT-728: likewise, a host bound to a worker session
+   * always wins for TMPDIR/TMP/TEMP with that session's scratch root, so a
+   * stale caller TMPDIR can never defeat it. Throws when the bound session's
+   * root cannot be established — `start()` turns that into an unavailable
+   * host (no spawn with the wrong temp root), never a fallback launch.
    */
   private mergedEnv(): NodeJS.ProcessEnv {
     const home = this.ensureServeHome();
     const env = { ...process.env, ...this.opts.env };
     if (this.opts.env?.XDG_CONFIG_HOME === undefined) env.XDG_CONFIG_HOME = home.configHome;
     if (this.opts.env?.XDG_DATA_HOME === undefined) env.XDG_DATA_HOME = home.dataHome;
+    if (this.workerSessionId !== null) {
+      Object.assign(env, sessionScratchEnvVars(ensureSessionScratchDir(this.workerSessionId)));
+    }
     return env;
   }
 
@@ -651,7 +698,18 @@ export class MuseCapacityHost {
     const readVersion = this.opts.readVersion ?? (this.opts.command ? async () => null : readResolvedMuseVersion);
     const versionBefore = await readVersion();
     const timeoutMs = this.opts.timeoutMs ?? museCapacityTimeoutMs();
-    const mergedEnv = this.mergedEnv();
+    // NOT-728: a host whose environment cannot be built (a bound session's
+    // scratch root is unestablishable) is unavailable — no spawn with the
+    // wrong temp root. Capacity reads stay honest `missing`; serve turns stay
+    // unadmitted with the exec fallback safe.
+    let mergedEnv: NodeJS.ProcessEnv;
+    try {
+      mergedEnv = this.mergedEnv();
+    } catch (err) {
+      console.error(`[muse-capacity] host env failed: ${(err as Error).message}`);
+      this.startFailure = "spawn_failed";
+      return false;
+    }
     if (!hasMuseCredential(mergedEnv, this.opts.authFilePath ?? resolveMuseAuthFile())) {
       this.startFailure = "credential_missing";
       return false;
@@ -893,6 +951,9 @@ export class MuseCapacityHost {
         // Best-effort cleanup only.
       }
     }
+    // NOT-728: a bound session's scratch root is deliberately NOT removed here —
+    // `completeSession` owns it, so worker debris never outlives the session but
+    // a host restart mid-session never deletes it out from under a live turn.
     if (!child || child.exitCode !== null) return;
     const closed = await new Promise<boolean>((resolve) => {
       if (child.exitCode !== null) {

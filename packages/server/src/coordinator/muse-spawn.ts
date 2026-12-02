@@ -330,6 +330,10 @@ export async function runMuseDeveloperSession(
       timeoutMs: input.timeoutMs,
       env: { ...attempt.env },
       exactEnv: true,
+      // NOT-728: the session scratch root as TMPDIR/TMP/TEMP on top of the approved
+      // attempt.env (verify() above already pinned the approved env; the child gains
+      // only these three vars, so no ambient credential can leak through them).
+      sessionId: input.sessionId,
       runtime: "muse_code",
       stdin: attempt.stdin,
       signal: input.signal,
