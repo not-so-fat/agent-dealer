@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import type { Runtime } from "@agent-dealer/shared";
+import { currentAccountIdentity } from "../capacity/account-identity.js";
 import { usageCapFallbackCooldownMs } from "../coordinator/usage-cap-config.js";
 import { recordRuntimeAvailability } from "../repository/runtime-availability.js";
 import { parseCodexJsonl } from "./codex-jsonl.js";
@@ -22,6 +23,14 @@ export interface UsageCapDetection {
   providerResetAt: string | null;
   /** Structured provider limit type (NOT-440), e.g. Claude `rateLimitType`; null when unreported. */
   limitType: string | null;
+  /** NOT-733: provider-verbatim cap message when one was captured; null otherwise. */
+  providerMessage: string | null;
+}
+
+/** Bounded, control-stripped provider excerpt for the cap row / health surface. */
+function providerMessageOf(text: string, max = 300): string | null {
+  const clean = text.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  return clean ? clean.slice(0, max) : null;
 }
 
 /** Structured / result-error prose — no bare "limit reached" (NOT-117). */
@@ -122,6 +131,7 @@ function signalFromRateLimitInfo(
     reason: capReason(runtime, `${limitType ?? "plan"} limit rejected`),
     evidence: { ...evidence, rate_limit_info: info },
     limitType,
+    providerMessage: providerMessageOf(`${limitType ?? "plan"} limit rejected`),
   };
 }
 
@@ -138,6 +148,7 @@ function signalFromApiRetry(e: StreamEvent, runtime: Runtime, nowMs: number): Us
     evidence: { event: e },
     providerResetAt: null,
     limitType: null,
+    providerMessage: providerMessageOf(err.replace("_", " ")),
   };
 }
 
@@ -150,6 +161,7 @@ function signalFromResultError(e: StreamEvent, runtime: Runtime, nowMs: number):
     limitType: null,
     reason: capReason(runtime, "session ended with cap error"),
     evidence: { result: text.slice(0, 500) },
+    providerMessage: providerMessageOf(text),
   };
 }
 
@@ -193,6 +205,7 @@ function codexCapFromEvents(events: StreamEvent[], runtime: Runtime, nowMs: numb
           limitType: null,
           reason: capReason(runtime, msg.slice(0, 120) || "turn failed"),
           evidence: { turn_failed: err },
+          providerMessage: providerMessageOf(msg),
         };
       }
     }
@@ -202,6 +215,7 @@ function codexCapFromEvents(events: StreamEvent[], runtime: Runtime, nowMs: numb
         limitType: null,
         reason: capReason(runtime, e.message.slice(0, 120)),
         evidence: { error: e.message },
+        providerMessage: providerMessageOf(e.message),
       };
     }
   }
@@ -279,6 +293,7 @@ export function detectUsageCapFromRawLog(raw: string, runtime: Runtime, nowMs = 
         limitType: null,
         reason: capReason(runtime, "stderr/log matched usage-cap pattern"),
         evidence: { matched: haystack.slice(0, 300) },
+        providerMessage: providerMessageOf(haystack),
       };
     }
   }
@@ -305,6 +320,10 @@ export function recordUsageCapFromLog(logPath: string, runtime: Runtime, nowMs =
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
+    // NOT-733: bind the observation to whoever is logged in now, so an
+    // account switch invalidates it instead of inheriting the wait.
+    accountId: currentAccountIdentity(runtime),
+    providerMessage: cap.providerMessage,
   });
   return cap;
 }
@@ -327,6 +346,8 @@ export function recordUsageCapFromEvents(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
+    accountId: currentAccountIdentity(runtime),
+    providerMessage: cap.providerMessage,
   });
   return cap;
 }
@@ -347,6 +368,7 @@ export function recordMuseUsageCap(
     limitType: null,
     reason: capReason("muse_code", failure.message.slice(0, 120) || "usage cap"),
     evidence: { muse_failure: failure },
+    providerMessage: providerMessageOf(failure.message),
   };
   recordRuntimeAvailability({
     runtime: "muse_code",
@@ -355,6 +377,8 @@ export function recordMuseUsageCap(
     evidence: cap.evidence,
     providerResetAt: cap.providerResetAt,
     limitType: cap.limitType,
+    accountId: currentAccountIdentity("muse_code"),
+    providerMessage: cap.providerMessage,
   });
   return cap;
 }

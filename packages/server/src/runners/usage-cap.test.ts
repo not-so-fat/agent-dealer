@@ -266,6 +266,41 @@ test("NOT-439: past, malformed, or unrelated timestamps fall back and never crea
   assert.equal(cap!.unavailableUntil, fallback);
 });
 
+// NOT-733: every cap observation binds the sanitized current identity and the
+// provider-verbatim message, consistently for all four runtimes.
+test("recorded caps carry the current sanitized account identity and provider message", async () => {
+  const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
+  const { readRuntimeCapRow } = await import("../repository/runtime-availability.js");
+  setAccountIdentityForTests({
+    claude_code: "c***@example.com",
+    codex_local: "d***@example.com",
+    cursor_local: "u***@example.com",
+    muse_code: "m***@example.com",
+  });
+  try {
+    const nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+    assert.ok(recordUsageCapFromEvents(parseNdjson(claudeFixture), "claude_code", nowMs));
+    assert.equal(readRuntimeCapRow("claude_code")?.accountId, "c***@example.com");
+    assert.match(readRuntimeCapRow("claude_code")?.providerMessage ?? "", /limit rejected/);
+
+    const codexEvents = [{ type: "turn.failed", error: { message: "usage limit reached, try later" } }];
+    assert.ok(recordUsageCapFromEvents(codexEvents, "codex_local", nowMs));
+    assert.equal(readRuntimeCapRow("codex_local")?.accountId, "d***@example.com");
+    assert.match(readRuntimeCapRow("codex_local")?.providerMessage ?? "", /usage limit reached/);
+
+    const cursorRaw = '{"type":"result","is_error":true,"result":"RATE_LIMITED: quota exceeded for this key"}';
+    assert.ok(recordUsageCapFromEvents(parseNdjson(cursorRaw), "cursor_local", nowMs));
+    assert.equal(readRuntimeCapRow("cursor_local")?.accountId, "u***@example.com");
+    assert.match(readRuntimeCapRow("cursor_local")?.providerMessage ?? "", /quota exceeded/);
+
+    assert.ok(recordMuseUsageCap({ kind: "usage_cap", message: "usage limit reached" }, nowMs));
+    assert.equal(readRuntimeCapRow("muse_code")?.accountId, "m***@example.com");
+    assert.equal(readRuntimeCapRow("muse_code")?.providerMessage, "usage limit reached");
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
 // NOT-181: Muse's cap comes from the parsed failure kind; NOT-439: a provider reset in the
 // message is preserved, otherwise the fallback cooldown applies.
 test("recordMuseUsageCap records muse_code availability only for a usage_cap failure", () => {
