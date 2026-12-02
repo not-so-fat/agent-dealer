@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.8 — 2026-12-02
+
+Re-probe stale capacity, support account switches and manual re-checks, and mark externally merged work done
+
+### Changes
+
+- NOT-733: Agent Dealer: re-check live capacity before honoring a cached usage cap (#264)
+- NOT-734: Agent Dealer: mark externally merged issues done from every active state (#263)
+
 ## 1.4.7 — 2026-12-02
 
 Clean up worker scratch
