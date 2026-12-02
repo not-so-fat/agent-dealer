@@ -3,6 +3,8 @@
 // NOT-111: durable per-runtime (account-level) usage-cap state. Runners write when they
 // observe a hard cap; coordinator and queue admission read via runtimeAvailability().
 // NOT-440: the capacity read model reads the same row via activeRuntimeCap().
+// NOT-733: observations carry a sanitized account identity + provider message so a
+// live re-check can tell an account switch from a still-capped account.
 
 import type { Runtime, RuntimeAvailability } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
@@ -15,6 +17,8 @@ interface RuntimeAvailabilityRow {
   observed_at: string;
   provider_reset_at: string | null;
   limit_type: string | null;
+  account_id: string | null;
+  provider_message: string | null;
 }
 
 export interface RecordRuntimeAvailabilityInput {
@@ -26,6 +30,10 @@ export interface RecordRuntimeAvailabilityInput {
   providerResetAt?: string | null;
   /** Structured provider limit type (e.g. Claude `rateLimitType`); never parsed from prose. */
   limitType?: string | null;
+  /** NOT-733: sanitized account identity the observation belongs to (never credentials). */
+  accountId?: string | null;
+  /** NOT-733: provider-verbatim cap message when one was captured. */
+  providerMessage?: string | null;
 }
 
 export interface ActiveRuntimeCap {
@@ -33,6 +41,24 @@ export interface ActiveRuntimeCap {
   reason: string;
   providerResetAt: string | null;
   limitType: string | null;
+  /** NOT-733: sanitized cap account (null = unknown). */
+  accountId: string | null;
+  /** NOT-733: provider-verbatim message (null when none was captured). */
+  providerMessage: string | null;
+  /** NOT-733: when the observation was recorded (fences in-flight probes). */
+  observedAt: string;
+}
+
+function rowToCap(row: RuntimeAvailabilityRow): ActiveRuntimeCap {
+  return {
+    unavailableUntil: row.unavailable_until,
+    reason: row.reason,
+    providerResetAt: row.provider_reset_at,
+    limitType: row.limit_type,
+    accountId: row.account_id,
+    providerMessage: row.provider_message,
+    observedAt: row.observed_at,
+  };
 }
 
 /** Upsert the latest cap observation for a runtime (one row per runtime). */
@@ -42,15 +68,17 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
     .prepare(
       `
       INSERT INTO runtime_availability
-        (runtime, unavailable_until, reason, evidence_json, observed_at, provider_reset_at, limit_type)
-      VALUES (@runtime, @unavailable_until, @reason, @evidence_json, @observed_at, @provider_reset_at, @limit_type)
+        (runtime, unavailable_until, reason, evidence_json, observed_at, provider_reset_at, limit_type, account_id, provider_message)
+      VALUES (@runtime, @unavailable_until, @reason, @evidence_json, @observed_at, @provider_reset_at, @limit_type, @account_id, @provider_message)
       ON CONFLICT(runtime) DO UPDATE SET
         unavailable_until = excluded.unavailable_until,
         reason = excluded.reason,
         evidence_json = excluded.evidence_json,
         observed_at = excluded.observed_at,
         provider_reset_at = excluded.provider_reset_at,
-        limit_type = excluded.limit_type
+        limit_type = excluded.limit_type,
+        account_id = excluded.account_id,
+        provider_message = excluded.provider_message
     `
     )
     .run({
@@ -61,6 +89,8 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
       observed_at: now,
       provider_reset_at: input.providerResetAt ?? null,
       limit_type: input.limitType ?? null,
+      account_id: input.accountId ?? null,
+      provider_message: input.providerMessage ?? null,
     });
 }
 
@@ -83,12 +113,25 @@ export function activeRuntimeCap(runtime: Runtime, nowMs = Date.now()): ActiveRu
     getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
     return null;
   }
-  return {
-    unavailableUntil: row.unavailable_until,
-    reason: row.reason,
-    providerResetAt: row.provider_reset_at,
-    limitType: row.limit_type,
-  };
+  return rowToCap(row);
+}
+
+/**
+ * NOT-733: raw cap row without expiry cleanup. The live re-check needs to
+ * distinguish "no row" from "expired row" (expired re-probes; absent admits),
+ * which the lazy-deleting read above cannot express.
+ */
+export function readRuntimeCapRow(runtime: Runtime): ActiveRuntimeCap | null {
+  const row = getDb()
+    .prepare("SELECT * FROM runtime_availability WHERE runtime = ?")
+    .get(runtime) as RuntimeAvailabilityRow | undefined;
+  if (!row) return null;
+  return rowToCap(row);
+}
+
+/** NOT-733: drop one runtime's cap row (live probe proved capacity / account changed). */
+export function clearRuntimeAvailability(runtime: Runtime): void {
+  getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
 }
 
 /**
