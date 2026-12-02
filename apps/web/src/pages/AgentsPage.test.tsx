@@ -16,7 +16,7 @@ register("../test-helpers/asset-stub-hooks.mjs", import.meta.url);
 
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { MemoryRouter } = await import("react-router-dom");
-const { default: AgentsPage } = await import("./AgentsPage.js");
+const { default: AgentsPage, recheckNoteFor } = await import("./AgentsPage.js");
 import type { AgentWithHealth } from "@agent-dealer/shared";
 
 function agentFixture(extra: Partial<AgentWithHealth> = {}): AgentWithHealth {
@@ -118,4 +118,13 @@ test("every row carries its own re-check button", () => {
   ]);
   assert.ok(html.includes('aria-label="Re-check capacity for Codex Op"'), "healthy row has a button");
   assert.ok(html.includes('aria-label="Re-check capacity for Claude Op"'), "capped row has a button");
+});
+
+// NOT-733 round 4: an unknown probe claims the stored wait was kept only when
+// the refreshed row still carries a cap.
+test("unknown re-check note depends on whether the refreshed row still has a cap", () => {
+  assert.equal(recheckNoteFor("available", false), "Capacity available — cap cleared.");
+  assert.equal(recheckNoteFor("capped", true), "Still capped — updated from the provider.");
+  assert.equal(recheckNoteFor("unknown", true), "Capacity unknown — kept the stored wait.");
+  assert.equal(recheckNoteFor("unknown", false), "Capacity unknown — no stored wait.");
 });

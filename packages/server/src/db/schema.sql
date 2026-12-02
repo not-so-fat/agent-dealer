@@ -478,9 +478,9 @@ CREATE TABLE IF NOT EXISTS runtime_availability (
   -- fallback cooldown) and structured provider limit type, if any.
   provider_reset_at TEXT,
   limit_type TEXT,
-  -- NOT-733: sanitized account identity the observation belongs to (masked
-  -- email or truncated opaque id; never credentials) plus the
-  -- provider-verbatim cap message when one was captured.
+  -- NOT-733 round 4: sanitized account identity the observation belongs to
+  -- (masked email or truncated opaque id; never credentials) plus the
+  -- allowlisted cap category (+ reset); never raw provider text.
   account_id TEXT,
   provider_message TEXT
 );

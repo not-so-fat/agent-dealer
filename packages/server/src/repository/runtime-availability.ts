@@ -32,7 +32,7 @@ export interface RecordRuntimeAvailabilityInput {
   limitType?: string | null;
   /** NOT-733: stable account key the observation belongs to (never credentials; masked at display). */
   accountId?: string | null;
-  /** NOT-733: provider-verbatim cap message when one was captured. */
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
   providerMessage?: string | null;
 }
 
@@ -43,7 +43,7 @@ export interface ActiveRuntimeCap {
   limitType: string | null;
   /** NOT-733: stable cap-account key (null = unknown; masked at display). */
   accountId: string | null;
-  /** NOT-733: provider-verbatim message (null when none was captured). */
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
   providerMessage: string | null;
   /** NOT-733: when the observation was recorded (fences in-flight probes). */
   observedAt: string;

@@ -69,7 +69,7 @@ export const AgentHealthIssue = z.object({
   capAccount: z.string().nullable().optional(),
   /** NOT-733: when the `usage_capped` observation was recorded (ISO-8601). */
   capObservedAt: z.string().optional(),
-  /** NOT-733: provider-verbatim cap message when one was captured. */
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
   providerMessage: z.string().nullable().optional(),
 });
 export type AgentHealthIssue = z.infer<typeof AgentHealthIssue>;

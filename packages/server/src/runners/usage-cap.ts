@@ -23,14 +23,58 @@ export interface UsageCapDetection {
   providerResetAt: string | null;
   /** Structured provider limit type (NOT-440), e.g. Claude `rateLimitType`; null when unreported. */
   limitType: string | null;
-  /** NOT-733: provider-verbatim cap message when one was captured; null otherwise. */
+  /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
   providerMessage: string | null;
 }
 
-/** Bounded, control-stripped provider excerpt for the cap row / health surface. */
-function providerMessageOf(text: string, max = 300): string | null {
-  const clean = text.replace(/[\x00-\x1f\x7f]/g, "").trim();
-  return clean ? clean.slice(0, max) : null;
+/**
+ * NOT-733 round 4: strict allowlist for the cap display surface.
+ *
+ * `providerMessage` and the Codex/Muse reason detail are derived ONLY from a
+ * recognized cap category plus a separately parsed provider reset. Raw
+ * provider response / stderr surrounding text is never surfaced: stderr
+ * carrying an Authorization header before `quota exceeded` must not persist
+ * any credential in `provider_message` or `reason`.
+ */
+const CAP_DISPLAY_CATEGORIES: Array<{ re: RegExp; label: string }> = [
+  { re: /billing_error|billing error/i, label: "billing error" },
+  { re: /subscription\s*limit/i, label: "subscription limit reached" },
+  { re: /quota\s*exceeded/i, label: "quota exceeded" },
+  { re: /rate[\s_-]*limit(?:ed)?/i, label: "rate limit exceeded" },
+  { re: /usage[\s_-]*limit/i, label: "usage limit reached" },
+  // Muse classifiers match bare `quota` / `429` (muse-code-jsonl.ts,
+  // muse-serve-session.ts) — map them to the same canonical labels.
+  { re: /\bquota\b/i, label: "quota exceeded" },
+  { re: /\b429\b/, label: "rate limit exceeded" },
+];
+
+/** Canonical cap category for already-classified cap text; never raw input. */
+export function capCategoryLabel(text: string): string {
+  for (const { re, label } of CAP_DISPLAY_CATEGORIES) {
+    if (re.test(text)) return label;
+  }
+  return "usage limit reached";
+}
+
+/** Allowlisted display message: category plus a separately parsed reset. */
+export function capDisplayMessage(text: string, resetAt: string | null): string {
+  const label = capCategoryLabel(text);
+  return resetAt ? `${label} — resets ${resetAt}` : label;
+}
+
+/**
+ * Structured limit types (Claude `rateLimitType`) are single fields, not
+ * prose — but they are still provider-supplied, so only a tight charset
+ * passes through to `limit_type` / display. Anything else reads as `plan`
+ * and persists as null.
+ */
+const SAFE_LIMIT_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function safeLimitType(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.replace(/[\x00-\x1f\x7f]/g, "").trim();
+  if (!clean || !SAFE_LIMIT_TYPE_RE.test(clean)) return null;
+  return clean;
 }
 
 /** Structured / result-error prose — no bare "limit reached" (NOT-117). */
@@ -124,14 +168,15 @@ function signalFromRateLimitInfo(
     },
     nowMs
   );
-  const rawLimitType = info.rateLimitType ?? info.rate_limit_type;
-  const limitType = typeof rawLimitType === "string" && rawLimitType ? rawLimitType : null;
+  const limitType = safeLimitType(info.rateLimitType ?? info.rate_limit_type);
+  const detail = `${limitType ?? "plan"} limit rejected`;
+  const display = until.providerResetAt ? `${detail} — resets ${until.providerResetAt}` : detail;
   return {
     ...until,
-    reason: capReason(runtime, `${limitType ?? "plan"} limit rejected`),
+    reason: capReason(runtime, display),
     evidence: { ...evidence, rate_limit_info: info },
     limitType,
-    providerMessage: providerMessageOf(`${limitType ?? "plan"} limit rejected`),
+    providerMessage: display,
   };
 }
 
@@ -144,11 +189,11 @@ function signalFromApiRetry(e: StreamEvent, runtime: Runtime, nowMs: number): Us
   if (err !== "billing_error") return null;
   return {
     unavailableUntil: fallbackUntil(nowMs),
-    reason: capReason(runtime, err.replace("_", " ")),
+    reason: capReason(runtime, "billing error"),
     evidence: { event: e },
     providerResetAt: null,
     limitType: null,
-    providerMessage: providerMessageOf(err.replace("_", " ")),
+    providerMessage: "billing error",
   };
 }
 
@@ -156,12 +201,13 @@ function signalFromResultError(e: StreamEvent, runtime: Runtime, nowMs: number):
   if (e.type !== "result" || !e.is_error) return null;
   const text = typeof e.result === "string" ? e.result : "";
   if (!CAP_ERROR_RE.test(text)) return null;
+  const until = resolveUnavailableUntil({ text }, nowMs);
   return {
-    ...resolveUnavailableUntil({ text }, nowMs),
+    ...until,
     limitType: null,
     reason: capReason(runtime, "session ended with cap error"),
     evidence: { result: text.slice(0, 500) },
-    providerMessage: providerMessageOf(text),
+    providerMessage: capDisplayMessage(text, until.providerResetAt),
   };
 }
 
@@ -200,22 +246,26 @@ function codexCapFromEvents(events: StreamEvent[], runtime: Runtime, nowMs: numb
         msg = String((err as { message?: unknown }).message ?? "");
       }
       if (CAP_ERROR_RE.test(msg)) {
+        const until = resolveUnavailableUntil({ text: msg }, nowMs);
+        const display = capDisplayMessage(msg, until.providerResetAt);
         return {
-          ...resolveUnavailableUntil({ text: msg }, nowMs),
+          ...until,
           limitType: null,
-          reason: capReason(runtime, msg.slice(0, 120) || "turn failed"),
+          reason: capReason(runtime, display),
           evidence: { turn_failed: err },
-          providerMessage: providerMessageOf(msg),
+          providerMessage: display,
         };
       }
     }
     if (e.type === "error" && typeof e.message === "string" && CAP_ERROR_RE.test(e.message)) {
+      const until = resolveUnavailableUntil({ text: e.message }, nowMs);
+      const display = capDisplayMessage(e.message, until.providerResetAt);
       return {
-        ...resolveUnavailableUntil({ text: e.message }, nowMs),
+        ...until,
         limitType: null,
-        reason: capReason(runtime, e.message.slice(0, 120)),
+        reason: capReason(runtime, display),
         evidence: { error: e.message },
-        providerMessage: providerMessageOf(e.message),
+        providerMessage: display,
       };
     }
   }
@@ -288,12 +338,13 @@ export function detectUsageCapFromRawLog(raw: string, runtime: Runtime, nowMs = 
     if (sessionEndedSuccessfully(events, runtime)) return null;
     const haystack = textFallbackHaystack(raw, events);
     if (CAP_FALLBACK_RE.test(haystack)) {
+      const until = resolveUnavailableUntil({ text: haystack }, nowMs);
       return {
-        ...resolveUnavailableUntil({ text: haystack }, nowMs),
+        ...until,
         limitType: null,
         reason: capReason(runtime, "stderr/log matched usage-cap pattern"),
         evidence: { matched: haystack.slice(0, 300) },
-        providerMessage: providerMessageOf(haystack),
+        providerMessage: capDisplayMessage(haystack, until.providerResetAt),
       };
     }
   }
@@ -363,12 +414,14 @@ export function recordMuseUsageCap(
   nowMs = Date.now()
 ): UsageCapDetection | null {
   if (failure?.kind !== "usage_cap") return null;
+  const until = resolveUnavailableUntil({ text: failure.message }, nowMs);
+  const display = capDisplayMessage(failure.message, until.providerResetAt);
   const cap: UsageCapDetection = {
-    ...resolveUnavailableUntil({ text: failure.message }, nowMs),
+    ...until,
     limitType: null,
-    reason: capReason("muse_code", failure.message.slice(0, 120) || "usage cap"),
+    reason: capReason("muse_code", display),
     evidence: { muse_failure: failure },
-    providerMessage: providerMessageOf(failure.message),
+    providerMessage: display,
   };
   recordRuntimeAvailability({
     runtime: "muse_code",

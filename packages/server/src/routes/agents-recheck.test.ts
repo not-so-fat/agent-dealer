@@ -209,3 +209,42 @@ test("forced recheck with no stored cap leaves a healthy row alone", async () =>
   assert.equal(body.agent.issues.some((i) => i.code === "usage_capped"), false);
   assert.equal(readRuntimeCapRow("codex_local"), null);
 });
+
+// NOT-733 round 4: a cap observed from secret-bearing provider text must not
+// leak the secret through the recheck response, the health row, or the
+// capacity reason — before AND after the cap phrase.
+test("forced recheck never surfaces secrets from the stored cap observation", async () => {
+  const { recordUsageCapFromEvents } = await import("../runners/usage-cap.js");
+  const { getRuntimeCapacitySnapshot } = await import("../capacity/service.js");
+  const before = "SYNTHETIC_RECHECK_BEARER_BEFORE_003";
+  const after = "SYNTHETIC_RECHECK_CREDENTIAL_AFTER_004";
+  setAccountIdentityForTests({ codex_local: "operator@example.com" });
+  const secretMsg =
+    `Authorization: Bearer ${before} Rate limit exceeded ` + `(credential ${after})`;
+  const cap = recordUsageCapFromEvents(
+    [{ type: "turn.failed", error: { message: secretMsg } }],
+    "codex_local"
+  );
+  assert.ok(cap);
+  const agent = createAgent({ name: "codex-secret", runtime: "codex_local", deckId: randomUUID() });
+  setLiveProbeForTests(probe("unknown", { providerMessage: "timed out" }));
+  const app = await buildApp();
+  const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
+  assert.equal(res.statusCode, 200);
+  const body = RecheckCapacityResult.parse(res.json());
+  assert.equal(body.probe.status, "unknown");
+  const issue = body.agent.issues.find((i) => i.code === "usage_capped");
+  assert.ok(issue, "unknown probe honors the stored cap");
+  assert.equal(issue!.providerMessage, "rate limit exceeded");
+  const serialized = JSON.stringify(body);
+  for (const secret of [before, after]) {
+    assert.ok(!serialized.includes(secret), "recheck response leaks a synthetic secret");
+  }
+  assert.ok(!serialized.includes("Bearer"), "recheck response carries auth material");
+  const row = readRuntimeCapRow("codex_local");
+  assert.ok(row);
+  assert.ok(!row!.reason.includes(before) && !row!.reason.includes(after));
+  const entry = getRuntimeCapacitySnapshot().runtimes.find((r) => r.runtime === "codex_local");
+  assert.ok(entry?.activeCap, "capacity read still carries the active cap");
+  assert.ok(!entry!.activeCap!.reason.includes(before) && !entry!.activeCap!.reason.includes(after));
+});

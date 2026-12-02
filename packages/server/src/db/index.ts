@@ -435,7 +435,7 @@ export function migrate(): void {
   if (!runtimeAvailCols.some((c) => c.name === "limit_type")) {
     db.exec("ALTER TABLE runtime_availability ADD COLUMN limit_type TEXT");
   }
-  // NOT-733: sanitized cap account + provider-verbatim message for re-checks.
+  // NOT-733 round 4: sanitized cap account + allowlisted message for re-checks.
   if (!runtimeAvailCols.some((c) => c.name === "account_id")) {
     db.exec("ALTER TABLE runtime_availability ADD COLUMN account_id TEXT");
   }

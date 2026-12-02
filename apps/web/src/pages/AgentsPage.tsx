@@ -33,6 +33,23 @@ const emptyConfig = (): AgentConfigValue => ({
   allowWorktreeWrite: true,
 });
 
+/**
+ * NOT-733 round 4: the re-check note for one probe verdict. Unknown keeps the
+ * stored wait only when the refreshed row still carries a cap — a healthy
+ * agent (or an old-account cap just invalidated) has no wait to keep, and
+ * must not claim one was kept.
+ */
+export function recheckNoteFor(
+  status: "available" | "capped" | "unknown",
+  stillCapped: boolean
+): string {
+  if (status === "available") return "Capacity available — cap cleared.";
+  if (status === "capped") return "Still capped — updated from the provider.";
+  return stillCapped
+    ? "Capacity unknown — kept the stored wait."
+    : "Capacity unknown — no stored wait.";
+}
+
 export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgentUpdated }: Props) {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
@@ -142,12 +159,10 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
       onRefresh();
       setRecheckNote((m) => ({
         ...m,
-        [agent.id]:
-          result.probe.status === "available"
-            ? "Capacity available — cap cleared."
-            : result.probe.status === "capped"
-              ? "Still capped — updated from the provider."
-              : "Capacity unknown — kept the stored wait.",
+        [agent.id]: recheckNoteFor(
+          result.probe.status,
+          result.agent.issues.some((i) => i.code === "usage_capped")
+        ),
       }));
     } catch (err) {
       setRecheckNote((m) => ({ ...m, [agent.id]: `Re-check failed: ${String(err)}` }));
