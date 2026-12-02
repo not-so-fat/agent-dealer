@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.7 — 2026-12-02
+
+Clean up worker scratch
+
+### Changes
+
+- NOT-728: Agent Dealer: give each developer/reviewer worker session a per-session scratch root (TMPDIR) removed when the session completes (#261)
+- docs: require Agent Deck for developer and reviewer workers (#260)
+
 ## 1.4.6 — 2026-11-25
 
 Derive the CI gate from Actions runs and commit statuses when check-run reads are denied (NOT-670)
