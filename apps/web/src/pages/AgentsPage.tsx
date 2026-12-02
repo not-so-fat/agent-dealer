@@ -270,24 +270,24 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
                         )}
                       </p>
                       {issue.providerMessage && <p className="text-white/50">{issue.providerMessage}</p>}
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={busy || rechecking[agent.id]}
-                          onClick={() => recheck(agent)}
-                          aria-label={`Re-check capacity for ${agent.name}`}
-                          className="btn-ghost text-sm px-3 py-1.5"
-                        >
-                          {rechecking[agent.id] ? "Re-checking…" : "Re-check capacity"}
-                        </button>
-                      </div>
-                      {recheckNote[agent.id] && (
-                        <p role="status" className="text-white/70">
-                          {recheckNote[agent.id]}
-                        </p>
-                      )}
                     </div>
                   ))}
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={busy || rechecking[agent.id]}
+                    onClick={() => recheck(agent)}
+                    aria-label={`Re-check capacity for ${agent.name}`}
+                    className="btn-ghost text-sm px-3 py-1.5"
+                  >
+                    {rechecking[agent.id] ? "Re-checking…" : "Re-check capacity"}
+                  </button>
+                </div>
+                {recheckNote[agent.id] && (
+                  <p role="status" className="text-sm text-white/70">
+                    {recheckNote[agent.id]}
+                  </p>
+                )}
               </div>
             </div>
             <div className="flex gap-2 shrink-0">

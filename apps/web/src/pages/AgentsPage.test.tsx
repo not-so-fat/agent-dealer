@@ -1,7 +1,7 @@
 // NOT-733: the Agents health surface shows cap account/observedAt/provider
-// message on capped rows with an accessible per-agent Re-check capacity
-// button; healthy rows show no button. renderToStaticMarkup pins the markup
-// without a browser.
+// message on capped rows, and every row — capped or not — carries an
+// accessible per-agent Re-check capacity button. renderToStaticMarkup pins
+// the markup without a browser.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -95,8 +95,27 @@ test("unknown cap account renders as unknown", () => {
   assert.ok(html.includes(">Re-check capacity<"), "button still renders");
 });
 
-test("healthy rows show no re-check button", () => {
+test("healthy rows show the re-check button but no cap details", () => {
   const html = render([agentFixture()]);
-  assert.ok(!html.includes("Re-check capacity"), "no button without a stored cap");
+  assert.ok(html.includes(">Re-check capacity<"), "per-agent button renders on every row");
+  assert.ok(
+    html.includes('aria-label="Re-check capacity for Codex Op"'),
+    "button has an accessible per-agent name"
+  );
   assert.ok(!html.includes("Cap account:"), "no cap details without a stored cap");
+});
+
+test("every row carries its own re-check button", () => {
+  const html = render([
+    agentFixture(),
+    agentFixture({
+      id: "00000000-0000-4000-a000-000000000004",
+      name: "Claude Op",
+      runtime: "claude_code",
+      healthy: false,
+      issues: [{ code: "usage_capped", message: "Claude capped until 02:30 PM", capAccount: null }],
+    }),
+  ]);
+  assert.ok(html.includes('aria-label="Re-check capacity for Codex Op"'), "healthy row has a button");
+  assert.ok(html.includes('aria-label="Re-check capacity for Claude Op"'), "capped row has a button");
 });
