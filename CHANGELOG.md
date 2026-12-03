@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.9 — 2026-12-03
+
+Require reviewed SHAs for auto-merge and fresh CI for ready PRs
+
+### Changes
+
+- NOT-747: Agent Dealer: Require the reviewed SHA at auto-merge (#267)
+- 2026-12-03-gha-budget: CI baseline for agent-dealer (#266)
+
 ## 1.4.8 — 2026-12-02
 
 Re-probe stale capacity, support account switches and manual re-checks, and mark externally merged work done
