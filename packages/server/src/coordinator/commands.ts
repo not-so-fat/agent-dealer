@@ -114,7 +114,12 @@ import {
   remediationFromProbe,
   type AuthFailureRouting,
 } from "./runtime-auth-park.js";
-import { AUTO_MERGE_INTENT, OPERATOR_VERIFICATION_INTENT, finalizeAutoMerge } from "./auto-merge.js";
+import {
+  AUTO_MERGE_INTENT,
+  OPERATOR_VERIFICATION_INTENT,
+  finalizeAutoMerge,
+  recordMergeApproval,
+} from "./auto-merge.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { conflictRepairSpent, queueConflictRepairRound } from "./merge-conflict-sync.js";
 import {
@@ -1963,10 +1968,35 @@ function applyEffect(
   }
 
   if (effect.kind === "auto_merge") {
+    // NOT-747: the approval covers exactly the head this reviewer was pinned to —
+    // the SHA reviewer-effect verified as both the reviewed revision and the live
+    // PR head before publishing (the issue.headSha fallback mirrors its legacy
+    // fallback). Recorded in this routing txn, with the park; with no SHA nothing
+    // is recorded and finalize fails closed.
+    const approvedHeadSha = reviewerPinnedHeadSha(causativeItemId) ?? issueNow.headSha;
+    if (approvedHeadSha) {
+      recordMergeApproval({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        headSha: approvedHeadSha,
+        source: "reviewer",
+        stage: issueNow.status,
+        round: issueNow.currentRound,
+        actorType: "reviewer",
+      });
+    }
     return { ...base, pendingAutoMerge: true };
   }
 
   return base;
+}
+
+/** NOT-747: the `inputSha` a reviewer work item was pinned to (null when absent). */
+function reviewerPinnedHeadSha(workItemId: string): string | null {
+  const item = getWorkItem(workItemId);
+  if (!item || item.kind !== "reviewer") return null;
+  const sha = parseWorkItemPayload(item.payloadJson).inputSha;
+  return typeof sha === "string" && sha ? sha : null;
 }
 
 /**
@@ -2453,6 +2483,22 @@ export function resolveHumanActionAndAdvance(
           ...(operatorNote ? { note: operatorNote } : {}),
         },
       });
+      // NOT-747: a human final-review Merge approves the head Dealer showed for
+      // review (issue.headSha). retry_merge and operator verified/waive approve
+      // nothing new — finalize keeps merging only the already-recorded SHA, so a
+      // retry can never carry an approval onto a head that moved since.
+      if (resolution.actionType === "final_review" && issue.headSha) {
+        recordMergeApproval({
+          issueId: issue.id,
+          workflowInstanceId: instance.id,
+          headSha: issue.headSha,
+          source: "final_review",
+          stage: "final_review",
+          round: issue.currentRound,
+          actorType: "human",
+          actorRef: resolvedBy,
+        });
+      }
       transitionIssue(issue.id, "final_review", {
         currentOwner: "system",
         currentIntent: AUTO_MERGE_INTENT,

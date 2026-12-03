@@ -31,7 +31,11 @@ import {
   appendWorkflowEvent,
   completeWorkflowInstance,
   getActiveWorkflowInstance,
+  listWorkflowEventsForIssue,
 } from "../repository/workflow-events.js";
+import { enqueueWorkItem, listWorkItemsForIssue } from "../repository/work-items.js";
+import { getAgent } from "../repository/agents.js";
+import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapshot.js";
 import {
   createHumanAction,
   findOpenHumanAction,
@@ -60,10 +64,20 @@ const run = promisify(execFile);
 export const GH_MERGE_TIMEOUT_MS = 20_000;
 
 /** `alreadyMerged`: GitHub reported the PR merged before this call — not a merge
- * Dealer just made (crash recovery, or a human merged it by hand). */
-export type MergePrResult = { ok: true; alreadyMerged?: boolean } | { ok: false; reason: string };
+ * Dealer just made (crash recovery, or a human merged it by hand).
+ * NOT-747 `headMoved`: the PR head was confirmed (by a successful read) to be a
+ * different SHA than `expectedHeadSha`; the PR was left unmerged. */
+export type MergePrResult =
+  | { ok: true; alreadyMerged?: boolean }
+  | { ok: false; reason: string; headMoved?: { currentHeadSha: string } };
 
-export type MergePr = (opts: { cwd: string; number: number; matchHeadSha?: string }) => Promise<MergePrResult>;
+/**
+ * NOT-747: `expectedHeadSha` is the reviewed/approved head (required — the
+ * 2026-12-03-gha-budget optional `matchHeadSha` pin is now mandatory). The
+ * production adapter passes it to GitHub as the merge's atomic precondition
+ * (`--match-head-commit`), so only that exact head can merge.
+ */
+export type MergePr = (opts: { cwd: string; number: number; expectedHeadSha: string }) => Promise<MergePrResult>;
 
 /** Must match projection.ts's auto_merge currentIntent — recovery keys off this string. */
 export const AUTO_MERGE_INTENT = "Auto-merging approved PR";
@@ -157,16 +171,46 @@ export function ghErrorReason(err: unknown, fallback: string, cwd?: string): str
   return (e.stderr || e.stdout || e.message || fallback).trim() || fallback;
 }
 
+/** NOT-747: one bounded `gh pr view` read of the PR's head and state. */
+async function readPrHead(
+  cwd: string,
+  number: number
+): Promise<{ ok: true; headRefOid: string; state: string } | { ok: false; reason: string }> {
+  try {
+    const { stdout } = await run("gh", ["pr", "view", String(number), "--json", "headRefOid,state"], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    const parsed = JSON.parse(stdout) as { headRefOid?: unknown; state?: unknown };
+    if (typeof parsed.headRefOid !== "string" || !parsed.headRefOid || typeof parsed.state !== "string") {
+      return { ok: false, reason: "gh pr view returned no head SHA" };
+    }
+    return { ok: true, headRefOid: parsed.headRefOid, state: parsed.state };
+  } catch (err) {
+    return { ok: false, reason: ghErrorReason(err, "gh pr view failed", cwd) };
+  }
+}
+
 /**
  * Production: squash-merge only — async + timed. Draft promotion is a separate
  * step (`promoteAndAwaitReadyCi`, 2026-12-03-gha-budget) that waits for the
  * ready-head CI run; merging straight after `gh pr ready` would merge on the
- * skipped draft snapshot. `matchHeadSha` pins the merge to the verified head.
+ * skipped draft snapshot.
+ *
+ * NOT-747: the merge always carries the approved SHA as GitHub's atomic
+ * expected-head guard (`--match-head-commit`); a prior head read alone would
+ * leave a race. A missing SHA fails closed without calling `gh`. A refused merge
+ * re-reads the head so a confirmed move is reported as `headMoved` (routed to
+ * re-review) instead of a generic failure; an unreadable head stays a plain
+ * failure — never a merge.
  */
-export const realMergePr: MergePr = async ({ cwd, number, matchHeadSha }) => {
+export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha }) => {
+  if (!expectedHeadSha) {
+    return { ok: false, reason: "no approved head SHA to pin the merge to" };
+  }
   try {
-    const pin = matchHeadSha ? ["--match-head-commit", matchHeadSha] : [];
-    await run("gh", ["pr", "merge", String(number), "--squash", ...pin], {
+    await run("gh", ["pr", "merge", String(number), "--squash", "--match-head-commit", expectedHeadSha], {
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
@@ -176,9 +220,71 @@ export const realMergePr: MergePr = async ({ cwd, number, matchHeadSha }) => {
     const reason = ghErrorReason(err, "gh pr merge failed", cwd);
     // Crash between a successful merge and the done-transition: retry must not escalate.
     if (ALREADY_MERGED.test(reason)) return { ok: true, alreadyMerged: true };
+    // The guard refused (or anything else failed): confirm whether the head moved.
+    // A timeout is not re-read — the merge may still land, and recovery's
+    // already-merged path reconciles it.
+    if (!isGhTimeoutError(err)) {
+      const after = await readPrHead(cwd, number);
+      if (after.ok && after.state !== "MERGED" && after.headRefOid !== expectedHeadSha) {
+        return { ok: false, reason, headMoved: { currentHeadSha: after.headRefOid } };
+      }
+    }
     return { ok: false, reason };
   }
 };
+
+/** NOT-747: who approved the head a merge park may merge. */
+export type MergeApprovalSource = "reviewer" | "final_review";
+
+/**
+ * NOT-747: durably record the exact head a merge park is authorized to merge.
+ * Callers append it inside the same transaction as the park, so a crash can never
+ * leave a park without its approval (or an approval for a different park).
+ */
+export function recordMergeApproval(input: {
+  issueId: string;
+  workflowInstanceId: string;
+  headSha: string;
+  source: MergeApprovalSource;
+  stage: string;
+  round: number | null;
+  actorType?: "reviewer" | "human" | "system";
+  actorRef?: string | null;
+}): void {
+  appendWorkflowEvent({
+    issueId: input.issueId,
+    workflowInstanceId: input.workflowInstanceId,
+    workerSessionId: null,
+    type: "auto_merge.approved",
+    actorType: input.actorType ?? "system",
+    actorRef: input.actorRef ?? null,
+    stage: input.stage,
+    round: input.round,
+    payload: { headSha: input.headSha, source: input.source },
+  });
+}
+
+/**
+ * NOT-747: the latest recorded approval in this workflow instance — the only head
+ * finalize may merge. Null when none is recorded (or it is unreadable): the merge
+ * then fails closed. A later head never inherits it: retry_merge, operator
+ * verification, and conflict sync re-use this exact SHA, and a moved head is
+ * routed to a fresh review whose approval records a new one.
+ */
+export function readMergeApproval(issueId: string, workflowInstanceId: string): { headSha: string } | null {
+  const events = listWorkflowEventsForIssue(issueId);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.workflowInstanceId !== workflowInstanceId || e.type !== "auto_merge.approved") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown };
+      return typeof payload.headSha === "string" && payload.headSha ? { headSha: payload.headSha } : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 let mergePrImpl: MergePr = realMergePr;
 
@@ -304,12 +410,25 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     return escalateMergeFailure(issue, instance.id, `Auto-merge failed: ${resolvedCwd.reason}`);
   }
 
+  // NOT-747: only the exact head a review approved may merge. No recorded approval
+  // means no proof of what was approved — fail closed rather than merge whatever
+  // the PR head happens to be.
+  const approval = readMergeApproval(issue.id, instance.id);
+  if (!approval) {
+    return escalateMergeFailure(
+      issue,
+      instance.id,
+      "Auto-merge refused: no approved head SHA is recorded for this PR, so Dealer cannot prove " +
+        "which head the approval covers. The PR stays unmerged."
+    );
+  }
+
   // 2026-12-03-gha-budget: promotion is split from merge. Mark the draft ready,
   // then wait for existing CI on the exact unchanged head — a skipped draft run
   // never authorizes the merge. Any non-proceed outcome is a bounded operator
-  // handoff (no rerun, dispatch, or push).
+  // handoff (no rerun, dispatch, or push) — except a confirmed head move, which
+  // NOT-747 routes to one re-review pinned to the new head.
   const gate = readyCiGateOverride ?? (mergePrImpl === realMergePr ? promoteAndAwaitReadyCi : null);
-  let matchHeadSha: string | undefined;
   if (gate) {
     const ready = await gate({
       issueId: issue.id,
@@ -317,25 +436,43 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       round: issue.currentRound,
       cwd: resolvedCwd.cwd,
       number: issue.prNumber,
-      expectedHeadSha: issue.headSha ?? null,
+      // NOT-747: the gate compares the sampled head with the persisted approval.
+      expectedHeadSha: approval.headSha,
       baseRef: issue.baseBranch,
       timeoutMs: readyCiConfig.timeoutMs,
       intervalMs: readyCiConfig.intervalMs,
     });
+    if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approval.headSha) {
+      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
+    }
     if (ready.kind !== "proceed") {
       return escalateMergeFailure(issue, instance.id, `Auto-merge held: ${ready.reason}`, {
         [MERGE_FAILURE_EVIDENCE_KEY]: true,
         [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
       });
     }
-    matchHeadSha = ready.headSha ?? undefined;
+    // A proceed on any head but the approved one (null = already merged) is a
+    // move the approval never covered.
+    if (ready.headSha && ready.headSha !== approval.headSha) {
+      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
+    }
   }
 
-  let merge = await mergePrImpl({ cwd: resolvedCwd.cwd, number: issue.prNumber, ...(matchHeadSha ? { matchHeadSha } : {}) });
+  // The merge is always pinned to the approved SHA (atomic expected-head guard).
+  let merge = await mergePrImpl({
+    cwd: resolvedCwd.cwd,
+    number: issue.prNumber,
+    expectedHeadSha: approval.headSha,
+  });
+  if (!merge.ok && merge.headMoved) {
+    return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
+  }
   // NOT-310: a not-mergeable failure is staleness Dealer can resolve itself —
   // sync the base, re-verify, retry — instead of escalating with no way forward.
   // Anything the sync refuses or cannot fix degrades to today's escalation.
   // retry_merge parks into this same finalize, so it is covered automatically.
+  // NOT-747: the sync starts only from the approved head, and a synced head is a
+  // new SHA — it goes to re-review, never merged on the old approval.
   if (!merge.ok && isMergeConflictFailure(merge.reason) && issue.branch) {
     const sync = await runMergeConflictSync({
       issueId: issue.id,
@@ -346,9 +483,19 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       prNumber: issue.prNumber,
       mergeReason: merge.reason,
       mergePr: mergePrImpl,
+      approvedHeadSha: approval.headSha,
     });
     if (sync.outcome === "merged") {
       merge = sync.alreadyMerged ? { ok: true, alreadyMerged: true } : { ok: true };
+    } else if (sync.outcome === "head_moved") {
+      if (!sync.headSha) {
+        return escalateMergeFailure(
+          issue,
+          instance.id,
+          `Auto-merge failed: ${merge.reason} (synced ${issue.baseBranch} but could not read the new head to re-review)`
+        );
+      }
+      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, sync.headSha);
     } else if (sync.outcome === "repair_queued") {
       return {
         applied: true,
@@ -681,6 +828,86 @@ function operatorActionHeadSha(action: { evidenceJson: string | null }): string 
   } catch {
     return null;
   }
+}
+
+/**
+ * NOT-747: the PR head was confirmed to have moved off the approved SHA (before the
+ * merge, during it, or by Dealer's own base sync). The approval does not cover the
+ * new head, so the PR stays unmerged and exactly one reviewer is queued pinned to
+ * it: final_review → reviewing, issue.headSha re-pinned. Its approve re-parks with
+ * a fresh approval for that SHA.
+ *
+ * Idempotent: only the merge park (final_review) moves, inside one transaction —
+ * a replay or racing finalize after the transition finds `reviewing` and is a
+ * no-op, so one move queues exactly one reviewer. The key names both SHAs; a
+ * suffix only avoids colliding with a terminal item from an earlier identical
+ * move (an A→B→A→B cycle), which would otherwise strand the issue in reviewing.
+ */
+export function routeHeadMovedToReview(
+  issueId: string,
+  workflowInstanceId: string,
+  approvedHeadSha: string,
+  currentHeadSha: string
+): AutoMergeFinalizeResult {
+  return getDb().transaction((): AutoMergeFinalizeResult => {
+    const current = getIssue(issueId)!;
+    const active = getActiveWorkflowInstance(issueId);
+    const noop: AutoMergeFinalizeResult = {
+      applied: true,
+      issueStatus: current.status,
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: current.status === "done",
+      triggerReflect: false,
+    };
+    if (!active || active.id !== workflowInstanceId || current.status !== "final_review") return noop;
+
+    const baseKey = `${active.id}:reviewer:merge-head-moved:${approvedHeadSha}:${currentHeadSha}`;
+    const taken = new Set(listWorkItemsForIssue(issueId).map((w) => w.idempotencyKey));
+    let idempotencyKey = baseKey;
+    for (let n = 2; taken.has(idempotencyKey); n++) idempotencyKey = `${baseKey}:${n}`;
+
+    transitionIssue(issueId, "reviewing", {
+      currentOwner: "reviewer",
+      currentIntent:
+        `PR head moved from approved ${approvedHeadSha.slice(0, 8)} to ${currentHeadSha.slice(0, 8)}; ` +
+        `re-reviewing before merge`,
+      headSha: currentHeadSha,
+    });
+    const reviewerAgent = current.reviewerAgentId ? getAgent(current.reviewerAgentId) : null;
+    const item = enqueueWorkItem({
+      issueId,
+      workflowInstanceId: active.id,
+      kind: "reviewer",
+      round: current.currentRound,
+      payload: {
+        inputSha: currentHeadSha,
+        mergeHeadMoved: { approvedHeadSha },
+        profileSnapshot: reviewerAgent
+          ? serializeProfileSnapshot(buildProfileSnapshot(reviewerAgent, "reviewer"))
+          : null,
+      },
+      idempotencyKey,
+    });
+    appendWorkflowEvent({
+      issueId,
+      workflowInstanceId: active.id,
+      workerSessionId: null,
+      type: "auto_merge.head_moved",
+      actorType: "system",
+      stage: "reviewing",
+      round: current.currentRound,
+      payload: { approvedHeadSha, currentHeadSha, workItemId: item.id },
+    });
+    return {
+      applied: true,
+      issueStatus: "reviewing",
+      nextWorkItemId: item.id,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  })();
 }
 
 function escalateMergeFailure(

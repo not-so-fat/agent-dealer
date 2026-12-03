@@ -17,7 +17,7 @@ const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agen
 const { createIssue, getIssue } = await import("../repository/issues.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
-const { claimWorkItem } = await import("../repository/work-items.js");
+const { claimWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { startWorkflow, applyCompletion, resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
 const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTests } = await import(
@@ -47,7 +47,7 @@ before(() => {
 
 /** Every call the gate or merge makes, in order — proves what never happened (rerun/dispatch/push). */
 let log: string[] = [];
-let mergeCalls: Array<{ number: number; matchHeadSha?: string }> = [];
+let mergeCalls: Array<{ number: number; expectedHeadSha?: string }> = [];
 
 beforeEach(() => {
   getDb().exec(`
@@ -60,7 +60,7 @@ beforeEach(() => {
   mergeCalls = [];
   setMergePrForTests(async (opts) => {
     log.push("merge");
-    mergeCalls.push({ number: opts.number, matchHeadSha: opts.matchHeadSha });
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
     return { ok: true };
   });
   // A push or base sync would go through these — record any use as a violation.
@@ -244,7 +244,7 @@ test("promotion then merge only after the fresh ready-head run completes green, 
   const issueId = await approveIssue();
 
   assert.equal(getIssue(issueId)!.status, "done");
-  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
   const readyAt = log.indexOf("markReady");
   const mergeAt = log.indexOf("merge");
   assert.ok(readyAt >= 0 && mergeAt > readyAt, "promotion is a separate step before the merge");
@@ -298,23 +298,38 @@ test("retry_merge after the handoff resumes the same head's wait: the skipped ru
   resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "retry_merge");
   assert.equal(resolved.ok, true);
   assert.equal(getIssue(issueId)!.status, "done");
-  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
   assertNoRerunDispatchOrPush();
 });
 
-test("a head that moved after review is never merged", async () => {
+/** NOT-747: a confirmed move is routed to exactly one re-review pinned to the new head. */
+function assertReReviewPinnedTo(issueId: string, sha: string) {
+  assert.equal(openEscalation(issueId), undefined, "a confirmed move is a re-review, not an operator handoff");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+  assert.equal(getIssue(issueId)!.headSha, sha);
+  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]!.kind, "reviewer");
+  assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, sha);
+  const moved = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.head_moved");
+  assert.equal(moved.length, 1);
+  assert.equal(JSON.parse(moved[0]!.payloadJson!).currentHeadSha, sha);
+}
+
+test("a head that moved after review is never merged; NOT-747: it is re-reviewed", async () => {
   useGate(fakeGh({ head: "def456" }));
   const issueId = await approveIssue();
   assert.equal(mergeCalls.length, 0);
-  assert.match(getIssue(issueId)!.currentIntent ?? "", /head moved from reviewed abc123 to def456/);
-  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "head_moved");
+  assertReReviewPinnedTo(issueId, "def456");
+  assertNoRerunDispatchOrPush();
 });
 
-test("a head pushed while ready-head CI ran is never merged", async () => {
+test("a head pushed while ready-head CI ran is never merged; NOT-747: it is re-reviewed", async () => {
   useGate(fakeGh({ head: [HEAD, "def456"], preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshGreen]] }));
   const issueId = await approveIssue();
   assert.equal(mergeCalls.length, 0);
-  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "head_moved");
+  assertReReviewPinnedTo(issueId, "def456");
+  assertNoRerunDispatchOrPush();
 });
 
 test("a repo whose CI does not run on ready_for_review keeps promote-then-merge (draft run was real)", async () => {
@@ -350,7 +365,7 @@ test("an unrelated green run first, then CI pending, then CI green: merges only 
   );
   const issueId = await approveIssue();
   assert.equal(getIssue(issueId)!.status, "done");
-  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
   const readyAt = log.indexOf("markReady");
   const mergeAt = log.indexOf("merge");
   assert.equal(log.slice(readyAt, mergeAt).filter((l) => l.startsWith("sleep")).length, 2);
