@@ -26,14 +26,16 @@ alwaysApply: false
 
 ## Versioning — human agrees first
 
+Merge feature and fix PRs to `main` without bumping, tagging, or publishing.
+Cut a release when the box needs it or several changes have accumulated, after
+Yusuke requests the release and specifies the bump level.
+
 | Surface | Tracks |
 |---------|--------|
 | Workspaces + git tag `vX.Y.Z` | Agreed `X.Y.Z` |
 | npm `agent-dealer` | Same semver as git |
 
-```bash
-npm version X.Y.Z --workspaces --include-workspace-root --no-git-tag-version
-```
+Use `release:prepare` below to apply the agreed version.
 
 ## Tracked scripts (cloneable)
 

@@ -39,6 +39,12 @@ Dashboard + API: **http://localhost:2222** (single port when UI is bundled).
 - No `npm login`, no OTP: a normal release never touches npm credentials. Publishing
   happens in GitHub Actions with npm trusted publishing (OIDC).
 
+## Release cadence
+
+Merge feature and fix PRs to `main` without bumping, tagging, or publishing.
+Cut a release when the box needs it or several changes have accumulated, after
+Yusuke requests the release and specifies the bump level.
+
 ## Release order
 
 One command per phase; the scripts own every mechanical step (`scripts/release.mjs`).
@@ -46,7 +52,7 @@ The owner's release request is the only human step.
 
 1. From a clean, up-to-date `main`: `npm run release:prepare -- <patch|minor|major|X.Y.Z> --summary "<one line why>"`
    bumps every manifest, internal pin and the lockfile, stubs the CHANGELOG from `git log vPREV..HEAD`, runs `build:release` + `install:smoke`, commits `Ship X.Y.Z: <why>` and opens the PR.
-2. Edit the CHANGELOG stub in the PR if the bullets need rewording (the bump level and summary are the only judgment calls).
+2. Edit the CHANGELOG stub in the PR if the bullets need rewording.
 3. From the `release/X.Y.Z` branch: `npm run release:finish` waits for CI, squash-merges and pushes the `vX.Y.Z` tag.
 4. The agent watches `.github/workflows/release.yml` (triggered by the tag push) to the end:
    it guards (tag == version, commit on `main`, CHANGELOG section), publishes `agent-dealer@X.Y.Z`
