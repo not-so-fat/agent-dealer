@@ -12,16 +12,25 @@
 // This gate runs between reviewer approve and `gh pr merge`:
 //
 //   1. Read the PR. The head must still be the reviewed head (exact SHA).
-//   2. Decide whether the base ref's workflows run on `ready_for_review`
+//   2. Read the base ref's workflows that run on `ready_for_review`
 //      ("draft-gated"). Unknown reads as draft-gated (fail closed). Repos whose
 //      workflows do not run on ready keep today's behavior: their draft run is
-//      the real run, so promotion triggers nothing worth waiting for.
+//      the real run, so promotion triggers nothing worth waiting for. The
+//      ready-triggered workflows *without* a `paths`/`paths-ignore` filter on
+//      `pull_request` (this repo: `CI`) are the *required* ready-head
+//      workflows — they always run on promotion, so their absence means CI has
+//      not been observed yet. Path-filtered ones (`Visual`) may legitimately
+//      not run and are only checked when they appear.
 //   3. Draft-gated + draft: snapshot the Actions run ids that already exist for
 //      the head (the draft runs), record them durably in an
 //      `auto_merge.ready_promoted` event, then `gh pr ready`.
-//   4. Poll the existing Actions runs for that exact head until a run that was
-//      not in the pre-promotion snapshot has completed. Only those fresh runs
-//      can authorize the merge; a pre-promotion (skipped) run never can.
+//   4. Poll the existing Actions runs for that exact head until every
+//      required workflow has a fresh run (not in the pre-promotion snapshot)
+//      that completed success/neutral, and every visible fresh run has
+//      completed without failing. Run listing is eventually consistent, so an
+//      unrelated fresh green run never authorizes the merge while a required
+//      workflow's run is absent or pending; a pre-promotion (skipped) run
+//      never can. Unknown/empty required sets hand off (fail closed).
 //   5. Re-read the head; the caller merges with `--match-head-commit`.
 //
 // Failure is a bounded operator handoff: a failed fresh run, Actions never
@@ -66,8 +75,16 @@ export interface ReadyCiGh {
   markReady(opts: { cwd: string; number: number }): Promise<void>;
   /** Actions runs for exactly `headSha`. Throws on any `gh` failure. */
   listRunsForHead(opts: { cwd: string; headSha: string }): Promise<ReadyCiRun[]>;
-  /** Do base-ref workflows run on `ready_for_review`? null = unknown. */
-  draftGated(opts: { cwd: string; baseRef: string }): Promise<boolean | null>;
+  /** Base-ref workflows that run on `ready_for_review`. null = unknown. */
+  readyWorkflows(opts: { cwd: string; baseRef: string }): Promise<ReadyWorkflow[] | null>;
+}
+
+/** A base-ref workflow that runs on `pull_request` `ready_for_review`. */
+export interface ReadyWorkflow {
+  /** Actions `workflowName`: the top-level `name:`, else the file path (GitHub's fallback). */
+  name: string;
+  /** Has a `paths`/`paths-ignore` filter on `pull_request`, so it may not run at all. */
+  pathFiltered: boolean;
 }
 
 export type ReadyCiOutcome =
@@ -106,7 +123,39 @@ export function workflowRunsOnReadyForReview(content: string): boolean {
   return false;
 }
 
-async function baseRefDraftGated(cwd: string, baseRef: string): Promise<boolean | null> {
+/** Top-level `name:` of a workflow file (what Actions reports as `workflowName`), else null. */
+export function workflowName(content: string): string | null {
+  for (const line of content.split("\n")) {
+    const m = /^name\s*:\s*(.*?)\s*$/.exec(line.replace(/\s+#.*$/, ""));
+    if (!m) continue;
+    const v = m[1]!.replace(/^(["'])(.*)\1$/, "$2").trim();
+    return v || null;
+  }
+  return null;
+}
+
+/** Does the `pull_request` trigger in the `on:` block carry a `paths`/`paths-ignore` filter? */
+export function workflowPullRequestPathFiltered(content: string): boolean {
+  const lines = content.split("\n");
+  const onIdx = lines.findIndex((l) => /^\s*["']?on["']?\s*:/.test(l));
+  if (onIdx < 0) return false;
+  let prIndent = -1;
+  for (let i = onIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!.replace(/#.*$/, "");
+    if (!line.trim()) continue;
+    if (/^\S/.test(line)) break;
+    const indent = line.length - line.trimStart().length;
+    if (prIndent >= 0 && indent <= prIndent) prIndent = -1;
+    if (prIndent < 0) {
+      if (/^\s*pull_request\s*:/.test(line)) prIndent = indent;
+      continue;
+    }
+    if (/^\s*paths(-ignore)?\s*:/.test(line)) return true;
+  }
+  return false;
+}
+
+async function baseRefReadyWorkflows(cwd: string, baseRef: string): Promise<ReadyWorkflow[] | null> {
   let listing: string;
   try {
     listing = (
@@ -122,6 +171,7 @@ async function baseRefDraftGated(cwd: string, baseRef: string): Promise<boolean 
     .split("\n")
     .map((s) => s.trim())
     .filter((f) => f && /\.ya?ml$/i.test(f));
+  const out: ReadyWorkflow[] = [];
   for (const file of files) {
     let content: string;
     try {
@@ -130,9 +180,10 @@ async function baseRefDraftGated(cwd: string, baseRef: string): Promise<boolean 
     } catch {
       return null;
     }
-    if (workflowRunsOnReadyForReview(content)) return true;
+    if (!workflowRunsOnReadyForReview(content)) continue;
+    out.push({ name: workflowName(content) ?? file, pathFiltered: workflowPullRequestPathFiltered(content) });
   }
-  return false;
+  return out;
 }
 
 function parseRuns(stdout: string): ReadyCiRun[] {
@@ -176,7 +227,7 @@ export const realReadyCiGh: ReadyCiGh = {
     );
     return parseRuns(stdout);
   },
-  draftGated: ({ cwd, baseRef }) => baseRefDraftGated(cwd, baseRef),
+  readyWorkflows: ({ cwd, baseRef }) => baseRefReadyWorkflows(cwd, baseRef),
 };
 
 /** The pre-promotion run ids recorded for `headSha`, or null when this head was never promoted by the gate. */
@@ -247,7 +298,12 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     };
   }
   const head = view.headSha;
-  const gated = (await gh.draftGated({ cwd: opts.cwd, baseRef: opts.baseRef })) !== false;
+  const readyWorkflows = await gh.readyWorkflows({ cwd: opts.cwd, baseRef: opts.baseRef });
+  const gated = readyWorkflows == null || readyWorkflows.length > 0;
+  // The workflows whose fresh ready-head run must be observed green. Empty
+  // while gated (unknown, or only path-filtered ready workflows) = nothing
+  // identifies the ready-head CI, so the gate hands off after promotion.
+  const required = [...new Set((readyWorkflows ?? []).filter((w) => !w.pathFiltered).map((w) => w.name))];
 
   let preRunIds: number[] | null = readPromotionRecord(opts.issueId, head);
 
@@ -288,6 +344,19 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   // a human or before the gate existed): its CI already ran on a ready head.
   if (!gated || preRunIds == null) return { kind: "proceed", headSha: head, waited: false };
 
+  if (required.length === 0) {
+    return {
+      kind: "ci_unavailable",
+      reason:
+        (readyWorkflows == null
+          ? `Cannot read the ${opts.baseRef} workflows to identify the ready-head CI for ${short(head)}`
+          : `No ${opts.baseRef} workflow always runs on ready_for_review (only path-filtered ones), so ` +
+            `ready-head CI for ${short(head)} cannot be identified`) +
+        `. ${NO_AUTOMATIC_RETRY} An authorized operator can merge by hand once CI for this head is verified.`,
+      headSha: head,
+    };
+  }
+
   const pre = new Set(preRunIds);
   const deadline = now() + opts.timeoutMs;
   let lastFresh: ReadyCiRun[] = [];
@@ -297,8 +366,11 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
       const runs = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
       lastError = null;
       lastFresh = runs.filter((r) => !pre.has(r.id) && (r.event == null || r.event === "pull_request"));
-      const completed = lastFresh.length > 0 && lastFresh.every((r) => r.status === "completed");
-      if (completed) {
+      const completed = lastFresh.every((r) => r.status === "completed");
+      const requiredGreen = required.every((name) =>
+        lastFresh.some((r) => r.name === name && OK_CONCLUSIONS.has(r.conclusion ?? ""))
+      );
+      if (lastFresh.length > 0 && completed) {
         const failed = lastFresh.filter(
           (r) => !OK_CONCLUSIONS.has(r.conclusion ?? "") && !NEUTRAL_CONCLUSIONS.has(r.conclusion ?? "")
         );
@@ -310,18 +382,24 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
             headSha: head,
           };
         }
-        if (lastFresh.some((r) => OK_CONCLUSIONS.has(r.conclusion ?? ""))) break;
+        // Every required workflow (CI) observed green; an unrelated fresh green
+        // run alone never authorizes while CI is absent from the listing.
+        if (requiredGreen) break;
       }
     } catch (err) {
       lastError = errText(err);
     }
     if (now() >= deadline) {
       const minutes = Math.round(opts.timeoutMs / 60_000);
+      const missing = required.filter((name) => !lastFresh.some((r) => r.name === name));
       const what =
         lastFresh.length === 0
           ? `GitHub Actions did not start a ready-head run for ${short(head)} within ${minutes} min ` +
             `(draft runs were skipped and cannot authorize the merge)`
-          : `the ready-head run for ${short(head)} did not finish green within ${minutes} min`;
+          : missing.length > 0
+            ? `GitHub Actions did not start a ready-head run of ${missing.join(", ")} for ${short(head)} ` +
+              `within ${minutes} min (other workflows' runs cannot authorize the merge)`
+            : `the ready-head run of ${required.join(", ")} for ${short(head)} did not finish green within ${minutes} min`;
       return {
         kind: "ci_unavailable",
         reason:

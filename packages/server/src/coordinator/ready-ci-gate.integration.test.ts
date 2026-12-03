@@ -23,7 +23,13 @@ const { ReviewerResult } = await import("./reviewer-result.js");
 const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTests } = await import(
   "./auto-merge.js"
 );
-const { promoteAndAwaitReadyCi, workflowRunsOnReadyForReview, READY_PROMOTED_EVENT } = await import(
+const {
+  promoteAndAwaitReadyCi,
+  workflowRunsOnReadyForReview,
+  workflowName,
+  workflowPullRequestPathFiltered,
+  READY_PROMOTED_EVENT,
+} = await import(
   "./ready-ci-gate.js"
 );
 const { setConflictSyncGitExecForTests, setConflictSyncGithubForTests } = await import("./merge-conflict-sync.js");
@@ -112,8 +118,16 @@ function fakeGh(opts: {
       afterIdx++;
       return runs;
     },
-    async draftGated() {
-      return opts.gated === undefined ? true : opts.gated;
+    async readyWorkflows() {
+      const gated = opts.gated === undefined ? true : opts.gated;
+      if (gated == null) return null;
+      // Mirrors this repo: `CI` always runs on ready; `Visual` is path-filtered.
+      return gated
+        ? [
+            { name: "CI", pathFiltered: false },
+            { name: "Visual", pathFiltered: true },
+          ]
+        : [];
     },
   };
 }
@@ -140,6 +154,7 @@ const skippedDraftRun: ReadyCiRun = { id: 1, status: "completed", conclusion: "s
 const freshRunning: ReadyCiRun = { id: 2, status: "in_progress", conclusion: null, event: "pull_request", name: "CI" };
 const freshGreen: ReadyCiRun = { id: 2, status: "completed", conclusion: "success", event: "pull_request", name: "CI" };
 const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure", event: "pull_request", name: "CI" };
+const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
 
 function newIssue(): string {
   return createIssue({
@@ -310,7 +325,47 @@ test("a repo whose CI does not run on ready_for_review keeps promote-then-merge 
   assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0);
 });
 
-test("unknown workflow triggers fail closed to waiting for a ready-head run", async () => {
+test("an unrelated fresh green run never authorizes the merge while the CI run is absent", async () => {
+  // Listing is eventually consistent: `Visual` registered and finished green,
+  // `CI` never shows up inside the bound → handoff, no merge.
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, visualGreen]] }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0, "a green Visual run must not stand in for CI");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /did not start a ready-head run of CI for abc123/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 4);
+  assertNoRerunDispatchOrPush();
+});
+
+test("an unrelated green run first, then CI pending, then CI green: merges only after CI", async () => {
+  useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [
+        [skippedDraftRun, visualGreen],
+        [skippedDraftRun, visualGreen, freshRunning],
+        [skippedDraftRun, visualGreen, freshGreen],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  const readyAt = log.indexOf("markReady");
+  const mergeAt = log.indexOf("merge");
+  assert.equal(log.slice(readyAt, mergeAt).filter((l) => l.startsWith("sleep")).length, 2);
+  assertNoRerunDispatchOrPush();
+});
+
+test("a skipped CI run on the ready head cannot authorize the merge", async () => {
+  const freshSkipped: ReadyCiRun = { ...freshGreen, conclusion: "skipped" };
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshSkipped, visualGreen]] }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /ready-head run of CI for abc123 did not finish green/);
+});
+
+test("unknown workflow triggers fail closed: promote, then hand off without merging", async () => {
   useGate(fakeGh({ gated: null, preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun]] }));
   const issueId = await approveIssue();
   assert.equal(mergeCalls.length, 0);
@@ -327,6 +382,26 @@ test("workflowRunsOnReadyForReview reads the on: block only", () => {
   assert.equal(workflowRunsOnReadyForReview("on:\n  pull_request:\n    branches: [main]\njobs:\n  ready_for_review: {}\n"), false);
   assert.equal(workflowRunsOnReadyForReview("on:\n  push: # ready_for_review\njobs: {}\n"), false);
   assert.equal(workflowRunsOnReadyForReview("jobs: {}\n"), false);
+});
+
+test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
+  assert.equal(workflowName("# c\nname: \"My CI\" # x\non: push\n"), "My CI");
+  assert.equal(workflowName("on: push\njobs:\n  a:\n    name: job\n"), null);
+  const filtered = "on:\n  pull_request:\n    types: [ready_for_review]\n    paths-ignore:\n      - docs/**\n";
+  assert.equal(workflowPullRequestPathFiltered(filtered), true);
+  // A `paths` filter on push only does not make the pull_request trigger optional.
+  const pushOnly =
+    "on:\n  push:\n    paths: [src/**]\n  pull_request:\n    types: [ready_for_review]\njobs:\n  a:\n    paths: x\n";
+  assert.equal(workflowPullRequestPathFiltered(pushOnly), false);
+});
+
+test("this repo: CI is the required ready-head workflow, Visual is path-filtered", () => {
+  const root = path.resolve(import.meta.dirname, "../../../..");
+  const read = (f: string) => fs.readFileSync(path.join(root, ".github/workflows", f), "utf8");
+  assert.equal(workflowName(read("ci.yml")), "CI");
+  assert.equal(workflowPullRequestPathFiltered(read("ci.yml")), false);
+  assert.equal(workflowName(read("visual.yml")), "Visual");
+  assert.equal(workflowPullRequestPathFiltered(read("visual.yml")), true);
 });
 
 test("this repo's own ci.yml and visual.yml are draft-gated", () => {
