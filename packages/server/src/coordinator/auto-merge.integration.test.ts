@@ -477,7 +477,7 @@ function initNot310Repos(opts: { conflict: boolean; upToDate?: boolean }): {
   local: string;
   baseMovedSha: string;
   /** NOT-747: the branch tip Dealer handed off (the head a review approves). */
-  handoff: typeof cleanHandoff & { headSha: string };
+  handoff: Omit<typeof cleanHandoff, "headSha"> & { headSha: string };
 } {
   assert.equal(
     opts.upToDate === true && opts.conflict === true,
