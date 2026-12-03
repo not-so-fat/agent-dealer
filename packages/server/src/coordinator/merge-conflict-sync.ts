@@ -988,6 +988,11 @@ export async function runMergeConflictSync(opts: {
     return { outcome: "synced", headSha: headAfterMerge };
   }
 
+  if (headAfterMerge === null) {
+    await cleanupSyncCheckout(repoPath, syncPath);
+    return failed("could not identify the synced head for a pinned merge");
+  }
+
   // Wait for checks on the new head exactly as the developer effect does, then
   // retry the merge once. A failed/timed-out poll escalates directly — retrying
   // the merge against red or unknown checks cannot succeed.
@@ -1019,9 +1024,17 @@ export async function runMergeConflictSync(opts: {
       `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but timed out waiting for PR checks on the merged head`
     );
   }
+  const checkedTip = await readRemoteTip(syncPath, opts.branch, timeoutMs);
   await cleanupSyncCheckout(repoPath, syncPath);
+  if (!checkedTip.ok || checkedTip.sha !== headAfterMerge) {
+    return failed("could not confirm the synced head is still the PR tip after polling checks");
+  }
 
-  const retry = await opts.mergePr!({ cwd: repoPath, number: opts.prNumber });
+  const retry = await opts.mergePr!({
+    cwd: repoPath,
+    number: opts.prNumber,
+    matchHeadSha: headAfterMerge,
+  });
   if (retry.ok) {
     auditSync(auditInput, "merged", { baseSha: base.sha });
     return retry.alreadyMerged ? { outcome: "merged", alreadyMerged: true } : { outcome: "merged" };
