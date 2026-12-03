@@ -1783,3 +1783,369 @@ test("NOT-356: idle siblings parked on a needs_human gate or a stranded auto-mer
     assert.ok(JSON.parse(pending[0]!.payloadJson!).conflictRepair);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-747: the production merge adapter (realMergePr) against a stub `gh` that
+// models GitHub's `--match-head-commit` guard. The stub keeps the PR's head and
+// state in files; `pr merge` refuses when the supplied expected head is not the
+// current head, exactly like the remote's atomic precondition. Optional
+// `move-on-ready` / `move-on-merge` files simulate a push landing between the
+// pre-read and the merge (the original race: approved A, moved to B during
+// `gh pr ready`). No network: everything runs against PATH-shimmed `gh`.
+// ---------------------------------------------------------------------------
+
+type StubGh = {
+  dir: string;
+  /** Every `gh` argv, one joined line per call. */
+  calls: () => string[];
+  mergeCalls: () => string[];
+  setHead: (sha: string) => void;
+  /** Move the PR head to `sha` while `gh pr ready` runs (after the pre-read). */
+  moveOnReady: (sha: string) => void;
+  /** Move the PR head to `sha` the instant `gh pr merge` is invoked. */
+  moveOnMerge: (sha: string) => void;
+  /** Mark the PR merged (by someone else) while `gh pr ready` runs. */
+  mergeOnReady: () => void;
+  setState: (state: "OPEN" | "MERGED") => void;
+  state: () => string;
+  restore: () => void;
+};
+
+function installStubGh(headSha: string): StubGh {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not747-gh-"));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(dir, "head"), headSha);
+  fs.writeFileSync(path.join(dir, "state"), "OPEN");
+  fs.writeFileSync(path.join(dir, "log"), "");
+  const d = JSON.stringify(dir);
+  fs.writeFileSync(
+    path.join(bin, "gh"),
+    [
+      "#!/bin/sh",
+      `D=${d}`,
+      'echo "$*" >> "$D/log"',
+      'if [ "$1" != "pr" ]; then exit 0; fi',
+      'case "$2" in',
+      "  view)",
+      '    printf \'{"headRefOid":"%s","state":"%s"}\' "$(cat "$D/head")" "$(cat "$D/state")"',
+      "    exit 0 ;;",
+      "  ready)",
+      '    if [ -f "$D/move-on-ready" ]; then mv "$D/move-on-ready" "$D/head"; fi',
+      '    if [ -f "$D/merge-on-ready" ]; then rm "$D/merge-on-ready"; printf MERGED > "$D/state"; fi',
+      "    exit 0 ;;",
+      "  merge)",
+      '    if [ -f "$D/move-on-merge" ]; then mv "$D/move-on-merge" "$D/head"; fi',
+      '    if [ "$(cat "$D/state")" = "MERGED" ]; then',
+      '      echo "GraphQL: Pull request #$3 was already merged (mergePullRequest)" >&2; exit 1',
+      "    fi",
+      '    expected=""',
+      '    prev=""',
+      '    for a in "$@"; do',
+      '      if [ "$prev" = "--match-head-commit" ]; then expected="$a"; fi',
+      '      prev="$a"',
+      "    done",
+      '    if [ -n "$expected" ] && [ "$expected" != "$(cat "$D/head")" ]; then',
+      '      echo "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" >&2; exit 1',
+      "    fi",
+      '    printf MERGED > "$D/state"',
+      "    exit 0 ;;",
+      "esac",
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
+  // Route finalize through the production adapter, not a test fake.
+  setMergePrForTests(null);
+  const calls = () =>
+    fs
+      .readFileSync(path.join(dir, "log"), "utf8")
+      .split("\n")
+      .filter(Boolean);
+  return {
+    dir,
+    calls,
+    mergeCalls: () => calls().filter((c) => c.startsWith("pr merge")),
+    setHead: (sha) => fs.writeFileSync(path.join(dir, "head"), sha),
+    moveOnReady: (sha) => fs.writeFileSync(path.join(dir, "move-on-ready"), sha),
+    moveOnMerge: (sha) => fs.writeFileSync(path.join(dir, "move-on-merge"), sha),
+    mergeOnReady: () => fs.writeFileSync(path.join(dir, "merge-on-ready"), ""),
+    setState: (state) => fs.writeFileSync(path.join(dir, "state"), state),
+    state: () => fs.readFileSync(path.join(dir, "state"), "utf8"),
+    restore: () => {
+      process.env.PATH = savedPath;
+    },
+  };
+}
+
+const SHA_A = "abc123"; // cleanHandoff.headSha — the head the reviewer approves
+const SHA_B = "bbb222";
+
+function eventsOfType(issueId: string, type: string) {
+  return listWorkflowEventsForIssue(issueId).filter((e) => e.type === type);
+}
+
+/** Exactly one pending reviewer, pinned to `sha`, and nothing else pending. */
+function assertOneReviewerPinnedTo(issueId: string, sha: string): void {
+  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending" || i.status === "leased");
+  assert.equal(pending.length, 1, "exactly one re-review queued");
+  assert.equal(pending[0]!.kind, "reviewer");
+  assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, sha);
+  assert.equal(getIssue(issueId)!.headSha, sha, "issue re-pinned to the new head");
+}
+
+test("NOT-747: approved unchanged head merges through the production adapter with --match-head-commit", async () => {
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_A}`]);
+    assert.equal(gh.state(), "MERGED");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(getActiveWorkflowInstance(issueId), null);
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 1);
+    const approvals = eventsOfType(issueId, "auto_merge.approved");
+    assert.equal(approvals.length, 1);
+    assert.equal(JSON.parse(approvals[0]!.payloadJson!).headSha, SHA_A);
+    assert.equal(eventsOfType(issueId, "auto_merge.head_moved").length, 0);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: head moved before finalization — no merge, no success, one re-review pinned to B; replay/recovery adds none", async () => {
+  const { finalizeAutoMerge, recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    // A push lands after the review approved A but before finalize runs.
+    gh.setHead(SHA_B);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh.mergeCalls(), [], "the pre-read sees B and never calls merge");
+    assert.equal(gh.state(), "OPEN");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 0);
+    assertOneReviewerPinnedTo(issueId, SHA_B);
+    assert.equal(eventsOfType(issueId, "auto_merge.head_moved").length, 1);
+
+    // Replay / crash recovery: a second finalize and the recovery sweep are no-ops.
+    await finalizeAutoMerge(issueId).catch(() => undefined);
+    const recovered = await recoverStrandedAutoMerges();
+    assert.equal(recovered.finalized.includes(issueId), false);
+    assert.deepEqual(gh.mergeCalls(), []);
+    assertOneReviewerPinnedTo(issueId, SHA_B);
+    assert.equal(eventsOfType(issueId, "auto_merge.head_moved").length, 1);
+
+    // The re-review of B approves B; only now does B merge, pinned to B.
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_B}`]);
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 1);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: head moved during the merge call — the atomic guard refuses B and routes one re-review", async () => {
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    // The original reproduction: the pre-read sees A, B lands during `gh pr ready`.
+    gh.moveOnReady(SHA_B);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_A}`]);
+    assert.equal(gh.state(), "OPEN", "B must not merge on A's approval");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 0);
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
+    assertOneReviewerPinnedTo(issueId, SHA_B);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: head moved at the instant of the merge call — guard refuses, one re-review pinned to B", async () => {
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    gh.moveOnMerge(SHA_B);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(gh.state(), "OPEN");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assertOneReviewerPinnedTo(issueId, SHA_B);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: crash-recovered park whose PR moved re-reviews once, even across repeated recovery sweeps", async () => {
+  const { recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    await parkForAutoMerge(issueId); // approval for A recorded with the park
+    gh.setHead(SHA_B); // moved while Dealer was down
+
+    await recoverStrandedAutoMerges();
+    await recoverStrandedAutoMerges();
+
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(gh.state(), "OPEN");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 0);
+    assert.equal(eventsOfType(issueId, "auto_merge.head_moved").length, 1);
+    assertOneReviewerPinnedTo(issueId, SHA_B);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: a park with no recorded approval fails closed — gh is never asked to merge", async () => {
+  const { finalizeAutoMerge } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    await parkForAutoMerge(issueId, { approve: false });
+
+    const result = await finalizeAutoMerge(issueId);
+    assert.equal(result.issueStatus, "needs_human");
+    assert.deepEqual(gh.calls(), [], "no gh call at all without approval proof");
+    assert.equal(gh.state(), "OPEN");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /no approved head SHA/);
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 0);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: realMergePr fails closed on a missing expected head or an unreadable PR head", async () => {
+  const { realMergePr } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    const missing = await realMergePr({ cwd: fixtureRepo, number: 42, expectedHeadSha: "" });
+    assert.equal(missing.ok, false);
+    // Unverifiable head: `gh pr view` returns no head SHA.
+    fs.writeFileSync(path.join(gh.dir, "head"), "");
+    const unreadable = await realMergePr({ cwd: fixtureRepo, number: 42, expectedHeadSha: SHA_A });
+    assert.equal(unreadable.ok, false);
+    assert.equal(unreadable.ok === false && unreadable.headMoved, undefined, "unverified is not a confirmed move");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(gh.state(), "OPEN");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: retry_merge after a moved head re-uses only the recorded approval — B never merges on A", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { createHumanAction } = await import("../repository/human-actions.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { recordMergeApproval, readMergeApproval } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    for (const item of listWorkItemsForIssue(issueId)) {
+      if (item.status === "pending") getDb().prepare("DELETE FROM work_items WHERE id = ?").run(item.id);
+    }
+    const instanceId = getActiveWorkflowInstance(issueId)!.id;
+    recordMergeApproval({
+      issueId,
+      workflowInstanceId: instanceId,
+      headSha: SHA_A,
+      source: "reviewer",
+      stage: "final_review",
+      round: 1,
+    });
+    // An earlier merge failed transiently and escalated; B was pushed meanwhile.
+    transitionIssue(issueId, "needs_human", {
+      currentOwner: "human",
+      currentIntent: "Auto-merge failed: transient",
+    });
+    const action = createHumanAction({
+      issueId,
+      workflowInstanceId: instanceId,
+      actionType: "policy_escalation",
+      reason: "Auto-merge failed: transient",
+      question: "Retry?",
+      evidence: { mergeFailure: true },
+      responseOptions: [
+        { choice: "retry_merge", label: "Retry merge" },
+        { choice: "close", label: "Close" },
+      ],
+    });
+    gh.setHead(SHA_B);
+
+    const resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.deepEqual(gh.mergeCalls(), [], "retry never merges the moved head");
+    assert.equal(gh.state(), "OPEN");
+    assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: SHA_A }, "retry approved nothing new");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assertOneReviewerPinnedTo(issueId, SHA_B);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: already-merged reconciliation stays idempotent through the production adapter", async () => {
+  const { finalizeAutoMerge, recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    await parkForAutoMerge(issueId);
+    // Crash after GitHub merged A but before the done-transition.
+    gh.setState("MERGED");
+
+    const recovered = await recoverStrandedAutoMerges();
+    assert.ok(recovered.finalized.includes(issueId));
+    assert.deepEqual(gh.mergeCalls(), [], "an already-merged PR is reconciled, not re-merged");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 1);
+
+    // Replays after done change nothing.
+    await recoverStrandedAutoMerges();
+    await finalizeAutoMerge(issueId).catch(() => undefined);
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 1);
+    assert.equal(eventsOfType(issueId, "auto_merge.head_moved").length, 0);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-747: a PR merged between the pre-read and the merge call reconciles as already merged, idempotently", async () => {
+  const { realMergePr } = await import("./auto-merge.js");
+  const gh = installStubGh(SHA_A);
+  try {
+    gh.mergeOnReady(); // someone merges A while `gh pr ready` runs
+    const first = await realMergePr({ cwd: fixtureRepo, number: 42, expectedHeadSha: SHA_A });
+    assert.deepEqual(first, { ok: true, alreadyMerged: true });
+    const again = await realMergePr({ cwd: fixtureRepo, number: 42, expectedHeadSha: SHA_A });
+    assert.deepEqual(again, { ok: true, alreadyMerged: true });
+    assert.equal(gh.mergeCalls().length, 1, "the second call reconciles from the pre-read, no merge");
+  } finally {
+    gh.restore();
+  }
+});

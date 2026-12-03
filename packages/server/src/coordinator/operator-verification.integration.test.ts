@@ -135,7 +135,7 @@ function openOperatorAction(issueId: string) {
 }
 
 test("approved review with an [operator] AC raises operator_verification and never merges", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -261,7 +261,7 @@ test("operator criteria at an unexpected status park the finalize without mergin
 });
 
 test("no [operator] AC: the existing auto-merge path is unchanged", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -276,12 +276,12 @@ test("no [operator] AC: the existing auto-merge path is unchanged", async () => 
     assert.equal(result.issueStatus, "done");
     assert.equal(result.instanceCompleted, true);
   }
-  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42 }]);
+  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42, expectedHeadSha: "abc123" }]);
   assert.equal(getIssue(issueId)!.status, "done");
 });
 
 test("the gate reads the frozen snapshot, not live edits after start", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -297,7 +297,7 @@ test("the gate reads the frozen snapshot, not live edits after start", async () 
 });
 
 test("verified with a note stores the artifact and merges", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -317,7 +317,7 @@ test("verified with a note stores the artifact and merges", async () => {
     assert.equal(resolved.instanceCompleted, true);
     assert.equal(resolved.triggerReflect, true);
   }
-  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42 }]);
+  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42, expectedHeadSha: "abc123" }]);
   assert.equal(getIssue(issueId)!.status, "done");
 
   const stored = listArtifactsForIssueByKind(issueId, "operator_verification");
@@ -338,7 +338,7 @@ test("verified with a note stores the artifact and merges", async () => {
 });
 
 test("waive with a note records the waiver event and merges", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -367,7 +367,7 @@ test("waive with a note records the waiver event and merges", async () => {
 });
 
 test("repair starts a repair round, threads the note, and a new head re-blocks the gate", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -532,7 +532,7 @@ for (const state of ["missing", "failed"] as const) {
 }
 
 test("NOT-384: available visual evidence on a UI head merges normally", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -545,12 +545,12 @@ test("NOT-384: available visual evidence on a UI head merges normally", async ()
 
   assert.equal(result.applied, true);
   if (result.applied) assert.equal(result.issueStatus, "done");
-  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42 }]);
+  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42, expectedHeadSha: "abc123" }]);
   assert.equal(getIssue(issueId)!.status, "done");
 });
 
 test("NOT-538: not_applicable visual evidence (no Visual workflow) on a UI head merges normally", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -563,12 +563,12 @@ test("NOT-538: not_applicable visual evidence (no Visual workflow) on a UI head 
 
   assert.equal(result.applied, true);
   if (result.applied) assert.equal(result.issueStatus, "done");
-  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42 }]);
+  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42, expectedHeadSha: "abc123" }]);
   assert.equal(getIssue(issueId)!.status, "done");
 });
 
 test("NOT-575: an [agent] criterion that merely mentions [operator] never opens the gate", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -592,7 +592,7 @@ test("NOT-575: an [agent] criterion that merely mentions [operator] never opens 
     assert.equal(result.issueStatus, "done");
     assert.equal(result.instanceCompleted, true);
   }
-  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42 }]);
+  assert.deepEqual(calls, [{ cwd: managedCwd, number: 42, expectedHeadSha: "abc123" }]);
   assert.equal(getIssue(issueId)!.status, "done");
   assert.equal(
     listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
@@ -601,7 +601,7 @@ test("NOT-575: an [agent] criterion that merely mentions [operator] never opens 
 });
 
 test("NOT-575: a trailing-[operator] criterion with an Evidence line gates with the evidence in the action", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -763,7 +763,7 @@ test("NOT-575: a trailing-[operator] contract criterion gates even when the AC s
 });
 
 test("NOT-575 repair 2: a Linear-escaped trailing \\[operator\\] gates and merges after verify", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };

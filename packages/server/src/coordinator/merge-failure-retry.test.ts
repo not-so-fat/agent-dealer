@@ -140,7 +140,7 @@ test("merge failure opens Retry merge / Another repair round / Close, no Resume 
 });
 
 test("retry merge succeeding completes the issue exactly like a final_review merge", async () => {
-  const calls: Array<{ cwd: string; number: number }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   const issueId = newIssue();
   const action = await failMerge(issueId, "required status checks failed");
 
@@ -156,7 +156,7 @@ test("retry merge succeeding completes the issue exactly like a final_review mer
     assert.equal(resolved.instanceCompleted, true);
     assert.equal(resolved.triggerReflect, true);
   }
-  assert.deepEqual(calls, [{ cwd: fixtureRepo, number: 42 }]);
+  assert.deepEqual(calls, [{ cwd: fixtureRepo, number: 42, expectedHeadSha: "abc123" }]);
   assert.equal(getIssue(issueId)!.status, "done");
   assert.equal(getActiveWorkflowInstance(issueId), null);
   assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
