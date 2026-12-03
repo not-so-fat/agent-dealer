@@ -564,10 +564,14 @@ test("NOT-310: cleanly-mergeable base syncs, pushes without force, polls checks,
   await complete(issueId, cleanHandoff);
   await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
+  const syncedHead = execFileSync("git", ["rev-parse", "issue-1"], {
+    cwd: origin,
+    encoding: "utf8",
+  }).trim();
   assert.equal(merges, 2, "one failing merge plus one post-sync retry");
   assert.deepEqual(mergeCalls, [
     { cwd: local, number: 42 },
-    { cwd: local, number: 42 },
+    { cwd: local, number: 42, matchHeadSha: syncedHead },
   ]);
   assert.equal(getIssue(issueId)!.status, "done");
   assert.equal(getActiveWorkflowInstance(issueId), null);
@@ -595,6 +599,29 @@ test("NOT-310: cleanly-mergeable base syncs, pushes without force, polls checks,
   const root = path.join(local, ".agent-dealer-worktrees");
   const leftovers = fs.existsSync(root) ? fs.readdirSync(root).filter((e) => e.startsWith("merge-sync-")) : [];
   assert.deepEqual(leftovers, []);
+});
+
+test("conflict sync refuses a PR head that moves while checks are polled", async () => {
+  const { origin, local, baseMovedSha } = initNot310Repos({ conflict: false });
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => {
+      execFileSync("git", ["update-ref", "refs/heads/issue-1", baseMovedSha], { cwd: origin });
+      return "success";
+    },
+  });
+  let merges = 0;
+  setMergePrForTests(async () => {
+    merges += 1;
+    return { ok: false, reason: NOT_MERGEABLE };
+  });
+
+  const issueId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(issueId);
+  await complete(issueId, cleanHandoff);
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(merges, 1, "only the initial merge attempt may run");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
 });
 
 test("NOT-310: retry_merge runs the same conflict sync (commands.ts retry path)", async () => {

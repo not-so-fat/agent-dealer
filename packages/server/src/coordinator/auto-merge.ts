@@ -52,6 +52,7 @@ import {
   operatorVerificationRequestId,
 } from "./operator-criteria.js";
 import { readVisualEvidenceHold, type VisualEvidenceHold } from "./reviewer-visual-evidence.js";
+import { promoteAndAwaitReadyCi, type ReadyCiGateOpts, type ReadyCiOutcome } from "./ready-ci-gate.js";
 
 const run = promisify(execFile);
 
@@ -62,7 +63,7 @@ export const GH_MERGE_TIMEOUT_MS = 20_000;
  * Dealer just made (crash recovery, or a human merged it by hand). */
 export type MergePrResult = { ok: true; alreadyMerged?: boolean } | { ok: false; reason: string };
 
-export type MergePr = (opts: { cwd: string; number: number }) => Promise<MergePrResult>;
+export type MergePr = (opts: { cwd: string; number: number; matchHeadSha?: string }) => Promise<MergePrResult>;
 
 /** Must match projection.ts's auto_merge currentIntent — recovery keys off this string. */
 export const AUTO_MERGE_INTENT = "Auto-merging approved PR";
@@ -156,28 +157,16 @@ export function ghErrorReason(err: unknown, fallback: string, cwd?: string): str
   return (e.stderr || e.stdout || e.message || fallback).trim() || fallback;
 }
 
-/** Production: mark draft ready (ignore if already), then squash-merge — async + timed. */
-export const realMergePr: MergePr = async ({ cwd, number }) => {
+/**
+ * Production: squash-merge only — async + timed. Draft promotion is a separate
+ * step (`promoteAndAwaitReadyCi`, 2026-12-03-gha-budget) that waits for the
+ * ready-head CI run; merging straight after `gh pr ready` would merge on the
+ * skipped draft snapshot. `matchHeadSha` pins the merge to the verified head.
+ */
+export const realMergePr: MergePr = async ({ cwd, number, matchHeadSha }) => {
   try {
-    await run("gh", ["pr", "ready", String(number)], {
-      cwd,
-      encoding: "utf8",
-      timeout: GH_MERGE_TIMEOUT_MS,
-    });
-  } catch (err) {
-    // Timeout is a hang, not "already ready" — fail closed so we do not burn another 20s on merge.
-    if (isGhTimeoutError(err)) {
-      return { ok: false, reason: ghErrorReason(err, "gh pr ready failed", cwd) };
-    }
-    // Bad cwd / missing gh on the ready step would also fail merge — surface now.
-    const spawnReason = ghSpawnEnoentReason(err, cwd);
-    if (spawnReason) {
-      return { ok: false, reason: spawnReason };
-    }
-    // Already ready / not a draft — ignore; merge is the authority.
-  }
-  try {
-    await run("gh", ["pr", "merge", String(number), "--squash"], {
+    const pin = matchHeadSha ? ["--match-head-commit", matchHeadSha] : [];
+    await run("gh", ["pr", "merge", String(number), "--squash", ...pin], {
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
@@ -197,6 +186,37 @@ let mergePrImpl: MergePr = realMergePr;
 export function setMergePrForTests(fn: MergePr | null): void {
   mergePrImpl = fn ?? realMergePr;
 }
+
+type ReadyCiGateFn = (opts: ReadyCiGateOpts) => Promise<ReadyCiOutcome>;
+let readyCiGateOverride: ReadyCiGateFn | null = null;
+
+/**
+ * Test hook for the promotion + ready-head CI wait. Unset, production runs the
+ * real gate; a test that fakes only the merge (`setMergePrForTests`) skips the
+ * gate so it never shells out to `gh`.
+ */
+export function setReadyCiGateForTests(fn: ReadyCiGateFn | null): void {
+  readyCiGateOverride = fn;
+}
+
+function numEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const n = raw == null || raw === "" ? NaN : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/** Ready-head CI wait bounds — the same operator knobs as the developer checks poll. */
+export const readyCiConfig = {
+  get timeoutMs(): number {
+    return numEnv("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);
+  },
+  get intervalMs(): number {
+    return numEnv("CHECKS_POLL_INTERVAL_MS", 15_000);
+  },
+};
+
+/** Evidence key on a merge-failure escalation raised by the ready-head CI gate. */
+export const READY_CI_EVIDENCE_KEY = "readyCi";
 
 export type AutoMergeFinalizeResult = {
   applied: true;
@@ -284,7 +304,34 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     return escalateMergeFailure(issue, instance.id, `Auto-merge failed: ${resolvedCwd.reason}`);
   }
 
-  let merge = await mergePrImpl({ cwd: resolvedCwd.cwd, number: issue.prNumber });
+  // 2026-12-03-gha-budget: promotion is split from merge. Mark the draft ready,
+  // then wait for existing CI on the exact unchanged head — a skipped draft run
+  // never authorizes the merge. Any non-proceed outcome is a bounded operator
+  // handoff (no rerun, dispatch, or push).
+  const gate = readyCiGateOverride ?? (mergePrImpl === realMergePr ? promoteAndAwaitReadyCi : null);
+  let matchHeadSha: string | undefined;
+  if (gate) {
+    const ready = await gate({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      round: issue.currentRound,
+      cwd: resolvedCwd.cwd,
+      number: issue.prNumber,
+      expectedHeadSha: issue.headSha ?? null,
+      baseRef: issue.baseBranch,
+      timeoutMs: readyCiConfig.timeoutMs,
+      intervalMs: readyCiConfig.intervalMs,
+    });
+    if (ready.kind !== "proceed") {
+      return escalateMergeFailure(issue, instance.id, `Auto-merge held: ${ready.reason}`, {
+        [MERGE_FAILURE_EVIDENCE_KEY]: true,
+        [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
+      });
+    }
+    matchHeadSha = ready.headSha ?? undefined;
+  }
+
+  let merge = await mergePrImpl({ cwd: resolvedCwd.cwd, number: issue.prNumber, ...(matchHeadSha ? { matchHeadSha } : {}) });
   // NOT-310: a not-mergeable failure is staleness Dealer can resolve itself —
   // sync the base, re-verify, retry — instead of escalating with no way forward.
   // Anything the sync refuses or cannot fix degrades to today's escalation.

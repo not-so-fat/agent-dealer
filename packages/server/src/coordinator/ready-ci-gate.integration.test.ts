@@ -1,0 +1,413 @@
+// 2026-12-03-gha-budget: promotion is split from merge. After reviewer approve,
+// the draft PR is marked ready and the merge waits for a ready-head Actions run
+// on the exact unchanged head. A skipped draft snapshot never authorizes the
+// merge; hosted-CI failure / unavailability is a bounded operator handoff with
+// no rerun, dispatch, or push.
+import { test, before, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ready-ci-"));
+
+const { migrate, getDb } = await import("../db/index.js");
+const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
+const { createIssue, getIssue } = await import("../repository/issues.js");
+const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
+const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+const { claimWorkItem } = await import("../repository/work-items.js");
+const { startWorkflow, applyCompletion, resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+const { ReviewerResult } = await import("./reviewer-result.js");
+const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTests } = await import(
+  "./auto-merge.js"
+);
+const {
+  promoteAndAwaitReadyCi,
+  workflowRunsOnReadyForReview,
+  workflowName,
+  workflowPullRequestPathFiltered,
+  READY_PROMOTED_EVENT,
+} = await import(
+  "./ready-ci-gate.js"
+);
+const { setConflictSyncGitExecForTests, setConflictSyncGithubForTests } = await import("./merge-conflict-sync.js");
+type ReadyCiGh = import("./ready-ci-gate.js").ReadyCiGh;
+type ReadyCiRun = import("./ready-ci-gate.js").ReadyCiRun;
+
+const HEAD = "abc123";
+let fixtureRepo = "";
+
+before(() => {
+  migrate();
+  fixtureRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ready-ci-repo-"));
+  execFileSync("git", ["init", "-b", "main"], { cwd: fixtureRepo });
+});
+
+/** Every call the gate or merge makes, in order — proves what never happened (rerun/dispatch/push). */
+let log: string[] = [];
+let mergeCalls: Array<{ number: number; matchHeadSha?: string }> = [];
+
+beforeEach(() => {
+  getDb().exec(`
+    DELETE FROM work_items; DELETE FROM human_actions; DELETE FROM workflow_events;
+    DELETE FROM findings; DELETE FROM review_publications; DELETE FROM worker_sessions;
+    DELETE FROM artifacts; DELETE FROM usage_events; DELETE FROM workflow_instances; DELETE FROM issues;
+  `);
+  clearFinalizeInflightForTests();
+  log = [];
+  mergeCalls = [];
+  setMergePrForTests(async (opts) => {
+    log.push("merge");
+    mergeCalls.push({ number: opts.number, matchHeadSha: opts.matchHeadSha });
+    return { ok: true };
+  });
+  // A push or base sync would go through these — record any use as a violation.
+  setConflictSyncGitExecForTests(async (args: string[]) => {
+    log.push(`git ${args.join(" ")}`);
+    throw new Error("unexpected git in ready-CI test");
+  });
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => {
+      log.push("checksSnapshot");
+      return "success";
+    },
+  });
+});
+afterEach(() => {
+  setMergePrForTests(null);
+  setReadyCiGateForTests(null);
+  setConflictSyncGitExecForTests(null);
+  setConflictSyncGithubForTests(null);
+  clearFinalizeInflightForTests();
+});
+
+/**
+ * Scripted GitHub: `runsAfterReady` is consulted per `listRunsForHead` call
+ * once the PR is ready (the last entry repeats).
+ */
+function fakeGh(opts: {
+  draft?: boolean;
+  gated?: boolean | null;
+  head?: string | string[];
+  preRuns?: ReadyCiRun[];
+  runsAfterReady?: ReadyCiRun[][];
+  listThrows?: string;
+}): ReadyCiGh & { state: { draft: boolean } } {
+  const state = { draft: opts.draft ?? true };
+  const heads = Array.isArray(opts.head) ? [...opts.head] : [opts.head ?? HEAD];
+  let afterIdx = 0;
+  return {
+    state,
+    async viewPr() {
+      log.push("viewPr");
+      const head = heads.length > 1 ? heads.shift()! : heads[0]!;
+      return { isDraft: state.draft, headSha: head, state: "OPEN" };
+    },
+    async markReady() {
+      log.push("markReady");
+      state.draft = false;
+    },
+    async listRunsForHead({ headSha }) {
+      log.push(`listRuns ${headSha}`);
+      if (opts.listThrows) throw Object.assign(new Error(opts.listThrows), { stderr: opts.listThrows });
+      if (state.draft) return opts.preRuns ?? [];
+      const seq = opts.runsAfterReady ?? [opts.preRuns ?? []];
+      const runs = seq[Math.min(afterIdx, seq.length - 1)]!;
+      afterIdx++;
+      return runs;
+    },
+    async readyWorkflows() {
+      const gated = opts.gated === undefined ? true : opts.gated;
+      if (gated == null) return null;
+      // Mirrors this repo: `CI` always runs on ready; `Visual` is path-filtered.
+      return gated
+        ? [
+            { name: "CI", pathFiltered: false },
+            { name: "Visual", pathFiltered: true },
+          ]
+        : [];
+    },
+  };
+}
+
+/** Inject the real gate with a fake GitHub and a virtual clock (no real sleeping). */
+function useGate(gh: ReadyCiGh, timeoutMs = 60_000) {
+  let clock = 0;
+  setReadyCiGateForTests((o) =>
+    promoteAndAwaitReadyCi({
+      ...o,
+      timeoutMs,
+      intervalMs: 15_000,
+      gh,
+      now: () => clock,
+      sleep: async (ms) => {
+        log.push(`sleep ${ms}`);
+        clock += ms;
+      },
+    })
+  );
+}
+
+const skippedDraftRun: ReadyCiRun = { id: 1, status: "completed", conclusion: "skipped", event: "pull_request", name: "CI" };
+const freshRunning: ReadyCiRun = { id: 2, status: "in_progress", conclusion: null, event: "pull_request", name: "CI" };
+const freshGreen: ReadyCiRun = { id: 2, status: "completed", conclusion: "success", event: "pull_request", name: "CI" };
+const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure", event: "pull_request", name: "CI" };
+const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
+
+function newIssue(): string {
+  return createIssue({
+    title: "Ready CI",
+    description: "d",
+    acceptanceCriteria: "It works",
+    repo: fixtureRepo,
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+    autoMerge: true,
+  }).id;
+}
+
+async function complete(issueId: string, outcome: Parameters<typeof applyCompletion>[2]) {
+  const item = claimWorkItem(`test-${issueId}`, { leaseMs: 60_000 });
+  assert.ok(item && item.issueId === issueId);
+  return applyCompletion(item!.id, item!.leaseToken!, outcome);
+}
+
+const approve = () =>
+  ReviewerResult.parse({
+    verdict: "approved",
+    baseSha: "b",
+    headSha: HEAD,
+    acceptanceCriteriaAssessment: "ok",
+    evidenceAssessment: "ok",
+    findings: [],
+    risks: [],
+  });
+
+async function approveIssue(): Promise<string> {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, {
+    kind: "clean_handoff",
+    branch: "issue-1",
+    headSha: HEAD,
+    baseSha: "base1",
+    prNumber: 42,
+    prUrl: "https://gh/pr/42",
+  });
+  await complete(issueId, { kind: "verdict", result: approve() });
+  return issueId;
+}
+
+function openEscalation(issueId: string) {
+  return listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation" && a.status === "open");
+}
+
+function assertNoRerunDispatchOrPush() {
+  for (const entry of log) {
+    assert.doesNotMatch(entry, /rerun|dispatch|workflow run|push|git /, `unexpected call: ${entry}`);
+  }
+}
+
+test("a skipped draft snapshot never authorizes the merge; no fresh run → bounded operator handoff", async () => {
+  // The draft run is all-skipped (reads as success to summarizeChecks). Actions
+  // never starts a ready-head run.
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0, "the skipped draft snapshot must not authorize the merge");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "needs_human");
+  assert.match(issue.currentIntent ?? "", /did not start a ready-head run/);
+  assert.match(issue.currentIntent ?? "", /did not rerun or dispatch Actions and did not push/);
+  const action = openEscalation(issueId)!;
+  assert.ok(action);
+  const evidence = JSON.parse(action.evidenceJson!);
+  assert.equal(evidence.mergeFailure, true);
+  assert.deepEqual(evidence.readyCi, { kind: "ci_unavailable", headSha: HEAD, prNumber: 42 });
+  // Bounded: 60s / 15s → exactly four sleeps, then the handoff.
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 4);
+  assert.equal(log.filter((l) => l === "markReady").length, 1);
+  assertNoRerunDispatchOrPush();
+  const promoted = listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT);
+  assert.equal(promoted.length, 1);
+  assert.deepEqual(JSON.parse(promoted[0]!.payloadJson!), { headSha: HEAD, prNumber: 42, preRunIds: [1] });
+});
+
+test("promotion then merge only after the fresh ready-head run completes green, pinned to the head", async () => {
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun], [skippedDraftRun, freshRunning], [skippedDraftRun, freshGreen]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  const readyAt = log.indexOf("markReady");
+  const mergeAt = log.indexOf("merge");
+  assert.ok(readyAt >= 0 && mergeAt > readyAt, "promotion is a separate step before the merge");
+  // Two waits (nothing fresh, then fresh still running) before the merge.
+  assert.equal(log.slice(readyAt, mergeAt).filter((l) => l.startsWith("sleep")).length, 2);
+  assertNoRerunDispatchOrPush();
+});
+
+test("a failed ready-head run escalates immediately without merging, rerunning, or pushing", async () => {
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshRed]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /Ready-head CI failed for abc123: CI #2 \(failure\)/);
+  const evidence = JSON.parse(openEscalation(issueId)!.evidenceJson!);
+  assert.equal(evidence.readyCi.kind, "ci_failed");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0);
+  assertNoRerunDispatchOrPush();
+});
+
+test("an unreadable Actions API before promotion is a handoff, and the PR stays draft", async () => {
+  const gh = fakeGh({ listThrows: "HTTP 403: Resource not accessible by personal access token" });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(gh.state.draft, true, "never promote when the ready run cannot be observed");
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assertNoRerunDispatchOrPush();
+});
+
+test("retry_merge after the handoff resumes the same head's wait: the skipped run still cannot authorize", async () => {
+  const gh = fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun]] });
+  useGate(gh);
+  const issueId = await approveIssue();
+  assert.equal(gh.state.draft, false, "first finalize promoted the PR");
+
+  // Operator retries while Actions still has not run: the recorded pre-promotion
+  // ids keep the skipped run out, so it escalates again — no merge.
+  let action = openEscalation(issueId)!;
+  let resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "retry_merge");
+  assert.equal(resolved.ok, true);
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(log.filter((l) => l === "markReady").length, 1, "already-ready PR is not promoted again");
+
+  // Actions eventually ran green on the same head: the next retry merges.
+  useGate(fakeGh({ draft: false, runsAfterReady: [[skippedDraftRun, freshGreen]] }));
+  action = openEscalation(issueId)!;
+  resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "retry_merge");
+  assert.equal(resolved.ok, true);
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  assertNoRerunDispatchOrPush();
+});
+
+test("a head that moved after review is never merged", async () => {
+  useGate(fakeGh({ head: "def456" }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /head moved from reviewed abc123 to def456/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "head_moved");
+});
+
+test("a head pushed while ready-head CI ran is never merged", async () => {
+  useGate(fakeGh({ head: [HEAD, "def456"], preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshGreen]] }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "head_moved");
+});
+
+test("a repo whose CI does not run on ready_for_review keeps promote-then-merge (draft run was real)", async () => {
+  useGate(fakeGh({ gated: false, preRuns: [freshGreen] }));
+  const issueId = await approveIssue();
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(log.filter((l) => l === "markReady" || l === "merge"), ["markReady", "merge"]);
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0);
+});
+
+test("an unrelated fresh green run never authorizes the merge while the CI run is absent", async () => {
+  // Listing is eventually consistent: `Visual` registered and finished green,
+  // `CI` never shows up inside the bound → handoff, no merge.
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, visualGreen]] }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0, "a green Visual run must not stand in for CI");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /did not start a ready-head run of CI for abc123/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 4);
+  assertNoRerunDispatchOrPush();
+});
+
+test("an unrelated green run first, then CI pending, then CI green: merges only after CI", async () => {
+  useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [
+        [skippedDraftRun, visualGreen],
+        [skippedDraftRun, visualGreen, freshRunning],
+        [skippedDraftRun, visualGreen, freshGreen],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, matchHeadSha: HEAD }]);
+  const readyAt = log.indexOf("markReady");
+  const mergeAt = log.indexOf("merge");
+  assert.equal(log.slice(readyAt, mergeAt).filter((l) => l.startsWith("sleep")).length, 2);
+  assertNoRerunDispatchOrPush();
+});
+
+test("a skipped CI run on the ready head cannot authorize the merge", async () => {
+  const freshSkipped: ReadyCiRun = { ...freshGreen, conclusion: "skipped" };
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshSkipped, visualGreen]] }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /ready-head run of CI for abc123 did not finish green/);
+});
+
+test("unknown workflow triggers fail closed: promote, then hand off without merging", async () => {
+  useGate(fakeGh({ gated: null, preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun]] }));
+  const issueId = await approveIssue();
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+});
+
+test("workflowRunsOnReadyForReview reads the on: block only", () => {
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "name: CI\non:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs: {}\n"
+    ),
+    true
+  );
+  assert.equal(workflowRunsOnReadyForReview("on:\n  pull_request:\n    branches: [main]\njobs:\n  ready_for_review: {}\n"), false);
+  assert.equal(workflowRunsOnReadyForReview("on:\n  push: # ready_for_review\njobs: {}\n"), false);
+  assert.equal(workflowRunsOnReadyForReview("jobs: {}\n"), false);
+});
+
+test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
+  assert.equal(workflowName("# c\nname: \"My CI\" # x\non: push\n"), "My CI");
+  assert.equal(workflowName("on: push\njobs:\n  a:\n    name: job\n"), null);
+  const filtered = "on:\n  pull_request:\n    types: [ready_for_review]\n    paths-ignore:\n      - docs/**\n";
+  assert.equal(workflowPullRequestPathFiltered(filtered), true);
+  // A `paths` filter on push only does not make the pull_request trigger optional.
+  const pushOnly =
+    "on:\n  push:\n    paths: [src/**]\n  pull_request:\n    types: [ready_for_review]\njobs:\n  a:\n    paths: x\n";
+  assert.equal(workflowPullRequestPathFiltered(pushOnly), false);
+});
+
+test("this repo: CI is the required ready-head workflow, Visual is path-filtered", () => {
+  const root = path.resolve(import.meta.dirname, "../../../..");
+  const read = (f: string) => fs.readFileSync(path.join(root, ".github/workflows", f), "utf8");
+  assert.equal(workflowName(read("ci.yml")), "CI");
+  assert.equal(workflowPullRequestPathFiltered(read("ci.yml")), false);
+  assert.equal(workflowName(read("visual.yml")), "Visual");
+  assert.equal(workflowPullRequestPathFiltered(read("visual.yml")), true);
+});
+
+test("this repo's own ci.yml and visual.yml are draft-gated", () => {
+  const root = path.resolve(import.meta.dirname, "../../../..");
+  for (const file of ["ci.yml", "visual.yml"]) {
+    const content = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
+    assert.equal(workflowRunsOnReadyForReview(content), true, file);
+  }
+});
