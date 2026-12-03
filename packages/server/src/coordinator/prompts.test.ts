@@ -1,7 +1,7 @@
 // packages/server/src/coordinator/prompts.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildDeveloperPrompt, buildReviewerPrompt } from "./prompts.js";
+import { buildDeveloperPrompt, buildReviewerPrompt, CI_BUDGET_PROMPT_LINES } from "./prompts.js";
 
 const taskSnapshot = {
   title: "Add widget",
@@ -17,6 +17,27 @@ test("round 1 prompt states the dedicated branch is already checked out and neve
   assert.doesNotMatch(prompt, /fresh branch/);
   assert.match(prompt, /do NOT push and do NOT open a pull request/);
   assert.doesNotMatch(prompt, /gh pr create/);
+});
+
+// 2026-12-03-gha-budget: first and repair rounds both require local tests
+// before the one published head, batch repairs into one push, forbid Actions
+// rerun/dispatch/release retries, keep infra failures visible, and keep the
+// incremental-commit checkpoints.
+test("gha-budget: developer and repair prompts carry the CI budget rules", () => {
+  const first = buildDeveloperPrompt({ taskSnapshot, round: 1 });
+  const repair = buildDeveloperPrompt({ taskSnapshot, round: 2, findings: [] });
+  for (const prompt of [first, repair]) {
+    for (const line of CI_BUDGET_PROMPT_LINES) assert.ok(prompt.includes(line));
+    assert.match(prompt, /run the repo-local tests for the change/);
+    assert.match(prompt, /actionlint/);
+    assert.match(prompt, /single push/);
+    assert.match(prompt, /gh run rerun/);
+    assert.match(prompt, /gh workflow run/);
+    assert.match(prompt, /re-created tags/);
+    assert.match(prompt, /leave it visible/);
+    assert.match(prompt, /incremental commits/);
+    assert.match(prompt, /do NOT push and do NOT open a pull request/);
+  }
 });
 
 // NOT-115: soft mitigation for dirty_worktree blast radius — commit at slice
