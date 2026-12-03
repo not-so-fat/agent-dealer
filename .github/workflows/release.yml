@@ -13,10 +13,18 @@ permissions:
   id-token: write # OIDC for npm trusted publishing / provenance
   contents: write # create the GitHub Release
 
+# 2026-12-03-gha-budget: releases for the same tag queue, never cancel an
+# in-progress publish (a half-finished npm publish/GitHub Release is worse
+# than a duplicate run, which the guard and should-publish steps make a no-op).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Publish to npm and release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: npm
 
     steps:
