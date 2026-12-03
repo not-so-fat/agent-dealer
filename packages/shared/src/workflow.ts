@@ -83,6 +83,11 @@ export const WorkflowEventType = z.enum([
    * bound key: a later not-mergeable failure with no `human_action.resolved` after
    * this event escalates with the file list instead of syncing again. */
   "auto_merge.conflict_repair_queued",
+  /** 2026-12-03-gha-budget: auto-merge marked a draft PR ready on a repo whose CI
+   * runs on `ready_for_review` (payload: headSha, prNumber, preRunIds — the Actions
+   * run ids that already existed for the head). Re-read on re-entry so only a run
+   * started after promotion can authorize the merge. */
+  "auto_merge.ready_promoted",
   /** NOT-355: pre-publish base-conflict probe before a developer branch's first
    * push. Payload `result` is clean | conflict | skipped, plus the base, head, and
    * (for conflicts) the conflicting files or (for skips) the reason. */

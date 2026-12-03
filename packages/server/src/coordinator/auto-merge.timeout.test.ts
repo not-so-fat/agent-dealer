@@ -98,3 +98,21 @@ test("NOT-356: realMergePr marks a PR GitHub already merged, and only that, as a
     process.env.PATH = savedPath;
   }
 });
+
+test("gha-budget: realMergePr only merges (promotion is a separate gated step) and pins the head", async () => {
+  const { realMergePr } = await import("./auto-merge.js");
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-gha-gh-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-gha-cwd-"));
+  const argLog = path.join(bin, "args.log");
+  fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\necho "$@" >> "${argLog}"\nexit 0\n`, { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
+  try {
+    assert.deepEqual(await realMergePr({ cwd, number: 7, matchHeadSha: "abc123" }), { ok: true });
+    assert.deepEqual(fs.readFileSync(argLog, "utf8").trim().split("\n"), [
+      "pr merge 7 --squash --match-head-commit abc123",
+    ]);
+  } finally {
+    process.env.PATH = savedPath;
+  }
+});
