@@ -245,6 +245,11 @@ export type ConflictSyncOutcome =
   | { outcome: "skipped"; reason: string; code?: "tip_moved" | "refused" }
   /** NOT-354 `checks_wait` only: the base merged cleanly and was pushed. */
   | { outcome: "synced"; headSha: string | null }
+  /** NOT-747 merge entry only: the PR head is no longer the approved SHA — the sync
+   * pushed a base merge (and its checks passed), origin was already elsewhere, or
+   * the guarded retry reported a move. The caller re-reviews `headSha` (null when
+   * it could not be read: fail closed) instead of merging it on the old approval. */
+  | { outcome: "head_moved"; headSha: string | null }
   /** NOT-354 `checks_wait` only: a conflict-repair round is due — the caller queues
    * it via {@link queueConflictRepairRound} while finishing its leased item. */
   | { outcome: "repair_needed"; files: string[] };
@@ -301,9 +306,36 @@ export function conflictRepairSpent(
 }
 
 /**
+ * NOT-747: whether a merge-entry sync already pushed a base merge and sent it to
+ * re-review this episode (same episode rule as {@link conflictRepairSpent}). A
+ * second not-mergeable failure then spends the one conflict-repair round instead
+ * of syncing again, so sync → re-review cannot cycle while the base keeps moving.
+ */
+export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boolean {
+  const events = listWorkflowEventsForIssue(issueId).filter(
+    (e) => e.workflowInstanceId === instanceId
+  );
+  let lastSync = -1;
+  let lastResolved = -1;
+  events.forEach((e, index) => {
+    if (e.type === "auto_merge.conflict_sync") {
+      try {
+        const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown; entry?: unknown };
+        if (payload.entry === undefined && payload.outcome === "rereview_queued") lastSync = index;
+      } catch {
+        // unreadable audit payload cannot mark a sync
+      }
+    } else if (e.type === "human_action.resolved") {
+      lastResolved = index;
+    }
+  });
+  return lastSync > lastResolved;
+}
+
+/**
  * NOT-354: whether a checks-wait sync already pushed the base this episode (same
  * episode rule as {@link conflictRepairSpent}). Merge-entry syncs never count —
- * that path retries the merge in the same call, so it cannot sync twice.
+ * they are bounded by {@link mergeSyncRereviewSpent} instead.
  * NOT-356: a `base_advanced` sync counts too — one push-only sync per episode,
  * whichever path ran it.
  */
@@ -717,6 +749,11 @@ export async function runMergeConflictSync(opts: {
   expectedHeadSha?: string;
   /** NOT-356: re-checked right before the push — a non-null reason refuses it. */
   beforePush?: () => string | null;
+  /** NOT-747 merge entry: the head the approval covers. The sync only starts from
+   * it, the retry merge is pinned to it, and a pushed base merge (a new SHA) is
+   * returned as `head_moved` for re-review instead of merged. Required for the
+   * merge entry — without it the sync is skipped (fail closed). */
+  approvedHeadSha?: string;
 }): Promise<ConflictSyncOutcome> {
   const entry: ConflictSyncEntry = opts.entry ?? "merge";
   // NOT-356: `base_advanced` takes the checks-wait shape (push-only, caller queues).
@@ -779,6 +816,23 @@ export async function runMergeConflictSync(opts: {
     return { outcome: "repair_needed", files: [] };
   }
   if (!pushOnly && !opts.mergePr) return skip("merge entry requires mergePr");
+  if (entry === "merge" && !opts.approvedHeadSha) return skip("merge entry requires the approved head SHA");
+
+  // NOT-747: a merge-entry sync already sent a synced head to re-review this
+  // episode and the approved re-review still is not mergeable — spend the one
+  // conflict-repair round rather than sync → re-review again.
+  if (entry === "merge" && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
+    const queued = queueConflictRepairRound({
+      issueId: opts.issueId,
+      instanceId: opts.instanceId,
+      baseBranch: opts.baseBranch,
+      branch: opts.branch,
+      files: [],
+    });
+    if (!queued) return skip("issue left the merge park before the repair round queued");
+    auditSync(auditInput, "repair_queued", { files: [], resyncAfterRereview: true });
+    return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
+  }
 
   if (!opts.branch.trim()) return skip("issue has no branch to sync");
   let repoPath: string;
@@ -826,6 +880,11 @@ export async function runMergeConflictSync(opts: {
   const reused = await fetchReusedBranch(repoPath, opts.branch, timeoutMs);
   if (!reused.ok) return skip(`fetch origin/${opts.branch} failed: ${reused.reason}`);
   if (reused.remoteSha == null) return skip(`origin/${opts.branch} does not exist`);
+  // NOT-747: origin is not the approved head — confirmed movement; re-review it.
+  if (entry === "merge" && reused.remoteSha !== opts.approvedHeadSha) {
+    auditSync(auditInput, "head_moved", { approvedHeadSha: opts.approvedHeadSha, headSha: reused.remoteSha });
+    return { outcome: "head_moved", headSha: reused.remoteSha };
+  }
   if (opts.expectedHeadSha && reused.remoteSha !== opts.expectedHeadSha) {
     return skip(
       `origin/${opts.branch} moved to ${reused.remoteSha} (expected ${opts.expectedHeadSha})`,
@@ -1021,7 +1080,30 @@ export async function runMergeConflictSync(opts: {
   }
   await cleanupSyncCheckout(repoPath, syncPath);
 
-  const retry = await opts.mergePr!({ cwd: repoPath, number: opts.prNumber });
+  // NOT-747: the pushed base merge is a new head the approval never covered —
+  // re-review it (its checks just passed) instead of merging on the old approval.
+  // Only a verified no-op merge ("Already up to date") keeps the approved head.
+  if (mergeChangedHead !== false) {
+    auditSync(auditInput, "rereview_queued", {
+      baseSha: base.sha,
+      approvedHeadSha: opts.approvedHeadSha,
+      headSha: headAfterMerge,
+    });
+    return { outcome: "head_moved", headSha: headAfterMerge };
+  }
+
+  const retry = await opts.mergePr!({
+    cwd: repoPath,
+    number: opts.prNumber,
+    expectedHeadSha: opts.approvedHeadSha!,
+  });
+  if (!retry.ok && retry.headMoved) {
+    auditSync(auditInput, "head_moved", {
+      approvedHeadSha: opts.approvedHeadSha,
+      headSha: retry.headMoved.currentHeadSha,
+    });
+    return { outcome: "head_moved", headSha: retry.headMoved.currentHeadSha };
+  }
   if (retry.ok) {
     auditSync(auditInput, "merged", { baseSha: base.sha });
     return retry.alreadyMerged ? { outcome: "merged", alreadyMerged: true } : { outcome: "merged" };

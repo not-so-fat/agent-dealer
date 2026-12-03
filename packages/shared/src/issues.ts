@@ -164,7 +164,9 @@ export const ISSUE_STATUS_TRANSITIONS: Record<IssueStatus, IssueStatus[]> = {
   // instead of always routing back through the developer.
   needs_human: ["developing", "reviewing", "repairing", "final_review", "done", "closed"],
   // Self-loop: human complete parks owner/intent for undraft+merge without leaving the stage.
-  final_review: ["final_review", "done", "repairing", "needs_human", "closed"],
+  // NOT-747: "reviewing" — the PR head moved off the approved SHA while parked for
+  // merge, so the approval does not cover it; one reviewer re-reviews the new head.
+  final_review: ["final_review", "done", "repairing", "reviewing", "needs_human", "closed"],
   done: [],
   closed: [],
 };

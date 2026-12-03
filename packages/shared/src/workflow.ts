@@ -83,6 +83,16 @@ export const WorkflowEventType = z.enum([
    * bound key: a later not-mergeable failure with no `human_action.resolved` after
    * this event escalates with the file list instead of syncing again. */
   "auto_merge.conflict_repair_queued",
+  /** NOT-747: the exact PR head a merge park is authorized to merge (payload:
+   * headSha, source reviewer | final_review). Appended in the same transaction as
+   * the park; finalize reads the latest one in the active instance and supplies
+   * it as the merge's atomic expected-head precondition. Never re-recorded by
+   * retry_merge / operator verification — only a new review approves a new SHA. */
+  "auto_merge.approved",
+  /** NOT-747: the PR head moved off the approved SHA before or during the merge
+   * (payload: approvedHeadSha, currentHeadSha, workItemId). Dealer left the PR
+   * unmerged and queued one reviewer pinned to currentHeadSha. */
+  "auto_merge.head_moved",
   /** NOT-355: pre-publish base-conflict probe before a developer branch's first
    * push. Payload `result` is clean | conflict | skipped, plus the base, head, and
    * (for conflicts) the conflicting files or (for skips) the reason. */

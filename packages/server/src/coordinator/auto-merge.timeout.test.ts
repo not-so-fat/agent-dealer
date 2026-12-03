@@ -83,17 +83,22 @@ test("NOT-356: realMergePr marks a PR GitHub already merged, and only that, as a
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not356-cwd-"));
   const savedPath = process.env.PATH;
   process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
+  // NOT-747: the adapter pre-reads the head (`gh pr view`) before merging.
   const fakeGh = (mergeBody: string) =>
     fs.writeFileSync(
       path.join(bin, "gh"),
-      `#!/bin/sh\nif [ "$2" = "merge" ]; then\n${mergeBody}\nfi\nexit 0\n`,
+      `#!/bin/sh\nif [ "$2" = "view" ]; then\necho '{"headRefOid":"sha-a","state":"OPEN"}'\nexit 0\nfi\n` +
+        `if [ "$2" = "merge" ]; then\n${mergeBody}\nfi\nexit 0\n`,
       { mode: 0o755 }
     );
   try {
     fakeGh(`echo "GraphQL: Pull request #7 was already merged" >&2; exit 1`);
-    assert.deepEqual(await realMergePr({ cwd, number: 7 }), { ok: true, alreadyMerged: true });
+    assert.deepEqual(await realMergePr({ cwd, number: 7, expectedHeadSha: "sha-a" }), {
+      ok: true,
+      alreadyMerged: true,
+    });
     fakeGh("exit 0");
-    assert.deepEqual(await realMergePr({ cwd, number: 7 }), { ok: true });
+    assert.deepEqual(await realMergePr({ cwd, number: 7, expectedHeadSha: "sha-a" }), { ok: true });
   } finally {
     process.env.PATH = savedPath;
   }
