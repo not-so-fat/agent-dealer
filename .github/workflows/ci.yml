@@ -5,14 +5,79 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# 2026-12-03-gha-budget: one live run per workflow + PR/ref. A newer PR head
+# supersedes the older run; pushes to main are never cancelled, so every
+# default-branch commit keeps its own verify result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  verify:
+  # Cheap docs-only detector (PRs only). `paths-ignore` would leave the
+  # required `verify` check unreported, blocking GitHub required checks and
+  # Dealer; instead `verify` below is *skipped* (reported as success) when a
+  # ready PR touches only docs. Docs-only = docs/** or root *.md, except
+  # CHANGELOG.md (read by `npm run release:check`). Drafts skip this too.
+  changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect docs-only change
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! files=$(git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA"); then
+            echo "Could not diff $BASE_SHA...$HEAD_SHA; running full verify."
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'Changed files:\n%s\n' "$files"
+          code=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              CHANGELOG.md) code=true ;;
+              docs/*) ;;
+              */*) code=true ;;
+              *.md) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          [ -z "$files" ] && code=true
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: changes
+    # Skipped (reported as success, same `verify` check name) for drafts and
+    # docs-only PRs. If the detector itself fails, verify still runs
+    # (fail-safe), so an infrastructure failure never turns into a green skip.
+    if: >-
+      !cancelled() && needs.changes.result != 'skipped' &&
+      (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository

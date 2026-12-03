@@ -21,6 +21,7 @@ name: Visual
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "apps/web/**"
       - "packages/shared/**"
@@ -40,8 +41,17 @@ on:
 permissions:
   contents: read
 
+# 2026-12-03-gha-budget: a newer PR head cancels the older visual run; pushes
+# to main are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   visual:
+    # Draft PRs skip (reported as skipped, same `visual` check name); the
+    # ready_for_review event runs it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

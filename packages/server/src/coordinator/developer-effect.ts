@@ -344,7 +344,7 @@ function loadPriorVerificationReceipt(
  * performed — the actual ground truth `gh`'s view is checked against.
  *
  * NOT-255: draft-ness is deliberately NOT identity. A failed `retry_merge` undrafts
- * the PR before attempting the squash-merge (`auto-merge.ts` runs `gh pr ready`
+ * the PR before attempting the squash-merge (`ready-ci-gate.ts` runs `gh pr ready`
  * first), so a merge-failure repair/resume round legitimately starts with a non-draft
  * PR whose branch, base, number, and head still verify. Requiring `isDraft` here
  * turned that legitimate state into an `adapter_failure` loop no repair round could

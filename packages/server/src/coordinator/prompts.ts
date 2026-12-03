@@ -347,6 +347,17 @@ function museCronProhibitionSection(): string[] {
 export const SESSION_SCRATCH_PROMPT_LINE =
   "Use `$TMPDIR` for scratch (it is deleted when the session ends) and keep deliverables in the worktree.";
 
+/**
+ * 2026-12-03-gha-budget: every developer session end publishes one head and
+ * every published head costs a full CI run (NOT-726 pushed PR 50 twice → two
+ * CI runs). Rendered in the Required section of both first and repair rounds.
+ */
+export const CI_BUDGET_PROMPT_LINES: readonly string[] = [
+  `Each session end publishes exactly one head and starts CI on it, so before your final commit run the repo-local tests for the change (and \`actionlint\` when you touch \`.github/workflows\`) on that exact tree and record the commands and results in your conclusion — never hand off a head you have not tested locally.`,
+  `In a repair round, batch every fix for the findings into this one session's commits so they ship as a single push; do not hand off a partial repair expecting another push.`,
+  `Never trigger GitHub Actions yourself: no \`gh run rerun\`, \`gh workflow run\`, workflow_dispatch, empty commits, re-pushed or re-created tags, or any retry loop to restart CI or a release. If CI or Actions cannot start or fails for infrastructure reasons, leave it visible: report it in your conclusion with your local results instead of retrying.`,
+];
+
 function agentDeckSection(
   worktreePath: string | undefined,
   deckId: string | null | undefined
@@ -461,6 +472,7 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     // gate developer clean_handoff; the coordinator does not block on full-suite alone.
     `Run targeted tests for the change. A clean handoff is valid with commits plus those targeted tests — full suite / Lens checks are not required inside this timed developer spawn (they run on a separate review/verify budget). Make incremental commits with \`git\` at coherent slice boundaries (for example after the tests for that slice pass) — do not leave all work uncommitted until the very end. A final commit of any remaining changes and the **implementation conclusion** remain required before you exit.`,
     `Commit any remaining changes with \`git\` — do NOT push and do NOT open a pull request; the coordinator pushes your branch and opens/updates the draft PR after this session ends.`,
+    ...CI_BUDGET_PROMPT_LINES,
     `Every round, end your reply with a short **implementation conclusion**: what changed, why, any deviations from the acceptance criteria, and known follow-ups. After it, end with exactly one block fenced by four backticks whose info string is \`pr-description\` (\`\`\`\`pr-description\`). The block must contain the full PR description for the branch as it now stands, not only this round's change. If the repository contains \`.github/pull_request_template.md\`, \`.github/PULL_REQUEST_TEMPLATE.md\`, \`PULL_REQUEST_TEMPLATE.md\`, or \`docs/pull_request_template.md\`, read it from this worktree, keep every heading, and fill it in. Four-backtick fencing lets triple-backtick code fences survive inside the description.`
   );
 

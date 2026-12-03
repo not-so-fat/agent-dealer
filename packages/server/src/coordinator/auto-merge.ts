@@ -56,6 +56,7 @@ import {
   operatorVerificationRequestId,
 } from "./operator-criteria.js";
 import { readVisualEvidenceHold, type VisualEvidenceHold } from "./reviewer-visual-evidence.js";
+import { promoteAndAwaitReadyCi, type ReadyCiGateOpts, type ReadyCiOutcome } from "./ready-ci-gate.js";
 
 const run = promisify(execFile);
 
@@ -71,8 +72,9 @@ export type MergePrResult =
   | { ok: false; reason: string; headMoved?: { currentHeadSha: string } };
 
 /**
- * NOT-747: `expectedHeadSha` is the reviewed/approved head. The production
- * adapter passes it to GitHub as the merge's atomic precondition
+ * NOT-747: `expectedHeadSha` is the reviewed/approved head (required — the
+ * 2026-12-03-gha-budget optional `matchHeadSha` pin is now mandatory). The
+ * production adapter passes it to GitHub as the merge's atomic precondition
  * (`--match-head-commit`), so only that exact head can merge.
  */
 export type MergePr = (opts: { cwd: string; number: number; expectedHeadSha: string }) => Promise<MergePrResult>;
@@ -191,49 +193,21 @@ async function readPrHead(
 }
 
 /**
- * Production: verify the PR head is the approved SHA, mark draft ready (ignore if
- * already), then squash-merge with `--match-head-commit <approved SHA>` — async + timed.
+ * Production: squash-merge only — async + timed. Draft promotion is a separate
+ * step (`promoteAndAwaitReadyCi`, 2026-12-03-gha-budget) that waits for the
+ * ready-head CI run; merging straight after `gh pr ready` would merge on the
+ * skipped draft snapshot.
  *
- * NOT-747: the pre-read alone would leave a race (a push between the read and the
- * merge), so the merge itself carries the approved SHA as GitHub's atomic
- * expected-head guard. A failed merge re-reads the head so a confirmed move is
- * reported as `headMoved` (routed to re-review) instead of a generic failure. Any
- * unreadable head fails closed — never a merge.
+ * NOT-747: the merge always carries the approved SHA as GitHub's atomic
+ * expected-head guard (`--match-head-commit`); a prior head read alone would
+ * leave a race. A missing SHA fails closed without calling `gh`. A refused merge
+ * re-reads the head so a confirmed move is reported as `headMoved` (routed to
+ * re-review) instead of a generic failure; an unreadable head stays a plain
+ * failure — never a merge.
  */
 export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha }) => {
   if (!expectedHeadSha) {
     return { ok: false, reason: "no approved head SHA to pin the merge to" };
-  }
-  const before = await readPrHead(cwd, number);
-  if (!before.ok) {
-    return { ok: false, reason: `could not verify the PR head before merging: ${before.reason}` };
-  }
-  // Idempotent reconciliation: a crash after a successful merge, or a hand merge.
-  if (before.state === "MERGED") return { ok: true, alreadyMerged: true };
-  if (before.headRefOid !== expectedHeadSha) {
-    return {
-      ok: false,
-      reason: `PR head moved to ${before.headRefOid} (approved ${expectedHeadSha})`,
-      headMoved: { currentHeadSha: before.headRefOid },
-    };
-  }
-  try {
-    await run("gh", ["pr", "ready", String(number)], {
-      cwd,
-      encoding: "utf8",
-      timeout: GH_MERGE_TIMEOUT_MS,
-    });
-  } catch (err) {
-    // Timeout is a hang, not "already ready" — fail closed so we do not burn another 20s on merge.
-    if (isGhTimeoutError(err)) {
-      return { ok: false, reason: ghErrorReason(err, "gh pr ready failed", cwd) };
-    }
-    // Bad cwd / missing gh on the ready step would also fail merge — surface now.
-    const spawnReason = ghSpawnEnoentReason(err, cwd);
-    if (spawnReason) {
-      return { ok: false, reason: spawnReason };
-    }
-    // Already ready / not a draft — ignore; merge is the authority.
   }
   try {
     await run("gh", ["pr", "merge", String(number), "--squash", "--match-head-commit", expectedHeadSha], {
@@ -318,6 +292,37 @@ let mergePrImpl: MergePr = realMergePr;
 export function setMergePrForTests(fn: MergePr | null): void {
   mergePrImpl = fn ?? realMergePr;
 }
+
+type ReadyCiGateFn = (opts: ReadyCiGateOpts) => Promise<ReadyCiOutcome>;
+let readyCiGateOverride: ReadyCiGateFn | null = null;
+
+/**
+ * Test hook for the promotion + ready-head CI wait. Unset, production runs the
+ * real gate; a test that fakes only the merge (`setMergePrForTests`) skips the
+ * gate so it never shells out to `gh`.
+ */
+export function setReadyCiGateForTests(fn: ReadyCiGateFn | null): void {
+  readyCiGateOverride = fn;
+}
+
+function numEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const n = raw == null || raw === "" ? NaN : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/** Ready-head CI wait bounds — the same operator knobs as the developer checks poll. */
+export const readyCiConfig = {
+  get timeoutMs(): number {
+    return numEnv("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);
+  },
+  get intervalMs(): number {
+    return numEnv("CHECKS_POLL_INTERVAL_MS", 15_000);
+  },
+};
+
+/** Evidence key on a merge-failure escalation raised by the ready-head CI gate. */
+export const READY_CI_EVIDENCE_KEY = "readyCi";
 
 export type AutoMergeFinalizeResult = {
   applied: true;
@@ -418,6 +423,42 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     );
   }
 
+  // 2026-12-03-gha-budget: promotion is split from merge. Mark the draft ready,
+  // then wait for existing CI on the exact unchanged head — a skipped draft run
+  // never authorizes the merge. Any non-proceed outcome is a bounded operator
+  // handoff (no rerun, dispatch, or push) — except a confirmed head move, which
+  // NOT-747 routes to one re-review pinned to the new head.
+  const gate = readyCiGateOverride ?? (mergePrImpl === realMergePr ? promoteAndAwaitReadyCi : null);
+  if (gate) {
+    const ready = await gate({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      round: issue.currentRound,
+      cwd: resolvedCwd.cwd,
+      number: issue.prNumber,
+      // NOT-747: the gate compares the sampled head with the persisted approval.
+      expectedHeadSha: approval.headSha,
+      baseRef: issue.baseBranch,
+      timeoutMs: readyCiConfig.timeoutMs,
+      intervalMs: readyCiConfig.intervalMs,
+    });
+    if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approval.headSha) {
+      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
+    }
+    if (ready.kind !== "proceed") {
+      return escalateMergeFailure(issue, instance.id, `Auto-merge held: ${ready.reason}`, {
+        [MERGE_FAILURE_EVIDENCE_KEY]: true,
+        [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
+      });
+    }
+    // A proceed on any head but the approved one (null = already merged) is a
+    // move the approval never covered.
+    if (ready.headSha && ready.headSha !== approval.headSha) {
+      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
+    }
+  }
+
+  // The merge is always pinned to the approved SHA (atomic expected-head guard).
   let merge = await mergePrImpl({
     cwd: resolvedCwd.cwd,
     number: issue.prNumber,
