@@ -12,8 +12,6 @@ export function applyDealerTestIsolation() {
   if (process.env.AGENT_DEALER_TEST_ISOLATION === "1") {
     return;
   }
-  ensureTestScratchRoot();
-  process.env.AGENT_DEALER_TEST_ISOLATION = "1";
   if (!process.env.NODE_ENV) {
     process.env.NODE_ENV = "test";
   }
@@ -31,6 +29,8 @@ export function applyDealerTestIsolation() {
   }
 
   assertUnreachableDeckPortsPinned();
+  ensureTestScratchRoot();
+  process.env.AGENT_DEALER_TEST_ISOLATION = "1";
 }
 
 function isProductionDeckUrl(raw) {
