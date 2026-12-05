@@ -30,8 +30,9 @@ function normalizeHost(host: string): string {
 }
 
 export function isLoopbackHost(host: string): boolean {
-  const h = normalizeHost(host);
-  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "0.0.0.0";
+  const h = normalizeHost(host).replace(/\.$/, "");
+  return h === "localhost" || h === "::1" || h === "0.0.0.0" ||
+    /^127\./.test(h) || /^::ffff:(?:7f[0-9a-f]{2}:|127\.)/.test(h);
 }
 
 export function parseHttpEndpoint(raw: string): { host: string; port: number } {

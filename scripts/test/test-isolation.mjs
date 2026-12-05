@@ -20,9 +20,9 @@ export function applyDealerTestIsolation() {
 
   // Pin Agent Deck away from the developer daemon before any intake_settings seed.
   const explicit = process.env.AGENT_DECK_API_URL?.trim();
-  if (explicit && isProductionDeckApiUrl(explicit)) {
+  if (explicit && isProductionDeckUrl(explicit)) {
     throw new Error(
-      `AGENT_DECK_API_URL=${explicit} points at the production Deck API port. ` +
+      `AGENT_DECK_API_URL=${explicit} points at a production Deck port. ` +
         "Unset it or use a non-production loopback port for this test run.",
     );
   }
@@ -33,22 +33,23 @@ export function applyDealerTestIsolation() {
   assertUnreachableDeckPortsPinned();
 }
 
-function isProductionDeckApiUrl(raw) {
+function isProductionDeckUrl(raw) {
   try {
     const u = new URL(raw);
     const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
     if (!isLoopbackHost(u.hostname)) {
       return false;
     }
-    return port === PRODUCTION_DECK_API_PORT;
+    return port === PRODUCTION_DECK_API_PORT || port === PRODUCTION_DECK_MCP_PORT;
   } catch {
     return false;
   }
 }
 
 function isLoopbackHost(host) {
-  const h = host.toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  const h = host.toLowerCase().replace(/^\[|\]$|\.$/g, "");
+  return h === "localhost" || h === "::1" || h === "0.0.0.0" ||
+    /^127\./.test(h) || /^::ffff:(?:7f[0-9a-f]{2}:|127\.)/.test(h);
 }
 
 /**

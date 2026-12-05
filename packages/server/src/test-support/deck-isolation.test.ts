@@ -16,6 +16,9 @@ test("loopback production spellings are recognized", () => {
   assert.equal(isProductionDeckLoopbackEndpoint("127.0.0.1", 1111), true);
   assert.equal(isProductionDeckLoopbackEndpoint("localhost", 1110), true);
   assert.equal(isProductionDeckLoopbackEndpoint("[::1]", 1111), true);
+  assert.equal(isProductionDeckLoopbackEndpoint("127.0.0.2", 1111), true);
+  assert.equal(isProductionDeckLoopbackEndpoint("localhost.", 1110), true);
+  assert.equal(isProductionDeckLoopbackEndpoint("[::ffff:7f00:1]", 1110), true);
   assert.equal(isProductionDeckLoopbackEndpoint("example.com", 1111), false);
 });
 
