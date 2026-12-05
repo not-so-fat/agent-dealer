@@ -410,6 +410,24 @@ function tempRoots(): string[] {
   return [...roots];
 }
 
+/** Suite-owned scratch under test isolation is torn down by runners — not shared OS temp. */
+function underDealerTestScratch(...paths: string[]): boolean {
+  if (process.env.AGENT_DEALER_TEST_ISOLATION !== "1") {
+    return false;
+  }
+  const raw = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT?.trim();
+  if (!raw) {
+    return false;
+  }
+  let scratch: string;
+  try {
+    scratch = fs.realpathSync(raw);
+  } catch {
+    return false;
+  }
+  return paths.every((p) => isInside(p, scratch));
+}
+
 function validateInput(input: MuseAttemptInput): { worktree: string; baseDir: string } {
   if (input.role !== "developer" && input.role !== "reviewer") {
     throw new MuseIsolationError("invalid_input", "role must be developer or reviewer");
@@ -421,9 +439,11 @@ function validateInput(input: MuseAttemptInput): { worktree: string; baseDir: st
   }
   // The Muse sandbox leaves temp dirs writable (probe 6), so neither the worktree nor the
   // config can be protected from the worker there.
-  for (const tmp of tempRoots()) {
-    if (isInside(worktree, tmp) || isInside(baseDir, tmp)) {
-      throw new MuseIsolationError("unsafe_path", "Worktree and per-attempt config must not be under a temp dir");
+  if (!underDealerTestScratch(worktree, baseDir)) {
+    for (const tmp of tempRoots()) {
+      if (isInside(worktree, tmp) || isInside(baseDir, tmp)) {
+        throw new MuseIsolationError("unsafe_path", "Worktree and per-attempt config must not be under a temp dir");
+      }
     }
   }
   const { url, deckId, workspace } = input.agentDeck ?? ({} as MuseAttemptInput["agentDeck"]);

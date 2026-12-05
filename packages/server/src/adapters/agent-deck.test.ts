@@ -15,7 +15,17 @@ const {
   fetchAuthorizedDecks,
   isAgentDeckMcpRegistered,
   checkAgentDeckMcpRegistration,
+  getAgentDeckMcpUrl,
 } = await import("./agent-deck.js");
+
+function expectedMcpPort(): string {
+  const u = new URL(getAgentDeckMcpUrl());
+  return u.port || (u.protocol === "https:" ? "443" : "80");
+}
+
+function expectedMcpHttpUrl(): string {
+  return getAgentDeckMcpUrl().replace(/\/$/, "");
+}
 
 migrate();
 
@@ -91,16 +101,16 @@ test("fetchAuthorizedDecks is an alias of fetchDecks", () => {
   assert.equal(fetchAuthorizedDecks, fetchDecks);
 });
 
-// Default Agent Deck MCP endpoint under a fresh AGENT_DEALER_HOME is 127.0.0.1:1110
-// (API port 1111 − 1). Fixtures below match that unless noted.
+// MCP endpoint fixtures match `getAgentDeckMcpUrl()` for this isolated test run.
 
 test("isAgentDeckMcpRegistered: stdio mcp-launch with matching env is registered (no url)", () => {
+  const port = expectedMcpPort();
   const configPath = writeClaudeMcpFixture({
     "agent-deck": {
       type: "stdio",
       command: "agent-deck",
       args: ["mcp-launch"],
-      env: { AGENT_DECK_MCP_PORT: "1110", AGENT_DECK_HOST: "127.0.0.1" },
+      env: { AGENT_DECK_MCP_PORT: port, AGENT_DECK_HOST: "127.0.0.1" },
     },
   });
   withClaudeMcpConfig(configPath, () => {
@@ -111,7 +121,7 @@ test("isAgentDeckMcpRegistered: stdio mcp-launch with matching env is registered
 
 test("isAgentDeckMcpRegistered: legacy HTTP url with matching host/port is registered", () => {
   const configPath = writeClaudeMcpFixture({
-    "agent-deck": { url: "http://127.0.0.1:1110/mcp" },
+    "agent-deck": { url: expectedMcpHttpUrl() },
   });
   withClaudeMcpConfig(configPath, () => {
     assert.equal(isAgentDeckMcpRegistered(), true);
@@ -142,7 +152,7 @@ test("checkAgentDeckMcpRegistration: wrong stdio port is endpoint_mismatch, not 
     const result = checkAgentDeckMcpRegistration();
     assert.equal(result.status, "endpoint_mismatch");
     if (result.status === "endpoint_mismatch") {
-      assert.equal(result.expectedPort, "1110");
+      assert.equal(result.expectedPort, expectedMcpPort());
       assert.equal(result.foundPort, "9999");
       assert.equal(result.expectedHost, "127.0.0.1");
       assert.equal(result.foundHost, "127.0.0.1");
@@ -156,7 +166,7 @@ test("isAgentDeckMcpRegistered: stdio without mcp-launch args is not registered"
       type: "stdio",
       command: "agent-deck",
       args: ["mcp"],
-      env: { AGENT_DECK_MCP_PORT: "1110", AGENT_DECK_HOST: "127.0.0.1" },
+      env: { AGENT_DECK_MCP_PORT: expectedMcpPort(), AGENT_DECK_HOST: "127.0.0.1" },
     },
   });
   withClaudeMcpConfig(configPath, () => {

@@ -17,8 +17,10 @@ import {
 } from "./muse-config.js";
 import { pathToFileURL } from "node:url";
 
-// The Muse sandbox leaves temp dirs writable, so the module refuses them: fixtures live outside system temp directories.
-const SCRATCH = fs.mkdtempSync(path.resolve(import.meta.dirname, "../../../../.dealer-muse-config-test-"));
+// Muse permits fixtures only within the scratch root owned by the suite.
+const scratchRoot = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT;
+assert.ok(scratchRoot, "Run Muse fixtures through a Dealer test entry point");
+const SCRATCH = fs.mkdtempSync(path.join(scratchRoot, "muse-config-"));
 after(() => fs.rmSync(SCRATCH, { recursive: true, force: true }));
 
 const ENFORCED: MuseEnforcementEvidence = { mcp_tool_allowlist_enforcement: true, cron_tool_disable: true };
@@ -380,12 +382,16 @@ test("worktree and config must be separate, and neither may sit under a temp dir
   const inside = path.join(fx.worktree, "attempts");
   fs.mkdirSync(inside);
   assert.equal(code(() => prepareMuseAttempt(input(fx, "developer", { baseDir: inside }))), "unsafe_path");
-  const tmpWorktree = fs.mkdtempSync(path.join(os.tmpdir(), "muse-config-tmp-"));
+  const tmpWorktree = fs.mkdtempSync(path.join(SCRATCH, "temp-worktree-"));
+  const isolated = process.env.AGENT_DEALER_TEST_ISOLATION;
+  // Production has no exception for the test suite's own temporary fixtures.
+  delete process.env.AGENT_DEALER_TEST_ISOLATION;
   try {
     const agentDeck = { url: DECK_URL, deckId: "d", workspace: tmpWorktree };
     assert.equal(code(() => prepareMuseAttempt(input(fx, "developer", { worktreePath: tmpWorktree, agentDeck }))), "unsafe_path");
     assert.equal(code(() => prepareMuseAttempt(input(fx, "developer", { baseDir: tmpWorktree }))), "unsafe_path");
   } finally {
+    if (isolated !== undefined) process.env.AGENT_DEALER_TEST_ISOLATION = isolated;
     fs.rmSync(tmpWorktree, { recursive: true, force: true });
   }
 });

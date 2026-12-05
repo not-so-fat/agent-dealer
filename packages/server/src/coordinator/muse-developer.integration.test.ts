@@ -17,7 +17,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const HOME_SCRATCH = fs.mkdtempSync(path.join(os.homedir(), ".dealer-muse-it-"));
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const { createMuseFixtureScratchDir } = await import("../test-support/muse-fixture-scratch.js");
+const HOME_SCRATCH = createMuseFixtureScratchDir(REPO_ROOT, ".dealer-muse-it-");
 process.env.AGENT_DEALER_HOME = path.join(HOME_SCRATCH, "dealer-home");
 fs.mkdirSync(process.env.AGENT_DEALER_HOME, { recursive: true });
 process.env.AGENT_DEALER_SKIP_AGENT_HEALTH = "1";
@@ -605,7 +607,7 @@ function directInput(wt: string, sessionId: string, extra: Record<string, unknow
     policy: { worktreeWrite: true } as never,
     model: MUSE_CODE_CONTRIBUTOR_MODEL,
     deckId: TEST_DECK_ID,
-    agentDeckUrl: "http://127.0.0.1:1110/mcp",
+    agentDeckUrl: expectedMcpUrl(),
     prompt: "Implement it",
     cwd: wt,
     timeoutMs: 20_000,

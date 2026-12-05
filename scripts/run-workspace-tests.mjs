@@ -1,9 +1,24 @@
 #!/usr/bin/env node
 // Expand bare tokens (e.g. `npm test -w packages/server -- routing`) to matching
 // `*.test.ts` files under the workspace, then run them with `tsx --test`.
-import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
+import { ensureTestScratchRoot, removeTestScratchRoot } from "./test/test-scratch.mjs";
+import {
+  assertProductionPortSentinelQuiet,
+  startProductionPortSentinel,
+  stopProductionPortSentinel,
+} from "./test/production-port-sentinel.mjs";
+import { runNodeTestChild } from "./test/run-node-test-child.mjs";
+
+applyDealerTestIsolation();
+const scratchRoot = ensureTestScratchRoot();
+
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const preload = join(repoRoot, "test", "preload.mjs");
 
 const cwd = process.cwd();
 const patterns = process.argv.slice(2);
@@ -45,31 +60,64 @@ function expand(token) {
   return unique;
 }
 
-let files;
-if (patterns.length === 0) {
-  files = walkTestFiles(join(cwd, "src"));
-  if (files.length === 0) files = walkTestFiles(cwd);
-} else {
-  files = [];
-  for (const p of patterns) {
-    const expanded = expand(p);
-    if (expanded.length === 0) {
-      console.error(`No test files matched: ${p}`);
-      process.exit(1);
+let exitCode = 0;
+
+try {
+  let files;
+  if (patterns.length === 0) {
+    files = walkTestFiles(join(cwd, "src"));
+    if (files.length === 0) files = walkTestFiles(cwd);
+  } else {
+    files = [];
+    for (const p of patterns) {
+      const expanded = expand(p);
+      if (expanded.length === 0) {
+        console.error(`No test files matched: ${p}`);
+        exitCode = 1;
+        break;
+      }
+      files.push(...expanded);
     }
-    files.push(...expanded);
+    if (exitCode === 0) {
+      files = [...new Set(files)];
+    }
   }
-  files = [...new Set(files)];
+
+  if (exitCode === 0 && files.length === 0) {
+    console.error("No test files found");
+    exitCode = 1;
+  }
+
+  if (exitCode === 0) {
+    await startProductionPortSentinel();
+
+    const result = await runNodeTestChild(
+      ["--import", preload, "--import", "tsx", "--test", ...files],
+      { cwd, env: process.env },
+    );
+
+    let sentinelFailed = false;
+    try {
+      assertProductionPortSentinelQuiet();
+    } catch (error) {
+      sentinelFailed = true;
+      console.error(error instanceof Error ? error.message : String(error));
+    }
+    await stopProductionPortSentinel();
+
+    exitCode = sentinelFailed ? 1 : (result.status ?? 1);
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  exitCode = 1;
+  await stopProductionPortSentinel().catch(() => {});
+} finally {
+  try {
+    removeTestScratchRoot(scratchRoot);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    exitCode = exitCode || 1;
+  }
 }
 
-if (files.length === 0) {
-  console.error("No test files found");
-  process.exit(1);
-}
-
-const result = spawnSync(
-  process.execPath,
-  ["--import", "tsx", "--test", ...files],
-  { stdio: "inherit", cwd, env: process.env }
-);
-process.exit(result.status ?? 1);
+process.exit(exitCode);

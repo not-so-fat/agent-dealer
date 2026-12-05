@@ -20,6 +20,7 @@ import path from "node:path";
 import { MUSE_CODE_CONTRIBUTOR_MODEL } from "@agent-dealer/shared";
 import { resolveMuseAuthFile, resolveMuseBin } from "../cli-env.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
+import { assertDeckEndpointAllowedForTests } from "../test-support/deck-isolation.js";
 import { getWorkerMcpConfigDir } from "../paths.js";
 import {
   prepareMuseAttempt,
@@ -284,6 +285,7 @@ export async function runMuseDeveloperSession(
     typeof input.agentDeckUrl === "string" && input.agentDeckUrl.trim() !== ""
       ? input.agentDeckUrl
       : `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
+  assertDeckEndpointAllowedForTests(mcpUrl, "Muse agentDeck URL");
 
   // prepareMuseAttempt validates everything (role controls, deck identity, credential shape,
   // unsafe paths) and writes the per-attempt dir; it removes its own dir when setup fails.
