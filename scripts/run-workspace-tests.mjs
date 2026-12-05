@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Expand bare tokens (e.g. `npm test -w packages/server -- routing`) to matching
 // `*.test.ts` files under the workspace, then run them with `tsx --test`.
-import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,9 +13,10 @@ import {
   startProductionPortSentinel,
   stopProductionPortSentinel,
 } from "./test/production-port-sentinel.mjs";
+import { runNodeTestChild } from "./test/run-node-test-child.mjs";
 
 applyDealerTestIsolation();
-ensureTestScratchRoot();
+const scratchRoot = ensureTestScratchRoot();
 
 const repoRoot = dirname(fileURLToPath(import.meta.url));
 const preload = join(repoRoot, "test", "preload.mjs");
@@ -84,18 +85,29 @@ if (files.length === 0) {
 
 await startProductionPortSentinel();
 
-const result = spawnSync(
-  process.execPath,
+const result = await runNodeTestChild(
   ["--import", preload, "--import", "tsx", "--test", ...files],
-  { stdio: "inherit", cwd, env: process.env }
+  { cwd, env: process.env },
 );
 
+let sentinelFailed = false;
 try {
   assertProductionPortSentinelQuiet();
 } catch (error) {
+  sentinelFailed = true;
   console.error(error instanceof Error ? error.message : String(error));
-  await stopProductionPortSentinel();
-  process.exit(result.status ?? 1);
 }
 await stopProductionPortSentinel();
-process.exit(result.status ?? 1);
+
+if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH !== "1") {
+  try {
+    fs.rmSync(scratchRoot, { recursive: true, force: true });
+  } catch {
+    // Best-effort — a test may still hold a handle.
+  }
+} else {
+  console.log(`[agent-dealer] keeping test scratch at ${scratchRoot}`);
+}
+
+const exitCode = sentinelFailed ? 1 : (result.status ?? 1);
+process.exit(exitCode);

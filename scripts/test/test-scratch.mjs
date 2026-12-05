@@ -6,6 +6,8 @@ import path from "node:path";
 export const TEST_SCRATCH_PREFIX = "agent-dealer-test-";
 
 let cachedScratchRoot = null;
+/** TMPDIR (or os tmpdir) before the suite rewrites TMPDIR to the owned scratch root. */
+let cachedSuppliedTmpdirParent = null;
 
 /**
  * Per-run scratch under the worker-supplied TMPDIR. Redirects TMPDIR/TMP/TEMP so
@@ -16,6 +18,7 @@ export function ensureTestScratchRoot() {
     return cachedScratchRoot;
   }
   const parent = process.env.TMPDIR?.trim() || os.tmpdir();
+  cachedSuppliedTmpdirParent = parent;
   const root = path.join(parent, `${TEST_SCRATCH_PREFIX}${process.pid}`);
   fs.mkdirSync(root, { recursive: true });
   process.env.AGENT_DEALER_TEST_SCRATCH_ROOT = root;
@@ -28,12 +31,14 @@ export function ensureTestScratchRoot() {
 
 export function assertScratchUnderSuppliedTmpdir() {
   const root = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT;
-  if (!root) {
-    throw new Error("AGENT_DEALER_TEST_SCRATCH_ROOT is unset — call ensureTestScratchRoot() first.");
+  const parent = cachedSuppliedTmpdirParent;
+  if (!root || !parent) {
+    throw new Error(
+      "AGENT_DEALER_TEST_SCRATCH_ROOT or supplied TMPDIR parent is unset — call ensureTestScratchRoot() first.",
+    );
   }
-  const parent = process.env.TMPDIR?.trim() || os.tmpdir();
-  const rel = path.relative(path.dirname(root), parent);
-  if (rel !== "" && !rel.startsWith("..")) {
-    throw new Error(`test scratch root ${root} is not under the suite TMPDIR parent`);
+  const rel = path.relative(parent, root);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`test scratch root ${root} is not under the suite TMPDIR parent ${parent}`);
   }
 }

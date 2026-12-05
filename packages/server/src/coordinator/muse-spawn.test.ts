@@ -21,6 +21,8 @@ import {
   DEFAULT_MUSE_IDLE_TIMEOUT_MS,
   DEFAULT_MUSE_TERMINAL_GRACE_MS,
 } from "./session-timeouts.js";
+import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
+import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
 import {
   museIdleMinutes,
   museStallMetadata,
@@ -28,6 +30,9 @@ import {
   sessionLogActivityMs,
   writeMuseNormalizedLog,
 } from "./muse-spawn.js";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const TEST_DECK_MCP_URL = `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
 
 const MODEL = "muse-spark-1.3-contributor";
 
@@ -299,7 +304,7 @@ test("isMuseTerminalStdoutLine matches completed and failed envelopes only", () 
 // ── NOT-342: linger after terminal, through the Muse spawn ───────────────────
 
 const FAKE_MUSE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake-muse.mjs");
-const LINGER_HOME = fs.mkdtempSync(path.join(os.homedir(), ".dealer-muse-linger-"));
+const LINGER_HOME = createMuseFixtureScratchDir(REPO_ROOT, ".dealer-muse-linger-");
 after(() => {
   fs.rmSync(LINGER_HOME, { recursive: true, force: true });
 });
@@ -356,7 +361,7 @@ async function runLingeringMuse(opts: {
       policy: { worktreeWrite: true } as never,
       model: MUSE_CODE_CONTRIBUTOR_MODEL,
       deckId: "00000000-0000-4000-a000-000000000099",
-      agentDeckUrl: "http://127.0.0.1:1110/mcp",
+      agentDeckUrl: TEST_DECK_MCP_URL,
       prompt: "Implement it",
       cwd: wt,
       timeoutMs: opts.timeoutMs,

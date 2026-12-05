@@ -18,9 +18,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const MUSE_FIXTURE_ROOT = path.join(REPO_ROOT, ".temporal", "test-fixtures", "muse-it");
-fs.mkdirSync(MUSE_FIXTURE_ROOT, { recursive: true });
-const HOME_SCRATCH = fs.mkdtempSync(path.join(MUSE_FIXTURE_ROOT, "run-"));
+const { createMuseFixtureScratchDir } = await import("../test-support/muse-fixture-scratch.js");
+const HOME_SCRATCH = createMuseFixtureScratchDir(REPO_ROOT, ".dealer-muse-it-");
 process.env.AGENT_DEALER_HOME = path.join(HOME_SCRATCH, "dealer-home");
 fs.mkdirSync(process.env.AGENT_DEALER_HOME, { recursive: true });
 process.env.AGENT_DEALER_SKIP_AGENT_HEALTH = "1";

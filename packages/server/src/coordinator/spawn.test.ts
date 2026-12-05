@@ -6,8 +6,13 @@ import path from "node:path";
 import { test } from "node:test";
 import { roleCeiling } from "@agent-dealer/shared";
 import { assertReviewerReadOnly } from "./permissions.js";
+import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
+import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
 import { realDeveloperSpawn, realReviewerSpawn } from "./spawn.js";
 import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
+const TEST_DECK_MCP_URL = `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
 
 const BIN_ENV = {
   codex_local: "CODEX_CLI",
@@ -19,9 +24,11 @@ const BIN_ENV = {
 for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
   for (const role of runtime === "muse_code" ? ["developer"] as const : ["developer", "reviewer"] as const) {
     test(`${runtime} ${role} launches with the full large prompt`, async (t) => {
-      // Muse refuses attempts under system temp directories.
-      const scratch = runtime === "muse_code" ? path.resolve(import.meta.dirname, "../../../..") : os.tmpdir();
-      const dir = fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
+      const scratch = runtime === "muse_code" ? REPO_ROOT : os.tmpdir();
+      const dir =
+        runtime === "muse_code"
+          ? createMuseFixtureScratchDir(REPO_ROOT, ".dealer-worker-spawn-")
+          : fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
       const sessionId = "00000000-0000-4000-8000-000000000635";
       // NOT-728: the spawn under test creates the session scratch dir — remove it.
@@ -62,7 +69,7 @@ fs.writeFileSync("receipt.json", JSON.stringify(receipt));
       const result = await spawn({
         runtime, cwd, sessionId, prompt, policy: roleCeiling(role), model: null,
         logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
-        deckId: "test-deck", agentDeckUrl: "http://127.0.0.1:1111/mcp",
+        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL,
       });
       assert.equal(result.timedOut, false);
       // The Muse stub records transport only. Muse's parser requires model events for a successful turn.
@@ -88,9 +95,11 @@ fs.writeFileSync("receipt.json", JSON.stringify(receipt));
 for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
   for (const role of runtime === "muse_code" ? ["developer"] as const : ["developer", "reviewer"] as const) {
     test(`${runtime} ${role} child receives the session scratch TMPDIR/TMP/TEMP`, async (t) => {
-      // Muse refuses attempts under system temp directories.
-      const scratch = runtime === "muse_code" ? path.resolve(import.meta.dirname, "../../../..") : os.tmpdir();
-      const dir = fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
+      const scratch = runtime === "muse_code" ? REPO_ROOT : os.tmpdir();
+      const dir =
+        runtime === "muse_code"
+          ? createMuseFixtureScratchDir(REPO_ROOT, ".dealer-worker-spawn-")
+          : fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
       const sessionId = "00000000-0000-4000-8000-000000000731";
       t.after(() => removeSessionScratchDir(sessionId));
@@ -117,7 +126,7 @@ for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
       await spawn({
         runtime, cwd, sessionId, prompt: "scratch probe", policy: roleCeiling(role), model: null,
         logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
-        deckId: "test-deck", agentDeckUrl: "http://127.0.0.1:1111/mcp",
+        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL,
       });
       const receipt = JSON.parse(fs.readFileSync(path.join(cwd, "receipt.json"), "utf8"));
       const expected = sessionScratchDir(sessionId);

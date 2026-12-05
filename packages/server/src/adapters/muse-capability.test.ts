@@ -1132,6 +1132,8 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
   async function sessionBesideServeHost(): Promise<{ exitCode: number; serveSpawns: number }> {
     const { getMuseCapacityHost, resetMuseCapacityHostForTests } = await import("../capacity/muse-host.js");
     const { runMuseDeveloperSession } = await import("../coordinator/muse-spawn.js");
+    const { getAgentDeckMcpUrl } = await import("./agent-deck.js");
+    const testDeckMcpUrl = `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
     await resetMuseCapacityHostForTests();
     let serveSpawns = 0;
     getMuseCapacityHost({
@@ -1160,7 +1162,7 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
         policy: {} as never,
         model: null,
         deckId: "00000000-0000-4000-a000-000000000099",
-        agentDeckUrl: "http://127.0.0.1:1110/mcp",
+        agentDeckUrl: testDeckMcpUrl,
         prompt: "implement",
         cwd: dir,
         timeoutMs: 30_000,

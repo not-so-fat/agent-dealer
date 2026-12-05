@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Wrap `node --test` with Dealer scratch roots, Deck env isolation, and optional
 // production-port sentinels on 1111/1110.
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +10,7 @@ import {
   startProductionPortSentinel,
   stopProductionPortSentinel,
 } from "./test/production-port-sentinel.mjs";
+import { runNodeTestChild } from "./test/run-node-test-child.mjs";
 import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
 import { ensureTestScratchRoot } from "./test/test-scratch.mjs";
 
@@ -31,18 +31,17 @@ const nodeArgs = [
   ...process.argv.slice(2),
 ];
 
-const result = spawnSync(process.execPath, nodeArgs, {
+const result = await runNodeTestChild(nodeArgs, {
   cwd: process.cwd(),
   env: process.env,
-  stdio: "inherit",
 });
 
+let sentinelFailed = false;
 try {
   assertProductionPortSentinelQuiet();
 } catch (error) {
+  sentinelFailed = true;
   console.error(error instanceof Error ? error.message : String(error));
-  await stopProductionPortSentinel();
-  process.exit(result.status ?? 1);
 }
 
 await stopProductionPortSentinel();
@@ -57,4 +56,5 @@ if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH !== "1") {
   console.log(`[agent-dealer] keeping test scratch at ${scratchRoot}`);
 }
 
-process.exit(result.status ?? 1);
+const exitCode = sentinelFailed ? 1 : (result.status ?? 1);
+process.exit(exitCode);
