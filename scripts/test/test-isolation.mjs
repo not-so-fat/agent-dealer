@@ -1,7 +1,5 @@
-import path from "node:path";
-
 import { PRODUCTION_DECK_API_PORT, PRODUCTION_DECK_MCP_PORT } from "./deck-default-ports.mjs";
-import { ensureTestScratchRoot, TEST_SCRATCH_PREFIX } from "./test-scratch.mjs";
+import { ensureTestScratchRoot } from "./test-scratch.mjs";
 
 /**
  * Reserved loopback URL for the suite default — nothing listens here; MCP is API−1.
@@ -72,23 +70,5 @@ function assertUnreachableDeckPortsPinned() {
         `${name}=${value} is the developer's own Deck. Test runs must not inherit production Deck ports.`,
       );
     }
-  }
-}
-
-export function validateIsolatedDealerHome(home) {
-  if (!home) {
-    throw new Error("AGENT_DEALER_HOME is unset during an isolated test run.");
-  }
-  const scratch = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT;
-  if (scratch && (home === scratch || home.startsWith(`${scratch}${path.sep}`))) {
-    return;
-  }
-  const basename = path.basename(home);
-  if (basename.includes(TEST_SCRATCH_PREFIX) || basename.startsWith("dealer-")) {
-    return;
-  }
-  const parent = path.dirname(path.resolve(home));
-  if (scratch && (parent === scratch || parent.startsWith(`${scratch}${path.sep}`))) {
-    return;
   }
 }
