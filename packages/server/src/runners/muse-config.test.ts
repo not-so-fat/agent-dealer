@@ -382,12 +382,16 @@ test("worktree and config must be separate, and neither may sit under a temp dir
   const inside = path.join(fx.worktree, "attempts");
   fs.mkdirSync(inside);
   assert.equal(code(() => prepareMuseAttempt(input(fx, "developer", { baseDir: inside }))), "unsafe_path");
-  const tmpWorktree = fs.mkdtempSync(path.join(os.tmpdir(), "muse-config-tmp-"));
+  const tmpWorktree = fs.mkdtempSync(path.join(SCRATCH, "temp-worktree-"));
+  const isolated = process.env.AGENT_DEALER_TEST_ISOLATION;
+  // Production has no exception for the test suite's own temporary fixtures.
+  delete process.env.AGENT_DEALER_TEST_ISOLATION;
   try {
     const agentDeck = { url: DECK_URL, deckId: "d", workspace: tmpWorktree };
     assert.equal(code(() => prepareMuseAttempt(input(fx, "developer", { worktreePath: tmpWorktree, agentDeck }))), "unsafe_path");
     assert.equal(code(() => prepareMuseAttempt(input(fx, "developer", { baseDir: tmpWorktree }))), "unsafe_path");
   } finally {
+    if (isolated !== undefined) process.env.AGENT_DEALER_TEST_ISOLATION = isolated;
     fs.rmSync(tmpWorktree, { recursive: true, force: true });
   }
 });
