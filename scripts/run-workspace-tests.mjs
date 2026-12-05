@@ -3,7 +3,22 @@
 // `*.test.ts` files under the workspace, then run them with `tsx --test`.
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
+import { ensureTestScratchRoot } from "./test/test-scratch.mjs";
+import {
+  assertProductionPortSentinelQuiet,
+  startProductionPortSentinel,
+  stopProductionPortSentinel,
+} from "./test/production-port-sentinel.mjs";
+
+applyDealerTestIsolation();
+ensureTestScratchRoot();
+
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const preload = join(repoRoot, "test", "preload.mjs");
 
 const cwd = process.cwd();
 const patterns = process.argv.slice(2);
@@ -67,9 +82,20 @@ if (files.length === 0) {
   process.exit(1);
 }
 
+await startProductionPortSentinel();
+
 const result = spawnSync(
   process.execPath,
-  ["--import", "tsx", "--test", ...files],
+  ["--import", preload, "--import", "tsx", "--test", ...files],
   { stdio: "inherit", cwd, env: process.env }
 );
+
+try {
+  assertProductionPortSentinelQuiet();
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  await stopProductionPortSentinel();
+  process.exit(result.status ?? 1);
+}
+await stopProductionPortSentinel();
 process.exit(result.status ?? 1);

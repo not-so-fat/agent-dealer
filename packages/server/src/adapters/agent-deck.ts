@@ -3,28 +3,37 @@ import path from "node:path";
 import type { OutboundToolCall, DeckAccessErrorCode } from "@agent-dealer/shared";
 import type { ReflectProposal } from "@agent-dealer/shared";
 import { getAgentDeckConfig } from "../repository/intake-settings.js";
+import { assertDeckEndpointAllowedForTests } from "../test-support/deck-isolation.js";
 
 export function getAgentDeckApiUrl(): string {
+  let url: string;
   if (process.env.AGENT_DECK_API_URL) {
-    return process.env.AGENT_DECK_API_URL.replace(/\/$/, "");
+    url = process.env.AGENT_DECK_API_URL.replace(/\/$/, "");
+  } else {
+    const cfg = getAgentDeckConfig();
+    url = `http://${cfg.host}:${cfg.port}`;
   }
-  const cfg = getAgentDeckConfig();
-  return `http://${cfg.host}:${cfg.port}`;
+  assertDeckEndpointAllowedForTests(url, "Agent Deck API");
+  return url;
 }
 
 export function getAgentDeckMcpUrl(): string {
+  let url: string;
   if (process.env.AGENT_DECK_API_URL) {
     const api = getAgentDeckApiUrl();
     try {
       const u = new URL(api);
       const mcpPort = Number(u.port) - 1;
-      return `${u.protocol}//${u.hostname}:${mcpPort}`;
+      url = `${u.protocol}//${u.hostname}:${mcpPort}`;
     } catch {
-      return "http://127.0.0.1:1110";
+      url = "http://127.0.0.1:1110";
     }
+  } else {
+    const cfg = getAgentDeckConfig();
+    url = `http://${cfg.host}:${cfg.port - 1}`;
   }
-  const cfg = getAgentDeckConfig();
-  return `http://${cfg.host}:${cfg.port - 1}`;
+  assertDeckEndpointAllowedForTests(url, "Agent Deck MCP");
+  return url;
 }
 
 export async function checkAgentDeckHealth(): Promise<boolean> {
