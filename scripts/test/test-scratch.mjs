@@ -42,3 +42,22 @@ export function assertScratchUnderSuppliedTmpdir() {
     throw new Error(`test scratch root ${root} is not under the suite TMPDIR parent ${parent}`);
   }
 }
+
+/** Remove the suite-owned scratch root; surfaces rm failures unless keep flag is set. */
+export function removeTestScratchRoot(scratchRoot) {
+  if (!scratchRoot) {
+    return;
+  }
+  if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH === "1") {
+    console.log(`[agent-dealer] keeping test scratch at ${scratchRoot}`);
+    return;
+  }
+  const name = path.basename(scratchRoot);
+  if (!name.startsWith(TEST_SCRATCH_PREFIX)) {
+    throw new Error(`refusing to delete non-test scratch root: ${scratchRoot}`);
+  }
+  fs.rmSync(scratchRoot, { recursive: true, force: true });
+  if (fs.existsSync(scratchRoot)) {
+    throw new Error(`test scratch root still exists after teardown: ${scratchRoot}`);
+  }
+}

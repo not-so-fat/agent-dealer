@@ -12,17 +12,14 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
 
-// NOT-278: the worker MCP config root (the per-attempt base dir) refuses temp dirs, so the
-// dealer home for this file is a home scratch root, never OS temp. Removed in `after`
-// below so local runs do not clutter $HOME.
-process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.homedir(), ".dealer-muse-capability-"));
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const MUSE_FIXTURE_ROOT = createMuseFixtureScratchDir(REPO_ROOT, ".dealer-muse-capability-");
+process.env.AGENT_DEALER_HOME = path.join(MUSE_FIXTURE_ROOT, "dealer-home");
+fs.mkdirSync(process.env.AGENT_DEALER_HOME, { recursive: true });
 after(() => {
-  try {
-    fs.rmSync(process.env.AGENT_DEALER_HOME!, { recursive: true, force: true });
-  } catch {
-    // best-effort — a failed rm must not fail the suite
-  }
+  fs.rmSync(MUSE_FIXTURE_ROOT, { recursive: true, force: true });
 });
 
 const {
@@ -1142,9 +1139,11 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
         throw new Error("serve host must not be used by a deck-enabled developer session");
       }) as never,
     });
-    // NOT-278: home scratch, never OS temp (the attempt rejects temp dirs).
-    const dir = fs.mkdtempSync(path.join(os.homedir(), ".dealer-muse-exec-"));
-    const configHome = fs.mkdtempSync(path.join(os.homedir(), ".dealer-muse-exec-cfg-"));
+    const execScratch = createMuseFixtureScratchDir(REPO_ROOT, ".dealer-muse-exec-");
+    const dir = path.join(execScratch, "worktree");
+    fs.mkdirSync(dir, { recursive: true });
+    const configHome = path.join(execScratch, "operator-config");
+    fs.mkdirSync(configHome, { recursive: true });
     const keys = ["MUSE_CLI", "FAKE_MUSE_SCENARIO", "META_API_KEY", "XDG_CONFIG_HOME"];
     const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
     Object.assign(process.env, {
@@ -1175,8 +1174,7 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
         else process.env[k] = prev[k];
       }
       await resetMuseCapacityHostForTests();
-      fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(configHome, { recursive: true, force: true });
+      fs.rmSync(execScratch, { recursive: true, force: true });
     }
   }
 
