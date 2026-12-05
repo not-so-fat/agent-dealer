@@ -6,9 +6,14 @@ import { PRODUCTION_DECK_API_PORT, PRODUCTION_DECK_MCP_PORT } from "./deck-defau
 const servers = [];
 let connectionCount = 0;
 
-const EXPECTED_SENTINEL_COUNT = 2;
+const loopbackAddresses = ["127.0.0.1", "::1"];
+const deckPorts = [
+  [PRODUCTION_DECK_API_PORT, "api"],
+  [PRODUCTION_DECK_MCP_PORT, "mcp"],
+];
+const EXPECTED_SENTINEL_COUNT = loopbackAddresses.length * deckPorts.length;
 
-function listenSentinel(port, label) {
+function listenSentinel(host, port, label) {
   return new Promise((resolve, reject) => {
     const server = net.createServer((socket) => {
       connectionCount += 1;
@@ -17,12 +22,12 @@ function listenSentinel(port, label) {
     server.on("error", (error) => {
       reject(
         new Error(
-          `Production Deck port sentinel could not bind 127.0.0.1:${port} (${label}): ${error.code ?? error.message}. ` +
+          `Production Deck port sentinel could not bind [${host}]:${port} (${label}): ${error.code ?? error.message}. ` +
             "Stop the developer Deck on ports 1111/1110 or run tests on a host without it — the suite cannot prove isolation otherwise.",
         ),
       );
     });
-    server.listen(port, "127.0.0.1", () => {
+    server.listen({ port, host, ipv6Only: host === "::1" }, () => {
       servers.push(server);
       resolve(server);
     });
@@ -33,8 +38,11 @@ function listenSentinel(port, label) {
 export async function startProductionPortSentinel() {
   connectionCount = 0;
   servers.length = 0;
-  await listenSentinel(PRODUCTION_DECK_API_PORT, "api");
-  await listenSentinel(PRODUCTION_DECK_MCP_PORT, "mcp");
+  for (const [port, label] of deckPorts) {
+    for (const host of loopbackAddresses) {
+      await listenSentinel(host, port, label);
+    }
+  }
 }
 
 export function getProductionPortSentinelConnectionCount() {
@@ -56,7 +64,7 @@ export async function stopProductionPortSentinel() {
 export function assertProductionPortSentinelQuiet() {
   if (servers.length !== EXPECTED_SENTINEL_COUNT) {
     throw new Error(
-      `Production Deck port sentinel is inactive (bound ${servers.length}/${EXPECTED_SENTINEL_COUNT} ports). ` +
+      `Production Deck port sentinel is inactive (bound ${servers.length}/${EXPECTED_SENTINEL_COUNT} listeners). ` +
         "Test runs must bind sentinels on 1111 and 1110 before executing.",
     );
   }

@@ -17,8 +17,10 @@ import {
 } from "./muse-config.js";
 import { pathToFileURL } from "node:url";
 
-// The Muse sandbox leaves temp dirs writable, so the module refuses them: fixtures live outside system temp directories.
-const SCRATCH = fs.mkdtempSync(path.resolve(import.meta.dirname, "../../../../.dealer-muse-config-test-"));
+// Muse permits fixtures only within the scratch root owned by the suite.
+const scratchRoot = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT;
+assert.ok(scratchRoot, "Run Muse fixtures through a Dealer test entry point");
+const SCRATCH = fs.mkdtempSync(path.join(scratchRoot, "muse-config-"));
 after(() => fs.rmSync(SCRATCH, { recursive: true, force: true }));
 
 const ENFORCED: MuseEnforcementEvidence = { mcp_tool_allowlist_enforcement: true, cron_tool_disable: true };
