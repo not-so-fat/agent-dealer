@@ -284,3 +284,16 @@ visible without being terminal.
 If an issue *is* waiting and the deck is up, check that the deck the agent profile names is
 the one being served: a deck that answers but reports a different `id` is a `deck_failure`,
 not a wait, and will show as a worker failure with the mismatched id in its reason.
+
+## Recovering in-flight issues after a Dealer restart
+
+Dealer reads the saved issue stage, work item, worker session, branch, and PR number
+before dispatching new work. A live worker keeps its lease. A confirmed dead worker
+can be reclaimed on the same issue and branch. Dealer adopts an existing PR for
+that branch, preserves queued CI and review checks, and completes a task whose
+own PR already merged.
+
+An unidentifiable worker or ambiguous PR can leave the issue in `needs_human`.
+Inspect the recovery reason in the issue timeline. Before resuming, confirm the
+previous worker has exited and verify the branch, PR, and current CI state. Close
+the issue if the work should end.

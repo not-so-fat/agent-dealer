@@ -24,9 +24,18 @@
 // between recovery's read-only snapshot and its write keeps/wins its lease. A dead-lettered
 // item is CAS'd to `dead` and routed together, so a crash can't strand it with no next
 // effect; and one item that fails to route never rolls back the others.
-import { canTransitionIssue } from "@agent-dealer/shared";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { canTransitionIssue, isTerminalIssueStatus, type Issue } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
-import { getIssue, incrementIssueInfraAttempts, listIssues, transitionIssue } from "../repository/issues.js";
+import {
+  getIssue,
+  incrementIssueInfraAttempts,
+  listIssues,
+  recordIssuePublication,
+  transitionIssue,
+} from "../repository/issues.js";
+import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
@@ -43,11 +52,18 @@ import {
 } from "../repository/work-items.js";
 import { infraAttemptsRemain } from "./routing.js";
 import { activeClockJumpGrace, type ClockJump } from "./clock-jump.js";
-import { inspectWorkerProcess, terminateWorkerProcess } from "./process-liveness.js";
+import { COORDINATOR_PROCESS_OWNER, inspectWorkerProcess, terminateWorkerProcess } from "./process-liveness.js";
 import { maxAliveHoldMsFor } from "./session-timeouts.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
-import { queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
-import { recoverStrandedAutoMerges } from "./auto-merge.js";
+import { abortIssue, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
+import {
+  GH_MERGE_TIMEOUT_MS,
+  isAutoMergeInFlight,
+  listStrandedAutoMerges,
+  recoverStrandedAutoMerges,
+  resolveAutoMergeCwd,
+} from "./auto-merge.js";
+import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { PRESUMED_DEAD_REASON, presumedDeadReclaimReason } from "./failure-reason.js";
 import { recordCausesForWorkerFailedEvent } from "./failure-cause.js";
@@ -386,6 +402,34 @@ function aliveHoldExpired(session: WorkerSession | null, now: number): boolean {
   return now - since > maxAliveHoldMsFor(session.role);
 }
 
+/** Fence an unidentifiable predecessor before the startup lease sweep can requeue it. */
+export function parkUnverifiableStartupWorkers(): void {
+  for (const issue of listIssues(["developing", "reviewing", "repairing"])) {
+    for (const item of listWorkItemsForIssue(issue.id)) {
+      const leaseToken = item.leaseToken;
+      if (item.status !== "leased" || !leaseToken || !item.workerSessionId) continue;
+      const session = getWorkerSession(item.workerSessionId);
+      if (session && session.status !== "running") continue;
+      if (inspectWorkerProcess(
+        session?.processPid ?? null,
+        session?.processOwner ?? null,
+        session?.processStartedAt ?? null
+      ).verdict !== "unknown") continue;
+
+      const reason = "Restart recovery cannot confirm the previous worker stopped. Verify that it has exited before resuming or closing.";
+      getDb().transaction(() => {
+        if (!finishWorkItem(item.id, leaseToken, { status: "dead", error: { reason } })) return;
+        const action = escalateForRecovery(issue.id, {
+          reason,
+          requestId: `startup-worker:${item.id}`,
+          evidence: { workItemId: item.id, workerSessionId: item.workerSessionId, pid: session?.processPid ?? null },
+        });
+        if (!action) throw new Error(`Could not park unverified startup worker for ${issue.id}`);
+      })();
+    }
+  }
+}
+
 /**
  * @param opts.now  current epoch ms (injectable for tests). Recovery reclaims every lease
  *                  whose `lease_expires_at` is before this — the recovery latency for an
@@ -652,5 +696,401 @@ export async function recoverCoordinator(opts?: {
     heldAcrossClockJump,
     autoMergesFinalized: stranded.finalized,
     strandedReviewingRecovered,
+  };
+}
+
+// ------------------------------------------------------------------------------------
+// NOT-779: startup reconciliation of every in-flight issue.
+//
+// recoverCoordinator() above reasons from *expired leases*; a restart also has to answer
+// the question for every non-terminal issue, including ones with no lease at all: is it
+// represented by a valid existing worker, a durable next step, an intentional wait, or a
+// visible human action? This pass answers it once at startup, before the coordinator loop
+// can claim anything, using only state the coordinator already persists (issue status,
+// branch, PR number, work items and their bound worker sessions) plus a bounded read of
+// the issue's PR on GitHub.
+//
+// It never merges, never pushes, never creates a PR and never starts Actions. Its only
+// writes are: persist a PR it found for the issue's own branch (fill-only), re-enqueue one
+// work item for a stranded issue (keyed, so a repeat is a no-op), complete an issue whose
+// confirmed-MERGED PR landed while Dealer was down (through abortIssue's existing
+// external-merge path), or escalate to needs_human with a concrete reason. A leased item
+// is never touched here — lease recovery owns it, fenced by the lease token.
+// ------------------------------------------------------------------------------------
+
+export type ReconcileVerdict =
+  /** A leased item whose CLI is verifiably still running — held; lease recovery extends it. */
+  | "held_worker"
+  /** A leased item whose CLI is gone — the lease (≤ COORDINATOR_LEASE_MS) reclaims it. */
+  | "awaiting_lease_reclaim"
+  /** A leased item whose worker cannot be identified (no session/pid, other host, no ps). */
+  | "unknown_worker"
+  /** A pending work item (incl. a CI wait / cap deferral) is the durable next step. */
+  | "pending_next_step"
+  /** Stranded (no pending/leased work) — one work item re-enqueued for the same issue. */
+  | "requeued"
+  /** Parked on an open human action. */
+  | "human_wait"
+  /** final_review parked for the auto-merge finalizer (recoverStrandedAutoMerges owns it). */
+  | "auto_merge_wait"
+  /** Admission queue wait: a `ready` issue with no workflow started. */
+  | "queued"
+  /** Escalated to needs_human by this pass, with a concrete reason. */
+  | "escalated"
+  /** The issue's PR merged while Dealer was down — completed as done. */
+  | "completed_merged"
+  /** GitHub could not be read; nothing was guessed and the existing next step stands. */
+  | "remote_unknown";
+
+export interface ReconcileEntry {
+  issueId: string;
+  status: string;
+  verdict: ReconcileVerdict;
+  detail?: string;
+  workItemId?: string;
+  prNumber?: number | null;
+  humanActionId?: string;
+}
+
+export interface RecoveryRemotePr {
+  number: number;
+  /** Raw `gh` state: OPEN | MERGED | CLOSED. */
+  state: string;
+  headRefName: string | null;
+  headRefOid: string | null;
+  baseRefName?: string;
+  isCrossRepository?: boolean;
+}
+
+/** GitHub reads the reconciliation needs. Throwing means "unknown" — never a guess. */
+export interface RecoveryRemote {
+  viewPr(issue: Issue, number: number): Promise<RecoveryRemotePr>;
+  listBranchPrs(issue: Issue, branch: string): Promise<RecoveryRemotePr[]>;
+}
+
+const runGh = promisify(execFile);
+
+function ghCwd(issue: Issue): string {
+  const resolved = resolveAutoMergeCwd(issue.repo);
+  if (!resolved.ok) throw new Error(resolved.reason);
+  return resolved.cwd;
+}
+
+const PR_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository";
+
+const realRecoveryRemote: RecoveryRemote = {
+  async viewPr(issue, number) {
+    const { stdout } = await runGh("gh", ["pr", "view", String(number), "--json", PR_FIELDS], {
+      cwd: ghCwd(issue),
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    return JSON.parse(stdout) as RecoveryRemotePr;
+  },
+  async listBranchPrs(issue, branch) {
+    const { stdout } = await runGh(
+      "gh",
+      ["pr", "list", "--head", branch, "--state", "all", "--json", PR_FIELDS],
+      { cwd: ghCwd(issue), encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS }
+    );
+    return JSON.parse(stdout) as RecoveryRemotePr[];
+  },
+};
+
+let recoveryRemote: RecoveryRemote = realRecoveryRemote;
+
+/** Test hook — inject a fake GitHub so tests never shell out to `gh`. */
+export function setRecoveryRemoteForTests(fake: RecoveryRemote | null): void {
+  recoveryRemote = fake ?? realRecoveryRemote;
+}
+
+const RECOVERY_ACTOR = "system:startup-recovery";
+
+type RemoteRead = { kind: "pr"; pr: RecoveryRemotePr } | { kind: "none" } | { kind: "unknown"; reason: string };
+
+/**
+ * What GitHub says about the issue's PR. With a persisted PR number it reads that PR;
+ * without one (a branch pushed before the PR was persisted) it lists PRs for the issue's
+ * own branch — more than one is ambiguous, surfaced by the caller.
+ */
+async function readRemote(issue: Issue): Promise<RemoteRead | { kind: "ambiguous"; prs: RecoveryRemotePr[] }> {
+  try {
+    if (issue.prNumber != null) {
+      return { kind: "pr", pr: await recoveryRemote.viewPr(issue, issue.prNumber) };
+    }
+    const prs = await recoveryRemote.listBranchPrs(issue, developerBranchName(issue));
+    if (prs.length === 0) return { kind: "none" };
+    if (prs.length > 1) return { kind: "ambiguous", prs };
+    return { kind: "pr", pr: prs[0] };
+  } catch (err) {
+    return { kind: "unknown", reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function emitReconciled(issue: Issue, instanceId: string | null, startupId: string, entry: ReconcileEntry): void {
+  try {
+    appendWorkflowEvent({
+      issueId: issue.id,
+      workflowInstanceId: instanceId,
+      type: "recovery.reconciled",
+      actorType: "system",
+      actorRef: RECOVERY_ACTOR,
+      stage: issue.status,
+      round: issue.currentRound,
+      payload: {
+        verdict: entry.verdict,
+        ...(entry.detail ? { detail: entry.detail } : {}),
+        ...(entry.workItemId ? { workItemId: entry.workItemId } : {}),
+        ...(entry.prNumber != null ? { prNumber: entry.prNumber } : {}),
+        ...(entry.humanActionId ? { humanActionId: entry.humanActionId } : {}),
+      },
+      idempotencyKey: `recovery-reconciled:${startupId}:${issue.id}:${entry.verdict}`,
+    });
+  } catch (err) {
+    // Evidence must never change a recovery decision.
+    console.error("[coordinator] recovery.reconciled event", issue.id, err);
+  }
+}
+
+/** Re-enqueue one developer round for a developing/repairing issue with no live work. */
+function requeueStrandedDeveloper(issue: Issue, instanceId: string, items: WorkItem[], openPr: RecoveryRemotePr | null): WorkItem {
+  const baseKey = `${instanceId}:developer:${issue.currentRound}:startup-recovery`;
+  const taken = new Set(items.map((w) => w.idempotencyKey));
+  let key = baseKey;
+  for (let n = 2; taken.has(key); n++) key = `${baseKey}:${n}`;
+  const branch = developerBranchName(issue);
+  const retryReason = openPr
+    ? `Recovered after a Dealer restart: PR #${openPr.number} on ${branch} is open with no active work — re-verifying it (no agent).`
+    : "Recovered after a Dealer restart: no active work was recorded for this round — resuming on the existing branch.";
+  return enqueueWorkItem({
+    issueId: issue.id,
+    workflowInstanceId: instanceId,
+    kind: "developer",
+    round: issue.currentRound,
+    payload: {
+      profileSnapshot: queuedProfileSnapshot(issue, "developer"),
+      retryReason,
+      // An open PR means the work is published: re-verify it on the no-agent path (push
+      // if behind, re-find the SAME PR by branch, re-poll CI) rather than spawn an agent.
+      ...(openPr ? { publishOnly: true, branch } : {}),
+    },
+    idempotencyKey: key,
+  });
+}
+
+/**
+ * NOT-779: reconcile every non-terminal issue after a restart. Safe to repeat: every
+ * write is keyed (work item idempotency key, human-action request id, event idempotency
+ * key) or fill-only, so a second pass yields the same issue state with no new branch, PR,
+ * work item or action.
+ *
+ * @param opts.startupId  scopes the timeline events to one startup (defaults to this
+ *                        coordinator process), so a repeat pass adds no duplicate events.
+ */
+export async function reconcileInFlightIssues(opts?: { startupId?: string }): Promise<ReconcileEntry[]> {
+  const startupId = opts?.startupId ?? COORDINATOR_PROCESS_OWNER;
+  const results: ReconcileEntry[] = [];
+  const nonTerminal = listIssues().filter((i) => !isTerminalIssueStatus(i.status));
+  for (const snapshot of nonTerminal) {
+    try {
+      const entry = await reconcileOne(snapshot);
+      if (!entry) continue;
+      results.push(entry);
+      const fresh = getIssue(snapshot.id) ?? snapshot;
+      const instance = getActiveWorkflowInstance(snapshot.id);
+      emitReconciled(fresh, instance?.id ?? null, startupId, entry);
+    } catch (err) {
+      // One issue's failure never blocks the rest; the next restart (or the tick's lease
+      // and stranded-review recovery) gets another look.
+      console.error("[coordinator] reconcileInFlightIssues", snapshot.id, err);
+    }
+  }
+  return results;
+}
+
+async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
+  const instance = getActiveWorkflowInstance(snapshot.id);
+  const base = { issueId: snapshot.id, status: snapshot.status };
+  if (!instance) {
+    // A `ready` issue waits in the admission queue; anything else without an instance has
+    // no workflow to resume and is not this pass's to invent.
+    return snapshot.status === "ready" ? { ...base, verdict: "queued" } : null;
+  }
+
+  // 1. A leased item belongs to lease recovery. Classify the worker; never touch GitHub
+  //    or the item here — the worker may still publish, and the lease token fences it.
+  const items = listWorkItemsForIssue(snapshot.id);
+  const leased = items.find((w) => w.status === "leased");
+  if (leased) {
+    const session = leased.workerSessionId ? getWorkerSession(leased.workerSessionId) : null;
+    const probe = inspectWorkerProcess(
+      session?.processPid ?? null,
+      session?.processOwner ?? null,
+      session?.processStartedAt ?? null
+    );
+    const verdict: ReconcileVerdict =
+      probe.verdict === "alive" ? "held_worker" : probe.verdict === "dead" ? "awaiting_lease_reclaim" : "unknown_worker";
+    if (verdict === "unknown_worker") {
+      console.warn("[coordinator] restart: in-flight worker cannot be identified — lease recovery will reclaim it unverified", {
+        issueId: snapshot.id,
+        workItemId: leased.id,
+        workerSessionId: leased.workerSessionId,
+      });
+    }
+    return {
+      ...base,
+      verdict,
+      workItemId: leased.id,
+      prNumber: snapshot.prNumber,
+      detail: session
+        ? `worker session ${session.id} (pid ${session.processPid ?? "none"}, owner ${session.processOwner ?? "none"})`
+        : `no worker session bound to work item ${leased.id}`,
+    };
+  }
+
+  // The auto-merge finalizer owns its park (and its reviewed-head + CI gates).
+  if (snapshot.status === "final_review" && (listStrandedAutoMerges().some((i) => i.id === snapshot.id) || isAutoMergeInFlight(snapshot.id))) {
+    return { ...base, verdict: "auto_merge_wait", prNumber: snapshot.prNumber };
+  }
+
+  const pending = items.find((w) => w.status === "pending");
+  const openAction = listHumanActionsForIssue(snapshot.id).find((a) => a.status === "open");
+  const developerHistory = items.some((w) => w.kind === "developer");
+
+  // 2. GitHub: only when there is a PR to read, or a developer attempt that may have
+  //    pushed one before its number was persisted.
+  let openPr: RecoveryRemotePr | null = null;
+  let remoteUnknown: string | null = null;
+  if (snapshot.prNumber != null || developerHistory) {
+    const remote = await readRemote(snapshot);
+    const expectedBranch = developerBranchName(snapshot);
+    if (remote.kind === "unknown") {
+      remoteUnknown = remote.reason;
+    } else if (remote.kind === "ambiguous") {
+      const numbers = remote.prs.map((p) => `#${p.number} (${p.state})`).join(", ");
+      return escalated(snapshot, base, {
+        code: "ambiguous-pr",
+        reason: `Restart recovery found ${remote.prs.length} PRs for branch ${expectedBranch} (${numbers}) and cannot tell which one this issue owns. Pick the right PR, then resume or close.`,
+        evidence: { branch: expectedBranch, prs: remote.prs },
+      });
+    } else if (remote.kind === "pr") {
+      const pr = remote.pr;
+      if (
+        pr.headRefName !== expectedBranch ||
+        (snapshot.prNumber != null && snapshot.prNumber !== pr.number) ||
+        (pr.baseRefName != null && pr.baseRefName !== snapshot.baseBranch) ||
+        pr.isCrossRepository
+      ) {
+        return escalated(snapshot, base, {
+          code: `pr-branch-mismatch:${pr.number}`,
+          reason: `Restart recovery: PR #${pr.number} does not match the saved issue and branch ${expectedBranch}; its identity is ambiguous.`,
+          evidence: { prNumber: pr.number, headRefName: pr.headRefName, expectedBranch },
+        });
+      }
+      if (snapshot.prNumber == null) {
+        // The branch was pushed and the PR opened before the coordinator persisted it.
+        // Adopt it (fill-only) so every later step reuses this PR instead of opening one.
+        recordIssuePublication(snapshot.id, { branch: expectedBranch, prNumber: pr.number });
+      }
+      if (pr.state === "MERGED") {
+        const done = abortIssue(snapshot.id, RECOVERY_ACTOR, undefined, {
+          externalMergeState: "merged",
+          externalMergePrNumber: pr.number,
+          systemReason: "pr_merged_outside_dealer",
+        });
+        if (done.ok && done.issueStatus === "done") {
+          triggerLinearPostMerge(snapshot.id);
+          return { ...base, verdict: "completed_merged", prNumber: pr.number, detail: `PR #${pr.number} merged while Dealer was down` };
+        }
+        return escalated(snapshot, base, {
+          code: `merged-not-completed:${pr.number}`,
+          reason: `Restart recovery: PR #${pr.number} is merged but the issue could not be completed automatically.`,
+          evidence: { prNumber: pr.number },
+        });
+      }
+      if (pr.state === "CLOSED") {
+        if (openAction) return { ...base, verdict: "human_wait", prNumber: pr.number, humanActionId: openAction.id };
+        return escalated(snapshot, base, {
+          code: `pr-closed:${pr.number}`,
+          reason: `Restart recovery: PR #${pr.number} was closed without merging. Reopen it and resume, or close the issue.`,
+          evidence: { prNumber: pr.number, branch: expectedBranch },
+        });
+      }
+      if (pr.state === "OPEN") openPr = pr;
+    }
+  }
+
+  const prNumber = getIssue(snapshot.id)?.prNumber ?? snapshot.prNumber;
+  // A developer effect, including publish-only work, can push or create a PR.
+  // Hold it when we cannot establish the identity of a possibly existing PR.
+  if (remoteUnknown && (pending?.kind === "developer" || (!pending && !openAction))) {
+    const publication = prNumber == null ? `the PR for branch ${developerBranchName(snapshot)}` : `PR #${prNumber}`;
+    return escalated(snapshot, base, {
+      code: "remote-unknown",
+      reason: `Restart recovery could not read ${publication} on GitHub (${remoteUnknown}); verify the PR and then resume or close.`,
+      evidence: { prNumber, branch: developerBranchName(snapshot), error: remoteUnknown },
+    });
+  }
+
+  // A pending step is already durable. Its own review and CI gates still apply.
+  if (pending) {
+    return {
+      ...base,
+      verdict: remoteUnknown ? "remote_unknown" : "pending_next_step",
+      workItemId: pending.id,
+      prNumber,
+      ...(remoteUnknown ? { detail: `GitHub unreadable (${remoteUnknown}); pending ${pending.kind} item stands` } : {}),
+    };
+  }
+  if (openAction) return { ...base, verdict: "human_wait", humanActionId: openAction.id, prNumber };
+
+  switch (snapshot.status) {
+    case "developing":
+    case "repairing": {
+      const next = requeueStrandedDeveloper(getIssue(snapshot.id) ?? snapshot, instance.id, items, openPr);
+      return { ...base, verdict: "requeued", workItemId: next.id, prNumber };
+    }
+    case "reviewing": {
+      // recoverStrandedReviewing (NOT-333) already ran in recoverCoordinator; reaching
+      // here means it had no history to resume from.
+      const requeued = recoverStrandedReviewing();
+      if (requeued.length) {
+        const mine = listWorkItemsForIssue(snapshot.id).find((w) => w.status === "pending");
+        if (mine) return { ...base, verdict: "requeued", workItemId: mine.id, prNumber };
+      }
+      return escalated(snapshot, base, {
+        code: "reviewing-no-history",
+        reason: "Restart recovery: issue is reviewing but has no recorded review work to resume.",
+        evidence: { prNumber },
+      });
+    }
+    case "final_review":
+    case "needs_human":
+    default:
+      return escalated(snapshot, base, {
+        code: `no-open-action:${snapshot.status}`,
+        reason: `Restart recovery: issue is ${snapshot.status} with no open human action and no queued work.`,
+        evidence: { prNumber },
+      });
+  }
+}
+
+function escalated(
+  issue: Issue,
+  base: { issueId: string; status: string },
+  input: { code: string; reason: string; evidence: Record<string, unknown> }
+): ReconcileEntry {
+  const instance = getActiveWorkflowInstance(issue.id);
+  const out = escalateForRecovery(issue.id, {
+    reason: input.reason,
+    requestId: `startup-recovery:${instance?.id ?? "none"}:${input.code}`,
+    evidence: { code: input.code, ...input.evidence },
+  });
+  return {
+    ...base,
+    verdict: "escalated",
+    detail: input.reason,
+    prNumber: getIssue(issue.id)?.prNumber ?? issue.prNumber,
+    ...(out ? { humanActionId: out.humanActionId } : {}),
   };
 }

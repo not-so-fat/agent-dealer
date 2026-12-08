@@ -18,7 +18,8 @@ process.env.COORDINATOR_HEARTBEAT_MS = "20";
 process.env.COORDINATOR_FAIL_BACKOFF_MS = "0";
 process.env.CHECKS_POLL_TIMEOUT_MS = "60";
 process.env.CHECKS_POLL_INTERVAL_MS = "10";
-process.env.HEAD_RECONCILE_TIMEOUT_MS = "60";
+// Leave time for the fake GitHub adapter to spawn git twice on a slow runner.
+process.env.HEAD_RECONCILE_TIMEOUT_MS = "500";
 process.env.HEAD_RECONCILE_INTERVAL_MS = "10";
 
 const { migrate, getDb } = await import("../db/index.js");
@@ -898,7 +899,8 @@ test("NOT-311: the deferred CI wait re-polls through publish-only and hands off 
   process.env.DECK_OUTAGE_BACKOFF_MAX_MS = "10";
   try {
     const issueId = await makeIssue();
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github: fakeGithub({ checks: () => ci }) }));
+    const github = fakeGithub({ checks: () => ci });
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -1048,11 +1050,12 @@ test("NOT-354: none + pull_request workflow + CONFLICTING runs the base sync ins
     const issueId = await makeIssue();
     const branch = issueBranchName(issueId);
     const recorder = recordingConflictSync(async () => ({ outcome: "synced", headSha: git(remote, "rev-parse", branch) }));
+    const github = fakeGithub({ checks: () => ci, pullRequestWorkflow: true, mergeable: () => mergeable });
     registerEffectHandler("developer", (ctx) =>
       runDeveloperEffect(ctx, {
         deckCallTool: okDeckCallTool,
         spawn: countingSpawn,
-        github: fakeGithub({ checks: () => ci, pullRequestWorkflow: true, mergeable: () => mergeable }),
+        github,
         conflictSync: recorder.sync,
       })
     );

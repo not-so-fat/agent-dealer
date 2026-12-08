@@ -431,3 +431,425 @@ test("terminateWorkerProcess stops an identified process and reports an already-
   assert.equal(await terminateWorkerProcess(gone.pid, true), "stopped");
   assert.equal(await terminateWorkerProcess(null, true), "stopped");
 });
+
+// =====================================================================================
+// NOT-779: reconcile every in-flight issue after a restart, against a reopened database.
+//
+// Each fixture is written, the DB handle is closed (the old coordinator is gone), and the
+// reconciliation runs against a fresh connection — exactly what startup sees. GitHub is a
+// fake that counts every read and offers no write at all, and the merge seam counts calls,
+// so "no duplicate branch/PR" and "no merge" are asserted as effect counts, not inferred.
+// =====================================================================================
+
+const { closeDb } = await import("../db/index.js");
+const { getIssue, transitionIssue } = await import("../repository/issues.js");
+const { enqueueWorkItem, cancelWorkItem } = await import("../repository/work-items.js");
+const { createHumanAction, listHumanActionsForIssue } = await import("../repository/human-actions.js");
+const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import(
+  "../repository/workflow-events.js"
+);
+const { parkUnverifiableStartupWorkers, reconcileInFlightIssues, setRecoveryRemoteForTests } = await import("./recovery.js");
+const { AUTO_MERGE_INTENT, setMergePrForTests } = await import("./auto-merge.js");
+const { deferLeasedWorkItemForChecksPending } = await import("./usage-cap-defer.js");
+type RemotePr = import("./recovery.js").RecoveryRemotePr;
+
+interface FakeGitHub {
+  /** PR by number. A function value throws to simulate an unreadable GitHub. */
+  prs: Map<number, RemotePr | (() => never)>;
+  /** PRs listed for a head branch. */
+  byBranch: Map<string, RemotePr[]>;
+  views: number[];
+  lists: string[];
+}
+
+function installFakeGitHub(): FakeGitHub {
+  const gh: FakeGitHub = { prs: new Map(), byBranch: new Map(), views: [], lists: [] };
+  setRecoveryRemoteForTests({
+    async viewPr(_issue, number) {
+      gh.views.push(number);
+      const pr = gh.prs.get(number);
+      if (!pr) throw new Error(`no such PR #${number}`);
+      if (typeof pr === "function") pr();
+      return pr as RemotePr;
+    },
+    async listBranchPrs(_issue, branch) {
+      gh.lists.push(branch);
+      return gh.byBranch.get(branch) ?? [];
+    },
+  });
+  return gh;
+}
+
+let mergeCalls = 0;
+
+/** Park every issue from earlier tests so each NOT-779 case reconciles only its own. */
+function isolate(): FakeGitHub {
+  getDb().exec("UPDATE issues SET status = 'closed' WHERE status NOT IN ('done', 'closed')");
+  mergeCalls = 0;
+  setMergePrForTests(async () => {
+    mergeCalls += 1;
+    return { ok: false, reason: "merge must never be reached from restart recovery" } as never;
+  });
+  return installFakeGitHub();
+}
+
+/** The restart: drop the connection the old coordinator held; the next read reopens it. */
+function restart(): void {
+  closeDb();
+}
+
+const branchOf = (issueId: string) => getIssue(issueId)!.branch ?? `issue-${issueId}`;
+const openPr = (number: number, branch: string): RemotePr => ({
+  number,
+  state: "OPEN",
+  headRefName: branch,
+  headRefOid: "a".repeat(40),
+});
+
+function activeItems(issueId: string) {
+  return listWorkItemsForIssue(issueId).filter((w) => w.status === "pending" || w.status === "leased");
+}
+
+/** A started workflow whose only developer item is cancelled — nothing queued, nothing leased. */
+function strandedDeveloping(): string {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  for (const item of listWorkItemsForIssue(issueId)) cancelWorkItem(item.id);
+  return issueId;
+}
+
+/** An issue moved to `to` via legal transitions, carrying a persisted PR, with no queued work. */
+function issueAt(
+  to: "reviewing" | "repairing" | "final_review" | "needs_human",
+  prNumber: number,
+  patch: { currentOwner?: "system" | "human"; currentIntent?: string } = {}
+): string {
+  const issueId = strandedDeveloping();
+  const branch = `issue-${issueId}`;
+  transitionIssue(issueId, "reviewing", { branch, prNumber, headSha: "a".repeat(40) });
+  if (to === "repairing") transitionIssue(issueId, "repairing");
+  if (to === "final_review") transitionIssue(issueId, "final_review", patch);
+  if (to === "needs_human") transitionIssue(issueId, "needs_human", { currentOwner: "human", ...patch });
+  return issueId;
+}
+
+function pendingReviewer(issueId: string) {
+  const instance = getActiveWorkflowInstance(issueId)!;
+  return enqueueWorkItem({
+    issueId,
+    workflowInstanceId: instance.id,
+    kind: "reviewer",
+    round: getIssue(issueId)!.currentRound,
+    payload: { inputSha: "a".repeat(40) },
+    idempotencyKey: `${instance.id}:reviewer:fixture`,
+  });
+}
+
+function pendingDeveloper(issueId: string, payload: Record<string, unknown>) {
+  const instance = getActiveWorkflowInstance(issueId)!;
+  return enqueueWorkItem({
+    issueId,
+    workflowInstanceId: instance.id,
+    kind: "developer",
+    round: getIssue(issueId)!.currentRound,
+    payload,
+    idempotencyKey: `${instance.id}:developer:fixture`,
+  });
+}
+
+function verdictFor(results: Awaited<ReturnType<typeof reconcileInFlightIssues>>, issueId: string) {
+  return results.find((r) => r.issueId === issueId)?.verdict;
+}
+
+const reconciledEvents = (issueId: string) =>
+  listWorkflowEventsForIssue(issueId).filter((e) => e.type === "recovery.reconciled");
+
+test("NOT-779: every in-flight stage survives a reopened database on a worker, a next step, a wait, or a human action", async () => {
+  const gh = isolate();
+
+  // Leased attempts first: claimWorkItem takes the oldest pending item in the queue.
+  const live = leasedAttempt();
+  const liveChild = spawnLiveChild();
+  recordSessionProcess(live.sessionId, liveChild.pid, DEAD_COORDINATOR, liveChild.startTime);
+
+  const dead = leasedAttempt();
+  const gone = await deadPid();
+  recordSessionProcess(dead.sessionId, gone.pid, DEAD_COORDINATOR, gone.startTime);
+
+  const unknown = leasedAttempt();
+  const otherHostChild = spawnLiveChild();
+  recordSessionProcess(unknown.sessionId, otherHostChild.pid, OTHER_HOST, otherHostChild.startTime);
+
+  // queued: created, never started.
+  const queued = newIssue();
+
+  // reviewing: a reviewer queued at the current head of an open PR.
+  const reviewing = issueAt("reviewing", 101);
+  gh.prs.set(101, openPr(101, branchOf(reviewing)));
+  const reviewerItem = pendingReviewer(reviewing);
+
+  // CI-waiting: a publish-only developer item deferred on pending CI for an open PR.
+  const ciWait = issueAt("repairing", 102);
+  gh.prs.set(102, openPr(102, branchOf(ciWait)));
+  const ciItem = pendingDeveloper(ciWait, { publishOnly: true, branch: branchOf(ciWait), checksWaitDeferrals: 1 });
+
+  // merge: parked for the auto-merge finalizer (which owns the reviewed-head + CI gates).
+  const merging = issueAt("final_review", 103, { currentOwner: "system", currentIntent: AUTO_MERGE_INTENT });
+  gh.prs.set(103, openPr(103, branchOf(merging)));
+
+  // needs_human: an existing operator action.
+  const parked = issueAt("needs_human", 104);
+  gh.prs.set(104, openPr(104, branchOf(parked)));
+  const existingAction = createHumanAction({
+    issueId: parked,
+    workflowInstanceId: getActiveWorkflowInstance(parked)!.id,
+    actionType: "policy_escalation",
+    reason: "fixture escalation",
+    question: "Resume development, or close the issue?",
+    responseOptions: [
+      { choice: "resume", label: "Resume development" },
+      { choice: "close", label: "Close" },
+    ],
+  });
+
+  restart();
+  parkUnverifiableStartupWorkers();
+  const first = await reconcileInFlightIssues({ startupId: "boot-1" });
+
+  assert.equal(verdictFor(first, live.issueId), "held_worker");
+  assert.equal(getWorkItem(live.itemId)!.status, "leased", "a live worker keeps its lease");
+  assert.equal(await exitedWithin(liveChild, 200), "still-running", "and its CLI is left alone");
+
+  assert.equal(verdictFor(first, dead.issueId), "awaiting_lease_reclaim");
+  assert.equal(verdictFor(first, unknown.issueId), "human_wait");
+  assert.equal(getIssue(unknown.issueId)!.status, "needs_human");
+  assert.match(getIssue(unknown.issueId)!.currentIntent!, /cannot confirm the previous worker stopped/);
+  assert.equal(getWorkItem(unknown.itemId)!.status, "dead");
+  assert.equal(await exitedWithin(otherHostChild, 200), "still-running", "do not signal an unknown process");
+
+  assert.equal(verdictFor(first, queued), "queued");
+  assert.equal(verdictFor(first, reviewing), "pending_next_step");
+  assert.equal(getWorkItem(reviewerItem.id)!.status, "pending", "the required review on this head stands");
+  assert.equal(verdictFor(first, ciWait), "pending_next_step");
+  assert.equal(getWorkItem(ciItem.id)!.status, "pending", "the pending-CI wait stands");
+  assert.equal(verdictFor(first, merging), "auto_merge_wait");
+  assert.equal(getIssue(merging)!.status, "final_review");
+  assert.equal(verdictFor(first, parked), "human_wait");
+  const parkedActions = listHumanActionsForIssue(parked).filter((a) => a.status === "open");
+  assert.deepEqual(parkedActions.map((a) => a.id), [existingAction.id], "the existing action stays actionable");
+  assert.equal(getIssue(parked)!.status, "needs_human");
+
+  // The dead worker is requeued by the lease-fenced reclaim once its lease lapses — and
+  // only it: hold the live worker and leave the unverifiable attempt parked.
+  const reclaim = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
+  assert.ok(reclaim.reclaimed.includes(dead.itemId));
+  assert.equal(getWorkItem(dead.itemId)!.status, "pending");
+  assert.ok(reclaim.heldAlive.includes(live.itemId));
+  assert.equal(activeItems(unknown.issueId).length, 0, "no replacement may race an unverifiable worker");
+
+  restart();
+  const second = await reconcileInFlightIssues({ startupId: "boot-1" });
+  assert.equal(verdictFor(second, dead.issueId), "pending_next_step", "same task, requeued once");
+  for (const id of [live.issueId, dead.issueId, unknown.issueId, reviewing, ciWait]) {
+    assert.ok(activeItems(id).length <= 1, `no duplicate active work for ${id}`);
+  }
+  assert.equal(activeItems(dead.issueId).length, 1);
+  assert.equal(reconciledEvents(reviewing).length, 1, "a repeated pass in the same startup adds no duplicate evidence");
+  assert.ok(gh.lists.includes(`issue-${dead.issueId}`));
+  assert.ok(!gh.lists.includes(`issue-${live.issueId}`));
+  assert.equal(mergeCalls, 0, "recovery never merges");
+});
+
+test("NOT-779: a branch pushed before its PR was persisted adopts that PR — twice, without a duplicate", async () => {
+  const gh = isolate();
+  const issueId = strandedDeveloping();
+  const branch = `issue-${issueId}`;
+  gh.byBranch.set(branch, [openPr(41, branch)]);
+  gh.prs.set(41, openPr(41, branch));
+
+  restart();
+  const first = await reconcileInFlightIssues({ startupId: "boot-branch" });
+  assert.equal(verdictFor(first, issueId), "requeued");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.prNumber, 41, "the existing PR is persisted, so nothing opens another");
+  assert.equal(issue.branch, branch);
+  assert.equal(issue.status, "developing");
+  const [next] = activeItems(issueId);
+  assert.equal(next.kind, "developer");
+  const payload = JSON.parse(next.payloadJson!);
+  assert.equal(payload.publishOnly, true, "re-verified on the no-agent path, not redone");
+  assert.equal(payload.branch, branch);
+
+  restart();
+  const second = await reconcileInFlightIssues({ startupId: "boot-branch" });
+  assert.equal(verdictFor(second, issueId), "pending_next_step");
+  assert.deepEqual(activeItems(issueId).map((w) => w.id), [next.id], "no duplicate active work");
+  assert.deepEqual(gh.lists, [branch], "PR discovery by branch ran once; the persisted number serves after");
+  assert.equal(getIssue(issueId)!.prNumber, 41);
+  assert.equal(mergeCalls, 0);
+});
+
+test("NOT-779: open PRs with pending or failed checks keep their queued step; a stranded one is re-verified", async () => {
+  const gh = isolate();
+
+  // Pending CI: the deferred publish-only re-poll stands, untouched.
+  const pendingCi = issueAt("repairing", 201);
+  gh.prs.set(201, openPr(201, branchOf(pendingCi)));
+  const poll = pendingDeveloper(pendingCi, { publishOnly: true, branch: branchOf(pendingCi), checksWaitDeferrals: 2 });
+
+  // Failed CI: the repair round queued by the CI budget stands, untouched.
+  const failedCi = issueAt("repairing", 202);
+  gh.prs.set(202, openPr(202, branchOf(failedCi)));
+  const repair = pendingDeveloper(failedCi, { retryReason: "checks failed on PR #202" });
+
+  // Stranded with an open PR: one no-agent re-verify of the SAME PR.
+  const stranded = issueAt("repairing", 203);
+  gh.prs.set(203, openPr(203, branchOf(stranded)));
+
+  for (const boot of ["boot-a", "boot-a"]) {
+    restart();
+    const res = await reconcileInFlightIssues({ startupId: boot });
+    assert.equal(verdictFor(res, pendingCi), "pending_next_step");
+    assert.equal(verdictFor(res, failedCi), "pending_next_step");
+    assert.ok(["requeued", "pending_next_step"].includes(verdictFor(res, stranded)!));
+  }
+  assert.deepEqual(activeItems(pendingCi).map((w) => w.id), [poll.id]);
+  assert.deepEqual(activeItems(failedCi).map((w) => w.id), [repair.id]);
+  assert.equal(JSON.parse(getWorkItem(poll.id)!.payloadJson!).checksWaitDeferrals, 2, "the CI wait is not reset");
+  const strandedItems = activeItems(stranded);
+  assert.equal(strandedItems.length, 1, "requeued exactly once across two passes");
+  assert.equal(JSON.parse(strandedItems[0].payloadJson!).publishOnly, true);
+  for (const id of [pendingCi, failedCi, stranded]) {
+    assert.equal(getIssue(id)!.status, "repairing");
+    assert.notEqual(getIssue(id)!.prNumber, null);
+  }
+  assert.equal(mergeCalls, 0, "no merge without the reviewed-head and CI gates");
+});
+
+test("NOT-779: a PR merged before local completion completes the existing issue, once", async () => {
+  const gh = isolate();
+  const issueId = issueAt("reviewing", 301);
+  gh.prs.set(301, { ...openPr(301, branchOf(issueId)), state: "MERGED" });
+  const reviewer = pendingReviewer(issueId);
+
+  restart();
+  const first = await reconcileInFlightIssues({ startupId: "boot-merged" });
+  assert.equal(verdictFor(first, issueId), "completed_merged");
+  const done = getIssue(issueId)!;
+  assert.equal(done.status, "done");
+  assert.equal(done.prNumber, 301, "the same PR, not a new one");
+  assert.equal(getWorkItem(reviewer.id)!.status, "cancelled", "no stale review runs after the merge");
+  assert.equal(getActiveWorkflowInstance(issueId), null);
+  const completed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "issue.completed");
+  assert.equal(completed.length, 1);
+  assert.match(JSON.stringify(completed[0]), /externalMerge/);
+
+  restart();
+  const second = await reconcileInFlightIssues({ startupId: "boot-merged" });
+  assert.equal(verdictFor(second, issueId), undefined, "a done issue is not reconciled again");
+  assert.equal(listWorkflowEventsForIssue(issueId).filter((e) => e.type === "issue.completed").length, 1);
+  assert.equal(mergeCalls, 0, "Dealer did not merge anything itself");
+});
+
+test("NOT-779: an unreadable or ambiguous GitHub result never guesses — it waits or asks a human", async () => {
+  const gh = isolate();
+  const outage = () => {
+    throw new Error("gh: HTTP 502");
+  };
+
+  // Unreadable, with a queued step: the step stands; nothing is decided from no evidence.
+  const withStep = issueAt("reviewing", 401);
+  gh.prs.set(401, outage);
+  const reviewer = pendingReviewer(withStep);
+
+  // Unreadable, nothing queued: a visible human action, not a blind republish.
+  const stranded = issueAt("repairing", 402);
+  gh.prs.set(402, outage);
+
+  const publishWait = issueAt("repairing", 407);
+  gh.prs.set(407, outage);
+  pendingDeveloper(publishWait, { publishOnly: true, branch: branchOf(publishWait) });
+
+  // Ambiguous: two PRs for this issue's branch and none persisted.
+  const ambiguous = strandedDeveloping();
+  const ambBranch = `issue-${ambiguous}`;
+  gh.byBranch.set(ambBranch, [openPr(403, ambBranch), { ...openPr(404, ambBranch), state: "CLOSED" }]);
+
+  // Closed without merging.
+  const closedPr = issueAt("repairing", 405);
+  gh.prs.set(405, { ...openPr(405, branchOf(closedPr)), state: "CLOSED" });
+
+  // Identity mismatch: the persisted PR now heads a different branch.
+  const mismatch = issueAt("repairing", 406);
+  gh.prs.set(406, openPr(406, "someone-elses-branch"));
+
+  const verdicts: string[] = [];
+  for (const boot of ["boot-x", "boot-x", "boot-y"]) {
+    restart();
+    const res = await reconcileInFlightIssues({ startupId: boot });
+    verdicts.push(String(verdictFor(res, withStep)));
+  }
+
+  assert.deepEqual(verdicts, ["remote_unknown", "remote_unknown", "remote_unknown"]);
+  assert.equal(getWorkItem(reviewer.id)!.status, "pending");
+  assert.equal(getIssue(withStep)!.status, "reviewing");
+
+  for (const id of [stranded, publishWait, ambiguous, closedPr, mismatch]) {
+    const issue = getIssue(id)!;
+    assert.equal(issue.status, "needs_human", `${id} is handed to a human`);
+    const open = listHumanActionsForIssue(id).filter((a) => a.status === "open");
+    assert.equal(open.length, 1, "one visible action across three passes and two startups");
+    assert.equal(open[0].actionType, "policy_escalation");
+    assert.ok(issue.currentIntent && issue.currentIntent.length > 20, "with a concrete reason");
+    assert.equal(activeItems(id).length, 0, "and no work races the human decision");
+  }
+  assert.match(getIssue(ambiguous)!.currentIntent!, /2 PRs for branch/);
+  assert.equal(getIssue(ambiguous)!.prNumber, null, "an ambiguous PR is never adopted");
+  assert.match(getIssue(closedPr)!.currentIntent!, /closed without merging/);
+  assert.match(getIssue(mismatch)!.currentIntent!, /identity is ambiguous/);
+  assert.match(getIssue(stranded)!.currentIntent!, /could not read PR #402/);
+  assert.equal(mergeCalls, 0);
+});
+
+test("NOT-779: a CI wait persists the PR identity, so a restart mid-wait reconciles against PR #N", async () => {
+  const gh = isolate();
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  const claimed = claimWorkItem("loop-test", { leaseMs: LEASE_MS })!;
+  assert.equal(claimed.issueId, issueId);
+  const branch = `issue-${issueId}`;
+  const res = deferLeasedWorkItemForChecksPending(
+    claimed,
+    claimed.leaseToken!,
+    {
+      kind: "checks_pending",
+      reason: "CI still running",
+      branch,
+      prNumber: 77,
+      headSha: "b".repeat(40),
+      waitStartedAt: new Date().toISOString(),
+    },
+    getIssue(issueId)!,
+    getActiveWorkflowInstance(issueId)!
+  );
+  assert.equal(res.deferred, true);
+
+  restart();
+  const persisted = getIssue(issueId)!;
+  assert.equal(persisted.status, "developing", "stage persisted");
+  assert.equal(persisted.prNumber, 77, "PR number persisted as it advanced");
+  assert.equal(persisted.branch, branch, "branch persisted as it advanced");
+  assert.equal(persisted.headSha, null, "the verified head is not claimed before it is verified");
+
+  gh.prs.set(77, openPr(77, branch));
+  const out = await reconcileInFlightIssues({ startupId: "boot-ci" });
+  assert.equal(verdictFor(out, issueId), "pending_next_step");
+  assert.deepEqual(gh.views, [77]);
+  assert.deepEqual(gh.lists, [], "no branch rediscovery needed");
+  assert.equal(activeItems(issueId).length, 1);
+});
+
+after(() => {
+  setRecoveryRemoteForTests(null);
+  setMergePrForTests(null);
+});

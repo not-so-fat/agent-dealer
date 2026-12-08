@@ -3193,8 +3193,15 @@ export function abortIssue(
   issueId: string,
   resolvedBy: string,
   deps: AbortIssueDeps = defaultAbortDeps,
-  opts?: { externalMergeState?: ExternalMergeState; externalMergePrNumber?: number | null }
+  opts?: {
+    externalMergeState?: ExternalMergeState;
+    externalMergePrNumber?: number | null;
+    /** NOT-779: startup recovery completes an externally merged PR through this same
+     * path; it records a system actor and its own reason instead of "aborted_by_user". */
+    systemReason?: string;
+  }
 ): AbortResult {
+  const closeReason = opts?.systemReason ?? "aborted_by_user";
   if (!getIssue(issueId)) return { ok: false, code: 404, error: "Issue not found" };
 
   const tx = getDb().transaction((): AbortTxResult => {
@@ -3213,7 +3220,7 @@ export function abortIssue(
 
     for (const action of listHumanActionsForIssue(issueId)) {
       if (action.status === "open") {
-        resolveHumanAction(action.id, resolvedBy, { reason: "aborted_by_user" });
+        resolveHumanAction(action.id, resolvedBy, { reason: closeReason });
       }
     }
 
@@ -3223,7 +3230,7 @@ export function abortIssue(
         if (session.status === "running") running.push(session.id);
         completeSession(session.id, {
           status: "cancelled",
-          errorJson: JSON.stringify({ reason: "aborted_by_user" }),
+          errorJson: JSON.stringify({ reason: closeReason }),
         });
       }
     }
@@ -3260,36 +3267,40 @@ export function abortIssue(
     const finalStatus = externallyMerged ? "done" : "closed";
     transitionIssue(issueId, finalStatus, {
       currentOwner: "system",
-      currentIntent: externallyMerged ? "Merged outside Dealer" : "Aborted by operator",
+      currentIntent: externallyMerged
+        ? "Merged outside Dealer"
+        : opts?.systemReason
+          ? `Closed by recovery: ${opts.systemReason}`
+          : "Aborted by operator",
     });
     if (instance) completeWorkflowInstance(instance.id, externallyMerged ? "done" : "closed");
     appendWorkflowEvent({
       issueId,
       workflowInstanceId: instance?.id ?? null,
       type: externallyMerged ? "issue.completed" : "issue.closed",
-      actorType: "human",
+      actorType: opts?.systemReason ? "system" : "human",
       actorRef: resolvedBy,
       stage: finalStatus,
       payload: externallyMerged
-        ? { reason: "aborted_by_user", externalMerge: true, prNumber: issue.prNumber, prState: "MERGED" }
+        ? { reason: closeReason, externalMerge: true, prNumber: issue.prNumber, prState: "MERGED" }
         : prMerged
           ? {
-              reason: "aborted_by_user",
+              reason: closeReason,
               prNumber: issue.prNumber,
               prState: "MERGED",
               doneTransitionBlocked: `no ${issue.status} → done edge`,
             }
           : prNumberChanged
             ? {
-                reason: "aborted_by_user",
+                reason: closeReason,
                 prNumber: issue.prNumber,
                 checkedPrNumber: opts?.externalMergePrNumber,
                 prState: "MERGED",
                 prNumberChanged: true,
               }
             : opts?.externalMergeState === "unknown" && issue.prNumber != null
-              ? { reason: "aborted_by_user", prNumber: issue.prNumber, prMergeStateUnknown: true }
-              : { reason: "aborted_by_user" },
+              ? { reason: closeReason, prNumber: issue.prNumber, prMergeStateUnknown: true }
+              : { reason: closeReason },
     });
 
     return { alreadyClosed: false, issueStatus: finalStatus, runningSessionIds: running };
@@ -3400,6 +3411,61 @@ export function closeReadyIssue(issueId: string, closedBy: string): CloseReadyIs
     throw err;
   }
   return { ok: true, ...out };
+}
+
+/**
+ * NOT-779: restart recovery found an in-flight issue it cannot safely progress on its
+ * own (ambiguous PR identity, a PR closed without merging, nothing durable to resume).
+ * Hand it to a human with the concrete reason instead of guessing: cancel queued work,
+ * move to `needs_human`, and open one `policy_escalation` (resume / close) whose
+ * evidence names what recovery saw.
+ *
+ * Idempotent: the action is keyed by `requestId`, so repeating recovery re-finds the
+ * open action instead of stacking a second one. Never touches an issue with a leased
+ * item (a worker may still own it) or one that is already terminal.
+ */
+export function escalateForRecovery(
+  issueId: string,
+  input: { reason: string; requestId: string; evidence: Record<string, unknown> }
+): { humanActionId: string; created: boolean } | null {
+  return getDb().transaction(() => {
+    const fresh = getIssue(issueId);
+    if (!fresh || fresh.status === "done" || fresh.status === "closed") return null;
+    const instance = getActiveWorkflowInstance(issueId);
+    if (!instance) return null;
+    const items = listWorkItemsForIssue(issueId);
+    if (items.some((w) => w.status === "leased")) return null;
+    const existing = listHumanActionsForIssue(issueId).find(
+      (a) => a.status === "open" && a.actionType === "policy_escalation" && a.requestId === input.requestId
+    );
+    if (existing) return { humanActionId: existing.id, created: false };
+
+    for (const item of items) {
+      if (item.status === "pending") cancelWorkItem(item.id);
+    }
+    if (fresh.status === "needs_human") {
+      getDb()
+        .prepare("UPDATE issues SET current_owner = 'human', current_intent = ?, updated_at = ? WHERE id = ?")
+        .run(input.reason, new Date().toISOString(), issueId);
+    } else {
+      transitionIssue(issueId, "needs_human", { currentOwner: "human", currentIntent: input.reason });
+    }
+    const action = createHumanAction({
+      issueId,
+      workflowInstanceId: instance.id,
+      actionType: "policy_escalation",
+      reason: input.reason,
+      question: questionFor("policy_escalation", input.reason),
+      evidence: { startupRecovery: input.evidence },
+      responseOptions: responseOptionsFor("policy_escalation"),
+      requestId: input.requestId,
+    });
+    const ev = eventEmitter(fresh, instance, null, "needs_human", fresh.currentRound);
+    ev.emit("human_action.requested", {
+      payload: { actionType: "policy_escalation", actionId: action.id, reason: input.reason, startupRecovery: true },
+    });
+    return { humanActionId: action.id, created: true };
+  })();
 }
 
 /**

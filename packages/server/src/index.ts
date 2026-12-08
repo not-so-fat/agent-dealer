@@ -14,7 +14,7 @@ import { registerHumanActionRoutes } from "./routes/human-actions.js";
 import { registerExecutionAnalysisRoutes } from "./routes/execution-analysis.js";
 import { registerExecutionReportRoutes } from "./routes/execution-report.js";
 import { registerRepositoryMappingsRoutes } from "./routes/repository-mappings.js";
-import { recoverCoordinator } from "./coordinator/recovery.js";
+import { parkUnverifiableStartupWorkers, reconcileInFlightIssues, recoverCoordinator } from "./coordinator/recovery.js";
 import { startCoordinatorLoop } from "./coordinator/worker-loop.js";
 import { startLinearUsageSummary } from "./adapters/linear-graphql.js";
 import { registerEffectHandler } from "./coordinator/effect-registry.js";
@@ -124,6 +124,7 @@ async function main(): Promise<void> {
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx));
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx));
 
+  parkUnverifiableStartupWorkers();
   const coordinatorRecovery = await recoverCoordinator();
   if (
     coordinatorRecovery.reclaimed.length ||
@@ -134,6 +135,18 @@ async function main(): Promise<void> {
   ) {
     console.warn(
       `[startup] coordinator recovery: reclaimed ${coordinatorRecovery.reclaimed.length}, republished ${coordinatorRecovery.republished.length}, dead-lettered ${coordinatorRecovery.deadLettered.length}, deferred for cap ${coordinatorRecovery.deferredForCap.length}, auto-merges finalized ${coordinatorRecovery.autoMergesFinalized.length}`
+    );
+  }
+  // NOT-779: after lease recovery and before the loop can claim anything, reconcile
+  // every non-terminal issue against worker liveness and its PR on GitHub, so each one
+  // is left on a live worker, a durable next step, an intentional wait, or a visible
+  // human action — never silently stranded, never re-published as a duplicate.
+  const reconciled = await reconcileInFlightIssues();
+  const tally = new Map<string, number>();
+  for (const entry of reconciled) tally.set(entry.verdict, (tally.get(entry.verdict) ?? 0) + 1);
+  if (reconciled.length) {
+    console.warn(
+      `[startup] in-flight reconciliation: ${[...tally].map(([verdict, n]) => `${verdict} ${n}`).join(", ")}`
     );
   }
   startCoordinatorLoop();
