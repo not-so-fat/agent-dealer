@@ -12,7 +12,7 @@
 import type { Issue, WorkflowInstance, WorkflowEventType } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
 import { appendWorkflowEvent } from "../repository/workflow-events.js";
-import { transitionIssue } from "../repository/issues.js";
+import { recordIssuePublication, transitionIssue } from "../repository/issues.js";
 import { deferWorkItem, getWorkItem, type WorkItem, type WorkItemKind } from "../repository/work-items.js";
 import { getWorkerSession } from "../repository/worker-sessions.js";
 import { deckOutageBackoffMs, deckOutageProlongedAfterMs } from "./deck-outage-config.js";
@@ -437,7 +437,7 @@ export function deferLeasedWorkItemForChecksPending(
     const priorDeferrals = checksWaitDeferralCount(payload);
     const until = new Date(nowMs + deckOutageBackoffMs(priorDeferrals)).toISOString();
 
-    return applyDeferral(live, leaseToken, issue, instance, {
+    const result = applyDeferral(live, leaseToken, issue, instance, {
       until,
       reason: pending.reason,
       outcome: "checks_pending",
@@ -458,6 +458,13 @@ export function deferLeasedWorkItemForChecksPending(
       }),
       intent: (_role, untilLabel) => `${pending.reason} (retrying ${untilLabel})`,
     });
+    // NOT-779: the PR exists on GitHub from this moment on — persist its identity in
+    // the same transaction as the wait, so a restart during the CI wait reconciles
+    // against PR #N instead of a branch it has to rediscover (fill-only).
+    if (result.deferred) {
+      recordIssuePublication(issue.id, { branch: pending.branch, prNumber: pending.prNumber });
+    }
+    return result;
   })();
 }
 

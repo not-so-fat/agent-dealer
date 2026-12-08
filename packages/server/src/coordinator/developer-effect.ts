@@ -894,6 +894,12 @@ async function runPublishOnlyHandoff(
     const remoteHead = publishGit.remoteHead;
 
     let prView = await deps.github.viewPr({ cwd, branch: branchName });
+    if (issue.prNumber != null && !prView) {
+      return {
+        kind: "adapter_failure",
+        reason: `Could not verify existing PR #${issue.prNumber} for ${branchName}; no replacement PR was created`,
+      };
+    }
     if (!prView) {
       setLiveIntent(issue.id, `Developer · opening draft PR (publish retry, round ${round})`);
       const prior = latestIssueArtifact(issue.id, "implementation_conclusion");
@@ -2152,6 +2158,12 @@ export async function runDeveloperEffect(
     // pushBranch's push does not reliably leave configured (NOT-82).
     let prView = await deps.github.viewPr({ cwd: worktreePath, branch: branchName });
     const prAlreadyExisted = prView !== null;
+    if (issue.prNumber != null && !prView) {
+      return {
+        kind: "adapter_failure",
+        reason: `Could not verify existing PR #${issue.prNumber} for ${branchName}; no replacement PR was created`,
+      };
+    }
     if (!prView) {
       setLiveIntent(issue.id, `Developer · opening draft PR (round ${round})`);
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));

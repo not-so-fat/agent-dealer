@@ -397,6 +397,30 @@ export function recordIssueBaseSha(id: string, baseSha: string): Issue {
   return updated;
 }
 
+/**
+ * NOT-779: durably record the branch and PR number an in-flight attempt has already
+ * published, before the verified handoff writes them. Fill-only (COALESCE): it never
+ * replaces a PR identity the coordinator already holds, so it cannot launder a
+ * different PR into the row — that mismatch stays a recovery/identity failure. No status
+ * change, and head_sha is deliberately untouched: it is the *verified* head the review
+ * and merge gates key on, which a pending-CI publish has not earned.
+ */
+export function recordIssuePublication(id: string, pub: { branch: string; prNumber: number; prUrl?: string | null }): Issue {
+  getDb()
+    .prepare(
+      `UPDATE issues SET
+         branch = COALESCE(branch, @branch),
+         pr_number = COALESCE(pr_number, @pr_number),
+         pr_url = CASE WHEN pr_number IS NULL THEN COALESCE(@pr_url, pr_url) ELSE pr_url END,
+         updated_at = @updated_at
+       WHERE id = @id`
+    )
+    .run({ id, branch: pub.branch, pr_number: pub.prNumber, pr_url: pub.prUrl ?? null, updated_at: new Date().toISOString() });
+  const updated = getIssue(id);
+  if (!updated) throw new Error(`Issue not found: ${id}`);
+  return updated;
+}
+
 export interface UpdateIssuePatch {
   title?: string;
   description?: string | null;
