@@ -55,6 +55,7 @@ const ENV_KEYS = [
   "AGENT_DEALER_CURSOR_INDIVIDUAL_CAPACITY",
   "AGENT_DEALER_CLAUDE_CACHE_FILE",
   "META_API_KEY",
+  "AGENT_DEALER_SKIP_LIVE_PROBE",
 ] as const;
 const savedEnv = new Map<string, string | undefined>();
 
@@ -482,7 +483,15 @@ describe("live-probe resolve", { concurrency: false }, () => {
         accountId: "operator@example.com",
       },
     ]);
-    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "no muse capacity observation on this host" }));
+    const { getMuseCapacityHost } = await import("./muse-host.js");
+    getMuseCapacityHost({
+      command: process.execPath,
+      args: [FAKE_MUSE],
+      env: { ...process.env, META_API_KEY: "test-fake-key", FAKE_MSP_MODE: "missing" },
+      timeoutMs: 10_000,
+    });
+    delete process.env.AGENT_DEALER_SKIP_LIVE_PROBE;
+    assert.equal((await probeMuseLiveCapacity({ nowMs: now })).fromStoredSnapshots, true);
     const resolved = await resolveRuntimeAvailability("muse_code", { nowMs: now });
     assert.equal(resolved.available, false);
     assert.equal(resolved.holdKind, "verified_cap");

@@ -72,6 +72,7 @@ import { getMuseCapacityHost } from "./muse-host.js";
 export type LiveProbeStatus = "available" | "capped" | "unknown";
 
 export interface LiveProbeResult {
+  fromStoredSnapshots?: boolean;
   status: LiveProbeStatus;
   /** Masked display label the probe ran under (null = unknown). */
   accountId: string | null;
@@ -238,7 +239,7 @@ function rowHasVerifiedProviderQuotaEvidence(
 /** Fallback snapshot pairs must not overturn a newer verified provider cap (NOT-789). */
 function fallbackSnapshotsApplyToRow(
   row: ActiveRuntimeCap,
-  fromSnapshots: { result: LiveProbeResult; observationSource: string | null }
+  snapshot: LiveProbeResult
 ): boolean {
   if (isCapacityRecheckReason(row.reason) && !rowHasPreservedProviderEvidence(row)) {
     return true;
@@ -246,7 +247,7 @@ function fallbackSnapshotsApplyToRow(
   if (!rowHasVerifiedProviderQuotaEvidence(row)) {
     return true;
   }
-  const snapMs = Date.parse(fromSnapshots.result.observedAt);
+  const snapMs = Date.parse(snapshot.observedAt);
   const capMs = Date.parse(row.observedAt);
   if (!Number.isFinite(snapMs) || !Number.isFinite(capMs)) return false;
   return snapMs > capMs;
@@ -661,7 +662,7 @@ export async function probeMuseLiveCapacity(opts: { nowMs?: number } = {}): Prom
   }
   const fromSnapshots = probeFromKnownCapacitySnapshots("muse_code", nowMs);
   if (!fromSnapshots) return fromRead;
-  return { ...fromSnapshots.result, observationSource: fromSnapshots.observationSource };
+  return { ...fromSnapshots.result, observationSource: fromSnapshots.observationSource, fromStoredSnapshots: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -799,7 +800,7 @@ function honoredFromRow(
 async function resolveForcedFreshProbe(runtime: Runtime, nowMs: number): Promise<ResolvedAvailability> {
   const keyBefore = currentAccountKey(runtime);
   const versionBefore = runtimeCapVersion(runtime);
-  const result = await probeRuntimeCapacity(runtime);
+  let result = await probeRuntimeCapacity(runtime);
 
   // Fence: an observation that landed mid-probe wins over the fresh verdict.
   if (runtimeCapVersion(runtime) !== versionBefore) {
@@ -944,7 +945,7 @@ export async function resolveRuntimeAvailability(
 
   const keyBefore = currentAccountKey(runtime);
   const versionBefore = runtimeCapVersion(runtime);
-  const result = await probeRuntimeCapacity(runtime);
+  let result = await probeRuntimeCapacity(runtime);
 
   // Fence: a newer cap observation (or a clear) that landed mid-probe
   // discards the stale verdict instead of applying it.
@@ -986,6 +987,10 @@ export async function resolveRuntimeAvailability(
       probed: true,
       probe: result,
     };
+  }
+
+  if (result.fromStoredSnapshots && !fallbackSnapshotsApplyToRow(freshRow, result)) {
+    result = unknownResult(result.accountId, "stored capacity predates the verified provider cap", nowMs);
   }
 
   if (result.status === "available") {
@@ -1040,7 +1045,7 @@ export async function resolveRuntimeAvailability(
   // Unknown live probe — fresh stored snapshots can still clear or refresh the hold.
   const probeDiagnostic = result.providerMessage;
   const fromSnapshots = probeFromKnownCapacitySnapshots(runtime, nowMs);
-  if (fromSnapshots?.result.status === "available" && fallbackSnapshotsApplyToRow(row, fromSnapshots)) {
+  if (fromSnapshots?.result.status === "available" && fallbackSnapshotsApplyToRow(row, fromSnapshots.result)) {
     clearRuntimeAvailability(runtime);
     s.unknownAfterExpiry = 0;
     return {
@@ -1054,7 +1059,7 @@ export async function resolveRuntimeAvailability(
       probeDiagnostic,
     };
   }
-  if (fromSnapshots?.result.status === "capped" && fallbackSnapshotsApplyToRow(row, fromSnapshots)) {
+  if (fromSnapshots?.result.status === "capped" && fallbackSnapshotsApplyToRow(row, fromSnapshots.result)) {
     s.unknownAfterExpiry = 0;
     const snap = fromSnapshots.result;
     const resetMs = snap.resetAt ? Date.parse(snap.resetAt) : Number.NaN;
