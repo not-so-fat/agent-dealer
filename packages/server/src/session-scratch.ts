@@ -15,7 +15,12 @@
 //   and by a worker-session-bound `muse serve` host before it spawns;
 //   creation throws on failure and the spawn path fails before spawning rather
 //   than silently running a worker with inherited temp variables;
-// - removed best-effort by `completeSession` on every terminal transition;
+// - retired by `completeSession` on every terminal transition (NOT-787): every
+//   process still running with the session's TMPDIR — the CLI, a `tmux new -d`
+//   server it started, a background loop — is stopped first (SIGTERM, grace,
+//   SIGKILL), and the dir is removed only once none is left. With no live process
+//   the removal is immediate; otherwise it runs after the caller's transaction,
+//   and a survivor of SIGKILL leaves the dir for the startup sweep;
 // - orphans (terminal or unknown session, older than 1 hour, no live recorded pid)
 //   are swept at server startup (index.ts) — crash recovery for unclean exits.
 //   A session lookup that throws fails closed (the dir is kept): only a
@@ -28,6 +33,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isPidAlive as defaultIsPidAlive } from "./direct-start-temp-home-cleanup.js";
+import {
+  listSessionProcesses,
+  readProcessStartTime,
+  terminateSessionProcesses,
+  type ProcessIdentity,
+} from "./session-processes.js";
 
 export const SESSION_SCRATCH_PREFIX = "agent-dealer-session-";
 
@@ -216,6 +227,83 @@ export function removeSessionScratchDir(sessionId: string, tmpRoot: string = os.
   }
 }
 
+export interface RetireSessionScratchOpts {
+  tmpRoot?: string;
+  /** Re-checked before any signal is sent: the deferred teardown only runs for a
+   * session whose terminal transition actually committed. Defaults to always true. */
+  isTerminal?: () => boolean;
+  list?: (dir: string) => number[];
+  terminate?: typeof terminateSessionProcesses;
+}
+
+const pendingRetirements = new Map<string, Promise<void>>();
+
+/** Resolves once every deferred scratch retirement started so far has finished. */
+export async function drainSessionScratchRetirements(): Promise<void> {
+  while (pendingRetirements.size > 0) {
+    await Promise.allSettled([...pendingRetirements.values()]);
+  }
+}
+
+/**
+ * NOT-787: stop the session's process tree, then remove its scratch dir — never the
+ * other way round. Synchronous fast path when no process holds the session TMPDIR
+ * (the common case, and the pre-NOT-787 contract that the dir is gone on return);
+ * otherwise the teardown is deferred to the next macrotask so a caller inside a DB
+ * transaction (abortIssue) signals nothing until its terminal write has committed.
+ * Never throws. The keep-flag spares the dir but not the processes.
+ */
+export function retireSessionScratch(sessionId: string, opts: RetireSessionScratchOpts = {}): void {
+  const tmpRoot = opts.tmpRoot ?? os.tmpdir();
+  let dir: string;
+  try {
+    dir = sessionScratchDir(sessionId, tmpRoot);
+  } catch {
+    return;
+  }
+  const key = dir;
+  if (pendingRetirements.has(key)) return; // A teardown is already in flight.
+  const list = opts.list ?? ((d: string) => listSessionProcesses(d));
+  let live: number[];
+  try {
+    live = list(dir);
+  } catch {
+    live = [];
+  }
+  if (live.length === 0) {
+    removeSessionScratchDir(sessionId, tmpRoot);
+    return;
+  }
+  // Pin the identities found now: by the time the deferred teardown runs, a matching
+  // ancestor may have exited and orphaned a descendant that overrode its TMPDIR.
+  const known: ProcessIdentity[] = live.map((pid) => ({ pid, startTime: readProcessStartTime(pid) }));
+  const terminate = opts.terminate ?? terminateSessionProcesses;
+  const isTerminal = opts.isTerminal ?? (() => true);
+  const job = (async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    let terminal = false;
+    try {
+      terminal = isTerminal();
+    } catch {
+      terminal = false;
+    }
+    if (!terminal) return; // Rolled back — the session is still live; touch nothing.
+    try {
+      const { remaining } = await terminate(dir, { list, known });
+      if (remaining.length > 0) {
+        console.error(
+          `[session-scratch] ${remaining.length} process(es) survived SIGKILL for ${sessionId} (${remaining.join(", ")}); keeping ${dir} for the startup sweep`
+        );
+        return;
+      }
+      removeSessionScratchDir(sessionId, tmpRoot);
+    } catch (err) {
+      console.error(`[session-scratch] retiring ${sessionId}`, err);
+    }
+  })().finally(() => pendingRetirements.delete(key));
+  pendingRetirements.set(key, job);
+}
+
 /** Minimal session shape the sweep needs — satisfied by `getWorkerSession`. */
 export interface ScratchSessionRecord {
   status: string;
@@ -234,6 +322,8 @@ export interface SweepSessionScratchOpts {
    * this module never depends on the repository layer).
    */
   getSession?: (sessionId: string) => ScratchSessionRecord | null;
+  /** NOT-787: a dir any live process still has as TMPDIR is never swept. */
+  hasLiveProcesses?: (dir: string) => boolean;
 }
 
 /**
@@ -253,6 +343,7 @@ export function sweepSessionScratchDirs(opts: SweepSessionScratchOpts = {}): {
   const recentMs = opts.recentMs ?? SESSION_SCRATCH_SWEEP_RECENT_MS;
   const alive = opts.isPidAlive ?? defaultIsPidAlive;
   const getSession = opts.getSession ?? (() => null);
+  const hasLive = opts.hasLiveProcesses ?? ((d: string) => listSessionProcesses(d).length > 0);
   const removed: string[] = [];
   const skipped: string[] = [];
 
@@ -302,6 +393,10 @@ export function sweepSessionScratchDirs(opts: SweepSessionScratchOpts = {}): {
       continue;
     }
     if (isSessionScratchKept()) {
+      skipped.push(dir);
+      continue;
+    }
+    if (hasLive(dir)) {
       skipped.push(dir);
       continue;
     }

@@ -297,3 +297,46 @@ An unidentifiable worker or ambiguous PR can leave the issue in `needs_human`.
 Inspect the recovery reason in the issue timeline. Before resuming, confirm the
 previous worker has exited and verify the branch, PR, and current CI state. Close
 the issue if the work should end.
+
+## Worker teardown stops the whole process tree before deleting its TMPDIR (NOT-787)
+
+Every worker session runs with `TMPDIR`/`TMP`/`TEMP` set to
+`<os tmpdir>/agent-dealer-session-<session-id>`. When the session ends (finish, fail,
+timeout, or abort), Dealer:
+
+1. Finds every process owned by the Dealer user whose `TMPDIR`, `TMP`, or `TEMP` points at or under
+   that folder, plus all of those processes' descendants. This includes processes that left
+   the worker's process group, such as a `tmux new -d` server or a `nohup` loop. It never
+   targets the Dealer server or its ancestors.
+2. Sends them `SIGTERM`. After `SPAWN_ABORT_KILL_GRACE_MS` (default 5s), it sends
+   `SIGKILL` to any survivors. Dealer records each process's PID and kernel start time
+   when it first finds it. A descendant that changed its `TMPDIR` stays a target even after
+   its matching parent exits and it is reparented. Before sending each signal, Dealer checks
+   the start time, so a reused PID is never signalled. A PID whose start time cannot be
+   read is never signalled at all. If the final scan still lists it, Dealer counts it as
+   remaining and keeps the folder.
+3. Deletes the folder only after none of those processes remain. If a process survives
+   `SIGKILL`, Dealer logs it and keeps the folder. The startup sweep also skips any
+   folder that a live process still uses.
+
+The scan reads `/proc`. Hosts without `/proc`, such as macOS, keep the old behavior
+and remove the folder right away. `AGENT_DEALER_KEEP_SESSION_SCRATCH=1` keeps the
+folder but still stops its processes.
+
+Dealer still can't see one case. A descendant that changed its `TMPDIR` cannot be found
+if its parent had already exited before the teardown's first scan. Process matching also
+does not isolate tmux sockets. A worker that runs plain `tmux` still
+talks to the default socket. NOT-786 tracks socket isolation.
+
+### Operator check after an abort
+
+Run this as the Dealer user, with the same `TMPDIR` as the server (normally unset):
+
+```bash
+scripts/check-session-processes.sh <worker-session-id>
+# or: scripts/check-session-processes.sh /tmp/agent-dealer-session-<worker-session-id>
+```
+
+Exit `0` and `OK: no process has TMPDIR/TMP/TEMP under …` mean no leftovers.
+Exit `1` lists each leftover `pid`, the matching variable, and its command. The
+script is read-only. Use `sudo` to scan other users' processes too.

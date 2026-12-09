@@ -280,3 +280,18 @@ test("sweep fails closed when the session lookup throws: the dir is kept, not tr
   assert.deepEqual(result.skipped, [orphan]);
   assert.equal(fs.readFileSync(path.join(orphan, "evidence.txt"), "utf8"), "keep me");
 });
+
+test("NOT-787: sweep keeps an orphan dir that a live process still has as TMPDIR", (t) => {
+  const root = makeTmpRoot(t);
+  const held = makeAgedDir(root, `${SESSION_SCRATCH_PREFIX}held`, HOUR + 5_000);
+  const free = makeAgedDir(root, `${SESSION_SCRATCH_PREFIX}free`, HOUR + 5_000);
+  const result = sweepSessionScratchDirs({
+    tmpDir: root,
+    now: Date.now(),
+    recentMs: HOUR,
+    hasLiveProcesses: (dir) => dir === held,
+  });
+  assert.deepEqual(result.removed, [free]);
+  assert.deepEqual(result.skipped, [held]);
+  assert.ok(fs.existsSync(held));
+});
