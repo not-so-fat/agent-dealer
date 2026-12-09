@@ -221,6 +221,37 @@ export function publicCapObservationSource(raw: string | null | undefined): stri
   return PUBLIC_OBSERVATION_SOURCE_RE.test(raw) ? raw : null;
 }
 
+/** Sanitize a stored observation source before it leaves resolve/Agents (NOT-789 egress). */
+export function egressCapObservationSource(raw: string | null | undefined): string | null {
+  const fromRef = publicCapObservationSource(raw);
+  if (fromRef) return fromRef;
+  if (typeof raw === "string" && PUBLIC_CAPACITY_SOURCE_LABELS.has(raw)) return raw;
+  return null;
+}
+
+function rowHasVerifiedProviderQuotaEvidence(
+  row: Pick<ActiveRuntimeCap, "providerResetAt" | "providerMessage">
+): boolean {
+  return row.providerResetAt !== null || row.providerMessage !== null;
+}
+
+/** Fallback snapshot pairs must not overturn a newer verified provider cap (NOT-789). */
+function fallbackSnapshotsApplyToRow(
+  row: ActiveRuntimeCap,
+  fromSnapshots: { result: LiveProbeResult; observationSource: string | null }
+): boolean {
+  if (isCapacityRecheckReason(row.reason) && !rowHasPreservedProviderEvidence(row)) {
+    return true;
+  }
+  if (!rowHasVerifiedProviderQuotaEvidence(row)) {
+    return true;
+  }
+  const snapMs = Date.parse(fromSnapshots.result.observedAt);
+  const capMs = Date.parse(row.observedAt);
+  if (!Number.isFinite(snapMs) || !Number.isFinite(capMs)) return false;
+  return snapMs > capMs;
+}
+
 function publicCapObservationSourceFromSnapshots(
   evidenceRefs: string[],
   sources: string[]
@@ -739,7 +770,9 @@ function honoredFromRow(
   },
   extra: Pick<ResolvedAvailability, "probed" | "probe" | "probeDiagnostic" | "capObservationSource">
 ): ResolvedAvailability {
-  const capObservationSource = extra.capObservationSource ?? row.capObservationSource ?? null;
+  const capObservationSource = egressCapObservationSource(
+    extra.capObservationSource ?? row.capObservationSource ?? null
+  );
   return {
     available: false,
     until: row.unavailableUntil,
@@ -1007,7 +1040,7 @@ export async function resolveRuntimeAvailability(
   // Unknown live probe — fresh stored snapshots can still clear or refresh the hold.
   const probeDiagnostic = result.providerMessage;
   const fromSnapshots = probeFromKnownCapacitySnapshots(runtime, nowMs);
-  if (fromSnapshots?.result.status === "available") {
+  if (fromSnapshots?.result.status === "available" && fallbackSnapshotsApplyToRow(row, fromSnapshots)) {
     clearRuntimeAvailability(runtime);
     s.unknownAfterExpiry = 0;
     return {
@@ -1021,7 +1054,7 @@ export async function resolveRuntimeAvailability(
       probeDiagnostic,
     };
   }
-  if (fromSnapshots?.result.status === "capped") {
+  if (fromSnapshots?.result.status === "capped" && fallbackSnapshotsApplyToRow(row, fromSnapshots)) {
     s.unknownAfterExpiry = 0;
     const snap = fromSnapshots.result;
     const resetMs = snap.resetAt ? Date.parse(snap.resetAt) : Number.NaN;

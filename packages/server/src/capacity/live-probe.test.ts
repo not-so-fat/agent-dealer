@@ -437,6 +437,79 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.ok(readRuntimeCapRow("muse_code"));
   });
 
+  test("NOT-789: older positive fallback snapshots do not clear a newer verified cap", async () => {
+    const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+    const now = Date.now();
+    const capObservedAt = new Date(now - 30 * 60_000).toISOString();
+    const snapObservedAt = new Date(now - 2 * 3600_000).toISOString();
+    const freshUntil = new Date(now + 3600_000).toISOString();
+    const resetAt = new Date(now + 7 * 24 * 3600_000).toISOString();
+    setAccountIdentityForTests({ muse_code: "operator@example.com" });
+    recordRuntimeAvailability({
+      runtime: "muse_code",
+      unavailableUntil: new Date(now + 2 * 3600_000).toISOString(),
+      reason: "muse_code usage capped — muse weekly window exhausted",
+      providerResetAt: resetAt,
+      providerMessage: "muse weekly window exhausted",
+      accountId: "operator@example.com",
+      observedAt: capObservedAt,
+    });
+    recordCapacitySnapshots("muse_code", [
+      {
+        windowKey: "rolling_all_models",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 99,
+        observedAt: snapObservedAt,
+        freshUntil,
+        resetAt,
+        source: "supported_protocol",
+        evidenceRef: "muse-serve:usage/read",
+        criticalRole: "five_hour",
+        accountId: "operator@example.com",
+      },
+      {
+        windowKey: "weekly_all_models",
+        providerBucket: "all_models",
+        displayLabel: "1W",
+        remainingPercent: 98,
+        observedAt: snapObservedAt,
+        freshUntil,
+        resetAt,
+        source: "supported_protocol",
+        evidenceRef: "muse-serve:usage/read",
+        criticalRole: "weekly",
+        accountId: "operator@example.com",
+      },
+    ]);
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "no muse capacity observation on this host" }));
+    const resolved = await resolveRuntimeAvailability("muse_code", { nowMs: now });
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.holdKind, "verified_cap");
+    assert.equal(availabilityBlocksRouting(resolved), true);
+    assert.equal(resolved.providerMessage, "muse weekly window exhausted");
+    assert.ok(readRuntimeCapRow("muse_code"));
+  });
+
+  test("NOT-789: legacy stored observation source paths are stripped at resolve egress", async () => {
+    const legacyPath = "/var/log/dealer/muse-probe-9f3a.jsonl";
+    const now = Date.now();
+    setAccountIdentityForTests({ muse_code: "operator@example.com" });
+    recordRuntimeAvailability({
+      runtime: "muse_code",
+      unavailableUntil: new Date(now + 3600_000).toISOString(),
+      reason: "muse_code usage capped — quota exceeded",
+      providerMessage: "quota exceeded",
+      accountId: "operator@example.com",
+      capObservationSource: legacyPath,
+    });
+    assert.equal(readRuntimeCapRow("muse_code")?.capObservationSource, legacyPath);
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "timed out" }));
+    const resolved = await resolveRuntimeAvailability("muse_code", { nowMs: now });
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.capObservationSource, null);
+  });
+
   test("round 3: a capacity-snapshot poll hides but never deletes an expired cap", async () => {
     const { getRuntimeCapacitySnapshot } = await import("./service.js");
     const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
