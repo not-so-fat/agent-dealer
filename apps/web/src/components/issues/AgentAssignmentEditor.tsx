@@ -29,7 +29,7 @@ type Props = {
 
 /** True when the agent carries a durable usage-cap observation. */
 function isUsageCapped(agent: AgentWithHealth): boolean {
-  return agent.issues.some((i) => i.code === "usage_capped");
+  return agent.issues.some((i) => i.code === "usage_capped" || i.code === "capacity_recheck");
 }
 
 /** Healthy agents first so the safe choices are easiest to identify. */

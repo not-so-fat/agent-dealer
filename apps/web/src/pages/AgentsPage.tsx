@@ -41,13 +41,17 @@ const emptyConfig = (): AgentConfigValue => ({
  */
 export function recheckNoteFor(
   status: "available" | "capped" | "unknown",
-  stillCapped: boolean
+  stillBlocked: boolean
 ): string {
   if (status === "available") return "Capacity available — cap cleared.";
   if (status === "capped") return "Still capped — updated from the provider.";
-  return stillCapped
-    ? "Capacity unknown — kept the stored wait."
+  return stillBlocked
+    ? "Capacity unknown — scheduled another bounded re-check."
     : "Capacity unknown — no stored wait.";
+}
+
+function agentCapacityBlocked(agent: AgentWithHealth): boolean {
+  return agent.issues.some((i) => i.code === "usage_capped" || i.code === "capacity_recheck");
 }
 
 export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgentUpdated }: Props) {
@@ -159,10 +163,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
       onRefresh();
       setRecheckNote((m) => ({
         ...m,
-        [agent.id]: recheckNoteFor(
-          result.probe.status,
-          result.agent.issues.some((i) => i.code === "usage_capped")
-        ),
+        [agent.id]: recheckNoteFor(result.probe.status, agentCapacityBlocked(result.agent)),
       }));
     } catch (err) {
       setRecheckNote((m) => ({ ...m, [agent.id]: `Re-check failed: ${String(err)}` }));
@@ -275,16 +276,44 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
                   </ul>
                 )}
                 {agent.issues
-                  .filter((issue) => issue.code === "usage_capped")
+                  .filter((issue) => issue.code === "usage_capped" || issue.code === "capacity_recheck")
                   .map((issue, i) => (
                     <div key={`cap-${i}`} className="text-sm text-white/60 space-y-1.5 pt-1">
                       <p>
                         Cap account: {issue.capAccount ?? "unknown"}
                         {issue.capObservedAt && (
-                          <> · Observed: {new Date(issue.capObservedAt).toLocaleString()}</>
+                          <>
+                            {" "}
+                            · Observed:{" "}
+                            {new Date(issue.capObservedAt).toLocaleString(undefined, {
+                              timeZone: issue.capDisplayTimezone,
+                            })}
+                          </>
+                        )}
+                        {issue.capObservationSource && (
+                          <> · Source: {issue.capObservationSource}</>
                         )}
                       </p>
+                      {issue.capProviderResetAt && (
+                        <p className="text-white/50">
+                          Provider reset:{" "}
+                          {new Date(issue.capProviderResetAt).toLocaleString(undefined, {
+                            timeZone: issue.capDisplayTimezone,
+                          })}
+                        </p>
+                      )}
+                      {issue.capRetryUntil && issue.code === "capacity_recheck" && (
+                        <p className="text-white/50">
+                          Dealer re-check until:{" "}
+                          {new Date(issue.capRetryUntil).toLocaleString(undefined, {
+                            timeZone: issue.capDisplayTimezone,
+                          })}
+                        </p>
+                      )}
                       {issue.providerMessage && <p className="text-white/50">{issue.providerMessage}</p>}
+                      {issue.probeDiagnostic && (
+                        <p className="text-white/45">Probe: {issue.probeDiagnostic}</p>
+                      )}
                     </div>
                   ))}
                 <div className="flex items-center gap-2 pt-1">
