@@ -20,6 +20,9 @@ const { getActiveWorkflowInstance } = await import("../repository/workflow-event
 const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
   "../repository/runtime-availability.js"
 );
+const { recordCapacitySnapshots, clearAllCapacitySnapshots } = await import(
+  "../repository/runtime-capacity.js"
+);
 const {
   enqueueIssue,
   enqueueIssueWithOutcome,
@@ -89,6 +92,7 @@ beforeEach(() => {
   // NOT-215: the persisted concurrency setting must not leak between tests.
   getDb().prepare("DELETE FROM intake_settings WHERE key = 'admission.maxActiveIssues'").run();
   clearAllRuntimeAvailability();
+  clearAllCapacitySnapshots();
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
@@ -1537,6 +1541,59 @@ test("NOT-733: stored cap + capped probe parks with the fresh reset", async () =
     assert.equal(await admitNext(), null);
     assert.equal(getIssue(issue.id)!.status, "ready");
     assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
+test("NOT-789: muse admits when fallback snapshots prove capacity but the free gate probe is unknown", async () => {
+  setAccountIdentityForTests({ muse_code: "o***@example.com" });
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: "no muse capacity observation on this host",
+    observedAt: new Date().toISOString(),
+  }));
+  const now = Date.now();
+  const freshUntil = new Date(now + 3600_000).toISOString();
+  const reset = new Date(now + 7 * 24 * 3600_000).toISOString();
+  try {
+    const issue = readyIssue("muse-fallback-admit", { runtimes: { dev: "muse_code", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "muse_code",
+      unavailableUntil: new Date(now - 60_000).toISOString(),
+      reason: "muse_code usage capped — synthetic",
+      accountId: "o***@example.com",
+    });
+    recordCapacitySnapshots("muse_code", [
+      {
+        windowKey: "rolling_all_models",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 99,
+        observedAt: new Date(now).toISOString(),
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        criticalRole: "five_hour",
+      },
+      {
+        windowKey: "weekly_all_models",
+        providerBucket: "all_models",
+        displayLabel: "1W",
+        remainingPercent: 98,
+        observedAt: new Date(now).toISOString(),
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        criticalRole: "weekly",
+      },
+    ]);
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, issue.id);
+    assert.equal(getIssue(issue.id)!.status, "developing");
   } finally {
     setAccountIdentityForTests(null);
   }

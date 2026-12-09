@@ -34,6 +34,8 @@ export interface RecordRuntimeAvailabilityInput {
   accountId?: string | null;
   /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
   providerMessage?: string | null;
+  /** When set, keeps the original observation time instead of bumping to now (recheck renewals). */
+  observedAt?: string;
 }
 
 export interface ActiveRuntimeCap {
@@ -79,7 +81,7 @@ function bumpRuntimeCapVersion(runtime: Runtime): void {
 
 /** Upsert the latest cap observation for a runtime (one row per runtime). */
 export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput): void {
-  const now = new Date().toISOString();
+  const observedAt = input.observedAt ?? new Date().toISOString();
   bumpRuntimeCapVersion(input.runtime);
   getDb()
     .prepare(
@@ -103,7 +105,7 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
       unavailable_until: input.unavailableUntil,
       reason: input.reason,
       evidence_json: input.evidence !== undefined ? JSON.stringify(input.evidence) : null,
-      observed_at: now,
+      observed_at: observedAt,
       provider_reset_at: input.providerResetAt ?? null,
       limit_type: input.limitType ?? null,
       account_id: input.accountId ?? null,

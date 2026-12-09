@@ -1020,6 +1020,37 @@ test("NOT-733: account switch clears the stored cap without probing", async () =
   }
 });
 
+test("NOT-789: expired cap + unknown probe surfaces capacity_recheck, not usage_capped", async () => {
+  clearAllRuntimeAvailability();
+  clearAgentHealthCaches();
+  resetLiveProbeStateForTests();
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(not733Probe("unknown"));
+  try {
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() - 60_000).toISOString(),
+      reason: "codex_local usage capped — primary window exhausted",
+      providerResetAt: new Date(Date.now() + 3600_000).toISOString(),
+      providerMessage: "primary window exhausted",
+      accountId: "o***@example.com",
+    });
+    const result = await codexHealthWithCap();
+    assert.equal(result.issues.some((i) => i.code === "usage_capped"), false);
+    const recheck = result.issues.find((i) => i.code === "capacity_recheck");
+    assert.ok(recheck);
+    assert.equal(recheck!.providerMessage, null);
+    assert.equal(recheck!.probeDiagnostic, "probe timed out");
+    assert.ok(recheck!.capRetryUntil);
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllRuntimeAvailability();
+    clearAgentHealthCaches();
+  }
+});
+
 test("NOT-733: expired cap + available probe clears on the timed recheck", async () => {
   clearAllRuntimeAvailability();
   clearAgentHealthCaches();

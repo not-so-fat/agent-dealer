@@ -203,7 +203,9 @@ async function defaultAgentHealth(
   }
   const health = await healthForAgent(agent, deckOnline);
   // usage_capped is owned by runtimeAvailable — keep agentsHealthy for CLI/workspace/deck.
-  const nonCap = health.issues.filter((i) => i.code !== "usage_capped");
+  const nonCap = health.issues.filter(
+    (i) => i.code !== "usage_capped" && i.code !== "capacity_recheck"
+  );
   if (nonCap.length > 0) {
     return {
       ok: false,
