@@ -96,6 +96,8 @@ export const CapacityWindowSnapshot = z.object({
   criticalRole: CapacityCriticalRole.nullable(),
   /** NOT-789: stable account key captured when the snapshot was written (null = legacy / unknown). */
   accountId: z.string().nullable().optional(),
+  /** Server-side acquisition pointer; stripped before `GET /api/runtime-capacity`. */
+  evidenceRef: z.string().nullable().optional(),
 });
 export type CapacityWindowSnapshot = z.infer<typeof CapacityWindowSnapshot>;
 

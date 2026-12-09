@@ -37,7 +37,7 @@ import {
   setQueueWaitReason,
   type QueueEntryView,
 } from "../repository/queue-entries.js";
-import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { availabilityBlocksRouting, resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import { getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import { listWorkItemsForIssue, type WorkItem } from "../repository/work-items.js";
 import {
@@ -283,7 +283,7 @@ async function runtimeAvailableRule(issue: Issue): Promise<EligibilityResult> {
   const agent = getAgent(agentId);
   if (!agent) return { ok: true };
   const avail = await resolveRuntimeAvailability(agent.runtime);
-  if (!avail.available) {
+  if (availabilityBlocksRouting(avail)) {
     return {
       ok: false,
       reason: `runtime capped: ${agent.runtime} until ${avail.until} (${avail.reason})`,

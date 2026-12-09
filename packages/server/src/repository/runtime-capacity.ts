@@ -94,6 +94,7 @@ function rowToSnapshot(row: CapacitySnapshotRow): CapacityWindowSnapshot {
     unavailableDetail: parseUnavailableDetail(row.unavailable_detail),
     criticalRole: row.critical_role as CapacityCriticalRole | null,
     accountId: row.account_id ?? null,
+    evidenceRef: row.evidence_ref ?? null,
   };
 }
 

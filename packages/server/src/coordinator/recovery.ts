@@ -39,7 +39,11 @@ import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
-import { resolveRuntimeAvailability, type ResolvedAvailability } from "../capacity/live-probe.js";
+import {
+  availabilityBlocksRouting,
+  resolveRuntimeAvailability,
+  type ResolvedAvailability,
+} from "../capacity/live-probe.js";
 import {
   deferWorkItem,
   enqueueWorkItem,
@@ -329,7 +333,7 @@ function deferExpiredLeaseForCap(
 ): boolean {
   const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
   if (!session?.runtime) return false;
-  if (!avail || avail.available) return false;
+  if (!avail || !availabilityBlocksRouting(avail)) return false;
 
   const deferred = deferWorkItem(item.id, token, {
     availableAt: avail.until!,

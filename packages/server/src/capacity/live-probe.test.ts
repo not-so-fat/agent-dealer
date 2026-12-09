@@ -24,6 +24,8 @@ const { clearAllCapacitySnapshots } = await import("../repository/runtime-capaci
 const { setAccountIdentityForTests, sanitizeAccountIdentity } = await import("./account-identity.js");
 const {
   resolveRuntimeAvailability,
+  availabilityBlocksRouting,
+  probeFromKnownCapacitySnapshots,
   probeRuntimeCapacity,
   setLiveProbeForTests,
   resetLiveProbeStateForTests,
@@ -245,6 +247,7 @@ describe("live-probe resolve", { concurrency: false }, () => {
         freshUntil,
         resetAt: reset,
         source: "supported_protocol",
+        evidenceRef: "muse-serve:usage/read",
         criticalRole: "five_hour",
         accountId: "operator@example.com",
       },
@@ -257,6 +260,7 @@ describe("live-probe resolve", { concurrency: false }, () => {
         freshUntil,
         resetAt: reset,
         source: "supported_protocol",
+        evidenceRef: "muse-serve:usage/read",
         criticalRole: "weekly",
         accountId: "operator@example.com",
       },
@@ -265,7 +269,7 @@ describe("live-probe resolve", { concurrency: false }, () => {
     const resolved = await resolveRuntimeAvailability("muse_code");
     assert.equal(resolved.available, true);
     assert.equal(readRuntimeCapRow("muse_code"), null);
-    assert.equal(resolved.capObservationSource, "supported_protocol");
+    assert.equal(resolved.capObservationSource, "muse-serve:usage/read");
     assert.equal(resolved.observedAt, observedAt);
   });
 
@@ -340,6 +344,60 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.ok(readRuntimeCapRow("muse_code"));
   });
 
+  test("NOT-789: stale fallback snapshots do not clear an expired verified cap", async () => {
+    const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+    const now = Date.now();
+    const staleFreshUntil = new Date(now - 60_000).toISOString();
+    const resetAt = new Date(now + 2 * 3600_000).toISOString();
+    setAccountIdentityForTests({ muse_code: "operator@example.com" });
+    recordRuntimeAvailability({
+      runtime: "muse_code",
+      unavailableUntil: new Date(now - 60_000).toISOString(),
+      reason: "muse_code usage capped — muse weekly window exhausted",
+      providerResetAt: resetAt,
+      providerMessage: "muse weekly window exhausted",
+      accountId: "operator@example.com",
+      observedAt: new Date(now - 3 * 3600_000).toISOString(),
+    });
+    recordCapacitySnapshots("muse_code", [
+      {
+        windowKey: "rolling_all_models",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 99,
+        observedAt: new Date(now - 2 * 3600_000).toISOString(),
+        freshUntil: staleFreshUntil,
+        resetAt,
+        source: "supported_protocol",
+        evidenceRef: "muse-serve:usage/read",
+        criticalRole: "five_hour",
+        accountId: "operator@example.com",
+      },
+      {
+        windowKey: "weekly_all_models",
+        providerBucket: "all_models",
+        displayLabel: "1W",
+        remainingPercent: 98,
+        observedAt: new Date(now - 2 * 3600_000).toISOString(),
+        freshUntil: staleFreshUntil,
+        resetAt,
+        source: "supported_protocol",
+        evidenceRef: "muse-serve:usage/read",
+        criticalRole: "weekly",
+        accountId: "operator@example.com",
+      },
+    ]);
+    assert.equal(probeFromKnownCapacitySnapshots("muse_code", now), null);
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "no muse capacity observation on this host" }));
+    const resolved = await resolveRuntimeAvailability("muse_code");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.holdKind, "capacity_recheck");
+    assert.equal(resolved.providerMessage, "muse weekly window exhausted");
+    assert.equal(resolved.providerResetAt, resetAt);
+    assert.equal(availabilityBlocksRouting(resolved), false);
+    assert.ok(readRuntimeCapRow("muse_code"));
+  });
+
   test("round 3: a capacity-snapshot poll hides but never deletes an expired cap", async () => {
     const { getRuntimeCapacitySnapshot } = await import("./service.js");
     const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
@@ -370,9 +428,10 @@ describe("live-probe resolve", { concurrency: false }, () => {
     const resolved = await resolveRuntimeAvailability("codex_local");
     assert.equal(calls, 1, "expired row re-probes after the poll — time alone never admits");
     assert.equal(resolved.available, false);
+    assert.equal(availabilityBlocksRouting(resolved), false, "recheck must not park routing");
   });
 
-  test("sustained unknown past expiry never admits; re-deferral backs off bounded", async () => {
+  test("sustained unknown past expiry keeps recheck state but does not block routing", async () => {
     process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MS = "1000";
     process.env.AGENT_DEALER_LIVE_PROBE_UNKNOWN_RECHECK_MAX_MS = "3000";
     assert.equal(unknownRecheckDelayMs(1), 1000);
@@ -387,7 +446,8 @@ describe("live-probe resolve", { concurrency: false }, () => {
     const delays: number[] = [];
     for (let i = 0; i < 8; i++) {
       const resolved = await resolveRuntimeAvailability("cursor_local", { nowMs: now });
-      assert.equal(resolved.available, false, `unknown #${i + 1} must not admit`);
+      assert.equal(resolved.available, false, `unknown #${i + 1} keeps a stored recheck wait`);
+      assert.equal(availabilityBlocksRouting(resolved), false, `unknown #${i + 1} must not block routing`);
       assert.match(resolved.reason!, /re-checking shortly/);
       const untilMs = Date.parse(resolved.until!);
       delays.push(untilMs - now);

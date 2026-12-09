@@ -1546,6 +1546,32 @@ test("NOT-733: stored cap + capped probe parks with the fresh reset", async () =
   }
 });
 
+test("NOT-789: expired cap + unknown recheck admits without a verified provider cap block", async () => {
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: "timed out",
+    observedAt: new Date().toISOString(),
+  }));
+  try {
+    const issue = readyIssue("recheck-unknown-admit", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() - 60_000).toISOString(),
+      reason: "codex_local usage capped — stale",
+      accountId: "o***@example.com",
+    });
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, issue.id);
+    assert.equal(getIssue(issue.id)!.status, "developing");
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
 test("NOT-789: muse admits when fallback snapshots prove capacity but the free gate probe is unknown", async () => {
   setAccountIdentityForTests({ muse_code: "o***@example.com" });
   setLiveProbeForTests(async () => ({
