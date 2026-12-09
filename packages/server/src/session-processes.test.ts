@@ -140,6 +140,45 @@ test("terminateSessionProcesses never signals a remembered pid that was reused",
   assert.deepEqual(result.remaining, []);
 });
 
+test("terminateSessionProcesses never signals a listed pid whose identity is unreadable", async () => {
+  // The scan lists 40, but its /proc identity cannot be read (it exited between the
+  // scan and the read, and the pid may already belong to a stranger).
+  const sent: string[] = [];
+  const result = await terminateSessionProcesses(DIR, {
+    graceMs: 20,
+    killWaitMs: 20,
+    pollMs: 5,
+    list: () => [40],
+    startTimeOf: () => null,
+    kill: (pid, sig) => {
+      sent.push(`${sig}:${pid}`);
+    },
+  });
+  assert.deepEqual(sent, [], "kill is never called without a captured identity");
+  assert.deepEqual(result.signalled, []);
+  assert.deepEqual(result.remaining, [40], "a still-listed unidentified pid keeps the dir");
+});
+
+test("terminateSessionProcesses drops an unidentified pid once the scan no longer lists it", async () => {
+  let listed = [41, 42];
+  const alive = new Set([42]);
+  const sent: string[] = [];
+  const result = await terminateSessionProcesses(DIR, {
+    graceMs: 20,
+    killWaitMs: 20,
+    pollMs: 5,
+    list: () => listed,
+    startTimeOf: (pid) => (alive.has(pid) ? `s${pid}` : null),
+    kill: (pid, sig) => {
+      sent.push(`${sig}:${pid}`);
+      alive.delete(pid);
+      listed = [];
+    },
+  });
+  assert.deepEqual(sent, ["SIGTERM:42"]);
+  assert.deepEqual(result.remaining, []);
+});
+
 test("terminateSessionProcesses honors identities seeded by the caller", async () => {
   const alive = new Set([30]);
   const sent: string[] = [];

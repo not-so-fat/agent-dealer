@@ -189,7 +189,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * not enough — a descendant that overrode TMPDIR is only found through its matching
  * ancestor, and once that ancestor exits the descendant is reparented and drops out
  * of listSessionProcesses while still alive. A remembered pid whose start time no
- * longer matches has exited (its pid was reused) and is never signalled.
+ * longer matches has exited (its pid was reused) and is never signalled. A listed
+ * pid whose identity cannot be read at all is never signalled either; if it is still
+ * listed by the final scan it is reported in `remaining`, so the dir is kept.
  */
 export async function terminateSessionProcesses(
   dir: string,
@@ -216,7 +218,13 @@ export async function terminateSessionProcesses(
   };
   for (const id of opts.known ?? []) remember(id.pid, id.startTime);
 
-  /** Current scan ∪ every remembered process that is still the same process. */
+  // Pids the latest scan listed but whose identity could not be read. They are never
+  // signalled (without an identity a reused pid is indistinguishable from the session's
+  // process), but they are reported as remaining so the caller keeps the scratch dir.
+  let unverified: number[] = [];
+
+  /** Current scan ∪ every remembered process that is still the same process. Only
+   * pids with a captured identity are returned — and therefore ever signalled. */
   const scan = (): number[] => {
     let current: number[];
     try {
@@ -224,20 +232,29 @@ export async function terminateSessionProcesses(
     } catch {
       current = [];
     }
-    for (const pid of current) remember(pid, startTimeOf(pid));
-    const live = new Set<number>(current);
+    const missing: number[] = [];
+    for (const pid of current) {
+      if (known.has(pid)) continue;
+      const startTime = startTimeOf(pid);
+      if (startTime === null) missing.push(pid);
+      else remember(pid, startTime);
+    }
+    unverified = missing;
+    const live: number[] = [];
     for (const [pid, startTime] of known) {
-      if (startTimeOf(pid) === startTime) live.add(pid);
+      if (startTimeOf(pid) === startTime) live.push(pid);
       else known.delete(pid); // Exited (or its pid now belongs to someone else).
     }
-    return [...live].sort((a, b) => a - b);
+    return live.sort((a, b) => a - b);
   };
 
   const send = (pids: number[], signal: NodeJS.Signals) => {
     for (const pid of pids) {
-      // Re-verify identity right before signalling: never hit a reused pid.
+      // Re-verify identity right before signalling: never hit a reused pid, and never
+      // signal a pid whose identity was not established.
       const expected = known.get(pid);
-      if (expected !== undefined && startTimeOf(pid) !== expected) {
+      if (expected === undefined) continue;
+      if (startTimeOf(pid) !== expected) {
         known.delete(pid);
         continue;
       }
@@ -250,6 +267,9 @@ export async function terminateSessionProcesses(
     }
   };
 
+  const remainingOf = (live: number[]) =>
+    [...new Set([...live, ...unverified])].sort((a, b) => a - b);
+
   let live = scan();
   const termed = new Set<number>();
   const deadline = Date.now() + graceMs;
@@ -261,7 +281,7 @@ export async function terminateSessionProcesses(
     await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
     live = scan();
   }
-  if (live.length === 0) return { signalled: [...signalled], remaining: [] };
+  if (live.length === 0) return { signalled: [...signalled], remaining: remainingOf(live) };
 
   const killDeadline = Date.now() + killWaitMs;
   while (live.length > 0) {
@@ -270,5 +290,5 @@ export async function terminateSessionProcesses(
     await sleep(pollMs);
     live = scan();
   }
-  return { signalled: [...signalled], remaining: live };
+  return { signalled: [...signalled], remaining: remainingOf(live) };
 }
