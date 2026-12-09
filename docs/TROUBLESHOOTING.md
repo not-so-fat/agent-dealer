@@ -312,7 +312,9 @@ timeout, or abort), Dealer:
    `SIGKILL` to any survivors. Dealer records each process's PID and kernel start time
    when it first finds it. A descendant that changed its `TMPDIR` stays a target even after
    its matching parent exits and it is reparented. Before sending each signal, Dealer checks
-   the start time, so a reused PID is never signalled.
+   the start time, so a reused PID is never signalled. A PID whose start time cannot be
+   read is never signalled at all. If the final scan still lists it, Dealer counts it as
+   remaining and keeps the folder.
 3. Deletes the folder only after none of those processes remain. If a process survives
    `SIGKILL`, Dealer logs it and keeps the folder. The startup sweep also skips any
    folder that a live process still uses.
