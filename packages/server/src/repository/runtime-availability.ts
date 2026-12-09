@@ -36,6 +36,8 @@ export interface RecordRuntimeAvailabilityInput {
   providerMessage?: string | null;
   /** When set, keeps the original observation time instead of bumping to now (recheck renewals). */
   observedAt?: string;
+  /** NOT-789: provenance for provider-backed capacity (stored in evidence_json). */
+  capObservationSource?: string | null;
 }
 
 export interface ActiveRuntimeCap {
@@ -49,6 +51,35 @@ export interface ActiveRuntimeCap {
   providerMessage: string | null;
   /** NOT-733: when the observation was recorded (fences in-flight probes). */
   observedAt: string;
+  /** NOT-789: normalized capacity source when the hold came from stored snapshots. */
+  capObservationSource?: string | null;
+}
+
+function capObservationSourceFromEvidence(raw: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { capObservationSource?: unknown };
+    return typeof parsed.capObservationSource === "string" ? parsed.capObservationSource : null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeCapEvidence(
+  existing: string | null,
+  capObservationSource: string | null | undefined
+): string | null {
+  if (capObservationSource === undefined) return existing;
+  const prior =
+    existing && (() => {
+      try {
+        return JSON.parse(existing) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    })();
+  const next = { ...prior, capObservationSource: capObservationSource ?? null };
+  return JSON.stringify(next);
 }
 
 function rowToCap(row: RuntimeAvailabilityRow): ActiveRuntimeCap {
@@ -60,6 +91,7 @@ function rowToCap(row: RuntimeAvailabilityRow): ActiveRuntimeCap {
     accountId: row.account_id,
     providerMessage: row.provider_message,
     observedAt: row.observed_at,
+    capObservationSource: capObservationSourceFromEvidence(row.evidence_json),
   };
 }
 
@@ -82,6 +114,15 @@ function bumpRuntimeCapVersion(runtime: Runtime): void {
 /** Upsert the latest cap observation for a runtime (one row per runtime). */
 export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput): void {
   const observedAt = input.observedAt ?? new Date().toISOString();
+  const prior = getDb()
+    .prepare("SELECT evidence_json FROM runtime_availability WHERE runtime = ?")
+    .get(input.runtime) as { evidence_json: string | null } | undefined;
+  const evidenceJson =
+    input.evidence !== undefined
+      ? JSON.stringify(input.evidence)
+      : input.capObservationSource !== undefined
+        ? mergeCapEvidence(prior?.evidence_json ?? null, input.capObservationSource)
+        : prior?.evidence_json ?? null;
   bumpRuntimeCapVersion(input.runtime);
   getDb()
     .prepare(
@@ -104,7 +145,7 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
       runtime: input.runtime,
       unavailable_until: input.unavailableUntil,
       reason: input.reason,
-      evidence_json: input.evidence !== undefined ? JSON.stringify(input.evidence) : null,
+      evidence_json: evidenceJson,
       observed_at: observedAt,
       provider_reset_at: input.providerResetAt ?? null,
       limit_type: input.limitType ?? null,

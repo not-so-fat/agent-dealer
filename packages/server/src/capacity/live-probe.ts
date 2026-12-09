@@ -171,6 +171,14 @@ export function isCapacityRecheckReason(reason: string): boolean {
   return reason.includes("capacity unknown — re-checking shortly");
 }
 
+/** Provider quota evidence preserved on the row (independent of transient re-check reason). */
+export function rowHasPreservedProviderEvidence(
+  row: Pick<ActiveRuntimeCap, "reason" | "providerResetAt" | "providerMessage">
+): boolean {
+  if (row.providerResetAt !== null || row.providerMessage !== null) return true;
+  return row.reason.includes("usage capped") && !isCapacityRecheckReason(row.reason);
+}
+
 /** True when the row reflects a verified provider cap, not an unknown re-check wait. */
 export function rowHasVerifiedProviderCap(row: Pick<ActiveRuntimeCap, "reason" | "providerResetAt" | "providerMessage">): boolean {
   if (isCapacityRecheckReason(row.reason)) return false;
@@ -179,6 +187,14 @@ export function rowHasVerifiedProviderCap(row: Pick<ActiveRuntimeCap, "reason" |
     row.providerMessage !== null ||
     row.reason.includes("usage capped")
   );
+}
+
+function snapshotBelongsToCurrentAccount(
+  snapshotAccountId: string | null | undefined,
+  runtime: Runtime
+): boolean {
+  if (!snapshotAccountId) return false;
+  return compareStoredAccount(snapshotAccountId, runtime) === "same";
 }
 
 function holdKindForRow(row: Pick<ActiveRuntimeCap, "reason">): CapHoldKind {
@@ -197,7 +213,10 @@ export function probeFromKnownCapacitySnapshots(
   const accountId = currentAccountIdentity(runtime);
   const rows = listCapacitySnapshots(runtime);
   const knownCritical = rows.filter(
-    (w) => (w.criticalRole === "five_hour" || w.criticalRole === "weekly") && isWindowKnown(w, nowMs)
+    (w) =>
+      (w.criticalRole === "five_hour" || w.criticalRole === "weekly") &&
+      isWindowKnown(w, nowMs) &&
+      snapshotBelongsToCurrentAccount(w.accountId, runtime)
   );
   if (knownCritical.length === 0) return null;
   const sources = [...new Set(knownCritical.map((w) => w.source).filter(Boolean))];
@@ -206,6 +225,7 @@ export function probeFromKnownCapacitySnapshots(
     remainingPercent: w.remainingPercent,
     resetAt: w.resetAt,
     criticalRole: w.criticalRole,
+    observedAt: w.observedAt,
   }));
   const pairRuntime: "claude_code" | "muse_code" | "codex_local" =
     runtime === "muse_code" ? "muse_code" : runtime === "codex_local" ? "codex_local" : "claude_code";
@@ -351,13 +371,24 @@ const PAIR_RUNTIME_LABEL: Record<"claude_code" | "muse_code" | "codex_local", st
 
 export function mapFreshPairToProbe(
   runtime: "claude_code" | "muse_code" | "codex_local",
-  fresh: Array<{ remainingPercent: number | null; resetAt: string | null; criticalRole: string | null }>,
+  fresh: Array<{
+    remainingPercent: number | null;
+    resetAt: string | null;
+    criticalRole: string | null;
+    observedAt?: string | null;
+  }>,
   accountId: string | null,
   nowMs: number,
   unknownMessage: string
 ): LiveProbeResult {
-  const observedAt = new Date(nowMs).toISOString();
   const critical = fresh.filter((w) => w.criticalRole === "five_hour" || w.criticalRole === "weekly");
+  const observedMs = critical
+    .map((w) => (w.observedAt ? Date.parse(w.observedAt) : Number.NaN))
+    .filter((ms) => Number.isFinite(ms));
+  const observedAt =
+    observedMs.length > 0
+      ? new Date(Math.min(...observedMs)).toISOString()
+      : new Date(nowMs).toISOString();
   const exhausted = critical.find((w) => w.remainingPercent !== null && w.remainingPercent <= 0);
   if (exhausted) {
     return {
@@ -651,9 +682,11 @@ function honoredFromRow(
     observedAt: string;
     providerMessage: string | null;
     providerResetAt?: string | null;
+    capObservationSource?: string | null;
   },
   extra: Pick<ResolvedAvailability, "probed" | "probe" | "probeDiagnostic" | "capObservationSource">
 ): ResolvedAvailability {
+  const capObservationSource = extra.capObservationSource ?? row.capObservationSource ?? null;
   return {
     available: false,
     until: row.unavailableUntil,
@@ -665,6 +698,7 @@ function honoredFromRow(
     holdKind: holdKindForRow(row),
     providerResetAt: row.providerResetAt ?? null,
     ...extra,
+    capObservationSource,
   };
 }
 
@@ -937,6 +971,8 @@ export async function resolveRuntimeAvailability(
       limitType: row.limitType,
       accountId: currentAccountKey(runtime),
       providerMessage: snap.providerMessage,
+      observedAt: snap.observedAt,
+      capObservationSource: fromSnapshots.observationSource,
     });
     const updated = readRuntimeCapRow(runtime)!;
     return honoredFromRow(updated, {
@@ -953,7 +989,7 @@ export async function resolveRuntimeAvailability(
   }
 
   // Provider reset elapsed — unknown must not re-label quota exhaustion (NOT-789).
-  if (rowHasVerifiedProviderCap(row) && row.providerResetAt) {
+  if (rowHasPreservedProviderEvidence(row) && row.providerResetAt) {
     const resetMs = Date.parse(row.providerResetAt);
     if (Number.isFinite(resetMs) && resetMs <= nowMs) {
       clearRuntimeAvailability(runtime);
@@ -978,16 +1014,16 @@ export async function resolveRuntimeAvailability(
   s.unknownAfterExpiry += 1;
   const until = new Date(nowMs + unknownRecheckDelayMs(s.unknownAfterExpiry)).toISOString();
   const reason = `${runtime} capacity unknown — re-checking shortly`;
-  const preserveVerified = rowHasVerifiedProviderCap(row);
+  const preserveProvenance = rowHasPreservedProviderEvidence(row);
   recordRuntimeAvailability({
     runtime,
     unavailableUntil: until,
     reason,
-    providerResetAt: preserveVerified ? row.providerResetAt : null,
-    limitType: preserveVerified ? row.limitType : null,
+    providerResetAt: preserveProvenance ? row.providerResetAt : null,
+    limitType: preserveProvenance ? row.limitType : null,
     accountId: row.accountId ?? currentAccountKey(runtime),
-    providerMessage: preserveVerified ? row.providerMessage : null,
-    observedAt: preserveVerified ? row.observedAt : undefined,
+    providerMessage: preserveProvenance ? row.providerMessage : null,
+    observedAt: preserveProvenance ? row.observedAt : undefined,
   });
   const updated = readRuntimeCapRow(runtime)!;
   return honoredFromRow(updated, { probed: true, probe: result, probeDiagnostic });

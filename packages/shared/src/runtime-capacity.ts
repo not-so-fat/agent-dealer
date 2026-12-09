@@ -94,6 +94,8 @@ export const CapacityWindowSnapshot = z.object({
   /** NOT-366: acquisition-failure explanation and streak (see above). */
   unavailableDetail: CapacityUnavailableDetail.nullable().optional(),
   criticalRole: CapacityCriticalRole.nullable(),
+  /** NOT-789: stable account key captured when the snapshot was written (null = legacy / unknown). */
+  accountId: z.string().nullable().optional(),
 });
 export type CapacityWindowSnapshot = z.infer<typeof CapacityWindowSnapshot>;
 

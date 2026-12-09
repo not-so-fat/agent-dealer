@@ -415,6 +415,8 @@ CREATE TABLE IF NOT EXISTS runtime_capacity_snapshots (
   -- (operator summary, consecutive-failure count, first/last failure time).
   -- Null on every successful reading.
   unavailable_detail TEXT,
+  -- NOT-789: account the observation belongs to when recorded (stable key).
+  account_id TEXT,
   PRIMARY KEY (runtime, window_key)
 );
 

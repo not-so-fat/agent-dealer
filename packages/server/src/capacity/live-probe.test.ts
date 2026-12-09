@@ -229,6 +229,83 @@ describe("live-probe resolve", { concurrency: false }, () => {
     const now = Date.now();
     const freshUntil = new Date(now + 3600_000).toISOString();
     const reset = new Date(now + 7 * 24 * 3600_000).toISOString();
+    const observedAt = new Date(now - 45 * 60_000).toISOString();
+    setAccountIdentityForTests({ muse_code: "operator@example.com" });
+    recordCap("muse_code", {
+      untilDeltaMs: -60_000,
+      reason: "muse_code usage capped — synthetic",
+    });
+    recordCapacitySnapshots("muse_code", [
+      {
+        windowKey: "rolling_all_models",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 99,
+        observedAt,
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        criticalRole: "five_hour",
+        accountId: "operator@example.com",
+      },
+      {
+        windowKey: "weekly_all_models",
+        providerBucket: "all_models",
+        displayLabel: "1W",
+        remainingPercent: 98,
+        observedAt,
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        criticalRole: "weekly",
+        accountId: "operator@example.com",
+      },
+    ]);
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "no muse capacity observation on this host" }));
+    const resolved = await resolveRuntimeAvailability("muse_code");
+    assert.equal(resolved.available, true);
+    assert.equal(readRuntimeCapRow("muse_code"), null);
+    assert.equal(resolved.capObservationSource, "supported_protocol");
+    assert.equal(resolved.observedAt, observedAt);
+  });
+
+  test("NOT-789: repeated unknown renewals preserve provider evidence", async () => {
+    const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const observedAt = new Date(Date.now() - 3 * 3600_000).toISOString();
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() - 60_000).toISOString(),
+      reason: "codex_local usage capped — primary window exhausted",
+      providerResetAt: resetAt,
+      providerMessage: "primary window exhausted",
+      accountId: "o***@example.com",
+      observedAt,
+    });
+    setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "timed out" }));
+    await resolveRuntimeAvailability("codex_local");
+    const afterFirst = readRuntimeCapRow("codex_local")!;
+    assert.match(afterFirst.reason, /re-checking shortly/);
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() - 60_000).toISOString(),
+      reason: afterFirst.reason,
+      providerResetAt: afterFirst.providerResetAt,
+      providerMessage: afterFirst.providerMessage,
+      accountId: afterFirst.accountId,
+      observedAt: afterFirst.observedAt,
+    });
+    await resolveRuntimeAvailability("codex_local");
+    const afterSecond = readRuntimeCapRow("codex_local");
+    assert.equal(afterSecond?.providerMessage, "primary window exhausted");
+    assert.equal(afterSecond?.providerResetAt, resetAt);
+    assert.equal(afterSecond?.observedAt, observedAt);
+  });
+
+  test("NOT-789: snapshot pair tagged for another account does not clear the hold", async () => {
+    const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+    const now = Date.now();
+    const freshUntil = new Date(now + 3600_000).toISOString();
+    setAccountIdentityForTests({ muse_code: "operator@example.com" });
     recordCap("muse_code", {
       untilDeltaMs: -60_000,
       reason: "muse_code usage capped — synthetic",
@@ -241,9 +318,9 @@ describe("live-probe resolve", { concurrency: false }, () => {
         remainingPercent: 99,
         observedAt: new Date(now).toISOString(),
         freshUntil,
-        resetAt: reset,
         source: "supported_protocol",
         criticalRole: "five_hour",
+        accountId: "other@example.com",
       },
       {
         windowKey: "weekly_all_models",
@@ -252,16 +329,15 @@ describe("live-probe resolve", { concurrency: false }, () => {
         remainingPercent: 98,
         observedAt: new Date(now).toISOString(),
         freshUntil,
-        resetAt: reset,
         source: "supported_protocol",
         criticalRole: "weekly",
+        accountId: "other@example.com",
       },
     ]);
     setLiveProbeForTests(stubProbe({ status: "unknown", providerMessage: "no muse capacity observation on this host" }));
     const resolved = await resolveRuntimeAvailability("muse_code");
-    assert.equal(resolved.available, true);
-    assert.equal(readRuntimeCapRow("muse_code"), null);
-    assert.equal(resolved.capObservationSource, "supported_protocol");
+    assert.equal(resolved.available, false);
+    assert.ok(readRuntimeCapRow("muse_code"));
   });
 
   test("round 3: a capacity-snapshot poll hides but never deletes an expired cap", async () => {

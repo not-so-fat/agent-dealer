@@ -27,9 +27,13 @@ type Props = {
   notice?: string | null;
 };
 
-/** True when the agent carries a durable usage-cap observation. */
+/** True when the agent carries a verified provider usage-cap observation. */
 function isUsageCapped(agent: AgentWithHealth): boolean {
-  return agent.issues.some((i) => i.code === "usage_capped" || i.code === "capacity_recheck");
+  return agent.issues.some((i) => i.code === "usage_capped");
+}
+
+function isCapacityRecheck(agent: AgentWithHealth): boolean {
+  return agent.issues.some((i) => i.code === "capacity_recheck");
 }
 
 /** Healthy agents first so the safe choices are easiest to identify. */
@@ -44,13 +48,17 @@ export function optionLabel(agent: AgentWithHealth): string {
     const first = agent.issues[0]?.message ?? "unhealthy";
     flags.push(`NEEDS FIX: ${first}`);
   }
-  if (isUsageCapped(agent)) flags.push("USAGE CAPPED");
+  if (isCapacityRecheck(agent)) flags.push("CAPACITY CHECK PENDING");
+  else if (isUsageCapped(agent)) flags.push("USAGE CAPPED");
   return flags.length > 0 ? `${base} — ${flags.join(" · ")}` : base;
 }
 
 export function healthNote(agent: AgentWithHealth | undefined): string | null {
   if (!agent) return null;
   if (!agent.healthy) return agent.issues[0]?.message ?? "Agent is unhealthy";
+  if (isCapacityRecheck(agent)) {
+    return agent.issues.find((i) => i.code === "capacity_recheck")?.message ?? "Capacity check pending";
+  }
   if (isUsageCapped(agent)) return "Usage capped — admission will refuse until the cap lifts";
   return null;
 }
