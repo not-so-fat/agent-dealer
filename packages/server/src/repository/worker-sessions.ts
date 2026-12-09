@@ -5,7 +5,7 @@ import { getDb } from "../db/index.js";
 import {
   TERMINAL_WORKER_SESSION_STATUSES,
   ensureSessionScratchDir,
-  removeSessionScratchDir,
+  retireSessionScratch,
 } from "../session-scratch.js";
 
 interface WorkerSessionRow {
@@ -340,13 +340,18 @@ const SESSION_TERMINAL = [...TERMINAL_WORKER_SESSION_STATUSES] as Array<
  * best-effort (success, failure, abort, infra failure and restart recovery all
  * funnel through here), so worker debris never outlives the session.
  */
+function isTerminalSession(id: string): boolean {
+  const row = getWorkerSession(id);
+  return row !== null && row !== undefined && TERMINAL_WORKER_SESSION_STATUSES.has(row.status);
+}
+
 export function completeSession(id: string, patch: CompleteSessionPatch): WorkerSession {
   const current = getWorkerSession(id);
   if (!current) throw new Error(`Worker session not found: ${id}`);
   if ((SESSION_TERMINAL as readonly string[]).includes(current.status)) {
     // Abort can record cancellation before the worker exits and recreates its scratch.
     // A late completion cleans it up again while preserving the original terminal row.
-    removeSessionScratchDir(id);
+    retireSessionScratch(id, { isTerminal: () => isTerminalSession(id) });
     return current;
   }
   const now = new Date().toISOString();
@@ -376,8 +381,10 @@ export function completeSession(id: string, patch: CompleteSessionPatch): Worker
     });
   const updated = getWorkerSession(id);
   if (!updated) throw new Error(`Worker session vanished: ${id}`);
-  // NOT-728: the session is terminal — its scratch root is garbage. Best-effort and
-  // never throwing (removeSessionScratchDir only deletes the exact prefixed path).
-  removeSessionScratchDir(id);
+  // NOT-728: the session is terminal — its scratch root is garbage. NOT-787: its
+  // process tree (anything still holding the session TMPDIR) is stopped first and
+  // the dir removed only after; deferred past this call (and any enclosing
+  // transaction) when something is still running. Best-effort, never throwing.
+  retireSessionScratch(id, { isTerminal: () => isTerminalSession(id) });
   return updated;
 }
