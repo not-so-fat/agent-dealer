@@ -87,7 +87,7 @@ async function capHealthIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
       {
         code: "capacity_recheck",
         message: `${RUNTIME_LABEL[runtime]} capacity check pending until ${retryLabel}`,
-        providerMessage: null,
+        providerMessage: avail.providerMessage,
         ...sharedMeta,
       },
     ];

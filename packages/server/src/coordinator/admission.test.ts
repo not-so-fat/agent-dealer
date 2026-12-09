@@ -55,9 +55,13 @@ const {
 const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
   "./dependencies.js"
 );
-const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
-  "../capacity/live-probe.js"
-);
+const {
+  setLiveProbeForTests,
+  resetLiveProbeStateForTests,
+  mapFreshPairToProbe,
+  availabilityBlocksRouting,
+  resolveRuntimeAvailability,
+} = await import("../capacity/live-probe.js");
 const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
 
 /** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
@@ -1569,6 +1573,50 @@ test("NOT-789: expired cap + unknown recheck admits without a verified provider 
     assert.equal(getIssue(issue.id)!.status, "developing");
   } finally {
     setAccountIdentityForTests(null);
+  }
+});
+
+test("NOT-789: parsed muse weekly exhaustion renews a verified cap and defers admission", async () => {
+  setAccountIdentityForTests({ muse_code: "o***@example.com" });
+  const now = Date.now();
+  const weeklyReset = new Date(now + 7 * 24 * 3600_000).toISOString();
+  const weeklyProbe = mapFreshPairToProbe(
+    "muse_code",
+    [
+      { remainingPercent: 60, resetAt: weeklyReset, criticalRole: "five_hour", observedAt: new Date(now).toISOString() },
+      { remainingPercent: 0, resetAt: weeklyReset, criticalRole: "weekly", observedAt: new Date(now).toISOString() },
+    ],
+    "o***@example.com",
+    now,
+    "pair incomplete"
+  );
+  assert.equal(weeklyProbe.status, "capped");
+  setLiveProbeForTests(async () => ({
+    ...weeklyProbe,
+    observationSource: "muse-serve:usage/read",
+  }));
+  try {
+    const issue = readyIssue("muse-weekly-429-defer", { runtimes: { dev: "muse_code", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "muse_code",
+      unavailableUntil: new Date(now - 60_000).toISOString(),
+      reason: "muse_code usage capped — muse weekly window exhausted",
+      providerResetAt: weeklyReset,
+      providerMessage: "Muse weekly window exhausted",
+      accountId: "o***@example.com",
+    });
+    const avail = await resolveRuntimeAvailability("muse_code");
+    assert.equal(avail.available, false);
+    assert.equal(availabilityBlocksRouting(avail), true);
+    assert.match(avail.providerMessage ?? "", /weekly window exhausted/i);
+    assert.equal(await admitNext(), null);
+    assert.equal(getIssue(issue.id)!.status, "ready");
+    assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
   }
 });
 

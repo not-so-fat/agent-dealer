@@ -273,6 +273,45 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.equal(resolved.observedAt, observedAt);
   });
 
+  test("NOT-789: snapshot evidence paths are not exposed as observation sources", async () => {
+    const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+    const now = Date.now();
+    const freshUntil = new Date(now + 3600_000).toISOString();
+    const reset = new Date(now + 7 * 24 * 3600_000).toISOString();
+    setAccountIdentityForTests({ muse_code: "operator@example.com" });
+    recordCapacitySnapshots("muse_code", [
+      {
+        windowKey: "rolling_all_models",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 99,
+        observedAt: new Date(now).toISOString(),
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        evidenceRef: "/var/log/dealer/muse-probe-9f3a.jsonl",
+        criticalRole: "five_hour",
+        accountId: "operator@example.com",
+      },
+      {
+        windowKey: "weekly_all_models",
+        providerBucket: "all_models",
+        displayLabel: "1W",
+        remainingPercent: 98,
+        observedAt: new Date(now).toISOString(),
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        evidenceRef: "/var/log/dealer/muse-probe-9f3a.jsonl",
+        criticalRole: "weekly",
+        accountId: "operator@example.com",
+      },
+    ]);
+    const fromSnapshots = probeFromKnownCapacitySnapshots("muse_code", now);
+    assert.ok(fromSnapshots);
+    assert.equal(fromSnapshots!.observationSource, "supported_protocol");
+  });
+
   test("NOT-789: repeated unknown renewals preserve provider evidence", async () => {
     const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
     const observedAt = new Date(Date.now() - 3 * 3600_000).toISOString();

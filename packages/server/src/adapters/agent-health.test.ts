@@ -1039,7 +1039,7 @@ test("NOT-789: expired cap + unknown probe surfaces capacity_recheck, not usage_
     assert.equal(result.issues.some((i) => i.code === "usage_capped"), false);
     const recheck = result.issues.find((i) => i.code === "capacity_recheck");
     assert.ok(recheck);
-    assert.equal(recheck!.providerMessage, null);
+    assert.equal(recheck!.providerMessage, "primary window exhausted");
     assert.equal(recheck!.probeDiagnostic, "probe timed out");
     assert.ok(recheck!.capRetryUntil);
     assert.equal(result.healthy, true, "capacity_recheck alone must not block Start / Execute now");

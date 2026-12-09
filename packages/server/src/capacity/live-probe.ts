@@ -203,6 +203,41 @@ function holdKindForRow(row: Pick<ActiveRuntimeCap, "reason">): CapHoldKind {
   return isCapacityRecheckReason(row.reason) ? "capacity_recheck" : "verified_cap";
 }
 
+/**
+ * Allowlisted public observation labels (`provider:channel`); rejects server-side
+ * pointers (log paths, opaque probe ids) before they reach the Agents API.
+ */
+const PUBLIC_OBSERVATION_SOURCE_RE = /^[a-z][a-z0-9-]*:[a-z0-9][a-z0-9_/]*$/;
+
+const PUBLIC_CAPACITY_SOURCE_LABELS = new Set([
+  "supported_protocol",
+  "observed_event",
+  "experimental_api",
+]);
+
+/** Map one stored acquisition reference to a public observation source label. */
+export function publicCapObservationSource(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string" || raw === "") return null;
+  return PUBLIC_OBSERVATION_SOURCE_RE.test(raw) ? raw : null;
+}
+
+function publicCapObservationSourceFromSnapshots(
+  evidenceRefs: string[],
+  sources: string[]
+): string | null {
+  const labels = [
+    ...new Set(evidenceRefs.map((ref) => publicCapObservationSource(ref)).filter(Boolean)),
+  ] as string[];
+  if (labels.length === 1) return labels[0]!;
+  if (labels.length > 1) return labels.join(", ");
+  const sourceLabels = [
+    ...new Set(sources.filter((s) => PUBLIC_CAPACITY_SOURCE_LABELS.has(s)).map((s) => s)),
+  ];
+  if (sourceLabels.length === 1) return sourceLabels[0]!;
+  if (sourceLabels.length > 1) return sourceLabels.join(", ");
+  return null;
+}
+
 /** Verified provider caps block routing; unknown re-check waits do not. */
 export function availabilityBlocksRouting(avail: ResolvedAvailability): boolean {
   if (avail.available) return false;
@@ -231,17 +266,8 @@ export function probeFromKnownCapacitySnapshots(
   );
   if (knownCritical.length === 0) return null;
   const evidenceRefs = [...new Set(knownCritical.map((w) => w.evidenceRef).filter(Boolean))] as string[];
-  const sources = [...new Set(knownCritical.map((w) => w.source).filter(Boolean))];
-  const observationSource =
-    evidenceRefs.length === 1
-      ? evidenceRefs[0]!
-      : evidenceRefs.length > 1
-        ? evidenceRefs.join(", ")
-        : sources.length === 1
-          ? sources[0]!
-          : sources.length > 1
-            ? sources.join(", ")
-            : null;
+  const sources = [...new Set(knownCritical.map((w) => w.source).filter(Boolean))] as string[];
+  const observationSource = publicCapObservationSourceFromSnapshots(evidenceRefs, sources);
   const fresh = knownCritical.map((w) => ({
     remainingPercent: w.remainingPercent,
     resetAt: w.resetAt,
