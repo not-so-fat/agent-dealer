@@ -752,9 +752,12 @@ export async function healthForAgent(
     ...github,
     ...agentSpecificIssues(agent, agentDeckOnline, mcpRegistration, deckAccessResult),
   ];
+  // capacity_recheck is informational — admission defers on runtime availability,
+  // not agent health; Start / Execute now must stay enabled while capacity re-probes.
+  const blocking = issues.filter((i) => i.code !== "capacity_recheck");
   return {
     ...agent,
-    healthy: issues.length === 0,
+    healthy: blocking.length === 0,
     issues,
   };
 }

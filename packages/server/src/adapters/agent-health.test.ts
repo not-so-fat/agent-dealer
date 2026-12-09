@@ -1042,6 +1042,7 @@ test("NOT-789: expired cap + unknown probe surfaces capacity_recheck, not usage_
     assert.equal(recheck!.providerMessage, null);
     assert.equal(recheck!.probeDiagnostic, "probe timed out");
     assert.ok(recheck!.capRetryUntil);
+    assert.equal(result.healthy, true, "capacity_recheck alone must not block Start / Execute now");
   } finally {
     setLiveProbeForTests(null);
     setAccountIdentityForTests(null);

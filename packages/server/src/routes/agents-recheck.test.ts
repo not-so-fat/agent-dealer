@@ -184,7 +184,11 @@ test("forced recheck with no stored cap records a live capped verdict", async ()
   setAccountIdentityForTests({ codex_local: "operator@example.com" });
   const agent = createAgent({ name: "codex-fresh", runtime: "codex_local", deckId: randomUUID() });
   const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
-  setLiveProbeForTests(probe("capped", { resetAt, providerMessage: "live cap found" }));
+  const observedAt = "2026-12-08T01:09:31.000Z";
+  const observationSource = "muse-serve:usage/read";
+  setLiveProbeForTests(
+    probe("capped", { resetAt, providerMessage: "live cap found", observedAt, observationSource })
+  );
   const app = await buildApp();
   const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
   assert.equal(res.statusCode, 200);
@@ -194,7 +198,10 @@ test("forced recheck with no stored cap records a live capped verdict", async ()
   assert.ok(issue);
   assert.equal(issue!.capAccount, "o***@example.com");
   assert.equal(issue!.providerMessage, "live cap found");
+  assert.equal(issue!.capObservedAt, observedAt);
+  assert.equal(issue!.capObservationSource, observationSource);
   assert.equal(readRuntimeCapRow("codex_local")?.accountId, "operator@example.com");
+  assert.equal(readRuntimeCapRow("codex_local")?.capObservationSource, observationSource);
 });
 
 test("forced recheck with no stored cap leaves a healthy row alone", async () => {

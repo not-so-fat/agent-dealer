@@ -496,9 +496,17 @@ describe("live-probe resolve", { concurrency: false }, () => {
     setAccountIdentityForTests({ codex_local: "operator@example.com" });
     let calls = 0;
     const resetAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const observedAt = "2026-12-08T01:09:31.000Z";
+    const observationSource = "muse-serve:usage/read";
     setLiveProbeForTests(() => {
       calls += 1;
-      return stubProbe({ status: "capped", resetAt, providerMessage: "fresh cap" })();
+      return stubProbe({
+        status: "capped",
+        resetAt,
+        providerMessage: "fresh cap",
+        observedAt,
+        observationSource,
+      })();
     });
     const resolved = await resolveRuntimeAvailability("codex_local", { force: true });
     assert.equal(calls, 1);
@@ -507,8 +515,13 @@ describe("live-probe resolve", { concurrency: false }, () => {
     assert.equal(resolved.probe?.status, "capped");
     assert.equal(resolved.until, resetAt);
     // The row persists the stable key; the surface shows the masked label.
-    assert.equal(readRuntimeCapRow("codex_local")?.accountId, "operator@example.com");
+    const row = readRuntimeCapRow("codex_local");
+    assert.equal(row?.accountId, "operator@example.com");
     assert.equal(resolved.accountId, "o***@example.com");
+    assert.equal(row?.observedAt, observedAt);
+    assert.equal(row?.capObservationSource, observationSource);
+    assert.equal(resolved.capObservationSource, observationSource);
+    assert.equal(resolved.observedAt, observedAt);
   });
 
   test("forced recheck with no stored cap reports available without writing", async () => {

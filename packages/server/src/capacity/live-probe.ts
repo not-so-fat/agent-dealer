@@ -791,15 +791,22 @@ async function resolveForcedFreshProbe(runtime: Runtime, nowMs: number): Promise
       limitType: null,
       accountId: currentAccountKey(runtime),
       providerMessage: result.providerMessage,
+      observedAt: result.observedAt,
+      capObservationSource: result.observationSource ?? null,
     });
     const updated = readRuntimeCapRow(runtime) ?? {
       unavailableUntil: until,
       reason,
       accountId: currentAccountKey(runtime),
-      observedAt: new Date(nowMs).toISOString(),
+      observedAt: result.observedAt,
       providerMessage: result.providerMessage,
+      capObservationSource: result.observationSource ?? null,
     };
-    return honoredFromRow(updated, { probed: true, probe: result });
+    return honoredFromRow(updated, {
+      probed: true,
+      probe: result,
+      capObservationSource: result.observationSource ?? null,
+    });
   }
 
   return {
