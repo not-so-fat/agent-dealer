@@ -31,6 +31,7 @@ import {
   listAllCapacitySnapshots,
   recordCapacitySnapshots,
 } from "../repository/runtime-capacity.js";
+import { displayAccountIdentity } from "./account-identity.js";
 import {
   normalizeAdapterWindow,
   normalizeUnavailableWindow,
@@ -77,6 +78,15 @@ export async function ingestAdapterResult(result: AdapterReadResult): Promise<vo
       criticalRole: w.criticalRole,
     }))
   );
+}
+
+/** Public API windows: masked account labels and no server-side evidence pointers. */
+function publicWindowSnapshot(w: CapacityWindowSnapshot): CapacityWindowSnapshot {
+  const { evidenceRef: _evidence, accountId, ...rest } = w;
+  return {
+    ...rest,
+    accountId: displayAccountIdentity(accountId ?? null),
+  };
 }
 
 /** Classify a stored window at read time (freshness/expiry/reset, not just flags). */
@@ -194,7 +204,7 @@ export function getRuntimeCapacitySnapshot(nowMs = Date.now()): RuntimeCapacityR
     .sort()
     .map((runtime): RuntimeCapacityEntry => {
       const raw = byRuntime.get(runtime) ?? [];
-      const windows = raw.map((w) => classifyWindow(w, nowMs).snapshot);
+      const windows = raw.map((w) => publicWindowSnapshot(classifyWindow(w, nowMs).snapshot));
       const knownCount = windows.filter((w) => w.unavailableReason === null).length;
       let unavailableReason: CapacityUnavailableReason | null = null;
       if (knownCount === 0) {

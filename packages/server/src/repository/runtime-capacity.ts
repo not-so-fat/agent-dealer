@@ -19,6 +19,7 @@ import type {
 } from "@agent-dealer/shared";
 import { CapacityUnavailableDetail } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
+import { currentAccountKey } from "../capacity/account-identity.js";
 
 interface CapacitySnapshotRow {
   runtime: string;
@@ -38,6 +39,7 @@ interface CapacitySnapshotRow {
   evidence_ref: string | null;
   critical_role: string | null;
   unavailable_detail: string | null;
+  account_id: string | null;
 }
 
 export interface RecordCapacityWindowInput {
@@ -59,6 +61,8 @@ export interface RecordCapacityWindowInput {
   criticalRole?: CapacityCriticalRole | null;
   /** NOT-366: acquisition-failure explanation + streak; null on success. */
   unavailableDetail?: CapacityUnavailableDetail | null;
+  /** NOT-789: stable account key; defaults to current login when omitted. */
+  accountId?: string | null;
 }
 
 /** Stored JSON → validated detail; anything malformed reads as absent. */
@@ -89,6 +93,8 @@ function rowToSnapshot(row: CapacitySnapshotRow): CapacityWindowSnapshot {
     unavailableReason: row.unavailable_reason as CapacityUnavailableReason | null,
     unavailableDetail: parseUnavailableDetail(row.unavailable_detail),
     criticalRole: row.critical_role as CapacityCriticalRole | null,
+    accountId: row.account_id ?? null,
+    evidenceRef: row.evidence_ref ?? null,
   };
 }
 
@@ -98,18 +104,19 @@ function rowToSnapshot(row: CapacitySnapshotRow): CapacityWindowSnapshot {
  * missing window in one observation must not delete a still-valid sibling.
  */
 export function recordCapacitySnapshots(runtime: Runtime, windows: RecordCapacityWindowInput[]): void {
+  const defaultAccountKey = currentAccountKey(runtime);
   const stmt = getDb().prepare(`
     INSERT INTO runtime_capacity_snapshots (
       runtime, window_key, provider_bucket, duration_minutes, display_label,
       used_value, used_unit, remaining_percent, reset_at, observed_at,
       fresh_until, expires_at, source, unavailable_reason, evidence_ref,
-      critical_role, unavailable_detail
+      critical_role, unavailable_detail, account_id
     )
     VALUES (
       @runtime, @window_key, @provider_bucket, @duration_minutes, @display_label,
       @used_value, @used_unit, @remaining_percent, @reset_at, @observed_at,
       @fresh_until, @expires_at, @source, @unavailable_reason, @evidence_ref,
-      @critical_role, @unavailable_detail
+      @critical_role, @unavailable_detail, @account_id
     )
     ON CONFLICT(runtime, window_key) DO UPDATE SET
       provider_bucket = excluded.provider_bucket,
@@ -126,7 +133,8 @@ export function recordCapacitySnapshots(runtime: Runtime, windows: RecordCapacit
       unavailable_reason = excluded.unavailable_reason,
       evidence_ref = excluded.evidence_ref,
       critical_role = excluded.critical_role,
-      unavailable_detail = excluded.unavailable_detail
+      unavailable_detail = excluded.unavailable_detail,
+      account_id = excluded.account_id
   `);
   const run = getDb().transaction((rows: RecordCapacityWindowInput[]) => {
     for (const w of rows) {
@@ -148,6 +156,7 @@ export function recordCapacitySnapshots(runtime: Runtime, windows: RecordCapacit
         evidence_ref: w.evidenceRef ?? null,
         critical_role: w.criticalRole ?? null,
         unavailable_detail: w.unavailableDetail ? JSON.stringify(w.unavailableDetail) : null,
+        account_id: w.accountId !== undefined ? w.accountId : defaultAccountKey,
       });
     }
   });

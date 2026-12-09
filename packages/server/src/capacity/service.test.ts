@@ -520,3 +520,35 @@ test("NOT-440: Claude structured rate_limit_event persists limit type and maps t
   assert.equal(claude.activeCap!.unavailableUntil, NOT440_WEEKLY_RESET);
   clearAllRuntimeAvailability();
 });
+
+test("GET model masks stable account keys and drops evidenceRef", async () => {
+  clearAllCapacitySnapshots();
+  const now = Date.now();
+  const { recordCapacitySnapshots } = await import("../repository/runtime-capacity.js");
+  recordCapacitySnapshots("muse_code", [
+    {
+      windowKey: "rolling_all_models",
+      providerBucket: "all_models",
+      displayLabel: "5H",
+      remainingPercent: 80,
+      observedAt: new Date(now).toISOString(),
+      freshUntil: new Date(now + 3600_000).toISOString(),
+      source: "supported_protocol",
+      evidenceRef: "muse-serve:usage/read",
+      criticalRole: "five_hour",
+      accountId: "operator@example.com",
+    },
+  ]);
+  createAgent({
+    name: "mask-muse",
+    runtime: "muse_code",
+    deckId: "44444444-4444-4444-8444-444444444444",
+  });
+  const snap = getRuntimeCapacitySnapshot(now);
+  const muse = snap.runtimes.find((r) => r.runtime === "muse_code")!;
+  assert.equal(muse.windows[0].accountId, "o***@example.com");
+  assert.equal(muse.windows[0].evidenceRef, undefined);
+  const raw = JSON.stringify(snap);
+  assert.ok(!raw.includes("operator@example.com"));
+  assert.ok(!raw.includes("muse-serve"));
+});

@@ -27,7 +27,7 @@ import {
   type AgentDeckMcpRegistration,
   type DeckAccessResult,
 } from "./agent-deck.js";
-import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { isCapacityRecheckReason, resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import {
   museCapabilityCheckInFlight,
   museCapabilityIssues,
@@ -49,17 +49,64 @@ const RUNTIME_LABEL: Record<Runtime, string> = {
  * the stored row. The issue carries the cap account (or unknown),
  * observedAt, and provider message for the Agents surface + re-check button.
  */
+function capDisplayTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+  } catch {
+    return "UTC";
+  }
+}
+
 async function capHealthIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
   const avail = await resolveRuntimeAvailability(runtime);
   if (avail.available) return [];
-  const until = new Date(avail.until!).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const tz = capDisplayTimezone();
+  const timeOpts: Intl.DateTimeFormatOptions = {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZoneName: "short",
+  };
+  const holdKind =
+    avail.holdKind ??
+    (avail.reason && isCapacityRecheckReason(avail.reason) ? "capacity_recheck" : "verified_cap");
+  const retryUntil = avail.until!;
+  const retryLabel = new Date(retryUntil).toLocaleTimeString([], timeOpts);
+
+  const sharedMeta = {
+    capAccount: avail.accountId,
+    capObservedAt: avail.observedAt,
+    capProviderResetAt: avail.providerResetAt ?? null,
+    capRetryUntil: retryUntil,
+    capObservationSource: avail.capObservationSource ?? null,
+    capDisplayTimezone: tz,
+    probeDiagnostic: avail.probeDiagnostic ?? null,
+  };
+
+  if (holdKind === "capacity_recheck") {
+    return [
+      {
+        code: "capacity_recheck",
+        message: `${RUNTIME_LABEL[runtime]} capacity check pending until ${retryLabel}`,
+        providerMessage: avail.providerMessage,
+        ...sharedMeta,
+      },
+    ];
+  }
+
+  const providerResetLabel =
+    avail.providerResetAt && Date.parse(avail.providerResetAt) > Date.now()
+      ? new Date(avail.providerResetAt).toLocaleTimeString([], timeOpts)
+      : null;
+  const untilLabel =
+    providerResetLabel && avail.providerResetAt !== retryUntil
+      ? `resets ${providerResetLabel} (recheck ${retryLabel})`
+      : `until ${retryLabel}`;
   return [
     {
       code: "usage_capped",
-      message: `${RUNTIME_LABEL[runtime]} capped until ${until}`,
-      capAccount: avail.accountId,
-      capObservedAt: avail.observedAt,
+      message: `${RUNTIME_LABEL[runtime]} capped ${untilLabel}`,
       providerMessage: avail.providerMessage,
+      ...sharedMeta,
     },
   ];
 }
@@ -611,7 +658,7 @@ async function runtimeIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
   }
   const museSettles = museCapabilitySettleCount();
   const issues = await runtimeIssuesUncached(runtime);
-  const nonCap = issues.filter((i) => i.code !== "usage_capped");
+  const nonCap = issues.filter((i) => i.code !== "usage_capped" && i.code !== "capacity_recheck");
   // NOT-277: a capability check that settled during this read already superseded what it returned.
   if (runtime === "muse_code" && museCapabilitySettleCount() !== museSettles) {
     return runtimeIssues(runtime);
@@ -705,9 +752,12 @@ export async function healthForAgent(
     ...github,
     ...agentSpecificIssues(agent, agentDeckOnline, mcpRegistration, deckAccessResult),
   ];
+  // capacity_recheck is informational — admission defers on runtime availability,
+  // not agent health; Start / Execute now must stay enabled while capacity re-probes.
+  const blocking = issues.filter((i) => i.code !== "capacity_recheck");
   return {
     ...agent,
-    healthy: issues.length === 0,
+    healthy: blocking.length === 0,
     issues,
   };
 }

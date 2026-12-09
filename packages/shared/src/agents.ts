@@ -41,6 +41,11 @@ export const AgentHealthIssue = z.object({
      */
     "cursor_keychain",
     "usage_capped",
+    /**
+     * Live capacity could not be verified yet (probe unknown past an expired wait).
+     * Distinct from `usage_capped` — no verified provider quota exhaustion (NOT-789).
+     */
+    "capacity_recheck",
     "deck_offline",
     "deck_unauthorized",
     /** @deprecated NOT-149 — no longer emitted; workspace is not an Agent concept. */
@@ -71,6 +76,16 @@ export const AgentHealthIssue = z.object({
   capObservedAt: z.string().optional(),
   /** NOT-733 round 4: allowlisted cap category (+ reset); never raw provider text. */
   providerMessage: z.string().nullable().optional(),
+  /** Provider-reported reset when the stored cap carried one (ISO-8601). */
+  capProviderResetAt: z.string().nullable().optional(),
+  /** Dealer retry deadline while re-checking after an unknown probe (ISO-8601). */
+  capRetryUntil: z.string().optional(),
+  /** Sanitized capacity observation source (e.g. muse-serve:usage/read). */
+  capObservationSource: z.string().nullable().optional(),
+  /** IANA timezone name used when formatting retry/reset times in the UI. */
+  capDisplayTimezone: z.string().optional(),
+  /** Latest live-probe diagnostic; separate from allowlisted provider messages. */
+  probeDiagnostic: z.string().nullable().optional(),
 });
 export type AgentHealthIssue = z.infer<typeof AgentHealthIssue>;
 

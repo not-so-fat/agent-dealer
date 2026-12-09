@@ -287,6 +287,28 @@ test("ready issue keeps its action controls", () => {
   assert.match(html, /Add to queue/);
 });
 
+test("NOT-789: capacity_recheck on a healthy developer does not block Run next or Execute now", () => {
+  const museDev = agentFixture({
+    runtime: "muse_code",
+    name: "Muse Dev",
+    healthy: true,
+    issues: [
+      {
+        code: "capacity_recheck",
+        message: "Muse Code capacity check pending until 5:40 PM",
+        capRetryUntil: "2026-12-08T17:40:27.922Z",
+      },
+    ],
+  });
+  const html = renderBody(
+    detailFixture({ issue: configuredIssue({ status: "ready" }) }),
+    [museDev, REV],
+  );
+  assert.doesNotMatch(html, /Fix before Start/);
+  assert.doesNotMatch(html, /disabled=""[^>]*>[\s\S]*Run next/);
+  assert.doesNotMatch(html, /disabled=""[^>]*>[\s\S]*Execute now/);
+});
+
 test("unready issue keeps its edit control", () => {
   const html = renderBody(
     detailFixture({

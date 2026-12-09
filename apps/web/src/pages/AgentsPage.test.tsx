@@ -125,6 +125,9 @@ test("every row carries its own re-check button", () => {
 test("unknown re-check note depends on whether the refreshed row still has a cap", () => {
   assert.equal(recheckNoteFor("available", false), "Capacity available — cap cleared.");
   assert.equal(recheckNoteFor("capped", true), "Still capped — updated from the provider.");
-  assert.equal(recheckNoteFor("unknown", true), "Capacity unknown — kept the stored wait.");
+  assert.equal(
+    recheckNoteFor("unknown", true),
+    "Capacity unknown — scheduled another bounded re-check."
+  );
   assert.equal(recheckNoteFor("unknown", false), "Capacity unknown — no stored wait.");
 });

@@ -35,6 +35,7 @@
 
 import type { Runtime } from "@agent-dealer/shared";
 import {
+  isWindowKnown,
   remainingPercentFromFraction,
   remainingPercentFromUsedPercent,
 } from "@agent-dealer/shared";
@@ -43,6 +44,7 @@ import {
   readRuntimeCapRow,
   recordRuntimeAvailability,
   runtimeCapVersion,
+  type ActiveRuntimeCap,
 } from "../repository/runtime-availability.js";
 import { listCapacitySnapshots } from "../repository/runtime-capacity.js";
 import {
@@ -70,6 +72,7 @@ import { getMuseCapacityHost } from "./muse-host.js";
 export type LiveProbeStatus = "available" | "capped" | "unknown";
 
 export interface LiveProbeResult {
+  fromStoredSnapshots?: boolean;
   status: LiveProbeStatus;
   /** Masked display label the probe ran under (null = unknown). */
   accountId: string | null;
@@ -78,7 +81,11 @@ export interface LiveProbeResult {
   /** Operator-safe provider message (static text, never raw errors). */
   providerMessage: string | null;
   observedAt: string;
+  /** Stored acquisition reference when the verdict came from normalized snapshots. */
+  observationSource?: string | null;
 }
+
+export type CapHoldKind = "verified_cap" | "capacity_recheck";
 
 export interface ResolvedAvailability {
   available: boolean;
@@ -94,6 +101,14 @@ export interface ResolvedAvailability {
   probed: boolean;
   /** The fresh (or cached) probe behind the verdict, when one exists. */
   probe: LiveProbeResult | null;
+  /** How the hold should be surfaced when !available. */
+  holdKind?: CapHoldKind;
+  /** Provider reset from the stored row, when one exists. */
+  providerResetAt?: string | null;
+  /** Source of the capacity observation that cleared or updated the hold. */
+  capObservationSource?: string | null;
+  /** Latest unknown-probe diagnostic (never substituted for provider messages). */
+  probeDiagnostic?: string | null;
 }
 
 const num = (name: string, dflt: number): number => {
@@ -151,6 +166,152 @@ function liveProbeSkippedForTests(): boolean {
 // ---------------------------------------------------------------------------
 // Per-runtime probers (fresh authoritative reads, or unknown)
 // ---------------------------------------------------------------------------
+
+const PAIR_SNAPSHOT_RUNTIMES = new Set<Runtime>(["claude_code", "codex_local", "muse_code"]);
+
+/** NOT-789: Dealer re-check rows use this reason — not verified provider quota exhaustion. */
+export function isCapacityRecheckReason(reason: string): boolean {
+  return reason.includes("capacity unknown — re-checking shortly");
+}
+
+/** Provider quota evidence preserved on the row (independent of transient re-check reason). */
+export function rowHasPreservedProviderEvidence(
+  row: Pick<ActiveRuntimeCap, "reason" | "providerResetAt" | "providerMessage">
+): boolean {
+  if (row.providerResetAt !== null || row.providerMessage !== null) return true;
+  return row.reason.includes("usage capped") && !isCapacityRecheckReason(row.reason);
+}
+
+/** True when the row reflects a verified provider cap, not an unknown re-check wait. */
+export function rowHasVerifiedProviderCap(row: Pick<ActiveRuntimeCap, "reason" | "providerResetAt" | "providerMessage">): boolean {
+  if (isCapacityRecheckReason(row.reason)) return false;
+  return (
+    row.providerResetAt !== null ||
+    row.providerMessage !== null ||
+    row.reason.includes("usage capped")
+  );
+}
+
+function snapshotBelongsToCurrentAccount(
+  snapshotAccountId: string | null | undefined,
+  runtime: Runtime
+): boolean {
+  if (!snapshotAccountId) return false;
+  return compareStoredAccount(snapshotAccountId, runtime) === "same";
+}
+
+function holdKindForRow(row: Pick<ActiveRuntimeCap, "reason">): CapHoldKind {
+  return isCapacityRecheckReason(row.reason) ? "capacity_recheck" : "verified_cap";
+}
+
+/**
+ * Allowlisted public observation labels (`provider:channel`); rejects server-side
+ * pointers (log paths, opaque probe ids) before they reach the Agents API.
+ */
+const PUBLIC_OBSERVATION_SOURCE_RE = /^[a-z][a-z0-9-]*:[a-z0-9][a-z0-9_/]*$/;
+
+const PUBLIC_CAPACITY_SOURCE_LABELS = new Set([
+  "supported_protocol",
+  "observed_event",
+  "experimental_api",
+]);
+
+/** Map one stored acquisition reference to a public observation source label. */
+export function publicCapObservationSource(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string" || raw === "") return null;
+  return PUBLIC_OBSERVATION_SOURCE_RE.test(raw) ? raw : null;
+}
+
+/** Sanitize a stored observation source before it leaves resolve/Agents (NOT-789 egress). */
+export function egressCapObservationSource(raw: string | null | undefined): string | null {
+  const fromRef = publicCapObservationSource(raw);
+  if (fromRef) return fromRef;
+  if (typeof raw === "string" && PUBLIC_CAPACITY_SOURCE_LABELS.has(raw)) return raw;
+  return null;
+}
+
+function rowHasVerifiedProviderQuotaEvidence(
+  row: Pick<ActiveRuntimeCap, "providerResetAt" | "providerMessage">
+): boolean {
+  return row.providerResetAt !== null || row.providerMessage !== null;
+}
+
+/** Fallback snapshot pairs must not overturn a newer verified provider cap (NOT-789). */
+function fallbackSnapshotsApplyToRow(
+  row: ActiveRuntimeCap,
+  snapshot: LiveProbeResult
+): boolean {
+  if (isCapacityRecheckReason(row.reason) && !rowHasPreservedProviderEvidence(row)) {
+    return true;
+  }
+  if (!rowHasVerifiedProviderQuotaEvidence(row)) {
+    return true;
+  }
+  const snapMs = Date.parse(snapshot.observedAt);
+  const capMs = Date.parse(row.observedAt);
+  if (!Number.isFinite(snapMs) || !Number.isFinite(capMs)) return false;
+  return snapMs > capMs;
+}
+
+function publicCapObservationSourceFromSnapshots(
+  evidenceRefs: string[],
+  sources: string[]
+): string | null {
+  const labels = [
+    ...new Set(evidenceRefs.map((ref) => publicCapObservationSource(ref)).filter(Boolean)),
+  ] as string[];
+  if (labels.length === 1) return labels[0]!;
+  if (labels.length > 1) return labels.join(", ");
+  const sourceLabels = [
+    ...new Set(sources.filter((s) => PUBLIC_CAPACITY_SOURCE_LABELS.has(s)).map((s) => s)),
+  ];
+  if (sourceLabels.length === 1) return sourceLabels[0]!;
+  if (sourceLabels.length > 1) return sourceLabels.join(", ");
+  return null;
+}
+
+/** Verified provider caps block routing; unknown re-check waits do not. */
+export function availabilityBlocksRouting(avail: ResolvedAvailability): boolean {
+  if (avail.available) return false;
+  const holdKind =
+    avail.holdKind ??
+    (avail.reason && isCapacityRecheckReason(avail.reason) ? "capacity_recheck" : "verified_cap");
+  return holdKind === "verified_cap";
+}
+
+/**
+ * NOT-789: fresh provider-backed 5H/1W pair from normalized snapshots (e.g. Muse
+ * fallback host) when the free gate probe could not observe usage on this host.
+ */
+export function probeFromKnownCapacitySnapshots(
+  runtime: Runtime,
+  nowMs: number
+): { result: LiveProbeResult; observationSource: string | null } | null {
+  if (!PAIR_SNAPSHOT_RUNTIMES.has(runtime)) return null;
+  const accountId = currentAccountIdentity(runtime);
+  const rows = listCapacitySnapshots(runtime);
+  const knownCritical = rows.filter(
+    (w) =>
+      (w.criticalRole === "five_hour" || w.criticalRole === "weekly") &&
+      isWindowKnown(w, nowMs) &&
+      snapshotBelongsToCurrentAccount(w.accountId, runtime)
+  );
+  if (knownCritical.length === 0) return null;
+  const evidenceRefs = [...new Set(knownCritical.map((w) => w.evidenceRef).filter(Boolean))] as string[];
+  const sources = [...new Set(knownCritical.map((w) => w.source).filter(Boolean))] as string[];
+  const observationSource = publicCapObservationSourceFromSnapshots(evidenceRefs, sources);
+  const fresh = knownCritical.map((w) => ({
+    remainingPercent: w.remainingPercent,
+    resetAt: w.resetAt,
+    criticalRole: w.criticalRole,
+    observedAt: w.observedAt,
+  }));
+  const pairRuntime: "claude_code" | "muse_code" | "codex_local" =
+    runtime === "muse_code" ? "muse_code" : runtime === "codex_local" ? "codex_local" : "claude_code";
+  const result = mapFreshPairToProbe(pairRuntime, fresh, accountId, nowMs, "stored capacity pair incomplete or stale");
+  if (result.status === "unknown") return null;
+  return { result, observationSource };
+}
 
 function unknownResult(accountId: string | null, providerMessage: string, nowMs: number): LiveProbeResult {
   return {
@@ -281,15 +442,32 @@ function freshCriticalSnapshots(
  * caps; a complete fresh pair with headroom is available; anything else
  * (partial, stale, unscaled) is unknown.
  */
+const PAIR_RUNTIME_LABEL: Record<"claude_code" | "muse_code" | "codex_local", string> = {
+  claude_code: "claude",
+  muse_code: "muse",
+  codex_local: "codex",
+};
+
 export function mapFreshPairToProbe(
-  runtime: "claude_code" | "muse_code",
-  fresh: Array<{ remainingPercent: number | null; resetAt: string | null; criticalRole: string | null }>,
+  runtime: "claude_code" | "muse_code" | "codex_local",
+  fresh: Array<{
+    remainingPercent: number | null;
+    resetAt: string | null;
+    criticalRole: string | null;
+    observedAt?: string | null;
+  }>,
   accountId: string | null,
   nowMs: number,
   unknownMessage: string
 ): LiveProbeResult {
-  const observedAt = new Date(nowMs).toISOString();
   const critical = fresh.filter((w) => w.criticalRole === "five_hour" || w.criticalRole === "weekly");
+  const observedMs = critical
+    .map((w) => (w.observedAt ? Date.parse(w.observedAt) : Number.NaN))
+    .filter((ms) => Number.isFinite(ms));
+  const observedAt =
+    observedMs.length > 0
+      ? new Date(Math.min(...observedMs)).toISOString()
+      : new Date(nowMs).toISOString();
   const exhausted = critical.find((w) => w.remainingPercent !== null && w.remainingPercent <= 0);
   if (exhausted) {
     return {
@@ -297,7 +475,7 @@ export function mapFreshPairToProbe(
       accountId,
       resetAt: exhausted.resetAt,
       providerMessage:
-        `${runtime === "claude_code" ? "claude" : "muse"} ${exhausted.criticalRole === "weekly" ? "weekly" : "5-hour"} window exhausted` +
+        `${PAIR_RUNTIME_LABEL[runtime]} ${exhausted.criticalRole === "weekly" ? "weekly" : "5-hour"} window exhausted` +
         (exhausted.resetAt ? ` — resets ${exhausted.resetAt}` : ""),
       observedAt,
     };
@@ -475,7 +653,16 @@ export async function probeMuseLiveCapacity(opts: { nowMs?: number } = {}): Prom
   } catch {
     return unknownResult(accountId, "muse capacity read failed", nowMs);
   }
-  return mapMuseReadToProbe(outcome, accountId, nowMs);
+  const fromRead = mapMuseReadToProbe(outcome, accountId, nowMs);
+  if (fromRead.status !== "unknown") {
+    return {
+      ...fromRead,
+      observationSource: outcome.status === "observed" ? "muse-serve:usage/read" : fromRead.observationSource,
+    };
+  }
+  const fromSnapshots = probeFromKnownCapacitySnapshots("muse_code", nowMs);
+  if (!fromSnapshots) return fromRead;
+  return { ...fromSnapshots.result, observationSource: fromSnapshots.observationSource, fromStoredSnapshots: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -573,9 +760,20 @@ export interface ResolveOptions {
 }
 
 function honoredFromRow(
-  row: { unavailableUntil: string; reason: string; accountId: string | null; observedAt: string; providerMessage: string | null },
-  extra: Pick<ResolvedAvailability, "probed" | "probe">
+  row: {
+    unavailableUntil: string;
+    reason: string;
+    accountId: string | null;
+    observedAt: string;
+    providerMessage: string | null;
+    providerResetAt?: string | null;
+    capObservationSource?: string | null;
+  },
+  extra: Pick<ResolvedAvailability, "probed" | "probe" | "probeDiagnostic" | "capObservationSource">
 ): ResolvedAvailability {
+  const capObservationSource = egressCapObservationSource(
+    extra.capObservationSource ?? row.capObservationSource ?? null
+  );
   return {
     available: false,
     until: row.unavailableUntil,
@@ -584,7 +782,10 @@ function honoredFromRow(
     accountId: displayAccountIdentity(row.accountId),
     observedAt: row.observedAt,
     providerMessage: row.providerMessage,
+    holdKind: holdKindForRow(row),
+    providerResetAt: row.providerResetAt ?? null,
     ...extra,
+    capObservationSource,
   };
 }
 
@@ -599,7 +800,7 @@ function honoredFromRow(
 async function resolveForcedFreshProbe(runtime: Runtime, nowMs: number): Promise<ResolvedAvailability> {
   const keyBefore = currentAccountKey(runtime);
   const versionBefore = runtimeCapVersion(runtime);
-  const result = await probeRuntimeCapacity(runtime);
+  let result = await probeRuntimeCapacity(runtime);
 
   // Fence: an observation that landed mid-probe wins over the fresh verdict.
   if (runtimeCapVersion(runtime) !== versionBefore) {
@@ -650,15 +851,22 @@ async function resolveForcedFreshProbe(runtime: Runtime, nowMs: number): Promise
       limitType: null,
       accountId: currentAccountKey(runtime),
       providerMessage: result.providerMessage,
+      observedAt: result.observedAt,
+      capObservationSource: result.observationSource ?? null,
     });
     const updated = readRuntimeCapRow(runtime) ?? {
       unavailableUntil: until,
       reason,
       accountId: currentAccountKey(runtime),
-      observedAt: new Date(nowMs).toISOString(),
+      observedAt: result.observedAt,
       providerMessage: result.providerMessage,
+      capObservationSource: result.observationSource ?? null,
     };
-    return honoredFromRow(updated, { probed: true, probe: result });
+    return honoredFromRow(updated, {
+      probed: true,
+      probe: result,
+      capObservationSource: result.observationSource ?? null,
+    });
   }
 
   return {
@@ -737,7 +945,7 @@ export async function resolveRuntimeAvailability(
 
   const keyBefore = currentAccountKey(runtime);
   const versionBefore = runtimeCapVersion(runtime);
-  const result = await probeRuntimeCapacity(runtime);
+  let result = await probeRuntimeCapacity(runtime);
 
   // Fence: a newer cap observation (or a clear) that landed mid-probe
   // discards the stale verdict instead of applying it.
@@ -781,6 +989,10 @@ export async function resolveRuntimeAvailability(
     };
   }
 
+  if (result.fromStoredSnapshots && !fallbackSnapshotsApplyToRow(freshRow, result)) {
+    result = unknownResult(result.accountId, "stored capacity predates the verified provider cap", nowMs);
+  }
+
   if (result.status === "available") {
     clearRuntimeAvailability(runtime);
     s.unknownAfterExpiry = 0;
@@ -791,6 +1003,7 @@ export async function resolveRuntimeAvailability(
       providerMessage: null,
       probed: true,
       probe: result,
+      capObservationSource: result.observationSource ?? null,
     };
   }
 
@@ -812,6 +1025,8 @@ export async function resolveRuntimeAvailability(
       limitType: row.limitType,
       accountId: currentAccountKey(runtime),
       providerMessage: result.providerMessage,
+      observedAt: result.observedAt,
+      capObservationSource: result.observationSource ?? null,
     });
     const updated = readRuntimeCapRow(runtime) ?? {
       unavailableUntil: until,
@@ -820,34 +1035,101 @@ export async function resolveRuntimeAvailability(
       observedAt: new Date(nowMs).toISOString(),
       providerMessage: result.providerMessage,
     };
-    return honoredFromRow(updated, { probed: true, probe: result });
+    return honoredFromRow(updated, {
+      probed: true,
+      probe: result,
+      capObservationSource: result.observationSource ?? null,
+    });
   }
 
-  // Unknown: a still-valid stored cap stays honored; past the reset the wait
-  // re-defers on a bounded backoff instead of treating the timeout as
-  // capacity. Unknown never admits — only a verified available verdict (or a
-  // real account switch) clears a stored wait.
-  if (!expired) {
-    return honoredFromRow(row, { probed: true, probe: result });
+  // Unknown live probe — fresh stored snapshots can still clear or refresh the hold.
+  const probeDiagnostic = result.providerMessage;
+  const fromSnapshots = probeFromKnownCapacitySnapshots(runtime, nowMs);
+  if (fromSnapshots?.result.status === "available" && fallbackSnapshotsApplyToRow(row, fromSnapshots.result)) {
+    clearRuntimeAvailability(runtime);
+    s.unknownAfterExpiry = 0;
+    return {
+      available: true,
+      accountId: fromSnapshots.result.accountId ?? currentAccountIdentity(runtime),
+      observedAt: fromSnapshots.result.observedAt,
+      providerMessage: null,
+      probed: true,
+      probe: result,
+      capObservationSource: fromSnapshots.observationSource,
+      probeDiagnostic,
+    };
   }
+  if (fromSnapshots?.result.status === "capped" && fallbackSnapshotsApplyToRow(row, fromSnapshots.result)) {
+    s.unknownAfterExpiry = 0;
+    const snap = fromSnapshots.result;
+    const resetMs = snap.resetAt ? Date.parse(snap.resetAt) : Number.NaN;
+    const until =
+      Number.isFinite(resetMs) && resetMs > nowMs
+        ? snap.resetAt!
+        : new Date(nowMs + probeCappedFallbackMs()).toISOString();
+    const reason = `${runtime} usage capped — ${snap.providerMessage ?? "stored capacity reports no remaining headroom"}`;
+    recordRuntimeAvailability({
+      runtime,
+      unavailableUntil: until,
+      reason,
+      providerResetAt: Number.isFinite(resetMs) && resetMs > nowMs ? snap.resetAt : row.providerResetAt,
+      limitType: row.limitType,
+      accountId: currentAccountKey(runtime),
+      providerMessage: snap.providerMessage,
+      observedAt: snap.observedAt,
+      capObservationSource: fromSnapshots.observationSource,
+    });
+    const updated = readRuntimeCapRow(runtime)!;
+    return honoredFromRow(updated, {
+      probed: true,
+      probe: result,
+      probeDiagnostic,
+      capObservationSource: fromSnapshots.observationSource,
+    });
+  }
+
+  // Still-valid verified cap: honor until provider reset or a verified clear.
+  if (!expired && rowHasVerifiedProviderCap(row)) {
+    return honoredFromRow(row, { probed: true, probe: result, probeDiagnostic });
+  }
+
+  // Provider reset elapsed — unknown must not re-label quota exhaustion (NOT-789).
+  if (rowHasPreservedProviderEvidence(row) && row.providerResetAt) {
+    const resetMs = Date.parse(row.providerResetAt);
+    if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+      clearRuntimeAvailability(runtime);
+      s.unknownAfterExpiry = 0;
+      return {
+        available: true,
+        accountId: currentAccountIdentity(runtime),
+        observedAt: row.observedAt,
+        providerMessage: probeDiagnostic,
+        probed: true,
+        probe: result,
+        probeDiagnostic,
+      };
+    }
+  }
+
+  if (!expired) {
+    return honoredFromRow(row, { probed: true, probe: result, probeDiagnostic });
+  }
+
+  // Expired wait + sustained unknown: bounded re-check without wiping verified evidence.
   s.unknownAfterExpiry += 1;
   const until = new Date(nowMs + unknownRecheckDelayMs(s.unknownAfterExpiry)).toISOString();
   const reason = `${runtime} capacity unknown — re-checking shortly`;
+  const preserveProvenance = rowHasPreservedProviderEvidence(row);
   recordRuntimeAvailability({
     runtime,
     unavailableUntil: until,
     reason,
-    providerResetAt: null,
-    limitType: null,
-    accountId: currentAccountKey(runtime),
-    providerMessage: result.providerMessage,
+    providerResetAt: preserveProvenance ? row.providerResetAt : null,
+    limitType: preserveProvenance ? row.limitType : null,
+    accountId: row.accountId ?? currentAccountKey(runtime),
+    providerMessage: preserveProvenance ? row.providerMessage : null,
+    observedAt: preserveProvenance ? row.observedAt : undefined,
   });
-  const updated = readRuntimeCapRow(runtime) ?? {
-    unavailableUntil: until,
-    reason,
-    accountId: currentAccountKey(runtime),
-    observedAt: new Date(nowMs).toISOString(),
-    providerMessage: result.providerMessage,
-  };
-  return honoredFromRow(updated, { probed: true, probe: result });
+  const updated = readRuntimeCapRow(runtime)!;
+  return honoredFromRow(updated, { probed: true, probe: result, probeDiagnostic });
 }

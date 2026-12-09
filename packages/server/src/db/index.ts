@@ -484,6 +484,9 @@ export function migrate(): void {
   if (!capacityCols.some((c) => c.name === "unavailable_detail")) {
     db.exec("ALTER TABLE runtime_capacity_snapshots ADD COLUMN unavailable_detail TEXT");
   }
+  if (!capacityCols.some((c) => c.name === "account_id")) {
+    db.exec("ALTER TABLE runtime_capacity_snapshots ADD COLUMN account_id TEXT");
+  }
 
   // NOT-249: normalized Cursor-team billing snapshot for databases created
   // before schema.sql declared the table (same upgrade-path pattern as

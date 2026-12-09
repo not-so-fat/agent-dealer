@@ -37,7 +37,7 @@ import {
   setQueueWaitReason,
   type QueueEntryView,
 } from "../repository/queue-entries.js";
-import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { availabilityBlocksRouting, resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import { getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import { listWorkItemsForIssue, type WorkItem } from "../repository/work-items.js";
 import {
@@ -203,7 +203,9 @@ async function defaultAgentHealth(
   }
   const health = await healthForAgent(agent, deckOnline);
   // usage_capped is owned by runtimeAvailable — keep agentsHealthy for CLI/workspace/deck.
-  const nonCap = health.issues.filter((i) => i.code !== "usage_capped");
+  const nonCap = health.issues.filter(
+    (i) => i.code !== "usage_capped" && i.code !== "capacity_recheck"
+  );
   if (nonCap.length > 0) {
     return {
       ok: false,
@@ -281,7 +283,7 @@ async function runtimeAvailableRule(issue: Issue): Promise<EligibilityResult> {
   const agent = getAgent(agentId);
   if (!agent) return { ok: true };
   const avail = await resolveRuntimeAvailability(agent.runtime);
-  if (!avail.available) {
+  if (availabilityBlocksRouting(avail)) {
     return {
       ok: false,
       reason: `runtime capped: ${agent.runtime} until ${avail.until} (${avail.reason})`,

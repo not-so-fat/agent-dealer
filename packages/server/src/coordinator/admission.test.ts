@@ -20,6 +20,9 @@ const { getActiveWorkflowInstance } = await import("../repository/workflow-event
 const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
   "../repository/runtime-availability.js"
 );
+const { recordCapacitySnapshots, clearAllCapacitySnapshots } = await import(
+  "../repository/runtime-capacity.js"
+);
 const {
   enqueueIssue,
   enqueueIssueWithOutcome,
@@ -52,9 +55,13 @@ const {
 const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
   "./dependencies.js"
 );
-const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
-  "../capacity/live-probe.js"
-);
+const {
+  setLiveProbeForTests,
+  resetLiveProbeStateForTests,
+  mapFreshPairToProbe,
+  availabilityBlocksRouting,
+  resolveRuntimeAvailability,
+} = await import("../capacity/live-probe.js");
 const { setAccountIdentityForTests } = await import("../capacity/account-identity.js");
 
 /** NOT-733: stored caps are re-checked live — default to unknown (honor the row). */
@@ -89,6 +96,7 @@ beforeEach(() => {
   // NOT-215: the persisted concurrency setting must not leak between tests.
   getDb().prepare("DELETE FROM intake_settings WHERE key = 'admission.maxActiveIssues'").run();
   clearAllRuntimeAvailability();
+  clearAllCapacitySnapshots();
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
@@ -1537,6 +1545,167 @@ test("NOT-733: stored cap + capped probe parks with the fresh reset", async () =
     assert.equal(await admitNext(), null);
     assert.equal(getIssue(issue.id)!.status, "ready");
     assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
+test("NOT-789: expired cap + unknown recheck admits without a verified provider cap block", async () => {
+  setAccountIdentityForTests({ codex_local: "o***@example.com" });
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: "timed out",
+    observedAt: new Date().toISOString(),
+  }));
+  try {
+    const issue = readyIssue("recheck-unknown-admit", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "codex_local",
+      unavailableUntil: new Date(Date.now() - 60_000).toISOString(),
+      reason: "codex_local usage capped — stale",
+      accountId: "o***@example.com",
+    });
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, issue.id);
+    assert.equal(getIssue(issue.id)!.status, "developing");
+  } finally {
+    setAccountIdentityForTests(null);
+  }
+});
+
+test("NOT-789: parsed muse weekly exhaustion renews a verified cap and defers admission", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { parseMuseRun } = await import("../runners/muse-code-jsonl.js");
+  const { recordMuseUsageCap } = await import("../runners/usage-cap.js");
+  const fixtureDir = join(dirname(fileURLToPath(import.meta.url)), "../runners/fixtures/muse-code");
+  const manifest = JSON.parse(readFileSync(join(fixtureDir, "manifest.json"), "utf8")) as {
+    probes: Array<{ fixture: string; stderr?: string; exit_code: string }>;
+  };
+  const cold429 = manifest.probes.find((p) => p.fixture === "10-rate-limit-429-mock-cold.jsonl");
+  assert.ok(cold429);
+  const now = Date.now();
+  const weeklyReset = new Date(now + 7 * 24 * 3600_000).toISOString();
+  const parsed = parseMuseRun({
+    stdout: "",
+    stderr: `${cold429.stderr} weekly quota exhausted. Usage resets at ${weeklyReset}`,
+    exitCode: Number(cold429.exit_code),
+    expectedModel: "muse-spark-1.3-contributor",
+  });
+  assert.equal(parsed.failure?.kind, "usage_cap");
+  setAccountIdentityForTests({ muse_code: "o***@example.com" });
+  const cap = recordMuseUsageCap(parsed.failure, now, { observedAccountKey: "o***@example.com" });
+  assert.ok(cap);
+  assert.equal(cap!.providerResetAt, weeklyReset);
+  const snapObservedAt = new Date(now - 2 * 3600_000).toISOString();
+  const freshUntil = new Date(now + 3600_000).toISOString();
+  recordCapacitySnapshots("muse_code", [
+    {
+      windowKey: "rolling_all_models",
+      providerBucket: "all_models",
+      displayLabel: "5H",
+      remainingPercent: 99,
+      observedAt: snapObservedAt,
+      freshUntil,
+      resetAt: weeklyReset,
+      source: "supported_protocol",
+      evidenceRef: "muse-serve:usage/read",
+      criticalRole: "five_hour",
+      accountId: "o***@example.com",
+    },
+    {
+      windowKey: "weekly_all_models",
+      providerBucket: "all_models",
+      displayLabel: "1W",
+      remainingPercent: 98,
+      observedAt: snapObservedAt,
+      freshUntil,
+      resetAt: weeklyReset,
+      source: "supported_protocol",
+      evidenceRef: "muse-serve:usage/read",
+      criticalRole: "weekly",
+      accountId: "o***@example.com",
+    },
+  ]);
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: "no muse capacity observation on this host",
+    observedAt: new Date(now).toISOString(),
+  }));
+  try {
+    const issue = readyIssue("muse-weekly-429-defer", { runtimes: { dev: "muse_code", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    const avail = await resolveRuntimeAvailability("muse_code", { nowMs: now });
+    assert.equal(avail.available, false);
+    assert.equal(availabilityBlocksRouting(avail), true);
+    assert.equal(avail.providerResetAt, weeklyReset);
+    assert.match(avail.providerMessage ?? "", /quota exceeded|rate limit exceeded/i);
+    assert.equal(await admitNext(), null);
+    assert.equal(getIssue(issue.id)!.status, "ready");
+    assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+  } finally {
+    setLiveProbeForTests(null);
+    setAccountIdentityForTests(null);
+    resetLiveProbeStateForTests();
+    clearAllCapacitySnapshots();
+    clearAllRuntimeAvailability();
+  }
+});
+
+test("NOT-789: muse admits when fallback snapshots prove capacity but the free gate probe is unknown", async () => {
+  setAccountIdentityForTests({ muse_code: "o***@example.com" });
+  setLiveProbeForTests(async () => ({
+    status: "unknown",
+    accountId: "o***@example.com",
+    resetAt: null,
+    providerMessage: "no muse capacity observation on this host",
+    observedAt: new Date().toISOString(),
+  }));
+  const now = Date.now();
+  const freshUntil = new Date(now + 3600_000).toISOString();
+  const reset = new Date(now + 7 * 24 * 3600_000).toISOString();
+  try {
+    const issue = readyIssue("muse-fallback-admit", { runtimes: { dev: "muse_code", rev: "codex_local" } });
+    enqueueIssue(issue.id);
+    recordRuntimeAvailability({
+      runtime: "muse_code",
+      unavailableUntil: new Date(now - 60_000).toISOString(),
+      reason: "muse_code usage capped — synthetic",
+      accountId: "o***@example.com",
+    });
+    recordCapacitySnapshots("muse_code", [
+      {
+        windowKey: "rolling_all_models",
+        providerBucket: "all_models",
+        displayLabel: "5H",
+        remainingPercent: 99,
+        observedAt: new Date(now).toISOString(),
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        criticalRole: "five_hour",
+      },
+      {
+        windowKey: "weekly_all_models",
+        providerBucket: "all_models",
+        displayLabel: "1W",
+        remainingPercent: 98,
+        observedAt: new Date(now).toISOString(),
+        freshUntil,
+        resetAt: reset,
+        source: "supported_protocol",
+        criticalRole: "weekly",
+      },
+    ]);
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, issue.id);
+    assert.equal(getIssue(issue.id)!.status, "developing");
   } finally {
     setAccountIdentityForTests(null);
   }
