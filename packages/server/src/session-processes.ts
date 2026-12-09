@@ -131,6 +131,32 @@ export function listSessionProcesses(dir: string, opts: ListSessionProcessesOpts
   return [...result].sort((a, b) => a - b);
 }
 
+/** Identity of a process at discovery time: its pid plus its kernel start time. */
+export interface ProcessIdentity {
+  pid: number;
+  /** /proc/<pid>/stat field 22 (starttime, clock ticks since boot); null if unreadable. */
+  startTime: string | null;
+}
+
+/**
+ * Kernel start time of `pid` (field 22 of /proc/<pid>/stat), or null when the process
+ * is gone, a zombie, or /proc is unavailable. Two observations of the same pid with
+ * the same start time are the same process — this is what guards against pid reuse.
+ */
+export function readProcessStartTime(pid: number, procRoot = "/proc"): string | null {
+  try {
+    const raw = fs.readFileSync(path.join(procRoot, String(pid), "stat"), "utf8");
+    const rest = raw.slice(raw.lastIndexOf(")") + 2).split(" ");
+    // rest[0] is field 3 (state); starttime is field 22 → rest[19].
+    const state = rest[0] ?? "";
+    if (state === "Z" || state === "X") return null;
+    const start = rest[19];
+    return start && /^\d+$/.test(start) ? start : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface TerminateSessionProcessesOpts {
   /** SIGTERM → SIGKILL grace (default SPAWN_ABORT_KILL_GRACE_MS or 5s). */
   graceMs?: number;
@@ -139,6 +165,10 @@ export interface TerminateSessionProcessesOpts {
   pollMs?: number;
   list?: (dir: string) => number[];
   kill?: (pid: number, signal: NodeJS.Signals) => void;
+  /** Defaults to readProcessStartTime against /proc. Tests inject a fake. */
+  startTimeOf?: (pid: number) => string | null;
+  /** Identities already discovered by the caller (e.g. retireSessionScratch's first scan). */
+  known?: ProcessIdentity[];
 }
 
 export function sessionKillGraceMs(): number {
@@ -153,6 +183,13 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * reap their own children), re-scanning and SIGTERMing late arrivals until the grace
  * runs out, then SIGKILL for survivors. Resolves with the pids still alive at the end
  * — empty means the scratch dir is safe to delete. Never throws.
+ *
+ * Every process ever discovered stays a target until it is verifiably gone: its
+ * identity (pid + kernel start time) is remembered across rescans. A rescan alone is
+ * not enough — a descendant that overrode TMPDIR is only found through its matching
+ * ancestor, and once that ancestor exits the descendant is reparented and drops out
+ * of listSessionProcesses while still alive. A remembered pid whose start time no
+ * longer matches has exited (its pid was reused) and is never signalled.
  */
 export async function terminateSessionProcesses(
   dir: string,
@@ -164,12 +201,46 @@ export async function terminateSessionProcesses(
     ((pid: number, signal: NodeJS.Signals) => {
       process.kill(pid, signal);
     });
+  const startTimeOf = opts.startTimeOf ?? ((pid: number) => readProcessStartTime(pid));
   const graceMs = opts.graceMs ?? sessionKillGraceMs();
   const killWaitMs = opts.killWaitMs ?? 5_000;
   const pollMs = opts.pollMs ?? 100;
   const signalled = new Set<number>();
+
+  // pid → start time at first discovery. A pid whose start time was unreadable at
+  // discovery had already exited (or was a zombie) and is not tracked.
+  const known = new Map<number, string>();
+  const remember = (pid: number, startTime: string | null) => {
+    if (known.has(pid) || startTime === null) return;
+    known.set(pid, startTime);
+  };
+  for (const id of opts.known ?? []) remember(id.pid, id.startTime);
+
+  /** Current scan ∪ every remembered process that is still the same process. */
+  const scan = (): number[] => {
+    let current: number[];
+    try {
+      current = list(dir);
+    } catch {
+      current = [];
+    }
+    for (const pid of current) remember(pid, startTimeOf(pid));
+    const live = new Set<number>(current);
+    for (const [pid, startTime] of known) {
+      if (startTimeOf(pid) === startTime) live.add(pid);
+      else known.delete(pid); // Exited (or its pid now belongs to someone else).
+    }
+    return [...live].sort((a, b) => a - b);
+  };
+
   const send = (pids: number[], signal: NodeJS.Signals) => {
     for (const pid of pids) {
+      // Re-verify identity right before signalling: never hit a reused pid.
+      const expected = known.get(pid);
+      if (expected !== undefined && startTimeOf(pid) !== expected) {
+        known.delete(pid);
+        continue;
+      }
       try {
         kill(pid, signal);
         signalled.add(pid);
@@ -179,7 +250,7 @@ export async function terminateSessionProcesses(
     }
   };
 
-  let live = list(dir);
+  let live = scan();
   const termed = new Set<number>();
   const deadline = Date.now() + graceMs;
   while (live.length > 0) {
@@ -188,7 +259,7 @@ export async function terminateSessionProcesses(
     for (const pid of fresh) termed.add(pid);
     if (Date.now() >= deadline) break;
     await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
-    live = list(dir);
+    live = scan();
   }
   if (live.length === 0) return { signalled: [...signalled], remaining: [] };
 
@@ -197,7 +268,7 @@ export async function terminateSessionProcesses(
     send(live, "SIGKILL");
     if (Date.now() >= killDeadline) break;
     await sleep(pollMs);
-    live = list(dir);
+    live = scan();
   }
   return { signalled: [...signalled], remaining: live };
 }

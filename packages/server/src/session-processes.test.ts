@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { listSessionProcesses, terminateSessionProcesses } from "./session-processes.js";
+import { listSessionProcesses, readProcessStartTime, terminateSessionProcesses } from "./session-processes.js";
 import { retireSessionScratch, drainSessionScratchRetirements, ensureSessionScratchDir } from "./session-scratch.js";
 
 const DIR = "/tmp/agent-dealer-session-s1";
@@ -67,6 +67,7 @@ test("terminateSessionProcesses SIGTERMs, then SIGKILLs survivors, and reports w
     killWaitMs: 30,
     pollMs: 5,
     list: () => [...alive],
+    startTimeOf: (pid) => (alive.has(pid) ? "100" : null),
     kill: (pid, sig) => {
       sent.push(`${sig}:${pid}`);
       if (sig === "SIGTERM" && pid !== 3) alive.delete(pid); // 3 ignores SIGTERM
@@ -76,6 +77,103 @@ test("terminateSessionProcesses SIGTERMs, then SIGKILLs survivors, and reports w
   assert.deepEqual(result.remaining, []);
   assert.ok(sent.includes("SIGTERM:3") && sent.includes("SIGKILL:3"));
   assert.ok(!sent.includes("SIGKILL:1") && !sent.includes("SIGKILL:2"));
+});
+
+test("terminateSessionProcesses still SIGKILLs a known descendant that dropped out of the scan", async () => {
+  // 10 = worker CLI (TMPDIR matches), 11 = its child that overrode TMPDIR and ignores
+  // SIGTERM. Once 10 exits, 11 is reparented and the env/parent scan no longer finds it.
+  const alive = new Set([10, 11]);
+  const sent: string[] = [];
+  const list = () => (alive.has(10) ? [...alive] : []);
+  const result = await terminateSessionProcesses(DIR, {
+    graceMs: 30,
+    killWaitMs: 30,
+    pollMs: 5,
+    list,
+    startTimeOf: (pid) => (alive.has(pid) ? `start-${pid}` : null),
+    kill: (pid, sig) => {
+      sent.push(`${sig}:${pid}`);
+      if (pid === 10 || sig === "SIGKILL") alive.delete(pid);
+    },
+  });
+  assert.ok(sent.includes("SIGKILL:11"), `the reparented descendant must be SIGKILLed (sent ${sent.join(",")})`);
+  assert.deepEqual(result.remaining, []);
+  assert.equal(alive.has(11), false);
+});
+
+test("terminateSessionProcesses reports a known survivor as remaining, so the dir is kept", async () => {
+  const alive = new Set([10, 11]);
+  const result = await terminateSessionProcesses(DIR, {
+    graceMs: 20,
+    killWaitMs: 20,
+    pollMs: 5,
+    list: () => (alive.has(10) ? [...alive] : []),
+    startTimeOf: (pid) => (alive.has(pid) ? `start-${pid}` : null),
+    kill: (pid) => {
+      if (pid === 10) alive.delete(pid); // 11 survives even SIGKILL (e.g. D state)
+    },
+  });
+  assert.deepEqual(result.remaining, [11]);
+});
+
+test("terminateSessionProcesses never signals a remembered pid that was reused", async () => {
+  // 20 is discovered, then exits; the kernel hands pid 20 to an unrelated process
+  // (different start time) that is not in the session scan.
+  let startOf20 = "old";
+  let listed = [20];
+  const sent: string[] = [];
+  const result = await terminateSessionProcesses(DIR, {
+    graceMs: 30,
+    killWaitMs: 30,
+    pollMs: 5,
+    list: () => listed,
+    startTimeOf: (pid) => (pid === 20 ? startOf20 : null),
+    kill: (pid, sig) => {
+      sent.push(`${sig}:${pid}`);
+      if (sig === "SIGTERM") {
+        listed = [];
+        startOf20 = "new"; // exited and the pid was reused by a stranger
+      }
+    },
+  });
+  assert.deepEqual(sent, ["SIGTERM:20"]);
+  assert.deepEqual(result.remaining, []);
+});
+
+test("terminateSessionProcesses honors identities seeded by the caller", async () => {
+  const alive = new Set([30]);
+  const sent: string[] = [];
+  const result = await terminateSessionProcesses(DIR, {
+    graceMs: 10,
+    killWaitMs: 20,
+    pollMs: 5,
+    list: () => [], // already invisible to the scan by the time teardown runs
+    known: [{ pid: 30, startTime: "s30" }, { pid: 31, startTime: null }],
+    startTimeOf: (pid) => (alive.has(pid) ? `s${pid}` : null),
+    kill: (pid, sig) => {
+      sent.push(`${sig}:${pid}`);
+      if (sig === "SIGKILL") alive.delete(pid);
+    },
+  });
+  assert.deepEqual(sent, ["SIGTERM:30", "SIGKILL:30"]);
+  assert.deepEqual(result.remaining, []);
+});
+
+test("readProcessStartTime reads field 22 and treats zombies and missing pids as gone", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-fakestat-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fields = (state: string) =>
+    [state, ...Array.from({ length: 18 }, (_, i) => String(i + 4)), "987654", "0", "0"].join(" ");
+  fs.mkdirSync(path.join(root, "7"));
+  fs.writeFileSync(path.join(root, "7", "stat"), `7 (we ird) name) ${fields("S")}`);
+  fs.mkdirSync(path.join(root, "8"));
+  fs.writeFileSync(path.join(root, "8", "stat"), `8 (z) ${fields("Z")}`);
+  assert.equal(readProcessStartTime(7, root), "987654");
+  assert.equal(readProcessStartTime(8, root), null);
+  assert.equal(readProcessStartTime(9, root), null);
+  if (fs.existsSync("/proc/self/stat")) {
+    assert.match(readProcessStartTime(process.pid) ?? "", /^\d+$/);
+  }
 });
 
 test("retireSessionScratch keeps the dir while a process survives SIGKILL", async (t) => {

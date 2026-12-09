@@ -33,7 +33,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isPidAlive as defaultIsPidAlive } from "./direct-start-temp-home-cleanup.js";
-import { listSessionProcesses, terminateSessionProcesses } from "./session-processes.js";
+import {
+  listSessionProcesses,
+  readProcessStartTime,
+  terminateSessionProcesses,
+  type ProcessIdentity,
+} from "./session-processes.js";
 
 export const SESSION_SCRATCH_PREFIX = "agent-dealer-session-";
 
@@ -269,6 +274,9 @@ export function retireSessionScratch(sessionId: string, opts: RetireSessionScrat
     removeSessionScratchDir(sessionId, tmpRoot);
     return;
   }
+  // Pin the identities found now: by the time the deferred teardown runs, a matching
+  // ancestor may have exited and orphaned a descendant that overrode its TMPDIR.
+  const known: ProcessIdentity[] = live.map((pid) => ({ pid, startTime: readProcessStartTime(pid) }));
   const terminate = opts.terminate ?? terminateSessionProcesses;
   const isTerminal = opts.isTerminal ?? (() => true);
   const job = (async () => {
@@ -281,7 +289,7 @@ export function retireSessionScratch(sessionId: string, opts: RetireSessionScrat
     }
     if (!terminal) return; // Rolled back — the session is still live; touch nothing.
     try {
-      const { remaining } = await terminate(dir, { list });
+      const { remaining } = await terminate(dir, { list, known });
       if (remaining.length > 0) {
         console.error(
           `[session-scratch] ${remaining.length} process(es) survived SIGKILL for ${sessionId} (${remaining.join(", ")}); keeping ${dir} for the startup sweep`

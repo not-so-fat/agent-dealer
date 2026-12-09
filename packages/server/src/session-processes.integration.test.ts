@@ -5,7 +5,7 @@
 // then prove no process remains with that session's TMPDIR and the scratch dir is gone.
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,7 +20,7 @@ const { createIssue } = await import("./repository/issues.js");
 const { createWorkerSession, startSession, completeSession } = await import("./repository/worker-sessions.js");
 const { spawnCli } = await import("./runners/spawn-cli.js");
 const { sessionScratchDir, drainSessionScratchRetirements } = await import("./session-scratch.js");
-const { listSessionProcesses } = await import("./session-processes.js");
+const { listSessionProcesses, terminateSessionProcesses } = await import("./session-processes.js");
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const probe = path.join(repoRoot, "scripts", "check-session-processes.sh");
@@ -146,3 +146,59 @@ test("aborting a fake worker stops its tmux server and background loop before it
   const out = execFileSync("bash", [probe, scratch], { encoding: "utf8" });
   assert.match(out, /^OK: no process has TMPDIR/m);
 });
+
+test(
+  "a SIGTERM-ignoring descendant that overrode TMPDIR is still SIGKILLed after its matching parent exits",
+  { skip: onLinux ? false : "needs /proc (Linux)", timeout: 30_000 },
+  async (t) => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-reparent-"));
+    const pidFile = path.join(scratch, "child.pid");
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+    // Parent: TMPDIR = scratch, dies on SIGTERM. Child: TMPDIR/TMP/TEMP overridden,
+    // ignores SIGTERM — found only through its parent, orphaned once the parent exits.
+    // The child script lives in a file so `$$` is expanded by the child, not the parent.
+    const childPath = path.join(scratch, "child.sh");
+    fs.writeFileSync(childPath, `trap "" TERM\necho $$ > ${JSON.stringify(pidFile)}\nwhile :; do sleep 0.2; done\n`);
+    const parentScript = `TMPDIR=/elsewhere TMP=/elsewhere TEMP=/elsewhere bash ${JSON.stringify(childPath)} </dev/null >/dev/null 2>&1 & wait`;
+    const parent = spawn("bash", ["-c", parentScript], {
+      env: { ...process.env, TMPDIR: scratch, TMP: scratch, TEMP: scratch },
+      detached: true,
+      stdio: "ignore",
+    });
+    parent.unref();
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(pidFile) || fs.readFileSync(pidFile, "utf8").trim() === "") {
+      assert.ok(Date.now() < deadline, "fake worker child never started");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    const isAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        // A zombie still answers signal 0; treat it as gone.
+        return !/^\d+ \(.*\) [ZX] /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+      } catch {
+        return false;
+      }
+    };
+    t.after(() => {
+      for (const pid of [childPid, parent.pid!]) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // gone
+        }
+      }
+    });
+
+    assert.notEqual(childPid, parent.pid, "the pid file must name the child, not the parent");
+    const before = listSessionProcesses(scratch);
+    assert.ok(before.includes(parent.pid!) && before.includes(childPid), `scan saw ${before.join(",")}`);
+
+    const result = await terminateSessionProcesses(scratch, { graceMs: 500, killWaitMs: 5_000, pollMs: 50 });
+    assert.deepEqual(result.remaining, []);
+    assert.ok(result.signalled.includes(childPid));
+    assert.equal(isAlive(childPid), false, "the orphaned descendant must have been SIGKILLed");
+  }
+);
