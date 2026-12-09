@@ -4,6 +4,17 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.10 — 2026-12-09
+
+Kill a worker's whole process tree on abort and reconcile in-flight issues at startup
+
+### Changes
+
+- NOT-787: Aborting a worker must kill its whole process tree before deleting its temp dir (#273)
+- NOT-779: Reconcile in-flight issues at startup against worker liveness and PR state (#271)
+- NOT-772: Isolate Dealer tests from the production Deck and honor per-run TMPDIR (#270)
+- Document deploy-time tags and batched releases (#269)
+
 ## 1.4.9 — 2026-12-03
 
 Require reviewed SHAs for auto-merge and fresh CI for ready PRs
