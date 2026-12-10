@@ -369,6 +369,125 @@ test("R4: preload-only TERM removes scratch via the signal handler (no exit even
   }
 });
 
+test("R4: preload-only node --test TERM stops a daemonized descendant before removing scratch", async () => {
+  // The documented direct command: `node --import preload --import tsx --test
+  // <file>`. node:test runs the file in a per-file child, which loads the
+  // preload and owns a root under the supplied TMPDIR; the fixture daemonizes a
+  // grandchild (detached => setsid, own session). TERM to the orchestrator must
+  // stop that grandchild while its scratch still exists, and only then remove
+  // scratch.
+  if (!fs.existsSync("/proc/self/stat")) {
+    // Without /proc a daemon that left the session cannot be attributed; the
+    // ppid fallback is covered by the runner tests above.
+    return;
+  }
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-preload-daemon-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "r4-preload-daemon-out-"));
+  let daemonPid: number | null = null;
+  try {
+    const preload = path.join(repoRoot, "scripts/test/preload.mjs");
+    const daemonScript = path.join(outside, "daemon.mjs");
+    fs.writeFileSync(
+      daemonScript,
+      [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        `const out = ${JSON.stringify(outside)};`,
+        "const root = process.env.TMPDIR;",
+        // Handler first: the pid file is the readiness signal for the TERM.
+        "process.on('SIGTERM', () => {",
+        "  fs.writeFileSync(path.join(out, 'daemon.term'), fs.existsSync(root) ? 'root-present' : 'root-gone');",
+        "  process.exit(0);",
+        "});",
+        "fs.writeFileSync(path.join(root, 'daemon-heartbeat'), 'up');",
+        "fs.writeFileSync(path.join(out, 'daemon.pid'), String(process.pid));",
+        "setInterval(() => {}, 1000);",
+      ].join("\n"),
+    );
+    const fixtureTest = path.join(outside, "daemonizing-fixture.test.mjs");
+    fs.writeFileSync(
+      fixtureTest,
+      [
+        "import { test } from 'node:test';",
+        "import { spawn } from 'node:child_process';",
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        `const out = ${JSON.stringify(outside)};`,
+        "test('daemonizes and waits', async () => {",
+        `  const d = spawn(process.execPath, [${JSON.stringify(daemonScript)}], { detached: true, stdio: 'ignore', env: process.env });`,
+        "  d.unref();",
+        "  fs.writeFileSync(path.join(out, 'fixture.ready'), String(d.pid));",
+        "  await new Promise(() => { setInterval(() => {}, 1000); });",
+        "});",
+      ].join("\n"),
+    );
+    const child = spawn(
+      process.execPath,
+      ["--import", preload, "--import", "tsx", "--test", fixtureTest],
+      {
+        cwd: repoRoot,
+        // NODE_TEST_CONTEXT would make the nested `--test` skip its files.
+        env: { ...process.env, NODE_TEST_CONTEXT: undefined, TMPDIR: parent, TMP: parent, TEMP: parent },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let childOutput = "";
+    child.stdout?.on("data", (d) => {
+      childOutput += d;
+    });
+    child.stderr?.on("data", (d) => {
+      childOutput += d;
+    });
+    const deadline = Date.now() + 60_000;
+    while (!fs.existsSync(path.join(outside, "daemon.pid"))) {
+      assert.ok(Date.now() < deadline, `daemonized descendant never started:\n${childOutput.slice(-3000)}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    daemonPid = Number(fs.readFileSync(path.join(outside, "daemon.pid"), "utf8"));
+    child.kill("SIGTERM");
+    const code = await new Promise<number | null>((resolve) => {
+      child.on("close", (c) => resolve(c));
+    });
+    assert.notEqual(code, 0, "interrupted run does not report success");
+    // node:test's orchestrator forwards TERM to its per-file child and exits
+    // without waiting; the per-file child (which owns the root) finishes the
+    // stop-then-remove sequence on its own. Wait for that, bounded.
+    const termFile = path.join(outside, "daemon.term");
+    const daemonRunning = (): boolean => {
+      try {
+        const stat = fs.readFileSync(`/proc/${daemonPid}/stat`, "utf8");
+        const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+        return state !== "Z" && state !== "X";
+      } catch {
+        return false;
+      }
+    };
+    const leftovers = (): string[] => fs.readdirSync(parent).filter((e) => e.startsWith(TEST_SCRATCH_PREFIX));
+    const settleBy = Date.now() + 30_000;
+    while ((daemonRunning() || leftovers().length > 0) && Date.now() < settleBy) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(fs.existsSync(termFile), `daemon never saw SIGTERM (exit ${code}):\n${childOutput.slice(-3000)}`);
+    assert.equal(
+      fs.readFileSync(termFile, "utf8"),
+      "root-present",
+      "daemonized descendant was stopped while its scratch still existed",
+    );
+    assert.equal(daemonRunning(), false, "daemonized descendant is gone");
+    assert.deepEqual(leftovers(), [], "no agent-dealer-test-* leftovers after TERM");
+  } finally {
+    if (daemonPid !== null) {
+      try {
+        process.kill(daemonPid, "SIGKILL");
+      } catch {
+        // Already stopped.
+      }
+    }
+    fs.rmSync(parent, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("R4: ownership-checked recovery reclaims abandoned runs and spares the rest", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-recover-"));
   try {

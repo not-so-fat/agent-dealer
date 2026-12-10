@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { stopTestScratchTreeSync } from "./run-node-test-child.mjs";
+
 /**
  * NOT-802 R4: suite-owned scratch for automated test fixtures.
  *
@@ -104,8 +106,17 @@ export function ensureTestScratchRoot() {
  * signal handlers via disarmTestScratchSignalTeardown() and use tree-aware
  * forwarding instead: they SIGTERM the test child tree, wait for every
  * descendant to stop, and only then tear down scratch. Preload-only processes
- * have no runner-owned child tree — fixtures that spawn children trap signals
- * themselves — so immediate removal here is the coordination.
+ * (a direct `node --test` orchestrator and its per-file children, baseline
+ * verifier runs) do the same through stopTestScratchTreeSync(): every process
+ * that belongs to this root — per-file test children, their fixture children,
+ * and daemonized descendants that still point TMPDIR into it — is SIGTERMed
+ * and awaited (SIGKILL after a grace) before the root is removed. The stop is
+ * synchronous and also runs from the `exit` handler, so no other exit path
+ * (node:test calling process.exit(), a fixture's own exit) can skip it. Note
+ * that a `node --test` orchestrator does not load `--import` preloads itself:
+ * each per-file child owns a root directly under the supplied TMPDIR, and on
+ * SIGTERM the orchestrator forwards the signal to those children and exits
+ * without waiting, so each child's handler is what stops its tree.
  */
 export function installTestScratchTeardown() {
   if (teardownInstalled) {
@@ -117,6 +128,7 @@ export function installTestScratchTeardown() {
     if (!root) {
       return;
     }
+    stopTreeBeforeRemoval(root);
     try {
       removeTestScratchRoot(root);
     } catch {
@@ -146,6 +158,9 @@ function teardownForSignal(signal, exitCode) {
   } catch {}
   const root = cachedScratchRoot;
   if (root) {
+    // Stop the tree first, then delete: a descendant still running must never
+    // find its scratch gone underneath it.
+    stopTreeBeforeRemoval(root);
     try {
       removeTestScratchRoot(root);
     } catch {
@@ -153,6 +168,18 @@ function teardownForSignal(signal, exitCode) {
     }
   }
   process.exit(exitCode);
+}
+
+/** Debug retention keeps the tree's processes too; otherwise stop them first. */
+function stopTreeBeforeRemoval(root) {
+  if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH === "1") {
+    return;
+  }
+  try {
+    stopTestScratchTreeSync(root);
+  } catch {
+    // Best-effort; removal still runs.
+  }
 }
 
 /**

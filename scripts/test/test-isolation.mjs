@@ -16,8 +16,9 @@ import { ensureTestScratchRoot } from "./test-scratch.mjs";
  * - `AGENT_DEALER_TEST_ISOLATION=1` from the parent never skips this function.
  *   Isolation is re-applied unconditionally; the flag only records completion.
  * - `AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS=1` from the parent is
- *   deleted. A test that needs the read-only production-default escape hatch
- *   sets it explicitly after isolation, in-test.
+ *   deleted, and the guard ignores the variable anyway: the escape hatch is the
+ *   in-process `optInProductionDeckEndpointsForThisProcess()`, which no child
+ *   can inherit.
  * - Ambient Deck URLs are stripped to the suite default unless they are the
  *   suite default already or explicitly declared in
  *   `AGENT_DEALER_TEST_ALLOWED_DECK_URLS`. A production loopback URL in the
@@ -59,9 +60,8 @@ export function applyDealerTestIsolation() {
     process.env.NODE_ENV = "test";
   }
 
-  // Inherited escape hatch is untrusted input — a test that needs it opts in
-  // explicitly after isolation. Deleting here cannot break a test that sets it
-  // in-test, because this runs at preload time, before any test body.
+  // Inherited escape hatch is untrusted input. The guard ignores this variable
+  // (in-process opt-in only); deleting it keeps children's env clean too.
   delete process.env.AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS;
 
   const allowed = getTestAllowedDeckUrls();

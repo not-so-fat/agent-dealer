@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -124,7 +124,11 @@ function isSameProcess(pid, startTime) {
       return false;
     }
   }
-  return readProcStat(pid)?.startTime === startTime;
+  // A zombie has stopped running; only its parent can reap it, and a parent
+  // blocked in a synchronous stop cannot. Count it as gone.
+  const stat = readProcStat(pid);
+  if (!stat || stat.state === "Z" || stat.state === "X") return false;
+  return stat.startTime === startTime;
 }
 
 function signalTree(list, signal) {
@@ -150,6 +154,92 @@ async function waitForTreeGone(list, timeoutMs, pollMs = 50) {
     if (Date.now() >= deadline) return alive;
     await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
   }
+}
+
+/**
+ * Descendants of this process via `ps` (no /proc, e.g. macOS). Ppid chain only:
+ * a daemon that left the tree before the scan cannot be attributed without
+ * /proc environ, so this is the portable floor, not the Linux guarantee.
+ */
+function listDescendantsViaPs() {
+  const r = spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" });
+  if (r.status !== 0 || typeof r.stdout !== "string") return [];
+  const children = new Map();
+  for (const line of r.stdout.split("\n")) {
+    const [pidRaw, ppidRaw] = line.trim().split(/\s+/);
+    const pid = Number(pidRaw);
+    const ppid = Number(ppidRaw);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+    const list = children.get(ppid);
+    if (list) list.push(pid);
+    else children.set(ppid, [pid]);
+  }
+  const out = new Set();
+  const stack = [...(children.get(process.pid) ?? [])];
+  while (stack.length > 0) {
+    const pid = stack.pop();
+    if (out.has(pid) || pid === process.pid || pid <= 1) continue;
+    out.add(pid);
+    for (const child of children.get(pid) ?? []) stack.push(child);
+  }
+  return [...out].map((pid) => ({ pid, startTime: null }));
+}
+
+/**
+ * NOT-802 R4: stop every process that belongs to `scratchRoot` before the
+ * caller deletes it — the preload-only signal teardown (direct `node --test`
+ * commands and baseline-verifier runs) has no runner-owned child, so it uses
+ * this instead of `runNodeTestChild`'s forwarding. Same ownership rules as the
+ * runner: same-uid processes whose TMPDIR/TMP/TEMP points into the root
+ * (daemonized fixtures keep it after reparenting to init) plus their ppid
+ * descendants, never this process or its ancestors; on hosts without /proc,
+ * this process's ppid descendants. SIGTERM, wait `graceMs`, SIGKILL the rest,
+ * wait `killWaitMs`. Resolves to the pids still alive (normally none).
+ */
+function scanScratchTree(scratchRoot) {
+  const viaProc = listTreePids(null, scratchRoot);
+  if (viaProc.length > 0 || fs.existsSync("/proc/self/stat")) return viaProc;
+  return listDescendantsViaPs();
+}
+
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms) {
+  Atomics.wait(sleepCell, 0, 0, ms);
+}
+
+function waitForTreeGoneSync(list, timeoutMs, pollMs = 50) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const alive = list.filter(({ pid, startTime }) => isSameProcess(pid, startTime));
+    if (alive.length === 0) return [];
+    if (Date.now() >= deadline) return alive;
+    sleepSync(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
+}
+
+/**
+ * Synchronous on purpose: the preload calls this from its SIGTERM/SIGINT
+ * handlers and from its `exit` handler, and node:test's orchestrator may call
+ * process.exit() while an async wait is pending (its per-file children exit on
+ * the same signal). Blocking here for at most graceMs + killWaitMs is the only
+ * way the stop is guaranteed to finish before scratch is removed.
+ */
+export function stopTestScratchTreeSync(scratchRoot, { graceMs = 5000, killWaitMs = 5000 } = {}) {
+  const tree = scanScratchTree(scratchRoot);
+  if (tree.length === 0) return [];
+  signalTree(tree, "SIGTERM");
+  let remaining = waitForTreeGoneSync(tree, graceMs);
+  // Children may have spawned more while stopping; include fresh members.
+  const late = scanScratchTree(scratchRoot).filter(({ pid }) => !tree.some((t) => t.pid === pid));
+  if (late.length > 0) {
+    signalTree(late, "SIGTERM");
+    remaining = remaining.concat(waitForTreeGoneSync(late, graceMs));
+  }
+  if (remaining.length > 0) {
+    signalTree(remaining, "SIGKILL");
+    remaining = waitForTreeGoneSync(remaining, killWaitMs);
+  }
+  return remaining;
 }
 
 export function runNodeTestChild(

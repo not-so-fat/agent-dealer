@@ -8,3 +8,8 @@ export declare function runNodeTestChild(
     killWaitMs?: number;
   },
 ): Promise<{ status: number; signal: string | null }>;
+
+export declare function stopTestScratchTreeSync(
+  scratchRoot: string,
+  opts?: { graceMs?: number; killWaitMs?: number },
+): Array<{ pid: number; startTime: string | null }>;

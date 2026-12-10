@@ -20,7 +20,7 @@ Every automated entry point routes through `applyDealerTestIsolation()` in
 | `npm run test:unit` | `scripts/run-test-suite.mjs` applies the guard, binds production-port sentinels, runs `node --test` with the preload, asserts the sentinels stayed quiet, then removes the suite scratch root. |
 | `npm test -w <workspace> -- <token>` | `scripts/run-workspace-tests.mjs` — same guard, same sentinels, same teardown. |
 | Supported direct command | `node --import scripts/test/preload.mjs --import tsx --test <file>` — the preload applies the same guard in-process. |
-| Baseline verifier | `scripts/verify-baseline-failures.sh` runs every file with the HEAD preload, so a baseline without the guard is still isolated. |
+| Baseline verifier | `scripts/verify-baseline-failures.sh` runs every file with the preload from the script's own tree, so a baseline without the guard is still isolated. Two test hooks let the R1 acceptance run the real script against a fixture repository: `AGENT_DEALER_VERIFY_BASELINE_ROOT` (checkout to verify) and `AGENT_DEALER_VERIFY_BASELINE_SETUP` (baseline worktree setup instead of `npm ci`). |
 
 A direct `npx tsx --test <file>` without the preload is NOT a supported entry
 point — and it is still guarded fail-closed: the TypeScript guard
@@ -37,11 +37,22 @@ registers before asserting). Loopback fixtures need the same declaration as any
 other host: there is no implicit loopback allow, and a redirect to an
 undeclared localhost service is refused before connecting. Subprocess Deck
 ports are pinned to `0` (unreachable). Inherited
-`AGENT_DEALER_TEST_ISOLATION` never skips the guard and an inherited
-`AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS` is deleted — a test that needs
-the read-only escape hatch sets it explicitly in-test. Every Deck fetch,
+`AGENT_DEALER_TEST_ISOLATION` never skips the guard, and
+`AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS` is ignored everywhere (the
+preload still deletes it). A test that needs the read-only production-default
+escape hatch calls `optInProductionDeckEndpointsForThisProcess()` in its own
+body; that in-process flag cannot be inherited, so a direct command without the
+preload (guarded through `NODE_ENV=test`) never trusts a parent's opt-in. Every Deck fetch,
 including the playbooks route, goes through `fetchDeckAllowed()`, which
 re-checks every redirect hop.
+
+The runners' production-port sentinel records stray connections in the file
+named by `AGENT_DEALER_PRODUCTION_SENTINEL_LOG`. Under `npm run test:unit` the
+sentinel already holds 1111/1110, so the R1 integration acceptance (and any
+nested runner it drives) attaches to that log instead of skipping. Attaching
+requires the log's recorded owner to be a live ancestor process, so an
+inherited value can never make another program's listener count as a
+sentinel; without one the proof skips loudly.
 
 **R2 — HOME isolation.** The suite owns `HOME`, `XDG_*`, `AGENT_DEALER_HOME`,
 `AGENT_DECK_HOME`, `CODEX_HOME`, `CURSOR_INDIVIDUAL_HOME`, and
@@ -66,9 +77,14 @@ scan, daemonized servers included).
 the suite root. Teardown runs after success, failure, and catchable
 interruption, after child processes stop: the runners forward SIGTERM/SIGINT
 to the whole test tree (child + group + TMPDIR/ppid scan, daemonized survivors
-included) and resolve only after the tree stops, and preload-only entry points
-(direct command, baseline verifier) remove exactly the root they allocated via
-an `exit` handler. Roots abandoned by uncatchable interruptions are reclaimed
+included) and resolve only after the tree stops. Preload-only entry points
+(direct command, baseline verifier) remove exactly the root they allocated, but
+only after stopping every process that belongs to it (TMPDIR/ppid scan,
+`setsid` daemons included; SIGKILL after a grace; zombies count as stopped).
+That stop is synchronous and runs from both the SIGTERM/SIGINT handlers and the
+`exit` handler. A `node --test` orchestrator does not load the preload itself:
+on SIGTERM it forwards the signal to its per-file children and exits, and each
+child stops its own tree before removing its root. Roots abandoned by uncatchable interruptions are reclaimed
 at the next suite start by ownership-checked `recoverAbandonedTestScratch()`:
 `agent-dealer-test-*` prefix, real directory, same uid, dead marker pid (or
 old and unmarked), never the live run's own root. Active suites, unrelated

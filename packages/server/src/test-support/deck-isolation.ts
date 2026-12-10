@@ -35,12 +35,22 @@ export function isDeckGuardActive(): boolean {
 }
 
 /**
- * Read-only escape hatch for tests that assert production default resolution
- * without I/O. The preload deletes any inherited value, so this is true only
- * when the test body itself opts in explicitly after isolation.
+ * In-process opt-in only. The escape hatch used to be the environment
+ * variable `AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS=1`, but environment
+ * is inherited: a direct command without the preload (guard active through
+ * NODE_ENV=test) would have trusted a parent's value and reached 1110/1111.
+ * The variable is now ignored everywhere; a test that must assert production
+ * default resolution without I/O calls `optInProductionDeckEndpointsForThisProcess()`
+ * in its own body, which no child process can inherit.
  */
+let productionDeckEndpointsOptIn = false;
+
+export function optInProductionDeckEndpointsForThisProcess(enabled = true): void {
+  productionDeckEndpointsOptIn = enabled;
+}
+
 export function allowProductionDeckEndpointsInTest(): boolean {
-  return process.env.AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS === "1";
+  return productionDeckEndpointsOptIn;
 }
 
 function normalizeHost(host: string): string {
