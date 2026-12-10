@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Wrap `node --test` with Dealer scratch roots, Deck env isolation, and optional
 // production-port sentinels on 1111/1110.
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -11,13 +12,55 @@ import {
 } from "./test/production-port-sentinel.mjs";
 import { runNodeTestChild } from "./test/run-node-test-child.mjs";
 import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
-import { ensureTestScratchRoot, removeTestScratchRoot } from "./test/test-scratch.mjs";
+import {
+  disarmTestScratchSignalTeardown,
+  ensureTestScratchRoot,
+  recoverAbandonedTestScratch,
+  removeTestScratchRoot,
+  stopScratchUsersBeforeRemoval,
+} from "./test/test-scratch.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const preload = path.join(repoRoot, "scripts", "test", "preload.mjs");
 
+// Test-only narrowing hook for the NOT-802 R1 acceptance: run exactly these
+// files (path-delimiter separated) instead of the argv list, so the real
+// `npm run test:unit` entry point (shared build + this runner + the web
+// workspace runner) can be exercised end to end with a probe. Loud on purpose.
+const SUITE_ONLY_ENV = "AGENT_DEALER_TEST_SUITE_ONLY";
+function suiteOnlyOverride() {
+  const raw = process.env[SUITE_ONLY_ENV]?.trim();
+  if (!raw) return null;
+  const files = raw.split(path.delimiter).filter(Boolean);
+  console.error(`[agent-dealer] WARNING: ${SUITE_ONLY_ENV} set — running only: ${files.join(", ")}`);
+  return files;
+}
+
+// NOT-802 R4: reclaim roots abandoned by uncatchably interrupted runs before
+// this run allocates its own. Best-effort and ownership-checked — never fails
+// the suite start.
+try {
+  const parent = process.env.TMPDIR?.trim() || os.tmpdir();
+  const { removed } = recoverAbandonedTestScratch(parent);
+  for (const dir of removed) {
+    console.log(`[agent-dealer] recovered abandoned test scratch: ${dir}`);
+  }
+} catch {
+  // Recovery is advisory; the run proceeds regardless.
+}
+
 applyDealerTestIsolation();
 const scratchRoot = ensureTestScratchRoot();
+
+// NOT-802 R4: forward catchable interruptions to the test child and wait for
+// its close, so scratch teardown always runs after child processes stop.
+// Disarm the preload's immediate signal-exit first — without this the runner
+// would exit on SIGTERM instead of waiting for the child tree.
+disarmTestScratchSignalTeardown();
+const controller = new AbortController();
+const forwardSignal = () => controller.abort();
+process.on("SIGTERM", forwardSignal);
+process.on("SIGINT", forwardSignal);
 
 let exitCode = 0;
 
@@ -30,12 +73,13 @@ try {
     "--import",
     "tsx",
     "--test",
-    ...process.argv.slice(2),
+    ...(suiteOnlyOverride() ?? process.argv.slice(2)),
   ];
 
   const result = await runNodeTestChild(nodeArgs, {
     cwd: process.cwd(),
     env: process.env,
+    signal: controller.signal,
   });
 
   let sentinelFailed = false;
@@ -54,8 +98,17 @@ try {
   exitCode = 1;
   await stopProductionPortSentinel().catch(() => {});
 } finally {
+  process.removeListener("SIGTERM", forwardSignal);
+  process.removeListener("SIGINT", forwardSignal);
   try {
-    removeTestScratchRoot(scratchRoot);
+    // NOT-802 R4: never delete scratch under a process that outlived the
+    // child's teardown; a kept root fails the run and recovery reclaims it
+    // once its recorded survivors exit.
+    if (stopScratchUsersBeforeRemoval(scratchRoot)) {
+      removeTestScratchRoot(scratchRoot);
+    } else {
+      exitCode = exitCode || 1;
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     exitCode = exitCode || 1;

@@ -26,6 +26,8 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../
 const probe = path.join(repoRoot, "scripts", "check-session-processes.sh");
 const hasTmux = spawnSync("tmux", ["-V"], { stdio: "ignore" }).status === 0;
 const onLinux = fs.existsSync("/proc/self/environ");
+const { canStartTmuxServer } = await import("./test-support/tmux-fixture.js");
+const tmuxServersWork = hasTmux && canStartTmuxServer();
 
 let issueId: string;
 before(() => {
@@ -43,20 +45,44 @@ before(() => {
 });
 
 // CI must exercise the tmux path; a local box without tmux skips loudly instead.
-const skip = !onLinux ? "needs /proc (Linux)" : !hasTmux && !process.env.CI ? "tmux not installed" : false;
+// NOT-802 R3: sandboxes where the binary exists but servers cannot start (EPERM)
+// skip as well — CI runs the full path.
+const skip = !onLinux
+  ? "needs /proc (Linux)"
+  : !tmuxServersWork && !process.env.CI
+    ? "tmux servers cannot start here"
+    : false;
 
 test("aborting a fake worker stops its tmux server and background loop before its TMPDIR is deleted", { skip, timeout: 60_000 }, async (t) => {
-  assert.ok(hasTmux, "tmux must be installed on CI for the NOT-787 [ci] criterion");
+  assert.ok(tmuxServersWork, "tmux servers must start on CI for the NOT-787 [ci] criterion");
 
   // Session scratch under an isolated tmp root (os.tmpdir() follows TMPDIR).
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-tree-root-"));
   const previousTmpdir = process.env.TMPDIR;
   process.env.TMPDIR = tmpRoot;
-  // Explicit, short test tmux socket (sun_path is ~108 bytes) — never the default socket.
-  const sockDir = fs.mkdtempSync(path.join(previousTmpdir ?? "/tmp", "dt-"));
+  // NOT-802 R3: explicit suite-owned tmux socket (sun_path is ~108 bytes) —
+  // never the default socket the live leaders use. Under the suite runner the
+  // parent is the suite scratch root; standalone runs still use an explicit
+  // -S socket and never the shared default.
+  const sockParent = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT?.trim() || previousTmpdir || "/tmp";
+  const sockDir = fs.mkdtempSync(path.join(sockParent, "dt-"));
   const sock = path.join(sockDir, "s");
+  // No inherited server selection: the fixture must not attach to any ambient tmux.
+  const savedTmux = process.env.TMUX;
+  const savedTmuxPane = process.env.TMUX_PANE;
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
   t.after(() => {
     spawnSync("tmux", ["-S", sock, "kill-server"], { stdio: "ignore" });
+    try {
+      fs.rmSync(sock, { force: true });
+    } catch {
+      // Already gone with the server.
+    }
+    if (savedTmux === undefined) delete process.env.TMUX;
+    else process.env.TMUX = savedTmux;
+    if (savedTmuxPane === undefined) delete process.env.TMUX_PANE;
+    else process.env.TMUX_PANE = savedTmuxPane;
     if (previousTmpdir === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmpdir;
     fs.rmSync(tmpRoot, { recursive: true, force: true });

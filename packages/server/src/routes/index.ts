@@ -272,11 +272,17 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get("/api/agent-deck/decks/:deckId/playbooks", async (req, reply) => {
     const { deckId } = req.params as { deckId: string };
     const { getAgentDeckApiUrl } = await import("../adapters/agent-deck.js");
+    const { fetchDeckAllowed } = await import("../test-support/deck-isolation.js");
     const base = getAgentDeckApiUrl();
     try {
-      const res = await fetch(`${base}/api/launch/decks/${encodeURIComponent(deckId)}/playbooks`, {
-        signal: AbortSignal.timeout(5000),
-      });
+      // NOT-802 R1: redirect-aware Deck fetch — global fetch would follow a
+      // 302 to the live Deck without re-checking the next hop under tests.
+      const res = await fetchDeckAllowed(
+        `${base}/api/launch/decks/${encodeURIComponent(deckId)}/playbooks`,
+        {
+          signal: AbortSignal.timeout(5000),
+        },
+      );
       if (!res.ok) throw new Error(`Agent Deck API error: ${res.status}`);
       const json = (await res.json()) as {
         success?: boolean;

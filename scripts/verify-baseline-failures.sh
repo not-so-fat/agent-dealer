@@ -26,7 +26,17 @@
 # non-zero rather than blessing an unknown state.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Test hooks (NOT-802 R1 acceptance runs this real script against a fixture
+# repository under synthetic production Deck listeners):
+#   AGENT_DEALER_VERIFY_BASELINE_ROOT  — the checkout to verify (default: this
+#     script's own repository). The isolation preload always comes from
+#     SCRIPT_ROOT, never from the checkout under test.
+#   AGENT_DEALER_VERIFY_BASELINE_SETUP — a shell command run in the baseline
+#     worktree instead of `npm ci` + the shared build (a fixture links its
+#     dependencies instead of installing them).
+ROOT="${AGENT_DEALER_VERIFY_BASELINE_ROOT:-$SCRIPT_ROOT}"
+ROOT="$(cd "$ROOT" && pwd)"
 BASELINE_REF="${BASELINE_REF:-}"
 
 HEAD="$(git -C "$ROOT" rev-parse HEAD)"
@@ -67,15 +77,21 @@ failing_test_names() {
 }
 
 # run_suite_file <tree-root> <file-relative-to-root> <output-log> : exit code of the run.
+# NOT-802 R1: every run routes through the same Dealer test-isolation guard as
+# `npm run test:unit` (scripts/test/preload.mjs) — a baseline replay must never
+# reach the live Deck, the operator HOME, or the shared tmux server. The preload
+# path is taken from this script's own tree (SCRIPT_ROOT), never from the
+# baseline worktree, so an old baseline without the guard is still isolated.
 run_suite_file() {
   local tree="$1" rel="$2" log="$3"
+  local preload="$SCRIPT_ROOT/scripts/test/preload.mjs"
   case "$rel" in
     apps/web/*)
-      (cd "$tree/apps/web" && node --import tsx --test "${rel#apps/web/}" >"$log" 2>&1) || return $?
+      (cd "$tree/apps/web" && node --import "$preload" --import tsx --test "${rel#apps/web/}" >"$log" 2>&1) || return $?
       ;;
     *)
-      (cd "$tree" && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 \
-        npx tsx --test "$rel" >"$log" 2>&1) || return $?
+      (cd "$tree" && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 \
+        node --import "$preload" --import tsx --test "$rel" >"$log" 2>&1) || return $?
       ;;
   esac
   return 0
@@ -152,9 +168,14 @@ elif [[ -n "${GITHUB_SHA:-}" ]]; then
   echo "[verify-baseline] GITHUB_SHA=${GITHUB_SHA}"
 fi
 git -C "$ROOT" worktree add --detach --quiet "$WORKTREE" "$BASE"
-echo "[verify-baseline] Setting up baseline worktree (npm ci + shared build)..."
-(cd "$WORKTREE" && npm ci --no-audit --no-fund --quiet)
-(cd "$WORKTREE" && npm run build --quiet -w @agent-dealer/shared)
+if [[ -n "${AGENT_DEALER_VERIFY_BASELINE_SETUP:-}" ]]; then
+  echo "[verify-baseline] Setting up baseline worktree (test hook)..."
+  (cd "$WORKTREE" && bash -c "$AGENT_DEALER_VERIFY_BASELINE_SETUP")
+else
+  echo "[verify-baseline] Setting up baseline worktree (npm ci + shared build)..."
+  (cd "$WORKTREE" && npm ci --no-audit --no-fund --quiet)
+  (cd "$WORKTREE" && npm run build --quiet -w @agent-dealer/shared)
+fi
 
 declare -a PREEXISTING=()
 declare -a REGRESSIONS=()

@@ -585,7 +585,7 @@ test("playwright overlay extends a scoped codex home without touching the origin
     fs.mkdirSync(home);
     fs.writeFileSync(
       path.join(home, "config.toml"),
-      '[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:1110/mcp"\ndisabled_tools = ["call_service_tool"]\n'
+      '[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:42220/mcp"\ndisabled_tools = ["call_service_tool"]\n'
     );
     const overlaid = overlayPlaywrightMcpConfig({
       runtime: "codex_local",
@@ -661,7 +661,7 @@ test("runner records not_run when the transcript carries no report", async () =>
   try {
     fs.writeFileSync(
       path.join(codexHome, "config.toml"),
-      '[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:1110/mcp"\ndisabled_tools = ["call_service_tool"]\n'
+      '[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:42220/mcp"\ndisabled_tools = ["call_service_tool"]\n'
     );
     const manifest = await runReviewerBrowserProbe(
       { runtime: "codex_local", contract: "direct", repoPath: "/tmp/fake-repo", headSha: HEAD, deckId: "deck-1", probeId: "probe-nr-1" },

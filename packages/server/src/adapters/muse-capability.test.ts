@@ -911,27 +911,34 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
 
   // A stub Agent Deck API: only `/health` matters to the probe's cheap pre-spawn gate
   // (the fake muse never dials the deck). Started once for this block on an ephemeral port.
+  // NOT-802 R1: the stub URL is registered test-owned — the guard requires an
+  // explicit declaration even for loopback fixtures.
   let deckApiUrl = "";
   let deckServer: http.Server | null = null;
-  before(
-    () =>
-      new Promise<void>((resolve) => {
-        deckServer = http
-          .createServer((req, res) => {
-            if (req.url === "/health") {
-              res.writeHead(200, { "content-type": "text/plain" });
-              res.end("ok");
-            } else {
-              res.writeHead(404);
-              res.end();
-            }
-          })
-          .listen(0, "127.0.0.1", () => {
-            deckApiUrl = `http://127.0.0.1:${(deckServer!.address() as net.AddressInfo).port}`;
-            resolve();
-          });
-      })
-  );
+  before(async () => {
+    const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
+    await new Promise<void>((resolve) => {
+      deckServer = http
+        .createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200, { "content-type": "text/plain" });
+            res.end("ok");
+          } else {
+            res.writeHead(404);
+            res.end();
+          }
+        })
+        .listen(0, "127.0.0.1", () => {
+          deckApiUrl = `http://127.0.0.1:${(deckServer!.address() as net.AddressInfo).port}`;
+          registerTestOwnedDeckUrl(deckApiUrl);
+          // The probe hands the fake muse the derived MCP URL (API port - 1);
+          // it is never dialed, but the R1 guard requires it to be declared.
+          const mcpPort = (deckServer!.address() as net.AddressInfo).port - 1;
+          registerTestOwnedDeckUrl(`http://127.0.0.1:${mcpPort}`);
+          resolve();
+        });
+    });
+  });
   // `closeAllConnections` first: fetch keep-alive sockets would otherwise hold the
   // stub open and the runner would never exit.
   after(
@@ -984,6 +991,10 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     };
     const keys = [...Object.keys(env)];
     const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    // NOT-802 R1: every Deck URL the probe reads must be declared test-owned,
+    // including the dead-port URL (registration is a declaration, not a bind).
+    const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
+    registerTestOwnedDeckUrl(env.AGENT_DECK_API_URL);
     Object.assign(process.env, env);
     try {
       return await defaultMuseCapabilityProbe(NEW, {

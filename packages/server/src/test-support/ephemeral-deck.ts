@@ -1,7 +1,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { assertDeckEndpointAllowedForTests } from "./deck-isolation.js";
+import { assertDeckEndpointAllowedForTests, registerTestOwnedDeckUrl } from "./deck-isolation.js";
 
 export type EphemeralDeck = {
   apiUrl: string;
@@ -41,6 +41,10 @@ export async function startEphemeralDeck(home?: string): Promise<EphemeralDeck> 
   const mcpPort = await listen(mcpServer);
   const apiUrl = `http://127.0.0.1:${apiPort}`;
   const mcpUrl = `http://127.0.0.1:${mcpPort}`;
+  // Register first: the guard requires an explicit declaration even for
+  // loopback fixtures, so the assert below only passes after registration.
+  registerTestOwnedDeckUrl(apiUrl);
+  registerTestOwnedDeckUrl(mcpUrl);
   assertDeckEndpointAllowedForTests(apiUrl, "ephemeral deck API");
   assertDeckEndpointAllowedForTests(mcpUrl, "ephemeral deck MCP");
 

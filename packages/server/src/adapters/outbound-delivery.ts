@@ -4,10 +4,10 @@
 // connects to Agent Deck's MCP with `x-agent-deck-deck-id` (no Authorization). An ambiguous
 // transport failure (request may have reached the provider) is never silently retried.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { OutboundToolCall } from "@agent-dealer/shared";
 import {
   assertCallServiceToolSuccess,
+  createDeckMcpTransport,
   extractPermalink,
   getAgentDeckMcpUrl,
   toCallServiceToolPayload,
@@ -43,11 +43,7 @@ export async function callServiceToolOnDeck(opts: {
   timeoutMs: number;
 }): Promise<unknown> {
   const mcpBase = getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "");
-  const transport = new StreamableHTTPClientTransport(new URL(`${mcpBase}/mcp`), {
-    requestInit: {
-      headers: { "x-agent-deck-deck-id": opts.deckId },
-    },
-  });
+  const transport = createDeckMcpTransport(`${mcpBase}/mcp`, { "x-agent-deck-deck-id": opts.deckId });
   const client = new Client({ name: "agent-dealer-deliver", version: "0.0.1" });
   const connectAndCall = async () => {
     try {

@@ -1,9 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { OutboundToolCall, DeckAccessErrorCode } from "@agent-dealer/shared";
 import type { ReflectProposal } from "@agent-dealer/shared";
 import { getAgentDeckConfig } from "../repository/intake-settings.js";
-import { assertDeckEndpointAllowedForTests } from "../test-support/deck-isolation.js";
+import {
+  ProductionDeckEndpointError,
+  assertDeckEndpointAllowedForTests,
+  deckGuardedFetch,
+  fetchDeckAllowed,
+  isDeckGuardActive,
+} from "../test-support/deck-isolation.js";
 
 export function getAgentDeckApiUrl(): string {
   let url: string;
@@ -26,6 +33,13 @@ export function getAgentDeckMcpUrl(): string {
       const mcpPort = Number(u.port) - 1;
       url = `${u.protocol}//${u.hostname}:${mcpPort}`;
     } catch {
+      // NOT-802 R1: never fall back to the live Deck MCP port under test
+      // isolation — a malformed test URL must fail closed, not connect live.
+      if (isDeckGuardActive()) {
+        throw new ProductionDeckEndpointError(
+          `Agent Deck MCP: refusing production fallback for malformed test API URL: ${api}`,
+        );
+      }
       url = "http://127.0.0.1:1110";
     }
   } else {
@@ -36,9 +50,28 @@ export function getAgentDeckMcpUrl(): string {
   return url;
 }
 
+/**
+ * NOT-802 R1: the single MCP transport constructor for Agent Deck clients.
+ * Injects `deckGuardedFetch` so every SDK request (POST, SSE GET, auth) and
+ * every redirect hop is checked against the test allowlist. All three MCP
+ * call sites (preflight, outbound delivery, reflection) use this — direct
+ * `new StreamableHTTPClientTransport` without the guarded fetch bypasses
+ * redirect-aware isolation.
+ */
+export function createDeckMcpTransport(
+  mcpUrl: string,
+  headers: Record<string, string>,
+): StreamableHTTPClientTransport {
+  assertDeckEndpointAllowedForTests(mcpUrl, "Agent Deck MCP");
+  return new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: { headers },
+    fetch: deckGuardedFetch,
+  });
+}
+
 export async function checkAgentDeckHealth(): Promise<boolean> {
   try {
-    const res = await fetch(`${getAgentDeckApiUrl()}/health`, { signal: AbortSignal.timeout(2000) });
+    const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/health`, { signal: AbortSignal.timeout(2000) });
     return res.ok;
   } catch {
     return false;
@@ -60,7 +93,7 @@ export async function testAgentDeckConnection(): Promise<{
   const envOverride = Boolean(process.env.AGENT_DECK_API_URL);
 
   try {
-    const health = await fetch(`${apiUrl}/health`, { signal: AbortSignal.timeout(2000) });
+    const health = await fetchDeckAllowed(`${apiUrl}/health`, { signal: AbortSignal.timeout(2000) });
     if (!health.ok) {
       return {
         connected: false,
@@ -103,7 +136,7 @@ export type DeckAccessResult =
  */
 export async function fetchDecks(): Promise<DeckAccessResult> {
   try {
-    const res = await fetch(`${getAgentDeckApiUrl()}/api/launch/decks`, {
+    const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/launch/decks`, {
       signal: AbortSignal.timeout(5000),
     });
     const json = (await res.json().catch(() => null)) as
@@ -133,7 +166,7 @@ export async function proposePlaybookPatch(
   runId: string,
   proposal: ReflectProposal & { playbook_id: string }
 ): Promise<{ id: string; playbookId: string | null }> {
-  const res = await fetch(`${getAgentDeckApiUrl()}/api/playbook-patches`, {
+  const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/playbook-patches`, {
     method: "POST",
     headers: {
       ...DEALER_HEADERS,
@@ -164,7 +197,7 @@ export function agentDeckPatchesUrl(): string {
 }
 
 export async function fetchPlaybook(playbookId: string): Promise<{ id: string; title: string; body: string }> {
-  const res = await fetch(`${getAgentDeckApiUrl()}/api/playbooks/${playbookId}`, {
+  const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/playbooks/${playbookId}`, {
     headers: DASHBOARD_HEADERS,
     signal: AbortSignal.timeout(8000),
   });
@@ -178,7 +211,7 @@ export async function updatePlaybookBody(
   playbookId: string,
   body: string
 ): Promise<{ id: string; title: string; body: string }> {
-  const res = await fetch(`${getAgentDeckApiUrl()}/api/playbooks/${playbookId}`, {
+  const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/playbooks/${playbookId}`, {
     method: "PUT",
     headers: { ...DASHBOARD_HEADERS, "Content-Type": "application/json" },
     body: JSON.stringify({ body }),

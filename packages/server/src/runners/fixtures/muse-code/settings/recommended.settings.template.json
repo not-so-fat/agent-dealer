@@ -27,7 +27,7 @@
   "mcpServers": {
     "agent-deck": {
       "type": "streamable-http",
-      "url": "http://127.0.0.1:1110/mcp",
+      "url": "http://127.0.0.1:42220/mcp",
       "headers": {
         "x-agent-deck-deck-id": "<DECK_ID>",
         "x-agent-deck-workspace": "<WORKTREE>"

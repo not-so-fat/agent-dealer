@@ -135,7 +135,7 @@ function scopedCodexHomeApprovingSendGate(): string {
   tempHomes.push(dir);
   fs.writeFileSync(
     path.join(dir, "config.toml"),
-    '[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:1110/mcp"\n' +
+    '[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:42220/mcp"\n' +
       'disabled_tools = ["call_service_tool"]\n\n' +
       '[mcp_servers.agent-deck.tools.call_service_tool]\napproval_mode = "approve"\n'
   );
@@ -148,7 +148,7 @@ function scopedCodexHome(disabledTools: string[] | null): string {
   const denial = disabledTools ? `disabled_tools = ${JSON.stringify(disabledTools)}\n` : "";
   fs.writeFileSync(
     path.join(dir, "config.toml"),
-    `[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:1110/mcp"\n${denial}`
+    `[mcp_servers.agent-deck]\nurl = "http://127.0.0.1:42220/mcp"\n${denial}`
   );
   return dir;
 }

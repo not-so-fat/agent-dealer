@@ -605,7 +605,13 @@ test("NOT-145: clean timeout with existing commits still retries without losing 
   assert.ok(!fs.existsSync(roleWorktreePath(repo, dev.id, "developer")), "clean tip allows worktree remove");
 });
 
-test("NOT-113: keychain stderr on a dirty crash surfaces auth/keychain after salvage on the retry path", async () => {
+test("NOT-113: keychain stderr on a dirty crash surfaces auth/keychain after salvage on the retry path", async (t) => {
+  // The retry path is the NOT-368 "live probe passes" branch: stub the probe
+  // instead of asking the real Cursor CLI, whose answer depends on the host's
+  // login (the suite-owned HOME is never logged in).
+  const { setRuntimeIssuesUncachedForTests } = await import("../adapters/agent-health.js");
+  setRuntimeIssuesUncachedForTests(async () => []);
+  t.after(() => setRuntimeIssuesUncachedForTests(null));
   const issueId = await makeIssue();
   const keychainLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-keychain-")), "session.ndjson");
   fs.writeFileSync(

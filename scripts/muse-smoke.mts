@@ -8,11 +8,16 @@
  * STARTS A PAID MODEL SESSION and sends the prompt below to Meta's contributor tier (content may be
  * used for product improvement). CI never runs this; it refuses to run without MUSE_SMOKE=1.
  *
- *   MUSE_SMOKE=1 MUSE_SMOKE_DECK_ID=<deck> npm run smoke:muse
+ *   MUSE_SMOKE=1 MUSE_SMOKE_DECK_ID=<deck> MUSE_SMOKE_AGENT_DECK_URL=<mcp-url> npm run smoke:muse
  *
  * Needs `muse` installed and logged in (`muse login` or META_API_KEY); MUSE_CLI overrides the binary.
- * MUSE_SMOKE_DECK_ID is the Agent Deck that will be bound to the session; MUSE_SMOKE_AGENT_DECK_URL
- * optionally overrides the Agent Deck MCP endpoint (default: the configured endpoint).
+ * MUSE_SMOKE_DECK_ID is the Agent Deck that will be bound to the session.
+ *
+ * NOT-802 R2: this is the intentional live-smoke configuration — separate from
+ * every reusable fixture template (those use the suite test-endpoint
+ * placeholder, never a live URL). The Agent Deck MCP endpoint is required
+ * explicitly via MUSE_SMOKE_AGENT_DECK_URL; without it the smoke exits before
+ * spawning Muse, so an unconfigured run can never reach ambient configuration.
  */
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -31,6 +36,16 @@ if (process.env.MUSE_SMOKE !== "1") {
 const deckId = process.env.MUSE_SMOKE_DECK_ID?.trim();
 if (!deckId) {
   console.error("Refusing to run: set MUSE_SMOKE_DECK_ID to the Agent Deck this smoke session should receive.");
+  process.exit(2);
+}
+
+// NOT-802 R2: explicit live endpoint required — exit before spawning Muse.
+const agentDeckUrl = process.env.MUSE_SMOKE_AGENT_DECK_URL?.trim();
+if (!agentDeckUrl) {
+  console.error(
+    "Refusing to run: set MUSE_SMOKE_AGENT_DECK_URL to the Agent Deck MCP endpoint this smoke session should use. " +
+      "Unconfigured runs exit before spawning Muse."
+  );
   process.exit(2);
 }
 
@@ -73,7 +88,7 @@ const result = await runMuseDeveloperSession({
   policy: { worktreeWrite: true } as never,
   model: MUSE_CODE_CONTRIBUTOR_MODEL,
   deckId,
-  agentDeckUrl: process.env.MUSE_SMOKE_AGENT_DECK_URL?.trim() || null,
+  agentDeckUrl,
   prompt: PROMPT,
   cwd: worktree,
   timeoutMs: Number(process.env.MUSE_SMOKE_TIMEOUT_MS ?? 5 * 60_000),
