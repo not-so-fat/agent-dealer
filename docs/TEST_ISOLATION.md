@@ -81,7 +81,14 @@ the suite root. A per-file root nested inside a suite root is named
 `adt-<pid>` instead of `agent-dealer-test-<pid>`. That keeps tsx's IPC socket
 (`$TMPDIR/tsx-<uid>/<pid>.pipe`) under the 104-byte Unix socket path limit
 with a macOS TMPDIR; two full-length levels exceed it, and every tsx child
-fails with EADDRINUSE. Teardown runs after success, failure, and catchable
+fails with EADDRINUSE. A root is nested only when TMPDIR is the inherited
+`AGENT_DEALER_TEST_SCRATCH_ROOT` and carries the suite marker. A supplied
+TMPDIR that merely shares the name is treated as a top-level parent, so it
+gets the full prefix and crash recovery still finds it. Roots are always
+created fresh; an existing directory is never adopted. A very long supplied
+TMPDIR can still push tsx's socket past the limit. That is a property of
+the host's TMPDIR, the same as without the suite, and the fix is a shorter
+TMPDIR (recorded decision). Teardown runs after success, failure, and catchable
 interruption, after child processes stop: the runners forward SIGTERM/SIGINT
 to the whole test tree (child + group + TMPDIR/ppid scan, daemonized survivors
 included) and resolve only after the tree stops. Preload-only entry points
