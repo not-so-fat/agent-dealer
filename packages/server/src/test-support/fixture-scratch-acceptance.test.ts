@@ -4,6 +4,8 @@
 // - Migration, failure-log, Git, and spawned-CLI fixtures allocate under a
 //   supplied temporary parent; every run-owned artifact is cleaned.
 // - A TERM'd fixture child cleans up after its own children stop.
+// - Preload-only entry points (direct command, baseline verifier) leave no
+//   `agent-dealer-test-*` behind on success or failure.
 // - A simulated abandoned run is recovered; a concurrently active suite and
 //   unrelated directories (including historical `dealer-*` leftovers) survive.
 // - Debug retention (`AGENT_DEALER_KEEP_TEST_SCRATCH=1`) preserves everything.
@@ -21,6 +23,9 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../
 const { recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX } = await import(
   "../../../../scripts/test/test-scratch.mjs"
 ) as typeof import("../../../../scripts/test/test-scratch.mjs");
+const { runNodeTestChild } = await import("../../../../scripts/test/run-node-test-child.mjs") as typeof import(
+  "../../../../scripts/test/run-node-test-child.mjs"
+);
 
 test("R4: fixture allocations route through suite-owned scratch", (t) => {
   const scratch = suiteScratchRoot();
@@ -171,6 +176,143 @@ test("R4: TERM'd fixture cleans up after its children stop", async () => {
       childAlive = false;
     }
     assert.equal(childAlive, false, "TERM'd fixture child is gone");
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("R4: runner TERM waits for the whole tree before scratch teardown", async (t) => {
+  // Exercises the real runner path (`runNodeTestChild`), not a self-cleaning
+  // fixture: the test child daemonizes a sleeper (detached, new group) and
+  // traps SIGTERM without killing it. The runner must TERM/KILL the tree and
+  // resolve only after every descendant stops — caller teardown then removes
+  // the fixture dir. Needs /proc for the tree scan (Linux); CI runs this.
+  if (!fs.existsSync("/proc/self/environ")) {
+    t.skip("needs /proc (Linux) for the process-tree scan — CI runs this");
+    return;
+  }
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-runner-"));
+  try {
+    const fixtureDir = fs.mkdtempSync(path.join(parent, "fixture-"));
+    fs.writeFileSync(path.join(fixtureDir, "work.txt"), "in progress\n");
+    const childScript = [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "const { spawn } = require('node:child_process');",
+      `const parent = ${JSON.stringify(parent)};`,
+      // Daemonized sleeper: detached into its own group, unref'd — it survives
+      // a bare child.kill('SIGTERM') and a group kill of the test child.
+      "const sleeper = spawn('sleep', ['60'], { stdio: 'ignore', detached: true });",
+      "sleeper.unref();",
+      "fs.writeFileSync(path.join(parent, 'sleeper.pid'), String(sleeper.pid));",
+      "fs.writeFileSync(path.join(parent, 'ready'), '1');",
+      "// Deliberately do NOT kill the sleeper here — the runner must.",
+      "process.on('SIGTERM', () => { process.exit(143); });",
+      "setInterval(() => {}, 1000);",
+    ].join("\n");
+    const scriptPath = path.join(parent, "runner-child.cjs");
+    fs.writeFileSync(scriptPath, childScript);
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      TMPDIR: fixtureDir,
+      TMP: fixtureDir,
+      TEMP: fixtureDir,
+      AGENT_DEALER_TEST_SCRATCH_ROOT: parent,
+      R4_RUNNER_PARENT: parent,
+    };
+    delete childEnv.AGENT_DEALER_KEEP_TEST_SCRATCH;
+    const controller = new AbortController();
+    const runPromise = runNodeTestChild([scriptPath], {
+      env: childEnv,
+      signal: controller.signal,
+      killGraceMs: 2000,
+      killWaitMs: 2000,
+    });
+    // Wait for the child to daemonize.
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      if (fs.existsSync(path.join(parent, "ready"))) break;
+      assert.ok(Date.now() < deadline, "runner child never daemonized");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const sleeperPid = Number(fs.readFileSync(path.join(parent, "sleeper.pid"), "utf8").trim());
+    assert.ok(Number.isInteger(sleeperPid) && sleeperPid > 0);
+    let sleeperAliveBefore = true;
+    try {
+      process.kill(sleeperPid, 0);
+    } catch {
+      sleeperAliveBefore = false;
+    }
+    assert.equal(sleeperAliveBefore, true, "daemonized sleeper runs before the abort");
+    // Abort the runner: it must stop the tree, then resolve.
+    controller.abort();
+    const result = await runPromise;
+    assert.equal(result.status, 143, "test child exits 143 after SIGTERM");
+    // The tree is gone AT resolve time — before caller teardown removes the dir.
+    let sleeperAliveAtResolve = true;
+    try {
+      process.kill(sleeperPid, 0);
+    } catch {
+      sleeperAliveAtResolve = false;
+    }
+    assert.equal(sleeperAliveAtResolve, false, "daemonized descendant stops before the runner resolves");
+    // Caller teardown now removes the fixture dir (scratch cleanup after stop).
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(fixtureDir), false, "fixture dir cleaned after the tree stopped");
+  } finally {
+    // Best-effort: a failed run must not leak the 60s sleeper.
+    try {
+      const pidFile = path.join(parent, "sleeper.pid");
+      if (fs.existsSync(pidFile)) {
+        const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    } catch {
+      // Best-effort.
+    }
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("R4: preload-only entry points leave no scratch behind on success or failure", () => {
+  // The documented direct command and every per-file baseline-verifier
+  // invocation use the shared preload without either suite runner. Each such
+  // process must remove exactly the root it allocated — later recovery does
+  // not satisfy cleanup-on-completion, and a baseline run would otherwise
+  // create hundreds of new leftovers.
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-preload-"));
+  try {
+    const preload = path.join(repoRoot, "scripts/test/preload.mjs");
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: parent, TMP: parent, TEMP: parent };
+    delete baseEnv.AGENT_DEALER_KEEP_TEST_SCRATCH;
+    const leftovers = () =>
+      fs.readdirSync(parent).filter((e) => e.startsWith(TEST_SCRATCH_PREFIX));
+
+    // Success: the process prints its root and exits 0 — the root is gone.
+    const ok = spawnSync(
+      process.execPath,
+      ["--import", preload, "-e", "console.log(process.env.AGENT_DEALER_TEST_SCRATCH_ROOT)"],
+      { env: baseEnv, encoding: "utf8" },
+    );
+    assert.equal(ok.status, 0, `preload-only success exits 0: ${ok.stderr}`);
+    const root = ok.stdout.trim().split("\n").pop()!.trim();
+    assert.ok(root.startsWith(parent), `scratch root ${root} is under the supplied parent`);
+    assert.equal(fs.existsSync(root), false, "preload scratch removed on success");
+    assert.deepEqual(leftovers(), [], "no agent-dealer-test-* leftovers after success");
+
+    // Failure: a preload-only process that exits 1 still cleans up.
+    const fail = spawnSync(process.execPath, ["--import", preload, "-e", "process.exit(1)"], {
+      env: baseEnv,
+      encoding: "utf8",
+    });
+    assert.equal(fail.status, 1);
+    assert.deepEqual(leftovers(), [], "no agent-dealer-test-* leftovers after failure");
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
   }

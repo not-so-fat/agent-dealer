@@ -1,35 +1,248 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 /**
  * Run a Node test child with inherited stdio. Unlike spawnSync, the parent event loop
  * stays live so production-port sentinel connection handlers can run while tests execute.
  *
  * NOT-802 R4: `signal` (an AbortSignal) forwards catchable interruptions to the
- * child — SIGTERM/SIGINT to the runner SIGTERMs the child, escalates to SIGKILL
- * after 5s, and resolves on the child's close so the runner tears down scratch
- * only after its child processes stop.
+ * whole test process tree — SIGTERM/SIGINT to the runner SIGTERMs the child,
+ * its process group, and every scanned descendant (including daemonized
+ * fixtures that left the group via setsid), escalates to SIGKILL after
+ * `killGraceMs`, and resolves only after the tree stops, so the runner tears
+ * down scratch after child processes stop. Normal completion also reaps
+ * leaked daemonized survivors before resolving.
  */
-export function runNodeTestChild(argv, { cwd, env, signal, killGraceMs = 5000 } = {}) {
+
+const TEMP_ENV_KEYS = ["TMPDIR", "TMP", "TEMP"];
+
+function readProcStat(pid) {
+  try {
+    const raw = fs.readFileSync(path.join("/proc", String(pid), "stat"), "utf8");
+    const rest = raw.slice(raw.lastIndexOf(")") + 2).split(" ");
+    const ppid = Number(rest[1]);
+    const startTime = rest[19];
+    if (!Number.isInteger(ppid)) return null;
+    return {
+      ppid,
+      state: rest[0] ?? "",
+      startTime: startTime && /^\d+$/.test(startTime) ? startTime : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function envPointsInto(pid, dir) {
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join("/proc", String(pid), "environ"));
+  } catch {
+    return false;
+  }
+  if (raw.length === 0) return false;
+  const nested = dir.endsWith("/") ? dir : `${dir}/`;
+  for (const entry of raw.toString("utf8").split("\0")) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) continue;
+    if (!TEMP_ENV_KEYS.includes(entry.slice(0, eq))) continue;
+    const value = entry.slice(eq + 1);
+    if (value === dir || value.startsWith(nested)) return true;
+  }
+  return false;
+}
+
+/**
+ * Pids belonging to the test tree: the child itself, every same-uid process
+ * whose TMPDIR/TMP/TEMP points under `scratchRoot` (daemonized fixtures keep
+ * that env even after reparenting to init), plus every descendant of those via
+ * the ppid chain (a child that overrode TMPDIR is still the tree's). Never
+ * includes this process, its ancestors, or pid 0/1. Returns [] where /proc is
+ * unavailable (fallback: the caller still signals the child + group).
+ */
+function listTreePids(childPid, scratchRoot) {
+  let names;
+  try {
+    names = fs.readdirSync("/proc");
+  } catch {
+    return [];
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const target = scratchRoot ? path.resolve(scratchRoot) : null;
+  const entries = new Map();
+  const parentOf = new Map();
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    const stat = readProcStat(pid);
+    if (!stat) continue;
+    parentOf.set(pid, stat.ppid);
+    if (stat.state === "Z" || stat.state === "X") continue;
+    if (uid !== null) {
+      try {
+        if (fs.statSync(path.join("/proc", name)).uid !== uid) continue;
+      } catch {
+        continue;
+      }
+    }
+    const matches =
+      pid === childPid || (target !== null && envPointsInto(pid, target));
+    entries.set(pid, { pid, ppid: stat.ppid, matches, startTime: stat.startTime });
+  }
+  const protectedPids = new Set([0, 1]);
+  for (let p = process.pid, guard = 0; p > 0 && guard < 4096; guard++) {
+    protectedPids.add(p);
+    p = parentOf.get(p);
+    if (p === undefined) break;
+  }
+  const children = new Map();
+  for (const e of entries.values()) {
+    const list = children.get(e.ppid);
+    if (list) list.push(e.pid);
+    else children.set(e.ppid, [e.pid]);
+  }
+  const result = new Map();
+  const stack = [...entries.values()].filter((e) => e.matches).map((e) => e.pid);
+  while (stack.length > 0) {
+    const pid = stack.pop();
+    if (result.has(pid) || protectedPids.has(pid)) continue;
+    const entry = entries.get(pid);
+    if (!entry) continue;
+    result.set(pid, entry.startTime);
+    for (const child of children.get(pid) ?? []) stack.push(child);
+  }
+  return [...result.entries()].map(([pid, startTime]) => ({ pid, startTime }));
+}
+
+function isSameProcess(pid, startTime) {
+  if (startTime === null) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return readProcStat(pid)?.startTime === startTime;
+}
+
+function signalTree(list, signal) {
+  for (const { pid, startTime } of list) {
+    if (!isSameProcess(pid, startTime)) continue;
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Exited between the scan and the signal, or not ours.
+    }
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForTreeGone(list, timeoutMs, pollMs = 50) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const alive = list.filter(({ pid, startTime }) => isSameProcess(pid, startTime));
+    if (alive.length === 0) return [];
+    if (Date.now() >= deadline) return alive;
+    await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
+}
+
+export function runNodeTestChild(
+  argv,
+  { cwd, env, signal, killGraceMs = 5000, killWaitMs = 5000 } = {},
+) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, argv, { cwd, env, stdio: "inherit" });
+    // Detached: the child leads a fresh process group, so group signals reach
+    // exactly this tree and never the runner's own group.
+    const child = spawn(process.execPath, argv, {
+      cwd,
+      env,
+      stdio: "inherit",
+      detached: process.platform !== "win32",
+    });
+    const childPid = child.pid ?? null;
+    const scratchRoot =
+      env?.AGENT_DEALER_TEST_SCRATCH_ROOT?.trim() ||
+      process.env.AGENT_DEALER_TEST_SCRATCH_ROOT?.trim() ||
+      null;
     let settled = false;
+    let escalation;
+
+    const signalGroup = (sig) => {
+      if (childPid === null || process.platform === "win32") return;
+      try {
+        process.kill(-childPid, sig);
+      } catch {
+        // Group already gone.
+      }
+    };
+
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (signal) signal.removeEventListener("abort", onAbort);
       if (escalation) clearTimeout(escalation);
-      resolve(value);
+      // The immediate child closed — reap any daemonized survivors (a tmux
+      // server, a detached sleeper) before resolving, so caller teardown runs
+      // after the whole tree stops. Covers success, failure, and interruption.
+      void (async () => {
+        try {
+          const survivors =
+            childPid !== null ? listTreePids(childPid, scratchRoot) : [];
+          const alive = survivors.filter(({ pid, startTime }) =>
+            pid !== childPid && isSameProcess(pid, startTime),
+          );
+          if (alive.length > 0) {
+            signalTree(alive, "SIGTERM");
+            const remaining = await waitForTreeGone(alive, killGraceMs);
+            if (remaining.length > 0) {
+              signalTree(remaining, "SIGKILL");
+              await waitForTreeGone(remaining, killWaitMs);
+            }
+          }
+        } catch {
+          // Best-effort: the caller's teardown still runs.
+        }
+        resolve(value);
+      })();
     };
-    let escalation;
+
     const onAbort = () => {
       try {
         child.kill("SIGTERM");
       } catch {
         // Already gone.
       }
+      signalGroup("SIGTERM");
+      // Daemonized descendants that left the group still match the tree scan
+      // (TMPDIR env, ppid chain) while the child is alive — TERM them now,
+      // before the child exits and orphans them to init.
+      try {
+        if (childPid !== null) {
+          const tree = listTreePids(childPid, scratchRoot).filter(
+            ({ pid }) => pid !== childPid,
+          );
+          signalTree(tree, "SIGTERM");
+        }
+      } catch {
+        // Best-effort; the escalation below retries with SIGKILL.
+      }
       escalation = setTimeout(() => {
         try {
           child.kill("SIGKILL");
+        } catch {
+          // Already gone.
+        }
+        signalGroup("SIGKILL");
+        try {
+          if (childPid !== null) {
+            signalTree(listTreePids(childPid, scratchRoot), "SIGKILL");
+          }
         } catch {
           // Already gone.
         }

@@ -33,6 +33,8 @@ export const TEST_SCRATCH_RECOVERY_RECENT_MS = 60 * 60 * 1000;
 let cachedScratchRoot = null;
 /** TMPDIR (or os tmpdir) before the suite rewrites TMPDIR to the owned scratch root. */
 let cachedSuppliedTmpdirParent = null;
+/** Preload teardown installs once per process (see installTestScratchTeardown). */
+let teardownInstalled = false;
 
 export function getSuppliedTmpdirParent() {
   return cachedSuppliedTmpdirParent ?? process.env.TMPDIR?.trim() ?? os.tmpdir();
@@ -50,6 +52,12 @@ export function ensureTestScratchRoot() {
   cachedSuppliedTmpdirParent = parent;
   const root = path.join(parent, `${TEST_SCRATCH_PREFIX}${process.pid}`);
   fs.mkdirSync(root, { recursive: true });
+  // Private suite root: 0700 regardless of umask (see test-home.mjs).
+  try {
+    fs.chmodSync(root, 0o700);
+  } catch {
+    // Best effort on filesystems without POSIX modes.
+  }
   process.env.AGENT_DEALER_TEST_SCRATCH_ROOT = root;
   process.env.TMPDIR = root;
   process.env.TMP = root;
@@ -63,7 +71,41 @@ export function ensureTestScratchRoot() {
     // Marker is advisory; the root itself is what matters.
   }
   cachedScratchRoot = root;
+  installTestScratchTeardown();
   return root;
+}
+
+/**
+ * NOT-802 R4: teardown for preload-only entry points (the documented direct
+ * command and every per-file baseline-verifier invocation), which use the
+ * shared preload without either suite runner. Without this, each such process
+ * leaves one `agent-dealer-test-*` tree behind — a baseline run can create
+ * hundreds of new leftovers that later recovery must reap.
+ *
+ * The `exit` handler removes exactly the root this process allocated
+ * (`cachedScratchRoot`): a top-level root for preload-only runs, a nested root
+ * for children of the suite runners (the runner's explicit teardown owns the
+ * parent). Explicit runners double-remove harmlessly (rm force + exists check).
+ * Respects `AGENT_DEALER_KEEP_TEST_SCRATCH=1` via removeTestScratchRoot.
+ * Runs on success and failure; catchable interruptions that terminate the
+ * process also run it, after the test runner has settled its workers.
+ */
+export function installTestScratchTeardown() {
+  if (teardownInstalled) {
+    return;
+  }
+  teardownInstalled = true;
+  process.on("exit", () => {
+    const root = cachedScratchRoot;
+    if (!root) {
+      return;
+    }
+    try {
+      removeTestScratchRoot(root);
+    } catch {
+      // Exit-time teardown is best-effort; explicit runners surface errors.
+    }
+  });
 }
 
 /**

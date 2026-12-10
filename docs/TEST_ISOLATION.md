@@ -30,20 +30,26 @@ point — and it is still guarded fail-closed: the TypeScript guard
 ## What the guard does (R1–R4)
 
 **R1 — Deck isolation.** Ambient Deck URLs are stripped to the suite default
-(`http://127.0.0.1:42221`, MCP = API − 1); only the suite default and
-explicitly declared test-owned endpoints (`AGENT_DEALER_TEST_ALLOWED_DECK_URLS`
-or `registerTestOwnedDeckUrl()`, e.g. `startEphemeralDeck()`) are permitted.
-Subprocess Deck ports are pinned to `0` (unreachable). Inherited
+(`http://127.0.0.1:42221`, MCP = API − 1); only declared test-owned endpoints
+are permitted — either suite default, an `AGENT_DEALER_TEST_ALLOWED_DECK_URLS`
+entry, or `registerTestOwnedDeckUrl()` (e.g. `startEphemeralDeck()`, which
+registers before asserting). Loopback fixtures need the same declaration as any
+other host: there is no implicit loopback allow, and a redirect to an
+undeclared localhost service is refused before connecting. Subprocess Deck
+ports are pinned to `0` (unreachable). Inherited
 `AGENT_DEALER_TEST_ISOLATION` never skips the guard and an inherited
 `AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS` is deleted — a test that needs
-the read-only escape hatch sets it explicitly in-test. Deck fetches go through
-`fetchDeckAllowed()`, which re-checks every redirect hop.
+the read-only escape hatch sets it explicitly in-test. Every Deck fetch,
+including the playbooks route, goes through `fetchDeckAllowed()`, which
+re-checks every redirect hop.
 
 **R2 — HOME isolation.** The suite owns `HOME`, `XDG_*`, `AGENT_DEALER_HOME`,
 `AGENT_DECK_HOME`, `CODEX_HOME`, `CURSOR_INDIVIDUAL_HOME`, and
 `CLAUDE_MCP_CONFIG` (see `scripts/test/test-home.mjs` and
-`test-support/suite-home.ts`). Live Muse probes require an explicit
-`AGENT_DEALER_MUSE_PROBE_ENDPOINT` (`test:unit` sets
+`test-support/suite-home.ts`), all mode 0700 regardless of umask. Live Muse
+probes require an explicit `AGENT_DEALER_MUSE_PROBE_ENDPOINT` pointing at an
+isolated stand-in `muse` binary under the suite root — the probe spawns exactly
+that binary, never the ambient one (`test:unit` sets
 `AGENT_DEALER_SKIP_LIVE_PROBE=1` to skip without spawning). Reusable fixture
 templates use the `42221`/`42220` placeholder; `scripts/muse-smoke.mts` is the
 separate intentional live-smoke configuration and requires an explicit
@@ -58,9 +64,12 @@ scan, daemonized servers included).
 
 **R4 — scratch lifecycle.** Fixtures allocate via `allocateFixtureDir()` under
 the suite root. Teardown runs after success, failure, and catchable
-interruption (runners forward SIGTERM/SIGINT to the test child and wait for
-its close). Roots abandoned by uncatchable interruptions are reclaimed at the
-next suite start by ownership-checked `recoverAbandonedTestScratch()`:
+interruption, after child processes stop: the runners forward SIGTERM/SIGINT
+to the whole test tree (child + group + TMPDIR/ppid scan, daemonized survivors
+included) and resolve only after the tree stops, and preload-only entry points
+(direct command, baseline verifier) remove exactly the root they allocated via
+an `exit` handler. Roots abandoned by uncatchable interruptions are reclaimed
+at the next suite start by ownership-checked `recoverAbandonedTestScratch()`:
 `agent-dealer-test-*` prefix, real directory, same uid, dead marker pid (or
 old and unmarked), never the live run's own root. Active suites, unrelated
 directories, and historical `dealer-*` leftovers always survive.

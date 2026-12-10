@@ -46,8 +46,11 @@ export function ensureSuiteHome(scratchRoot) {
   for (const dir of [home, configHome, dataHome, stateHome, cacheHome, dealerHome, deckHome, codexHome, cursorHome]) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  // Private roots: client credential dirs must not be group/world readable.
-  for (const dir of [dealerHome, deckHome, codexHome, cursorHome]) {
+  // Private HOME: every suite-owned root — the scratch root itself, HOME, the
+  // XDG configuration/data roots, and the Dealer/Deck/client data roots — is
+  // mode 0700 regardless of the process umask (022 would otherwise leave HOME
+  // and XDG dirs at 0755). mkdir's mode is masked by the umask, so chmod after.
+  for (const dir of [scratchRoot, home, configHome, dataHome, stateHome, cacheHome, dealerHome, deckHome, codexHome, cursorHome]) {
     try {
       fs.chmodSync(dir, 0o700);
     } catch {
