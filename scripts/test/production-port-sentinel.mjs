@@ -130,13 +130,7 @@ function ownerHoldsSentinelPorts(owner) {
  * is the one that owner writes, not a copy or a forged file naming its pid.
  * Linux: the owner's /proc fds. Elsewhere: lsof. Unverifiable means false.
  */
-function ownerHoldsLog(owner, file) {
-  let want;
-  try {
-    want = fs.statSync(file);
-  } catch {
-    return false;
-  }
+function ownerHoldsLog(owner, file, want) {
   if (fs.existsSync("/proc/self/fd")) {
     let fds;
     try {
@@ -163,9 +157,17 @@ function ownerHoldsLog(owner, file) {
   return r.status === 0 && String(r.stdout ?? "").split("\n").some((l) => l === `n${real}`);
 }
 
-function countLoggedConnections(file) {
-  const lines = fs.readFileSync(file, "utf8").split("\n");
-  return lines.filter((line) => line === "connection").length;
+/** Count through an fd pinned at attach time: retargeting the path changes nothing. */
+function countLoggedConnections(fd) {
+  const size = fs.fstatSync(fd).size;
+  const buf = Buffer.alloc(size);
+  let off = 0;
+  while (off < size) {
+    const n = fs.readSync(fd, buf, off, size - off, off);
+    if (n === 0) break;
+    off += n;
+  }
+  return buf.toString("utf8", 0, off).split("\n").filter((line) => line === "connection").length;
 }
 
 /**
@@ -177,24 +179,45 @@ function countLoggedConnections(file) {
 export function attachToActiveProductionSentinel() {
   const file = process.env[PRODUCTION_SENTINEL_LOG_ENV]?.trim();
   if (!file) return null;
-  let owner;
+  // Open once and verify that very file: every later read goes through this
+  // fd, so a symlink or path swapped after attaching cannot redirect counts.
+  let fd;
   try {
-    owner = JSON.parse(fs.readFileSync(file, "utf8").split("\n")[0] ?? "").owner;
+    fd = fs.openSync(file, "r");
   } catch {
     return null;
   }
-  if (!Number.isInteger(owner) || owner <= 1 || !isAncestor(owner)) return null;
-  if (!ownerHoldsSentinelPorts(owner)) return null;
-  if (!ownerHoldsLog(owner, file)) return null;
-  const start = countLoggedConnections(file);
+  let owner;
+  let pinned;
+  try {
+    pinned = fs.fstatSync(fd);
+    const head = Buffer.alloc(Math.min(pinned.size, 256));
+    fs.readSync(fd, head, 0, head.length, 0);
+    owner = JSON.parse(head.toString("utf8").split("\n")[0] ?? "").owner;
+  } catch {
+    fs.closeSync(fd);
+    return null;
+  }
+  if (
+    !Number.isInteger(owner) ||
+    owner <= 1 ||
+    !isAncestor(owner) ||
+    !ownerHoldsSentinelPorts(owner) ||
+    !ownerHoldsLog(owner, file, pinned)
+  ) {
+    fs.closeSync(fd);
+    return null;
+  }
+  const start = countLoggedConnections(fd);
   return {
     owner,
     file,
     connections: () => {
+      // The owner closes and removes its log when it stops: attachment is void.
+      if (!ownerHoldsLog(owner, file, pinned)) return Number.POSITIVE_INFINITY;
       try {
-        return countLoggedConnections(file) - start;
+        return countLoggedConnections(fd) - start;
       } catch {
-        // The owner removed its log: it stopped, so attachment is void.
         return Number.POSITIVE_INFINITY;
       }
     },

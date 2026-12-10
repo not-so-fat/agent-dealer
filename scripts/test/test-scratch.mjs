@@ -185,13 +185,22 @@ function teardownForSignal(signal, exitCode) {
  * processes and root. Runners call this before removeTestScratchRoot().
  */
 let survivorWarningPrinted = false;
+/** Identities an earlier teardown call recorded for `root` ([] when none). */
+function readSurvivorRecords(root) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, TEST_SCRATCH_SURVIVORS), "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 export function stopScratchUsersBeforeRemoval(root) {
   if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH === "1") {
     return true;
   }
   let survivors;
   try {
-    survivors = stopTestScratchTreeSync(root);
+    survivors = stopTestScratchTreeSync(root, { known: readSurvivorRecords(root) });
   } catch (error) {
     survivors = [{ pid: -1, error: String(error) }];
   }

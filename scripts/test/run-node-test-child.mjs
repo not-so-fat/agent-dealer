@@ -274,16 +274,33 @@ function sleepSync(ms) {
  * member that loses its matching parent mid-teardown is still waited for. The
  * tree is rescanned while waiting (children of every known member, whatever
  * their env), so descendants created during shutdown are caught as long as
- * they appear while a known member is alive. Returns the known members and
+ * they appear while a known member is alive. `known` carries identities
+ * recorded by an earlier call (`.survivors.json`).
+ *
+ * Off Linux, identity is ps `lstart` (one-second resolution) plus the command
+ * line: a pid reused within the same second by the same command is
+ * indistinguishable there. Accepted limit (recorded decision) — macOS has no
+ * finer portable process identity, and Linux, the CI host, uses /proc start
+ * ticks. Returns the known members and
  * scan members still alive at the end (normally none); callers must not
  * remove scratch while any remain.
  */
-export function stopTestScratchTreeSync(scratchRoot, { graceMs = 3000, killWaitMs = 2000, rounds = 3, pollMs = 50 } = {}) {
+export function stopTestScratchTreeSync(
+  scratchRoot,
+  { graceMs = 3000, killWaitMs = 2000, rounds = 3, pollMs = 50, known: priorKnown = [] } = {},
+) {
   const known = new Map();
   const keyOf = ({ pid, startTime }) => `${pid}:${startTime}`;
+  // Identities recorded by an earlier teardown call (e.g. the signal handler
+  // before the exit hook) stay members until they exit.
+  for (const member of priorKnown) {
+    if (member && Number.isInteger(member.pid) && member.pid > 0) known.set(keyOf(member), member);
+  }
   const alive = () => [...known.values()].filter(({ pid, startTime, via }) => isSameProcess(pid, startTime, via));
   const absorb = (signal) => {
-    const pids = [...known.values()].map(({ pid }) => pid);
+    // Seed only with members verified alive now: an exited member's pid may
+    // already belong to an unrelated process whose children are not ours.
+    const pids = alive().map(({ pid }) => pid);
     for (const member of scanScratchTree(scratchRoot, pids)) {
       const key = keyOf(member);
       if (known.has(key)) continue;
