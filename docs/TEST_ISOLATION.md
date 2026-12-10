@@ -77,7 +77,11 @@ is gone. Process cleanup stays tied to the fixture session (scratch-root TMPDIR
 scan, daemonized servers included).
 
 **R4 — scratch lifecycle.** Fixtures allocate via `allocateFixtureDir()` under
-the suite root. Teardown runs after success, failure, and catchable
+the suite root. A per-file root nested inside a suite root is named
+`adt-<pid>` instead of `agent-dealer-test-<pid>`. That keeps tsx's IPC socket
+(`$TMPDIR/tsx-<uid>/<pid>.pipe`) under the 104-byte Unix socket path limit
+with a macOS TMPDIR; two full-length levels exceed it, and every tsx child
+fails with EADDRINUSE. Teardown runs after success, failure, and catchable
 interruption, after child processes stop: the runners forward SIGTERM/SIGINT
 to the whole test tree (child + group + TMPDIR/ppid scan, daemonized survivors
 included) and resolve only after the tree stops. Preload-only entry points

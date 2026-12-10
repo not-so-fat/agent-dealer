@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { allocateFixtureDir, removeFixtureDir, suiteScratchRoot } from "./fixture-scratch.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-const { recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX, TEST_SCRATCH_SURVIVORS } = await import(
+const { NESTED_TEST_SCRATCH_PREFIX, recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX, TEST_SCRATCH_SURVIVORS } = await import(
   "../../../../scripts/test/test-scratch.mjs"
 ) as typeof import("../../../../scripts/test/test-scratch.mjs");
 const { captureProcessIdentity, isSameProcess, runNodeTestChild, stopTestScratchTreeSync } = await import("../../../../scripts/test/run-node-test-child.mjs") as typeof import(
@@ -617,6 +617,39 @@ test("R4: recorded survivors never make teardown signal the runner, its ancestor
   assert.deepEqual(survivors, [], "no record was adopted as a tree member");
   assert.ok(isSameProcess(bystander.pid, bystander.startTime, bystander.via), "unverified records were not signalled");
   assert.ok(isSameProcess(self.pid, self.startTime, self.via), "the caller is untouched");
+});
+
+test("R4: per-file roots nested in a suite root stay short enough for tsx IPC sockets", (t) => {
+  // tsx listens on $TMPDIR/tsx-<uid>/<pid>.pipe. A runner root plus a nested
+  // per-file root under a macOS TMPDIR (/var/folders/xx/<28 chars>/T/) must
+  // keep that path within the 104-byte sun_path limit (Linux: 108).
+  const macTmpdir = "/var/folders/ab/abcdefghijklmnopqrstuvwxyz01/T";
+  const worst = path.join(
+    macTmpdir,
+    `${TEST_SCRATCH_PREFIX}99999`,
+    `${NESTED_TEST_SCRATCH_PREFIX}99999`,
+    "tsx-501",
+    "99999.pipe",
+  );
+  assert.ok(Buffer.byteLength(worst) < 104, `worst-case macOS tsx pipe path is ${Buffer.byteLength(worst)} bytes`);
+
+  const outer = fs.mkdtempSync(path.join(os.tmpdir(), "r4-nest-"));
+  t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+  const suiteRoot = path.join(outer, `${TEST_SCRATCH_PREFIX}${process.pid}`);
+  fs.mkdirSync(suiteRoot);
+  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: suiteRoot, TMP: suiteRoot, TEMP: suiteRoot };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.AGENT_DEALER_TEST_SCRATCH_ROOT;
+  const r = spawnSync(
+    process.execPath,
+    ["--import", path.join(repoRoot, "scripts/test/preload.mjs"), "-e", "console.log(process.env.TMPDIR)"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  const nested = r.stdout.trim();
+  assert.equal(path.dirname(nested), suiteRoot, "nested root lives in the suite root");
+  assert.ok(path.basename(nested).startsWith(NESTED_TEST_SCRATCH_PREFIX), `nested root uses the short name: ${nested}`);
+  assert.equal(fs.existsSync(nested), false, "the preload-only child removed its nested root on exit");
 });
 
 test("R4: existing ~/work/tmp scratch is out of scope for deletion", () => {

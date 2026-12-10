@@ -28,6 +28,23 @@ export const TEST_SCRATCH_SURVIVORS = ".survivors.json";
 
 /** Prefix every suite-owned scratch root shares — teardown refuses to delete anything else. */
 export const TEST_SCRATCH_PREFIX = "agent-dealer-test-";
+/**
+ * Name for a per-file root nested inside a suite root. Kept short on purpose:
+ * tsx puts its IPC socket at `$TMPDIR/tsx-<uid>/<pid>.pipe`, and two full
+ * `agent-dealer-test-<pid>` levels under a macOS `/var/folders/.../T/` TMPDIR
+ * exceed the 104-byte Unix socket path limit (EADDRINUSE / ENAMETOOLONG on
+ * every tsx child). Top-level roots keep the full prefix (recovery scans it).
+ */
+export const NESTED_TEST_SCRATCH_PREFIX = "adt-";
+
+function isSuiteScratchName(scratchRoot) {
+  const name = path.basename(scratchRoot);
+  if (name.startsWith(TEST_SCRATCH_PREFIX)) return true;
+  return (
+    name.startsWith(NESTED_TEST_SCRATCH_PREFIX) &&
+    path.basename(path.dirname(scratchRoot)).startsWith(TEST_SCRATCH_PREFIX)
+  );
+}
 
 /** Liveness marker written into every suite root at creation. */
 export const TEST_SCRATCH_MARKER = ".suite.json";
@@ -60,7 +77,8 @@ export function ensureTestScratchRoot() {
   }
   const parent = process.env.TMPDIR?.trim() || os.tmpdir();
   cachedSuppliedTmpdirParent = parent;
-  const root = path.join(parent, `${TEST_SCRATCH_PREFIX}${process.pid}`);
+  const nested = path.basename(parent).startsWith(TEST_SCRATCH_PREFIX);
+  const root = path.join(parent, `${nested ? NESTED_TEST_SCRATCH_PREFIX : TEST_SCRATCH_PREFIX}${process.pid}`);
   fs.mkdirSync(root, { recursive: true });
   // Private suite root: 0700 regardless of umask (see test-home.mjs).
   try {
@@ -291,8 +309,7 @@ export function removeTestScratchRoot(scratchRoot) {
     console.log(`[agent-dealer] keeping test scratch at ${scratchRoot}`);
     return;
   }
-  const name = path.basename(scratchRoot);
-  if (!name.startsWith(TEST_SCRATCH_PREFIX)) {
+  if (!isSuiteScratchName(scratchRoot)) {
     throw new Error(`refusing to delete non-test scratch root: ${scratchRoot}`);
   }
   fs.rmSync(scratchRoot, { recursive: true, force: true });

@@ -931,6 +931,10 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         .listen(0, "127.0.0.1", () => {
           deckApiUrl = `http://127.0.0.1:${(deckServer!.address() as net.AddressInfo).port}`;
           registerTestOwnedDeckUrl(deckApiUrl);
+          // The probe hands the fake muse the derived MCP URL (API port - 1);
+          // it is never dialed, but the R1 guard requires it to be declared.
+          const mcpPort = (deckServer!.address() as net.AddressInfo).port - 1;
+          registerTestOwnedDeckUrl(`http://127.0.0.1:${mcpPort}`);
           resolve();
         });
     });

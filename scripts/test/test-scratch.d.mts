@@ -1,4 +1,5 @@
 export declare const TEST_SCRATCH_PREFIX: string;
+export declare const NESTED_TEST_SCRATCH_PREFIX: string;
 export declare const TEST_SCRATCH_MARKER: string;
 export declare const TEST_SCRATCH_RECOVERY_RECENT_MS: number;
 export declare const TEST_SCRATCH_SURVIVORS: string;
