@@ -67,15 +67,21 @@ failing_test_names() {
 }
 
 # run_suite_file <tree-root> <file-relative-to-root> <output-log> : exit code of the run.
+# NOT-802 R1: every run routes through the same Dealer test-isolation guard as
+# `npm run test:unit` (scripts/test/preload.mjs) — a baseline replay must never
+# reach the live Deck, the operator HOME, or the shared tmux server. The preload
+# path is taken from the HEAD checkout (this script's tree), never from the
+# baseline worktree, so an old baseline without the guard is still isolated.
 run_suite_file() {
   local tree="$1" rel="$2" log="$3"
+  local preload="$ROOT/scripts/test/preload.mjs"
   case "$rel" in
     apps/web/*)
-      (cd "$tree/apps/web" && node --import tsx --test "${rel#apps/web/}" >"$log" 2>&1) || return $?
+      (cd "$tree/apps/web" && node --import "$preload" --import tsx --test "${rel#apps/web/}" >"$log" 2>&1) || return $?
       ;;
     *)
-      (cd "$tree" && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 \
-        npx tsx --test "$rel" >"$log" 2>&1) || return $?
+      (cd "$tree" && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 \
+        node --import "$preload" --import tsx --test "$rel" >"$log" 2>&1) || return $?
       ;;
   esac
   return 0

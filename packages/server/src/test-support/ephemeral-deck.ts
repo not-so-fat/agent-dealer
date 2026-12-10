@@ -1,7 +1,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { assertDeckEndpointAllowedForTests } from "./deck-isolation.js";
+import { assertDeckEndpointAllowedForTests, registerTestOwnedDeckUrl } from "./deck-isolation.js";
 
 export type EphemeralDeck = {
   apiUrl: string;
@@ -43,6 +43,8 @@ export async function startEphemeralDeck(home?: string): Promise<EphemeralDeck> 
   const mcpUrl = `http://127.0.0.1:${mcpPort}`;
   assertDeckEndpointAllowedForTests(apiUrl, "ephemeral deck API");
   assertDeckEndpointAllowedForTests(mcpUrl, "ephemeral deck MCP");
+  registerTestOwnedDeckUrl(apiUrl);
+  registerTestOwnedDeckUrl(mcpUrl);
 
   return {
     apiUrl,
