@@ -4,6 +4,7 @@ import {
   ReasoningEffort as ReasoningEffortSchema,
   resolveProfileBudgetJson,
   resolveProfileModel,
+  reviewerIneligibilityReason,
   serializePermissionPolicyOverride,
   serializePhaseBudget,
 } from "@agent-dealer/shared";
@@ -80,6 +81,19 @@ export function listAgents(): AgentProfile[] {
 export function getAgent(id: string): AgentProfile | null {
   const row = getDb().prepare("SELECT * FROM agents WHERE id = ?").get(id) as AgentRow | undefined;
   return row ? rowToAgent(row) : null;
+}
+
+/**
+ * Validates a reviewer assignment for issue create/update: the profile must
+ * exist and its runtime must be able to review. Returns the 400 error text —
+ * naming the agent and why it cannot review — or null when allowed.
+ */
+export function reviewerAssignmentError(agentId: string): string | null {
+  const agent = getAgent(agentId);
+  if (!agent) return `Unknown agent profile: ${agentId}`;
+  const reason = reviewerIneligibilityReason(agent);
+  if (reason) return `Cannot assign agent "${agent.name}" (${agent.id}) as reviewer: ${reason}`;
+  return null;
 }
 
 /**
