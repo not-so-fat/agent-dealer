@@ -7,6 +7,10 @@ import os from "node:os";
 import path from "node:path";
 
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-muse-probe-"));
+// NOT-802 R2: this suite tests the probe gates themselves (disabled/fresh/backoff)
+// with injected fixture hosts — the `test:unit` SKIP flag for live probes must not
+// short-circuit the gate assertions below.
+delete process.env.AGENT_DEALER_SKIP_LIVE_PROBE;
 
 import { MUSE_CODE_CONTRIBUTOR_MODEL } from "@agent-dealer/shared";
 import { MuseCapacityHost } from "./muse-host.js";

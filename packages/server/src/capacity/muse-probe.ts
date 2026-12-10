@@ -203,27 +203,78 @@ function appendMuseProbeDiagnostic(nowMs: number, result: MuseProbeResult): void
   }
 }
 
-/** Explicit live endpoint for Muse probes under test isolation (NOT-802 R2). */
+/**
+ * Explicit live endpoint for Muse probes under test isolation (NOT-802 R2).
+ * The value is the isolated stand-in `muse` binary — an absolute path to an
+ * executable file under the suite scratch root. `runMuseCapacityProbe`
+ * spawns exactly this binary (as the host `command`), so setting the endpoint
+ * routes the probe to the stand-in instead of authorizing the ambient binary.
+ */
 export const MUSE_PROBE_ENDPOINT_ENV = "AGENT_DEALER_MUSE_PROBE_ENDPOINT";
+
+/** Trimmed endpoint value, or null when unset/blank. */
+export function getMuseProbeEndpoint(): string | null {
+  const raw = process.env[MUSE_PROBE_ENDPOINT_ENV]?.trim();
+  return raw ? raw : null;
+}
+
+function isMuseProbeIsolated(): boolean {
+  return process.env.AGENT_DEALER_TEST_ISOLATION === "1" || process.env.NODE_ENV === "test";
+}
 
 /**
  * NOT-802 R2: live Muse probes never spawn implicitly under test isolation.
  * `test:unit` sets `AGENT_DEALER_SKIP_LIVE_PROBE=1` (skip without spawning);
  * otherwise an explicit `AGENT_DEALER_MUSE_PROBE_ENDPOINT` is required, and a
- * missing endpoint throws before any child exists. Production is unaffected.
+ * missing or non-isolated endpoint throws before any child exists. Returns
+ * the validated stand-in binary path under isolation, null in production
+ * (where the endpoint is ignored). Production is unaffected.
  */
-export function assertMuseProbeAllowed(): void {
+export function assertMuseProbeAllowed(): string | null {
   if (process.env.AGENT_DEALER_SKIP_LIVE_PROBE === "1") {
     throw new MuseProbeSkippedError("live Muse probe skipped in tests");
   }
-  const isolated =
-    process.env.AGENT_DEALER_TEST_ISOLATION === "1" || process.env.NODE_ENV === "test";
-  if (isolated && !process.env[MUSE_PROBE_ENDPOINT_ENV]?.trim()) {
+  if (!isMuseProbeIsolated()) {
+    return null;
+  }
+  const endpoint = getMuseProbeEndpoint();
+  if (!endpoint) {
     throw new Error(
       `Refusing live Muse probe under test isolation: set ${MUSE_PROBE_ENDPOINT_ENV} to an explicit ` +
-        "isolated stand-in endpoint, or AGENT_DEALER_SKIP_LIVE_PROBE=1 to skip. Unconfigured probes exit before spawning Muse.",
+        "isolated stand-in `muse` binary path, or AGENT_DEALER_SKIP_LIVE_PROBE=1 to skip. " +
+        "Unconfigured probes exit before spawning Muse.",
     );
   }
+  // The value routes the spawn — a URL or bare word must never authorize the
+  // ambient binary. Require an absolute path to an existing file, and when the
+  // suite scratch root is known, require the stand-in to live under it.
+  if (!path.isAbsolute(endpoint)) {
+    throw new Error(
+      `Refusing live Muse probe: ${MUSE_PROBE_ENDPOINT_ENV}=${endpoint} is not an absolute ` +
+        "stand-in binary path. Point it at an isolated executable file.",
+    );
+  }
+  try {
+    if (!fs.statSync(endpoint).isFile()) {
+      throw new Error("not a file");
+    }
+  } catch {
+    throw new Error(
+      `Refusing live Muse probe: ${MUSE_PROBE_ENDPOINT_ENV}=${endpoint} does not point at an ` +
+        "existing stand-in binary. Point it at an isolated executable file.",
+    );
+  }
+  const scratch = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT?.trim();
+  if (scratch) {
+    const rel = path.relative(scratch, endpoint);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `Refusing live Muse probe: ${MUSE_PROBE_ENDPOINT_ENV}=${endpoint} escapes the suite ` +
+          `scratch root ${scratch}. The stand-in must live under the suite root.`,
+      );
+    }
+  }
+  return endpoint;
 }
 
 export class MuseProbeSkippedError extends Error {
@@ -239,9 +290,12 @@ export async function runMuseCapacityProbe(
   opts: MuseProbeOptions = {}
 ): Promise<MuseProbeResult> {
   // Injected-host runs are fixtures (no child is spawned); only a real-host
-  // run is a live probe and needs the explicit-endpoint gate.
+  // run is a live probe and needs the explicit-endpoint gate. Under isolation
+  // the endpoint value routes the spawn: the host runs exactly the stand-in
+  // binary, never the ambient `muse`.
+  let probeEndpoint: string | null = null;
   if (opts.host === undefined) {
-    assertMuseProbeAllowed();
+    probeEndpoint = assertMuseProbeAllowed();
   }
   const startedRealMs = Date.now();
   const timeoutMs = opts.timeoutMs ?? museCapacityProbeTimeoutMs();
@@ -250,6 +304,10 @@ export async function runMuseCapacityProbe(
     opts.host ??
     new MuseCapacityHost({
       ...opts.hostOptions,
+      // Isolated: the validated stand-in wins over any caller command, so a
+      // stale MUSE_CLI or hostOptions.command can never defeat the endpoint.
+      // Production (null): fall back to the caller's command or the ambient binary.
+      command: probeEndpoint ?? opts.hostOptions?.command,
       args: opts.hostOptions?.args ?? [...MUSE_CAPACITY_PROBE_SERVE_ARGV],
       timeoutMs: Math.min(opts.hostOptions?.timeoutMs ?? timeoutMs, timeoutMs),
     });
