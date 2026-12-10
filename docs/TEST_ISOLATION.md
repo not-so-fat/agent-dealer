@@ -87,10 +87,25 @@ only after stopping every process that belongs to it (TMPDIR/ppid scan,
 That stop is synchronous and runs from both the SIGTERM/SIGINT handlers and the
 `exit` handler. A `node --test` orchestrator does not load the preload itself:
 on SIGTERM it forwards the signal to its per-file children and exits, and each
-child stops its own tree before removing its root. Roots abandoned by uncatchable interruptions are reclaimed
-at the next suite start by ownership-checked `recoverAbandonedTestScratch()`:
-`agent-dealer-test-*` prefix, real directory, same uid, dead marker pid (or
-old and unmarked), never the live run's own root. Active suites, unrelated
+child stops its own tree before removing its root. The stop retains every
+process identity it observes until that process exits and rescans (children of
+every known member) while it waits. If anything is still alive at the end, the
+root is kept, not removed: the survivors' identities go to `.survivors.json`,
+a warning is printed, and the runners exit non-zero.
+
+Limit (recorded decision): membership is TMPDIR/TMP/TEMP env plus ppid ancestry.
+A process that re-sets its temp env, detaches, and whose parent exits before
+any scan sees it cannot be attributed without kernel containment (cgroups or a
+pid namespace). That is out of scope for the suite runner.
+
+Roots abandoned by uncatchable interruptions, or kept for survivors, are
+reclaimed at the next suite start by ownership-checked
+`recoverAbandonedTestScratch()`. The checks are: `agent-dealer-test-*` prefix,
+real directory, same uid, dead marker pid (or old and unmarked), and never the
+live run's own root. In addition, no recorded survivor may still be running
+(unreadable records keep the root), and on Linux no process may have its temp
+env inside the root. Process identity is the /proc start time; elsewhere it is
+ps `lstart` plus the command line. Active suites, unrelated
 directories, and historical `dealer-*` leftovers always survive.
 `AGENT_DEALER_KEEP_TEST_SCRATCH=1` preserves everything for debugging.
 

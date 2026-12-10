@@ -1,6 +1,8 @@
 export declare const TEST_SCRATCH_PREFIX: string;
 export declare const TEST_SCRATCH_MARKER: string;
 export declare const TEST_SCRATCH_RECOVERY_RECENT_MS: number;
+export declare const TEST_SCRATCH_SURVIVORS: string;
+export declare function stopScratchUsersBeforeRemoval(root: string): boolean;
 export declare function getSuppliedTmpdirParent(): string;
 export declare function ensureTestScratchRoot(): string;
 export declare function installTestScratchTeardown(): void;
@@ -15,6 +17,7 @@ export declare function recoverAbandonedTestScratch(
     now?: number;
     recentMs?: number;
     isPidAlive?: (pid: number) => boolean;
+    hasLiveUsers?: (dir: string) => boolean;
     ownRoot?: string;
     keep?: boolean;
   },

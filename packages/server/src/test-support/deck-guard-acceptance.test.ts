@@ -319,7 +319,12 @@ async function canListen(): Promise<boolean> {
   });
 }
 
-const { attachToActiveProductionSentinel } = await import("../../../../scripts/test/production-port-sentinel.mjs");
+const {
+  attachToActiveProductionSentinel,
+  PRODUCTION_SENTINEL_LOG_ENV,
+  startProductionPortSentinel,
+  stopProductionPortSentinel,
+} = await import("../../../../scripts/test/production-port-sentinel.mjs");
 
 interface ProductionListeners {
   /** Connections recorded on the synthetic production listeners so far. */
@@ -378,6 +383,49 @@ function entryEnv(extra: Record<string, string | undefined> = {}): NodeJS.Proces
   delete env.NODE_TEST_CONTEXT;
   return env;
 }
+
+test("R1: a nested runner attaches only to the log its verified sentinel owner holds open", async (t) => {
+  if (!(await canListen())) {
+    t.skip("loopback listen() is forbidden in this sandbox (EPERM) — CI runs this");
+    return;
+  }
+  // An owner that holds all four listeners: the runner's sentinel when this
+  // file runs under it, else one started here (this process is then the
+  // spawned children's ancestor).
+  if (!attachToActiveProductionSentinel()) {
+    try {
+      await startProductionPortSentinel();
+    } catch {
+      t.skip("another program holds a shipped Deck port — no sentinel owner to test against");
+      return;
+    }
+    t.after(() => stopProductionPortSentinel());
+  }
+  const realLog = process.env[PRODUCTION_SENTINEL_LOG_ENV];
+  assert.ok(realLog, "an active sentinel publishes its log");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "r1-forged-log-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Same contents, same live owner pid that holds every socket — but a file the
+  // owner never writes: a nested run counting it would see zero forever.
+  const forged = path.join(dir, "production-sentinel-forged.log");
+  fs.copyFileSync(realLog, forged);
+  const sentinelModule = path.join(repoRoot, "scripts/test/production-port-sentinel.mjs");
+  const attachFrom = (log: string): string => {
+    const r = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const m = await import(${JSON.stringify(sentinelModule)}); console.log(m.attachToActiveProductionSentinel() ? "attached" : "refused");`,
+      ],
+      { env: entryEnv({ [PRODUCTION_SENTINEL_LOG_ENV]: log }), encoding: "utf8" },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.equal(attachFrom(realLog), "attached", "positive control: the owner's own log attaches");
+  assert.equal(attachFrom(forged), "refused", "a copied log naming the same owner pid is refused");
+});
 
 test("R1 [integration]: zero connections to synthetic production listeners; health succeeds on ephemeral", async (t) => {
   if (!(await canListen())) {

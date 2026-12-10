@@ -11,5 +11,14 @@ export declare function runNodeTestChild(
 
 export declare function stopTestScratchTreeSync(
   scratchRoot: string,
-  opts?: { graceMs?: number; killWaitMs?: number; rounds?: number },
+  opts?: { graceMs?: number; killWaitMs?: number; rounds?: number; pollMs?: number },
 ): Array<{ pid: number; startTime: string | null; via?: "proc" | "ps" }>;
+
+export interface ProcessIdentity {
+  pid: number;
+  startTime: string | null;
+  via?: "proc" | "ps";
+}
+export declare function isSameProcess(pid: number, startTime: string | null, via?: "proc" | "ps"): boolean;
+export declare function captureProcessIdentity(pid: number): ProcessIdentity | null;
+export declare function listScratchUsers(scratchRoot: string, known?: ProcessIdentity[]): ProcessIdentity[];

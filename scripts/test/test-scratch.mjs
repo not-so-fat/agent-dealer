@@ -2,7 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { stopTestScratchTreeSync } from "./run-node-test-child.mjs";
+import { listScratchUsers, stopTestScratchTreeSync } from "./run-node-test-child.mjs";
+
+/** Identities of processes that outlived teardown, kept inside the root for recovery. */
+export const TEST_SCRATCH_SURVIVORS = ".survivors.json";
 
 /**
  * NOT-802 R4: suite-owned scratch for automated test fixtures.
@@ -128,7 +131,7 @@ export function installTestScratchTeardown() {
     if (!root) {
       return;
     }
-    if (!stopTreeBeforeRemoval(root)) {
+    if (!stopScratchUsersBeforeRemoval(root)) {
       return;
     }
     try {
@@ -162,7 +165,7 @@ function teardownForSignal(signal, exitCode) {
   if (root) {
     // Stop the tree first, then delete: a descendant still running must never
     // find its scratch gone underneath it.
-    if (stopTreeBeforeRemoval(root)) {
+    if (stopScratchUsersBeforeRemoval(root)) {
       try {
         removeTestScratchRoot(root);
       } catch {
@@ -174,13 +177,15 @@ function teardownForSignal(signal, exitCode) {
 }
 
 /**
- * Stop every process that belongs to `root`. True only when a final scan finds
- * none: scratch is never removed underneath a survivor (or after a failed
- * stop). A root left behind this way is reclaimed by ownership-checked
- * recovery once its owner is gone. Debug retention keeps processes and root.
+ * Stop every process that belongs to `root`. True only when every observed
+ * member is gone: scratch is never removed underneath a survivor (or after a
+ * failed stop). A kept root records the survivors' identities in
+ * `.survivors.json`; recovery reclaims it only after all of them (and every
+ * other process still using the root) have exited. Debug retention keeps
+ * processes and root. Runners call this before removeTestScratchRoot().
  */
 let survivorWarningPrinted = false;
-function stopTreeBeforeRemoval(root) {
+export function stopScratchUsersBeforeRemoval(root) {
   if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH === "1") {
     return true;
   }
@@ -192,6 +197,14 @@ function stopTreeBeforeRemoval(root) {
   }
   if (survivors.length === 0) {
     return true;
+  }
+  try {
+    fs.writeFileSync(
+      path.join(root, TEST_SCRATCH_SURVIVORS),
+      JSON.stringify(survivors.filter((s) => s.pid > 0)),
+    );
+  } catch {
+    // Recovery still scans for live users on Linux.
   }
   if (!survivorWarningPrinted) {
     survivorWarningPrinted = true;
@@ -279,6 +292,18 @@ export function removeTestScratchRoot(scratchRoot) {
   }
 }
 
+function defaultHasLiveUsers(dir) {
+  let known = [];
+  const file = path.join(dir, TEST_SCRATCH_SURVIVORS);
+  if (fs.existsSync(file)) {
+    // Unreadable survivor records fail closed: keep the root.
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!Array.isArray(parsed)) return true;
+    known = parsed;
+  }
+  return listScratchUsers(dir, known).length > 0;
+}
+
 function defaultIsPidAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -300,6 +325,9 @@ function defaultIsPidAlive(pid) {
  * - it is not this process's own root;
  * - no live suite owns it: the `.suite.json` pid is dead, or the marker is
  *   missing/unparsable AND the root is older than `recentMs`;
+ * - no live process still uses it: none of the identities teardown recorded
+ *   in `.survivors.json` is running, and (Linux) no process has its
+ *   TMPDIR/TMP/TEMP inside it;
  * - the debug-retention flag is unset.
  *
  * A concurrently active suite (live marker pid) and anything recent without a
@@ -314,6 +342,7 @@ export function recoverAbandonedTestScratch(parent, opts = {}) {
   const now = opts.now ?? Date.now();
   const recentMs = opts.recentMs ?? TEST_SCRATCH_RECOVERY_RECENT_MS;
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
+  const hasLiveUsers = opts.hasLiveUsers ?? defaultHasLiveUsers;
   const ownRoot = opts.ownRoot ?? cachedScratchRoot ?? process.env.AGENT_DEALER_TEST_SCRATCH_ROOT ?? "";
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
 
@@ -373,6 +402,16 @@ export function recoverAbandonedTestScratch(parent, opts = {}) {
         skipped.push(dir);
         continue;
       }
+    }
+    let inUse = true;
+    try {
+      inUse = hasLiveUsers(dir);
+    } catch {
+      inUse = true;
+    }
+    if (inUse) {
+      skipped.push(dir); // A survivor still runs in it — never delete under it.
+      continue;
     }
     try {
       fs.rmSync(dir, { recursive: true, force: true });

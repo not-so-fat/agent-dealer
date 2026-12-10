@@ -20,10 +20,10 @@ import { fileURLToPath } from "node:url";
 import { allocateFixtureDir, removeFixtureDir, suiteScratchRoot } from "./fixture-scratch.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-const { recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX } = await import(
+const { recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX, TEST_SCRATCH_SURVIVORS } = await import(
   "../../../../scripts/test/test-scratch.mjs"
 ) as typeof import("../../../../scripts/test/test-scratch.mjs");
-const { runNodeTestChild } = await import("../../../../scripts/test/run-node-test-child.mjs") as typeof import(
+const { captureProcessIdentity, isSameProcess, runNodeTestChild } = await import("../../../../scripts/test/run-node-test-child.mjs") as typeof import(
   "../../../../scripts/test/run-node-test-child.mjs"
 );
 
@@ -192,6 +192,7 @@ test("R4: runner TERM waits for the whole tree before scratch teardown", async (
     return;
   }
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-runner-"));
+  let sleeperIdentity: ReturnType<typeof captureProcessIdentity> = null;
   try {
     const fixtureDir = fs.mkdtempSync(path.join(parent, "fixture-"));
     fs.writeFileSync(path.join(fixtureDir, "work.txt"), "in progress\n");
@@ -237,6 +238,7 @@ test("R4: runner TERM waits for the whole tree before scratch teardown", async (
     }
     const sleeperPid = Number(fs.readFileSync(path.join(parent, "sleeper.pid"), "utf8").trim());
     assert.ok(Number.isInteger(sleeperPid) && sleeperPid > 0);
+    sleeperIdentity = captureProcessIdentity(sleeperPid);
     let sleeperAliveBefore = true;
     try {
       process.kill(sleeperPid, 0);
@@ -260,21 +262,14 @@ test("R4: runner TERM waits for the whole tree before scratch teardown", async (
     fs.rmSync(fixtureDir, { recursive: true, force: true });
     assert.equal(fs.existsSync(fixtureDir), false, "fixture dir cleaned after the tree stopped");
   } finally {
-    // Best-effort: a failed run must not leak the 60s sleeper.
-    try {
-      const pidFile = path.join(parent, "sleeper.pid");
-      if (fs.existsSync(pidFile)) {
-        const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
-        if (Number.isInteger(pid) && pid > 0) {
-          try {
-            process.kill(pid, "SIGKILL");
-          } catch {
-            // Already gone.
-          }
-        }
+    // Best-effort: a failed run must not leak the 60s sleeper. Signal only
+    // the identity captured at readiness, never a reused pid.
+    if (sleeperIdentity && isSameProcess(sleeperIdentity.pid, sleeperIdentity.startTime, sleeperIdentity.via)) {
+      try {
+        process.kill(sleeperIdentity.pid, "SIGKILL");
+      } catch {
+        // Already gone.
       }
-    } catch {
-      // Best-effort.
     }
     fs.rmSync(parent, { recursive: true, force: true });
   }
@@ -384,6 +379,7 @@ test("R4: preload-only node --test TERM stops a daemonized descendant before rem
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-preload-daemon-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "r4-preload-daemon-out-"));
   let daemonPid: number | null = null;
+  let daemonIdentity: ReturnType<typeof captureProcessIdentity> = null;
   try {
     const preload = path.join(repoRoot, "scripts/test/preload.mjs");
     const daemonScript = path.join(outside, "daemon.mjs");
@@ -444,6 +440,7 @@ test("R4: preload-only node --test TERM stops a daemonized descendant before rem
       await new Promise((r) => setTimeout(r, 50));
     }
     daemonPid = Number(fs.readFileSync(path.join(outside, "daemon.pid"), "utf8"));
+    daemonIdentity = captureProcessIdentity(daemonPid);
     child.kill("SIGTERM");
     const code = await new Promise<number | null>((resolve) => {
       child.on("close", (c) => resolve(c));
@@ -476,9 +473,10 @@ test("R4: preload-only node --test TERM stops a daemonized descendant before rem
     assert.equal(daemonRunning(), false, "daemonized descendant is gone");
     assert.deepEqual(leftovers(), [], "no agent-dealer-test-* leftovers after TERM");
   } finally {
-    if (daemonPid !== null) {
+    // Signal only the identity captured at readiness, never a reused pid.
+    if (daemonIdentity && isSameProcess(daemonIdentity.pid, daemonIdentity.startTime, daemonIdentity.via)) {
       try {
-        process.kill(daemonPid, "SIGKILL");
+        process.kill(daemonIdentity.pid, "SIGKILL");
       } catch {
         // Already stopped.
       }
@@ -550,6 +548,40 @@ test("R4: ownership-checked recovery reclaims abandoned runs and spares the rest
   } finally {
     fs.rmSync(parent, { recursive: true, force: true });
   }
+});
+
+test("R4: recovery never reclaims a kept root while a recorded survivor or scratch user runs", (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-survivor-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const deadOwner = 2 ** 22 + 12345; // above pid_max defaults: never a live suite
+  const kept = path.join(parent, `${TEST_SCRATCH_PREFIX}${deadOwner}`);
+  fs.mkdirSync(kept);
+  fs.writeFileSync(path.join(kept, ".suite.json"), JSON.stringify({ pid: deadOwner, createdAt: "2020-01-01T00:00:00.000Z" }));
+  // Teardown kept this root because this process (standing in for a fixture
+  // that survived) was still running: its owner is gone, the survivor is not.
+  const self = captureProcessIdentity(process.pid);
+  assert.ok(self, "identity of a live process is capturable");
+  fs.writeFileSync(path.join(kept, TEST_SCRATCH_SURVIVORS), JSON.stringify([self]));
+  const savedKeep = process.env.AGENT_DEALER_KEEP_TEST_SCRATCH;
+  delete process.env.AGENT_DEALER_KEEP_TEST_SCRATCH;
+  t.after(() => {
+    if (savedKeep !== undefined) process.env.AGENT_DEALER_KEEP_TEST_SCRATCH = savedKeep;
+  });
+  let r = recoverAbandonedTestScratch(parent, { recentMs: 0 });
+  assert.deepEqual(r.removed, [], "a live recorded survivor keeps the root");
+  assert.ok(fs.existsSync(kept));
+  // Unreadable survivor records fail closed.
+  fs.writeFileSync(path.join(kept, TEST_SCRATCH_SURVIVORS), "{not json");
+  r = recoverAbandonedTestScratch(parent, { recentMs: 0 });
+  assert.deepEqual(r.removed, [], "corrupt survivor records keep the root");
+  // Once every recorded identity has exited (a start time no live process has),
+  // and nothing else uses the root, recovery reclaims it.
+  fs.writeFileSync(
+    path.join(kept, TEST_SCRATCH_SURVIVORS),
+    JSON.stringify([{ ...self, startTime: self.via === "ps" ? "Thu Jan  1 00:00:00 1970 gone" : "1" }]),
+  );
+  r = recoverAbandonedTestScratch(parent, { recentMs: 0 });
+  assert.deepEqual(r.removed, [kept], "a root whose survivors exited is reclaimed");
 });
 
 test("R4: existing ~/work/tmp scratch is out of scope for deletion", () => {

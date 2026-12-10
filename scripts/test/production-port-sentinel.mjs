@@ -23,14 +23,16 @@ const servers = [];
 let connectionCount = 0;
 /** Log this process owns while its own sentinel is bound. */
 let ownedLogFile = null;
+/** Held open for the sentinel's lifetime: attachers verify the owner holds this exact file. */
+let ownedLogFd = null;
 /** Set when this process delegated to an ancestor runner's sentinel. */
 let delegated = null;
 
 function recordConnection() {
   connectionCount += 1;
-  if (ownedLogFile) {
+  if (ownedLogFd !== null) {
     try {
-      fs.appendFileSync(ownedLogFile, "connection\n");
+      fs.writeSync(ownedLogFd, "connection\n");
     } catch {
       // The in-memory count still fails the run.
     }
@@ -123,6 +125,44 @@ function ownerHoldsSentinelPorts(owner) {
   return ports.every((port) => names.has(`127.0.0.1:${port}`) && names.has(`[::1]:${port}`));
 }
 
+/**
+ * True only when `owner` holds `file` open (same device and inode): the log
+ * is the one that owner writes, not a copy or a forged file naming its pid.
+ * Linux: the owner's /proc fds. Elsewhere: lsof. Unverifiable means false.
+ */
+function ownerHoldsLog(owner, file) {
+  let want;
+  try {
+    want = fs.statSync(file);
+  } catch {
+    return false;
+  }
+  if (fs.existsSync("/proc/self/fd")) {
+    let fds;
+    try {
+      fds = fs.readdirSync(`/proc/${owner}/fd`);
+    } catch {
+      return false;
+    }
+    return fds.some((fd) => {
+      try {
+        const st = fs.statSync(`/proc/${owner}/fd/${fd}`);
+        return st.dev === want.dev && st.ino === want.ino;
+      } catch {
+        return false;
+      }
+    });
+  }
+  let real;
+  try {
+    real = fs.realpathSync(file);
+  } catch {
+    return false;
+  }
+  const r = spawnSync("lsof", ["-nP", "-a", "-p", String(owner), "-Fn", "--", real], { encoding: "utf8" });
+  return r.status === 0 && String(r.stdout ?? "").split("\n").some((l) => l === `n${real}`);
+}
+
 function countLoggedConnections(file) {
   const lines = fs.readFileSync(file, "utf8").split("\n");
   return lines.filter((line) => line === "connection").length;
@@ -130,8 +170,9 @@ function countLoggedConnections(file) {
 
 /**
  * Attach to the sentinel of an ancestor runner. Returns null unless the
- * variable names a readable log whose owner is a live ancestor of this
- * process. `connections()` counts only connections recorded after attaching.
+ * variable names a readable log whose recorded owner is a live ancestor of
+ * this process, holds all four sentinel listeners, and holds that very log
+ * file open. `connections()` counts only connections recorded after attaching.
  */
 export function attachToActiveProductionSentinel() {
   const file = process.env[PRODUCTION_SENTINEL_LOG_ENV]?.trim();
@@ -144,6 +185,7 @@ export function attachToActiveProductionSentinel() {
   }
   if (!Number.isInteger(owner) || owner <= 1 || !isAncestor(owner)) return null;
   if (!ownerHoldsSentinelPorts(owner)) return null;
+  if (!ownerHoldsLog(owner, file)) return null;
   const start = countLoggedConnections(file);
   return {
     owner,
@@ -211,6 +253,7 @@ export async function startProductionPortSentinel() {
   }
   ownedLogFile = path.join(os.tmpdir(), `production-sentinel-${process.pid}.log`);
   fs.writeFileSync(ownedLogFile, JSON.stringify({ owner: process.pid }) + "\n");
+  ownedLogFd = fs.openSync(ownedLogFile, "a");
   process.env[PRODUCTION_SENTINEL_LOG_ENV] = ownedLogFile;
 }
 
@@ -232,6 +275,14 @@ async function closeServers() {
 
 export async function stopProductionPortSentinel() {
   await closeServers();
+  if (ownedLogFd !== null) {
+    try {
+      fs.closeSync(ownedLogFd);
+    } catch {
+      // Already closed.
+    }
+    ownedLogFd = null;
+  }
   if (ownedLogFile) {
     try {
       fs.rmSync(ownedLogFile, { force: true });

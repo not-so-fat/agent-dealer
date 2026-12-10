@@ -17,6 +17,7 @@ import {
   ensureTestScratchRoot,
   recoverAbandonedTestScratch,
   removeTestScratchRoot,
+  stopScratchUsersBeforeRemoval,
 } from "./test/test-scratch.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -100,7 +101,14 @@ try {
   process.removeListener("SIGTERM", forwardSignal);
   process.removeListener("SIGINT", forwardSignal);
   try {
-    removeTestScratchRoot(scratchRoot);
+    // NOT-802 R4: never delete scratch under a process that outlived the
+    // child's teardown; a kept root fails the run and recovery reclaims it
+    // once its recorded survivors exit.
+    if (stopScratchUsersBeforeRemoval(scratchRoot)) {
+      removeTestScratchRoot(scratchRoot);
+    } else {
+      exitCode = exitCode || 1;
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     exitCode = exitCode || 1;
