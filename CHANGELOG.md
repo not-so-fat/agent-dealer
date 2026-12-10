@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.11 — 2026-12-10
+
+Stop Dealer from keeping Muse capped after quota resets (NOT-789)
+
+### Changes
+
+- Dealer keeps Muse Dev capped after quota resets despite fresh capacity (#272)
+
 ## 1.4.10 — 2026-12-09
 
 Kill a worker's whole process tree on abort and reconcile in-flight issues at startup
