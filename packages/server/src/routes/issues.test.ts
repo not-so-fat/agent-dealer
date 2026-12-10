@@ -101,6 +101,63 @@ test("POST /api/issues rejects a local filesystem path as repo (NOT-149)", async
   await app.close();
 });
 
+test("POST and PATCH reject a reviewer agent that cannot review (developer-only Muse Code)", async () => {
+  const app = await buildApp();
+  const muse = createAgent({
+    name: "muse-dev-only",
+    runtime: "muse_code",
+    deckId: "00000000-0000-4000-a000-000000000813",
+  });
+
+  // Create with a non-reviewer reviewer is a 400 naming the agent and why —
+  // and writes neither an issue nor a queue row.
+  const createRes = await app.inject({
+    method: "POST",
+    url: "/api/issues",
+    payload: {
+      title: "Muse-reviewed work",
+      repo: "acme/app",
+      baseBranch: "main",
+      developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+      reviewerAgentId: muse.id,
+      acceptanceCriteria: "It works",
+    },
+  });
+  assert.equal(createRes.statusCode, 400);
+  const createError = (createRes.json() as { error: string }).error;
+  assert.match(createError, /muse-dev-only/);
+  assert.ok(createError.includes(muse.id), "error identifies the agent id");
+  assert.match(createError, /developer role only/);
+  assert.equal(listQueuedEntries().length, 0);
+
+  // The same assignment via PATCH is a 400 and leaves the row untouched.
+  const created = (
+    await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        title: "Valid assignment",
+        repo: "acme/app",
+        baseBranch: "main",
+        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+        acceptanceCriteria: "It works",
+      },
+    })
+  ).json() as { id: string };
+  const patchRes = await app.inject({
+    method: "PATCH",
+    url: `/api/issues/${created.id}`,
+    payload: { reviewerAgentId: muse.id },
+  });
+  assert.equal(patchRes.statusCode, 400);
+  const patchError = (patchRes.json() as { error: string }).error;
+  assert.match(patchError, /muse-dev-only/);
+  assert.match(patchError, /developer role only/);
+  assert.equal(getIssue(created.id)!.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  await app.close();
+});
+
 test("NOT-118: POST /api/issues with enqueue:false creates a draft that is not queued", async () => {
   const app = await buildApp();
   const created = (

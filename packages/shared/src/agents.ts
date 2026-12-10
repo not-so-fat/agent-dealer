@@ -202,6 +202,20 @@ export type RecheckCapacityResult = z.infer<typeof RecheckCapacityResult>;
 // force. updateAgent() normalizes the legacy columns away on the next write, so a
 // profile only takes this fallback until it is next edited.
 
+/**
+ * Reviewer eligibility: the single definition of which agent runtimes may be an
+ * issue's reviewer, shared by admission health and the issue create/update
+ * validation so the two cannot drift. Muse Code is a developer-only trial
+ * runtime — the reviewer stays Codex/Claude/Cursor. Returns the human-readable
+ * reason when `agent` cannot review, null when it can.
+ */
+export function reviewerIneligibilityReason(agent: Pick<AgentProfile, "runtime">): string | null {
+  if (agent.runtime === "muse_code") {
+    return "Muse Code cannot be a reviewer (developer role only)";
+  }
+  return null;
+}
+
 /** Role-neutral model, falling back through the legacy phase columns (execute → plan). */
 export function resolveProfileModel(agent: AgentProfile): string | null {
   return agent.defaultModel ?? agent.defaultExecuteModel ?? agent.defaultPlanModel ?? null;

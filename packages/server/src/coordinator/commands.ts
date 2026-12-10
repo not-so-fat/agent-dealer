@@ -62,7 +62,7 @@ import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
 import { normalizeReviewerResult } from "./reviewer-result.js";
-import { getAgent } from "../repository/agents.js";
+import { getAgent, reviewerAssignmentError } from "../repository/agents.js";
 import { githubIssuesSync, invalidateMuseHealthCache, runtimeIssuesUncached } from "../adapters/agent-health.js";
 import { recordMuseCapabilityOverride, type MuseCapabilityEvidence } from "../adapters/muse-capability.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
@@ -382,10 +382,17 @@ export function applyParkedEdit(issueId: string, patch: UpdateIssueInput): Parke
           error: `Only ${parkedEditableFieldsLabel(issueId)} can be edited while parked (got: ${blocked.join(", ")})`,
         };
       }
-      for (const role of ["developerAgentId", "reviewerAgentId"] as const) {
-        const agentId = patch[role];
-        if (agentId !== undefined && !getAgent(agentId)) {
-          return { ok: false, code: 400, error: `Unknown agent profile: ${agentId}` };
+      const developerId = patch.developerAgentId;
+      if (developerId !== undefined && !getAgent(developerId)) {
+        return { ok: false, code: 400, error: `Unknown agent profile: ${developerId}` };
+      }
+      // A parked agent swap obeys the same reviewer rule as create/pre-start
+      // edits — a reviewer that cannot review is a 400 naming the agent and why.
+      const nextReviewerId = patch.reviewerAgentId;
+      if (nextReviewerId !== undefined) {
+        const assignmentError = reviewerAssignmentError(nextReviewerId);
+        if (assignmentError) {
+          return { ok: false, code: 400, error: assignmentError };
         }
       }
       const next = updateIssue(issueId, patch);

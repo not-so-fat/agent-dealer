@@ -27,7 +27,7 @@ import { listHumanActionsForIssue, listOpenHumanActions } from "../repository/hu
 import { listFindingsForIssue } from "../repository/findings.js";
 import { abortIssueAsync, applyAutoMergePolicyUpdate, applyParkedEdit, autoMergePolicyEditability, canEditParkedIssue, capWaitForIssue, checkIssueReadiness, closeReadyIssue, diffTaskSnapshotFromLive, parkCapWait, parkedEditableFields, parkedEditableFieldsLabel } from "../coordinator/commands.js";
 import { deleteDealerIssue } from "../coordinator/delete-issue.js";
-import { getAgent } from "../repository/agents.js";
+import { getAgent, reviewerAssignmentError } from "../repository/agents.js";
 import {
   executeIssueNow,
   isStartable,
@@ -293,6 +293,13 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
         } satisfies ExistingIssueConflict);
       }
     }
+    // The reviewer assignment is validated on the create path only — a re-import
+    // of a live issue returns above and ignores the payload's agents, so a stale
+    // reviewer id there must never block the re-enqueue. A reviewer that cannot
+    // review (developer-only Muse Code) or does not exist is a 400 naming the
+    // agent and why, before any row or staged byte exists.
+    const reviewerError = reviewerAssignmentError(input.reviewerAgentId);
+    if (reviewerError) return reply.status(400).send({ error: reviewerError });
     // NOT-364: snapshot Linear-hosted files BEFORE any row exists. The
     // From-Linear form sends the lookup-time attachment metadata; every hosted
     // file streams into the staging dir here, so an HTTP failure, timeout, or
@@ -469,10 +476,17 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
         if (conflict) throw Object.assign(new Error(conflict), { code: 409 });
         // NOT-358: an agent assignment must reference an existing profile — a dangling
         // id would only surface later as a failed admission or a broken resume.
-        for (const role of ["developerAgentId", "reviewerAgentId"] as const) {
-          const agentId = parsed.data[role];
-          if (agentId !== undefined && !getAgent(agentId)) {
-            throw Object.assign(new Error(`Unknown agent profile: ${agentId}`), { code: 400 });
+        // The reviewer must additionally be able to review (developer-only Muse
+        // Code is a 400 naming the agent and why).
+        const developerId = parsed.data.developerAgentId;
+        if (developerId !== undefined && !getAgent(developerId)) {
+          throw Object.assign(new Error(`Unknown agent profile: ${developerId}`), { code: 400 });
+        }
+        const nextReviewerId = parsed.data.reviewerAgentId;
+        if (nextReviewerId !== undefined) {
+          const assignmentError = reviewerAssignmentError(nextReviewerId);
+          if (assignmentError) {
+            throw Object.assign(new Error(assignmentError), { code: 400 });
           }
         }
         const next = updateIssue(id, parsed.data);
