@@ -58,10 +58,12 @@ function envPointsInto(pid, dir) {
  * whose TMPDIR/TMP/TEMP points under `scratchRoot` (daemonized fixtures keep
  * that env even after reparenting to init), plus every descendant of those via
  * the ppid chain (a child that overrode TMPDIR is still the tree's). Never
- * includes this process, its ancestors, or pid 0/1. Returns [] where /proc is
- * unavailable (fallback: the caller still signals the child + group).
+ * includes this process, its ancestors, or pid 0/1. `seedParent` adds that
+ * process's direct children (and so their descendants) regardless of their
+ * environment. Returns [] where /proc is unavailable (fallback: the caller
+ * still signals the child + group).
  */
-function listTreePids(childPid, scratchRoot) {
+function listTreePids(childPid, scratchRoot, seedParent = null) {
   let names;
   try {
     names = fs.readdirSync("/proc");
@@ -87,7 +89,9 @@ function listTreePids(childPid, scratchRoot) {
       }
     }
     const matches =
-      pid === childPid || (target !== null && envPointsInto(pid, target));
+      pid === childPid ||
+      (seedParent !== null && stat.ppid === seedParent) ||
+      (target !== null && envPointsInto(pid, target));
     entries.set(pid, { pid, ppid: stat.ppid, matches, startTime: stat.startTime });
   }
   const protectedPids = new Set([0, 1]);
@@ -115,7 +119,21 @@ function listTreePids(childPid, scratchRoot) {
   return [...result.entries()].map(([pid, startTime]) => ({ pid, startTime }));
 }
 
-function isSameProcess(pid, startTime) {
+function psIdentity(pid) {
+  const r = spawnSync("ps", ["-o", "stat=,lstart=", "-p", String(pid)], { encoding: "utf8" });
+  if (r.status !== 0) return null;
+  const line = String(r.stdout ?? "").trim();
+  if (!line) return null;
+  const [stat, ...rest] = line.split(/\s+/);
+  return { zombie: stat.startsWith("Z"), lstart: rest.join(" ") };
+}
+
+function isSameProcess(pid, startTime, via = "proc") {
+  if (via === "ps") {
+    // No /proc: identity is ps's start time; a reused pid has a different one.
+    const id = psIdentity(pid);
+    return id !== null && !id.zombie && id.lstart === startTime;
+  }
   if (startTime === null) {
     try {
       process.kill(pid, 0);
@@ -132,8 +150,8 @@ function isSameProcess(pid, startTime) {
 }
 
 function signalTree(list, signal) {
-  for (const { pid, startTime } of list) {
-    if (!isSameProcess(pid, startTime)) continue;
+  for (const { pid, startTime, via } of list) {
+    if (!isSameProcess(pid, startTime, via)) continue;
     try {
       process.kill(pid, signal);
     } catch {
@@ -149,7 +167,7 @@ function sleep(ms) {
 async function waitForTreeGone(list, timeoutMs, pollMs = 50) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const alive = list.filter(({ pid, startTime }) => isSameProcess(pid, startTime));
+    const alive = list.filter(({ pid, startTime, via }) => isSameProcess(pid, startTime, via));
     if (alive.length === 0) return [];
     if (Date.now() >= deadline) return alive;
     await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
@@ -162,14 +180,17 @@ async function waitForTreeGone(list, timeoutMs, pollMs = 50) {
  * /proc environ, so this is the portable floor, not the Linux guarantee.
  */
 function listDescendantsViaPs() {
-  const r = spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8" });
+  const r = spawnSync("ps", ["-A", "-o", "pid=,ppid=,stat=,lstart="], { encoding: "utf8" });
   if (r.status !== 0 || typeof r.stdout !== "string") return [];
   const children = new Map();
+  const identity = new Map();
   for (const line of r.stdout.split("\n")) {
-    const [pidRaw, ppidRaw] = line.trim().split(/\s+/);
+    const [pidRaw, ppidRaw, stat, ...rest] = line.trim().split(/\s+/);
     const pid = Number(pidRaw);
     const ppid = Number(ppidRaw);
     if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+    if (String(stat ?? "").startsWith("Z")) continue;
+    identity.set(pid, rest.join(" "));
     const list = children.get(ppid);
     if (list) list.push(pid);
     else children.set(ppid, [pid]);
@@ -182,7 +203,9 @@ function listDescendantsViaPs() {
     out.add(pid);
     for (const child of children.get(pid) ?? []) stack.push(child);
   }
-  return [...out].map((pid) => ({ pid, startTime: null }));
+  return [...out]
+    .filter((pid) => identity.has(pid))
+    .map((pid) => ({ pid, startTime: identity.get(pid), via: "ps" }));
 }
 
 /**
@@ -197,8 +220,10 @@ function listDescendantsViaPs() {
  * wait `killWaitMs`. Resolves to the pids still alive (normally none).
  */
 function scanScratchTree(scratchRoot) {
-  const viaProc = listTreePids(null, scratchRoot);
-  if (viaProc.length > 0 || fs.existsSync("/proc/self/stat")) return viaProc;
+  if (fs.existsSync("/proc/self/stat")) {
+    // Env matches plus this process's own children, whatever their env.
+    return listTreePids(null, scratchRoot, process.pid);
+  }
   return listDescendantsViaPs();
 }
 
@@ -210,7 +235,7 @@ function sleepSync(ms) {
 function waitForTreeGoneSync(list, timeoutMs, pollMs = 50) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const alive = list.filter(({ pid, startTime }) => isSameProcess(pid, startTime));
+    const alive = list.filter(({ pid, startTime, via }) => isSameProcess(pid, startTime, via));
     if (alive.length === 0) return [];
     if (Date.now() >= deadline) return alive;
     sleepSync(Math.min(pollMs, Math.max(1, deadline - Date.now())));
@@ -221,25 +246,25 @@ function waitForTreeGoneSync(list, timeoutMs, pollMs = 50) {
  * Synchronous on purpose: the preload calls this from its SIGTERM/SIGINT
  * handlers and from its `exit` handler, and node:test's orchestrator may call
  * process.exit() while an async wait is pending (its per-file children exit on
- * the same signal). Blocking here for at most graceMs + killWaitMs is the only
- * way the stop is guaranteed to finish before scratch is removed.
+ * the same signal). Blocking here for at most rounds × (graceMs + killWaitMs)
+ * is the only way the stop is guaranteed to finish before scratch is removed.
+ * Returns the members still alive at a final scan (normally none); callers
+ * must not remove scratch while any remain.
  */
-export function stopTestScratchTreeSync(scratchRoot, { graceMs = 5000, killWaitMs = 5000 } = {}) {
-  const tree = scanScratchTree(scratchRoot);
-  if (tree.length === 0) return [];
-  signalTree(tree, "SIGTERM");
-  let remaining = waitForTreeGoneSync(tree, graceMs);
-  // Children may have spawned more while stopping; include fresh members.
-  const late = scanScratchTree(scratchRoot).filter(({ pid }) => !tree.some((t) => t.pid === pid));
-  if (late.length > 0) {
-    signalTree(late, "SIGTERM");
-    remaining = remaining.concat(waitForTreeGoneSync(late, graceMs));
+export function stopTestScratchTreeSync(scratchRoot, { graceMs = 3000, killWaitMs = 2000, rounds = 3 } = {}) {
+  // Rescan every round: members spawned while earlier ones were stopping are
+  // caught, and the result is a final scan, never a stale list.
+  for (let round = 0; round < rounds; round++) {
+    const tree = scanScratchTree(scratchRoot);
+    if (tree.length === 0) return [];
+    signalTree(tree, "SIGTERM");
+    const remaining = waitForTreeGoneSync(tree, graceMs);
+    if (remaining.length > 0) {
+      signalTree(remaining, "SIGKILL");
+      waitForTreeGoneSync(remaining, killWaitMs);
+    }
   }
-  if (remaining.length > 0) {
-    signalTree(remaining, "SIGKILL");
-    remaining = waitForTreeGoneSync(remaining, killWaitMs);
-  }
-  return remaining;
+  return scanScratchTree(scratchRoot);
 }
 
 export function runNodeTestChild(

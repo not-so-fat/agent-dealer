@@ -11,9 +11,10 @@ import { PRODUCTION_DECK_API_PORT, PRODUCTION_DECK_MCP_PORT } from "./deck-defau
  * named by this variable, so a test running under the suite runner (whose
  * sentinel already holds 1110/1111) and nested runners can still prove zero
  * connections instead of skipping. Attaching is allowed only when the log's
- * recorded owner is a live ancestor of the attaching process: an inherited
- * value can never make another program's listener (the developer Deck) count
- * as a sentinel.
+ * recorded owner is a live ancestor of the attaching process AND that owner
+ * itself holds all four sentinel listeners (kernel socket tables): an
+ * inherited or forged value can never make another program's listener (the
+ * developer Deck) count as a sentinel.
  */
 export const PRODUCTION_SENTINEL_LOG_ENV = "AGENT_DEALER_PRODUCTION_SENTINEL_LOG";
 
@@ -56,6 +57,72 @@ function isAncestor(pid) {
   return false;
 }
 
+const hexPort = (port) => port.toString(16).toUpperCase().padStart(4, "0");
+/** Kernel spelling of the sentinel addresses in /proc/net/tcp{,6}. */
+const PROC_LOCAL_ADDRESSES = {
+  tcp: "0100007F",
+  tcp6: "00000000000000000000000001000000",
+};
+
+/** LISTEN socket inodes for `addr:port` from one /proc/net table, or null if unreadable. */
+function listenInodes(table, port) {
+  let raw;
+  try {
+    raw = fs.readFileSync(`/proc/net/${table}`, "utf8");
+  } catch {
+    return null;
+  }
+  const want = `${PROC_LOCAL_ADDRESSES[table]}:${hexPort(port)}`;
+  const inodes = [];
+  for (const line of raw.split("\n").slice(1)) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 10) continue;
+    if (cols[1] === want && cols[3] === "0A") inodes.push(cols[9]);
+  }
+  return inodes;
+}
+
+/**
+ * True only when `owner` itself holds the LISTEN sockets on all four sentinel
+ * addresses (127.0.0.1 and ::1, ports 1111 and 1110). A log naming some other
+ * live ancestor (an invoking shell) while the developer Deck owns the ports
+ * fails here. Linux: socket inodes from /proc/net/tcp{,6} against the owner's
+ * fds. Elsewhere: lsof. Unverifiable means false (fail closed).
+ */
+function ownerHoldsSentinelPorts(owner) {
+  const ports = deckPorts.map(([port]) => port);
+  if (fs.existsSync("/proc/net/tcp")) {
+    let fds;
+    try {
+      fds = new Set(
+        fs.readdirSync(`/proc/${owner}/fd`).map((fd) => {
+          try {
+            return fs.readlinkSync(`/proc/${owner}/fd/${fd}`);
+          } catch {
+            return "";
+          }
+        }),
+      );
+    } catch {
+      return false;
+    }
+    for (const port of ports) {
+      for (const table of ["tcp", "tcp6"]) {
+        const inodes = listenInodes(table, port);
+        if (!inodes || inodes.length === 0) return false;
+        if (!inodes.every((inode) => fds.has(`socket:[${inode}]`))) return false;
+      }
+    }
+    return true;
+  }
+  const r = spawnSync("lsof", ["-nP", "-a", "-p", String(owner), "-iTCP", "-sTCP:LISTEN", "-Fn"], {
+    encoding: "utf8",
+  });
+  if (r.status !== 0 || typeof r.stdout !== "string") return false;
+  const names = new Set(r.stdout.split("\n").filter((l) => l.startsWith("n")).map((l) => l.slice(1)));
+  return ports.every((port) => names.has(`127.0.0.1:${port}`) && names.has(`[::1]:${port}`));
+}
+
 function countLoggedConnections(file) {
   const lines = fs.readFileSync(file, "utf8").split("\n");
   return lines.filter((line) => line === "connection").length;
@@ -76,6 +143,7 @@ export function attachToActiveProductionSentinel() {
     return null;
   }
   if (!Number.isInteger(owner) || owner <= 1 || !isAncestor(owner)) return null;
+  if (!ownerHoldsSentinelPorts(owner)) return null;
   const start = countLoggedConnections(file);
   return {
     owner,

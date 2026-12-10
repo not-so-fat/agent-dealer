@@ -128,7 +128,9 @@ export function installTestScratchTeardown() {
     if (!root) {
       return;
     }
-    stopTreeBeforeRemoval(root);
+    if (!stopTreeBeforeRemoval(root)) {
+      return;
+    }
     try {
       removeTestScratchRoot(root);
     } catch {
@@ -160,26 +162,51 @@ function teardownForSignal(signal, exitCode) {
   if (root) {
     // Stop the tree first, then delete: a descendant still running must never
     // find its scratch gone underneath it.
-    stopTreeBeforeRemoval(root);
-    try {
-      removeTestScratchRoot(root);
-    } catch {
-      // Signal-time teardown is best-effort; the exit handler retries.
+    if (stopTreeBeforeRemoval(root)) {
+      try {
+        removeTestScratchRoot(root);
+      } catch {
+        // Signal-time teardown is best-effort; the exit handler retries.
+      }
     }
   }
   process.exit(exitCode);
 }
 
-/** Debug retention keeps the tree's processes too; otherwise stop them first. */
+/**
+ * Stop every process that belongs to `root`. True only when a final scan finds
+ * none: scratch is never removed underneath a survivor (or after a failed
+ * stop). A root left behind this way is reclaimed by ownership-checked
+ * recovery once its owner is gone. Debug retention keeps processes and root.
+ */
+let survivorWarningPrinted = false;
 function stopTreeBeforeRemoval(root) {
   if (process.env.AGENT_DEALER_KEEP_TEST_SCRATCH === "1") {
-    return;
+    return true;
   }
+  let survivors;
   try {
-    stopTestScratchTreeSync(root);
-  } catch {
-    // Best-effort; removal still runs.
+    survivors = stopTestScratchTreeSync(root);
+  } catch (error) {
+    survivors = [{ pid: -1, error: String(error) }];
   }
+  if (survivors.length === 0) {
+    return true;
+  }
+  if (!survivorWarningPrinted) {
+    survivorWarningPrinted = true;
+    try {
+      fs.writeSync(
+        2,
+        `[agent-dealer] keeping test scratch ${root}: processes still running (${survivors
+          .map((s) => s.pid)
+          .join(", ")}); recovery reclaims it later\n`,
+      );
+    } catch {
+      // Nothing more to do at exit.
+    }
+  }
+  return false;
 }
 
 /**

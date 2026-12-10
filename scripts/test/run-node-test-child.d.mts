@@ -11,5 +11,5 @@ export declare function runNodeTestChild(
 
 export declare function stopTestScratchTreeSync(
   scratchRoot: string,
-  opts?: { graceMs?: number; killWaitMs?: number },
-): Array<{ pid: number; startTime: string | null }>;
+  opts?: { graceMs?: number; killWaitMs?: number; rounds?: number },
+): Array<{ pid: number; startTime: string | null; via?: "proc" | "ps" }>;

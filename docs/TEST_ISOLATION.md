@@ -21,6 +21,7 @@ Every automated entry point routes through `applyDealerTestIsolation()` in
 | `npm test -w <workspace> -- <token>` | `scripts/run-workspace-tests.mjs` — same guard, same sentinels, same teardown. |
 | Supported direct command | `node --import scripts/test/preload.mjs --import tsx --test <file>` — the preload applies the same guard in-process. |
 | Baseline verifier | `scripts/verify-baseline-failures.sh` runs every file with the preload from the script's own tree, so a baseline without the guard is still isolated. Two test hooks let the R1 acceptance run the real script against a fixture repository: `AGENT_DEALER_VERIFY_BASELINE_ROOT` (checkout to verify) and `AGENT_DEALER_VERIFY_BASELINE_SETUP` (baseline worktree setup instead of `npm ci`). |
+| Suite narrowing hook | `AGENT_DEALER_TEST_SUITE_ONLY` (path-delimiter separated files) replaces the file list of `scripts/run-test-suite.mjs` and `scripts/run-workspace-tests.mjs`, with a printed warning, so the R1 acceptance runs the real `npm run test:unit` (shared build, suite runner, web workspace runner) on a probe. Never set it in CI. |
 
 A direct `npx tsx --test <file>` without the preload is NOT a supported entry
 point — and it is still guarded fail-closed: the TypeScript guard
@@ -50,9 +51,11 @@ The runners' production-port sentinel records stray connections in the file
 named by `AGENT_DEALER_PRODUCTION_SENTINEL_LOG`. Under `npm run test:unit` the
 sentinel already holds 1111/1110, so the R1 integration acceptance (and any
 nested runner it drives) attaches to that log instead of skipping. Attaching
-requires the log's recorded owner to be a live ancestor process, so an
-inherited value can never make another program's listener count as a
-sentinel; without one the proof skips loudly.
+requires the log's recorded owner to be a live ancestor process that itself
+holds all four listeners (socket inodes from `/proc/net/tcp{,6}` against the
+owner's fds on Linux, `lsof` elsewhere; unverifiable means no attach), so an
+inherited or forged value can never make another program's listener count as
+a sentinel; without one the proof skips loudly.
 
 **R2 — HOME isolation.** The suite owns `HOME`, `XDG_*`, `AGENT_DEALER_HOME`,
 `AGENT_DECK_HOME`, `CODEX_HOME`, `CURSOR_INDIVIDUAL_HOME`, and

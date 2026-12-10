@@ -625,17 +625,22 @@ test(
     assert.doesNotMatch(confirmed, /probe: (ambient|the ambient|production spellings|redirect|health)/);
     await quiet("baseline verifier (HEAD and baseline worktree replays)");
 
-    // 4. Normal npm entry points. `npm run test:unit` is `node
-    //    scripts/run-test-suite.mjs <every *.test.ts>` after the shared build;
-    //    its file list is fixed, so the suite runner runs here with the probe,
-    //    and the workspace path runs through real npm. Each nested runner
-    //    starts its own sentinel, or attaches to this suite's when the ports
-    //    are already held by it, and fails on any connection.
+    // 4. Normal npm entry points, through real npm. `npm run test:unit` runs
+    //    the shared build, scripts/run-test-suite.mjs and the web workspace
+    //    runner; AGENT_DEALER_TEST_SUITE_ONLY narrows both runners' file lists
+    //    to the probe (each prints a warning, asserted below). Each nested
+    //    runner starts its own sentinel, or attaches to this suite's when its
+    //    verified owner holds the ports, and fails on any connection.
     await listeners.release();
     const runnerParent = fs.mkdtempSync(path.join(os.tmpdir(), "r1-runner-"));
     t.after(() => fs.rmSync(runnerParent, { recursive: true, force: true }));
     const runnerEnv = pollutedEnv({ ...skipGates, TMPDIR: runnerParent, TMP: runnerParent, TEMP: runnerParent });
-    run("suite runner (npm run test:unit path)", process.execPath, [path.join(repoRoot, "scripts/run-test-suite.mjs"), probeFile], runnerEnv);
+    const unitOut = run("npm run test:unit", "npm", ["run", "test:unit"], { ...runnerEnv, AGENT_DEALER_TEST_SUITE_ONLY: probeFile });
+    assert.equal(
+      unitOut.match(/WARNING: AGENT_DEALER_TEST_SUITE_ONLY set/g)?.length,
+      2,
+      "npm run test:unit reached both the suite runner and the web workspace runner",
+    );
     run("npm test -w @agent-dealer/server", "npm", ["test", "-w", "@agent-dealer/server", "--", probeFile], runnerEnv);
     if (!listeners.owned) {
       await quiet("npm entry points");

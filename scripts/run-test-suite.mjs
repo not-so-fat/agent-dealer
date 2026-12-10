@@ -22,6 +22,19 @@ import {
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const preload = path.join(repoRoot, "scripts", "test", "preload.mjs");
 
+// Test-only narrowing hook for the NOT-802 R1 acceptance: run exactly these
+// files (path-delimiter separated) instead of the argv list, so the real
+// `npm run test:unit` entry point (shared build + this runner + the web
+// workspace runner) can be exercised end to end with a probe. Loud on purpose.
+const SUITE_ONLY_ENV = "AGENT_DEALER_TEST_SUITE_ONLY";
+function suiteOnlyOverride() {
+  const raw = process.env[SUITE_ONLY_ENV]?.trim();
+  if (!raw) return null;
+  const files = raw.split(path.delimiter).filter(Boolean);
+  console.error(`[agent-dealer] WARNING: ${SUITE_ONLY_ENV} set — running only: ${files.join(", ")}`);
+  return files;
+}
+
 // NOT-802 R4: reclaim roots abandoned by uncatchably interrupted runs before
 // this run allocates its own. Best-effort and ownership-checked — never fails
 // the suite start.
@@ -59,7 +72,7 @@ try {
     "--import",
     "tsx",
     "--test",
-    ...process.argv.slice(2),
+    ...(suiteOnlyOverride() ?? process.argv.slice(2)),
   ];
 
   const result = await runNodeTestChild(nodeArgs, {

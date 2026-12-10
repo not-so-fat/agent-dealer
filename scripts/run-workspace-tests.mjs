@@ -3,7 +3,7 @@
 // `*.test.ts` files under the workspace, then run them with `tsx --test`.
 import { existsSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
-import { dirname, join, relative } from "node:path";
+import path, { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
@@ -49,7 +49,20 @@ const repoRoot = dirname(fileURLToPath(import.meta.url));
 const preload = join(repoRoot, "test", "preload.mjs");
 
 const cwd = process.cwd();
-const patterns = process.argv.slice(2);
+
+// Test-only narrowing hook for the NOT-802 R1 acceptance: run exactly these
+// files (path-delimiter separated) instead of the argv list, so the real
+// `npm run test:unit` entry point (shared build + this runner + the web
+// workspace runner) can be exercised end to end with a probe. Loud on purpose.
+const SUITE_ONLY_ENV = "AGENT_DEALER_TEST_SUITE_ONLY";
+function suiteOnlyOverride() {
+  const raw = process.env[SUITE_ONLY_ENV]?.trim();
+  if (!raw) return null;
+  const files = raw.split(path.delimiter).filter(Boolean);
+  console.error(`[agent-dealer] WARNING: ${SUITE_ONLY_ENV} set — running only: ${files.join(", ")}`);
+  return files;
+}
+const patterns = suiteOnlyOverride() ?? process.argv.slice(2);
 
 function walkTestFiles(dir, out = []) {
   let entries;
