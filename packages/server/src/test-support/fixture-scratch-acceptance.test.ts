@@ -23,7 +23,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../
 const { recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX, TEST_SCRATCH_SURVIVORS } = await import(
   "../../../../scripts/test/test-scratch.mjs"
 ) as typeof import("../../../../scripts/test/test-scratch.mjs");
-const { captureProcessIdentity, isSameProcess, runNodeTestChild } = await import("../../../../scripts/test/run-node-test-child.mjs") as typeof import(
+const { captureProcessIdentity, isSameProcess, runNodeTestChild, stopTestScratchTreeSync } = await import("../../../../scripts/test/run-node-test-child.mjs") as typeof import(
   "../../../../scripts/test/run-node-test-child.mjs"
 );
 
@@ -582,6 +582,41 @@ test("R4: recovery never reclaims a kept root while a recorded survivor or scrat
   );
   r = recoverAbandonedTestScratch(parent, { recentMs: 0 });
   assert.deepEqual(r.removed, [kept], "a root whose survivors exited is reclaimed");
+});
+
+test("R4: recorded survivors never make teardown signal the runner, its ancestors, or unverified pids", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "r4-records-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // A live process outside the tree (orphaned, so not this process's child,
+  // temp env outside the root), recorded without a start time.
+  const spawned = spawnSync("sh", ["-c", "sleep 30 >/dev/null 2>&1 & echo $!"], { encoding: "utf8" });
+  const bystanderPid = Number(spawned.stdout.trim());
+  assert.ok(Number.isInteger(bystanderPid) && bystanderPid > 1);
+  const bystander = captureProcessIdentity(bystanderPid);
+  assert.ok(bystander, "bystander is running");
+  t.after(() => {
+    if (isSameProcess(bystander.pid, bystander.startTime, bystander.via)) {
+      try {
+        process.kill(bystander.pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const self = captureProcessIdentity(process.pid);
+  assert.ok(self);
+  const parent = captureProcessIdentity(process.ppid);
+  const records = [
+    self,
+    ...(parent ? [parent] : []),
+    { pid: bystander.pid, startTime: null },
+    { pid: bystander.pid, startTime: bystander.startTime, via: "bogus" },
+    { pid: 1, startTime: "1" },
+  ];
+  const survivors = stopTestScratchTreeSync(root, { known: records as never, graceMs: 200, killWaitMs: 200, rounds: 1 });
+  assert.deepEqual(survivors, [], "no record was adopted as a tree member");
+  assert.ok(isSameProcess(bystander.pid, bystander.startTime, bystander.via), "unverified records were not signalled");
+  assert.ok(isSameProcess(self.pid, self.startTime, self.via), "the caller is untouched");
 });
 
 test("R4: existing ~/work/tmp scratch is out of scope for deletion", () => {

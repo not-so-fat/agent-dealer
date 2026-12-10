@@ -120,6 +120,25 @@ function listTreePids(childPid, scratchRoot, seedParents = []) {
   return [...result.entries()].map(([pid, startTime]) => ({ pid, startTime }));
 }
 
+/** This process and its ancestors (plus 0/1): never members of a test tree. */
+function selfAndAncestors() {
+  const out = new Set([0, 1]);
+  for (let p = process.pid, guard = 0; p > 1 && guard < 4096; guard++) {
+    out.add(p);
+    let parent = null;
+    const stat = readProcStat(p);
+    if (stat) parent = stat.ppid;
+    else {
+      const r = spawnSync("ps", ["-o", "ppid=", "-p", String(p)], { encoding: "utf8" });
+      const n = Number(String(r.stdout ?? "").trim());
+      parent = r.status === 0 && Number.isInteger(n) ? n : null;
+    }
+    if (parent === null) break;
+    p = parent;
+  }
+  return out;
+}
+
 function psIdentity(pid) {
   // lstart has one-second resolution: the command line is part of the
   // identity so a same-second pid reuse by another program does not match.
@@ -293,8 +312,22 @@ export function stopTestScratchTreeSync(
   const keyOf = ({ pid, startTime }) => `${pid}:${startTime}`;
   // Identities recorded by an earlier teardown call (e.g. the signal handler
   // before the exit hook) stay members until they exit.
+  // Records are only trusted as full identities: a start time is required
+  // (null would reduce the check to liveness), and this process and its
+  // ancestors are never members, whatever a record says.
+  const protectedPids = priorKnown.length > 0 ? selfAndAncestors() : new Set();
   for (const member of priorKnown) {
-    if (member && Number.isInteger(member.pid) && member.pid > 0) known.set(keyOf(member), member);
+    if (
+      member &&
+      Number.isInteger(member.pid) &&
+      member.pid > 1 &&
+      !protectedPids.has(member.pid) &&
+      typeof member.startTime === "string" &&
+      member.startTime.length > 0 &&
+      (member.via === undefined || member.via === "proc" || member.via === "ps")
+    ) {
+      known.set(keyOf(member), { pid: member.pid, startTime: member.startTime, via: member.via });
+    }
   }
   const alive = () => [...known.values()].filter(({ pid, startTime, via }) => isSameProcess(pid, startTime, via));
   const absorb = (signal) => {
