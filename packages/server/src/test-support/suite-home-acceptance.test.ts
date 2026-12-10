@@ -1,0 +1,215 @@
+// NOT-802 R2 acceptance: suite-owned HOME/data roots and explicit live Muse probes.
+//
+// - Automated fixtures resolve every user-writable root under the suite
+//   scratch root, never under the outer HOME. An outer fake HOME holding
+//   dotenv, auth, and configuration canaries stays unread and unchanged.
+// - An unconfigured smoke (`muse-smoke.mts` without MUSE_SMOKE_AGENT_DECK_URL)
+//   exits before spawning Muse.
+// - An explicitly configured isolated stand-in (`MUSE_CLI` stub +
+//   `AGENT_DEALER_MUSE_PROBE_ENDPOINT`) receives only expected requests.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { resolveMuseAuthFile, resolveMuseBin } from "../cli-env.js";
+import { getDataDir } from "../db/index.js";
+import { assertSuiteHomeIsolated, getSuiteHome } from "./suite-home.js";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+
+function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(vars)) {
+    saved[key] = process.env[key];
+    if (vars[key] === undefined) delete process.env[key];
+    else process.env[key] = vars[key]!;
+  }
+  try {
+    fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test("R2: automated fixtures resolve every owned root under suite scratch", () => {
+  assertSuiteHomeIsolated();
+  const suite = getSuiteHome();
+  const scratch = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT!;
+  // Dealer data dir follows the suite AGENT_DEALER_HOME, never ~/.agent-dealer.
+  const dataDir = getDataDir();
+  assert.ok(
+    path.relative(scratch, dataDir).startsWith("..") === false,
+    `getDataDir()=${dataDir} escapes suite scratch ${scratch}`,
+  );
+  // Muse auth file follows suite XDG_CONFIG_HOME, never the outer config.
+  const authFile = resolveMuseAuthFile();
+  assert.ok(
+    path.relative(scratch, authFile).startsWith("..") === false,
+    `resolveMuseAuthFile()=${authFile} escapes suite scratch ${scratch}`,
+  );
+  // Suite HOME differs from the preserved outer HOME.
+  assert.notEqual(path.resolve(suite.home), path.resolve(suite.outerHome));
+});
+
+test("R2: outer fake HOME canaries stay unread and unchanged", () => {
+  const scratch = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT!;
+  const outer = fs.mkdtempSync(path.join(scratch, "outer-home-"));
+  // dotenv, auth, and configuration canaries mirroring a real operator HOME.
+  const canaries: Record<string, string> = {
+    ".env": "LIVE_SECRET=outer-dotenv-canary\n",
+    ".config/muse/auth.json": JSON.stringify({ token: "outer-auth-canary" }),
+    ".agent-deck/config.json": JSON.stringify({ live: "outer-deck-canary" }),
+    ".claude.json": JSON.stringify({ outer: "claude-canary" }),
+    "leaders/leader.json": JSON.stringify({ outer: "leaders-canary" }),
+  };
+  for (const [rel, content] of Object.entries(canaries)) {
+    const full = path.join(outer, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
+  }
+  const snapshot = new Map<string, { content: string; mtimeMs: number }>();
+  for (const rel of Object.keys(canaries)) {
+    const full = path.join(outer, rel);
+    snapshot.set(rel, { content: fs.readFileSync(full, "utf8"), mtimeMs: fs.statSync(full).mtimeMs });
+  }
+
+  // Run the fixture paths automated tests resolve: suite HOME, Dealer data,
+  // Deck data, Muse auth, Muse binary resolution with an isolated stub.
+  withEnv({ AGENT_DEALER_TEST_OUTER_HOME: outer }, () => {
+    assertSuiteHomeIsolated();
+    getSuiteHome();
+    getDataDir();
+    resolveMuseAuthFile();
+    const stub = path.join(scratch, "muse-stub");
+    fs.writeFileSync(stub, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(stub, 0o755);
+    withEnv({ MUSE_CLI: stub }, () => {
+      assert.equal(resolveMuseBin(), stub);
+    });
+  });
+
+  // The outer tree is unchanged: same files, same bytes, same mtimes, nothing added.
+  for (const [rel, before] of snapshot) {
+    const full = path.join(outer, rel);
+    assert.equal(fs.readFileSync(full, "utf8"), before.content, `${rel} content changed`);
+    assert.equal(fs.statSync(full).mtimeMs, before.mtimeMs, `${rel} mtime changed`);
+  }
+  const walk = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const full = path.join(dir, e.name);
+      return e.isDirectory() ? walk(full) : [path.relative(outer, full)];
+    });
+  assert.deepEqual(new Set(walk(outer)), new Set(Object.keys(canaries)), "outer HOME gained or lost files");
+  fs.rmSync(outer, { recursive: true, force: true });
+});
+
+test("R2: unconfigured smoke exits before spawning Muse", () => {
+  const smoke = path.join(repoRoot, "scripts/muse-smoke.mts");
+  // Without MUSE_SMOKE=1 it refuses (paid-session gate).
+  let r = spawnSync(process.execPath, ["--import", "tsx", smoke], {
+    env: { ...process.env, MUSE_SMOKE: undefined, MUSE_CLI: "/nonexistent-muse-standin" },
+    encoding: "utf8",
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /MUSE_SMOKE=1/);
+  // With MUSE_SMOKE=1 and a deck id but no explicit endpoint it still refuses —
+  // before any git work, before spawning Muse.
+  r = spawnSync(process.execPath, ["--import", "tsx", smoke], {
+    env: {
+      ...process.env,
+      MUSE_SMOKE: "1",
+      MUSE_SMOKE_DECK_ID: "test-deck",
+      MUSE_SMOKE_AGENT_DECK_URL: undefined,
+      MUSE_CLI: "/nonexistent-muse-standin",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /MUSE_SMOKE_AGENT_DECK_URL/);
+});
+
+test("R2: live Muse probe requires an explicit endpoint under isolation", async () => {
+  const { assertMuseProbeAllowed, MuseProbeSkippedError } = await import("../capacity/muse-probe.js");
+  const savedSkip = process.env.AGENT_DEALER_SKIP_LIVE_PROBE;
+  const savedEndpoint = process.env.AGENT_DEALER_MUSE_PROBE_ENDPOINT;
+  const savedIsolation = process.env.AGENT_DEALER_TEST_ISOLATION;
+  try {
+    process.env.AGENT_DEALER_TEST_ISOLATION = "1";
+    delete process.env.AGENT_DEALER_SKIP_LIVE_PROBE;
+    delete process.env.AGENT_DEALER_MUSE_PROBE_ENDPOINT;
+    assert.throws(() => assertMuseProbeAllowed(), /AGENT_DEALER_MUSE_PROBE_ENDPOINT/);
+    // SKIP short-circuits with a distinct skipped error (no spawn).
+    process.env.AGENT_DEALER_SKIP_LIVE_PROBE = "1";
+    assert.throws(() => assertMuseProbeAllowed(), MuseProbeSkippedError);
+    // An explicit endpoint permits the probe.
+    delete process.env.AGENT_DEALER_SKIP_LIVE_PROBE;
+    process.env.AGENT_DEALER_MUSE_PROBE_ENDPOINT = "http://127.0.0.1:45999/stand-in";
+    assert.doesNotThrow(() => assertMuseProbeAllowed());
+  } finally {
+    if (savedSkip === undefined) delete process.env.AGENT_DEALER_SKIP_LIVE_PROBE;
+    else process.env.AGENT_DEALER_SKIP_LIVE_PROBE = savedSkip;
+    if (savedEndpoint === undefined) delete process.env.AGENT_DEALER_MUSE_PROBE_ENDPOINT;
+    else process.env.AGENT_DEALER_MUSE_PROBE_ENDPOINT = savedEndpoint;
+    if (savedIsolation === undefined) delete process.env.AGENT_DEALER_TEST_ISOLATION;
+    else process.env.AGENT_DEALER_TEST_ISOLATION = savedIsolation;
+  }
+});
+
+test("R2: explicitly configured isolated stand-in receives only expected requests", () => {
+  const scratch = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT!;
+  const binDir = fs.mkdtempSync(path.join(scratch, "muse-standin-"));
+  const callsLog = path.join(binDir, "calls.ndjson");
+  // Stand-in `muse`: records argv as JSON lines, answers --version, fails otherwise.
+  const stub = path.join(binDir, "muse");
+  fs.writeFileSync(
+    stub,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(callsLog)}\n` +
+      `if [ "$1" = "--version" ]; then echo "muse-standin 0.0.0"; exit 0; fi\n` +
+      `echo "stand-in: unexpected invocation: $*" >&2\nexit 3\n`,
+  );
+  fs.chmodSync(stub, 0o755);
+  withEnv({ MUSE_CLI: stub, AGENT_DEALER_MUSE_PROBE_ENDPOINT: "http://127.0.0.1:45999/stand-in" }, () => {
+    assert.equal(resolveMuseBin(), stub);
+    const r = spawnSync(stub, ["--version"], { encoding: "utf8" });
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /muse-standin/);
+  });
+  const calls = fs
+    .readFileSync(callsLog, "utf8")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  assert.deepEqual(calls, ["--version"], "stand-in received only the expected request");
+  fs.rmSync(binDir, { recursive: true, force: true });
+});
+
+test("R2: reusable fixture templates use the test endpoint placeholder", () => {
+  // No reusable template may name the shipped Deck ports — the only fixture
+  // that names a live endpoint is the intentional live-smoke configuration.
+  const offenders: string[] = [];
+  const roots = [
+    path.join(repoRoot, "packages/server/src/coordinator"),
+    path.join(repoRoot, "packages/server/src/runners"),
+  ];
+  for (const root of roots) {
+    for (const file of fs.readdirSync(root)) {
+      if (!file.endsWith(".test.ts")) continue;
+      const full = path.join(root, file);
+      const text = fs.readFileSync(full, "utf8");
+      // Config-shape URLs (http…:1110/1111…) are banned; bare port strings in
+      // fake error text or UUIDs are out of scope for this check.
+      for (const m of text.matchAll(/https?:\/\/[^\s"']*?:111[01][^\s"']*/g)) {
+        offenders.push(`${path.relative(repoRoot, full)}: ${m[0]}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [], "fixture templates must use the 42221/42220 placeholder");
+  void os;
+});

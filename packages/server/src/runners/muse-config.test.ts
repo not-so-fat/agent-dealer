@@ -40,7 +40,7 @@ const enforcedCore = await loadEnforcedCore();
 const prepareMuseAttempt = (i: MuseAttemptInput) => enforcedCore.prepareMuseAttempt(i);
 const SESSION = "11111111-2222-4333-8444-555555555555";
 const API_KEY = "mk-live-SECRET-0123456789abcdef";
-const DECK_URL = "http://127.0.0.1:1110/mcp";
+const DECK_URL = "http://127.0.0.1:42220/mcp";
 
 interface Fixture {
   worktree: string;
@@ -362,7 +362,7 @@ test("required Agent Deck server: optional mode, bad url, and missing identity f
   const bad: Partial<MuseAttemptInput>[] = [
     { agentDeck: { url: "not a url", deckId: "d", workspace: fx.worktree } },
     { agentDeck: { url: "file:///etc/passwd", deckId: "d", workspace: fx.worktree } },
-    { agentDeck: { url: "http://u:p@127.0.0.1:1110/mcp", deckId: "d", workspace: fx.worktree } },
+    { agentDeck: { url: "http://u:p@127.0.0.1:42220/mcp", deckId: "d", workspace: fx.worktree } },
     { agentDeck: { url: DECK_URL, deckId: " ", workspace: fx.worktree } },
     { agentDeck: { url: DECK_URL, deckId: "d", workspace: SCRATCH } },
     { sessionId: "not-a-uuid" },

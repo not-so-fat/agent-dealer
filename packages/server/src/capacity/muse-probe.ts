@@ -73,7 +73,7 @@ export interface MuseProbeResult {
   durationMs: number;
 }
 
-export type MuseProbeSkipReason = "disabled" | "unconfigured" | "fresh" | "backoff" | "error";
+export type MuseProbeSkipReason = "disabled" | "unconfigured" | "fresh" | "backoff" | "error" | "skipped";
 
 export interface MuseProbeGateOutcome {
   probed: boolean;
@@ -203,11 +203,46 @@ function appendMuseProbeDiagnostic(nowMs: number, result: MuseProbeResult): void
   }
 }
 
+/** Explicit live endpoint for Muse probes under test isolation (NOT-802 R2). */
+export const MUSE_PROBE_ENDPOINT_ENV = "AGENT_DEALER_MUSE_PROBE_ENDPOINT";
+
+/**
+ * NOT-802 R2: live Muse probes never spawn implicitly under test isolation.
+ * `test:unit` sets `AGENT_DEALER_SKIP_LIVE_PROBE=1` (skip without spawning);
+ * otherwise an explicit `AGENT_DEALER_MUSE_PROBE_ENDPOINT` is required, and a
+ * missing endpoint throws before any child exists. Production is unaffected.
+ */
+export function assertMuseProbeAllowed(): void {
+  if (process.env.AGENT_DEALER_SKIP_LIVE_PROBE === "1") {
+    throw new MuseProbeSkippedError("live Muse probe skipped in tests");
+  }
+  const isolated =
+    process.env.AGENT_DEALER_TEST_ISOLATION === "1" || process.env.NODE_ENV === "test";
+  if (isolated && !process.env[MUSE_PROBE_ENDPOINT_ENV]?.trim()) {
+    throw new Error(
+      `Refusing live Muse probe under test isolation: set ${MUSE_PROBE_ENDPOINT_ENV} to an explicit ` +
+        "isolated stand-in endpoint, or AGENT_DEALER_SKIP_LIVE_PROBE=1 to skip. Unconfigured probes exit before spawning Muse.",
+    );
+  }
+}
+
+export class MuseProbeSkippedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MuseProbeSkippedError";
+  }
+}
+
 /** One bounded real turn followed by a read on the same restricted host. */
 export async function runMuseCapacityProbe(
   nowMs = Date.now(),
   opts: MuseProbeOptions = {}
 ): Promise<MuseProbeResult> {
+  // Injected-host runs are fixtures (no child is spawned); only a real-host
+  // run is a live probe and needs the explicit-endpoint gate.
+  if (opts.host === undefined) {
+    assertMuseProbeAllowed();
+  }
   const startedRealMs = Date.now();
   const timeoutMs = opts.timeoutMs ?? museCapacityProbeTimeoutMs();
   const ownsHost = opts.host === undefined;
@@ -308,6 +343,11 @@ export async function maybeProbeMuseCapacity(
   opts: MuseProbeOptions = {}
 ): Promise<MuseProbeGateOutcome> {
   try {
+    // NOT-802 R2: `test:unit` skips live probes without spawning. Injected-host
+    // runs are fixtures and still run; only real-host runs skip here.
+    if (opts.host === undefined && process.env.AGENT_DEALER_SKIP_LIVE_PROBE === "1") {
+      return { probed: false, reason: "skipped" };
+    }
     if (!isMusePaidFallbackEnabled()) return { probed: false, reason: "disabled" };
     if (!configuredCapacityRuntimes().includes(MUSE_RUNTIME)) {
       return { probed: false, reason: "unconfigured" };
