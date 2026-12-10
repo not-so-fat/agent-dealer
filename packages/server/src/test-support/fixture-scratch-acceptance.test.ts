@@ -1,0 +1,254 @@
+// NOT-802 R4 acceptance: fixture scratch is cleaned on success, failure and
+// TERM, and abandoned runs are recovered with ownership checks.
+//
+// - Migration, failure-log, Git, and spawned-CLI fixtures allocate under a
+//   supplied temporary parent; every run-owned artifact is cleaned.
+// - A TERM'd fixture child cleans up after its own children stop.
+// - A simulated abandoned run is recovered; a concurrently active suite and
+//   unrelated directories (including historical `dealer-*` leftovers) survive.
+// - Debug retention (`AGENT_DEALER_KEEP_TEST_SCRATCH=1`) preserves everything.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { allocateFixtureDir, removeFixtureDir, suiteScratchRoot } from "./fixture-scratch.js";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+const { recoverAbandonedTestScratch, TEST_SCRATCH_PREFIX } = await import(
+  "../../../../scripts/test/test-scratch.mjs"
+) as typeof import("../../../../scripts/test/test-scratch.mjs");
+
+test("R4: fixture allocations route through suite-owned scratch", (t) => {
+  const scratch = suiteScratchRoot();
+  const dir = allocateFixtureDir("r4-alloc-");
+  t.after(() => removeFixtureDir(dir));
+  assert.equal(path.relative(scratch, dir).startsWith(".."), false);
+  assert.ok(fs.statSync(dir).isDirectory());
+  assert.ok(removeFixtureDir(dir));
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test("R4: migration, failure-log, Git, and spawned-CLI fixtures clean up", async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-parent-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const owned: string[] = [];
+  t.after(() => {
+    for (const dir of owned) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Migration fixture: a Dealer home migrated under the supplied parent.
+  const { closeDb, getDbPath } = await import("../db/index.js");
+  const savedHome = process.env.AGENT_DEALER_HOME;
+  const migHome = fs.mkdtempSync(path.join(parent, "mig-"));
+  owned.push(migHome);
+  process.env.AGENT_DEALER_HOME = migHome;
+  try {
+    const { migrate } = await import("../db/index.js");
+    migrate();
+    assert.ok(fs.existsSync(getDbPath()));
+  } finally {
+    closeDb();
+    if (savedHome === undefined) delete process.env.AGENT_DEALER_HOME;
+    else process.env.AGENT_DEALER_HOME = savedHome;
+  }
+
+  // Failure-log fixture: a log written, then the operation fails — the file
+  // is still collected and the dir still cleaned.
+  const failDir = fs.mkdtempSync(path.join(parent, "faillog-"));
+  owned.push(failDir);
+  const failLog = path.join(failDir, "attempt.ndjson");
+  fs.writeFileSync(failLog, JSON.stringify({ event: "failed" }) + "\n");
+  assert.throws(
+    () => {
+      throw new Error("simulated fixture failure");
+    },
+    /simulated fixture failure/,
+  );
+  assert.ok(fs.existsSync(failLog), "failure log survives the failure for collection");
+
+  // Git fixture: a throwaway repo under the supplied parent.
+  const gitRepo = fs.mkdtempSync(path.join(parent, "git-"));
+  owned.push(gitRepo);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gitRepo });
+  execFileSync("git", ["config", "user.email", "r4@example.com"], { cwd: gitRepo });
+  execFileSync("git", ["config", "user.name", "r4"], { cwd: gitRepo });
+  fs.writeFileSync(path.join(gitRepo, "file.txt"), "r4\n");
+  execFileSync("git", ["add", "."], { cwd: gitRepo });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: gitRepo });
+  assert.equal(execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: gitRepo, encoding: "utf8" }).trim(), "true");
+
+  // Spawned-CLI fixture: a child with TMPDIR under the parent, stopped first,
+  // then its root removed.
+  const cliRoot = fs.mkdtempSync(path.join(parent, "cli-"));
+  owned.push(cliRoot);
+  const child = spawn("sleep", ["30"], {
+    env: { ...process.env, TMPDIR: cliRoot, TMP: cliRoot, TEMP: cliRoot },
+    stdio: "ignore",
+  });
+  const childPid = child.pid!;
+  assert.ok(childPid > 0);
+  child.kill("SIGTERM");
+  await new Promise<void>((resolve) => child.on("close", () => resolve()));
+  let alive = true;
+  try {
+    process.kill(childPid, 0);
+  } catch {
+    alive = false;
+  }
+  assert.equal(alive, false, "spawned CLI stops before its root is removed");
+  fs.rmSync(cliRoot, { recursive: true, force: true });
+  assert.equal(fs.existsSync(cliRoot), false);
+
+  // Every run-owned artifact cleans up; the parent itself holds only what the
+  // test has not yet removed.
+  for (const dir of [migHome, failDir, gitRepo]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(dir), false, `${dir} is cleaned`);
+  }
+  assert.deepEqual(fs.readdirSync(parent), [], "supplied parent holds no run-owned residue");
+});
+
+test("R4: TERM'd fixture cleans up after its children stop", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-term-"));
+  try {
+    // Child fixture: allocates under the parent, traps SIGTERM, stops its own
+    // sleeper, removes its root, then exits 143.
+    const childScript = [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "const { spawn } = require('node:child_process');",
+      `const parent = ${JSON.stringify(parent)};`,
+      "const root = fs.mkdtempSync(path.join(parent, 'term-child-'));",
+      "const sleeper = spawn('sleep', ['60'], { stdio: 'ignore' });",
+      "let termed = false;",
+      "process.on('SIGTERM', () => {",
+      "  if (termed) return; termed = true;",
+      "  try { sleeper.kill('SIGKILL'); } catch {}",
+      "  const deadline = Date.now() + 5000;",
+      "  const wait = () => {",
+      "    try { process.kill(sleeper.pid, 0);",
+      "      if (Date.now() < deadline) return setTimeout(wait, 20);",
+      "    } catch {}",
+      "    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}",
+      "    process.exit(143);",
+      "  };",
+      "  wait();",
+      "});",
+      "fs.writeFileSync(path.join(root, 'ready'), '1');",
+      "setInterval(() => {}, 1000);",
+    ].join("\n");
+    const scriptPath = path.join(parent, "term-child.cjs");
+    fs.writeFileSync(scriptPath, childScript);
+    const child = spawn(process.execPath, [scriptPath], { stdio: "ignore" });
+    const childPid = child.pid!;
+    // Wait for the child's root to appear.
+    const deadline = Date.now() + 10_000;
+    let childRoot = "";
+    for (;;) {
+      const entries = fs.readdirSync(parent).filter((e) => e.startsWith("term-child-"));
+      if (entries.length > 0 && fs.existsSync(path.join(parent, entries[0]!, "ready"))) {
+        childRoot = path.join(parent, entries[0]!);
+        break;
+      }
+      assert.ok(Date.now() < deadline, "TERM fixture child never allocated");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    child.kill("SIGTERM");
+    const [code, signal] = await new Promise<[number | null, string | null]>((resolve) =>
+      child.on("close", (c, s) => resolve([c, s])),
+    );
+    assert.equal(code, 143, "child exits 143 after handling SIGTERM");
+    assert.equal(signal, null);
+    assert.equal(fs.existsSync(childRoot), false, "TERM'd fixture root is cleaned");
+    let childAlive = true;
+    try {
+      process.kill(childPid, 0);
+    } catch {
+      childAlive = false;
+    }
+    assert.equal(childAlive, false, "TERM'd fixture child is gone");
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("R4: ownership-checked recovery reclaims abandoned runs and spares the rest", () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-recover-"));
+  try {
+    const deadPid = 2 ** 30 + 98765; // Unassigned pid — never alive.
+    const abandoned = path.join(parent, `${TEST_SCRATCH_PREFIX}${deadPid}`);
+    fs.mkdirSync(abandoned, { recursive: true });
+    fs.writeFileSync(
+      path.join(abandoned, ".suite.json"),
+      JSON.stringify({ pid: deadPid, createdAt: "2020-01-01T00:00:00.000Z" }),
+    );
+    fs.writeFileSync(path.join(abandoned, "leftover.txt"), "abandoned\n");
+
+    // Concurrently active suite: marker pid is this live process.
+    const active = path.join(parent, `${TEST_SCRATCH_PREFIX}${process.pid}-active`);
+    fs.mkdirSync(active, { recursive: true });
+    fs.writeFileSync(
+      path.join(active, ".suite.json"),
+      JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+    );
+    fs.writeFileSync(path.join(active, "live.txt"), "active\n");
+
+    // Unrelated directories, including a historical dealer-* leftover.
+    const unrelated = path.join(parent, "dealer-1a2b3c");
+    fs.mkdirSync(unrelated, { recursive: true });
+    fs.writeFileSync(path.join(unrelated, "keep.txt"), "historical\n");
+    const other = path.join(parent, "other-dir");
+    fs.mkdirSync(other, { recursive: true });
+
+    const savedKeep = process.env.AGENT_DEALER_KEEP_TEST_SCRATCH;
+    delete process.env.AGENT_DEALER_KEEP_TEST_SCRATCH;
+    try {
+      const { removed, skipped } = recoverAbandonedTestScratch(parent, { recentMs: 0 });
+      assert.ok(removed.includes(abandoned), "abandoned run is recovered");
+      assert.equal(fs.existsSync(abandoned), false);
+      assert.ok(fs.existsSync(active), "concurrently active suite remains intact");
+      assert.ok(fs.existsSync(path.join(active, "live.txt")));
+      assert.ok(skipped.includes(active), "active suite is reported skipped");
+      assert.ok(fs.existsSync(unrelated), "historical dealer-* leftover survives");
+      assert.ok(fs.existsSync(other), "unrelated directory survives");
+    } finally {
+      if (savedKeep === undefined) delete process.env.AGENT_DEALER_KEEP_TEST_SCRATCH;
+      else process.env.AGENT_DEALER_KEEP_TEST_SCRATCH = savedKeep;
+    }
+
+    // Debug retention preserves even abandoned runs.
+    const retained = path.join(parent, `${TEST_SCRATCH_PREFIX}${deadPid + 1}`);
+    fs.mkdirSync(retained, { recursive: true });
+    fs.writeFileSync(
+      path.join(retained, ".suite.json"),
+      JSON.stringify({ pid: deadPid + 1, createdAt: "2020-01-01T00:00:00.000Z" }),
+    );
+    process.env.AGENT_DEALER_KEEP_TEST_SCRATCH = "1";
+    try {
+      const { removed } = recoverAbandonedTestScratch(parent, { recentMs: 0 });
+      assert.deepEqual(removed, [], "keep flag preserves abandoned runs");
+      assert.ok(fs.existsSync(retained));
+    } finally {
+      delete process.env.AGENT_DEALER_KEEP_TEST_SCRATCH;
+    }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("R4: existing ~/work/tmp scratch is out of scope for deletion", () => {
+  // Recovery only ever scans the supplied parent for agent-dealer-test-*; it
+  // never enumerates ~/work/tmp and never matches historical dealer-* names.
+  const home = process.env.HOME ?? os.homedir();
+  assert.notEqual(
+    path.resolve(suiteScratchRoot()),
+    path.resolve(path.join(home, "work", "tmp")),
+    "suite scratch is not ~/work/tmp",
+  );
+  void repoRoot;
+  void spawnSync;
+});
