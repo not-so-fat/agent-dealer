@@ -66,13 +66,18 @@ export function applyDealerTestIsolation() {
 
   const allowed = getTestAllowedDeckUrls();
 
-  // Strip ambient Deck URLs to the suite default. The suite default itself and
-  // explicitly allowlisted test-owned endpoints survive; everything else —
-  // production loopback included — is replaced, never trusted.
+  // Strip ambient Deck URLs to the suite default. Either suite default
+  // (API 42221 or MCP 42220) and explicitly allowlisted test-owned endpoints
+  // survive; everything else — production loopback included — is replaced,
+  // never trusted.
+  const suiteDefaults = new Set([
+    normalizeEndpoint(DEALER_TEST_DEFAULT_DECK_API),
+    normalizeEndpoint(DEALER_TEST_DEFAULT_DECK_MCP),
+  ]);
   for (const name of DECK_URL_ENV_VARS) {
     const raw = process.env[name]?.trim();
     if (!raw) continue;
-    if (raw === DEALER_TEST_DEFAULT_DECK_API || allowed.has(normalizeEndpoint(raw))) continue;
+    if (suiteDefaults.has(normalizeEndpoint(raw)) || allowed.has(normalizeEndpoint(raw))) continue;
     if (name === "AGENT_DECK_API_URL") {
       process.env[name] = DEALER_TEST_DEFAULT_DECK_API;
     } else {

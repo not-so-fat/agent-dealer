@@ -41,10 +41,12 @@ export async function startEphemeralDeck(home?: string): Promise<EphemeralDeck> 
   const mcpPort = await listen(mcpServer);
   const apiUrl = `http://127.0.0.1:${apiPort}`;
   const mcpUrl = `http://127.0.0.1:${mcpPort}`;
-  assertDeckEndpointAllowedForTests(apiUrl, "ephemeral deck API");
-  assertDeckEndpointAllowedForTests(mcpUrl, "ephemeral deck MCP");
+  // Register first: the guard requires an explicit declaration even for
+  // loopback fixtures, so the assert below only passes after registration.
   registerTestOwnedDeckUrl(apiUrl);
   registerTestOwnedDeckUrl(mcpUrl);
+  assertDeckEndpointAllowedForTests(apiUrl, "ephemeral deck API");
+  assertDeckEndpointAllowedForTests(mcpUrl, "ephemeral deck MCP");
 
   return {
     apiUrl,

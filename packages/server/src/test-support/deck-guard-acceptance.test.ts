@@ -105,12 +105,29 @@ test("R1: only declared test-owned endpoints are permitted", () => {
     },
     () => {
       clearRegisteredTestOwnedDeckUrlsForTests();
-      // Suite default always survives.
+      // Either suite default always survives.
       assert.doesNotThrow(() => assertDeckEndpointAllowedForTests(DEALER_TEST_DEFAULT_DECK_API));
       assert.equal(isTestOwnedDeckEndpoint(DEALER_TEST_DEFAULT_DECK_API), true);
-      // Loopback fixtures on non-production ports are allowed (ephemeral shape).
-      assert.doesNotThrow(() => assertDeckEndpointAllowedForTests("http://127.0.0.1:42221"));
+      assert.doesNotThrow(() =>
+        assertDeckEndpointAllowedForTests("http://127.0.0.1:42220/mcp"),
+      );
+      assert.equal(isTestOwnedDeckEndpoint("http://127.0.0.1:42220/mcp"), true);
+      // Undeclared loopback on a non-production port is refused — there is no
+      // implicit loopback allow. An allowed fixture that redirects to such a
+      // service must be refused before connecting.
+      assert.throws(
+        () => assertDeckEndpointAllowedForTests("http://127.0.0.1:54321/mcp"),
+        ProductionDeckEndpointError,
+      );
+      assert.throws(
+        () => assertDeckEndpointAllowedForTests("http://localhost:54321/health"),
+        ProductionDeckEndpointError,
+      );
+      // Declaring the loopback fixture explicitly permits it.
+      registerTestOwnedDeckUrl("http://127.0.0.1:54321");
       assert.doesNotThrow(() => assertDeckEndpointAllowedForTests("http://127.0.0.1:54321/mcp"));
+      assert.equal(isTestOwnedDeckEndpoint("http://127.0.0.1:54321"), true);
+      clearRegisteredTestOwnedDeckUrlsForTests();
       // Undeclared non-loopback is refused.
       assert.throws(
         () => assertDeckEndpointAllowedForTests("http://example.com:8080"),
@@ -131,21 +148,40 @@ test("R1: only declared test-owned endpoints are permitted", () => {
 });
 
 test("R1: redirect targets are checked without connecting to production", async () => {
-  // Pure proof that a redirect hop to production is refused: resolving the
-  // Location against the fixture URL yields a production endpoint, and the
-  // guard throws on it before any connection exists. No network is opened.
+  // Pure proof that redirect hops are refused: resolving the Location against
+  // the fixture URL yields the next hop, and the guard throws on it before any
+  // connection exists. No network is opened. Production and undeclared
+  // loopback are both refused — only declared test-owned targets survive.
   withEnv({ AGENT_DEALER_TEST_ISOLATION: "1", AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS: undefined }, () => {
+    clearRegisteredTestOwnedDeckUrlsForTests();
     const fixture = "http://127.0.0.1:42221/start";
     const location = "http://127.0.0.1:1111/health";
     const next = new URL(location, fixture).toString();
     assert.throws(() => assertDeckEndpointAllowedForTests(next, "redirect hop"), ProductionDeckEndpointError);
     const relative = new URL("/health", "http://localhost:1110/base").toString();
     assert.throws(() => assertDeckEndpointAllowedForTests(relative, "redirect hop"), ProductionDeckEndpointError);
+    // An allowed fixture redirecting to an arbitrary undeclared localhost
+    // service is refused just the same.
+    const undeclaredLoopback = new URL("http://127.0.0.1:54321/other").toString();
+    assert.throws(
+      () => assertDeckEndpointAllowedForTests(undeclaredLoopback, "redirect hop"),
+      ProductionDeckEndpointError,
+    );
+    const hostnameLoopback = new URL("http://localhost:54321/other", fixture).toString();
+    assert.throws(
+      () => assertDeckEndpointAllowedForTests(hostnameLoopback, "redirect hop"),
+      ProductionDeckEndpointError,
+    );
+    clearRegisteredTestOwnedDeckUrlsForTests();
   });
   // fetchDeckAllowed refuses a blocked first hop before opening any socket.
   await withEnvAsync({ AGENT_DEALER_TEST_ISOLATION: "1", AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS: undefined }, async () => {
     await assert.rejects(
       () => fetchDeckAllowed("http://127.0.0.1:1111/health"),
+      ProductionDeckEndpointError,
+    );
+    await assert.rejects(
+      () => fetchDeckAllowed("http://127.0.0.1:54321/health"),
       ProductionDeckEndpointError,
     );
   });
@@ -233,6 +269,40 @@ test("R1 [integration]: zero connections to synthetic production listeners; heal
       await assert.rejects(() => fetchDeckAllowed("http://localhost:1111/health"), ProductionDeckEndpointError);
     },
   );
+  // A real HTTP redirect from an allowed fixture to production (hostname
+  // form) is refused before the second connection: the fixture answers 302
+  // with Location pointing at the synthetic listener, and fetchDeckAllowed
+  // throws on the redirect hop without connecting.
+  {
+    const http = await import("node:http");
+    const { registerTestOwnedDeckUrl: register } = await import("./deck-isolation.js");
+    const redirector = http.createServer((_req, res) => {
+      res.writeHead(302, { location: "http://localhost:1111/health" });
+      res.end();
+    });
+    await new Promise<void>((resolve, reject) => {
+      redirector.once("error", reject);
+      redirector.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = redirector.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const redirectorUrl = `http://127.0.0.1:${port}/start`;
+    register(`http://127.0.0.1:${port}`);
+    t.after(async () => {
+      await new Promise<void>((r) => redirector.close(() => r()));
+      clearRegisteredTestOwnedDeckUrlsForTests();
+    });
+    await withEnvAsync(
+      { AGENT_DEALER_TEST_ISOLATION: "1", AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS: undefined },
+      async () => {
+        await assert.rejects(
+          () => fetchDeckAllowed(redirectorUrl),
+          ProductionDeckEndpointError,
+          "redirect to production via hostname is refused",
+        );
+      },
+    );
+  }
   // Give refused connections no time to arrive — the guard throws before
   // connect, so the count must already be zero.
   await new Promise((r) => setTimeout(r, 100));

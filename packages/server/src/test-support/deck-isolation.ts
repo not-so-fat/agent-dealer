@@ -135,20 +135,26 @@ export function getTestOwnedDeckUrls(): Set<string> {
 }
 
 /**
- * True when `raw` is a declared test-owned endpoint: the suite default, an
- * env-allowlisted URL, or an in-process registration (ephemeral fixtures).
+ * True when `raw` is a declared test-owned endpoint: either suite default
+ * (API 42221 or MCP 42220), an env-allowlisted URL, or an in-process
+ * registration (ephemeral fixtures). Loopback fixtures need the same
+ * declaration as any other host — there is no implicit loopback allow.
  */
 export function isTestOwnedDeckEndpoint(raw: string): boolean {
-  if (normalizeEndpoint(raw) === normalizeEndpoint(DEALER_TEST_DEFAULT_DECK_API)) return true;
-  return getTestOwnedDeckUrls().has(normalizeEndpoint(raw));
+  const normalized = normalizeEndpoint(raw);
+  if (normalized === normalizeEndpoint(DEALER_TEST_DEFAULT_DECK_API)) return true;
+  if (normalized === normalizeEndpoint(DEALER_TEST_DEFAULT_DECK_MCP)) return true;
+  return getTestOwnedDeckUrls().has(normalized);
 }
 
 /**
- * Throw before connect/fetch when a test would reach the shipped Deck ports.
- * Enforces whenever the guard is active (isolation flag OR NODE_ENV=test), so
- * direct commands without the preload are still guarded. Non-loopback hosts
- * are allowed only when explicitly declared test-owned — otherwise a redirect
- * to an external host would escape the loopback check.
+ * Throw before connect/fetch when a test would reach anything but a declared
+ * test-owned endpoint. Enforces whenever the guard is active (isolation flag
+ * OR NODE_ENV=test), so direct commands without the preload are still
+ * guarded. Every host needs the same declaration — the suite default, an
+ * `AGENT_DEALER_TEST_ALLOWED_DECK_URLS` entry, or `registerTestOwnedDeckUrl()`
+ * — including loopback fixtures and redirect targets. An allowed fixture that
+ * redirects to an undeclared localhost service is refused before connecting.
  */
 export function assertDeckEndpointAllowedForTests(raw: string, label = "Agent Deck endpoint"): void {
   if (!isDeckGuardActive() || allowProductionDeckEndpointsInTest()) {
@@ -161,10 +167,11 @@ export function assertDeckEndpointAllowedForTests(raw: string, label = "Agent De
         "Tests must use an isolated URL (see scripts/test/preload.mjs) or an ephemeral fixture.",
     );
   }
-  if (!isLoopbackHost(host) && !isTestOwnedDeckEndpoint(raw)) {
+  if (!isTestOwnedDeckEndpoint(raw)) {
     throw new ProductionDeckEndpointError(
       `${label} ${raw} is not a declared test-owned endpoint. ` +
-        "Declare it in AGENT_DEALER_TEST_ALLOWED_DECK_URLS or use a loopback fixture.",
+        "Declare it in AGENT_DEALER_TEST_ALLOWED_DECK_URLS, register it via registerTestOwnedDeckUrl(), " +
+        "or use the suite default (http://127.0.0.1:42221).",
     );
   }
 }
