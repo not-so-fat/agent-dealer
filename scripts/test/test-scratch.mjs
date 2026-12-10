@@ -37,13 +37,33 @@ export const TEST_SCRATCH_PREFIX = "agent-dealer-test-";
  */
 export const NESTED_TEST_SCRATCH_PREFIX = "adt-";
 
+/** A real suite root (not just a directory that happens to share the name). */
+function isMarkedSuiteRoot(dir) {
+  return path.basename(dir).startsWith(TEST_SCRATCH_PREFIX) && fs.existsSync(path.join(dir, TEST_SCRATCH_MARKER));
+}
+
 function isSuiteScratchName(scratchRoot) {
   const name = path.basename(scratchRoot);
   if (name.startsWith(TEST_SCRATCH_PREFIX)) return true;
-  return (
-    name.startsWith(NESTED_TEST_SCRATCH_PREFIX) &&
-    path.basename(path.dirname(scratchRoot)).startsWith(TEST_SCRATCH_PREFIX)
-  );
+  return name.startsWith(NESTED_TEST_SCRATCH_PREFIX) && isMarkedSuiteRoot(path.dirname(scratchRoot));
+}
+
+/**
+ * Create a fresh directory `<parent>/<base>` (or `<base>-<n>` if taken) —
+ * never adopt an existing one, so teardown only ever deletes what this
+ * process created.
+ */
+function createOwnScratchDir(parent, base) {
+  for (let n = 0; n < 1000; n++) {
+    const dir = path.join(parent, n === 0 ? base : `${base}-${n}`);
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      return dir;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+  }
+  throw new Error(`could not allocate a fresh test scratch root under ${parent}`);
 }
 
 /** Liveness marker written into every suite root at creation. */
@@ -77,9 +97,14 @@ export function ensureTestScratchRoot() {
   }
   const parent = process.env.TMPDIR?.trim() || os.tmpdir();
   cachedSuppliedTmpdirParent = parent;
-  const nested = path.basename(parent).startsWith(TEST_SCRATCH_PREFIX);
-  const root = path.join(parent, `${nested ? NESTED_TEST_SCRATCH_PREFIX : TEST_SCRATCH_PREFIX}${process.pid}`);
-  fs.mkdirSync(root, { recursive: true });
+  // Nested only inside the suite root this process inherited from a runner
+  // (or parent preload process) — not any TMPDIR that merely shares the name,
+  // which stays a top-level parent that recovery scans.
+  const inherited = process.env.AGENT_DEALER_TEST_SCRATCH_ROOT?.trim();
+  const nested =
+    Boolean(inherited) && path.resolve(inherited) === path.resolve(parent) && isMarkedSuiteRoot(parent);
+  fs.mkdirSync(parent, { recursive: true });
+  const root = createOwnScratchDir(parent, `${nested ? NESTED_TEST_SCRATCH_PREFIX : TEST_SCRATCH_PREFIX}${process.pid}`);
   // Private suite root: 0700 regardless of umask (see test-home.mjs).
   try {
     fs.chmodSync(root, 0o700);

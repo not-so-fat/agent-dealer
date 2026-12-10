@@ -635,21 +635,34 @@ test("R4: per-file roots nested in a suite root stay short enough for tsx IPC so
 
   const outer = fs.mkdtempSync(path.join(os.tmpdir(), "r4-nest-"));
   t.after(() => fs.rmSync(outer, { recursive: true, force: true }));
+  const preloadTmpdir = (tmpdir: string, inheritedRoot: string | null): string => {
+    const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmpdir, TMP: tmpdir, TEMP: tmpdir };
+    delete env.NODE_TEST_CONTEXT;
+    if (inheritedRoot) env.AGENT_DEALER_TEST_SCRATCH_ROOT = inheritedRoot;
+    else delete env.AGENT_DEALER_TEST_SCRATCH_ROOT;
+    const r = spawnSync(
+      process.execPath,
+      ["--import", path.join(repoRoot, "scripts/test/preload.mjs"), "-e", "console.log(process.env.TMPDIR)"],
+      { env, encoding: "utf8" },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  // A real suite root (marker + inherited scratch-root env) gets short children.
   const suiteRoot = path.join(outer, `${TEST_SCRATCH_PREFIX}${process.pid}`);
   fs.mkdirSync(suiteRoot);
-  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: suiteRoot, TMP: suiteRoot, TEMP: suiteRoot };
-  delete env.NODE_TEST_CONTEXT;
-  delete env.AGENT_DEALER_TEST_SCRATCH_ROOT;
-  const r = spawnSync(
-    process.execPath,
-    ["--import", path.join(repoRoot, "scripts/test/preload.mjs"), "-e", "console.log(process.env.TMPDIR)"],
-    { env, encoding: "utf8" },
-  );
-  assert.equal(r.status, 0, r.stderr);
-  const nested = r.stdout.trim();
+  fs.writeFileSync(path.join(suiteRoot, ".suite.json"), JSON.stringify({ pid: process.pid }));
+  const nested = preloadTmpdir(suiteRoot, suiteRoot);
   assert.equal(path.dirname(nested), suiteRoot, "nested root lives in the suite root");
   assert.ok(path.basename(nested).startsWith(NESTED_TEST_SCRATCH_PREFIX), `nested root uses the short name: ${nested}`);
   assert.equal(fs.existsSync(nested), false, "the preload-only child removed its nested root on exit");
+
+  // A supplied TMPDIR that merely shares the name is a top-level parent:
+  // full-prefix roots, which crash recovery scans for.
+  const lookalike = path.join(outer, `${TEST_SCRATCH_PREFIX}manual`);
+  fs.mkdirSync(lookalike);
+  const top = preloadTmpdir(lookalike, null);
+  assert.ok(path.basename(top).startsWith(TEST_SCRATCH_PREFIX), `look-alike TMPDIR gets a full-prefix root: ${top}`);
 });
 
 test("R4: existing ~/work/tmp scratch is out of scope for deletion", () => {
