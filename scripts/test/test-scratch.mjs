@@ -35,6 +35,11 @@ let cachedScratchRoot = null;
 let cachedSuppliedTmpdirParent = null;
 /** Preload teardown installs once per process (see installTestScratchTeardown). */
 let teardownInstalled = false;
+/** Signal handlers installed by installTestScratchTeardown (for runner disarm). */
+let sigtermHandler = null;
+let sigintHandler = null;
+/** True once a signal teardown starts — a second signal terminates immediately. */
+let signalTeardownActive = false;
 
 export function getSuppliedTmpdirParent() {
   return cachedSuppliedTmpdirParent ?? process.env.TMPDIR?.trim() ?? os.tmpdir();
@@ -87,8 +92,20 @@ export function ensureTestScratchRoot() {
  * for children of the suite runners (the runner's explicit teardown owns the
  * parent). Explicit runners double-remove harmlessly (rm force + exists check).
  * Respects `AGENT_DEALER_KEEP_TEST_SCRATCH=1` via removeTestScratchRoot.
- * Runs on success and failure; catchable interruptions that terminate the
- * process also run it, after the test runner has settled its workers.
+ * Runs on success and failure.
+ *
+ * Node does NOT emit `exit` when terminated by SIGTERM/SIGINT — without
+ * explicit signal handlers a catchable interruption leaves the root behind.
+ * The signal handlers remove the same root, then exit with the conventional
+ * code (143 for TERM, 130 for INT) so `exit` handlers still run
+ * (double-remove harmless). A second signal terminates immediately.
+ *
+ * Suite runners (run-test-suite.mjs, run-workspace-tests.mjs) disarm these
+ * signal handlers via disarmTestScratchSignalTeardown() and use tree-aware
+ * forwarding instead: they SIGTERM the test child tree, wait for every
+ * descendant to stop, and only then tear down scratch. Preload-only processes
+ * have no runner-owned child tree — fixtures that spawn children trap signals
+ * themselves — so immediate removal here is the coordination.
  */
 export function installTestScratchTeardown() {
   if (teardownInstalled) {
@@ -106,6 +123,55 @@ export function installTestScratchTeardown() {
       // Exit-time teardown is best-effort; explicit runners surface errors.
     }
   });
+  sigtermHandler = () => teardownForSignal("SIGTERM", 143);
+  sigintHandler = () => teardownForSignal("SIGINT", 130);
+  process.on("SIGTERM", sigtermHandler);
+  process.on("SIGINT", sigintHandler);
+}
+
+function teardownForSignal(signal, exitCode) {
+  if (signalTeardownActive) {
+    // Second signal while tearing down: terminate immediately without retrying.
+    process.exit(exitCode);
+    return;
+  }
+  signalTeardownActive = true;
+  // Remove both handlers so a second signal uses the default (immediate death)
+  // instead of re-entering teardown.
+  try {
+    if (sigtermHandler) process.removeListener("SIGTERM", sigtermHandler);
+  } catch {}
+  try {
+    if (sigintHandler) process.removeListener("SIGINT", sigintHandler);
+  } catch {}
+  const root = cachedScratchRoot;
+  if (root) {
+    try {
+      removeTestScratchRoot(root);
+    } catch {
+      // Signal-time teardown is best-effort; the exit handler retries.
+    }
+  }
+  process.exit(exitCode);
+}
+
+/**
+ * Disarm the signal-exit handlers for suite-runner parents, which forward
+ * catchable interruptions to the test child tree and wait for every descendant
+ * to stop before tearing down scratch. Without this, a SIGTERM to the runner
+ * would exit immediately instead of waiting for the child. Test children
+ * (spawned with --import preload) keep their handlers: they remove their
+ * nested root and exit 143/130 when signalled.
+ */
+export function disarmTestScratchSignalTeardown() {
+  try {
+    if (sigtermHandler) process.removeListener("SIGTERM", sigtermHandler);
+  } catch {}
+  try {
+    if (sigintHandler) process.removeListener("SIGINT", sigintHandler);
+  } catch {}
+  sigtermHandler = null;
+  sigintHandler = null;
 }
 
 /**

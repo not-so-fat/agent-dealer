@@ -13,6 +13,7 @@ import {
 import { runNodeTestChild } from "./test/run-node-test-child.mjs";
 import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
 import {
+  disarmTestScratchSignalTeardown,
   ensureTestScratchRoot,
   recoverAbandonedTestScratch,
   removeTestScratchRoot,
@@ -39,6 +40,9 @@ const scratchRoot = ensureTestScratchRoot();
 
 // NOT-802 R4: forward catchable interruptions to the test child and wait for
 // its close, so scratch teardown always runs after child processes stop.
+// Disarm the preload's immediate signal-exit first — without this the runner
+// would exit on SIGTERM instead of waiting for the child tree.
+disarmTestScratchSignalTeardown();
 const controller = new AbortController();
 const forwardSignal = () => controller.abort();
 process.on("SIGTERM", forwardSignal);

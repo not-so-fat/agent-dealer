@@ -14,12 +14,9 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  StreamableHTTPClientTransport,
-  StreamableHTTPError,
-} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { PermissionPolicy, Runtime } from "@agent-dealer/shared";
-import { getAgentDeckMcpUrl } from "./agent-deck.js";
+import { createDeckMcpTransport, getAgentDeckMcpUrl } from "./agent-deck.js";
 import { getWorkerMcpConfigDir } from "../paths.js";
 import { resolveAmbientCodexHome } from "../cli-env.js";
 import { codexMcpServersTable } from "./codex-scoped-config.js";
@@ -440,9 +437,10 @@ async function verifyDeckConnection(opts: {
     }
   }
   const mcpBase = getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "");
-  const transport = new StreamableHTTPClientTransport(new URL(`${mcpBase}/mcp`), {
-    requestInit: { headers: deckLaunchHeaders(opts.deckId, opts.worktreePath) },
-  });
+  const transport = createDeckMcpTransport(
+    `${mcpBase}/mcp`,
+    deckLaunchHeaders(opts.deckId, opts.worktreePath),
+  );
   const client = new Client({ name: "agent-dealer-deck-preflight", version: "0.0.1" });
   try {
     await callBeforeDeadline("Agent Deck connection", () => client.connect(transport));

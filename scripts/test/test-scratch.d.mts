@@ -3,6 +3,8 @@ export declare const TEST_SCRATCH_MARKER: string;
 export declare const TEST_SCRATCH_RECOVERY_RECENT_MS: number;
 export declare function getSuppliedTmpdirParent(): string;
 export declare function ensureTestScratchRoot(): string;
+export declare function installTestScratchTeardown(): void;
+export declare function disarmTestScratchSignalTeardown(): void;
 export declare function allocateFixtureDir(prefix?: string): string;
 export declare function assertScratchUnderSuppliedTmpdir(): void;
 export declare function isTestScratchKept(): boolean;

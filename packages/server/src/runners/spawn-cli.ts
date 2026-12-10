@@ -101,7 +101,13 @@ export async function spawnCli(
     timeoutMs: number;
     /** Worker runtime name for the pre-spawn argument size diagnostic. */
     runtime?: string;
-    env?: Record<string, string>;
+    /**
+     * NOT-802 R3: extra env for the child. A value of `undefined` deletes the
+     * key from the merged environment, so worker fixtures clear inherited
+     * tmux selection (`TMUX`/`TMUX_PANE`) instead of inheriting the operator's
+     * shared server. Scratch `TMPDIR`/`TMP`/`TEMP` still win last (NOT-728).
+     */
+    env?: Record<string, string | undefined>;
     /**
      * NOT-278: when true, the child receives exactly `opts.env` — `process.env` is not
      * merged back in. The Muse exec lane uses this with the approved `attempt.env` so ambient
@@ -336,17 +342,25 @@ export async function spawnCli(
         console.error(`[spawn-cli] log stream error for ${opts.logPath}`, err);
       });
 
+      // Extra vars (e.g. codex's bearer-token env var for its per-attempt CODEX_HOME
+      // MCP config, agent-deck-bind.ts) are added on top of, never in place of, the
+      // process env the CLI itself needs to run — unless the caller asked for the exact
+      // environment (NOT-278: the Muse exec lane's approved attempt.env, stdin key).
+      // NOT-728: the session scratch override wins in both modes (spreading over
+      // opts.env last) so a stale caller TMPDIR can never defeat the session root.
+      // NOT-802 R3: an explicit `undefined` deletes the key, so fixtures clear
+      // inherited tmux selection instead of merging it back from process.env.
+      const mergedEnv: Record<string, string | undefined> = opts.exactEnv
+        ? { ...opts.env, ...scratchEnv }
+        : { ...process.env, ...opts.env, ...scratchEnv };
+      if (opts.env) {
+        for (const [key, value] of Object.entries(opts.env)) {
+          if (value === undefined) delete mergedEnv[key];
+        }
+      }
       const child = spawn(cmd, argv, {
         cwd,
-        // Extra vars (e.g. codex's bearer-token env var for its per-attempt CODEX_HOME
-        // MCP config, agent-deck-bind.ts) are added on top of, never in place of, the
-        // process env the CLI itself needs to run — unless the caller asked for the exact
-        // environment (NOT-278: the Muse exec lane's approved attempt.env, stdin key).
-        // NOT-728: the session scratch override wins in both modes (spreading over
-        // opts.env last) so a stale caller TMPDIR can never defeat the session root.
-        env: opts.exactEnv
-          ? { ...opts.env, ...scratchEnv }
-          : { ...process.env, ...opts.env, ...scratchEnv },
+        env: mergedEnv as Record<string, string>,
         stdio: opts.stdin === undefined ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
       });
       // The stdin payload is written once and closed right after

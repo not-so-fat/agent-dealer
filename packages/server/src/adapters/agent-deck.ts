@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { OutboundToolCall, DeckAccessErrorCode } from "@agent-dealer/shared";
 import type { ReflectProposal } from "@agent-dealer/shared";
 import { getAgentDeckConfig } from "../repository/intake-settings.js";
 import {
   ProductionDeckEndpointError,
   assertDeckEndpointAllowedForTests,
+  deckGuardedFetch,
   fetchDeckAllowed,
   isDeckGuardActive,
 } from "../test-support/deck-isolation.js";
@@ -46,6 +48,25 @@ export function getAgentDeckMcpUrl(): string {
   }
   assertDeckEndpointAllowedForTests(url, "Agent Deck MCP");
   return url;
+}
+
+/**
+ * NOT-802 R1: the single MCP transport constructor for Agent Deck clients.
+ * Injects `deckGuardedFetch` so every SDK request (POST, SSE GET, auth) and
+ * every redirect hop is checked against the test allowlist. All three MCP
+ * call sites (preflight, outbound delivery, reflection) use this — direct
+ * `new StreamableHTTPClientTransport` without the guarded fetch bypasses
+ * redirect-aware isolation.
+ */
+export function createDeckMcpTransport(
+  mcpUrl: string,
+  headers: Record<string, string>,
+): StreamableHTTPClientTransport {
+  assertDeckEndpointAllowedForTests(mcpUrl, "Agent Deck MCP");
+  return new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: { headers },
+    fetch: deckGuardedFetch,
+  });
 }
 
 export async function checkAgentDeckHealth(): Promise<boolean> {

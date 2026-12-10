@@ -98,20 +98,99 @@ test("R2: outer fake HOME canaries stay unread and unchanged", () => {
     snapshot.set(rel, { content: fs.readFileSync(full, "utf8"), mtimeMs: fs.statSync(full).mtimeMs });
   }
 
-  // Run the fixture paths automated tests resolve: suite HOME, Dealer data,
-  // Deck data, Muse auth, Muse binary resolution with an isolated stub.
-  withEnv({ AGENT_DEALER_TEST_OUTER_HOME: outer }, () => {
-    assertSuiteHomeIsolated();
-    getSuiteHome();
-    getDataDir();
-    resolveMuseAuthFile();
-    const stub = path.join(scratch, "muse-stub");
+  // Fresh child starting with HOME set to the fake outer directory, through
+  // the shared preload — the automated entry point. The child resolves every
+  // fixture path automated tests use (suite HOME, Dealer data, Muse auth,
+  // Muse binary) while tracing Node fs opens under the outer HOME, then
+  // reports its resolved roots. This proves the fixtures left the outer HOME
+  // unread — not merely that our own snapshot reads left bytes/mtimes alone.
+  const childParent = fs.mkdtempSync(path.join(os.tmpdir(), "r2-outer-child-"));
+  try {
+    const stub = path.join(childParent, "muse-stub");
     fs.writeFileSync(stub, "#!/bin/sh\nexit 0\n");
     fs.chmodSync(stub, 0o755);
-    withEnv({ MUSE_CLI: stub }, () => {
-      assert.equal(resolveMuseBin(), stub);
+    const childScript = path.join(childParent, "outer-child.mts");
+    fs.writeFileSync(
+      childScript,
+      [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        `import { assertSuiteHomeIsolated, getSuiteHome } from ${JSON.stringify(path.join(repoRoot, "packages/server/src/test-support/suite-home.js"))};`,
+        `import { resolveMuseAuthFile, resolveMuseBin } from ${JSON.stringify(path.join(repoRoot, "packages/server/src/cli-env.js"))};`,
+        `import { getDataDir } from ${JSON.stringify(path.join(repoRoot, "packages/server/src/db/index.js"))};`,
+        "const outer = process.env.AGENT_DEALER_TEST_OUTER_HOME!;",
+        "const opensUnderOuter: string[] = [];",
+        "const isUnderOuter = (p: unknown): string | null => {",
+        "  if (typeof p !== 'string') return null;",
+        "  try {",
+        "    const rel = path.relative(outer, path.resolve(p));",
+        "    if (rel.startsWith('..') || path.isAbsolute(rel)) return null;",
+        "    return p;",
+        "  } catch { return null; }",
+        "};",
+        "for (const name of ['readFileSync','existsSync','statSync','lstatSync','readdirSync','openSync','mkdirSync','realpathSync'] as const) {",
+        "  const orig = (fs as any)[name].bind(fs);",
+        "  (fs as any)[name] = (...args: any[]) => {",
+        "    const hit = isUnderOuter(args[0]);",
+        "    if (hit) opensUnderOuter.push(`${name}:${hit}`);",
+        "    return orig(...args);",
+        "  };",
+        "}",
+        "assertSuiteHomeIsolated();",
+        "const suite = getSuiteHome();",
+        "const dataDir = getDataDir();",
+        "const authFile = resolveMuseAuthFile();",
+        "const museBin = resolveMuseBin();",
+        "console.log(JSON.stringify({ suite, dataDir, authFile, museBin, opensUnderOuter }));",
+      ].join("\n"),
+    );
+    const preload = path.join(repoRoot, "scripts/test/preload.mjs");
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: outer,
+      TMPDIR: childParent,
+      TMP: childParent,
+      TEMP: childParent,
+      MUSE_CLI: stub,
+    };
+    // The child preserves HOME=outer as its own outer HOME and allocates a
+    // fresh suite root — it must not inherit the parent's suite assignment.
+    delete childEnv.AGENT_DEALER_TEST_OUTER_HOME;
+    delete childEnv.AGENT_DEALER_TEST_SCRATCH_ROOT;
+    delete childEnv.AGENT_DEALER_TEST_ISOLATION;
+    const r = spawnSync(process.execPath, ["--import", preload, "--import", "tsx", childScript], {
+      env: childEnv,
+      encoding: "utf8",
     });
-  });
+    assert.equal(r.status, 0, `outer-HOME child exits 0: ${r.stderr}`);
+    const report = JSON.parse(r.stdout.trim().split("\n").pop()!) as {
+      suite: { home: string; outerHome: string };
+      dataDir: string;
+      authFile: string;
+      museBin: string;
+      opensUnderOuter: string[];
+    };
+    // The child started with HOME=outer and the preload preserved it as outer,
+    // then redirected every owned root elsewhere.
+    assert.equal(path.resolve(report.suite.outerHome), path.resolve(outer), "child outer is the fake HOME");
+    assert.notEqual(path.resolve(report.suite.home), path.resolve(outer), "child suite HOME differs from outer");
+    for (const [name, value] of Object.entries({
+      "suite.home": report.suite.home,
+      dataDir: report.dataDir,
+      authFile: report.authFile,
+      museBin: report.museBin,
+    })) {
+      const rel = path.relative(outer, path.resolve(value));
+      assert.ok(
+        rel.startsWith("..") || path.isAbsolute(rel),
+        `${name}=${value} escapes the fake outer HOME`,
+      );
+    }
+    assert.equal(report.museBin, stub, "child resolves the isolated stub, not outer");
+    assert.deepEqual(report.opensUnderOuter, [], "child fs never opened the outer HOME");
+  } finally {
+    fs.rmSync(childParent, { recursive: true, force: true });
+  }
 
   // The outer tree is unchanged: same files, same bytes, same mtimes, nothing added.
   for (const [rel, before] of snapshot) {
@@ -266,16 +345,28 @@ test("R2: explicitly configured isolated stand-in receives only expected request
 
 test("R2: reusable fixture templates use the test endpoint placeholder", () => {
   // No reusable template may name the shipped Deck ports — the only fixture
-  // that names a live endpoint is the intentional live-smoke configuration.
+  // that names a live endpoint is the intentional live-smoke configuration
+  // (scripts/muse-smoke.mts, which takes its URL from MUSE_SMOKE_AGENT_DECK_URL
+  // and never hardcodes one). Historical probe logs under
+  // runners/fixtures/muse-code/manifest.json record the live port from real
+  // runs and are data, not reusable templates — out of scope here.
   const offenders: string[] = [];
+  const walk = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) return walk(full);
+      return [full];
+    });
   const roots = [
     path.join(repoRoot, "packages/server/src/coordinator"),
     path.join(repoRoot, "packages/server/src/runners"),
   ];
   for (const root of roots) {
-    for (const file of fs.readdirSync(root)) {
-      if (!file.endsWith(".test.ts")) continue;
-      const full = path.join(root, file);
+    for (const full of walk(root)) {
+      // Recursive: immediate *.test.ts only would miss nested tests and every
+      // reusable template under runners/fixtures.
+      if (!full.endsWith(".test.ts") && !full.endsWith(".template.json")) continue;
+      if (full.endsWith("manifest.json")) continue;
       const text = fs.readFileSync(full, "utf8");
       // Config-shape URLs (http…:1110/1111…) are banned; bare port strings in
       // fake error text or UUIDs are out of scope for this check.
@@ -284,6 +375,13 @@ test("R2: reusable fixture templates use the test endpoint placeholder", () => {
       }
     }
   }
+  // The reusable isolated settings template pins the suite placeholder.
+  const template = path.join(
+    repoRoot,
+    "packages/server/src/runners/fixtures/muse-code/settings/recommended.settings.template.json",
+  );
+  const templateText = fs.readFileSync(template, "utf8");
+  assert.match(templateText, /127\.0\.0\.1:42220\/mcp/, "reusable template uses the 42220 placeholder");
   assert.deepEqual(offenders, [], "fixture templates must use the 42221/42220 placeholder");
   void os;
 });

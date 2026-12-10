@@ -177,6 +177,19 @@ export function assertDeckEndpointAllowedForTests(raw: string, label = "Agent De
 }
 
 /**
+ * `FetchLike` for Agent Deck MCP transports. The MCP SDK performs its own HTTP
+ * requests (POST, SSE GET, auth) and follows redirects internally without
+ * re-checking, so passing plain `fetch` would let a declared fixture redirect
+ * an MCP connection to an undeclared or production listener. This delegates to
+ * `fetchDeckAllowed`, enforcing the guard on the initial URL and every
+ * redirect hop. Production behavior is unchanged (plain fetch).
+ */
+export async function deckGuardedFetch(url: string | URL, init: RequestInit = {}): Promise<Response> {
+  const raw = typeof url === "string" ? url : url.toString();
+  return fetchDeckAllowed(raw, init, "Agent Deck MCP");
+}
+
+/**
  * Fetch a Deck URL while enforcing the guard on every redirect hop. `fetch`
  * follows redirects internally without re-checking, so a test-owned URL that
  * 302s to the live Deck would escape `assertDeckEndpointAllowedForTests` —

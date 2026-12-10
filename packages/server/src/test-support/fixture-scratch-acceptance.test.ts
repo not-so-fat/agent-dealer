@@ -318,6 +318,57 @@ test("R4: preload-only entry points leave no scratch behind on success or failur
   }
 });
 
+test("R4: preload-only TERM removes scratch via the signal handler (no exit event)", async () => {
+  // Node does not emit `exit` on SIGTERM — without an explicit handler the
+  // documented direct command and baseline per-file processes leak one
+  // agent-dealer-test-* root per catchable interruption. The preload's SIGTERM
+  // handler removes the root and exits 143.
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-preload-term-"));
+  try {
+    const preload = path.join(repoRoot, "scripts/test/preload.mjs");
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: parent, TMP: parent, TEMP: parent };
+    delete baseEnv.AGENT_DEALER_KEEP_TEST_SCRATCH;
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        preload,
+        "-e",
+        "console.log(process.env.AGENT_DEALER_TEST_SCRATCH_ROOT); setInterval(() => {}, 1000);",
+      ],
+      { env: baseEnv, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    child.stdout!.on("data", (d) => (stdout += String(d)));
+    // Wait for the child to print its allocated root.
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      if (stdout.trim().length > 0) break;
+      assert.ok(Date.now() < deadline, "preload-only child never allocated scratch");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const root = stdout.trim().split("\n").pop()!.trim();
+    assert.ok(root.startsWith(parent), `scratch root ${root} is under the supplied parent`);
+    assert.ok(fs.existsSync(root), "root exists before SIGTERM");
+    child.kill("SIGTERM");
+    const [code, signal] = await new Promise<[number | null, string | null]>((resolve) =>
+      child.on("close", (c, s) => resolve([c, s])),
+    );
+    // The handler exits 143 (SIGTERM convention), not via the SIGTERM signal —
+    // a signal death would mean the handler never ran and the root leaked.
+    assert.equal(signal, null, "child exits via the handler, not via signal death");
+    assert.equal(code, 143, "preload-only SIGTERM exits 143");
+    assert.equal(fs.existsSync(root), false, "preload scratch removed on SIGTERM");
+    assert.deepEqual(
+      fs.readdirSync(parent).filter((e) => e.startsWith(TEST_SCRATCH_PREFIX)),
+      [],
+      "no agent-dealer-test-* leftovers after SIGTERM",
+    );
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("R4: ownership-checked recovery reclaims abandoned runs and spares the rest", () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "r4-recover-"));
   try {

@@ -159,31 +159,41 @@ test(
     });
 
     const fixtureEnv = clearTmuxEnvForFixture();
+    assert.equal(fixtureEnv.TMUX, undefined, "cleared env drops inherited TMUX");
+    assert.equal(fixtureEnv.TMUX_PANE, undefined, "cleared env drops inherited TMUX_PANE");
     const script = [
       "set -e",
       `tmux -S ${JSON.stringify(sock)} new -d -s fixture 'sleep 600'`,
       "( while :; do sleep 1; done ) </dev/null >/dev/null 2>&1 &",
+      "echo \"tmux-env:TMUX=${TMUX-unset}:PANE=${TMUX_PANE-unset}\"",
       "echo ready",
       "sleep 600 </dev/null >/dev/null 2>&1",
     ].join("\n");
     const controller = new AbortController();
     let markReady!: () => void;
     const ready = new Promise<void>((resolve) => (markReady = resolve));
+    let childTmuxEnv = "";
     const run = spawnCli(session.id, "bash", ["-c", script], process.cwd(), {
       logPath: path.join(tmpRoot, "r3-worker.ndjson"),
       timeoutMs: 30_000,
       signal: controller.signal,
       sessionId: session.id,
+      // Pass the cleared selection through: explicit `undefined` deletes the
+      // inherited sentinel TMUX/TMUX_PANE instead of merging them back.
       env: {
+        TMUX: undefined,
+        TMUX_PANE: undefined,
         TMUX_TMPDIR: fixtureEnv.TMUX_TMPDIR!,
       },
       onStdoutLine: (line) => {
+        if (line.startsWith("tmux-env:")) childTmuxEnv = line.trim();
         if (line.trim() === "ready") markReady();
       },
     });
-    // The CLI inherits process.env (with the sentinel TMUX above) merged with
-    // the fixture override — proving the explicit -S socket wins over it.
     await ready;
+    // The worker child sees no inherited tmux selection — the fixture proves
+    // clearing, not merely that an explicit -S wins over a leak.
+    assert.equal(childTmuxEnv, "tmux-env:TMUX=unset:PANE=unset", "child sees no TMUX/TMUX_PANE");
 
     const fixtureAlive = () =>
       spawnSync("tmux", ["-S", sock, "has-session", "-t", "fixture"], { stdio: "ignore" }).status ===

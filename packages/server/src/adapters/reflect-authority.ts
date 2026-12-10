@@ -5,8 +5,7 @@
 // worker/worktree to hand a per-attempt MCP config to, so the coordinator process itself
 // connects with `x-agent-deck-deck-id` (no Authorization).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { getAgentDeckMcpUrl } from "./agent-deck.js";
+import { createDeckMcpTransport, getAgentDeckMcpUrl } from "./agent-deck.js";
 import {
   assertToolResultOk,
   parseDeckToolResult,
@@ -24,9 +23,7 @@ export async function withDeckClient<T>(
   fn: (callTool: DeckToolCaller) => Promise<T>
 ): Promise<T> {
   const mcpBase = getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "");
-  const transport = new StreamableHTTPClientTransport(new URL(`${mcpBase}/mcp`), {
-    requestInit: { headers: { "x-agent-deck-deck-id": deckId } },
-  });
+  const transport = createDeckMcpTransport(`${mcpBase}/mcp`, { "x-agent-deck-deck-id": deckId });
   const client = new Client({ name: "agent-dealer-reflect", version: "0.0.1" });
   await client.connect(transport);
   try {
