@@ -1,0 +1,77 @@
+# Dealer test isolation (NOT-802)
+
+Automated tests must never touch the operator's live state:
+
+- real tmux (`/tmp/tmux-1001/default`),
+- real Deck ports 1110/1111,
+- real `~/.agent-deck` or `~/leaders`,
+- the operator HOME at all (dotenv/auth/config canaries prove it).
+
+Existing scratch under `~/work/tmp` is out of scope for deletion — cleanup
+applies only to artifacts owned by new runs.
+
+## The single guard
+
+Every automated entry point routes through `applyDealerTestIsolation()` in
+`scripts/test/test-isolation.mjs` (via `scripts/test/preload.mjs`):
+
+| Entry point | How it guards |
+|---|---|
+| `npm run test:unit` | `scripts/run-test-suite.mjs` applies the guard, binds production-port sentinels, runs `node --test` with the preload, asserts the sentinels stayed quiet, then removes the suite scratch root. |
+| `npm test -w <workspace> -- <token>` | `scripts/run-workspace-tests.mjs` — same guard, same sentinels, same teardown. |
+| Supported direct command | `node --import scripts/test/preload.mjs --import tsx --test <file>` — the preload applies the same guard in-process. |
+| Baseline verifier | `scripts/verify-baseline-failures.sh` runs every file with the HEAD preload, so a baseline without the guard is still isolated. |
+
+A direct `npx tsx --test <file>` without the preload is NOT a supported entry
+point — and it is still guarded fail-closed: the TypeScript guard
+(`packages/server/src/test-support/deck-isolation.ts`) enforces whenever
+`NODE_ENV=test`, even without the isolation flag.
+
+## What the guard does (R1–R4)
+
+**R1 — Deck isolation.** Ambient Deck URLs are stripped to the suite default
+(`http://127.0.0.1:42221`, MCP = API − 1); only the suite default and
+explicitly declared test-owned endpoints (`AGENT_DEALER_TEST_ALLOWED_DECK_URLS`
+or `registerTestOwnedDeckUrl()`, e.g. `startEphemeralDeck()`) are permitted.
+Subprocess Deck ports are pinned to `0` (unreachable). Inherited
+`AGENT_DEALER_TEST_ISOLATION` never skips the guard and an inherited
+`AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS` is deleted — a test that needs
+the read-only escape hatch sets it explicitly in-test. Deck fetches go through
+`fetchDeckAllowed()`, which re-checks every redirect hop.
+
+**R2 — HOME isolation.** The suite owns `HOME`, `XDG_*`, `AGENT_DEALER_HOME`,
+`AGENT_DECK_HOME`, `CODEX_HOME`, `CURSOR_INDIVIDUAL_HOME`, and
+`CLAUDE_MCP_CONFIG` (see `scripts/test/test-home.mjs` and
+`test-support/suite-home.ts`). Live Muse probes require an explicit
+`AGENT_DEALER_MUSE_PROBE_ENDPOINT` (`test:unit` sets
+`AGENT_DEALER_SKIP_LIVE_PROBE=1` to skip without spawning). Reusable fixture
+templates use the `42221`/`42220` placeholder; `scripts/muse-smoke.mts` is the
+separate intentional live-smoke configuration and requires an explicit
+`MUSE_SMOKE_AGENT_DECK_URL`.
+
+**R3 — tmux isolation.** Inherited `TMUX`/`TMUX_PANE` selection is cleared and
+`TMUX_TMPDIR` is pinned to the suite. Fixtures that invoke tmux use an
+explicit suite-owned `-S` socket from `test-support/tmux-fixture.ts` and
+terminate via `killTmuxFixture()`, which removes the socket after the server
+is gone. Process cleanup stays tied to the fixture session (scratch-root TMPDIR
+scan, daemonized servers included).
+
+**R4 — scratch lifecycle.** Fixtures allocate via `allocateFixtureDir()` under
+the suite root. Teardown runs after success, failure, and catchable
+interruption (runners forward SIGTERM/SIGINT to the test child and wait for
+its close). Roots abandoned by uncatchable interruptions are reclaimed at the
+next suite start by ownership-checked `recoverAbandonedTestScratch()`:
+`agent-dealer-test-*` prefix, real directory, same uid, dead marker pid (or
+old and unmarked), never the live run's own root. Active suites, unrelated
+directories, and historical `dealer-*` leftovers always survive.
+`AGENT_DEALER_KEEP_TEST_SCRATCH=1` preserves everything for debugging.
+
+## Acceptance tests
+
+- R1: `packages/server/src/test-support/deck-guard-acceptance.test.ts`
+- R2: `packages/server/src/test-support/suite-home-acceptance.test.ts`
+- R3: `packages/server/src/test-support/tmux-isolation-acceptance.test.ts`
+- R4: `packages/server/src/test-support/fixture-scratch-acceptance.test.ts`
+
+The `[integration]` halves need loopback `listen()` (R1) or a tmux server
+(R3); they skip loudly where the sandbox forbids those and CI runs them fully.
