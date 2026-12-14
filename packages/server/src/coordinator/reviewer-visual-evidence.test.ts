@@ -224,6 +224,29 @@ test("NOT-384: evidence classification — failed", () => {
   }
 });
 
+test("NOT-967: evidence classification — a skipped draft run is missing, even with artifacts", () => {
+  // Visual skips drafts by design; the skipped run shares the head SHA but
+  // captured nothing, so it can never authorize the merge.
+  assert.equal(
+    classifyVisualEvidence({
+      uiAffecting: true,
+      headSha: HEAD,
+      run: { databaseId: 7, headSha: HEAD, conclusion: "skipped", status: "completed" },
+      artifactNames: ["ui-screenshots", "ui-baseline", "ui-diff"],
+    }),
+    "missing"
+  );
+  assert.equal(
+    classifyVisualEvidence({
+      uiAffecting: true,
+      headSha: HEAD,
+      run: { databaseId: 7, headSha: HEAD, conclusion: "SKIPPED", status: "completed" },
+      artifactNames: [],
+    }),
+    "missing"
+  );
+});
+
 test("NOT-384: evidence classification — not_applicable", () => {
   assert.equal(
     classifyVisualEvidence({ uiAffecting: false, headSha: HEAD, run: null, artifactNames: [] }),
@@ -260,6 +283,28 @@ test("NOT-384: github fetcher resolves only exact-SHA runs", async () => {
     downloadRunArtifact: async () => {},
   } as never);
   assert.equal(await staleOnly!.findRunForHead({ cwd: "/repo", headSha: HEAD }), null);
+});
+
+test("NOT-967: github fetcher ignores skipped draft runs sharing the head SHA", async () => {
+  // Newest-first listing: a skipped draft run for the head sits above the
+  // ready-head green run for the same SHA — the green one must win.
+  const fetcher = githubVisualEvidenceFetcher({
+    listWorkflowRunsForCommit: async () => [
+      { databaseId: 11, headSha: HEAD, conclusion: "skipped", status: "completed" },
+      { databaseId: 10, headSha: HEAD, conclusion: "success", status: "completed" },
+    ],
+    downloadRunArtifact: async () => {},
+  } as never);
+  assert.ok(fetcher);
+  assert.equal((await fetcher!.findRunForHead({ cwd: "/repo", headSha: HEAD }))?.databaseId, 10);
+  // Only skipped runs for the head: no usable run.
+  const skippedOnly = githubVisualEvidenceFetcher({
+    listWorkflowRunsForCommit: async () => [
+      { databaseId: 11, headSha: HEAD, conclusion: "skipped", status: "completed" },
+    ],
+    downloadRunArtifact: async () => {},
+  } as never);
+  assert.equal(await skippedOnly!.findRunForHead({ cwd: "/repo", headSha: HEAD }), null);
 });
 
 test("NOT-384: github fetcher is null when the adapter predates the lookup methods", () => {
@@ -521,6 +566,30 @@ test("NOT-384: resolve maps every failure to missing or failed, never throws", a
     });
     assert.equal(unknown.uiAffecting, true);
     assert.equal(unknown.state, "missing");
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+test("NOT-967: resolve treats a completed-skipped run as missing with an actionable reason", async () => {
+  const worktree = initRepo();
+  try {
+    const skipped = await resolveReviewerVisualEvidence({
+      issueId: makeIssue(),
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["apps/web/src/app.tsx"],
+      github: {} as never,
+      fetcher: fixtureFetcher({
+        run: { databaseId: 44, headSha: HEAD, conclusion: "skipped", status: "completed" },
+      }),
+    });
+    assert.equal(skipped.state, "missing");
+    assert.equal(skipped.runId, 44);
+    assert.equal(skipped.staged, null);
+    assert.match(skipped.reason!, /44/);
+    assert.match(skipped.reason!, /skipped/);
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
   }
