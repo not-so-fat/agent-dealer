@@ -76,6 +76,7 @@ test("the contract defines every phase, taxonomy code, and quality label", () =>
     "authentication_configuration",
     "provider_capacity_rate_limit",
     "agent_cli_crash",
+    "sandbox_blocker",
     "tool_test_timeout",
     "muse_no_progress",
     "coordinator_crash",

@@ -12,6 +12,7 @@
 // log evidence comes from `readSpawnLogFailureText` — the stderr trailer plus
 // terminal error strings from structured stream events — so a worker merely
 // discussing an auth error in its transcript never classifies as one.
+import fs from "node:fs";
 import type {
   FailureCause,
   FailureCauseCode,
@@ -119,6 +120,67 @@ const SLEEP_WORD_RE = /\b(sleep|slept|suspend|suspended|clock jump|laptop|host)\
 
 const RECONNECT_EXHAUSTED_RE =
   /reconnect(?:ion)?s?\s+(?:exhausted|failed|gave up)|failed to reconnect|unable to reconnect|connection (?:lost|closed|reset).{0,40}(?:retries|attempts)/i;
+
+/** NOT-917: command output a sandbox produces when it denies network or shared Git writes. */
+const SANDBOX_DENIAL_RE =
+  /could not resolve host|temporary failure in name resolution|network is unreachable|operation not permitted|read-only file system|permission denied|unable to create '[^']*\.lock'|sandbox (?:denied|blocked)/i;
+/** NOT-917: an escalation/elevation request the unattended run turned down. */
+const ELEVATION_REJECTED_RE =
+  /rejected by (?:the )?user|\b(?:approval|escalat\w*|elevat\w*)\b[^\n]{0,40}\b(?:rejected|denied|declined)\b/i;
+const DECLINED_COMMAND_STATUSES = new Set(["declined", "rejected", "denied"]);
+
+export interface SandboxDenialEvidence {
+  elevationRejected: boolean;
+  /** `<command>: <first denial line>` per denied command, in log order. */
+  denials: string[];
+}
+
+/**
+ * NOT-917: sandbox-denial evidence from a Codex `exec --json` spawn log. Reads only
+ * structured `command_execution` items that FAILED (non-zero exit, `failed`, or a
+ * declined/rejected approval) — agent messages, reasoning, and successful command
+ * output are the worker's own prose and never count, the same discipline as
+ * `readSpawnLogFailureText` (NOT-133).
+ */
+export function readSandboxDenialEvidence(logPath: string | null | undefined): SandboxDenialEvidence | null {
+  if (!logPath) return null;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(logPath, "utf8");
+  } catch {
+    return null;
+  }
+  const evidence: SandboxDenialEvidence = { elevationRejected: false, denials: [] };
+  for (const line of raw.split("\n")) {
+    const t = line.trim();
+    if (!t.startsWith("{")) continue;
+    let event: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(t) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      event = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (event.type !== "item.completed") continue;
+    const item = event.item as Record<string, unknown> | undefined;
+    if (!item || item.type !== "command_execution") continue;
+    const status = typeof item.status === "string" ? item.status.toLowerCase() : "";
+    const declined = DECLINED_COMMAND_STATUSES.has(status);
+    const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
+    if (!declined && status !== "failed" && !(exitCode !== null && exitCode !== 0)) continue;
+    const output = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
+    const command = typeof item.command === "string" ? item.command : "command";
+    const rejected = declined || ELEVATION_REJECTED_RE.test(output);
+    const denialLine =
+      output.split("\n").find((l) => SANDBOX_DENIAL_RE.test(l) || ELEVATION_REJECTED_RE.test(l))?.trim() ??
+      (declined ? `approval ${status}` : null);
+    if (!rejected && !denialLine) continue;
+    if (rejected) evidence.elevationRejected = true;
+    evidence.denials.push(`${command}: ${denialLine ?? "elevation rejected"}`);
+  }
+  return evidence.denials.length > 0 ? evidence : null;
+}
 
 function hasProviderCapacitySignal(text: string): boolean {
   if (!text.trim()) return false;
@@ -454,6 +516,27 @@ export function classifyAttemptFailure(input: AttemptFailureInput): FailureCause
   // Recovery evidence sorts last (log before outcome before recovery), so a
   // reclaim never displaces an earlier actionable cause as primary.
   if (recoverySignal) signals.push(recoverySignal);
+
+  // NOT-917: a completed run (exit 0) that left no diff and no PR, whose log shows its
+  // sandbox denying the commands the task needed, was blocked — not crashed. Checked
+  // before the generic fallbacks below, which would otherwise read the leftover log as
+  // a low-confidence agent_cli_crash. A non-zero exit keeps the crash path; a run that
+  // produced its diff is never classified as a failure here at all.
+  if (outcomeKind === "no_pr" && input.exitCode === 0 && !timedOut) {
+    const sandbox = readSandboxDenialEvidence(input.logPath);
+    if (sandbox) {
+      const shown = sandbox.denials.slice(0, 3).join("; ");
+      const more = sandbox.denials.length > 3 ? ` (+${sandbox.denials.length - 3} more)` : "";
+      signals.push({
+        code: "sandbox_blocker",
+        confidence: sandbox.elevationRejected ? "high" : "medium",
+        evidenceSource: "spawn_log",
+        rawReason:
+          `Developer sandbox blocked the run${sandbox.elevationRejected ? " and unattended elevation was rejected" : ""}: ` +
+          `${shown}${more}. The CLI exited 0 with no diff and no PR.`,
+      });
+    }
+  }
 
   // Non-zero CLI exit with no other signal is a CLI crash. A timeout's exit
   // code (kill escalation) is ambiguous, never a crash.

@@ -38,6 +38,8 @@ export const ExecutionFailureCode = z.enum([
   "authentication_configuration",
   "provider_capacity_rate_limit",
   "agent_cli_crash",
+  // NOT-917: sandbox denial on a clean exit with no diff (docs/EXECUTION_ANALYSIS.md §7).
+  "sandbox_blocker",
   "tool_test_timeout",
   // NOT-307: an idle-watchdog kill, not an ambiguous timeout (docs/EXECUTION_ANALYSIS.md §7).
   "muse_no_progress",
