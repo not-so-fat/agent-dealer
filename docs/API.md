@@ -70,6 +70,7 @@ with the action type named, never a silent mis-resolve.)
 | `policy_escalation` (default) | `resume`, `close` | dropped | `resume` queues a fresh attempt without spending a review round; `close` finishes `closed` |
 | `policy_escalation` (merge failure, evidence `mergeFailure: true`) | `retry_merge`, `repair`, `close` | dropped | `retry_merge` parks for undraft+merge on the current head; `repair` queues a developer round; `close` finishes `closed` |
 | `policy_escalation` (diverged push, evidence `pushDivergence`) | `push_with_lease`, `resume`, `close` | dropped | `push_with_lease` publishes the finished commits under the stored lease pin (async resolver only); `resume`/`close` as default |
+| `policy_escalation` (operator round spec/secret exception, evidence `operatorRound.exception`) | `close` | dropped | `close` closes the frozen issue unchanged and proposes the corrected replacement as a linked draft issue (`operatorParentId` on the replacement); never resumed into more work |
 | `policy_escalation` (Linear post-merge notice) | `acknowledge`, `recheck` (legacy `close`/`dismiss` still accepted) | dropped | `acknowledge` closes the notice; `recheck` closes it and re-runs the post-merge verification |
 | `product_scope_decision` | `resume` | optional, threaded verbatim into the very next developer round's prompt | `resume` unblocks the paused workflow without spending a round |
 | `deck_interaction_required` | `resume`, `close` | dropped | `resume` retries with a freshly minted authority; `close` finishes `closed` |
@@ -93,3 +94,40 @@ Notes on the table:
   telling the caller to use it.
 - A `close` on an issue whose PR is merged on GitHub lands as `done` (the
   code is on the base branch), not `closed`.
+
+## Operator round (NOT-961) — `GET /api/issues` and `GET /api/issues/:id`
+
+When the last allowed review still ends without approval (an exhausted
+`changes_requested`, or a bare escalation with no product-scope question),
+Dealer runs the issue's one automatic operator round instead of parking on
+`attempts_exhausted`: one fresh developer session on the same branch and PR
+head classifies every last-review finding, fixes only reproducible blocking
+defects, validates locally, and the validated head goes through the existing
+auto-merge policy. Non-blockers are filed once as linked follow-up issues.
+Only once the round is spent does the limit park on `attempts_exhausted`.
+
+- `GET /api/issues` (both the legacy array and the paginated `{ issues }`
+  shape): every row carries `operatorParentId` — the Dealer issue id of the
+  parent whose operator round filed it, or `null`.
+- `GET /api/issues/:id`: `issue.operatorRound` is `null` when no round ran,
+  otherwise:
+
+```json
+{
+  "id": "…",
+  "trigger": "changes_requested" | "bare_escalation",
+  "outcome": "running" | "filing" | "awaiting_merge" | "final_review" | "merged" | "needs_human",
+  "followUpIds": ["<Dealer issue UUID>", "…"],
+  "validatedHeadSha": "<sha>" | null,
+  "holdReason": "<plain reason>" | null,
+  "report": { "findings": [{ "fingerprint", "disposition", "blocking", "rationale", "followUp?" }],
+              "validation": { "commands": [{ "command", "result", "summary?" }], "passed" },
+              "finalSha", "exception" } | null,
+  "createdAt": "…",
+  "updatedAt": "…"
+}
+```
+
+`outcome` is `merged` only after GitHub confirmed the merge; `followUpIds` is
+always an array (possibly empty) and excludes a spec-exception replacement.
+`issue.operatorParentId` is set on the detail of a filed child as well.

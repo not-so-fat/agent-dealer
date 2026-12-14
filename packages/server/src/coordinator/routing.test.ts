@@ -947,7 +947,10 @@ test("NOT-961: scope, approval and infra routes are unchanged when the operator 
   );
   assert.deepStrictEqual(
     routeReviewerOutcome(
-      { kind: "verdict", result: { ...verdictOutcome("approved").result as never, findings: [] } } as ReviewerOutcome,
+      {
+        kind: "verdict",
+        result: { verdict: "approved", baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "ok", evidenceAssessment: "ok", findings: [], risks: [] },
+      },
       { ...OPERATOR_AVAILABLE_AT_LIMIT, autoMerge: true } as RouteLimits,
       PINNED_HEAD
     ),

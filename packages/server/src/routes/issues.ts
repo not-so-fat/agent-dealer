@@ -1,4 +1,5 @@
 // packages/server/src/routes/issues.ts
+import { operatorParentIdsFor, operatorRoundSummary } from "../repository/operator-rounds.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
@@ -95,7 +96,8 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       limit?: string;
       direction?: string;
     };
-    const toRow = (openActionIssueIds: Set<string | null>) => (issue: {
+    // NOT-961: rows filed by an operator round expose their parent (null otherwise).
+    const toRow = (openActionIssueIds: Set<string | null>, operatorParents: Map<string, string>) => (issue: {
       id: string;
       title: string;
       status: IssueStatus;
@@ -110,6 +112,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       currentIntent: issue.currentIntent,
       updatedAt: issue.updatedAt,
       hasOpenHumanAction: openActionIssueIds.has(issue.id),
+      operatorParentId: operatorParents.get(issue.id) ?? null,
     });
     // NOT-228: paginated web requests pass `page` and/or `limit` and get rows
     // plus `{ page, limit, total, totalPages }`. Legacy callers (notably the
@@ -141,7 +144,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       });
       const openActionIssueIds = new Set(listOpenHumanActions().map((a) => a.issueId));
       return {
-        issues: result.rows.map(toRow(openActionIssueIds)),
+        issues: result.rows.map(toRow(openActionIssueIds, operatorParentIdsFor(result.rows.map((r) => r.id)))),
         page: result.page,
         limit: result.limit,
         total: result.total,
@@ -151,7 +154,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
     const status = query.status;
     const issues = status ? listIssues(status.split(",") as IssueStatus[]) : listIssues();
     const openActionIssueIds = new Set(listOpenHumanActions().map((a) => a.issueId));
-    return issues.map(toRow(openActionIssueIds));
+    return issues.map(toRow(openActionIssueIds, operatorParentIdsFor(issues.map((i) => i.id))));
   });
 
   /** Recent portable GitHub repo identities (legacy local paths excluded from create UI). */
@@ -174,7 +177,14 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
         activeWorkerSession?.status === "running" ? activeWorkerSession.worktreePath : null,
     });
     return {
-      issue,
+      // NOT-961: `operatorRound` — the one automatic operator round's persisted result
+      // (outcome, followUpIds, dispositions/validation report) or null; and
+      // `operatorParentId` when this issue was itself filed by a parent's round.
+      issue: {
+        ...issue,
+        operatorRound: operatorRoundSummary(id),
+        operatorParentId: operatorParentIdsFor([id]).get(id) ?? null,
+      },
       timeline: listWorkflowEventsForIssue(id),
       humanActions,
       findings: listFindingsForIssue(id),
