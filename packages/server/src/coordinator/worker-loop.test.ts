@@ -590,3 +590,489 @@ test("NOT-733: account switch lets a leased item proceed past the old cap", asyn
     clearAllRuntimeAvailability();
   }
 });
+
+// --- NOT-961: the one automatic operator round -----------------------------------
+
+const { setReadyCiGateForTests } = await import("./auto-merge.js");
+const { setOperatorIntakeForTests, createOperatorDealerChild } = await import("./operator-intake.js");
+const { recoverStrandedOperatorRounds } = await import("./operator-round.js");
+const { getOperatorRoundForIssue, operatorRoundSummary, operatorParentIdsFor, updateOperatorRound } = await import(
+  "../repository/operator-rounds.js"
+);
+
+const OP_FINDINGS = [
+  { fingerprint: "regression", severity: "blocking", title: "Regression in AC1", rationale: "AC1 broke" },
+  { fingerprint: "polish", severity: "non_blocking", title: "Rename helper", rationale: "naming" },
+] as const;
+
+function exhaustedVerdict(
+  verdict: "changes_requested" | "escalated" = "changes_requested",
+  findings: ReadonlyArray<{ fingerprint: string; severity: string; title: string; rationale: string }> = OP_FINDINGS
+) {
+  return {
+    kind: "verdict" as const,
+    result: ReviewerResult.parse({
+      verdict,
+      baseSha: "base1",
+      headSha: "head1",
+      acceptanceCriteriaAssessment: "partial",
+      evidenceAssessment: "ok",
+      findings: findings.map((f) => ({ ...f })),
+      risks: [],
+    }),
+  };
+}
+
+type OpReport = Record<string, unknown>;
+const mixedReport = (finalSha: string): OpReport => ({
+  findings: [
+    { fingerprint: "regression", disposition: "fixed", blocking: true, rationale: "Reproduced with the AC1 test; fixed." },
+    {
+      fingerprint: "polish",
+      disposition: "follow_up",
+      blocking: false,
+      rationale: "Naming only; not a contract defect.",
+      followUp: { title: "Rename helper", description: "Rename for clarity.", acceptanceCriteria: "- [ ] helper renamed" },
+    },
+  ],
+  validation: { commands: [{ command: "node --test routing.test.ts", result: "pass", summary: "67 pass" }], passed: true },
+  finalSha,
+  exception: null,
+});
+
+function opHandoff(headSha: string, report: OpReport | null) {
+  return {
+    ...cleanHandoff(headSha),
+    ...(report ? { operatorReport: { report: report as never } } : {}),
+  };
+}
+
+function newOperatorIssue(opts: { autoMerge?: boolean; source?: "manual" | "agent" } = {}): string {
+  return createIssue({
+    title: "Operator me",
+    acceptanceCriteria: "- [ ] AC1 works",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 1,
+    maxInfraAttempts: 3,
+    autoMerge: opts.autoMerge ?? true,
+    source: opts.source ?? "manual",
+  }).id;
+}
+
+interface OpHarness {
+  merges: Array<{ expectedHeadSha: string }>;
+  intakeCalls: string[];
+  devPayloads: Array<Record<string, unknown>>;
+  failIntakeOnce: Set<string>;
+}
+
+function installOperatorHarness(): OpHarness {
+  const h: OpHarness = { merges: [], intakeCalls: [], devPayloads: [], failIntakeOnce: new Set() };
+  setMergePrForTests(async ({ expectedHeadSha }) => {
+    h.merges.push({ expectedHeadSha });
+    return { ok: true };
+  });
+  setOperatorIntakeForTests({
+    async file(req) {
+      h.intakeCalls.push(req.findingKey);
+      if (h.failIntakeOnce.delete(req.findingKey)) throw new Error("Linear 502");
+      return { issueId: createOperatorDealerChild(req).id };
+    },
+  });
+  return h;
+}
+
+/** Developer: round 1 hands off head1; the operator item hands off whatever `operator` returns. */
+function registerDeveloper(h: OpHarness, operator: (n: number) => unknown): void {
+  let operatorCalls = 0;
+  registerEffectHandler("developer", async (ctx) => {
+    const payload = JSON.parse(ctx.workItem.payloadJson ?? "{}") as Record<string, unknown>;
+    h.devPayloads.push(payload);
+    if (payload.operatorRound === true) return operator(++operatorCalls) as never;
+    return cleanHandoff("head1");
+  });
+}
+
+afterEach(() => {
+  setOperatorIntakeForTests(null);
+  setReadyCiGateForTests(null);
+});
+
+test("NOT-961: a mixed final review reaches done on the validated head with one linked follow-up, one operator session and zero human actions", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () => opHandoff("head2", mixedReport("head2")));
+  let reviews = 0;
+  registerEffectHandler("reviewer", async () => {
+    reviews++;
+    return exhaustedVerdict();
+  });
+  startWorkflow(issueId);
+  await pump();
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "done", JSON.stringify(listHumanActionsForIssue(issueId).map((a) => a.reason)));
+  assert.equal(reviews, 1, "no extra reviewer after the operator round");
+  assert.equal(issue.currentRound, 1, "no review round spent or reset");
+  assert.equal(issue.maxReviewRounds, 1, "review limit unchanged");
+  assert.equal(listHumanActionsForIssue(issueId).length, 0, "zero human actions");
+  assert.deepEqual(h.merges, [{ expectedHeadSha: "head2" }], "merged exactly once, pinned to the validated head");
+
+  // One fresh session on the configured developer runtime, distinct from round 1's.
+  const sessions = listWorkerSessionsForIssue(issueId);
+  assert.deepEqual(sessions.map((s) => s.role), ["developer", "reviewer", "developer"]);
+  assert.notEqual(sessions[0]!.id, sessions[2]!.id);
+  assert.equal(sessions[2]!.runtime, sessions[0]!.runtime);
+  const operatorItems = listWorkItemsForIssue(issueId).filter((w) => JSON.parse(w.payloadJson ?? "{}").operatorRound);
+  assert.equal(operatorItems.length, 1, "single operator dispatch");
+  assert.equal(operatorItems[0]!.round, 1);
+
+  // Persisted result + lineage exposed for the API.
+  const summary = operatorRoundSummary(issueId)!;
+  assert.equal(summary.outcome, "merged");
+  assert.equal(summary.trigger, "changes_requested");
+  assert.equal(summary.validatedHeadSha, "head2");
+  assert.equal(summary.followUpIds.length, 1);
+  const child = getIssue(summary.followUpIds[0]!)!;
+  assert.equal(child.title, "Rename helper");
+  assert.equal(child.repo, issue.repo);
+  assert.equal(child.status, "ready", "follow-up never blocks the parent");
+  assert.match(child.description ?? "", new RegExp(issueId));
+  assert.equal(operatorParentIdsFor([child.id]).get(child.id), issueId);
+  assert.deepEqual(h.intakeCalls, ["polish"], "only the non-blocker is filed");
+
+  // Carried findings: frozen criteria + every last-review finding.
+  const round = getOperatorRoundForIssue(issueId)!;
+  assert.deepEqual(round.findings.map((f) => f.fingerprint), ["regression", "polish"]);
+  const types = listWorkflowEventsForIssue(issueId).map((e) => e.type);
+  for (const t of [
+    "operator_round.started",
+    "operator_round.reported",
+    "operator_round.follow_ups_filed",
+    "operator_round.merged",
+  ] as const) {
+    assert.equal(types.filter((x) => x === t).length, 1, `${t} once`);
+  }
+  assert.ok(!types.includes("operator_round.held"));
+});
+
+test("NOT-961: duplicate reviewer completion and a restart never open a second operator round; bare escalation is the trigger", async () => {
+  installOperatorHarness();
+  const issueId = newOperatorIssue();
+  startWorkflow(issueId);
+  const dev = claimWorkItem("w1", { leaseMs: 60_000 })!;
+  await applyCompletion(dev.id, dev.leaseToken!, cleanHandoff("head1"));
+  const rev = claimWorkItem("w1", { leaseMs: 60_000 })!;
+  const verdict = exhaustedVerdict("escalated");
+  const first = await applyCompletion(rev.id, rev.leaseToken!, verdict);
+  assert.equal(first.applied, true);
+  const dup = await applyCompletion(rev.id, rev.leaseToken!, verdict);
+  assert.equal(dup.applied, false);
+  await recoverCoordinator();
+
+  const operatorItems = listWorkItemsForIssue(issueId).filter((w) => JSON.parse(w.payloadJson ?? "{}").operatorRound);
+  assert.equal(operatorItems.length, 1);
+  assert.equal(getOperatorRoundForIssue(issueId)!.trigger, "bare_escalation");
+  assert.equal(getIssue(issueId)!.status, "repairing");
+  assert.equal(listHumanActionsForIssue(issueId).length, 0, "no initial human action");
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.started").length,
+    1
+  );
+});
+
+test("NOT-961: two follow-ups with a partial intake failure are filed once each across a restart, then merge", async () => {
+  const h = installOperatorHarness();
+  h.failIntakeOnce.add("b-docs");
+  const findings = [
+    { fingerprint: "a-copy", severity: "non_blocking", title: "Copy tweak", rationale: "wording" },
+    { fingerprint: "b-docs", severity: "non_blocking", title: "Docs gap", rationale: "missing doc" },
+  ];
+  const issueId = newOperatorIssue();
+  // Observe the state the replay starts from: no false success after the partial failure.
+  const seenAtRetry: Array<{ status: string; outcome: string; children: number; merges: number }> = [];
+  setOperatorIntakeForTests({
+    async file(req) {
+      h.intakeCalls.push(req.findingKey);
+      if (req.findingKey === "b-docs" && h.intakeCalls.filter((k) => k === "b-docs").length === 2) {
+        seenAtRetry.push({
+          status: getIssue(issueId)!.status,
+          outcome: getOperatorRoundForIssue(issueId)!.outcome,
+          children: operatorRoundSummary(issueId)!.followUpIds.length,
+          merges: h.merges.length,
+        });
+      }
+      if (h.failIntakeOnce.delete(req.findingKey)) throw new Error("Linear 502");
+      return { issueId: createOperatorDealerChild(req).id };
+    },
+  });
+  registerDeveloper(h, () =>
+    opHandoff("head1", {
+      findings: findings.map((f) => ({
+        fingerprint: f.fingerprint,
+        disposition: "follow_up",
+        blocking: false,
+        rationale: `${f.title} is polish`,
+      })),
+      validation: { commands: [{ command: "npm test -- x", result: "pass" }], passed: true },
+      finalSha: "head1",
+      exception: null,
+    })
+  );
+  registerEffectHandler("reviewer", async () => exhaustedVerdict("changes_requested", findings));
+  startWorkflow(issueId);
+  await pump(); // the first filing fails on b-docs; the next recovery tick replays it
+  await recoverStrandedOperatorRounds(); // a repeated restart callback is a no-op
+
+  assert.deepEqual(seenAtRetry, [{ status: "repairing", outcome: "filing", children: 1, merges: 0 }]);
+  // The persisted child is reused; only the failed one is retried — one child per finding.
+  assert.deepEqual(h.intakeCalls, ["a-copy", "b-docs", "b-docs"]);
+  const summary = operatorRoundSummary(issueId)!;
+  assert.equal(summary.followUpIds.length, 2);
+  assert.equal(new Set(summary.followUpIds).size, 2);
+  assert.equal(summary.outcome, "merged");
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.equal(h.merges.length, 1);
+  assert.equal(listHumanActionsForIssue(issueId).length, 0);
+});
+
+test("NOT-961: a failed validation or an unfixed blocker holds once — never merged, nothing filed", async () => {
+  for (const [label, report] of [
+    [
+      "failed validation",
+      {
+        ...mixedReport("head2"),
+        validation: { commands: [{ command: "npm test", result: "fail", summary: "1 failing" }], passed: false },
+      },
+    ],
+    [
+      "unfixed blocker",
+      {
+        ...mixedReport("head2"),
+        findings: [
+          { fingerprint: "regression", disposition: "follow_up", blocking: true, rationale: "too big" },
+          { fingerprint: "polish", disposition: "rejected", blocking: false, rationale: "fine" },
+        ],
+      },
+    ],
+    ["missing report", null],
+    ["stale validated SHA", mixedReport("head1")],
+  ] as const) {
+    const h = installOperatorHarness();
+    const issueId = newOperatorIssue();
+    registerDeveloper(h, () => opHandoff("head2", report as OpReport | null));
+    registerEffectHandler("reviewer", async () => exhaustedVerdict());
+    startWorkflow(issueId);
+    await pump();
+    resetEffectHandlers();
+
+    assert.equal(getIssue(issueId)!.status, "needs_human", label);
+    assert.equal(h.merges.length, 0, label);
+    assert.deepEqual(h.intakeCalls, [], label);
+    const actions = listHumanActionsForIssue(issueId);
+    assert.equal(actions.length, 1, label);
+    assert.equal(actions[0]!.actionType, "policy_escalation");
+    assert.match(actions[0]!.reason, /Operator round held/, label);
+    const summary = operatorRoundSummary(issueId)!;
+    assert.equal(summary.outcome, "needs_human", label);
+    assert.deepEqual(summary.followUpIds, []);
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.held").length,
+      1,
+      label
+    );
+  }
+});
+
+test("NOT-961: red CI after the operator round holds once — no CI repair, no review, repeated callbacks are no-ops", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () => ({ kind: "checks_failed", details: "unit: 2 failing", operatorReport: { report: mixedReport("head2") } }));
+  let reviews = 0;
+  registerEffectHandler("reviewer", async () => {
+    reviews++;
+    return exhaustedVerdict();
+  });
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(getIssue(issueId)!.ciAttempts, 0, "no CI-repair round spent");
+  assert.equal(reviews, 1);
+  assert.equal(h.devPayloads.filter((p) => p.operatorRound).length, 1, "no second repair");
+  assert.equal(h.merges.length, 0);
+  const actions = listHumanActionsForIssue(issueId);
+  assert.equal(actions.length, 1);
+  assert.match(actions[0]!.reason, /CI failed/);
+  const opItem = listWorkItemsForIssue(issueId).find((w) => JSON.parse(w.payloadJson ?? "{}").operatorRound)!;
+  const again = await applyCompletion(opItem.id, "stale-token", { kind: "checks_failed" });
+  assert.equal(again.applied, false);
+  await recoverStrandedOperatorRounds();
+  assert.equal(listHumanActionsForIssue(issueId).length, 1);
+  assert.equal(operatorRoundSummary(issueId)!.outcome, "needs_human");
+});
+
+test("NOT-961: ready-head CI red, or a head that moved off the validated SHA, holds once instead of re-reviewing", async () => {
+  for (const ready of [
+    { kind: "ci_failed" as const, reason: "CI failed on the ready head", headSha: "head2" },
+    { kind: "proceed" as const, headSha: "head3", waited: true },
+  ]) {
+    const h = installOperatorHarness();
+    setReadyCiGateForTests(async () => ready);
+    const issueId = newOperatorIssue();
+    registerDeveloper(h, () => opHandoff("head2", mixedReport("head2")));
+    let reviews = 0;
+    registerEffectHandler("reviewer", async () => {
+      reviews++;
+      return exhaustedVerdict();
+    });
+    startWorkflow(issueId);
+    await pump();
+    resetEffectHandlers();
+
+    assert.equal(getIssue(issueId)!.status, "needs_human", ready.kind);
+    assert.equal(reviews, 1, "no re-review after the operator round");
+    assert.equal(h.merges.length, 0, "stale green cannot merge");
+    assert.equal(listHumanActionsForIssue(issueId).length, 1);
+    const summary = operatorRoundSummary(issueId)!;
+    assert.equal(summary.outcome, "needs_human");
+    assert.equal(summary.followUpIds.length, 1, "follow-ups filed before the merge attempt stay linked");
+    assert.ok(summary.holdReason);
+  }
+});
+
+test("NOT-961: with auto-merge off the validated head waits in final review; merge confirms the round", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue({ autoMerge: false });
+  registerDeveloper(h, () => opHandoff("head2", mixedReport("head2")));
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.equal(h.merges.length, 0);
+  assert.equal(operatorRoundSummary(issueId)!.outcome, "final_review");
+  const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "final_review")!;
+  await resolveHumanActionAndAdvanceAsync(action.id, "operator", "merge");
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.equal(h.merges.length, 1);
+  assert.equal(operatorRoundSummary(issueId)!.outcome, "merged");
+});
+
+test("NOT-961: pending CI waits without merging, then the green head merges once", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, (n) => {
+    if (n === 1) {
+      // The real effect persists the report as soon as the session ends.
+      updateOperatorRound(issueId, { report: mixedReport("head2") as never });
+      return {
+        kind: "checks_pending",
+        reason: "CI still running",
+        branch: "issue-1",
+        prNumber: 7,
+        headSha: "head2",
+        waitStartedAt: new Date().toISOString(),
+      };
+    }
+    return opHandoff("head2", null); // publish-only re-poll: no transcript
+  });
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "repairing");
+  assert.equal(h.merges.length, 0, "pending checks never merge");
+  assert.equal(operatorRoundSummary(issueId)!.outcome, "running");
+
+  getDb().prepare("UPDATE work_items SET available_at = ? WHERE status = 'pending'").run(new Date(0).toISOString());
+  await pump();
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.equal(h.merges.length, 1);
+  assert.equal(operatorRoundSummary(issueId)!.outcome, "merged");
+  assert.equal(h.devPayloads.filter((p) => p.operatorRound).length, 2, "the re-poll is the same operator item");
+});
+
+test("NOT-961: spec and secret exceptions stop before work with one plain question; close files a linked replacement", async () => {
+  for (const kind of [
+    "wrong_spec",
+    "contradictory_spec",
+    "unbuildable_spec",
+    "needs_production_data",
+    "needs_secrets",
+  ] as const) {
+    const h = installOperatorHarness();
+    const issueId = newOperatorIssue();
+    const before = getIssue(issueId)!;
+    registerDeveloper(h, () =>
+      opHandoff("head1", {
+        findings: [],
+        exception: {
+          kind,
+          question: "Should AC1 or AC2 win? (token=ghp_abcdefghijklmnopqrstuvwxyz123456)",
+          replacement: { title: "Corrected AC1/AC2", description: "Pick AC1.", acceptanceCriteria: "- [ ] AC1 only" },
+        },
+      })
+    );
+    registerEffectHandler("reviewer", async () => exhaustedVerdict());
+    startWorkflow(issueId);
+    await pump();
+    resetEffectHandlers();
+
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.status, "needs_human", kind);
+    assert.equal(issue.acceptanceCriteria, before.acceptanceCriteria, "frozen criteria unchanged");
+    assert.equal(h.merges.length, 0);
+    assert.deepEqual(h.intakeCalls, []);
+    const actions = listHumanActionsForIssue(issueId);
+    assert.equal(actions.length, 1);
+    assert.match(actions[0]!.question, /Should AC1 or AC2 win\?/);
+    assert.doesNotMatch(actions[0]!.question, /ghp_/, "no sensitive value exposed");
+    assert.deepEqual(
+      JSON.parse(actions[0]!.responseOptionsJson ?? "[]").map((o: { choice: string }) => o.choice),
+      ["close"]
+    );
+    const resume = await resolveHumanActionAndAdvanceAsync(actions[0]!.id, "operator", "resume");
+    assert.equal(resume.ok, false, "an exception is never resumed into more work");
+
+    const closed = await resolveHumanActionAndAdvanceAsync(actions[0]!.id, "operator", "close");
+    assert.equal(closed.ok, true);
+    assert.equal(getIssue(issueId)!.status, "closed");
+    assert.equal(getIssue(issueId)!.acceptanceCriteria, before.acceptanceCriteria);
+    assert.deepEqual(h.intakeCalls, ["__replacement__"]);
+    const replacementId = [...operatorParentIdsFor(listIssuesIds())].find(([, p]) => p === issueId)?.[0];
+    assert.ok(replacementId, "replacement linked to the closed parent");
+    assert.equal(getIssue(replacementId!)!.title, "Corrected AC1/AC2");
+    assert.deepEqual(operatorRoundSummary(issueId)!.followUpIds, [], "a replacement is not a follow-up");
+  }
+});
+
+function listIssuesIds(): string[] {
+  return (getDb().prepare("SELECT id FROM issues").all() as Array<{ id: string }>).map((r) => r.id);
+}
+
+test("NOT-961: follow-up intake that keeps failing holds once after bounded retries — never a false success", async () => {
+  const h = installOperatorHarness();
+  setOperatorIntakeForTests({
+    async file(req) {
+      h.intakeCalls.push(req.findingKey);
+      throw new Error("Linear unavailable");
+    },
+  });
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () => opHandoff("head2", mixedReport("head2")));
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+  for (let i = 0; i < 4; i++) await recoverStrandedOperatorRounds();
+
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(h.intakeCalls.length, 3, "bounded by MAX_OPERATOR_FILING_ATTEMPTS");
+  assert.equal(h.merges.length, 0);
+  assert.equal(listHumanActionsForIssue(issueId).length, 1);
+  assert.equal(operatorRoundSummary(issueId)!.outcome, "needs_human");
+  assert.match(operatorRoundSummary(issueId)!.holdReason ?? "", /could not file the follow-up for polish/);
+});

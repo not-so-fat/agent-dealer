@@ -106,7 +106,8 @@ export type OperatorDecision =
 function shaMatches(reported: string | undefined, verified: string): boolean {
   if (!reported) return false;
   const r = reported.trim().toLowerCase();
-  return r.length >= 7 && verified.toLowerCase().startsWith(r);
+  const v = verified.toLowerCase();
+  return r === v || (r.length >= 7 && v.startsWith(r));
 }
 
 /**
