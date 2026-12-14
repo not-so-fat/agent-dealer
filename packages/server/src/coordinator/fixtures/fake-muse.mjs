@@ -219,7 +219,16 @@ switch (scenario) {
   case "wrong-model": {
     tool("bash", "call-1");
     commitFeature();
-    writeSessionLog({ usage: USAGE, confirmedModel: "some-other-model" });
+    // NOT-919: FAKE_MUSE_CONFIRMED_MODEL picks which other model the runtime "confirms".
+    writeSessionLog({ usage: USAGE, confirmedModel: process.env.FAKE_MUSE_CONFIRMED_MODEL ?? "some-other-model" });
+    completed("Implementation conclusion: added the widget.");
+    break;
+  }
+  case "unconfirmed-model": {
+    // NOT-919: the run completes but the session log never names the model that served it.
+    tool("bash", "call-1");
+    commitFeature();
+    writeSessionLog({ usage: USAGE, confirmedModel: null });
     completed("Implementation conclusion: added the widget.");
     break;
   }

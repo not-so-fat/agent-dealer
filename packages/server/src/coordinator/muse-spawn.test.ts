@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MUSE_CODE_CONTRIBUTOR_MODEL } from "@agent-dealer/shared";
+import { MUSE_CODE_CONTRIBUTOR_MODEL, MUSE_CODE_EMBER_MODEL } from "@agent-dealer/shared";
 import {
   parseMuseRun,
   isMuseTerminalStdoutLine,
@@ -456,4 +456,176 @@ test("createMusePrimaryTerminalMatcher is what Muse wires for terminalGrace", ()
   assert.equal(typeof m.isTerminalLine, "function");
   assert.equal(typeof m.sawPrimaryTerminal, "function");
   assert.equal(m.sawPrimaryTerminal(), false);
+});
+
+// ── NOT-919: Muse Dev model selection (Spark default, Ember pilot) ───────────
+
+const EMBER = MUSE_CODE_EMBER_MODEL;
+const SPARK = MUSE_CODE_CONTRIBUTOR_MODEL;
+
+async function runSelectedMuse(opts: {
+  scenario: string;
+  model: string | undefined;
+  sessionId: string;
+  confirmedOverride?: string;
+}): Promise<{
+  result: Awaited<ReturnType<typeof runMuseDeveloperSession>> | null;
+  error: Error | null;
+  argv: string[] | null;
+  normalizedLog: string | null;
+}> {
+  const keys = [
+    "MUSE_CLI",
+    "FAKE_MUSE_SCENARIO",
+    "FAKE_MUSE_RECORD",
+    "FAKE_MUSE_CONFIRMED_MODEL",
+    "META_API_KEY",
+    "AGENT_DEALER_HOME",
+    "MUSE_TERMINAL_GRACE_MS",
+    "MUSE_IDLE_TIMEOUT_MS",
+  ] as const;
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const wt = lingerScratchWorktree();
+  const dealerHome = fs.mkdtempSync(path.join(LINGER_HOME, "home-"));
+  const record = path.join(dealerHome, "record.json");
+  const logPath = path.join(dealerHome, `muse-${opts.sessionId}.ndjson`);
+  try {
+    process.env.MUSE_CLI = FAKE_MUSE;
+    process.env.FAKE_MUSE_SCENARIO = opts.scenario;
+    process.env.FAKE_MUSE_RECORD = record;
+    if (opts.confirmedOverride) process.env.FAKE_MUSE_CONFIRMED_MODEL = opts.confirmedOverride;
+    else delete process.env.FAKE_MUSE_CONFIRMED_MODEL;
+    process.env.META_API_KEY = "mk-test-select-key";
+    process.env.AGENT_DEALER_HOME = dealerHome;
+    process.env.MUSE_TERMINAL_GRACE_MS = "0";
+    process.env.MUSE_IDLE_TIMEOUT_MS = "0";
+    let result: Awaited<ReturnType<typeof runMuseDeveloperSession>> | null = null;
+    let error: Error | null = null;
+    try {
+      result = await runMuseDeveloperSession({
+        sessionId: opts.sessionId,
+        runtime: "muse_code",
+        policy: { worktreeWrite: true } as never,
+        model: opts.model ?? null,
+        deckId: "00000000-0000-4000-a000-000000000099",
+        agentDeckUrl: TEST_DECK_MCP_URL,
+        prompt: "Implement it",
+        cwd: wt,
+        timeoutMs: 20_000,
+        logPath,
+      } as Parameters<typeof runMuseDeveloperSession>[0]);
+    } catch (err) {
+      error = err as Error;
+    }
+    const argv = fs.existsSync(record) ? (JSON.parse(fs.readFileSync(record, "utf8")).argv as string[]) : null;
+    const normalizedLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : null;
+    return { result, error, argv, normalizedLog };
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    fs.rmSync(wt, { recursive: true, force: true });
+    fs.rmSync(dealerHome, { recursive: true, force: true });
+  }
+}
+
+/** The normalized log's `result` event: where the session log records the confirmed model. */
+function resultEvent(log: string): { muse: { requestedModel: string; confirmedModel: string | null; failure: unknown } } {
+  const line = log.split("\n").find((l) => l.includes('"type":"result"'));
+  assert.ok(line, "the session log carries a result event");
+  return JSON.parse(line);
+}
+
+/** argv with the per-attempt values (session id, prompt path) and the selected model masked. */
+function restrictionShape(argv: readonly string[]): string[] {
+  const masked = [...argv];
+  for (const flag of ["--model", "--session-id", "--prompt-file"]) masked[masked.indexOf(flag) + 1] = "<value>";
+  return masked;
+}
+
+test("NOT-919: each allowed model launches with exactly that --model and the session log shows it confirmed", { timeout: 30_000 }, async () => {
+  const shapes: string[][] = [];
+  for (const [model, sessionId] of [
+    [EMBER, "00000000-0000-4000-8000-000000000919"],
+    [SPARK, "00000000-0000-4000-8000-000000000920"],
+  ] as const) {
+    const out = await runSelectedMuse({ scenario: "success", model, sessionId });
+    assert.equal(out.error, null, String(out.error));
+    const argv = out.argv!;
+    console.log(`[NOT-919] captured argv (${model}): ${argv.join(" ")}`);
+    assert.equal(argv.filter((a) => a === "--model" || a.startsWith("--model=")).length, 1, "exactly one --model");
+    assert.equal(argv[argv.indexOf("--model") + 1], model);
+    // Developer-only restrictions are identical whichever model is selected.
+    for (const bad of ["--disable-write", "--disable-shell", "--yolo", "--disable-sandbox"]) {
+      assert.equal(argv.includes(bad), false, bad);
+    }
+    assert.equal(argv[argv.indexOf("--approval-mode") + 1], "never");
+    assert.equal(argv[argv.indexOf("--sandbox-network") + 1], "restricted");
+    shapes.push(restrictionShape(argv));
+
+    const result = out.result!;
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.muse?.failure, null);
+    assert.equal(result.muse?.requestedModel, model);
+    assert.equal(result.muse?.confirmedModel, model);
+    const ev = resultEvent(out.normalizedLog!);
+    console.log(
+      `[NOT-919] session log excerpt (${model}): ${JSON.stringify({ type: "result", muse: { requestedModel: ev.muse.requestedModel, confirmedModel: ev.muse.confirmedModel, failure: ev.muse.failure } })}`
+    );
+    assert.equal(ev.muse.confirmedModel, model, "the log names the runtime-confirmed model");
+    assert.equal(ev.muse.requestedModel, model);
+  }
+  assert.deepEqual(shapes[0], shapes[1], "switching back to Spark keeps the same developer argv apart from --model");
+});
+
+test("NOT-919: an unset profile model launches and confirms Spark", { timeout: 15_000 }, async () => {
+  const out = await runSelectedMuse({ scenario: "success", model: undefined, sessionId: "00000000-0000-4000-8000-000000000921" });
+  assert.equal(out.error, null, String(out.error));
+  assert.equal(out.argv![out.argv!.indexOf("--model") + 1], SPARK);
+  assert.equal(out.result!.muse?.confirmedModel, SPARK);
+});
+
+test("NOT-919: a different runtime-confirmed model fails visibly and never claims Ember ran", { timeout: 15_000 }, async () => {
+  const out = await runSelectedMuse({
+    scenario: "wrong-model",
+    model: EMBER,
+    confirmedOverride: SPARK,
+    sessionId: "00000000-0000-4000-8000-000000000922",
+  });
+  assert.equal(out.error, null, String(out.error));
+  assert.equal(out.argv![out.argv!.indexOf("--model") + 1], EMBER);
+  const result = out.result!;
+  assert.notEqual(result.exitCode, 0, "a mismatch is not a success even though muse exited 0");
+  assert.equal(result.muse?.failure?.kind, "model_mismatch");
+  assert.equal(result.muse?.failure?.message, `configured ${EMBER}, server confirmed ${SPARK}`);
+  assert.equal(result.muse?.confirmedModel, SPARK, "records what actually ran, not the request");
+  const ev = resultEvent(out.normalizedLog!);
+  console.log(`[NOT-919] mismatch log excerpt: ${JSON.stringify({ requestedModel: ev.muse.requestedModel, confirmedModel: ev.muse.confirmedModel, failure: ev.muse.failure })}`);
+  assert.equal(ev.muse.confirmedModel, SPARK);
+});
+
+test("NOT-919: an absent runtime confirmation fails visibly with no confirmed model", { timeout: 15_000 }, async () => {
+  const out = await runSelectedMuse({
+    scenario: "unconfirmed-model",
+    model: EMBER,
+    sessionId: "00000000-0000-4000-8000-000000000923",
+  });
+  assert.equal(out.error, null, String(out.error));
+  const result = out.result!;
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.muse?.failure?.kind, "model_mismatch");
+  assert.equal(result.muse?.failure?.message, `server did not confirm model ${EMBER}`);
+  assert.equal(result.muse?.confirmedModel, null, "the requested model is never credited");
+  const ev = resultEvent(out.normalizedLog!);
+  console.log(`[NOT-919] missing-confirmation log excerpt: ${JSON.stringify({ requestedModel: ev.muse.requestedModel, confirmedModel: ev.muse.confirmedModel, failure: ev.muse.failure })}`);
+  assert.equal(ev.muse.confirmedModel, null);
+});
+
+test("NOT-919: an unsupported model id is refused before any Muse process starts", { timeout: 15_000 }, async () => {
+  for (const model of ["muse-ember-9.9", "some-other-model", ""]) {
+    const out = await runSelectedMuse({ scenario: "success", model, sessionId: "00000000-0000-4000-8000-000000000924" });
+    assert.match(String(out.error?.message), /Unsupported Muse Code developer model/, model);
+    assert.equal(out.argv, null, `no Muse process started for ${JSON.stringify(model)}`);
+  }
 });
