@@ -222,7 +222,7 @@ test("execute now refuses on an unmet Linear blocker without queue movement", as
     assert.equal(res.statusCode, 409, res.body);
     const body = res.json() as { state: string; reason: string; queued: boolean; position: number | null };
     assert.equal(body.state, "refused");
-    assert.match(body.reason, /waiting on NOT-999/);
+    assert.match(body.reason, /Blocked by NOT-999/);
     assert.equal(body.queued, true);
     assert.equal(body.position, 2);
     assert.deepEqual(queuedIds(), [first, blocked]);
@@ -276,7 +276,7 @@ test("NOT-371: execute now refuses a same-repository issue at full global capaci
       position: number | null;
     };
     assert.equal(body.state, "refused");
-    assert.match(body.reason, /waiting for slot/);
+    assert.match(body.reason, /Waiting for slot/);
     assert.doesNotMatch(body.reason, /repository slot/);
     assert.equal(body.queued, true);
     assert.equal(body.position, 1);

@@ -220,8 +220,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 /**
  * What `admitNext()` calls: the active provider, hard-bounded in time and guaranteed not to
- * throw into the coordinator tick. Zero Linear traffic when nothing Linear-sourced is queued
- * (and none at all on a tick with no free slot — `admitNext` returns before reaching here).
+ * throw into the coordinator tick. Zero Linear traffic when nothing Linear-sourced is queued.
+ * NOT-921: full-capacity ticks fetch too, so a blocked issue queued while full still names
+ * its unresolved identifiers alongside the slot part.
  */
 export async function blockerSnapshotFor(issues: Issue[]): Promise<BlockerSnapshot> {
   const tracked = issues.filter(isDependencyTracked);
@@ -331,9 +332,9 @@ export function blockerVerdict(blocker: BlockerState): BlockerVerdict {
   const dealerPasses = blocker.id ? listIssuesByExternalId("linear", blocker.id) : [];
   if (dealerPasses.length > 0) {
     const active = dealerPasses.find((issue) => !isTerminalIssueStatus(issue.status));
-    // The dealer status is the honest answer to "why am I still waiting" — a blocker
-    // sitting at `waiting on NOT-123 (Done)` reads like a bug. An active pass is never
-    // `done`, so naming it is always naming the pass that still has to land.
+    // The dealer status decides satisfaction — an active pass is never `done`, so it is
+    // always the pass that still has to land. NOT-921: the state no longer appears in
+    // the operator-facing reason (identifiers only), but the verdict still needs it.
     if (active) return { satisfied: false, state: active.status };
     const merged = dealerPasses.find((issue) => issue.status === "done");
     return { satisfied: merged != null, state: (merged ?? dealerPasses[0]).status };
@@ -341,15 +342,23 @@ export function blockerVerdict(blocker: BlockerState): BlockerVerdict {
   return { satisfied: SATISFIED_STATE_TYPES.has(blocker.stateType), state: blocker.stateName };
 }
 
-/** `waiting on NOT-123 (In Progress)` — names every unsatisfied blocker and its state. */
+/**
+ * NOT-921: identifiers of the blockers still preventing admission, in snapshot order.
+ * Satisfaction (dealer `done` beats Linear state) is unchanged — only the display drops
+ * states and titles. Resolved blockers are excluded.
+ */
+export function unsatisfiedBlockerIds(blockers: BlockerState[]): string[] {
+  return blockers
+    .filter((b) => !blockerVerdict(b).satisfied)
+    .map((b) => b.identifier)
+    .filter((id) => id.length > 0);
+}
+
+/** `Blocked by NOT-904, NOT-910` — unresolved Linear identifiers only, no titles or states. */
 export function unsatisfiedBlockerReason(blockers: BlockerState[]): string | null {
-  const unsatisfied = blockers
-    .map((b) => ({ blocker: b, verdict: blockerVerdict(b) }))
-    .filter((x) => !x.verdict.satisfied);
-  if (unsatisfied.length === 0) return null;
-  return `waiting on ${unsatisfied
-    .map(({ blocker, verdict }) => `${blocker.identifier} (${verdict.state})`)
-    .join(", ")}`;
+  const ids = unsatisfiedBlockerIds(blockers);
+  if (ids.length === 0) return null;
+  return `Blocked by ${ids.join(", ")}`;
 }
 
 export const DEPENDENCY_STATE_UNAVAILABLE = "dependency state unavailable";

@@ -144,7 +144,7 @@ test("with one issue active, three more creates stay queued with positions and a
   assert.deepEqual(queue.map((e) => e.issueId), rest);
   assert.deepEqual(queue.map((e) => e.position), [1, 2, 3]);
   for (const entry of queue) {
-    assert.match(entry.waitReason ?? "", /waiting for slot — running: Running one/);
+    assert.equal(entry.waitReason, "Waiting for slot");
   }
 
   const statuses = [running, ...rest].map((id) => getIssue(id)!.status);
@@ -185,7 +185,7 @@ test("start while busy waits at the top and is the next one admitted — no bypa
   assert.equal(result.state, "queued");
   if (result.state === "queued") {
     assert.equal(result.position, 1);
-    assert.match(result.waitReason ?? "", /waiting for slot — running: Occupying issue/);
+    assert.equal(result.waitReason, "Waiting for slot");
   }
   // No bypass: the busy system started nothing new.
   assert.equal(getIssue(waiting)!.status, "ready");

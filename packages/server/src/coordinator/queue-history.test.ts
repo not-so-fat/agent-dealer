@@ -178,7 +178,7 @@ test("capacity-full time is materialized once, not per tick", async () => {
 
   assert.equal(await admitNext(), null);
   const entry = getQueuedEntryForIssue(waiting.id)!;
-  assert.match(entry.waitReason ?? "", /waiting for slot/);
+  assert.match(entry.waitReason ?? "", /Waiting for slot/);
   assert.equal(queueEventCount(waiting.id), 2); // enqueued + capacity change
 
   // Second full tick writes nothing — no per-tick churn.
@@ -188,7 +188,7 @@ test("capacity-full time is materialized once, not per tick", async () => {
   const history = getQueueHistoryForIssue(waiting.id);
   const last = history.admissionWaits[history.admissionWaits.length - 1]!;
   assert.equal(last.category, "capacity");
-  assert.match(last.reason ?? "", /waiting for slot/);
+  assert.match(last.reason ?? "", /Waiting for slot/);
 });
 
 test("a restart between reason changes loses and duplicates nothing", async () => {
@@ -345,11 +345,14 @@ test("mid-upgrade re-enqueue after a legacy terminal row keeps its own start", a
 test("wait-reason categories are stable codes across the admission vocabulary", async () => {
   const cases: Array<[string | null, string]> = [
     ["waiting for slot — running: Big Work", "capacity"],
+    ["Waiting for slot", "capacity"],
+    ["Waiting for slot · Blocked by NOT-904, NOT-910", "capacity"],
     ["no free admission slots", "capacity"],
     ["issue status is final_review — not startable", "readiness"],
     ["missing acceptance criteria", "readiness"],
     ["Missing required field(s): description", "readiness"],
     ["waiting on NOT-123 (In Progress)", "dependency"],
+    ["Blocked by NOT-904, NOT-910", "dependency"],
     ["dependency state unavailable", "dependency"],
     ["Linear fetch failed — dependency state unavailable (Linear HTTP 503)", "dependency"],
     ["developer unhealthy: dev — not authenticated — run cursor-agent login", "runtime_health"],
