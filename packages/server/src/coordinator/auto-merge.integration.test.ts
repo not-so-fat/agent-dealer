@@ -2910,3 +2910,133 @@ test("NOT-967: already-merged recovery with a visual hold reconciles to done wit
   // stale hold does not block reconciliation of the merged PR.
   assert.equal(listArtifactsForIssueByKind967(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND967).length, 1);
 });
+
+test("NOT-967: crash after the refresh persisted but before the review was queued still earns one same-head review", async () => {
+  const { recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  // The first attempt already promoted (non-draft persists on GitHub) and
+  // recorded its pre-promotion snapshot; the ready run is green. Recovery
+  // must neither promote again nor re-resolve the persisted refresh.
+  const gateGh = fakeGateGh967({
+    log,
+    preRuns: [skippedDraft967],
+    runsAfterReady: [[skippedDraft967, freshGreen967]],
+  });
+  gateGh.state.draft = false;
+  useGate967(gateGh, log);
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("recovery must reuse the persisted refresh, not re-resolve it");
+    },
+    async downloadArtifact() {
+      throw new Error("recovery must reuse the persisted refresh, not re-resolve it");
+    },
+  });
+
+  const repo = initFixtureRepo();
+  try {
+    const issueId = newIssue({ autoMerge: true, repo });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    // Crash state: the refresh persisted a system `available` for the
+    // approved head, but the process died before routeVisualRefreshToReview
+    // recorded the review — no review event, no work item, still parked.
+    // (Without the recovery head, `available` reads as no hold and recovery
+    // would merge screenshots no reviewer judged.)
+    recordVisual967(issueId, { headSha: HEAD967, state: "available", workerSessionId: null });
+    appendWorkflowEvent({
+      issueId,
+      workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+      workerSessionId: null,
+      type: READY_PROMOTED_EVENT967,
+      actorType: "system",
+      stage: "final_review",
+      round: getIssue(issueId)!.currentRound,
+      payload: { headSha: HEAD967, prNumber: 42, preRunIds: [skippedDraft967.id] },
+    });
+    await parkForAutoMerge(issueId);
+
+    const recovered = await recoverStrandedAutoMerges();
+    assert.deepEqual(recovered.errors, []);
+    assert.ok(recovered.finalized.includes(issueId));
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(mergeCalls.length, 0, "no merge before the refreshed evidence is judged");
+    assert.equal(log.filter((l) => l === "markReady").length, 0, "no duplicate promotion on recovery");
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT967).length,
+      1,
+      "recovery records no second promotion"
+    );
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "no spurious operator action"
+    );
+    assert.equal(
+      listArtifactsForIssueByKind967(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND967).length,
+      1,
+      "the persisted refresh is reused, not re-resolved"
+    );
+
+    // Exactly one same-head reviewer, pinned to the approved head.
+    const pending = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "reviewer");
+    const payload = JSON.parse(pending[0]!.payloadJson!) as { inputSha: string; visualRefresh: boolean };
+    assert.equal(payload.inputSha, HEAD967);
+    assert.equal(payload.visualRefresh, true);
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      1
+    );
+
+    // A racing finalize while the review is pending parks as a no-op — no
+    // second review, no merge, no promotion.
+    const raced = await finalizeAutoMerge967(issueId);
+    assert.equal(raced.issueStatus, "reviewing");
+    assert.equal(raced.nextWorkItemId, null);
+    assert.equal(mergeCalls.length, 0);
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length,
+      1,
+      "no second review queued"
+    );
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      1,
+      "one same-head review total"
+    );
+    assert.equal(log.filter((l) => l === "markReady").length, 0, "still no promotion");
+
+    // The same-head reviewer judges the screenshots and approves: the next
+    // finalize merges without refreshing or promoting again.
+    const r2session = createWorkerSession967({
+      issueId,
+      role: "reviewer",
+      round: getIssue(issueId)!.currentRound,
+      agentId: BUILTIN_AGENT_CURSOR_ID,
+      runtime: "claude_code",
+      inputSha: HEAD967,
+    });
+    recordVisual967(issueId, { headSha: HEAD967, state: "available", workerSessionId: r2session.id });
+    const r2 = claim(issueId);
+    assert.equal(r2.kind, "reviewer");
+    const merged = await applyCompletion(r2.id, r2.leaseToken!, {
+      kind: "verdict",
+      result: okReview("approved"),
+    });
+    assert.equal(merged.applied, true);
+    if (merged.applied) assert.equal(merged.issueStatus, "done");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
+    assert.equal(log.filter((l) => l === "markReady").length, 0, "recovery reuses the promotion");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

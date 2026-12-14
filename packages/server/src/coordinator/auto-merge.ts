@@ -498,6 +498,28 @@ function needsSameHeadVisualReview(issueId: string, headSha: string): boolean {
 }
 
 /**
+ * NOT-967 crash recovery: the head whose refreshed visual evidence was
+ * persisted but never sent for its required same-head review — the process
+ * died after `resolveReviewerVisualEvidence` recorded the system `available`
+ * and before `routeVisualRefreshToReview` queued the reviewer. The refresh
+ * branch (`visualRefreshHead`) cannot see it — `available` reads as no hold
+ * — so without this the gate and the merge would proceed on screenshots no
+ * reviewer judged. Null when the normal path applies (already routed,
+ * operator-judged, genuine criteria gate first, reviewer-judged available,
+ * or no system record).
+ */
+function unreviewedVisualRefreshHead(issue: Issue, workflowInstanceId: string): string | null {
+  const head = issue.headSha;
+  if (!head) return null;
+  if (hasVisualRefreshReview(issue.id, workflowInstanceId, head)) return null;
+  const criteria = getOperatorCriteriaForIssue(issue);
+  if (missingOperatorCriteriaForHead(issue.id, head, criteria).length > 0) return null;
+  if (hasOperatorVerificationForHead(issue.id, head)) return null;
+  if (!needsSameHeadVisualReview(issue.id, head)) return null;
+  return head;
+}
+
+/**
  * NOT-967: shared ready-gate outcome handling for the normal path and the
  * visual-refresh path. Returns the terminal result (head-moved re-review or
  * bounded operator handoff), or null when the caller may proceed toward the
@@ -626,17 +648,23 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   // evidence before the hold is decided. Genuine `[operator]` criteria,
   // non-UI heads, and absent workflows keep the gate-first path below; when
   // the gate is skipped in tests (faked merge, no gate override) the refresh
-  // is skipped too and the hold blocks as today.
+  // is skipped too and the hold blocks as today. A crash between the refresh
+  // persist and the review routing re-enters here too: the system `available`
+  // reads as no hold, so `visualRefreshHead` misses it and the recovery head
+  // carries it through the same gate (already promoted — never a second
+  // promotion) to the one same-head review the first attempt never queued.
   let fastCwd: string | null = null;
   let fastHeadSha: string | null = null;
   const refreshHead = visualRefreshHead(issue, instance.id);
-  if (refreshHead && readyGate) {
+  const recoveryHead = refreshHead ? null : unreviewedVisualRefreshHead(issue, instance.id);
+  const visualHead = refreshHead ?? recoveryHead;
+  if (visualHead && readyGate) {
     const earlyCwd = resolveAutoMergeCwd(issue.repo);
     if (!earlyCwd.ok) {
       return escalateMergeFailure(issue, instance.id, `Auto-merge failed: ${earlyCwd.reason}`);
     }
     const earlyApproval = readMergeApproval(issue.id, instance.id);
-    if (earlyApproval && earlyApproval.headSha === refreshHead) {
+    if (earlyApproval && earlyApproval.headSha === visualHead) {
       const ready = await readyGate({
         issueId: issue.id,
         workflowInstanceId: instance.id,
@@ -660,12 +688,16 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         fastCwd = earlyCwd.cwd;
         fastHeadSha = earlyApproval.headSha;
       } else {
-        await refreshVisualEvidenceForMerge({
-          issueId: issue.id,
-          cwd: earlyCwd.cwd,
-          headSha: earlyApproval.headSha,
-          baseSha: issue.baseSha,
-        });
+        // Recovery reuses the persisted refresh as-is — re-resolving could
+        // only replace judged-ready evidence with a transient lookup failure.
+        if (refreshHead) {
+          await refreshVisualEvidenceForMerge({
+            issueId: issue.id,
+            cwd: earlyCwd.cwd,
+            headSha: earlyApproval.headSha,
+            baseSha: issue.baseSha,
+          });
+        }
         const stillBlocked = gateOperatorVerification(issue.id);
         if (stillBlocked) return stillBlocked;
         // The gate passed on refreshed evidence no reviewer has judged yet — one
