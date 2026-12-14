@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.13 — 2026-12-14
+
+Dealer wait reasons show short slot and Linear blocker text instead of ticket titles
+
+### Changes
+
+- NOT-921: compose slot waits and Linear blocker IDs in Dealer wait reasons (#281)
+
 ## 1.4.12 — 2026-12-14
 
 Muse Dev can select Ember 1.1 and stale retry worktrees are refreshed before Codex launches
