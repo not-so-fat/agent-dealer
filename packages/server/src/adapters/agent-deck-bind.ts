@@ -16,7 +16,7 @@ import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { PermissionPolicy, Runtime } from "@agent-dealer/shared";
-import { createDeckMcpTransport, getAgentDeckMcpUrl } from "./agent-deck.js";
+import { createDeckMcpTransport, getAgentDeckMcpUrl, terminateDeckMcpSession } from "./agent-deck.js";
 import { getWorkerMcpConfigDir } from "../paths.js";
 import { resolveAmbientCodexHome } from "../cli-env.js";
 import { codexMcpServersTable } from "./codex-scoped-config.js";
@@ -460,6 +460,8 @@ async function verifyDeckConnection(opts: {
   } catch (err) {
     return verifyFailed(err);
   } finally {
+    // NOT-960: close() only aborts locally — DELETE the server session so Deck frees it.
+    await terminateDeckMcpSession(transport);
     try {
       await client.close();
     } catch {

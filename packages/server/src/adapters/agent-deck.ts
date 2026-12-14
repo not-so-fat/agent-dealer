@@ -69,6 +69,29 @@ export function createDeckMcpTransport(
   });
 }
 
+/**
+ * NOT-960: `Client.close()` only aborts locally; Deck keeps the server-side MCP session
+ * (~0.5 MB each) until it is explicitly DELETEd. Best-effort and bounded: never throws,
+ * and a hung Deck cannot stall the caller's `finally` beyond `timeoutMs`.
+ */
+export async function terminateDeckMcpSession(
+  transport: StreamableHTTPClientTransport,
+  timeoutMs = 5_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      transport.terminateSession().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function checkAgentDeckHealth(): Promise<boolean> {
   try {
     const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/health`, { signal: AbortSignal.timeout(2000) });

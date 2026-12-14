@@ -1,0 +1,112 @@
+// NOT-960: one-shot Deck MCP clients (reflect + preflight) must DELETE their server
+// session on close. `Client.close()` only aborts locally, so without the DELETE Deck
+// retained every session (1,940 after 21.6 h on the box).
+import { test, before, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { randomUUID } from "node:crypto";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
+const { withDeckClient } = await import("./reflect-authority.js");
+const { verifyWorkerDeckConnection } = await import("./agent-deck-bind.js");
+
+const DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+
+/** Session ids the stub handed out (on initialize) and saw DELETEd. */
+const opened: string[] = [];
+const deleted: string[] = [];
+const transports = new Map<string, StreamableHTTPServerTransport>();
+let server: http.Server;
+let savedApiUrl: string | undefined;
+
+function makeMcpServer(): Server {
+  const s = new Server({ name: "stub-deck", version: "0.0.0" }, { capabilities: { tools: {} } });
+  s.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }));
+  s.setRequestHandler(CallToolRequestSchema, async (req) => {
+    if (req.params.name === "get_bound_deck") {
+      return { content: [{ type: "text", text: JSON.stringify({ id: DECK }) }] };
+    }
+    return { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
+  });
+  return s;
+}
+
+before(async () => {
+  server = http.createServer(async (req, res) => {
+    const sid = req.headers["mcp-session-id"];
+    if (req.method === "DELETE" && typeof sid === "string") deleted.push(sid);
+    let transport = typeof sid === "string" ? transports.get(sid) : undefined;
+    if (!transport) {
+      transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id) => {
+          opened.push(id);
+          transports.set(id, transport!);
+        },
+      });
+      transport.onclose = () => {
+        if (transport!.sessionId) transports.delete(transport!.sessionId);
+      };
+      await makeMcpServer().connect(transport);
+    }
+    await transport.handleRequest(req, res);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const mcpPort = (server.address() as AddressInfo).port;
+  // getAgentDeckMcpUrl derives the MCP port as API port - 1; the API port is never dialed.
+  const apiUrl = `http://127.0.0.1:${mcpPort + 1}`;
+  registerTestOwnedDeckUrl(apiUrl);
+  registerTestOwnedDeckUrl(`http://127.0.0.1:${mcpPort}`);
+  savedApiUrl = process.env.AGENT_DECK_API_URL;
+  process.env.AGENT_DECK_API_URL = apiUrl;
+});
+
+after(async () => {
+  if (savedApiUrl === undefined) delete process.env.AGENT_DECK_API_URL;
+  else process.env.AGENT_DECK_API_URL = savedApiUrl;
+  server.closeAllConnections();
+  await new Promise<void>((r) => server.close(() => r()));
+});
+
+beforeEach(() => {
+  opened.length = 0;
+  deleted.length = 0;
+});
+
+test("reflect withDeckClient DELETEs its MCP session on success and on error", async () => {
+  const data = await withDeckClient(DECK, 5_000, (callTool) => callTool("get_bound_deck", {}));
+  assert.ok(data);
+  assert.equal(opened.length, 1);
+  assert.deepEqual(deleted, opened, "success path must DELETE /mcp with the session id");
+
+  await assert.rejects(
+    withDeckClient(DECK, 5_000, async (callTool) => {
+      await callTool("get_bound_deck", {});
+      throw new Error("reflect failed");
+    }),
+    /reflect failed/
+  );
+  assert.equal(opened.length, 2);
+  assert.deepEqual(deleted, opened, "error path must DELETE /mcp with the session id");
+});
+
+test("worker deck preflight DELETEs its MCP session on success and on error", async () => {
+  const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000 });
+  assert.deepEqual(ok, { ok: true });
+  assert.equal(opened.length, 1);
+  assert.deepEqual(deleted, opened, "success path must DELETE /mcp with the session id");
+
+  // A different expected deck makes get_bound_deck fail validation after the session opened.
+  const wrong = await verifyWorkerDeckConnection({
+    deckId: "00000000-0000-0000-0000-000000000000",
+    worktreePath: "/tmp/wt",
+    timeoutMs: 5_000,
+  });
+  assert.equal(wrong.ok, false);
+  assert.equal(opened.length, 2);
+  assert.deepEqual(deleted, opened, "error path must DELETE /mcp with the session id");
+});
