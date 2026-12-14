@@ -4,6 +4,17 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.12 — 2026-12-14
+
+Muse Dev can select Ember 1.1 and stale retry worktrees are refreshed before Codex launches
+
+### Changes
+
+- NOT-919: Let Muse Dev select Ember 1.1 and log the confirmed session model (#279)
+- NOT-917: Refresh stale retry worktrees before launching Codex and identify sandbox blockers (#278)
+- NOT-813: Reject non-reviewer agents as issue reviewer (#277)
+- NOT-802: Agent Dealer tests: enforce Deck isolation at every entry point, private HOME, no shared tmux, scratch cleanup (#276)
+
 ## 1.4.11 — 2026-12-10
 
 Stop Dealer from keeping Muse capped after quota resets (NOT-789)
