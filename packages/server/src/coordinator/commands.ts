@@ -1461,6 +1461,23 @@ export function routeChecksWaitEscalation(
     });
   }
 
+  if (isOperatorRoundPayload(item.payloadJson)) {
+    const held = holdOperatorRoundTx({
+      issue,
+      workflowInstanceId: instance.id,
+      reason,
+      question: `${reason} Resume development, or close the issue?`,
+      stage: "ci",
+    });
+    return {
+      applied: true,
+      issueStatus: "needs_human",
+      nextWorkItemId: null,
+      humanActionId: held.humanActionId,
+      instanceCompleted: false,
+    };
+  }
+
   applyProjectionTransition(
     issue,
     {

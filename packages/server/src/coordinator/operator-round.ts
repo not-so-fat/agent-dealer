@@ -190,6 +190,12 @@ export function evaluateOperatorHandoff(input: {
       `${input.verifiedHeadSha.slice(0, 12)}.`;
     return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
   }
+  if (
+    !report.findings.some((f) => f.disposition === "fixed") &&
+    (!input.startHeadSha || input.verifiedHeadSha !== input.startHeadSha)
+  ) {
+    return hold("a report with no fixed findings requires an unchanged, verified starting head");
+  }
   const carried = new Map(input.findings.map((f) => [f.fingerprint, f]));
   return {
     kind: "proceed",

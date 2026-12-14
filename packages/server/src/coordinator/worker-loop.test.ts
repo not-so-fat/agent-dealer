@@ -1282,3 +1282,56 @@ test("NOT-961: a failed replacement proposal keeps the exception open; a retried
   assert.equal(replacements.length, 1, "one replacement");
   assert.equal(getIssue(replacements[0]![0])!.title, "Corrected AC1/AC2");
 });
+
+test("NOT-961: an all-follow-up report cannot publish an unrelated head", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () => opHandoff("head2", {
+    ...mixedReport("head2"),
+    findings: OP_FINDINGS.map(({ fingerprint }) => ({
+      fingerprint, disposition: "follow_up", blocking: false, rationale: "Only polish",
+    })),
+  }));
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(listHumanActionsForIssue(issueId)[0]!.reason, /no fixed findings/);
+  assert.deepEqual(h.intakeCalls, []);
+  assert.deepEqual(h.merges, []);
+});
+
+test("NOT-961: pending CI past the wait ceiling holds the operator round once", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () => ({
+    kind: "checks_pending",
+    reason: "CI still running",
+    branch: "issue-1",
+    prNumber: 7,
+    headSha: "head2",
+    waitStartedAt: new Date().toISOString(),
+  }));
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  const prev = process.env.CHECKS_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = "0";
+  try {
+    startWorkflow(issueId);
+    await pump();
+  } finally {
+    if (prev === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prev;
+  }
+  await recoverStrandedOperatorRounds();
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const round = getOperatorRoundForIssue(issueId)!;
+  assert.equal(round.outcome, "needs_human");
+  const actions = listHumanActionsForIssue(issueId);
+  assert.equal(actions.length, 1);
+  assert.equal(round.holdReason, actions[0]!.reason);
+  const events = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.held");
+  assert.equal(events.length, 1);
+  assert.equal(JSON.parse(events[0]!.payloadJson!).reason, round.holdReason);
+  assert.deepEqual(h.merges, []);
+});
