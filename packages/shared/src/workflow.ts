@@ -98,6 +98,11 @@ export const WorkflowEventType = z.enum([
    * run ids that already existed for the head). Re-read on re-entry so only a run
    * started after promotion can authorize the merge. */
   "auto_merge.ready_promoted",
+  /** NOT-967: the approved head's visual evidence refreshed to `available` after
+   * the ready gate went green, and one reviewer was queued pinned to the same
+   * head to judge it (payload: headSha, workItemId). Re-read so the same head
+   * never earns a second same-head review. */
+  "auto_merge.visual_refresh_review",
   /** NOT-779: startup recovery's verdict for one in-flight issue (payload: `verdict`
    * — held_worker | awaiting_lease_reclaim | unknown_worker | pending_next_step |
    * requeued | human_wait | auto_merge_wait | escalated | completed_merged |

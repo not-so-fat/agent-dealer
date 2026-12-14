@@ -25,7 +25,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { Issue } from "@agent-dealer/shared";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
+import { realGithubAdapter } from "../adapters/github.js";
+import { listChangedFiles } from "../adapters/git-worktree.js";
 import { getDb } from "../db/index.js";
+import { latestIssueArtifact } from "../repository/artifacts.js";
 import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
 import {
   appendWorkflowEvent,
@@ -55,7 +58,14 @@ import {
   missingOperatorCriteriaForHead,
   operatorVerificationRequestId,
 } from "./operator-criteria.js";
-import { readVisualEvidenceHold, type VisualEvidenceHold } from "./reviewer-visual-evidence.js";
+import {
+  VISUAL_EVIDENCE_ARTIFACT_KIND,
+  readVisualEvidenceHold,
+  resolveReviewerVisualEvidence,
+  type ResolvedReviewerVisualEvidence,
+  type VisualEvidenceFetcher,
+  type VisualEvidenceHold,
+} from "./reviewer-visual-evidence.js";
 import { promoteAndAwaitReadyCi, type ReadyCiGateOpts, type ReadyCiOutcome } from "./ready-ci-gate.js";
 import { getOperatorRoundForIssue, updateOperatorRound, type OperatorRound } from "../repository/operator-rounds.js";
 
@@ -332,6 +342,17 @@ export function setReadyCiGateForTests(fn: ReadyCiGateFn | null): void {
   readyCiGateOverride = fn;
 }
 
+let visualFetcherOverride: VisualEvidenceFetcher | null = null;
+
+/**
+ * NOT-967 test hook for the merge-time visual-evidence refresh. Unset,
+ * production resolves through the `GithubAdapter`-backed fetcher; tests inject
+ * a fake that writes fixture files instead of shelling out to `gh`.
+ */
+export function setVisualEvidenceFetcherForTests(fn: VisualEvidenceFetcher | null): void {
+  visualFetcherOverride = fn;
+}
+
 function numEnv(name: string, fallback: number): number {
   const raw = process.env[name];
   const n = raw == null || raw === "" ? NaN : Number(raw);
@@ -350,6 +371,166 @@ export const readyCiConfig = {
 
 /** Evidence key on a merge-failure escalation raised by the ready-head CI gate. */
 export const READY_CI_EVIDENCE_KEY = "readyCi";
+
+/**
+ * NOT-967: workflow event marking that an approved UI head's refreshed visual
+ * evidence was sent for one same-head re-review. The finalize queues at most
+ * one such review per head per instance — a second missing after it blocks for
+ * the operator instead of queuing another.
+ */
+export const VISUAL_REFRESH_REVIEW_EVENT = "auto_merge.visual_refresh_review" as const;
+
+/** True when this instance already queued the one same-head review for `headSha`. */
+function hasVisualRefreshReview(issueId: string, workflowInstanceId: string, headSha: string): boolean {
+  for (const e of listWorkflowEventsForIssue(issueId)) {
+    if (e.workflowInstanceId !== workflowInstanceId || e.type !== VISUAL_REFRESH_REVIEW_EVENT) continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown };
+      if (payload.headSha === headSha) return true;
+    } catch {
+      // an unreadable payload proves nothing — keep scanning
+    }
+  }
+  return false;
+}
+
+/**
+ * NOT-967: a same-head visual-refresh review still waiting for its reviewer
+ * (a pending or leased work item queued by `routeVisualRefreshToReview`).
+ * While one exists the finalize must neither merge nor queue another — it
+ * parks as a no-op until the reviewer approves and re-parks at final_review.
+ */
+function hasPendingVisualRefreshReview(issueId: string, workflowInstanceId: string): boolean {
+  const prefix = `${workflowInstanceId}:reviewer:visual-refresh:`;
+  return listWorkItemsForIssue(issueId).some(
+    (w) =>
+      (w.status === "pending" || w.status === "leased") &&
+      (w.idempotencyKey ?? "").startsWith(prefix)
+  );
+}
+
+/**
+ * NOT-967: the head whose visual evidence the finalize must refresh before
+ * deciding on the hold, or null when the normal gate-first path applies.
+ *
+ * Refresh applies exactly when the parked head is UI-affecting with an
+ * uncovered visual hold (missing/failed, no recorded operator result), no
+ * genuine `[operator]` criterion blocks it (those stay independent and gate
+ * first, as today), and this head has not already had its one refresh review.
+ * Anything else (non-UI, absent workflow, reviewer-judged available, no
+ * record, moved head) keeps today's behavior.
+ */
+function visualRefreshHead(issue: Issue, workflowInstanceId: string): string | null {
+  const head = issue.headSha;
+  if (!head) return null;
+  if (hasVisualRefreshReview(issue.id, workflowInstanceId, head)) return null;
+  const criteria = getOperatorCriteriaForIssue(issue);
+  if (missingOperatorCriteriaForHead(issue.id, head, criteria).length > 0) return null;
+  if (hasOperatorVerificationForHead(issue.id, head)) return null;
+  if (!readVisualEvidenceHold(issue.id, head)) return null;
+  return head;
+}
+
+/**
+ * NOT-967: re-resolve CI visual evidence for the approved head after the ready
+ * gate went green, persisting one fresh `visual_evidence` record. Runs with a
+ * null worker session so the record reads as system-refreshed — a later
+ * reviewer-recorded `available` for the same head proves a reviewer judged it.
+ *
+ * Changed files come from the merge base when readable; when the base is
+ * unknown or the diff fails, the prior hold already proved this head is
+ * UI-affecting, so a minimal UI path list carries that classification through
+ * instead of failing the refresh on git history.
+ */
+async function refreshVisualEvidenceForMerge(opts: {
+  issueId: string;
+  cwd: string;
+  headSha: string;
+  baseSha: string | null;
+}): Promise<ResolvedReviewerVisualEvidence> {
+  let changedFiles: readonly string[] | null = null;
+  if (opts.baseSha) {
+    try {
+      changedFiles = await listChangedFiles({
+        worktreePath: opts.cwd,
+        baseSha: opts.baseSha,
+        headSha: opts.headSha,
+      });
+    } catch {
+      changedFiles = null;
+    }
+  }
+  if (changedFiles === null) {
+    changedFiles = ["apps/web/__visual_refresh__"];
+  }
+  return resolveReviewerVisualEvidence({
+    issueId: opts.issueId,
+    workerSessionId: null,
+    worktreePath: opts.cwd,
+    baseSha: opts.baseSha ?? opts.headSha,
+    headSha: opts.headSha,
+    changedFiles,
+    github: realGithubAdapter,
+    fetcher: visualFetcherOverride ?? undefined,
+  });
+}
+
+/**
+ * NOT-967: true when the `available` evidence for `headSha` has not been
+ * judged by any reviewer yet — the latest record is the system-refreshed one
+ * (null worker session), not a reviewer-recorded one. The caller already
+ * passed the gate (no hold), so true here means exactly one same-head review
+ * must judge the screenshots before the merge.
+ */
+function needsSameHeadVisualReview(issueId: string, headSha: string): boolean {
+  const latest = latestIssueArtifact(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND);
+  if (!latest?.contentJson) return false;
+  let stored: { headSha?: unknown; state?: unknown; uiAffecting?: unknown };
+  try {
+    stored = JSON.parse(latest.contentJson) as typeof stored;
+  } catch {
+    return false;
+  }
+  if (stored.headSha !== headSha || stored.uiAffecting !== true || stored.state !== "available") {
+    return false;
+  }
+  return latest.workerSessionId === null;
+}
+
+/**
+ * NOT-967: shared ready-gate outcome handling for the normal path and the
+ * visual-refresh path. Returns the terminal result (head-moved re-review or
+ * bounded operator handoff), or null when the caller may proceed toward the
+ * merge.
+ */
+function handleReadyOutcome(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvalHeadSha: string,
+  ready: ReadyCiOutcome
+): AutoMergeFinalizeResult | null {
+  if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approvalHeadSha) {
+    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+      return operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
+    }
+    return routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha);
+  }
+  if (ready.kind !== "proceed") {
+    return escalateMergeFailure(issue, workflowInstanceId, `Auto-merge held: ${ready.reason}`, {
+      [MERGE_FAILURE_EVIDENCE_KEY]: true,
+      [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
+    });
+  }
+  // A proceed on any head but the approved one (null = already merged) is a
+  // move the approval never covered.
+  if (ready.headSha && ready.headSha !== approvalHeadSha) {
+    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+      return operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
+    }
+    return routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha);
+  }
+  return null;
+}
 
 export type AutoMergeFinalizeResult = {
   applied: true;
@@ -423,16 +604,91 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     return escalateMergeFailure(issue, instance.id, "Reviewer approved but the issue has no PR number to merge.");
   }
 
+  // NOT-967: a same-head visual-refresh review still waiting for its reviewer
+  // parks the finalize as a no-op — never merge behind it, never queue another.
+  if (hasPendingVisualRefreshReview(issue.id, instance.id)) {
+    return {
+      applied: true,
+      issueStatus: issue.status,
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  }
+
+  const readyGate =
+    readyCiGateOverride ?? (mergePrImpl === realMergePr ? promoteAndAwaitReadyCi : null);
+
+  // NOT-967: an approved UI head with an uncovered visual hold promotes first
+  // through the normal ready gate (Visual skips drafts, so the draft-time
+  // `missing` can only be re-resolved after promotion), then refreshes its
+  // evidence before the hold is decided. Genuine `[operator]` criteria,
+  // non-UI heads, and absent workflows keep the gate-first path below; when
+  // the gate is skipped in tests (faked merge, no gate override) the refresh
+  // is skipped too and the hold blocks as today.
+  let fastCwd: string | null = null;
+  let fastHeadSha: string | null = null;
+  const refreshHead = visualRefreshHead(issue, instance.id);
+  if (refreshHead && readyGate) {
+    const earlyCwd = resolveAutoMergeCwd(issue.repo);
+    if (!earlyCwd.ok) {
+      return escalateMergeFailure(issue, instance.id, `Auto-merge failed: ${earlyCwd.reason}`);
+    }
+    const earlyApproval = readMergeApproval(issue.id, instance.id);
+    if (earlyApproval && earlyApproval.headSha === refreshHead) {
+      const ready = await readyGate({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        round: issue.currentRound,
+        cwd: earlyCwd.cwd,
+        number: issue.prNumber,
+        expectedHeadSha: earlyApproval.headSha,
+        baseRef: issue.baseBranch,
+        timeoutMs: readyCiConfig.timeoutMs,
+        intervalMs: readyCiConfig.intervalMs,
+      });
+      const held = handleReadyOutcome(issue, instance.id, earlyApproval.headSha, ready);
+      if (held) return held;
+      await refreshVisualEvidenceForMerge({
+        issueId: issue.id,
+        cwd: earlyCwd.cwd,
+        headSha: earlyApproval.headSha,
+        baseSha: issue.baseSha,
+      });
+      const stillBlocked = gateOperatorVerification(issue.id);
+      if (stillBlocked) return stillBlocked;
+      // The gate passed on refreshed evidence no reviewer has judged yet — one
+      // same-head review judges it before the merge. A result the operator
+      // recorded during the wait already judges it, so it merges instead.
+      if (
+        !hasOperatorVerificationForHead(issue.id, earlyApproval.headSha) &&
+        needsSameHeadVisualReview(issue.id, earlyApproval.headSha)
+      ) {
+        return routeVisualRefreshToReview(issue.id, instance.id, earlyApproval.headSha);
+      }
+      fastCwd = earlyCwd.cwd;
+      fastHeadSha = earlyApproval.headSha;
+    }
+    // Else the approval covers a different head than the parked one (or none
+    // is recorded) — fall through so the normal path fails closed on the
+    // approval or routes the move.
+  }
+
   // NOT-314 seam: this finalize is the single path from reviewer-approve to the
   // `gh` merge — auto-merge-on routes here from applyCompletion, auto-merge-off
   // arrives via final_review:merge / policy_escalation:retry_merge, and crash
   // recovery re-enters through recoverStrandedAutoMerges. An `[operator]`
   // criterion in the frozen snapshot blocks here (PR unmerged, needs_human)
-  // until a human records the result for the current head.
-  const operatorBlock = gateOperatorVerification(issue.id);
-  if (operatorBlock) return operatorBlock;
+  // until a human records the result for the current head. Skipped when the
+  // NOT-967 refresh path above already passed the gate for this head.
+  if (fastHeadSha === null) {
+    const operatorBlock = gateOperatorVerification(issue.id);
+    if (operatorBlock) return operatorBlock;
+  }
 
-  const resolvedCwd = resolveAutoMergeCwd(issue.repo);
+  const resolvedCwd =
+    fastCwd !== null ? { ok: true as const, cwd: fastCwd } : resolveAutoMergeCwd(issue.repo);
   if (!resolvedCwd.ok) {
     return escalateMergeFailure(issue, instance.id, `Auto-merge failed: ${resolvedCwd.reason}`);
   }
@@ -440,7 +696,8 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   // NOT-747: only the exact head a review approved may merge. No recorded approval
   // means no proof of what was approved — fail closed rather than merge whatever
   // the PR head happens to be.
-  const approval = readMergeApproval(issue.id, instance.id);
+  const approval =
+    fastHeadSha !== null ? { headSha: fastHeadSha } : readMergeApproval(issue.id, instance.id);
   if (!approval) {
     return escalateMergeFailure(
       issue,
@@ -454,10 +711,10 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   // then wait for existing CI on the exact unchanged head — a skipped draft run
   // never authorizes the merge. Any non-proceed outcome is a bounded operator
   // handoff (no rerun, dispatch, or push) — except a confirmed head move, which
-  // NOT-747 routes to one re-review pinned to the new head.
-  const gate = readyCiGateOverride ?? (mergePrImpl === realMergePr ? promoteAndAwaitReadyCi : null);
-  if (gate) {
-    const ready = await gate({
+  // NOT-747 routes to one re-review pinned to the new head. Skipped when the
+  // NOT-967 refresh path above already ran the gate for this head.
+  if (fastHeadSha === null && readyGate) {
+    const ready = await readyGate({
       issueId: issue.id,
       workflowInstanceId: instance.id,
       round: issue.currentRound,
@@ -469,26 +726,8 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       timeoutMs: readyCiConfig.timeoutMs,
       intervalMs: readyCiConfig.intervalMs,
     });
-    if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approval.headSha) {
-      if (mergeableOperatorRound(issue.id, instance.id)) {
-        return operatorHeadMovedHold(issue, instance.id, approval.headSha, ready.headSha);
-      }
-      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
-    }
-    if (ready.kind !== "proceed") {
-      return escalateMergeFailure(issue, instance.id, `Auto-merge held: ${ready.reason}`, {
-        [MERGE_FAILURE_EVIDENCE_KEY]: true,
-        [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
-      });
-    }
-    // A proceed on any head but the approved one (null = already merged) is a
-    // move the approval never covered.
-    if (ready.headSha && ready.headSha !== approval.headSha) {
-      if (mergeableOperatorRound(issue.id, instance.id)) {
-        return operatorHeadMovedHold(issue, instance.id, approval.headSha, ready.headSha);
-      }
-      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
-    }
+    const held = handleReadyOutcome(issue, instance.id, approval.headSha, ready);
+    if (held) return held;
   }
 
   // The merge is always pinned to the approved SHA (atomic expected-head guard).
@@ -958,6 +1197,89 @@ export function routeHeadMovedToReview(
       stage: "reviewing",
       round: current.currentRound,
       payload: { approvedHeadSha, currentHeadSha, workItemId: item.id },
+    });
+    return {
+      applied: true,
+      issueStatus: "reviewing",
+      nextWorkItemId: item.id,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  })();
+}
+
+/**
+ * NOT-967: the approved head's visual evidence refreshed to `available` after
+ * the ready gate went green, but the approving review judged the draft-time
+ * `missing` — no reviewer has judged these screenshots. The PR stays unmerged
+ * and exactly one reviewer is queued pinned to the same head:
+ * final_review → reviewing, head re-pinned (unchanged). Its approve re-parks
+ * with a fresh approval, and the next finalize sees reviewer-recorded
+ * `available` and merges without refreshing again.
+ *
+ * Idempotent like `routeHeadMovedToReview`: only the merge park
+ * (final_review) moves, inside one transaction — a replay or racing finalize
+ * after the transition finds `reviewing` and is a no-op, so one refresh queues
+ * exactly one reviewer. A second call for the same head (the finalize already
+ * recorded `VISUAL_REFRESH_REVIEW_EVENT` for it) is also a no-op — the
+ * finalize never queues a second same-head review, it blocks instead.
+ */
+export function routeVisualRefreshToReview(
+  issueId: string,
+  workflowInstanceId: string,
+  headSha: string
+): AutoMergeFinalizeResult {
+  return getDb().transaction((): AutoMergeFinalizeResult => {
+    const current = getIssue(issueId)!;
+    const active = getActiveWorkflowInstance(issueId);
+    const noop: AutoMergeFinalizeResult = {
+      applied: true,
+      issueStatus: current.status,
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: current.status === "done",
+      triggerReflect: false,
+    };
+    if (!active || active.id !== workflowInstanceId || current.status !== "final_review") return noop;
+    if (hasVisualRefreshReview(issueId, workflowInstanceId, headSha)) return noop;
+
+    const baseKey = `${active.id}:reviewer:visual-refresh:${headSha}`;
+    const taken = new Set(listWorkItemsForIssue(issueId).map((w) => w.idempotencyKey));
+    let idempotencyKey = baseKey;
+    for (let n = 2; taken.has(idempotencyKey); n++) idempotencyKey = `${baseKey}:${n}`;
+
+    transitionIssue(issueId, "reviewing", {
+      currentOwner: "reviewer",
+      currentIntent:
+        `Visual evidence refreshed for ${headSha.slice(0, 8)} after promotion; ` +
+        `re-reviewing the same head before merge`,
+      headSha,
+    });
+    const reviewerAgent = current.reviewerAgentId ? getAgent(current.reviewerAgentId) : null;
+    const item = enqueueWorkItem({
+      issueId,
+      workflowInstanceId: active.id,
+      kind: "reviewer",
+      round: current.currentRound,
+      payload: {
+        inputSha: headSha,
+        visualRefresh: true,
+        profileSnapshot: reviewerAgent
+          ? serializeProfileSnapshot(buildProfileSnapshot(reviewerAgent, "reviewer"))
+          : null,
+      },
+      idempotencyKey,
+    });
+    appendWorkflowEvent({
+      issueId,
+      workflowInstanceId: active.id,
+      workerSessionId: null,
+      type: VISUAL_REFRESH_REVIEW_EVENT,
+      actorType: "system",
+      stage: "reviewing",
+      round: current.currentRound,
+      payload: { headSha, workItemId: item.id },
     });
     return {
       applied: true,
