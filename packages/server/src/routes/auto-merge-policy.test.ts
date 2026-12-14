@@ -12,6 +12,7 @@ import Fastify from "fastify";
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not490-"));
 
 const { migrate, getDb } = await import("../db/index.js");
+const { spendOperatorRoundForTests } = await import("../test-support/operator-round.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CODEX_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { registerIssueRoutes } = await import("./issues.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
@@ -166,6 +167,7 @@ const ELIGIBLE: Array<{ status: string; setup: (autoMerge: boolean) => Promise<s
       const id = newIssue({ autoMerge, maxReviewRounds: 1 });
       startWorkflow(id);
       await complete(id, cleanHandoff);
+      spendOperatorRoundForTests(id); // NOT-961: park instead of the one operator round
       await complete(id, { kind: "verdict", result: review("changes_requested") });
       return id;
     },

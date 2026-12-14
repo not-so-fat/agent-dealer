@@ -27,6 +27,7 @@ const { insertSessionActivityEvent } = await import("../repository/session-activ
 const { reconcileFinding } = await import("../repository/findings.js");
 const { replaceSourceAttachments } = await import("../repository/source-attachments.js");
 const { getSourceAttachmentsDir } = await import("../paths.js");
+const { createOperatorRound, linkOperatorFollowUp } = await import("../repository/operator-rounds.js");
 const { countIssueScopedRows, removeDealerPathContained, ISSUE_SCOPED_TABLES } = await import(
   "../coordinator/delete-issue.js"
 );
@@ -64,6 +65,8 @@ function cleanTables() {
     DELETE FROM worker_sessions;
     DELETE FROM workflow_instances;
     DELETE FROM authority_attempts;
+    DELETE FROM operator_follow_ups;
+    DELETE FROM operator_rounds;
     DELETE FROM issues;
   `);
 }
@@ -241,6 +244,15 @@ function seedFullHistory(issueId: string): { files: string[]; attachmentDir: str
       new Date().toISOString(),
       new Date().toISOString()
     );
+  // NOT-961: an operator round and its follow-up lineage are issue-scoped too.
+  createOperatorRound({
+    issueId,
+    workflowInstanceId: instance.id,
+    trigger: "changes_requested",
+    findings: [],
+    startHeadSha: null,
+  });
+  linkOperatorFollowUp(issueId, "polish", issueId);
   completeSession(session.id, { status: "done", logPath: logFile });
   completeWorkflowInstance(instance.id, "done");
 

@@ -62,6 +62,17 @@ beforeEach(() => {
   `);
 });
 
+/** NOT-961: mark the issue's one operator round as already used (the limit then parks on attempts_exhausted). */
+function spendOperatorRound(issueId: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO operator_rounds (id, issue_id, workflow_instance_id, work_item_id, trigger, outcome, findings_json,
+         start_head_sha, validated_head_sha, report_json, hold_reason, filing_attempts, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, 'changes_requested', 'needs_human', '[]', NULL, NULL, NULL, 'spent', 0, ?, ?)`
+    )
+    .run(randomUUID(), issueId, randomUUID(), new Date().toISOString(), new Date().toISOString());
+}
+
 async function buildApp() {
   const app = Fastify();
   await registerIssueRoutes(app);
@@ -398,6 +409,8 @@ test("NOT-185: PATCH /api/issues/:id succeeds while parked at attempts_exhausted
   await complete({ kind: "clean_handoff", branch: "b", headSha: "abc", baseSha: "base", prNumber: 1, prUrl: "https://gh/pr/1" });
   // Reviewer work item pending → still 409.
   assert.equal((await patch({ title: "Nope" })).statusCode, 409);
+  // NOT-961: this issue's one operator round is already spent, so the limit parks.
+  spendOperatorRound(created.id);
   await complete({
     kind: "verdict",
     result: ReviewerResult.parse({
@@ -1633,6 +1646,8 @@ async function n358ParkAtAttemptsExhausted(
     await applyCompletion(item.id, item.leaseToken!, outcome);
   };
   await complete({ kind: "clean_handoff", branch: "swap-b", headSha: "abc", baseSha: "base", prNumber: 1, prUrl: "https://gh/pr/1" });
+  // NOT-961: this issue's one operator round is already spent, so the limit parks.
+  spendOperatorRound(created.id);
   await complete({
     kind: "verdict",
     result: ReviewerResult.parse({

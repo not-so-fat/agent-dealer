@@ -8,6 +8,7 @@ import path from "node:path";
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cmds-"));
 
 const { migrate, getDb } = await import("../db/index.js");
+const { spendOperatorRoundForTests } = await import("../test-support/operator-round.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { createAgent } = await import("../repository/agents.js");
 const { parseProfileSnapshot } = await import("@agent-dealer/shared");
@@ -340,6 +341,7 @@ test("reviewer changes_requested at the round limit → attempts_exhausted", asy
   const issueId = newIssue({ maxReviewRounds: 1 });
   startWorkflow(issueId);
   await complete(issueId, cleanHandoff);
+  spendOperatorRoundForTests(issueId); // NOT-961: park instead of the one operator round
   await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
 
   assert.equal(getIssue(issueId)!.status, "needs_human");
@@ -381,6 +383,7 @@ test("resolving attempts_exhausted:retry grants one more round instead of instan
   const issueId = newIssue({ maxReviewRounds: 1 });
   startWorkflow(issueId);
   await complete(issueId, cleanHandoff);
+  spendOperatorRoundForTests(issueId); // NOT-961: park instead of the one operator round
   await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
   assert.equal(getIssue(issueId)!.status, "needs_human");
   assert.deepEqual([getIssue(issueId)!.currentRound, getIssue(issueId)!.maxReviewRounds], [1, 1]);
@@ -405,6 +408,7 @@ async function parkAtAttemptsExhausted(): Promise<{ issueId: string; actionId: s
   const issueId = newIssue({ maxReviewRounds: 1 });
   startWorkflow(issueId);
   await complete(issueId, cleanHandoff);
+  spendOperatorRoundForTests(issueId); // NOT-961: park instead of the one operator round
   await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
   const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "attempts_exhausted")!;
   return { issueId, actionId: action.id };

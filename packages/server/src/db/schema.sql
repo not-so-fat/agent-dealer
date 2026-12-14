@@ -614,9 +614,10 @@ CREATE INDEX IF NOT EXISTS idx_issue_source_attachments_issue
 -- rule applies once). `findings_json` freezes the last review's findings the round
 -- carries; `report_json` is the operator's dispositions/validation/final SHA;
 -- `follow_up_ids_json` lists linked child issue ids (persisted before completion).
+-- Like failure_causes/queue_entries, no REFERENCES: issue delete empties it explicitly.
 CREATE TABLE IF NOT EXISTS operator_rounds (
   id TEXT PRIMARY KEY,
-  issue_id TEXT NOT NULL REFERENCES issues(id),
+  issue_id TEXT NOT NULL,
   workflow_instance_id TEXT NOT NULL,
   work_item_id TEXT,
   trigger TEXT NOT NULL CHECK (trigger IN ('changes_requested', 'bare_escalation')),
@@ -636,9 +637,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_rounds_issue ON operator_rounds(i
 -- per (parent, finding) — the primary key is what makes a replayed filing reuse the
 -- persisted child instead of creating a duplicate.
 CREATE TABLE IF NOT EXISTS operator_follow_ups (
-  parent_issue_id TEXT NOT NULL REFERENCES issues(id),
+  parent_issue_id TEXT NOT NULL,
   finding_key TEXT NOT NULL,
-  child_issue_id TEXT NOT NULL REFERENCES issues(id),
+  child_issue_id TEXT NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY (parent_issue_id, finding_key)
 );
