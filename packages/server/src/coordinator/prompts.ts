@@ -374,6 +374,38 @@ function agentDeckSection(
   ];
 }
 
+/**
+ * NOT-964: reviewer-only Deck bootstrap. Production reviewers always carry a
+ * deckId (reviewer-effect fails closed without one), but `deck.connected`
+ * only proves the coordinator reached Deck — not that this read-only review
+ * session was actually equipped with Agent Deck MCP tools. When the tools
+ * are absent and the supplied brief is complete, the reviewer skips bootstrap
+ * and judges the diff and test evidence directly; configured failures,
+ * incomplete briefs, and required playbooks keep the hard gate. Developers
+ * keep the unconditional `agentDeckSection` above — this exception is scoped
+ * to review only.
+ */
+function agentDeckReviewerSection(
+  worktreePath: string | undefined,
+  deckId: string | null | undefined
+): string[] {
+  const exception =
+    `If Agent Deck MCP tools are absent in this read-only review and the supplied task and acceptance criteria are complete, skip Deck bootstrap and review the diff and test evidence directly. This exception takes precedence over the bind-first requirement in this section.`;
+  const gateStillApplies =
+    `If the tools are present but bind_workspace, get_bound_deck, or any configured get_playbook call fails, or if the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop and report instead of improvising.`;
+  if (!deckId || !worktreePath) {
+    // Deckless reviews name no bind tool (the prompt omits the bind
+    // instruction entirely) — the gate retained here is the incomplete-brief
+    // / required-playbook case, not a configured-tool failure.
+    return [
+      `Agent Deck is not configured for this read-only review session.`,
+      exception,
+      `If the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop and report the missing context instead of improvising.`,
+    ];
+  }
+  return [...agentDeckSection(worktreePath, deckId), exception, gateStillApplies];
+}
+
 export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   const opening = input.retryReason
     ? `This is a retry of round ${input.round} (same review round — prior attempt did not hand off cleanly).`
@@ -792,7 +824,9 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   }
 
   parts.push(...guidanceSection(input.guidance));
-  parts.push(...agentDeckSection(input.worktreePath, input.deckId));
+  // NOT-964: reviewer-only Deck section — self-contained reviews skip
+  // bootstrap when the MCP tools are absent; developers keep the hard gate.
+  parts.push(...agentDeckReviewerSection(input.worktreePath, input.deckId));
   // NOT-728: same session scratch root as the developer lane.
   parts.push(SESSION_SCRATCH_PROMPT_LINE);
   parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha));
