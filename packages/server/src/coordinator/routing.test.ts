@@ -879,3 +879,98 @@ test("NOT-368: reviewer medium-confidence / unattributed auth keeps retry_review
     reason: "Not logged in",
   });
 });
+
+// --- NOT-961: the one automatic operator round at the review limit ---
+
+const OPERATOR_AVAILABLE_AT_LIMIT: RouteLimits = { ...REVIEW_AT_LIMIT, operatorRoundAvailable: true };
+const OPERATOR_AVAILABLE_BELOW_LIMIT: RouteLimits = { ...REVIEW_ROUNDS_LEFT, operatorRoundAvailable: true };
+
+function verdictOutcome(
+  verdict: "changes_requested" | "escalated" | "approved",
+  extra: { productScopeQuestion?: string } = {}
+): ReviewerOutcome {
+  return {
+    kind: "verdict",
+    result: {
+      verdict,
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "partial",
+      evidenceAssessment: "ok",
+      findings: [
+        { fingerprint: "regression", severity: "blocking", title: "Regression", rationale: "breaks AC1" },
+        { fingerprint: "polish", severity: "non_blocking", title: "Polish", rationale: "naming" },
+      ],
+      risks: [],
+      ...extra,
+    },
+  };
+}
+
+test("NOT-961: below the review limit, changes_requested and bare escalation keep the normal repair round", () => {
+  for (const v of ["changes_requested", "escalated"] as const) {
+    assert.deepStrictEqual(
+      routeReviewerOutcome(verdictOutcome(v), OPERATOR_AVAILABLE_BELOW_LIMIT, PINNED_HEAD),
+      { next: "retry_developer_with_findings" }
+    );
+  }
+});
+
+test("NOT-961: at the review limit an exhausted changes_requested routes to the operator round, not attempts_exhausted", () => {
+  const result = routeReviewerOutcome(verdictOutcome("changes_requested"), OPERATOR_AVAILABLE_AT_LIMIT, PINNED_HEAD);
+  assert.equal(result.next, "operator_round");
+  assert.equal((result as { trigger: string }).trigger, "changes_requested");
+});
+
+test("NOT-961: at the review limit a bare escalation (no product question) routes to the operator round as bare_escalation", () => {
+  const result = routeReviewerOutcome(verdictOutcome("escalated"), OPERATOR_AVAILABLE_AT_LIMIT, PINNED_HEAD);
+  assert.equal(result.next, "operator_round");
+  assert.equal((result as { trigger: string }).trigger, "bare_escalation");
+});
+
+test("NOT-961: once the operator round is spent, the limit parks on attempts_exhausted exactly as before", () => {
+  for (const v of ["changes_requested", "escalated"] as const) {
+    const result = routeReviewerOutcome(verdictOutcome(v), { ...REVIEW_AT_LIMIT, operatorRoundAvailable: false }, PINNED_HEAD);
+    assert.equal(result.next, "human_action");
+    assert.equal((result as { actionType: string }).actionType, "attempts_exhausted");
+  }
+});
+
+test("NOT-961: scope, approval and infra routes are unchanged when the operator round is available", () => {
+  assert.equal(
+    (routeReviewerOutcome(
+      verdictOutcome("escalated", { productScopeQuestion: "Keep sessions?" }),
+      OPERATOR_AVAILABLE_AT_LIMIT,
+      PINNED_HEAD
+    ) as { actionType: string }).actionType,
+    "product_scope_decision"
+  );
+  assert.deepStrictEqual(
+    routeReviewerOutcome(
+      {
+        kind: "verdict",
+        result: { verdict: "approved", baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "ok", evidenceAssessment: "ok", findings: [], risks: [] },
+      },
+      { ...OPERATOR_AVAILABLE_AT_LIMIT, autoMerge: true } as RouteLimits,
+      PINNED_HEAD
+    ),
+    { next: "auto_merge" }
+  );
+  assert.deepStrictEqual(
+    routeReviewerOutcome({ kind: "session_failed", reason: "boom" }, OPERATOR_AVAILABLE_AT_LIMIT, PINNED_HEAD),
+    { next: "retry_reviewer", headSha: PINNED_HEAD, reason: "boom" }
+  );
+  assert.deepStrictEqual(
+    routeReviewerOutcome({ kind: "stale", currentHeadSha: "moved" }, OPERATOR_AVAILABLE_AT_LIMIT, PINNED_HEAD),
+    { next: "retry_reviewer_at_new_head", headSha: "moved" }
+  );
+  // An incomplete (truncated) review still goes to the operator's final review.
+  assert.equal(
+    routeReviewerOutcome(
+      { ...verdictOutcome("changes_requested"), finalReviewReason: "diff truncated" } as ReviewerOutcome,
+      OPERATOR_AVAILABLE_AT_LIMIT,
+      PINNED_HEAD
+    ).next,
+    "final_review"
+  );
+});

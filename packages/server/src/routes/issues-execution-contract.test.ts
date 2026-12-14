@@ -12,6 +12,7 @@ import Fastify from "fastify";
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-issue-contract-"));
 
 const { migrate, getDb } = await import("../db/index.js");
+const { spendOperatorRoundForTests } = await import("../test-support/operator-round.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { registerIssueRoutes } = await import("./issues.js");
 const { getIssue } = await import("../repository/issues.js");
@@ -464,6 +465,7 @@ test("NOT-185 + NOT-306: a parked re-freeze updates source and compiled contract
   const patch = (payload: object) => app.inject({ method: "PATCH", url: `/api/issues/${created.id}`, payload });
 
   await complete({ kind: "clean_handoff", branch: "b", headSha: "abc", baseSha: "base", prNumber: 1, prUrl: "https://gh/pr/1" });
+  spendOperatorRoundForTests(created.id); // NOT-961: park instead of the one operator round
   await complete({
     kind: "verdict",
     result: ReviewerResult.parse({
@@ -961,6 +963,7 @@ test("NOT-422: reload at a scope pause fails closed on pending/leased work, runn
     prNumber: 1,
     prUrl: "https://gh/pr/1",
   });
+  spendOperatorRoundForTests(exhausted.id); // NOT-961: park instead of the one operator round
   const exhaustedRev = claimWorkItem("route-test", { leaseMs: 60_000 })!;
   await applyCompletion(exhaustedRev.id, exhaustedRev.leaseToken!, {
     kind: "verdict",

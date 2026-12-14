@@ -33,6 +33,8 @@ export type NextEffect =
       branch?: string;
       /** NOT-368: this enqueue spent the one transient high-confidence auth retry. */
       authTransientRetry?: true;
+      /** NOT-961: this developer item is the issue's one automatic operator round. */
+      operatorRound?: true;
     }
   | {
       kind: "human_action";
@@ -207,6 +209,21 @@ export function projectReviewerRoute(
         },
         effect: { kind: "enqueue", workItem: "developer" },
         advance: "review",
+        hasVerdict,
+      };
+    case "operator_round":
+      // NOT-961: the one automatic operator round. Same branch, same round number — it
+      // spends no review round and resets no budget (advance "none"). The enqueue's
+      // payload (operator marker + carried findings) is added by commands.ts.
+      return {
+        projection: {
+          issueStatus: "repairing",
+          currentOwner: "developer",
+          currentIntent: `Operator round: resolving final review findings (round ${round})`,
+          events: ["worker.completed", ...verdictEvents],
+        },
+        effect: { kind: "enqueue", workItem: "developer", operatorRound: true },
+        advance: "none",
         hasVerdict,
       };
     case "retry_reviewer_at_new_head":

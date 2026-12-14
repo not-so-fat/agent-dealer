@@ -158,7 +158,10 @@ export const ISSUE_STATUS_TRANSITIONS: Record<IssueStatus, IssueStatus[]> = {
   // Self-loop matches developing/repairing below: a stale-review retry re-queues a fresh
   // reviewer at a newly verified head without leaving the "reviewing" stage.
   reviewing: ["reviewing", "repairing", "final_review", "needs_human", "done", "closed"],
-  repairing: ["repairing", "reviewing", "needs_human", "done", "closed"],
+  // NOT-961: "final_review" — the one automatic operator round hands its validated,
+  // CI-green head straight to the merge park (or final review when auto-merge is off)
+  // without another review loop.
+  repairing: ["repairing", "reviewing", "final_review", "needs_human", "done", "closed"],
   // "reviewing" lets a reviewer-side infra escalation (session_failed/publish_failed
   // exhausted) resume with a fresh reviewer session at the still-valid pinned head,
   // instead of always routing back through the developer.

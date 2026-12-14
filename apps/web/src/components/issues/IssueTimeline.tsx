@@ -1,4 +1,5 @@
 import type { WorkflowEvent } from "@agent-dealer/shared";
+import { Link } from "react-router-dom";
 
 function roleNoun(actorType: WorkflowEvent["actorType"]): string {
   if (actorType === "developer") return "Developer";
@@ -59,7 +60,121 @@ const LABELS: Record<string, (e: WorkflowEvent) => string> = {
   "final_review.requested": () => "Final review requested",
   "issue.completed": () => "Issue completed",
   "issue.closed": () => "Issue closed",
+  // NOT-961: the one automatic operator round after the last allowed review.
+  "operator_round.started": (e) =>
+    parseJson<{ trigger?: string }>(e.payloadJson)?.trigger === "bare_escalation"
+      ? "Operator round started (review limit reached; reviewer escalated without a question)"
+      : "Operator round started (review limit reached with changes requested)",
+  "operator_round.reported": () => "Operator classified findings and validated",
+  "operator_round.follow_ups_filed": (e) => {
+    const n = parseJson<{ followUpIds?: string[] }>(e.payloadJson)?.followUpIds?.length ?? 0;
+    return n === 0 ? "Operator round: no follow-ups to file" : `Operator round filed ${n} linked follow-up${n === 1 ? "" : "s"}`;
+  },
+  "operator_round.held": () => "Operator round held for a human",
+  "operator_round.merged": () => "Operator round merged the validated head",
 };
+
+const DISPOSITION_LABEL: Record<string, string> = {
+  fixed: "fixed",
+  follow_up: "follow-up",
+  rejected: "not a defect",
+};
+
+const DISPOSITION_CLASS: Record<string, string> = {
+  fixed: "text-cyber-teal",
+  follow_up: "text-amber-300",
+  rejected: "text-white/55",
+};
+
+type OperatorReportedPayload = {
+  findings?: Array<{ fingerprint: string; disposition: string; blocking?: boolean; rationale?: string }>;
+  validation?: { commands?: Array<{ command: string; result: string; summary?: string }>; passed?: boolean } | null;
+  finalSha?: string | null;
+  verifiedHeadSha?: string | null;
+  exceptionKind?: string | null;
+};
+
+/** NOT-961: operator-round events render their evidence inline — dispositions,
+ * validation commands/results and SHA, linked follow-ups, and the hold/merge reason. */
+function OperatorRoundBody({ e }: { e: WorkflowEvent }) {
+  if (e.type === "operator_round.started") {
+    const p = parseJson<{ headSha?: string | null; findings?: unknown[] }>(e.payloadJson);
+    const bits: string[] = [];
+    if (p?.findings) bits.push(`${p.findings.length} finding(s) carried`);
+    if (p?.headSha) bits.push(`at ${p.headSha.slice(0, 8)}`);
+    return bits.length ? <span className="text-xs text-white/40">· {bits.join(" · ")}</span> : null;
+  }
+  if (e.type === "operator_round.reported") {
+    const p = parseJson<OperatorReportedPayload>(e.payloadJson);
+    if (!p) return null;
+    const commands = p.validation?.commands ?? [];
+    return (
+      <div className="text-xs text-white/60 space-y-0.5" data-testid="operator-round-report">
+        {p.exceptionKind ? (
+          <div className="text-red-300">Stopped before edits: {p.exceptionKind.replace(/_/g, " ")}</div>
+        ) : null}
+        {(p.findings ?? []).map((f) => (
+          <div key={f.fingerprint}>
+            <span className={DISPOSITION_CLASS[f.disposition] ?? "text-white/70"}>
+              {DISPOSITION_LABEL[f.disposition] ?? f.disposition}
+            </span>{" "}
+            <span className="text-white/70">{f.fingerprint}</span>
+            {f.blocking ? <span className="text-white/40"> (blocking)</span> : null}
+            {f.rationale ? <span className="text-white/45"> — {f.rationale}</span> : null}
+          </div>
+        ))}
+        {p.validation ? (
+          <div>
+            <span className={p.validation.passed ? "text-cyber-teal" : "text-red-300"}>
+              Validation {p.validation.passed ? "passed" : "failed"}
+            </span>
+            {commands.map((c) => (
+              <span key={c.command} className="text-white/45">
+                {" "}· <code>{c.command}</code> {c.result}
+                {c.summary ? ` (${c.summary})` : ""}
+              </span>
+            ))}
+            {p.finalSha ? <span className="text-white/45"> · final {p.finalSha.slice(0, 8)}</span> : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+  if (e.type === "operator_round.follow_ups_filed") {
+    const ids = parseJson<{ followUpIds?: string[] }>(e.payloadJson)?.followUpIds ?? [];
+    if (ids.length === 0) return null;
+    return (
+      <span className="text-xs">
+        {ids.map((id, i) => (
+          <span key={id}>
+            {i > 0 ? " · " : "· "}
+            <Link to={`/issues/${id}`} className="text-cyber-teal hover:underline">
+              {id.slice(0, 8)}
+            </Link>
+          </span>
+        ))}
+      </span>
+    );
+  }
+  if (e.type === "operator_round.held") {
+    const p = parseJson<{ reason?: string; question?: string }>(e.payloadJson);
+    if (!p?.reason) return null;
+    return (
+      <span className="text-xs text-red-300">
+        · {p.reason}
+        {p.question ? <span className="text-white/60"> Question: {p.question}</span> : null}
+      </span>
+    );
+  }
+  if (e.type === "operator_round.merged") {
+    const p = parseJson<{ prNumber?: number | null; headSha?: string | null }>(e.payloadJson);
+    const bits: string[] = [];
+    if (p?.prNumber) bits.push(`PR #${p.prNumber}`);
+    if (p?.headSha) bits.push(p.headSha.slice(0, 8));
+    return bits.length ? <span className="text-xs text-cyber-teal">· {bits.join(" · ")}</span> : null;
+  }
+  return null;
+}
 
 function parseJson<T>(json: string | null): T | null {
   if (!json) return null;
@@ -79,6 +194,7 @@ const VERDICT_CLASS: Record<string, string> = {
 /** PR open/update and a submitted review are handoffs between agents, not chat — the
  * ticket calls for rendering them as linked artifacts rather than a plain text line. */
 function EventBody({ e }: { e: WorkflowEvent }) {
+  if (e.type.startsWith("operator_round.")) return <OperatorRoundBody e={e} />;
   if (e.type === "pull_request.opened" || e.type === "pull_request.updated") {
     const payload = parseJson<{ prNumber?: number; branch?: string }>(e.payloadJson);
     if (e.artifactRef) {
@@ -177,14 +293,31 @@ export default function IssueTimeline({ events }: { events: WorkflowEvent[] }) {
   if (events.length === 0) return <p className="text-white/40 text-sm">No activity yet.</p>;
   return (
     <div className="space-y-1">
-      {events.map((e) => (
-        <div key={e.id} className="flex items-baseline gap-3 py-1.5 border-b border-white/5 last:border-0">
-          <span className="text-xs text-white/35 w-20 shrink-0 tabular-nums">{new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-          <span className={`text-[11px] leading-none px-1.5 py-0.5 rounded shrink-0 ${ACTOR_CLASS[e.actorType]}`}>{actorText(e)}</span>
-          <span className="text-sm text-white/80 min-w-0 break-words [overflow-wrap:anywhere]">{describe(e)}</span>
-          <EventBody e={e} />
-        </div>
-      ))}
+      {events.map((e) => {
+        // EventBody is hook-free, so calling it directly tells us whether there is
+        // evidence to lay out (an empty full-width line would add a stray gap).
+        const body = EventBody({ e });
+        // NOT-961: below `sm` the row wraps — time and actor stay on the metadata
+        // line while the label and the evidence each take a full line beneath it,
+        // instead of being squeezed into a sliver beside the actor badge. From
+        // `sm` up the original single-row layout is unchanged.
+        return (
+          <div
+            key={e.id}
+            data-testid="timeline-row"
+            className="flex flex-wrap sm:flex-nowrap items-baseline gap-x-3 gap-y-1 py-1.5 border-b border-white/5 last:border-0"
+          >
+            <span className="text-xs text-white/35 w-20 shrink-0 tabular-nums">{new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+            <span className={`text-[11px] leading-none px-1.5 py-0.5 rounded shrink-0 ${ACTOR_CLASS[e.actorType]}`}>{actorText(e)}</span>
+            <span data-testid="timeline-label" className="basis-full sm:basis-auto text-sm text-white/80 min-w-0 break-words [overflow-wrap:anywhere]">{describe(e)}</span>
+            {body ? (
+              <div data-testid="timeline-body" className="basis-full sm:basis-auto min-w-0 break-words [overflow-wrap:anywhere]">
+                {body}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }

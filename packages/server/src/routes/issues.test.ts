@@ -56,9 +56,23 @@ beforeEach(() => {
     DELETE FROM artifacts;
     DELETE FROM workflow_instances;
     DELETE FROM queue_entries;
+    DELETE FROM operator_follow_ups;
+    DELETE FROM operator_follow_up_intents;
+    DELETE FROM operator_rounds;
     DELETE FROM issues;
   `);
 });
+
+/** NOT-961: mark the issue's one operator round as already used (the limit then parks on attempts_exhausted). */
+function spendOperatorRound(issueId: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO operator_rounds (id, issue_id, workflow_instance_id, work_item_id, trigger, outcome, findings_json,
+         start_head_sha, validated_head_sha, report_json, hold_reason, filing_attempts, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, 'changes_requested', 'needs_human', '[]', NULL, NULL, NULL, 'spent', 0, ?, ?)`
+    )
+    .run(randomUUID(), issueId, randomUUID(), new Date().toISOString(), new Date().toISOString());
+}
 
 async function buildApp() {
   const app = Fastify();
@@ -396,6 +410,8 @@ test("NOT-185: PATCH /api/issues/:id succeeds while parked at attempts_exhausted
   await complete({ kind: "clean_handoff", branch: "b", headSha: "abc", baseSha: "base", prNumber: 1, prUrl: "https://gh/pr/1" });
   // Reviewer work item pending → still 409.
   assert.equal((await patch({ title: "Nope" })).statusCode, 409);
+  // NOT-961: this issue's one operator round is already spent, so the limit parks.
+  spendOperatorRound(created.id);
   await complete({
     kind: "verdict",
     result: ReviewerResult.parse({
@@ -1631,6 +1647,8 @@ async function n358ParkAtAttemptsExhausted(
     await applyCompletion(item.id, item.leaseToken!, outcome);
   };
   await complete({ kind: "clean_handoff", branch: "swap-b", headSha: "abc", baseSha: "base", prNumber: 1, prUrl: "https://gh/pr/1" });
+  // NOT-961: this issue's one operator round is already spent, so the limit parks.
+  spendOperatorRound(created.id);
   await complete({
     kind: "verdict",
     result: ReviewerResult.parse({
@@ -1965,5 +1983,59 @@ test("NOT-358: POST /api/issues/:id/park parks cap and outage waits, and rejects
     listWorkItemsForIssue(live.id).some((i) => i.status === "pending"),
     "the rejected park cancels nothing"
   );
+  await app.close();
+});
+
+test("NOT-961: GET /api/issues rows expose operatorParentId and GET /api/issues/:id returns issue.operatorRound", async () => {
+  const { createIssue } = await import("../repository/issues.js");
+  const { createOperatorRound, linkOperatorFollowUp, updateOperatorRound } = await import(
+    "../repository/operator-rounds.js"
+  );
+  const base = {
+    repo: "acme/app",
+    baseBranch: "main",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+  };
+  const parent = createIssue({ ...base, title: "Parent" });
+  const child = createIssue({ ...base, title: "Follow-up", source: "agent" });
+  const plain = createIssue({ ...base, title: "Unrelated" });
+  createOperatorRound({
+    issueId: parent.id,
+    workflowInstanceId: randomUUID(),
+    trigger: "changes_requested",
+    findings: [{ fingerprint: "polish", severity: "non_blocking", title: "Polish", rationale: "r" }],
+    startHeadSha: "head1",
+  });
+  linkOperatorFollowUp(parent.id, "polish", child.id);
+  updateOperatorRound(parent.id, { outcome: "awaiting_merge", validatedHeadSha: "head2" });
+
+  const app = await buildApp();
+  for (const url of ["/api/issues", "/api/issues?page=1&limit=25"]) {
+    const res = await app.inject({ method: "GET", url });
+    const body = res.json() as Array<{ id: string; operatorParentId: string | null }> | { issues: Array<{ id: string; operatorParentId: string | null }> };
+    const rows = Array.isArray(body) ? body : body.issues;
+    assert.equal(rows.find((r) => r.id === child.id)?.operatorParentId, parent.id, url);
+    assert.equal(rows.find((r) => r.id === plain.id)?.operatorParentId, null, url);
+    assert.equal(rows.find((r) => r.id === parent.id)?.operatorParentId, null, url);
+  }
+
+  const detail = (await app.inject({ method: "GET", url: `/api/issues/${parent.id}` })).json() as {
+    issue: { operatorRound: { outcome: string; followUpIds: string[]; validatedHeadSha: string } | null };
+  };
+  assert.equal(detail.issue.operatorRound?.outcome, "awaiting_merge", "merged only after a confirmed merge");
+  assert.deepEqual(detail.issue.operatorRound?.followUpIds, [child.id]);
+  assert.equal(detail.issue.operatorRound?.validatedHeadSha, "head2");
+
+  const childDetail = (await app.inject({ method: "GET", url: `/api/issues/${child.id}` })).json() as {
+    issue: { operatorRound: unknown; operatorParentId: string | null };
+  };
+  assert.equal(childDetail.issue.operatorRound, null);
+  assert.equal(childDetail.issue.operatorParentId, parent.id);
+
+  const plainDetail = (await app.inject({ method: "GET", url: `/api/issues/${plain.id}` })).json() as {
+    issue: { operatorRound: unknown };
+  };
+  assert.equal(plainDetail.issue.operatorRound, null);
   await app.close();
 });

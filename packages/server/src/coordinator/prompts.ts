@@ -128,6 +128,19 @@ export interface DeveloperPromptInput {
    * sees it. Renders the base branch, the conflicting files, and the merge-first
    * instruction under its own heading. */
   conflictRepair?: ConflictRepairDirective;
+  /** NOT-961: set only on the issue's one automatic operator round — the last allowed
+   * review ended without approval. Carries every last-review finding verbatim. */
+  operatorRound?: {
+    trigger: "changes_requested" | "bare_escalation";
+    findings: Array<{
+      fingerprint: string;
+      severity: string;
+      title: string;
+      rationale: string;
+      file?: string | null;
+      line?: number | null;
+    }>;
+  };
   /** NOT-314: the frozen snapshot's `[operator]` criteria, parsed by the
    * coordinator (never re-derived by the worker). Renders the do-not-attempt
    * section; empty/absent renders nothing. */
@@ -407,7 +420,11 @@ function agentDeckReviewerSection(
 }
 
 export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
-  const opening = input.retryReason
+  const opening = input.operatorRound
+    ? `This is the issue's one automatic operator round: the last allowed review ended without approval (${
+        input.operatorRound.trigger === "bare_escalation" ? "the reviewer escalated without a product question" : "changes requested"
+      }). You are on the same branch at the current PR head. No further review runs after this round.`
+    : input.retryReason
     ? `This is a retry of round ${input.round} (same review round — prior attempt did not hand off cleanly).`
     : input.round === 1
       ? `You are already on this issue's dedicated branch (already checked out for you by Dealer off ${input.taskSnapshot.baseBranch}). Commit your work there.`
@@ -464,6 +481,8 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     ...sourceAttachmentsDeveloperSection(input.taskSnapshot.sourceAttachments),
   );
 
+  parts.push(...operatorRoundSection(input.operatorRound));
+
   if (input.findings?.length) {
     parts.push(`## Findings to address`);
     for (const f of input.findings) {
@@ -509,6 +528,37 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   );
 
   return parts.join("\n");
+}
+
+/** NOT-961: the operator round's rules and its required structured report. */
+export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]): string[] {
+  if (!op) return [];
+  const lines = [
+    `## Operator round (one session, no further review)`,
+    `The acceptance criteria and execution contract above are frozen — do not rewrite or reinterpret them.`,
+    `Last review's findings (classify EVERY one, by fingerprint):`,
+  ];
+  if (op.findings.length === 0) lines.push(`- (the reviewer reported no findings)`);
+  for (const f of op.findings) {
+    const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
+    lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+  }
+  lines.push(
+    ``,
+    `Rules:`,
+    `1. First decide whether the frozen spec is wrong, contradictory or unbuildable, or whether a repair needs production data or secrets. If so, STOP before any edit: commit nothing and report an \`exception\` with exactly one plain question (never include secret values) and, when you can, a corrected replacement proposal (title, description, acceptance criteria) — the frozen issue is closed, never rewritten.`,
+    `2. Otherwise classify each finding with a rationale: \`blocking: true\` only for a defect you can reproduce against the frozen contract. Fix every blocking defect once (disposition \`fixed\`) with the smallest change; do not touch anything else.`,
+    `3. Every non-blocking finding gets disposition \`follow_up\` (with a \`followUp\` title, description and acceptance criteria — Dealer files it as a linked issue) or \`rejected\` (not a defect against the contract, with why). Do not implement follow-ups here.`,
+    `4. Validate locally even when nothing needed fixing: run the targeted tests for the change and record every command with its result. Commit your fixes, then report the final \`git rev-parse HEAD\` as \`finalSha\`. A failed command means \`passed: false\` — never report a failed validation or an unfixed blocker as passed.`,
+    ``,
+    `After the pr-description block, end with exactly one block fenced by four backticks whose info string is \`operator-round\`, containing only this JSON:`,
+    `\`\`\`\`operator-round`,
+    `{"findings":[{"fingerprint":"...","disposition":"fixed"|"follow_up"|"rejected","blocking":true|false,"rationale":"...","followUp":{"title":"...","description":"...","acceptanceCriteria":"- [ ] ..."}}],"validation":{"commands":[{"command":"...","result":"pass"|"fail","summary":"..."}],"passed":true|false},"finalSha":"<full sha>","exception":null}`,
+    `\`\`\`\``,
+    `For an exception use \`"exception":{"kind":"wrong_spec"|"contradictory_spec"|"unbuildable_spec"|"needs_production_data"|"needs_secrets","question":"...","replacement":{"title":"...","description":"...","acceptanceCriteria":"..."}}\`.`,
+    ``
+  );
+  return lines;
 }
 
 export interface ReviewerPromptInput {
