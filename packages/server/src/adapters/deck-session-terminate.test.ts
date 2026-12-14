@@ -16,7 +16,7 @@ const { verifyWorkerDeckConnection } = await import("./agent-deck-bind.js");
 
 const DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
 
-/** Session ids the stub handed out (on initialize) and saw DELETEd. */
+/** Session ids the stub handed out (on initialize); DELETE requests seen as "<path> <session id>". */
 const opened: string[] = [];
 const deleted: string[] = [];
 const transports = new Map<string, StreamableHTTPServerTransport>();
@@ -38,7 +38,7 @@ function makeMcpServer(): Server {
 before(async () => {
   server = http.createServer(async (req, res) => {
     const sid = req.headers["mcp-session-id"];
-    if (req.method === "DELETE" && typeof sid === "string") deleted.push(sid);
+    if (req.method === "DELETE") deleted.push(`${req.url} ${sid ?? "<none>"}`);
     let transport = typeof sid === "string" ? transports.get(sid) : undefined;
     if (!transport) {
       transport = new StreamableHTTPServerTransport({
@@ -72,6 +72,11 @@ after(async () => {
   await new Promise<void>((r) => server.close(() => r()));
 });
 
+/** Every opened session must have been DELETEd at the MCP endpoint path, in order. */
+function expectedDeletes(): string[] {
+  return opened.map((id) => `/mcp ${id}`);
+}
+
 beforeEach(() => {
   opened.length = 0;
   deleted.length = 0;
@@ -81,7 +86,7 @@ test("reflect withDeckClient DELETEs its MCP session on success and on error", a
   const data = await withDeckClient(DECK, 5_000, (callTool) => callTool("get_bound_deck", {}));
   assert.ok(data);
   assert.equal(opened.length, 1);
-  assert.deepEqual(deleted, opened, "success path must DELETE /mcp with the session id");
+  assert.deepEqual(deleted, expectedDeletes(), "success path must DELETE /mcp with the session id");
 
   await assert.rejects(
     withDeckClient(DECK, 5_000, async (callTool) => {
@@ -91,14 +96,14 @@ test("reflect withDeckClient DELETEs its MCP session on success and on error", a
     /reflect failed/
   );
   assert.equal(opened.length, 2);
-  assert.deepEqual(deleted, opened, "error path must DELETE /mcp with the session id");
+  assert.deepEqual(deleted, expectedDeletes(), "error path must DELETE /mcp with the session id");
 });
 
 test("worker deck preflight DELETEs its MCP session on success and on error", async () => {
   const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000 });
   assert.deepEqual(ok, { ok: true });
   assert.equal(opened.length, 1);
-  assert.deepEqual(deleted, opened, "success path must DELETE /mcp with the session id");
+  assert.deepEqual(deleted, expectedDeletes(), "success path must DELETE /mcp with the session id");
 
   // A different expected deck makes get_bound_deck fail validation after the session opened.
   const wrong = await verifyWorkerDeckConnection({
@@ -108,5 +113,5 @@ test("worker deck preflight DELETEs its MCP session on success and on error", as
   });
   assert.equal(wrong.ok, false);
   assert.equal(opened.length, 2);
-  assert.deepEqual(deleted, opened, "error path must DELETE /mcp with the session id");
+  assert.deepEqual(deleted, expectedDeletes(), "error path must DELETE /mcp with the session id");
 });

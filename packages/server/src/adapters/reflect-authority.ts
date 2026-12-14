@@ -5,7 +5,7 @@
 // worker/worktree to hand a per-attempt MCP config to, so the coordinator process itself
 // connects with `x-agent-deck-deck-id` (no Authorization).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { createDeckMcpTransport, getAgentDeckMcpUrl, terminateDeckMcpSession } from "./agent-deck.js";
+import { createDeckMcpTransport, getAgentDeckMcpUrl } from "./agent-deck.js";
 import {
   assertToolResultOk,
   parseDeckToolResult,
@@ -37,7 +37,7 @@ export async function withDeckClient<T>(
     return await fn(callTool);
   } finally {
     // NOT-960: close() only aborts locally — DELETE the server session so Deck frees it.
-    await terminateDeckMcpSession(transport);
+    await transport.terminateSession().catch(() => {});
     await client.close();
   }
 }
