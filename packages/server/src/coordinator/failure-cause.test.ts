@@ -16,7 +16,8 @@ import {
   orderAttemptCauses,
   type AttemptFailureInput,
 } from "./failure-cause.js";
-import { PRESUMED_DEAD_REASON } from "./failure-reason.js";
+import { PRESUMED_DEAD_REASON, outcomeShouldRecordError } from "./failure-reason.js";
+import { routeDeveloperOutcome } from "./routing.js";
 
 function writeLog(body: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-failure-cause-"));
@@ -468,4 +469,122 @@ test("usage-capped and tool-timeout evidence map to capacity/task", () => {
   );
   assert.equal(toolTimeout.code, "tool_test_timeout");
   assert.equal(toolTimeout.domain, "task");
+});
+
+// ---------------------------------------------------------------- NOT-917: sandbox blocker
+
+/** Synthetic replay of the NOT-914 Codex `exec --json -s workspace-write` run: the
+ * sandbox denied the fetch and the shared ORIG_HEAD.lock write, the unattended
+ * escalation was rejected, and Codex still exited 0 with no diff and no PR. */
+function codexSandboxReplayLog(opts: { proseOnly?: boolean } = {}): string {
+  const ev = (o: unknown) => JSON.stringify(o);
+  const commands = opts.proseOnly
+    ? []
+    : [
+        ev({
+          type: "item.completed",
+          item: {
+            id: "item_4",
+            type: "command_execution",
+            command: "bash -lc 'git fetch origin main'",
+            aggregated_output: "fatal: unable to access 'https://github.com/not-so-fat/agent-dealer/': Could not resolve host: github.com\n",
+            exit_code: 128,
+            status: "failed",
+          },
+        }),
+        ev({
+          type: "item.completed",
+          item: {
+            id: "item_5",
+            type: "command_execution",
+            command: "bash -lc 'git merge --ff-only origin/main'",
+            aggregated_output: "fatal: Unable to create '/home/agent/clone/.git/ORIG_HEAD.lock': Read-only file system\n",
+            exit_code: 128,
+            status: "failed",
+          },
+        }),
+        ev({
+          type: "item.completed",
+          item: {
+            id: "item_6",
+            type: "command_execution",
+            command: "bash -lc 'git merge --ff-only origin/main'",
+            aggregated_output: "exec command rejected by user",
+            exit_code: null,
+            status: "declined",
+          },
+        }),
+      ];
+  return writeLog(
+    [
+      ev({ type: "thread.started", thread_id: "0199a213-81c0-7800-8aa1-bbab2a035a53" }),
+      ev({ type: "turn.started" }),
+      // Successful command output naming a denial is never evidence.
+      ev({
+        type: "item.completed",
+        item: { id: "item_2", type: "command_execution", command: "bash -lc 'cat notes.md'", aggregated_output: "Permission denied is a common git error\n", exit_code: 0, status: "completed" },
+      }),
+      ...commands,
+      ev({
+        type: "item.completed",
+        item: {
+          id: "item_7",
+          type: "agent_message",
+          text: "The checkout lacks PR #185. git fetch failed: Could not resolve host, and elevation was rejected, so I stopped without changes.",
+        },
+      }),
+      ev({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+    ].join("\n") + "\n\n--- stderr ---\nReading prompt from stdin...\n"
+  );
+}
+
+test("NOT-917: a completed Codex run with rejected elevation, exit 0, no diff and no PR is a sandbox blocker, not agent_cli_crash", () => {
+  const causes = classifyAttemptFailure({
+    outcomeKind: "no_pr",
+    runtime: "codex_local",
+    exitCode: 0,
+    logPath: codexSandboxReplayLog(),
+  });
+  const p = primary(causes);
+  assert.equal(p.code, "sandbox_blocker");
+  assert.equal(p.domain, "infrastructure");
+  assert.equal(p.confidence, "high");
+  assert.equal(p.evidenceSource, "spawn_log");
+  assert.match(p.rawReason, /elevation was rejected/);
+  assert.match(p.rawReason, /Could not resolve host: github\.com/);
+  assert.match(p.rawReason, /ORIG_HEAD\.lock': Read-only file system/);
+  assert.ok(!causes.some((c) => c.code === "agent_cli_crash"), "no generic crash fallback alongside the blocker");
+});
+
+test("NOT-917: worker prose about denials is not evidence, a genuine crash stays agent_cli_crash, and a successful diff stays successful", () => {
+  // Only the agent message (and a successful cat) mention denials: the pre-existing
+  // low-confidence fallback is unchanged.
+  const prose = primary(
+    classifyAttemptFailure({ outcomeKind: "no_pr", runtime: "codex_local", exitCode: 0, logPath: codexSandboxReplayLog({ proseOnly: true }) })
+  );
+  assert.equal(prose.code, "agent_cli_crash");
+  assert.equal(prose.confidence, "low");
+
+  // Same denials, but the CLI itself crashed: the crash keeps its classification.
+  const crash = classifyAttemptFailure({ outcomeKind: "no_pr", runtime: "codex_local", exitCode: 1, logPath: codexSandboxReplayLog() });
+  assert.equal(primary(crash).code, "agent_cli_crash");
+  assert.ok(!crash.some((c) => c.code === "sandbox_blocker"));
+
+  // A run that produced its diff/PR despite an earlier denial is a clean handoff: it is
+  // routed to review, records no error, and is never read as a sandbox blocker.
+  const handoff = {
+    kind: "clean_handoff" as const,
+    branch: "issue-917",
+    headSha: "h",
+    baseSha: "b",
+    prNumber: 1,
+    prUrl: "https://example.invalid/pr/1",
+  };
+  assert.equal(outcomeShouldRecordError(handoff), false);
+  assert.equal(
+    routeDeveloperOutcome(handoff, { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3 }).next,
+    "spawn_reviewer"
+  );
+  const success = classifyAttemptFailure({ outcomeKind: "clean_handoff", runtime: "codex_local", exitCode: 0, logPath: codexSandboxReplayLog() });
+  assert.ok(!success.some((c) => c.code === "sandbox_blocker"));
 });

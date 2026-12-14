@@ -11,6 +11,9 @@ export const FailureCauseCode = z.enum([
   "authentication_configuration",
   "provider_capacity_rate_limit",
   "agent_cli_crash",
+  // NOT-917: the CLI exited cleanly but its sandbox denied the network/Git writes the
+  // task needed (and elevation was rejected) — an environment blocker, not a crash.
+  "sandbox_blocker",
   "tool_test_timeout",
   "muse_no_progress",
   "coordinator_crash",
@@ -71,6 +74,7 @@ export const FAILURE_CAUSE_DEFAULT_DOMAIN: Record<FailureCauseCode, FailureCause
   authentication_configuration: "infrastructure",
   provider_capacity_rate_limit: "infrastructure",
   agent_cli_crash: "infrastructure",
+  sandbox_blocker: "infrastructure",
   tool_test_timeout: "task",
   muse_no_progress: "infrastructure",
   coordinator_crash: "infrastructure",

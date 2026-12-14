@@ -221,6 +221,8 @@ function emptyCoverage(total = 0): CoverageSum {
 // --- Failure classification (contract §7; ambiguous evidence stays unknown) ---
 
 const CLASSIFIERS: Array<{ re: RegExp; code: ExecutionFailureCode; domain: ExecutionFailureDomain }> = [
+  // NOT-917: first — the recorded sandbox reason quotes the denied `git fetch` / host lookup.
+  { re: /developer sandbox blocked the run/i, code: "sandbox_blocker", domain: "infrastructure" },
   { re: /\bauth(?:entication|ori[sz]ation)?\b|unauthori[sz]ed|forbidden|not logged in|api key|keychain|credential|invalid_token|401\b|403\b/i, code: "authentication_configuration", domain: "infrastructure" },
   { re: /agent deck|deck unavailable|deck connection/i, code: "agent_deck_unavailable", domain: "infrastructure" },
   { re: /rate.?limit|429\b|capacity|overloaded|quota|usage cap|too many requests/i, code: "provider_capacity_rate_limit", domain: "infrastructure" },
