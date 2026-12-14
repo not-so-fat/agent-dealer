@@ -1728,3 +1728,214 @@ test("NOT-356: readRemoteTip honours timeoutMs and returns null for a stalled re
   assert.equal(tip, null);
   assert.ok(Date.now() - started < 10_000, "the stalled ls-remote was not cut off by the timeout");
 });
+
+// ---------------------------------------------------------------- NOT-917: stale retry refresh
+
+/**
+ * The NOT-914 incident shape: a blob-less partial clone (Dealer's managed clone) whose
+ * linked developer worktree holds an unmodified retry branch, pushed to origin, five
+ * commits behind origin/main — one of them the prerequisite the developer must read.
+ */
+async function makeStalePartialClone(tag: string) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `dealer-wt917-${tag}-`)));
+  const seed = path.join(root, "seed");
+  const origin = path.join(root, "origin.git");
+  const clone = path.join(root, "clone");
+  const branch = `issue-917-${tag}`;
+  fs.mkdirSync(seed);
+  git(seed, "init", "-q", "-b", "main");
+  git(seed, "config", "user.email", "test@example.com");
+  git(seed, "config", "user.name", "Test");
+  commitFileAs(seed, "README.md", "hello\n", "init");
+  execFileSync("git", ["clone", "-q", "--bare", seed, origin]);
+  git(origin, "config", "uploadpack.allowFilter", "true");
+  git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+  // file:// — a plain local path would ignore --filter and copy every object.
+  execFileSync("git", ["clone", "-q", "--filter=blob:none", `file://${origin}`, clone]);
+  git(clone, "config", "user.email", "test@example.com");
+  git(clone, "config", "user.name", "Test");
+  git(clone, "branch", branch, "origin/main");
+  git(clone, "push", "-q", "origin", branch);
+  const staleSha = git(clone, "rev-parse", branch);
+  const leftover = await createRoleWorktree({ repo: clone, role: "developer", sessionId: `s-917-${tag}-left`, ref: branch });
+  // Five base commits land upstream; the prerequisite is the second.
+  git(seed, "pull", "-q", `file://${origin}`, "main");
+  for (let i = 1; i <= 5; i++) {
+    if (i === 2) commitFileAs(seed, "prereq.ts", "export const PREREQ = 'merged prerequisite';\n", "prerequisite (PR #185)");
+    else commitFileAs(seed, `base-${i}.txt`, `base ${i}\n`, `base ${i}`);
+  }
+  git(seed, "push", "-q", origin, "main");
+  const baseTip = git(seed, "rev-parse", "HEAD");
+  return { root, origin, clone, branch, staleSha, baseTip, leftover: leftover.path };
+}
+
+/** Developer-side network denial: origin vanishes, so any lazy fetch would fail. */
+function denyNetwork(fx: { origin: string }): () => void {
+  const hidden = `${fx.origin}.denied`;
+  fs.renameSync(fx.origin, hidden);
+  return () => fs.renameSync(hidden, fx.origin);
+}
+
+/** Developer-side shared-Git write denial: the clone's `.git` becomes read-only. */
+function denySharedGitWrites(fx: { clone: string }): () => void {
+  const gitDir = path.join(fx.clone, ".git");
+  execFileSync("chmod", ["-R", "a-w", gitDir]);
+  return () => execFileSync("chmod", ["-R", "u+w", gitDir]);
+}
+
+function missingInTree(repo: string, rev: string): string[] {
+  return git(repo, "rev-list", "--objects", "--no-walk", "--missing=print", rev)
+    .split("\n")
+    .filter((l) => l.startsWith("?"));
+}
+
+function resolve917(fx: { clone: string; branch: string }, sessionId: string) {
+  return resolveDeveloperWorktree({
+    repo: fx.clone,
+    sessionId,
+    branchName: fx.branch,
+    baseBranch: "main",
+    reuseBranch: true,
+    worktreePath: path.join(worktreesRoot(fx.clone), `${sessionId}-developer`),
+    ownerLiveness: () => ({ state: "dead" }),
+  });
+}
+
+/** Throw from inside the adapter's git runner for the first command `matches` accepts. */
+function failGitWhen(matches: (args: readonly string[]) => boolean, message: string): () => void {
+  const { observeGitCommands } = adapter;
+  return observeGitCommands((args) => {
+    if (matches(args)) throw Object.assign(new Error(message), { stderr: message });
+  });
+}
+
+const adapter = await import("./git-worktree.js");
+
+test("NOT-917: a clean linked partial clone five commits behind is fast-forwarded and materialized; the sandboxed developer reads the prerequisite and diffs", async () => {
+  const fx = await makeStalePartialClone("main");
+  const restores: Array<() => void> = [];
+  try {
+    assert.equal(fs.existsSync(path.join(fx.leftover, "prereq.ts")), false, "fixture: the retry checkout starts stale");
+    const resolved = await resolve917(fx, "s-917-main");
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.path, fx.leftover);
+    assert.deepEqual(resolved.baseRefresh && { from: resolved.baseRefresh.fromSha, to: resolved.baseRefresh.toSha }, {
+      from: fx.staleSha,
+      to: fx.baseTip,
+    });
+    assert.equal(git(fx.leftover, "rev-parse", "HEAD"), fx.baseTip, "fast-forwarded to the fetched origin/main");
+    assert.equal(git(fx.leftover, "symbolic-ref", "HEAD"), `refs/heads/${fx.branch}`, "still on the issue branch");
+    assert.deepEqual(missingInTree(fx.clone, "HEAD"), [], "every blob the checkout needs is local before launch");
+
+    // Developer launch conditions: no network, no writes to the shared .git.
+    restores.push(denyNetwork(fx), denySharedGitWrites(fx));
+    const devGit = (...args: string[]) =>
+      execFileSync("git", ["--no-optional-locks", ...args], {
+        cwd: fx.leftover,
+        encoding: "utf8",
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      });
+    assert.match(fs.readFileSync(path.join(fx.leftover, "prereq.ts"), "utf8"), /merged prerequisite/);
+    assert.match(devGit("show", "HEAD:prereq.ts"), /merged prerequisite/);
+    fs.writeFileSync(path.join(fx.leftover, "prereq.ts"), "export const PREREQ = 'merged prerequisite, extended';\n");
+    const diff = devGit("diff");
+    assert.match(diff, /^\+export const PREREQ = 'merged prerequisite, extended';$/m, "the developer produces a diff without elevation");
+  } finally {
+    for (const restore of restores.reverse()) restore();
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("NOT-917: a fresh checkout of the stale retry branch (no leftover) starts on the base with every blob present", async () => {
+  const fx = await makeStalePartialClone("created");
+  try {
+    fs.rmSync(fx.leftover, { recursive: true, force: true });
+    await withRepoLock(fx.clone, async () => execFileSync("git", ["worktree", "prune"], { cwd: fx.clone }));
+    const resolved = await resolve917(fx, "s-917-created");
+    assert.equal(resolved.kind, "created");
+    if (resolved.kind !== "created") return;
+    assert.equal(resolved.baseRefresh?.toSha, fx.baseTip);
+    assert.equal(git(resolved.path, "rev-parse", "HEAD"), fx.baseTip);
+    assert.equal(git(fx.clone, "rev-parse", fx.branch), fx.baseTip);
+    assert.deepEqual(missingInTree(fx.clone, "HEAD"), []);
+    assert.ok(fs.existsSync(path.join(resolved.path, "prereq.ts")));
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("NOT-917: dirty files, untracked files and divergent commits are preserved; an already-current checkout is left alone", async () => {
+  // Dirty + untracked leftover with no proven-dead owner: refused before any fetch.
+  const dirty = await makeStalePartialClone("dirty");
+  try {
+    fs.writeFileSync(path.join(dirty.leftover, "README.md"), "edited\n");
+    fs.writeFileSync(path.join(dirty.leftover, "scratch.txt"), "untracked\n");
+    const resolved = await resolve917(dirty, "s-917-dirty");
+    assert.equal(resolved.kind, "conflict");
+    assert.equal(git(dirty.leftover, "rev-parse", "HEAD"), dirty.staleSha);
+    assert.equal(fs.readFileSync(path.join(dirty.leftover, "README.md"), "utf8"), "edited\n");
+    assert.equal(fs.readFileSync(path.join(dirty.leftover, "scratch.txt"), "utf8"), "untracked\n");
+  } finally {
+    fs.rmSync(dirty.root, { recursive: true, force: true });
+  }
+
+  // Divergent: the retry branch carries its own commit — never fast-forwarded or reset.
+  const divergent = await makeStalePartialClone("divergent");
+  try {
+    const own = commitFileAs(divergent.leftover, "own-work.txt", "mine\n", "own work");
+    const resolved = await resolve917(divergent, "s-917-divergent");
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.baseRefresh, undefined);
+    assert.equal(git(divergent.leftover, "rev-parse", "HEAD"), own);
+  } finally {
+    fs.rmSync(divergent.root, { recursive: true, force: true });
+  }
+
+  // Already current: no fast-forward, no materialization, nothing touched.
+  const current = await makeStalePartialClone("current");
+  const seen: string[] = [];
+  const stop = adapter.observeGitCommands((args) => seen.push(args.join(" ")));
+  try {
+    git(current.leftover, "pull", "-q", "--ff-only", "origin", "main");
+    git(current.leftover, "push", "-q", "origin", current.branch);
+    seen.length = 0;
+    const resolved = await resolve917(current, "s-917-current");
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.baseRefresh, undefined);
+    assert.equal(git(current.leftover, "rev-parse", "HEAD"), current.baseTip);
+    assert.ok(!seen.some((c) => c.startsWith("merge ") || c.startsWith("update-ref")), `no fast-forward expected: ${seen.join(" | ")}`);
+    assert.ok(!seen.some((c) => c.includes("--filter=blob:none")), "no materialization fetch expected");
+  } finally {
+    stop();
+    fs.rmSync(current.root, { recursive: true, force: true });
+  }
+});
+
+test("NOT-917: a failed base fetch, materialization or fast-forward stops before launch with a specific reason and leaves the checkout as found", async () => {
+  const cases: Array<{ tag: string; matches: (a: readonly string[]) => boolean; reason: RegExp }> = [
+    { tag: "fetch", matches: (a) => a.join(" ") === "fetch origin main", reason: /refreshing retry branch .*\(fetch_base\): git fetch origin main failed/ },
+    { tag: "materialize", matches: (a) => a.includes("--filter=blob:none"), reason: /\(materialize\): fetching \d+ missing object\(s\)/ },
+    { tag: "ff", matches: (a) => a[0] === "merge" && a.includes("--ff-only"), reason: /\(fast-forward to main\)/ },
+  ];
+  for (const c of cases) {
+    const fx = await makeStalePartialClone(`fail-${c.tag}`);
+    const stop = failGitWhen(c.matches, `injected ${c.tag} failure`);
+    try {
+      const resolved = await resolve917(fx, `s-917-fail-${c.tag}`);
+      assert.equal(resolved.kind, "base_unavailable", c.tag);
+      if (resolved.kind === "base_unavailable") {
+        assert.match(resolved.reason, c.reason, c.tag);
+        assert.match(resolved.reason, new RegExp(`injected ${c.tag} failure`), c.tag);
+      }
+      assert.equal(git(fx.leftover, "rev-parse", "HEAD"), fx.staleSha, `${c.tag}: checkout untouched`);
+      assert.equal(git(fx.clone, "rev-parse", fx.branch), fx.staleSha, `${c.tag}: branch untouched`);
+      assert.equal(git(fx.leftover, "status", "--porcelain"), "", `${c.tag}: still clean`);
+    } finally {
+      stop();
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
