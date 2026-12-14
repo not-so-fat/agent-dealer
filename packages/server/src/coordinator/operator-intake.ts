@@ -8,7 +8,7 @@
 // Children are created as drafts outside the admission queue — a follow-up never
 // blocks or holds the parent.
 import type { Issue, OperatorFollowUpProposal } from "@agent-dealer/shared";
-import { createIssue } from "../repository/issues.js";
+import { createIssue, getIssue } from "../repository/issues.js";
 import { linearGraphqlRequest } from "../adapters/linear-graphql.js";
 
 export interface OperatorIntakeRequest {
@@ -19,6 +19,12 @@ export interface OperatorIntakeRequest {
   /** Plain evidence for the child: the finding title/rationale and the operator's disposition rationale. */
   evidence: string;
   kind: "follow_up" | "replacement";
+  /**
+   * Persisted before this call and identical on every replay (reserveOperatorFollowUpKey).
+   * An intake MUST be idempotent per key: the Dealer child is created with this id and the
+   * Linear sub-issue with it as its Linear id, so a replay returns the child it already made.
+   */
+  idempotencyKey: string;
 }
 
 export interface OperatorIntake {
@@ -47,11 +53,13 @@ function childAcceptanceCriteria(req: OperatorIntakeRequest): string {
   return ac || `- [ ] ${req.proposal.title}`;
 }
 
-/** Dealer-native child (draft — never enqueued). */
+/** Dealer-native child (draft — never enqueued). Idempotent: its id is the request's key. */
 function createDealerChild(
   req: OperatorIntakeRequest,
   linear?: { id: string; identifier: string; url: string }
 ): Issue {
+  const existing = getIssue(req.idempotencyKey);
+  if (existing) return existing;
   const p = req.parent;
   if (!p.developerAgentId || !p.reviewerAgentId) {
     throw new Error("parent issue has no developer/reviewer agent to inherit");
@@ -69,10 +77,32 @@ function createDealerChild(
     autoMerge: p.autoMerge,
     source: linear ? "linear" : "agent",
     ...(linear ? { externalId: linear.id, externalLabel: linear.identifier, externalUrl: linear.url } : {}),
-  });
+  }, { id: req.idempotencyKey });
 }
 
-async function createLinearChild(req: OperatorIntakeRequest): Promise<{ id: string; identifier: string; url: string }> {
+type LinearChild = { id: string; identifier: string; url: string };
+
+/** The Linear issue created by an earlier attempt with this key (null when none exists yet). */
+async function findLinearChild(id: string): Promise<LinearChild | null> {
+  try {
+    const data = (await linearGraphqlRequest({
+      operation: "operatorFollowUpLookup",
+      query: `query Existing($id: String!) { issue(id: $id) { id identifier url } }`,
+      variables: { id },
+      timeoutMs: 15_000,
+    })) as { issue?: LinearChild | null };
+    return data?.issue ?? null;
+  } catch (err) {
+    // Linear answers an unknown id with an "Entity not found" error — that is "none yet".
+    if (/not found/i.test(String(err))) return null;
+    throw err;
+  }
+}
+
+async function createLinearChild(req: OperatorIntakeRequest): Promise<LinearChild> {
+  // Replay after a crash between issueCreate and the Dealer child: reuse, never re-create.
+  const prior = await findLinearChild(req.idempotencyKey);
+  if (prior) return prior;
   const parentRef = req.parent.externalId!;
   const parentData = (await linearGraphqlRequest({
     operation: "operatorFollowUpParent",
@@ -89,6 +119,8 @@ async function createLinearChild(req: OperatorIntakeRequest): Promise<{ id: stri
     }`,
     variables: {
       input: {
+        // Client-chosen id = the persisted idempotency key (Linear accepts a UUID v4 here).
+        id: req.idempotencyKey,
         teamId: parent.team.id,
         parentId: parent.id,
         title: req.proposal.title,
@@ -104,6 +136,8 @@ async function createLinearChild(req: OperatorIntakeRequest): Promise<{ id: stri
 
 export const realOperatorIntake: OperatorIntake = {
   async file(req) {
+    const existing = getIssue(req.idempotencyKey);
+    if (existing) return { issueId: existing.id };
     if (req.parent.source === "linear" && req.parent.externalId) {
       const linear = await createLinearChild(req);
       return { issueId: createDealerChild(req, linear).id };

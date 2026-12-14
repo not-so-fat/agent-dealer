@@ -172,6 +172,8 @@ import {
   OPERATOR_FILING_INTENT,
   OPERATOR_ROUND_PAYLOAD_KEY,
   parseOperatorHoldEvidence,
+  redactOperatorReport,
+  redactSensitive,
 } from "./operator-round.js";
 import { getWorkflow } from "./workflows/registry.js";
 import { DEV_REVIEWER_V1_VERSION } from "./workflows/dev-reviewer-v1.js";
@@ -1776,11 +1778,17 @@ function applyOperatorHandoff(
     },
   });
   // A publish-only retry carries no transcript — it reuses the report the session persisted.
-  const envelope =
+  const rawEnvelope =
     outcome.operatorReport ??
     (round?.report
       ? { report: round.report }
       : { report: null, error: "the operator session ended without an operator-round report" });
+  // Redacted before anything is emitted or persisted — the timeline event, the stored
+  // round and the issue API only ever see the redacted report.
+  const envelope = {
+    ...rawEnvelope,
+    report: rawEnvelope.report ? redactOperatorReport(rawEnvelope.report) : null,
+  };
   const verifiedHeadSha = outcome.kind === "clean_handoff" ? outcome.headSha : null;
   if (envelope.report) {
     ev.emit("operator_round.reported", {
@@ -1836,6 +1844,7 @@ function applyOperatorHandoff(
     reportError: envelope.error,
     findings: round?.findings ?? [],
     verifiedHeadSha: outcome.headSha,
+    startHeadSha: round?.startHeadSha ?? null,
   });
   if (decision.kind === "hold" || !round) {
     const reason = decision.kind === "hold" ? decision.reason : "Operator round held: the round record is missing.";
@@ -3157,6 +3166,27 @@ export async function resolveHumanActionAndAdvanceAsync(
   // core below only consumes the pre-read state. Only close choices on issues with a
   // PR number pay for the call; anything unreadable resolves to "unknown" (or
   // undefined when there is nothing to check), both of which keep today's `closed`.
+  // NOT-961: closing an operator spec/secret exception closes the frozen issue unchanged
+  // AND proposes the corrected replacement as a linked issue. The replacement is filed
+  // first (idempotent per parent): if intake fails, the action stays open and the close
+  // reports the failure, so the proposal is never silently lost; a retried close reuses it.
+  if (choice === "close") {
+    const pendingClose = getHumanAction(actionId);
+    if (pendingClose?.status === "open" && parseOperatorHoldEvidence(pendingClose.evidenceJson)?.exception) {
+      try {
+        await fileOperatorReplacement(actionId);
+      } catch (err) {
+        console.error("[coordinator] operator replacement proposal", actionId, err);
+        return {
+          ok: false,
+          code: 502,
+          error: `Could not propose the corrected replacement issue, so the issue was not closed: ${redactSensitive(
+            String(err)
+          ).slice(0, 300)}. Retry the close.`,
+        };
+      }
+    }
+  }
   const externalMergePreRead = await preReadExternalMergeState(actionId, choice);
   const result = resolveHumanActionAndAdvance(actionId, resolvedBy, choice, {
     resumeLiveHeadSha,
@@ -3164,18 +3194,6 @@ export async function resolveHumanActionAndAdvanceAsync(
     externalMergePrNumber: externalMergePreRead?.prNumber,
     note: opts?.note,
   });
-  // NOT-961: closing an operator spec/secret exception closes the frozen issue unchanged
-  // and proposes the corrected replacement as a linked draft issue.
-  if (result.ok && choice === "close") {
-    const closed = getHumanAction(actionId);
-    if (closed && parseOperatorHoldEvidence(closed.evidenceJson)?.exception) {
-      try {
-        await fileOperatorReplacement(actionId);
-      } catch (err) {
-        console.error("[coordinator] operator replacement proposal", actionId, err);
-      }
-    }
-  }
   if (!result.ok || !result.pendingMerge) {
     // NOT-362: the sync core may have landed a terminal merge without going
     // through finalize (external-merge close-as-done) — confirm the Linear

@@ -66,6 +66,7 @@ function cleanTables() {
     DELETE FROM workflow_instances;
     DELETE FROM authority_attempts;
     DELETE FROM operator_follow_ups;
+    DELETE FROM operator_follow_up_intents;
     DELETE FROM operator_rounds;
     DELETE FROM issues;
   `);

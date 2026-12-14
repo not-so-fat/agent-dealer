@@ -440,6 +440,7 @@ export function deleteDealerIssue(issueId: string): DeleteIssueResult {
       // NOT-961: the operator round and both directions of follow-up lineage.
       db.prepare(`DELETE FROM operator_rounds WHERE issue_id = ?`).run(issueId);
       db.prepare(`DELETE FROM operator_follow_ups WHERE parent_issue_id = ? OR child_issue_id = ?`).run(issueId, issueId);
+      db.prepare(`DELETE FROM operator_follow_up_intents WHERE parent_issue_id = ?`).run(issueId);
       db.prepare(`DELETE FROM issues WHERE id = ?`).run(issueId);
       return { paths, queued };
     });

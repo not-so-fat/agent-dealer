@@ -106,7 +106,12 @@ export function normalizeStoredIssueRepo(repoRaw: string): string {
   return parseGitHubRepoInput(trimmed).identity;
 }
 
-export function createIssue(raw: CreateIssueRaw): Issue {
+/**
+ * `opts.id` (internal only — never from the API) lets an idempotent caller pin the new
+ * issue's UUID to a key it persisted beforehand, so a replay after a crash finds the
+ * issue it already created instead of creating another (NOT-961 operator follow-ups).
+ */
+export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue {
   const { repo: repoRaw, ...rest } = raw;
   const input = CreateIssueInput.omit({ repo: true }).parse(rest);
   const repo = normalizeStoredIssueRepo(repoRaw);
@@ -118,7 +123,7 @@ export function createIssue(raw: CreateIssueRaw): Issue {
   const resolved = resolveIssueContractFields(input.description, input.acceptanceCriteria);
   const db = getDb();
   const now = new Date().toISOString();
-  const id = uuid();
+  const id = opts?.id ?? uuid();
   const row: IssueRow = {
     id,
     source: input.source,

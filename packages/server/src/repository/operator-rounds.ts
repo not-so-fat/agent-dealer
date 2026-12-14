@@ -10,6 +10,7 @@ import {
 import type { ReviewerFinding } from "../coordinator/reviewer-result.js";
 import { v4 as uuid } from "uuid";
 import { getDb } from "../db/index.js";
+import { redactOperatorReport } from "../coordinator/operator-redact.js";
 
 export type OperatorRoundTrigger = "changes_requested" | "bare_escalation";
 
@@ -57,7 +58,7 @@ function parseReport(json: string | null): OperatorRoundReport | null {
   if (!json) return null;
   try {
     const parsed = OperatorRoundReport.safeParse(JSON.parse(json));
-    return parsed.success ? parsed.data : null;
+    return parsed.success ? redactOperatorReport(parsed.data) : null;
   } catch {
     return null;
   }
@@ -156,7 +157,8 @@ export function updateOperatorRound(
   }
   if ("report" in patch) {
     sets.push("report_json = ?");
-    params.push(patch.report ? JSON.stringify(patch.report) : null);
+    // Redacted on every write — a raw session report never reaches the DB, API or UI.
+    params.push(patch.report ? JSON.stringify(redactOperatorReport(patch.report)) : null);
   }
   if ("holdReason" in patch) {
     sets.push("hold_reason = ?");
@@ -201,6 +203,24 @@ export function linkOperatorFollowUp(parentIssueId: string, findingKey: string, 
     )
     .run(parentIssueId, findingKey, childIssueId, new Date().toISOString());
   return getOperatorFollowUp(parentIssueId, findingKey) ?? childIssueId;
+}
+
+/**
+ * The stable idempotency key for filing (parent, finding). Persisted BEFORE any child is
+ * created and returned unchanged on every replay: the Dealer child is created with this
+ * UUID as its id (and the Linear sub-issue with it as its Linear id), so a crash or DB
+ * failure between creating a child and linking it never yields a second child.
+ */
+export function reserveOperatorFollowUpKey(parentIssueId: string, findingKey: string): string {
+  const db = getDb();
+  db.prepare(
+    `INSERT OR IGNORE INTO operator_follow_up_intents (parent_issue_id, finding_key, idempotency_key, created_at)
+     VALUES (?, ?, ?, ?)`
+  ).run(parentIssueId, findingKey, uuid(), new Date().toISOString());
+  const row = db
+    .prepare(`SELECT idempotency_key FROM operator_follow_up_intents WHERE parent_issue_id = ? AND finding_key = ?`)
+    .get(parentIssueId, findingKey) as { idempotency_key: string };
+  return row.idempotency_key;
 }
 
 /** `operatorParentId` for each of `childIssueIds` that an operator round filed. */

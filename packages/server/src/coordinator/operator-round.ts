@@ -29,11 +29,15 @@ import {
   linkOperatorFollowUp,
   listOperatorFollowUps,
   OPERATOR_REPLACEMENT_KEY,
+  reserveOperatorFollowUpKey,
   updateOperatorRound,
   type OperatorCarriedFinding,
   type OperatorRound,
 } from "../repository/operator-rounds.js";
 import { operatorIntake } from "./operator-intake.js";
+import { redactOperatorReport, redactProposal, redactSensitive } from "./operator-redact.js";
+
+export { redactOperatorReport, redactSensitive };
 import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval } from "./auto-merge.js";
 
 /** Work-item payload marker for the operator developer item (and its infra retries). */
@@ -76,21 +80,6 @@ export function extractOperatorReport(transcript: string): { report: OperatorRou
   return { report: parsed.data };
 }
 
-/**
- * Never surface secret-looking values in a question, reason or follow-up. The prompt
- * forbids including them; this is defense in depth for the persisted/visible text.
- */
-export function redactSensitive(text: string): string {
-  return text
-    .replace(/\b(?:gh[pousr]|github_pat|sk|sk-ant|lin_api|xox[abprs]|AKIA)[-_A-Za-z0-9]{8,}\b/g, "[REDACTED]")
-    .replace(
-      /\b((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|database_url)\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi,
-      "$1[REDACTED]"
-    )
-    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}\b/g, (m) => (/^[0-9a-f]{40}$/i.test(m) ? m : "[REDACTED]"))
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi, (m) => m.replace(/:[^:@/]+@$/, ":[REDACTED]@"));
-}
-
 const EXCEPTION_LABEL: Record<OperatorException["kind"], string> = {
   wrong_spec: "the frozen spec is wrong",
   contradictory_spec: "the frozen criteria contradict each other",
@@ -120,26 +109,27 @@ export function evaluateOperatorHandoff(input: {
   reportError?: string;
   findings: OperatorCarriedFinding[];
   verifiedHeadSha: string;
+  /** The PR head the round started from (the last review's head). */
+  startHeadSha: string | null;
 }): OperatorDecision {
-  const { report } = input;
-  if (!report) {
-    const reason = `Operator round held: ${input.reportError ?? "no operator-round report"}.`;
+  const report = input.report ? redactOperatorReport(input.report) : null;
+  const hold = (detail: string): OperatorDecision => {
+    const reason = `Operator round held: ${detail}.`;
     return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
-  }
+  };
+  if (!report) return hold(input.reportError ?? "no operator-round report");
   if (report.exception) {
-    const ex: OperatorException = {
-      ...report.exception,
-      question: redactSensitive(report.exception.question),
-      ...(report.exception.replacement
-        ? {
-            replacement: {
-              title: redactSensitive(report.exception.replacement.title),
-              description: redactSensitive(report.exception.replacement.description),
-              acceptanceCriteria: redactSensitive(report.exception.replacement.acceptanceCriteria),
-            },
-          }
-        : {}),
-    };
+    const ex = report.exception;
+    // Stop-before-edits is verified by the coordinator, not taken on the session's word:
+    // an exception is only honored (and closure offered) when the published head is the
+    // head the round started from. An exception on a moved head is an ordinary hold.
+    if (!input.startHeadSha || !shaMatches(input.verifiedHeadSha, input.startHeadSha)) {
+      return hold(
+        `the operator reported that ${EXCEPTION_LABEL[ex.kind]}, but the branch moved from ` +
+          `${input.startHeadSha ? input.startHeadSha.slice(0, 12) : "(unknown start head)"} to ` +
+          `${input.verifiedHeadSha.slice(0, 12)} — it did not stop before editing`
+      );
+    }
     return {
       kind: "hold",
       reason: `Operator round stopped before any edit: ${EXCEPTION_LABEL[ex.kind]}.`,
@@ -147,13 +137,34 @@ export function evaluateOperatorHandoff(input: {
       exception: ex,
     };
   }
-  const byFingerprint = new Map(report.findings.map((f) => [f.fingerprint, f]));
-  const missing = input.findings.filter((f) => !byFingerprint.has(f.fingerprint));
+  // The report must classify exactly the carried findings: once each, nothing invented.
+  const carriedKeys = new Set(input.findings.map((f) => f.fingerprint));
+  const seen = new Set<string>();
+  const duplicated = new Set<string>();
+  for (const f of report.findings) {
+    if (seen.has(f.fingerprint)) duplicated.add(f.fingerprint);
+    seen.add(f.fingerprint);
+  }
+  if (duplicated.size > 0) {
+    return hold(`finding(s) classified more than once (${[...duplicated].join(", ")})`);
+  }
+  const invented = report.findings.filter((f) => !carriedKeys.has(f.fingerprint));
+  if (invented.length > 0) {
+    return hold(
+      `the report classifies finding(s) the last review did not raise (${invented.map((f) => f.fingerprint).join(", ")})`
+    );
+  }
+  const missing = input.findings.filter((f) => !seen.has(f.fingerprint));
   if (missing.length > 0) {
-    const reason = `Operator round held: ${missing.length} finding(s) have no disposition (${missing
-      .map((f) => f.fingerprint)
-      .join(", ")}).`;
-    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+    return hold(`${missing.length} finding(s) have no disposition (${missing.map((f) => f.fingerprint).join(", ")})`);
+  }
+  // Only reproducible blocking defects may be fixed — a "fixed" non-blocker is out-of-scope work.
+  const outOfScope = report.findings.filter((f) => f.disposition === "fixed" && f.blocking !== true);
+  if (outOfScope.length > 0) {
+    return hold(
+      `non-blocking finding(s) were changed instead of filed (${outOfScope.map((f) => f.fingerprint).join(", ")}); ` +
+        "only reproducible blocking defects may be fixed in this round"
+    );
   }
   const unresolved = report.findings.filter((f) => f.blocking === true && f.disposition !== "fixed");
   if (unresolved.length > 0) {
@@ -328,6 +339,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
     report: round.report,
     findings: round.findings,
     verifiedHeadSha: round.validatedHeadSha ?? "",
+    startHeadSha: round.startHeadSha,
   });
   if (decision.kind !== "proceed") {
     // A stored report that no longer evaluates cleanly (should not happen) still holds safely.
@@ -353,9 +365,13 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
       acceptanceCriteria: `- [ ] ${f.finding?.title ?? f.fingerprint} is resolved as described in the evidence.`,
     };
     try {
+      // The key is durable before any child exists; a replay after a crash between
+      // creating the child and linking it below lands on that same child.
+      const idempotencyKey = reserveOperatorFollowUpKey(issueId, f.fingerprint);
       const child = await intake.file({
         parent,
         findingKey: f.fingerprint,
+        idempotencyKey,
         proposal: {
           title: redactSensitive(proposal.title),
           description: redactSensitive(proposal.description),
@@ -364,7 +380,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         evidence: followUpEvidence(f),
         kind: "follow_up",
       });
-      // Persisted immediately — before anything else can fail — so a replay reuses it.
+      // Linked immediately; even if this never runs, the replay reuses the keyed child.
       linkOperatorFollowUp(issueId, f.fingerprint, child.issueId);
     } catch (err) {
       failure = `could not file the follow-up for ${f.fingerprint}: ${redactSensitive(String(err)).slice(0, 300)}`;
@@ -473,8 +489,9 @@ export async function recoverStrandedOperatorRounds(): Promise<{ finalized: stri
 }
 
 /**
- * Spec-exception resolution: the frozen issue was closed unchanged; propose the
- * corrected replacement as a linked draft issue. Idempotent (one per parent).
+ * Spec-exception resolution: propose the corrected replacement as a linked draft issue.
+ * Runs BEFORE the close resolves (commands.ts) so a failed proposal keeps the action
+ * open instead of closing without one. Idempotent (one per parent, keyed before filing).
  */
 export async function fileOperatorReplacement(actionId: string): Promise<string | null> {
   const action = getHumanAction(actionId);
@@ -490,15 +507,17 @@ export async function fileOperatorReplacement(actionId: string): Promise<string 
     description: `Open question from the operator round: ${hold.exception.question}`,
     acceptanceCriteria: "",
   };
+  const idempotencyKey = reserveOperatorFollowUpKey(action.issueId, OPERATOR_REPLACEMENT_KEY);
   const child = await operatorIntake().file({
     parent,
     findingKey: OPERATOR_REPLACEMENT_KEY,
-    proposal: {
+    idempotencyKey,
+    proposal: redactProposal({
       title: proposal.title,
       description: proposal.description,
       acceptanceCriteria: proposal.acceptanceCriteria || `- [ ] ${hold.exception.question}`,
-    },
-    evidence: `${hold.reason} Question: ${hold.exception.question}`,
+    }),
+    evidence: redactSensitive(`${hold.reason} Question: ${hold.exception.question}`),
     kind: "replacement",
   });
   return linkOperatorFollowUp(action.issueId, OPERATOR_REPLACEMENT_KEY, child.issueId);

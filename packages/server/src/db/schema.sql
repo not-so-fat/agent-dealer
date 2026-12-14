@@ -644,3 +644,15 @@ CREATE TABLE IF NOT EXISTS operator_follow_ups (
   PRIMARY KEY (parent_issue_id, finding_key)
 );
 CREATE INDEX IF NOT EXISTS idx_operator_follow_ups_child ON operator_follow_ups(child_issue_id);
+
+-- NOT-961: the idempotency key for each (parent, finding) filing, persisted BEFORE any
+-- child is created. The Dealer child takes this UUID as its id and the Linear sub-issue
+-- is created with it as its id, so a crash between creating a child and linking it in
+-- operator_follow_ups replays onto the same child instead of creating a duplicate.
+CREATE TABLE IF NOT EXISTS operator_follow_up_intents (
+  parent_issue_id TEXT NOT NULL,
+  finding_key TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (parent_issue_id, finding_key)
+);

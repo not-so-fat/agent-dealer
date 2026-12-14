@@ -1076,3 +1076,209 @@ test("NOT-961: follow-up intake that keeps failing holds once after bounded retr
   assert.equal(operatorRoundSummary(issueId)!.outcome, "needs_human");
   assert.match(operatorRoundSummary(issueId)!.holdReason ?? "", /could not file the follow-up for polish/);
 });
+
+test("NOT-961: a crash after a child is created but before it is linked replays onto the same child — no duplicate", async () => {
+  const h = installOperatorHarness();
+  const findings = [
+    { fingerprint: "a-copy", severity: "non_blocking", title: "Copy tweak", rationale: "wording" },
+    { fingerprint: "b-docs", severity: "non_blocking", title: "Docs gap", rationale: "missing doc" },
+  ];
+  const keys = new Map<string, string[]>();
+  let crashed = false;
+  setOperatorIntakeForTests({
+    async file(req) {
+      h.intakeCalls.push(req.findingKey);
+      keys.set(req.findingKey, [...(keys.get(req.findingKey) ?? []), req.idempotencyKey]);
+      const child = createOperatorDealerChild(req);
+      // The child exists (Linear + Dealer) but the process dies before the link is persisted.
+      if (req.findingKey === "b-docs" && !crashed) {
+        crashed = true;
+        throw new Error("coordinator crashed after creating the child");
+      }
+      return { issueId: child.id };
+    },
+  });
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () =>
+    opHandoff("head1", {
+      findings: findings.map((f) => ({
+        fingerprint: f.fingerprint,
+        disposition: "follow_up",
+        blocking: false,
+        rationale: `${f.title} is polish`,
+        followUp: { title: f.title, description: f.rationale, acceptanceCriteria: `- [ ] ${f.title} done` },
+      })),
+      validation: { commands: [{ command: "npm test -- x", result: "pass" }], passed: true },
+      finalSha: "head1",
+      exception: null,
+    })
+  );
+  registerEffectHandler("reviewer", async () => exhaustedVerdict("changes_requested", findings));
+  startWorkflow(issueId);
+  await pump();
+  await recoverStrandedOperatorRounds();
+
+  assert.deepEqual(h.intakeCalls, ["a-copy", "b-docs", "b-docs"]);
+  const bKeys = keys.get("b-docs")!;
+  assert.equal(bKeys[0], bKeys[1], "the replay carries the idempotency key persisted before the first attempt");
+  const summary = operatorRoundSummary(issueId)!;
+  assert.equal(summary.outcome, "merged");
+  assert.equal(summary.followUpIds.length, 2);
+  assert.ok(summary.followUpIds.includes(bKeys[0]!), "the child created before the crash is the one linked");
+  const titles = (getDb().prepare("SELECT title FROM issues WHERE title IN ('Copy tweak', 'Docs gap')").all() as Array<{
+    title: string;
+  }>).map((r) => r.title);
+  assert.deepEqual(titles.sort(), ["Copy tweak", "Docs gap"], "exactly one child per finding");
+  assert.equal(h.merges.length, 1);
+});
+
+test("NOT-961: secrets in an operator report never reach the timeline, the persisted round or the API", async () => {
+  const h = installOperatorHarness();
+  const token = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () =>
+    opHandoff("head2", {
+      ...mixedReport("head2"),
+      findings: [
+        { fingerprint: "regression", disposition: "fixed", blocking: true, rationale: `Fixed; used token=${token}` },
+        {
+          fingerprint: "polish",
+          disposition: "follow_up",
+          blocking: false,
+          rationale: `Naming only (${token})`,
+          followUp: { title: "Rename helper", description: `key ${token}`, acceptanceCriteria: "- [ ] renamed" },
+        },
+      ],
+      validation: {
+        commands: [{ command: `GITHUB_TOKEN=${token} npm test`, result: "pass", summary: `ok ${token}` }],
+        passed: true,
+      },
+    })
+  );
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "done");
+  const events = JSON.stringify(listWorkflowEventsForIssue(issueId).map((e) => e.payloadJson));
+  assert.doesNotMatch(events, /ghp_/, "timeline events are redacted");
+  const stored = getDb().prepare("SELECT report_json FROM operator_rounds WHERE issue_id = ?").get(issueId) as {
+    report_json: string;
+  };
+  assert.doesNotMatch(stored.report_json, /ghp_/, "persisted report is redacted");
+  const summary = operatorRoundSummary(issueId)!;
+  assert.doesNotMatch(JSON.stringify(summary), /ghp_/, "API projection is redacted");
+  assert.match(JSON.stringify(summary), /\[REDACTED\]/);
+  const child = getIssue(summary.followUpIds[0]!)!;
+  assert.doesNotMatch(`${child.title} ${child.description} ${child.acceptanceCriteria}`, /ghp_/);
+});
+
+test("NOT-961: an exception reported after the branch moved is not honored as stop-before-edits", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () =>
+    opHandoff("head2", {
+      findings: [],
+      exception: {
+        kind: "wrong_spec",
+        question: "Is AC1 right?",
+        replacement: { title: "Corrected AC1", description: "x", acceptanceCriteria: "- [ ] y" },
+      },
+    })
+  );
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(h.merges.length, 0);
+  const actions = listHumanActionsForIssue(issueId);
+  assert.equal(actions.length, 1);
+  assert.match(actions[0]!.reason, /did not stop before editing/);
+  assert.doesNotMatch(actions[0]!.reason, /stopped before any edit/);
+  assert.deepEqual(
+    JSON.parse(actions[0]!.responseOptionsJson ?? "[]").map((o: { choice: string }) => o.choice),
+    ["resume", "close"],
+    "no close-and-replace offer for an edited branch"
+  );
+  const evidence = JSON.parse(actions[0]!.evidenceJson ?? "{}").operatorRound;
+  assert.equal(evidence.exception, undefined);
+  const closed = await resolveHumanActionAndAdvanceAsync(actions[0]!.id, "operator", "close");
+  assert.equal(closed.ok, true);
+  assert.deepEqual(h.intakeCalls, [], "no replacement proposed for an unverified exception");
+});
+
+test("NOT-961: a report that fixes a non-blocker, repeats a finding or invents one holds — nothing filed or merged", async () => {
+  const fixedPolish = { fingerprint: "polish", disposition: "fixed", blocking: false, rationale: "renamed it anyway" };
+  const regression = mixedReport("head2").findings as Array<Record<string, unknown>>;
+  for (const [label, findings, pattern] of [
+    ["out-of-scope fix", [regression[0], fixedPolish], /non-blocking finding\(s\) were changed/],
+    ["duplicate", [regression[0], regression[1], regression[1]], /classified more than once/],
+    [
+      "invented",
+      [
+        regression[0],
+        regression[1],
+        { fingerprint: "made-up", disposition: "follow_up", blocking: false, rationale: "new idea" },
+      ],
+      /did not raise \(made-up\)/,
+    ],
+  ] as const) {
+    const h = installOperatorHarness();
+    const issueId = newOperatorIssue();
+    registerDeveloper(h, () => opHandoff("head2", { ...mixedReport("head2"), findings }));
+    registerEffectHandler("reviewer", async () => exhaustedVerdict());
+    startWorkflow(issueId);
+    await pump();
+    resetEffectHandlers();
+
+    assert.equal(getIssue(issueId)!.status, "needs_human", label);
+    assert.equal(h.merges.length, 0, label);
+    assert.deepEqual(h.intakeCalls, [], label);
+    const actions = listHumanActionsForIssue(issueId);
+    assert.equal(actions.length, 1, label);
+    assert.match(actions[0]!.reason, pattern, label);
+    assert.equal(operatorRoundSummary(issueId)!.outcome, "needs_human", label);
+  }
+});
+
+test("NOT-961: a failed replacement proposal keeps the exception open; a retried close files it once and closes", async () => {
+  const h = installOperatorHarness();
+  let failReplacement = true;
+  setOperatorIntakeForTests({
+    async file(req) {
+      h.intakeCalls.push(req.findingKey);
+      if (failReplacement) throw new Error("Linear 502");
+      return { issueId: createOperatorDealerChild(req).id };
+    },
+  });
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, () =>
+    opHandoff("head1", {
+      findings: [],
+      exception: {
+        kind: "contradictory_spec",
+        question: "Should AC1 or AC2 win?",
+        replacement: { title: "Corrected AC1/AC2", description: "Pick AC1.", acceptanceCriteria: "- [ ] AC1 only" },
+      },
+    })
+  );
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+  const [action] = listHumanActionsForIssue(issueId);
+
+  const failed = await resolveHumanActionAndAdvanceAsync(action!.id, "operator", "close");
+  assert.equal(failed.ok, false);
+  assert.match(failed.ok ? "" : failed.error, /replacement/);
+  assert.equal(getIssue(issueId)!.status, "needs_human", "not closed without the replacement");
+  assert.equal(listHumanActionsForIssue(issueId)[0]!.status, "open", "the action stays open to retry");
+
+  failReplacement = false;
+  const closed = await resolveHumanActionAndAdvanceAsync(action!.id, "operator", "close");
+  assert.equal(closed.ok, true);
+  assert.equal(getIssue(issueId)!.status, "closed");
+  const replacements = [...operatorParentIdsFor(listIssuesIds())].filter(([, p]) => p === issueId);
+  assert.equal(replacements.length, 1, "one replacement");
+  assert.equal(getIssue(replacements[0]![0])!.title, "Corrected AC1/AC2");
+});
