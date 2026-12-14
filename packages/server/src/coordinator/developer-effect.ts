@@ -28,6 +28,7 @@ import {
 import { operatorCriteriaForSnapshot } from "./operator-criteria.js";
 import { buildDeveloperPrompt } from "./prompts.js";
 import { extractOperatorReport, isOperatorRoundPayload } from "./operator-round.js";
+import { redactSensitive } from "./operator-redact.js";
 import { getOperatorRoundForIssue, updateOperatorRound } from "../repository/operator-rounds.js";
 import type { OperatorReportEnvelope } from "./routing.js";
 import { VISUAL_QA_EXCLUDE_LINE, collectDeveloperVisualQa } from "./visual-qa.js";
@@ -246,6 +247,24 @@ async function bestEffortRemove(repo: string, worktreePath: string): Promise<voi
     await safeRemoveWorktree({ repo, path: worktreePath, role: "developer", branchPushed: true });
   } catch {
     // leave it for crash-recovery inspection — cleanup is a courtesy, not part of the contract
+  }
+}
+
+/**
+ * NOT-961: an operator session's raw log carries its whole report (rationales,
+ * validation commands, exception question, replacement proposal) verbatim. The
+ * evidence surfaces — the implementation_conclusion artifact, the PR body and the
+ * developer_transcript trace — get a redacted copy instead. Returns null (no trace
+ * blob) rather than ever falling back to the raw log when the copy cannot be written.
+ */
+export function writeRedactedOperatorLog(logPath: string): string | null {
+  try {
+    const dest = `${logPath}.redacted.log`;
+    fs.writeFileSync(dest, redactSensitive(fs.readFileSync(logPath, "utf8")));
+    return dest;
+  } catch (err) {
+    console.warn(`[dealer] could not write a redacted operator transcript for ${logPath}: ${String(err)}`);
+    return null;
   }
 }
 
@@ -1854,12 +1873,13 @@ export async function runDeveloperEffect(
     // the operator before anything else is decided. Detection only — a scheduled job could already
     // have fired inside the process; its per-attempt data dir (and the job store in it) is gone.
     if (spawned.muse && spawned.muse.cronCalls.length > 0) {
+      const cronTraceBlob = operatorRound ? writeRedactedOperatorLog(spawned.logPath) : spawned.logPath;
       createIssueArtifact({
         issueId: issue.id,
         workerSessionId: sessionId,
         kind: "developer_transcript",
         author: "system",
-        blobPath: spawned.logPath,
+        ...(cronTraceBlob ? { blobPath: cronTraceBlob } : { content: { redacted: true, unavailable: true } }),
       });
       return {
         kind: "muse_cron_used",
@@ -2035,7 +2055,11 @@ export async function runDeveloperEffect(
     // dropped on any later verification failure (checks failing, a gh error), even though
     // NOT-61 requires the conclusion/raw trace to stay available through the evidence API
     // regardless of how the handoff subsequently resolves.
-    const prDescription = extractPrDescription(spawned.transcript);
+    // NOT-961: operator rounds publish only redacted text on every evidence surface;
+    // the structured report below is still parsed from the raw transcript (and
+    // redacted itself before persistence), since redaction may alter its JSON.
+    const evidenceTranscript = operatorRound ? redactSensitive(spawned.transcript) : spawned.transcript;
+    const prDescription = extractPrDescription(evidenceTranscript);
     if (operatorRound) {
       // Persisted as soon as the session completes, so a publish-only retry of this
       // round still evaluates the same report.
@@ -2051,14 +2075,15 @@ export async function runDeveloperEffect(
       workerSessionId: sessionId,
       kind: "implementation_conclusion",
       author: "agent",
-      content: { text: extractConclusion(spawned.transcript), prDescription },
+      content: { text: extractConclusion(evidenceTranscript), prDescription },
     });
+    const traceBlob = operatorRound ? writeRedactedOperatorLog(spawned.logPath) : spawned.logPath;
     createIssueArtifact({
       issueId: issue.id,
       workerSessionId: sessionId,
       kind: "developer_transcript",
       author: "system",
-      blobPath: spawned.logPath,
+      ...(traceBlob ? { blobPath: traceBlob } : { content: { redacted: true, unavailable: true } }),
     });
 
     // NOT-275: a clean exit (exitCode 0, not timed out, no usage cap) that leaves
@@ -2195,7 +2220,7 @@ export async function runDeveloperEffect(
       setLiveIntent(issue.id, `Developer · opening draft PR (round ${round})`);
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));
       const bodyFilePath = path.join(bodyDir, "body.md");
-      fs.writeFileSync(bodyFilePath, (prDescription ?? extractConclusion(spawned.transcript)) || taskSnapshot.description);
+      fs.writeFileSync(bodyFilePath, (prDescription ?? extractConclusion(evidenceTranscript)) || taskSnapshot.description);
       const created = await deps.github.createDraftPr({
         cwd: worktreePath,
         base: baseBranch,
@@ -2268,7 +2293,7 @@ export async function runDeveloperEffect(
         issueId: issue.id,
         sessionId,
         worktreePath,
-        conclusion: extractConclusion(spawned.transcript),
+        conclusion: extractConclusion(evidenceTranscript),
         expectedHeadSha: localHead,
       });
       if (visual.kind === "rejected") {

@@ -3559,3 +3559,71 @@ test("NOT-355: a failed base fetch defers publication (no push, no PR); the publ
   assert.equal(calls.filter((c) => c === "createDraftPr").length, 1);
   assertNoForceOrRebase(gitCalls);
 });
+
+test("NOT-961: an operator session's raw report never reaches the conclusion artifact, the served trace or the PR body", async () => {
+  const { createOperatorRound } = await import("../repository/operator-rounds.js");
+  const token = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+  const issueId = await makeIssue();
+  startWorkflow(issueId);
+  const devItem = listWorkItemsForIssue(issueId).find((w) => w.kind === "developer")!;
+  getDb()
+    .prepare("UPDATE work_items SET payload_json = ? WHERE id = ?")
+    .run(JSON.stringify({ ...JSON.parse(devItem.payloadJson ?? "{}"), operatorRound: true }), devItem.id);
+  assert.ok(
+    createOperatorRound({
+      issueId,
+      workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+      trigger: "changes_requested",
+      findings: [],
+      startHeadSha: null,
+    })
+  );
+
+  const report = {
+    findings: [],
+    validation: { commands: [{ command: `GITHUB_TOKEN=${token} npm test`, result: "pass" }], passed: true },
+    finalSha: "0".repeat(40),
+    exception: null,
+  };
+  const transcript =
+    `Validated with GITHUB_TOKEN=${token}.\n` +
+    "````operator-round\n" +
+    `${JSON.stringify(report)}\n` +
+    "````\n" +
+    "````pr-description\n" +
+    `## Summary\nUsed ${token}.\n` +
+    "````\n";
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-op-log-"));
+  const logPath = path.join(logDir, "session.log");
+  const operatorSpawn: SpawnFn = async (input) => {
+    fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    fs.writeFileSync(logPath, `raw log ${token}\n${transcript}`);
+    return { exitCode: 0, transcript, logPath, timedOut: false };
+  };
+  const createdBodies: string[] = [];
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: operatorSpawn, github: fakeGithub({ createdBodies }) })
+  );
+  await pump(1);
+
+  const artifacts = listArtifactsForIssue(issueId);
+  const conclusion = artifacts.find((a) => a.kind === "implementation_conclusion")!;
+  assert.ok(conclusion, "the conclusion artifact is still recorded");
+  assert.doesNotMatch(conclusion.contentJson ?? "", /ghp_/, "conclusion artifact is redacted");
+  assert.match(conclusion.contentJson ?? "", /\[REDACTED\]/);
+  const trace = artifacts.find((a) => a.kind === "developer_transcript")!;
+  assert.ok(trace.blobPath, "the trace stays retrievable");
+  assert.notEqual(trace.blobPath, logPath, "the served trace is a sanitized copy, not the raw log");
+  const served = fs.readFileSync(trace.blobPath!, "utf8");
+  assert.doesNotMatch(served, /ghp_/, "served trace is redacted");
+  assert.match(served, /raw log \[REDACTED\]/);
+  for (const body of createdBodies) assert.doesNotMatch(body, /ghp_/, "PR body is redacted");
+  const stored = getDb().prepare("SELECT report_json FROM operator_rounds WHERE issue_id = ?").get(issueId) as {
+    report_json: string | null;
+  };
+  assert.ok(stored.report_json, "the structured report still parses from the raw transcript");
+  assert.doesNotMatch(stored.report_json!, /ghp_/);
+  fs.rmSync(logDir, { recursive: true, force: true });
+});
