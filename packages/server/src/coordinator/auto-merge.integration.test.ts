@@ -2832,3 +2832,81 @@ test("NOT-967: non-UI head with no visual record merges without a refresh", asyn
   if (parked.applied) assert.equal(parked.issueStatus, "done");
   assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
 });
+
+test("NOT-967: already-merged recovery with a visual hold reconciles to done without refresh, hold, or re-review", async () => {
+  const { recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string; alreadyMerged?: boolean }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha, alreadyMerged: true });
+    return { ok: true, alreadyMerged: true };
+  });
+  // Crash after GitHub merged but before the done-write (or a human merge
+  // before recovery): the gate sees MERGED and reports proceed with a null
+  // head so recovery reconciles via the merge adapter.
+  const mergedGh: ReadyCiGh967 = {
+    async viewPr() {
+      log.push("viewPr");
+      return { isDraft: false, headSha: HEAD967, state: "MERGED" };
+    },
+    async markReady() {
+      log.push("markReady");
+      throw new Error("already-merged recovery must not promote");
+    },
+    async listRunsForHead({ headSha }) {
+      log.push(`listRuns ${headSha}`);
+      return [];
+    },
+    async readyWorkflows() {
+      return [
+        { name: "CI", pathFiltered: false },
+        { name: "Visual", pathFiltered: true },
+      ];
+    },
+  };
+  useGate967(mergedGh, log);
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("already-merged recovery must not refresh visual evidence");
+    },
+    async downloadArtifact() {
+      throw new Error("already-merged recovery must not refresh visual evidence");
+    },
+  });
+
+  const issueId = newIssue({ autoMerge: true });
+  startWorkflow(issueId);
+  recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+  await complete(issueId, cleanHandoff);
+  // Simulate the crash: approve routing parked for auto-merge with its
+  // approval, then GitHub merged before recovery ran.
+  await parkForAutoMerge(issueId);
+
+  const recovered = await recoverStrandedAutoMerges();
+  assert.deepEqual(recovered.errors, []);
+  assert.ok(recovered.finalized.includes(issueId));
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.equal(getActiveWorkflowInstance(issueId), null);
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967, alreadyMerged: true }]);
+  assert.equal(log.filter((l) => l === "viewPr").length, 1, "gate runs once; the second gate is skipped");
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "no promotion on already-merged recovery");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+    0,
+    "no operator hold on the merged PR"
+  );
+  assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length, 0, "no re-review queued");
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+    0,
+    "merged PR never reopens review"
+  );
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT967).length,
+    0,
+    "no promotion record for an already-merged PR"
+  );
+  // The refresh never ran, so only the draft-time missing row exists — and the
+  // stale hold does not block reconciliation of the merged PR.
+  assert.equal(listArtifactsForIssueByKind967(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND967).length, 1);
+});

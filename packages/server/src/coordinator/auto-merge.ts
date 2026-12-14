@@ -650,25 +650,36 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       });
       const held = handleReadyOutcome(issue, instance.id, earlyApproval.headSha, ready);
       if (held) return held;
-      await refreshVisualEvidenceForMerge({
-        issueId: issue.id,
-        cwd: earlyCwd.cwd,
-        headSha: earlyApproval.headSha,
-        baseSha: issue.baseSha,
-      });
-      const stillBlocked = gateOperatorVerification(issue.id);
-      if (stillBlocked) return stillBlocked;
-      // The gate passed on refreshed evidence no reviewer has judged yet — one
-      // same-head review judges it before the merge. A result the operator
-      // recorded during the wait already judges it, so it merges instead.
-      if (
-        !hasOperatorVerificationForHead(issue.id, earlyApproval.headSha) &&
-        needsSameHeadVisualReview(issue.id, earlyApproval.headSha)
-      ) {
-        return routeVisualRefreshToReview(issue.id, instance.id, earlyApproval.headSha);
+      // Already merged (crash after GitHub merged but before the done-write,
+      // or a human merge before recovery): the gate reports proceed with a
+      // null head so recovery can reconcile via the merge adapter below. Skip
+      // the visual refresh, hold, and same-head review — refreshing here would
+      // reopen review on a merged PR or open an operator hold instead of
+      // completing the workflow.
+      if (ready.kind === "proceed" && ready.headSha === null) {
+        fastCwd = earlyCwd.cwd;
+        fastHeadSha = earlyApproval.headSha;
+      } else {
+        await refreshVisualEvidenceForMerge({
+          issueId: issue.id,
+          cwd: earlyCwd.cwd,
+          headSha: earlyApproval.headSha,
+          baseSha: issue.baseSha,
+        });
+        const stillBlocked = gateOperatorVerification(issue.id);
+        if (stillBlocked) return stillBlocked;
+        // The gate passed on refreshed evidence no reviewer has judged yet — one
+        // same-head review judges it before the merge. A result the operator
+        // recorded during the wait already judges it, so it merges instead.
+        if (
+          !hasOperatorVerificationForHead(issue.id, earlyApproval.headSha) &&
+          needsSameHeadVisualReview(issue.id, earlyApproval.headSha)
+        ) {
+          return routeVisualRefreshToReview(issue.id, instance.id, earlyApproval.headSha);
+        }
+        fastCwd = earlyCwd.cwd;
+        fastHeadSha = earlyApproval.headSha;
       }
-      fastCwd = earlyCwd.cwd;
-      fastHeadSha = earlyApproval.headSha;
     }
     // Else the approval covers a different head than the parked one (or none
     // is recorded) — fall through so the normal path fails closed on the
