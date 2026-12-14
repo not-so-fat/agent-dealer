@@ -293,14 +293,31 @@ export default function IssueTimeline({ events }: { events: WorkflowEvent[] }) {
   if (events.length === 0) return <p className="text-white/40 text-sm">No activity yet.</p>;
   return (
     <div className="space-y-1">
-      {events.map((e) => (
-        <div key={e.id} className="flex items-baseline gap-3 py-1.5 border-b border-white/5 last:border-0">
-          <span className="text-xs text-white/35 w-20 shrink-0 tabular-nums">{new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
-          <span className={`text-[11px] leading-none px-1.5 py-0.5 rounded shrink-0 ${ACTOR_CLASS[e.actorType]}`}>{actorText(e)}</span>
-          <span className="text-sm text-white/80 min-w-0 break-words [overflow-wrap:anywhere]">{describe(e)}</span>
-          <EventBody e={e} />
-        </div>
-      ))}
+      {events.map((e) => {
+        // EventBody is hook-free, so calling it directly tells us whether there is
+        // evidence to lay out (an empty full-width line would add a stray gap).
+        const body = EventBody({ e });
+        // NOT-961: below `sm` the row wraps — time and actor stay on the metadata
+        // line while the label and the evidence each take a full line beneath it,
+        // instead of being squeezed into a sliver beside the actor badge. From
+        // `sm` up the original single-row layout is unchanged.
+        return (
+          <div
+            key={e.id}
+            data-testid="timeline-row"
+            className="flex flex-wrap sm:flex-nowrap items-baseline gap-x-3 gap-y-1 py-1.5 border-b border-white/5 last:border-0"
+          >
+            <span className="text-xs text-white/35 w-20 shrink-0 tabular-nums">{new Date(e.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+            <span className={`text-[11px] leading-none px-1.5 py-0.5 rounded shrink-0 ${ACTOR_CLASS[e.actorType]}`}>{actorText(e)}</span>
+            <span data-testid="timeline-label" className="basis-full sm:basis-auto text-sm text-white/80 min-w-0 break-words [overflow-wrap:anywhere]">{describe(e)}</span>
+            {body ? (
+              <div data-testid="timeline-body" className="basis-full sm:basis-auto min-w-0 break-words [overflow-wrap:anywhere]">
+                {body}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }

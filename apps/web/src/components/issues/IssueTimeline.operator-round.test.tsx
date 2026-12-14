@@ -85,6 +85,19 @@ test("mixed success: start, dispositions, validation, linked follow-up and merge
   assert.match(html, /PR #42/);
 });
 
+test("mobile reflow: label and evidence take full lines under the metadata; desktop stays one row", () => {
+  const html = render([reported, event("c", "issue.created", null)]);
+  // Each row wraps below sm and returns to a single row from sm up.
+  const rows = html.match(/data-testid="timeline-row" class="([^"]*)"/g) ?? [];
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.match(row, /flex flex-wrap sm:flex-nowrap/);
+  // The label and the operator evidence each claim a full line on mobile.
+  assert.match(html, /data-testid="timeline-label" class="basis-full sm:basis-auto[^"]*"/);
+  assert.match(html, /data-testid="timeline-body" class="basis-full sm:basis-auto[^"]*"[^>]*><div[^>]*data-testid="operator-round-report"/);
+  // An event without evidence renders no empty body line.
+  assert.equal(html.match(/data-testid="timeline-body"/g)?.length, 1);
+});
+
 test("red CI: the hold reason is shown and nothing claims a merge", () => {
   const html = render([
     started,
