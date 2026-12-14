@@ -460,6 +460,8 @@ async function verifyDeckConnection(opts: {
   } catch (err) {
     return verifyFailed(err);
   } finally {
+    // NOT-960: close() only aborts locally — DELETE the server session so Deck frees it.
+    await transport.terminateSession().catch(() => {});
     try {
       await client.close();
     } catch {

@@ -36,6 +36,8 @@ export async function withDeckClient<T>(
       ]);
     return await fn(callTool);
   } finally {
+    // NOT-960: close() only aborts locally — DELETE the server session so Deck frees it.
+    await transport.terminateSession().catch(() => {});
     await client.close();
   }
 }
