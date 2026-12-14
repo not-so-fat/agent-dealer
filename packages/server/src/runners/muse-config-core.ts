@@ -29,7 +29,22 @@ export const NOT_177_EVIDENCE: Readonly<MuseEnforcementEvidence> = Object.freeze
   cron_tool_disable: false,
 });
 
+/** Default (and reviewer-only) model: Spark contributor tier (NOT-177). */
 export const MUSE_MODEL = "muse-spark-1.3-contributor";
+/** NOT-919: Ember, selectable for the developer role only. */
+export const MUSE_EMBER_MODEL = "muse-ember-1.1";
+/**
+ * NOT-919: models a developer attempt may launch with. Muse accepts unknown `--model` ids
+ * silently, so the launch is refused for anything outside this list. Kept identical to
+ * `MUSE_CODE_DEVELOPER_MODELS` in @agent-dealer/shared (this file is also loaded standalone
+ * by tests, so it does not import it); muse-config.test.ts pins the two equal.
+ */
+export const MUSE_DEVELOPER_MODELS: readonly string[] = Object.freeze([MUSE_MODEL, MUSE_EMBER_MODEL]);
+
+/** NOT-919: the models a role may launch with. Reviewers stay pinned to Spark. */
+export function allowedMuseModels(role: MuseRole): readonly string[] {
+  return role === "developer" ? MUSE_DEVELOPER_MODELS : [MUSE_MODEL];
+}
 export const AGENT_DECK_SERVER = "agent-deck";
 
 /**
@@ -123,6 +138,11 @@ export interface MuseAttemptInput {
   sessionId: string;
   prompt: string;
   maxModelSteps: number;
+  /**
+   * NOT-919: the `--model` to launch with; defaults to `MUSE_MODEL` (Spark). Must be one of
+   * `allowedMuseModels(role)` — anything else fails before anything is written.
+   */
+  model?: string;
   /** Ambient environment to filter; defaults to process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -286,14 +306,17 @@ export function buildMuseArgv(input: {
   maxModelSteps: number;
   promptFile: string;
   apiKeyStdin?: boolean;
+  /** NOT-919: defaults to `MUSE_MODEL`; validated against `allowedMuseModels(role)`. */
+  model?: string;
 }): string[] {
+  const model = input.model ?? MUSE_MODEL;
   const argv = [
     "exec",
     ...(input.apiKeyStdin ? ["--api-key-stdin"] : []),
     "--json",
     "--no-foreign-personal-context",
     "--model",
-    MUSE_MODEL,
+    model,
     "--approval-mode",
     "never",
     "--approval-judge",
@@ -308,12 +331,16 @@ export function buildMuseArgv(input: {
   ];
   if (input.role === "reviewer") argv.push("--disable-write", "--disable-shell");
   argv.push("--prompt-file", input.promptFile);
-  assertMuseArgv(argv, input.role);
+  assertMuseArgv(argv, input.role, model);
   return argv;
 }
 
-/** Refuses argv that widens trust/sandbox/orchestration or drops a required restriction. */
-export function assertMuseArgv(argv: readonly string[], role: MuseRole): void {
+/**
+ * Refuses argv that widens trust/sandbox/orchestration or drops a required restriction.
+ * NOT-919: `model` is the selection the argv must carry, exactly once, and it must be allowed
+ * for the role (developer: Spark or Ember; reviewer: Spark only). Defaults to `MUSE_MODEL`.
+ */
+export function assertMuseArgv(argv: readonly string[], role: MuseRole, model: string = MUSE_MODEL): void {
   // The last argument is the path consumed by --prompt-file.
   if (argv.at(-2) !== "--prompt-file" || !path.isAbsolute(argv.at(-1) ?? "")) {
     throw new MuseIsolationError("invalid_argv", "Muse argv must end with --prompt-file and an absolute path");
@@ -334,7 +361,13 @@ export function assertMuseArgv(argv: readonly string[], role: MuseRole): void {
   };
   requireValue("--approval-mode", "never");
   requireValue("--sandbox-network", "restricted");
-  requireValue("--model", MUSE_MODEL);
+  if (!allowedMuseModels(role).includes(model)) {
+    throw new MuseIsolationError("invalid_argv", `Muse ${role} model ${model} is not an allowed selection`);
+  }
+  if (flags.filter((f) => f === "--model" || f.startsWith("--model=")).length !== 1) {
+    throw new MuseIsolationError("invalid_argv", "Muse argv must set --model exactly once");
+  }
+  requireValue("--model", model);
   if (!flags.includes("--json")) throw new MuseIsolationError("invalid_argv", "Muse argv must set --json");
   if (!flags.includes("--no-foreign-personal-context")) {
     throw new MuseIsolationError("invalid_argv", "Muse argv must set --no-foreign-personal-context");
@@ -480,6 +513,12 @@ function validateInput(input: MuseAttemptInput): { worktree: string; baseDir: st
   if (!Number.isInteger(input.maxModelSteps) || input.maxModelSteps < 1) {
     throw new MuseIsolationError("invalid_input", "maxModelSteps must be a positive integer");
   }
+  if (input.model !== undefined && !allowedMuseModels(input.role).includes(input.model)) {
+    throw new MuseIsolationError(
+      "invalid_input",
+      `model must be one of ${allowedMuseModels(input.role).join(", ")} for the ${input.role} role`
+    );
+  }
   if (typeof input.prompt !== "string" || input.prompt.trim() === "" || input.prompt.startsWith("-")) {
     throw new MuseIsolationError("invalid_input", "prompt must be non-empty and must not start with '-'");
   }
@@ -613,6 +652,7 @@ function prepareWithEvidence(rawInput: MuseAttemptInput, evidence: MuseEnforceme
     throw original;
   };
 
+  const launchModel = input.model ?? MUSE_MODEL;
   const settingsPath = path.join(root, "config", "muse", "settings.json");
   // stdin may carry the API key, so Muse loads the prompt through its native file option.
   const promptFile = path.join(root, "prompt.txt");
@@ -624,6 +664,7 @@ function prepareWithEvidence(rawInput: MuseAttemptInput, evidence: MuseEnforceme
       maxModelSteps: input.maxModelSteps,
       promptFile,
       apiKeyStdin: apiKey !== undefined,
+      model: launchModel,
     });
   } catch (err) {
     return abortConstruction(err);
@@ -681,7 +722,7 @@ function prepareWithEvidence(rawInput: MuseAttemptInput, evidence: MuseEnforceme
     if (entries.join() !== allowed.join()) {
       throw new MuseIsolationError("invalid_settings", "Unexpected files in the per-attempt Muse config dir");
     }
-    assertMuseArgv([...approved.argv], input.role);
+    assertMuseArgv([...approved.argv], input.role, launchModel);
   };
 
   try {

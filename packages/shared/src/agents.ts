@@ -20,6 +20,22 @@ export const CURSOR_SUBSCRIPTION_MODEL_IDS = ["auto", "composer-2.5", "composer-
  */
 export const MUSE_CODE_CONTRIBUTOR_MODEL = "muse-spark-1.3-contributor";
 
+/** NOT-919: Ember, selectable for the Muse developer role only (reversible one-ticket pilot). */
+export const MUSE_CODE_EMBER_MODEL = "muse-ember-1.1";
+
+/**
+ * NOT-919: the closed set of models a Muse Code developer profile may select. Spark stays the
+ * default for unset profiles; anything else is rejected before save and before launch. The
+ * launch guard in server runners/muse-config-core.ts keeps an identical list (it is loaded
+ * standalone in tests) and a test pins the two equal.
+ */
+export const MUSE_CODE_DEVELOPER_MODELS = [MUSE_CODE_CONTRIBUTOR_MODEL, MUSE_CODE_EMBER_MODEL] as const;
+export type MuseCodeDeveloperModel = (typeof MUSE_CODE_DEVELOPER_MODELS)[number];
+
+export function isMuseCodeDeveloperModel(id: unknown): id is MuseCodeDeveloperModel {
+  return typeof id === "string" && (MUSE_CODE_DEVELOPER_MODELS as readonly string[]).includes(id);
+}
+
 export const AgentHealthIssue = z.object({
   code: z.enum([
     "cli_missing",

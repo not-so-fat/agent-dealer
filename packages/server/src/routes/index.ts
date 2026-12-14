@@ -6,6 +6,8 @@ import {
   getAgent,
   listAgents,
   updateAgent,
+  AgentModelSelectionError,
+  museModelSelectionError,
 } from "../repository/agents.js";
 import { invalidateRuntimeHealthCache, listAgentsWithHealth } from "../adapters/agent-health.js";
 import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
@@ -205,6 +207,9 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.post("/api/agents", async (req, reply) => {
     const input = CreateAgentInput.parse(req.body);
     const deckName = await resolveDeckName(input.deckId);
+    // NOT-919: an unsupported Muse model is refused before anything is stored.
+    const modelError = museModelSelectionError(input.runtime, input.defaultModel);
+    if (modelError) return reply.status(400).send({ error: modelError });
     const agent = createAgent(input, deckName);
     const [withHealth] = await listAgentsWithHealth([agent]);
     return reply.status(201).send(withHealth);
@@ -214,7 +219,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string };
     const input = UpdateAgentInput.parse(req.body);
     const deckName = input.deckId ? await resolveDeckName(input.deckId ?? undefined) : undefined;
-    const agent = updateAgent(id, input, deckName);
+    let agent: ReturnType<typeof updateAgent>;
+    try {
+      agent = updateAgent(id, input, deckName);
+    } catch (err) {
+      // NOT-919: an unsupported Muse model is refused before anything is stored.
+      if (err instanceof AgentModelSelectionError) return reply.status(400).send({ error: err.message });
+      throw err;
+    }
     if (!agent) return reply.status(404).send({ error: "Not found" });
     const [withHealth] = await listAgentsWithHealth([agent]);
     return withHealth;

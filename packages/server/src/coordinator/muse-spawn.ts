@@ -17,7 +17,11 @@
 // it does not prevent.
 import fs from "node:fs";
 import path from "node:path";
-import { MUSE_CODE_CONTRIBUTOR_MODEL } from "@agent-dealer/shared";
+import {
+  MUSE_CODE_CONTRIBUTOR_MODEL,
+  MUSE_CODE_DEVELOPER_MODELS,
+  isMuseCodeDeveloperModel,
+} from "@agent-dealer/shared";
 import { resolveMuseAuthFile, resolveMuseBin } from "../cli-env.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
 import { assertDeckEndpointAllowedForTests } from "../test-support/deck-isolation.js";
@@ -51,6 +55,8 @@ const STDERR_MARKER = "\n--- stderr ---\n";
 export interface MuseSessionSummary {
   /** Caller-chosen id passed as `--session-id`; names the on-disk session log. */
   museSessionId: string;
+  /** NOT-919: the profile's selection, passed as `--model` (Spark or Ember). Never proof it ran. */
+  requestedModel: string;
   /** The model the server confirmed, not the one requested; null when it never did. */
   confirmedModel: string | null;
   usage: MuseUsage;
@@ -280,7 +286,15 @@ export async function runMuseDeveloperSession(
   if (!deckId) {
     throw new Error("Muse developer session requires a frozen profile deckId — workers never start without one");
   }
+  // NOT-919: the frozen profile selection (Spark when unset). Anything outside the developer
+  // list is refused here, before any attempt dir or process exists; prepareMuseAttempt and the
+  // argv guard re-check the same selection.
   const model = input.model ?? MUSE_CODE_CONTRIBUTOR_MODEL;
+  if (!isMuseCodeDeveloperModel(model)) {
+    throw new Error(
+      `Unsupported Muse Code developer model "${model}": choose one of ${MUSE_CODE_DEVELOPER_MODELS.join(", ")}`
+    );
+  }
   const mcpUrl =
     typeof input.agentDeckUrl === "string" && input.agentDeckUrl.trim() !== ""
       ? input.agentDeckUrl
@@ -299,6 +313,7 @@ export async function runMuseDeveloperSession(
     sessionId: input.sessionId,
     prompt: input.prompt,
     maxModelSteps: input.maxModelSteps ?? DEFAULT_MUSE_MAX_MODEL_STEPS,
+    model,
   });
   const { logPath } = input;
 
@@ -379,6 +394,7 @@ export async function runMuseDeveloperSession(
 
   const summary: MuseSessionSummary = {
     museSessionId: input.sessionId,
+    requestedModel: model,
     confirmedModel: run.confirmedModel,
     usage: run.usage,
     failure: run.failure,

@@ -1716,7 +1716,9 @@ export async function runDeveloperEffect(
           stage,
           round,
           runtime,
-          model: spawned.muse?.confirmedModel ?? agentModel,
+          // NOT-919: a Muse session reports only what the runtime confirmed (null when it
+          // never did) — the requested model is not evidence that it ran.
+          model: spawned.muse ? spawned.muse.confirmedModel : agentModel,
           pid: agentPid,
           exitCode: spawned.exitCode,
           timedOut: spawned.timedOut,
@@ -1819,8 +1821,9 @@ export async function runDeveloperEffect(
       workerSessionId: sessionId,
       role: "developer",
       runtime,
-      // What actually ran: Muse's server-confirmed model, else what the frozen profile asked for.
-      model: spawned.muse?.confirmedModel ?? snapshot?.model ?? null,
+      // What actually ran: Muse's server-confirmed model (null when unconfirmed — NOT-919 never
+      // credits the requested model), else what the frozen profile asked for.
+      model: spawned.muse ? spawned.muse.confirmedModel : (snapshot?.model ?? null),
       durationMs: Date.now() - spawnStartedAt,
       ...usage,
     });

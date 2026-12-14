@@ -1,6 +1,8 @@
 import type { AgentProfile, CreateAgentInput, ReasoningEffort, Runtime, UpdateAgentInput } from "@agent-dealer/shared";
 import {
   MUSE_CODE_CONTRIBUTOR_MODEL,
+  MUSE_CODE_DEVELOPER_MODELS,
+  isMuseCodeDeveloperModel,
   ReasoningEffort as ReasoningEffortSchema,
   resolveProfileBudgetJson,
   resolveProfileModel,
@@ -97,12 +99,42 @@ export function reviewerAssignmentError(agentId: string): string | null {
 }
 
 /**
- * Muse accepts an unknown `--model` silently and, when none is passed, picks its own profile
- * (NOT-177), so a Muse profile always stores the pinned contributor model — whatever the caller
- * sent, and whatever a previous runtime left behind — rather than null or an arbitrary string.
+ * NOT-919: the save-time error for an explicitly requested Muse model, or null when allowed.
+ * Muse accepts an unknown `--model` silently (NOT-177), so only the closed developer list
+ * (`MUSE_CODE_DEVELOPER_MODELS`: Spark, Ember) may be stored. Null/empty means "default" (Spark).
  */
-function pinnedModel(runtime: Runtime, model: string | null | undefined): string | null {
-  return runtime === "muse_code" ? MUSE_CODE_CONTRIBUTOR_MODEL : (model ?? null);
+export function museModelSelectionError(runtime: Runtime, model: string | null | undefined): string | null {
+  if (runtime !== "muse_code" || model === undefined || model === null || model === "") return null;
+  if (isMuseCodeDeveloperModel(model)) return null;
+  return `Unsupported Muse Code model "${model}": choose one of ${MUSE_CODE_DEVELOPER_MODELS.join(", ")}`;
+}
+
+/** Thrown by createAgent/updateAgent for a Muse model outside the allowed list. */
+export class AgentModelSelectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgentModelSelectionError";
+  }
+}
+
+/**
+ * A Muse profile always stores an explicit allowed model, never null: when none is passed Muse
+ * picks its own profile (NOT-177). `requested` is what the caller sent this write (undefined =
+ * not sent); `carried` is what the row already resolved to. An explicit unsupported request is
+ * refused (NOT-919); an absent or null one keeps a carried Spark/Ember selection and otherwise
+ * — unset, or another runtime's model left behind — falls back to Spark.
+ */
+function pinnedModel(
+  runtime: Runtime,
+  requested: string | null | undefined,
+  carried: string | null = null
+): string | null {
+  if (runtime !== "muse_code") return requested !== undefined ? requested : carried;
+  const error = museModelSelectionError(runtime, requested);
+  if (error) throw new AgentModelSelectionError(error);
+  if (isMuseCodeDeveloperModel(requested)) return requested;
+  if (requested === undefined && isMuseCodeDeveloperModel(carried)) return carried;
+  return MUSE_CODE_CONTRIBUTOR_MODEL;
 }
 
 export function createAgent(input: CreateAgentInput, deckName?: string | null): AgentProfile {
@@ -155,10 +187,7 @@ export function updateAgent(id: string, input: UpdateAgentInput, deckName?: stri
   // a legacy profile saved a null role-neutral model while the legacy column kept winning the
   // fallback — so the form showed blank while the session still ran the hidden value, and
   // switching runtime carried the old runtime's model into the new one's snapshot.
-  const defaultModel = pinnedModel(
-    runtime,
-    input.defaultModel !== undefined ? input.defaultModel : resolveProfileModel(existing)
-  );
+  const defaultModel = pinnedModel(runtime, input.defaultModel, resolveProfileModel(existing));
   const defaultEffort =
     input.defaultEffort !== undefined ? input.defaultEffort : existing.defaultEffort;
   const defaultBudgetJson =
