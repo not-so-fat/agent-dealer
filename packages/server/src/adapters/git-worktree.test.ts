@@ -714,6 +714,14 @@ test("NOT-220: a remote-only range of pure merges (empty cherry output) proves n
   fs.rmSync(other, { recursive: true, force: true });
   await withRepoLock(repo, async () => execFileSync("git", ["worktree", "prune"], { cwd: repo }));
   execFileSync("git", ["branch", "-D", branch], { cwd: repo });
+  // This test advanced origin/main. Keep the shared `issue-1` fixture (which carries
+  // its own salvage commits) based on it, so later reuse tests exercise a branch that
+  // already contains its base — a divergent one now stops before launch (NOT-917).
+  const sync = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-sync-issue1-"));
+  fs.rmSync(sync, { recursive: true, force: true });
+  await withRepoLock(repo, async () => execFileSync("git", ["worktree", "add", "-q", sync, "issue-1"], { cwd: repo }));
+  git(sync, "merge", "-q", "--no-edit", "main");
+  await withRepoLock(repo, async () => execFileSync("git", ["worktree", "remove", sync], { cwd: repo }));
 });
 
 test("inspectLeftoverWorktree classifies missing / clean / dirty", async () => {
@@ -1789,8 +1797,13 @@ function missingInTree(repo: string, rev: string): string[] {
     .filter((l) => l.startsWith("?"));
 }
 
-function resolve917(fx: { clone: string; branch: string }, sessionId: string) {
+function resolve917(
+  fx: { clone: string; branch: string },
+  sessionId: string,
+  divergentBase?: "stop" | "integrate"
+) {
   return resolveDeveloperWorktree({
+    divergentBase,
     repo: fx.clone,
     sessionId,
     branchName: fx.branch,
@@ -1865,7 +1878,7 @@ test("NOT-917: a fresh checkout of the stale retry branch (no leftover) starts o
   }
 });
 
-test("NOT-917: dirty files, untracked files and divergent commits are preserved; an already-current checkout is left alone", async () => {
+test("NOT-917: dirty files, untracked files and divergent commits are preserved (divergent stops before launch); an already-current checkout is left alone", async () => {
   // Dirty + untracked leftover with no proven-dead owner: refused before any fetch.
   const dirty = await makeStalePartialClone("dirty");
   try {
@@ -1880,17 +1893,62 @@ test("NOT-917: dirty files, untracked files and divergent commits are preserved;
     fs.rmSync(dirty.root, { recursive: true, force: true });
   }
 
-  // Divergent: the retry branch carries its own commit — never fast-forwarded or reset.
-  const divergent = await makeStalePartialClone("divergent");
-  try {
-    const own = commitFileAs(divergent.leftover, "own-work.txt", "mine\n", "own work");
-    const resolved = await resolve917(divergent, "s-917-divergent");
-    assert.equal(resolved.kind, "reused");
-    if (resolved.kind !== "reused") return;
-    assert.equal(resolved.baseRefresh, undefined);
-    assert.equal(git(divergent.leftover, "rev-parse", "HEAD"), own);
-  } finally {
-    fs.rmSync(divergent.root, { recursive: true, force: true });
+  // Divergent: the retry branch carries its own commit and lacks the base — an unsafe
+  // update. Never fast-forwarded, reset or materialized; the launch stops as a conflict
+  // (no developer retry spent), for both the leftover and the fresh-checkout path.
+  for (const shape of ["leftover", "created"] as const) {
+    const divergent = await makeStalePartialClone(`divergent-${shape}`);
+    const seen: string[] = [];
+    let stop = () => {};
+    try {
+      const own = commitFileAs(divergent.leftover, "own-work.txt", "mine\n", "own work");
+      const sessionId = `s-917-divergent-${shape}`;
+      const target = path.join(worktreesRoot(divergent.clone), `${sessionId}-developer`);
+      if (shape === "created") {
+        fs.rmSync(divergent.leftover, { recursive: true, force: true });
+        await withRepoLock(divergent.clone, async () => execFileSync("git", ["worktree", "prune"], { cwd: divergent.clone }));
+      }
+      stop = adapter.observeGitCommands((args) => seen.push(args.join(" ")));
+      const resolved = await resolve917(divergent, sessionId);
+      assert.equal(resolved.kind, "conflict", shape);
+      if (resolved.kind !== "conflict") return;
+      assert.match(resolved.reason, /refreshing retry branch .*\(divergent from base\): .*cannot be fast-forwarded; the branch was preserved unchanged/, shape);
+      assert.equal(resolved.path, shape === "leftover" ? divergent.leftover : divergent.clone, shape);
+      assert.ok(resolved.fingerprint, shape);
+      assert.equal(git(divergent.clone, "rev-parse", divergent.branch), own, `${shape}: branch untouched`);
+      if (shape === "leftover") {
+        assert.equal(git(divergent.leftover, "rev-parse", "HEAD"), own, "checkout untouched");
+        assert.equal(git(divergent.leftover, "status", "--porcelain"), "", "checkout still clean");
+      } else {
+        assert.equal(fs.existsSync(target), false, "no checkout created for a stopped launch");
+      }
+      assert.ok(!seen.some((c) => c.startsWith("merge ") || c.startsWith("update-ref")), `${shape}: no ref moved: ${seen.join(" | ")}`);
+      assert.ok(!seen.some((c) => c.includes("--filter=blob:none")), `${shape}: no materialization fetch`);
+    } finally {
+      stop();
+      fs.rmSync(divergent.root, { recursive: true, force: true });
+    }
+  }
+
+  // A round that owns integrating the base (conflict repair / published-PR repair)
+  // launches on the preserved divergent branch, with the base's blobs local for the merge.
+  for (const shape of ["leftover", "created"] as const) {
+    const divergent = await makeStalePartialClone(`integrate-${shape}`);
+    try {
+      const own = commitFileAs(divergent.leftover, "own-work.txt", "mine\n", "own work");
+      if (shape === "created") {
+        fs.rmSync(divergent.leftover, { recursive: true, force: true });
+        await withRepoLock(divergent.clone, async () => execFileSync("git", ["worktree", "prune"], { cwd: divergent.clone }));
+      }
+      const resolved = await resolve917(divergent, `s-917-integrate-${shape}`, "integrate");
+      assert.equal(resolved.kind, shape === "leftover" ? "reused" : "created", shape);
+      if (resolved.kind !== "reused" && resolved.kind !== "created") return;
+      assert.equal(resolved.baseRefresh, undefined, shape);
+      assert.equal(git(resolved.path, "rev-parse", "HEAD"), own, `${shape}: own commit preserved, not moved`);
+      assert.deepEqual(missingInTree(divergent.clone, divergent.baseTip), [], `${shape}: base materialized for the merge`);
+    } finally {
+      fs.rmSync(divergent.root, { recursive: true, force: true });
+    }
   }
 
   // Already current: no fast-forward, no materialization, nothing touched.

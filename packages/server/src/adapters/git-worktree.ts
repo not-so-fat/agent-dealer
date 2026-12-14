@@ -325,8 +325,11 @@ export async function materializeTreeBlobs(
  * NOT-917: what refreshing a reused retry branch against its configured base decided.
  * - `current`: the branch already contains the fresh base — left exactly alone.
  * - `divergent`: the branch carries commits of its own AND lacks the base — not a
- *   fast-forward, so its commits are preserved untouched (integration stays with the
- *   developer / NOT-354 base sync, as before).
+ *   fast-forward, so the branch is always preserved untouched. Under the default
+ *   `divergentBase: "stop"` the update is required and unsafe, so the launch stops
+ *   (the restricted developer sandbox could neither integrate nor materialize the base
+ *   itself) and no blobs are fetched. Under `"integrate"` — a round whose own job is
+ *   merging the base — the base's blobs are materialized so that merge works offline.
  * - `advance`: the branch has nothing of its own beyond the base (an unmodified retry
  *   branch) and is behind it; `baseSha`'s blobs are already materialized, so the
  *   caller may fast-forward to it.
@@ -334,9 +337,19 @@ export async function materializeTreeBlobs(
  */
 export type RetryBaseRefreshPlan =
   | { kind: "current"; baseSha: string }
-  | { kind: "divergent"; baseSha: string }
+  | { kind: "divergent"; baseSha: string; materializedObjects: number | null }
   | { kind: "advance"; baseSha: string; baseRef: string; materializedObjects: number }
   | { kind: "failed"; step: "fetch_base" | "materialize"; reason: string };
+
+/**
+ * NOT-917: what a retry branch that diverged from its base means for the launch.
+ * - `stop` (default): the round needs the base and cannot get it by fast-forward, so
+ *   stop before launch as a worktree conflict — branch preserved, no retry spent.
+ * - `integrate`: the round itself owns integrating the base (a NOT-355 conflict-repair
+ *   round, or a repair round on a published PR whose base drift NOT-354/310 base sync
+ *   owns), so launch on the preserved branch with the base's blobs materialized.
+ */
+export type DivergentBasePolicy = "stop" | "integrate";
 
 /** Evidence of a stale retry branch fast-forwarded to its base before launch (NOT-917). */
 export type RetryBaseRefresh = {
@@ -351,11 +364,19 @@ export async function planRetryBaseRefresh(opts: {
   tipSha: string;
   baseBranch: string;
   timeoutMs?: number;
+  divergentBase?: DivergentBasePolicy;
 }): Promise<RetryBaseRefreshPlan> {
   const fresh = await fetchFreshBase(opts.repo, opts.baseBranch, opts.timeoutMs);
   if (!fresh.ok) return { kind: "failed", step: "fetch_base", reason: fresh.reason };
   if (await isAncestor(opts.repo, fresh.sha, opts.tipSha)) return { kind: "current", baseSha: fresh.sha };
-  if (!(await isAncestor(opts.repo, opts.tipSha, fresh.sha))) return { kind: "divergent", baseSha: fresh.sha };
+  if (!(await isAncestor(opts.repo, opts.tipSha, fresh.sha))) {
+    if ((opts.divergentBase ?? "stop") === "stop") {
+      return { kind: "divergent", baseSha: fresh.sha, materializedObjects: null };
+    }
+    const forMerge = await materializeTreeBlobs(opts.repo, fresh.sha, opts.timeoutMs);
+    if (!forMerge.ok) return { kind: "failed", step: "materialize", reason: forMerge.reason };
+    return { kind: "divergent", baseSha: fresh.sha, materializedObjects: forMerge.fetched };
+  }
   const materialized = await materializeTreeBlobs(opts.repo, fresh.sha, opts.timeoutMs);
   if (!materialized.ok) return { kind: "failed", step: "materialize", reason: materialized.reason };
   return { kind: "advance", baseSha: fresh.sha, baseRef: fresh.ref, materializedObjects: materialized.fetched };
@@ -364,6 +385,36 @@ export async function planRetryBaseRefresh(opts: {
 /** Operator-facing reason for a refresh that stopped the launch (NOT-917). */
 function refreshStopReason(branch: string, step: string, detail: string): string {
   return `Developer launch stopped while refreshing retry branch ${branch} (${step}): ${detail}`;
+}
+
+/**
+ * NOT-917: a divergent retry branch lacks the required base and cannot be fast-forwarded
+ * to it. Preserved exactly as found; the launch stops as a worktree conflict (no developer
+ * retry is spent) with the commands to integrate the base outside the sandbox.
+ */
+async function divergentRefreshConflict(opts: {
+  path: string;
+  branch: string;
+  baseBranch: string;
+  tipSha: string;
+  baseSha: string;
+}): Promise<Extract<DeveloperWorktreeResolution, { kind: "conflict" }>> {
+  const reason = refreshStopReason(
+    opts.branch,
+    "divergent from base",
+    `${opts.branch} at ${shortSha(opts.tipSha)} has commits of its own and lacks origin/${opts.baseBranch} ${shortSha(opts.baseSha)}, so it cannot be fast-forwarded; the branch was preserved unchanged and the developer was not launched`
+  );
+  return {
+    kind: "conflict",
+    path: opts.path,
+    reason,
+    recoveryCommands: [
+      `git -C ${opts.path} fetch origin ${opts.baseBranch}`,
+      `# in a checkout of ${opts.branch}: git merge origin/${opts.baseBranch}, resolve, commit, git push origin ${opts.branch}`,
+      "# then Resume",
+    ],
+    fingerprint: await leftoverFingerprint(opts.path, reason),
+  };
 }
 
 export async function addWorktree(opts: {
@@ -1316,6 +1367,8 @@ export async function resolveDeveloperWorktree(opts: {
    * Defaults to {@link DEFAULT_BASE_FETCH_TIMEOUT_MS}.
    */
   fetchTimeoutMs?: number;
+  /** NOT-917: see {@link DivergentBasePolicy}. Defaults to `stop`. */
+  divergentBase?: DivergentBasePolicy;
 }): Promise<DeveloperWorktreeResolution> {
   return withRepoLock(opts.repo, async () => {
     // NOT-280: no up-front `git worktree prune` — it deletes `.git/worktrees/*` admin
@@ -1437,9 +1490,19 @@ export async function resolveDeveloperWorktree(opts: {
             tipSha,
             baseBranch: opts.baseBranch,
             timeoutMs: opts.fetchTimeoutMs,
+            divergentBase: opts.divergentBase,
           });
           if (plan.kind === "failed") {
             return { kind: "base_unavailable", reason: refreshStopReason(opts.branchName, plan.step, plan.reason) };
+          }
+          if (plan.kind === "divergent" && plan.materializedObjects === null) {
+            return await divergentRefreshConflict({
+              path: existing,
+              branch: opts.branchName,
+              baseBranch: opts.baseBranch,
+              tipSha,
+              baseSha: plan.baseSha,
+            });
           }
           if (plan.kind === "advance") {
             // Re-checked right before touching the checkout: never fast-forward over dirt.
@@ -1592,9 +1655,20 @@ export async function resolveDeveloperWorktree(opts: {
         tipSha,
         baseBranch: opts.baseBranch,
         timeoutMs: opts.fetchTimeoutMs,
+        divergentBase: opts.divergentBase,
       });
       if (plan.kind === "failed") {
         return { kind: "base_unavailable", reason: refreshStopReason(opts.branchName, plan.step, plan.reason) };
+      }
+      if (plan.kind === "divergent" && plan.materializedObjects === null) {
+        // No checkout was created; the conflict points at the shared clone.
+        return await divergentRefreshConflict({
+          path: opts.repo,
+          branch: opts.branchName,
+          baseBranch: opts.baseBranch,
+          tipSha,
+          baseSha: plan.baseSha,
+        });
       }
       if (plan.kind === "advance") {
         if (newBranch) {

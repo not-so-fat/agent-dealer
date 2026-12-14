@@ -1202,6 +1202,10 @@ export async function runDeveloperEffect(
       worktreePath: desiredWorktreePath,
       ownerLiveness: checkDeveloperWorktreeOwnerLiveness,
       fetchTimeoutMs: developerEffectConfig.baseFetchTimeoutMs,
+      // NOT-917: a retry branch that diverged from its base stops before launch, unless
+      // this round itself owns integrating the base: a NOT-355 conflict-repair round, or
+      // a repair round on a published PR (base drift there is NOT-354/310 base sync's).
+      divergentBase: payload.conflictRepair || issue.prNumber != null ? "integrate" : "stop",
     });
     if (resolved.kind === "base_unavailable") {
       // NOT-197: the pre-branch fetch failed or timed out — defer the start (no branch
