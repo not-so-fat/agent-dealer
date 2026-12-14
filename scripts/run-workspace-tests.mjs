@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Expand bare tokens (e.g. `npm test -w packages/server -- routing`) to matching
-// `*.test.ts` files under the workspace, then run them with `tsx --test`.
+// `*.test.ts` / `*.test.tsx` files under the workspace, then run them with `tsx --test`.
 import { existsSync, readdirSync, statSync } from "node:fs";
 import os from "node:os";
 import path, { dirname, join, relative } from "node:path";
@@ -82,7 +82,13 @@ function walkTestFiles(dir, out = []) {
       continue;
     }
     if (st.isDirectory()) walkTestFiles(full, out);
-    else if (name.endsWith(".test.ts") || name.endsWith(".test.mts") || name.endsWith(".test.mjs")) {
+    // NOT-965: include .test.tsx so web component tests (e.g. App.shell) run.
+    else if (
+      name.endsWith(".test.ts") ||
+      name.endsWith(".test.tsx") ||
+      name.endsWith(".test.mts") ||
+      name.endsWith(".test.mjs")
+    ) {
       out.push(full);
     }
   }
