@@ -4,6 +4,18 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.14 — 2026-12-14
+
+Reviews that exhaust their rounds get one automatic operator round, and MCP sessions close cleanly
+
+### Changes
+
+- NOT-967: Refresh Visual evidence after draft promotion before asking an operator (#287)
+- NOT-965: Keep the Dealer header within the 390px viewport (#286)
+- NOT-961: Resolve exhausted reviews with one automatic operator round (#284)
+- NOT-964: let self-contained reviews skip Deck bootstrap when tools are absent (#285)
+- NOT-960: Terminate MCP sessions on close (#283)
+
 ## 1.4.13 — 2026-12-14
 
 Dealer wait reasons show short slot and Linear blocker text instead of ticket titles
