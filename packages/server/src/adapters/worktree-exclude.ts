@@ -6,8 +6,16 @@ import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Append `line` (a root-anchored gitignore pattern such as `/.cursor/mcp.json`) idempotently to
- * git's info/exclude.
+ * NOT-975: unanchored git info/exclude pattern for the Muse sandbox's
+ * `.tbh-sandbox-mountpoint.<pid>` marker files. Unanchored (no leading slash) so it matches the
+ * marker basename at any depth — the markers show up under `.agents/`, `.muse/` and similar
+ * directories, and must never be staged by `git add -A` or dirty the clean-worktree check.
+ */
+export const SANDBOX_MOUNTPOINT_EXCLUDE_LINE = ".tbh-sandbox-mountpoint.*";
+
+/**
+ * Append `line` (a gitignore pattern such as the root-anchored `/.cursor/mcp.json`, or the
+ * unanchored {@link SANDBOX_MOUNTPOINT_EXCLUDE_LINE}) idempotently to git's info/exclude.
  *
  * For a linked worktree, `git rev-parse --git-path info/exclude` resolves to the *main*
  * repository's `.git/info/exclude` (shared across all worktrees of that repo), not a per-worktree

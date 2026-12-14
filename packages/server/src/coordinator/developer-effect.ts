@@ -32,7 +32,7 @@ import { redactSensitive } from "./operator-redact.js";
 import { getOperatorRoundForIssue, updateOperatorRound } from "../repository/operator-rounds.js";
 import type { OperatorReportEnvelope } from "./routing.js";
 import { VISUAL_QA_EXCLUDE_LINE, collectDeveloperVisualQa } from "./visual-qa.js";
-import { ensureWorktreeExcluded } from "../adapters/worktree-exclude.js";
+import { SANDBOX_MOUNTPOINT_EXCLUDE_LINE, ensureWorktreeExcluded } from "../adapters/worktree-exclude.js";
 import { guidanceForNextSession } from "./guidance.js";
 import { realDeveloperSpawn, developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult } from "./spawn.js";
 import {
@@ -1364,6 +1364,15 @@ export async function runDeveloperEffect(
     ensureWorktreeExcluded(worktreePath, VISUAL_QA_EXCLUDE_LINE);
   } catch (err) {
     return { kind: "adapter_failure", reason: `visual-QA worktree exclude failed: ${String(err)}` };
+  }
+
+  // NOT-975: git-ignore the Muse sandbox's `.tbh-sandbox-mountpoint.<pid>` marker files
+  // (unanchored, so any depth) before the session spawns, so the developer's own `git add -A`
+  // and the coordinator's salvage/clean checks can never sweep them into a commit.
+  try {
+    ensureWorktreeExcluded(worktreePath, SANDBOX_MOUNTPOINT_EXCLUDE_LINE);
+  } catch (err) {
+    return { kind: "adapter_failure", reason: `sandbox-mountpoint worktree exclude failed: ${String(err)}` };
   }
 
   // NOT-172: capture the worktree HEAD as this session's input-SHA baseline before
