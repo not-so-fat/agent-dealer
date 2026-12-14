@@ -33,6 +33,8 @@ export type EvidenceQuality = "exact" | "inferred" | "unavailable";
  */
 export function classifyQueueWaitReason(reason: string | null | undefined): QueueWaitCategory {
   if (!reason) return "other";
+  // NOT-921: `Waiting for slot · Blocked by ...` carries both causes; capacity wins by
+  // order (it is listed first), while lone `Blocked by ...` falls through to dependency.
   if (/waiting for slot|no free admission slots/i.test(reason)) return "capacity";
   if (/runtime capped|usage capped/i.test(reason)) return "runtime_cap";
   if (
@@ -41,7 +43,7 @@ export function classifyQueueWaitReason(reason: string | null | undefined): Queu
     )
   )
     return "agent_deck";
-  if (/waiting on |dependency state unavailable|\blinear\b/i.test(reason)) return "dependency";
+  if (/waiting on |blocked by|dependency state unavailable|\blinear\b/i.test(reason)) return "dependency";
   if (
     /unhealthy|not authenticated|could not confirm|probe (timed out|failed)|cli not found|auth login|missing .*agent|agent not found/i.test(
       reason

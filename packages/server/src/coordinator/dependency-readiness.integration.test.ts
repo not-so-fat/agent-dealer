@@ -126,7 +126,7 @@ test("unsatisfied declared blocker: entry is not admitted and names the blocker 
   assert.equal(getActiveWorkflowInstance(issue.id), null);
   const entry = getQueuedEntryForIssue(issue.id);
   assert.equal(entry?.state, "queued", "blocked means parked, never dequeued");
-  assert.equal(entry?.waitReason, "waiting on NOT-123 (In Progress)");
+  assert.equal(entry?.waitReason, "Blocked by NOT-123");
 });
 
 test("satisfaction (decision 2): unlinked blocker needs completed/canceled; dealer-linked needs dealer done", async () => {
@@ -159,7 +159,7 @@ test("satisfaction (decision 2): unlinked blocker needs completed/canceled; deal
     "lin-dep": [blocker({ id: "lin-up", identifier: "NOT-UP", stateName: "Done", stateType: "completed" })]});
 
   assert.equal(await admitNext(), null, "Linear says Done but the dealer issue has not merged");
-  assert.equal(waitReason(dependent.id), "waiting on NOT-UP (ready)");
+  assert.equal(waitReason(dependent.id), "Blocked by NOT-UP");
 
   getDb().prepare("UPDATE issues SET status = 'done' WHERE id = ?").run(upstream.id);
   assert.equal((await admitNext())?.issueId, dependent.id);
@@ -177,11 +177,11 @@ test("satisfaction (decision 2): unlinked blocker needs completed/canceled; deal
     ]});
 
   assert.equal(await admitNext(), null, "canceled in Linear, still developing in dealer");
-  assert.equal(waitReason(downstream.id), "waiting on NOT-AB (ready)");
+  assert.equal(waitReason(downstream.id), "Blocked by NOT-AB");
 
   getDb().prepare("UPDATE issues SET status = 'closed' WHERE id = ?").run(abandoned.id);
   assert.equal(await admitNext(), null, "dealer `closed` is not `done` either");
-  assert.equal(waitReason(downstream.id), "waiting on NOT-AB (closed)");
+  assert.equal(waitReason(downstream.id), "Blocked by NOT-AB");
 });
 
 test("NOT-141: a blocker's live pass decides; a merged pass only answers once none is live", async () => {
@@ -201,7 +201,7 @@ test("NOT-141: a blocker's live pass decides; a merged pass only answers once no
   // dependent has to wait for, so a landed pass 1 must not release it.
   const followUp = seedIssue({ source: "linear", externalId: "lin-multi", title: "Blocker pass 2" });
   assert.equal(await admitNext(), null, "pass 2 is ready — the blocker is live again");
-  assert.equal(waitReason(dependent.id), "waiting on NOT-MULTI (ready)");
+  assert.equal(waitReason(dependent.id), "Blocked by NOT-MULTI");
 
   // Asserted on the verdict rather than through admission: a `developing` pass 2 occupies the
   // only sequential slot, so admission would park the dependent on capacity and the blocker
@@ -274,7 +274,7 @@ test("NOT-734: a blocker merged externally during review releases its dependent 
     transitionIssue(upstream.id, "reviewing", { prNumber: 7, headSha: "abc123" });
 
     assert.equal(await admitNext(), null);
-    assert.equal(waitReason(dependent.id), "waiting on NOT-UP (reviewing)");
+    assert.equal(waitReason(dependent.id), "Blocked by NOT-UP");
 
     // A hand merge lands the PR outside Dealer; the abort confirms it, so the
     // blocker finishes as done with its review work resolved like any abort.
@@ -346,7 +346,7 @@ test("NOT-734: a blocker aborted with an unmerged, missing, or unreadable PR sta
       assert.deepEqual(aborted, { ok: true, issueStatus: "closed", alreadyClosed: false }, setup.name);
 
       assert.equal(await admitNext(), null, setup.name);
-      assert.equal(waitReason(dependent.id), "waiting on NOT-UP (closed)", setup.name);
+      assert.equal(waitReason(dependent.id), "Blocked by NOT-UP", setup.name);
       assert.equal(getQueuedEntryForIssue(dependent.id)?.state, "queued", setup.name);
     }
   } finally {
@@ -364,7 +364,7 @@ test("skip-ahead: a blocked head entry is skipped and a later eligible entry is 
   const result = await admitNext();
   assert.equal(result?.issueId, free.id);
   assert.equal(getIssue(blocked.id)!.status, "ready");
-  assert.equal(waitReason(blocked.id), "waiting on NOT-7 (Todo)");
+  assert.equal(waitReason(blocked.id), "Blocked by NOT-7");
 });
 
 test("manual issues are never blocked by this rule, including while Linear is unreachable", async () => {
@@ -410,8 +410,8 @@ test("cycle: two issues blocking each other both park, each naming the other", a
     "lin-b": [blocker({ id: "lin-a", identifier: "NOT-A", stateName: "Todo", stateType: "unstarted" })]});
 
   assert.equal(await admitNext(), null, "a cycle stalls the pair — it never produces a wrong run");
-  assert.equal(waitReason(a.id), "waiting on NOT-B (ready)");
-  assert.equal(waitReason(b.id), "waiting on NOT-A (ready)");
+  assert.equal(waitReason(a.id), "Blocked by NOT-B");
+  assert.equal(waitReason(b.id), "Blocked by NOT-A");
   assert.deepEqual(
     listQueuedEntries().map((e) => e.issueId),
     [a.id, b.id]
@@ -431,7 +431,7 @@ test("a hanging Linear API cannot stall the coordinator tick", async () => {
   assert.equal(getQueuedEntryForIssue(issue.id)?.state, "queued");
 });
 
-test("one batched query per admitNext that finds a free slot, and none when capacity is full", async () => {
+test("one batched query per admitNext, including when capacity is full (NOT-921)", async () => {
   const one = seedIssue({ source: "linear", externalId: "lin-1" });
   const two = seedIssue({ source: "linear", externalId: "lin-2" });
   const three = seedIssue({ source: "linear", externalId: "lin-3" });
@@ -446,11 +446,19 @@ test("one batched query per admitNext that finds a free slot, and none when capa
   await admitNext();
   assert.deepEqual(calls, [["lin-1", "lin-2", "lin-3"]], "one query covering every queued entry");
 
-  // Capacity full → admitNext returns before building the context, so zero Linear traffic.
+  // NOT-921: a full system still resolves blockers so queued-while-full rows compose both
+  // causes — one more batched query covering the same queue, not zero traffic.
   clearBlockerCacheForTests();
   setCapacityPolicyForTests(() => 0);
   await admitNext();
-  assert.equal(calls.length, 1, "a busy system makes no Linear calls");
+  assert.deepEqual(
+    calls,
+    [
+      ["lin-1", "lin-2", "lin-3"],
+      ["lin-1", "lin-2", "lin-3"],
+    ],
+    "a full tick still makes one batched blocker query"
+  );
 });
 
 test("the TTL cache is never served past its TTL when the refresh fails", async () => {

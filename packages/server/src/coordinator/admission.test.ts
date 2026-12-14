@@ -241,7 +241,7 @@ test("capacity gate: no evaluation while an occupying issue is active", async ()
   assert.equal(getIssue(waiting.id)!.status, "ready");
   assert.equal(getQueuedEntryForIssue(waiting.id)?.state, "queued");
   // NOT-168: capacity-full time is persisted (once per transition), not just a read overlay.
-  assert.match(getQueuedEntryForIssue(waiting.id)?.waitReason ?? "", /waiting for slot/);
+  assert.match(getQueuedEntryForIssue(waiting.id)?.waitReason ?? "", /Waiting for slot/);
 });
 
 test("slot release: needs_human frees capacity so next entry admits on the next tick", async () => {
@@ -1099,7 +1099,7 @@ test("NOT-371: an explicitly blocked same-repository issue waits while a later i
   assert.equal(instanceCount(blocked.id), 0);
   const entry = getQueuedEntryForIssue(blocked.id)!;
   assert.equal(entry.state, "queued");
-  assert.match(entry.waitReason ?? "", /waiting on NOT-1/);
+  assert.match(entry.waitReason ?? "", /Blocked by NOT-1/);
   assert.doesNotMatch(entry.waitReason ?? "", /repository slot/);
 
   // The declared blocker is satisfied and a slot frees — the next tick admits the waiter.
@@ -1150,7 +1150,7 @@ test("NOT-371: a stale repository-slot row under a full system reads as the live
     "waiting for repository slot — acme/old already active (Issue stalefull-a)"
   );
   const read = queueStatusForIssue(b.id)?.waitReason ?? "";
-  assert.match(read, /waiting for slot/);
+  assert.match(read, /Waiting for slot/);
   assert.doesNotMatch(read, /repository slot/);
 });
 
@@ -1185,7 +1185,7 @@ test("NOT-215: blocked/capped entries stay queued while later eligible different
   assert.equal(getIssue(okB.id)!.status, "developing");
   assert.equal(getIssue(blocked.id)!.status, "ready");
   assert.equal(getIssue(capped.id)!.status, "ready");
-  assert.match(getQueuedEntryForIssue(blocked.id)?.waitReason ?? "", /waiting on NOT-1/);
+  assert.match(getQueuedEntryForIssue(blocked.id)?.waitReason ?? "", /Blocked by NOT-1/);
   assert.match(getQueuedEntryForIssue(capped.id)?.waitReason ?? "", /capped/i);
 });
 
@@ -1206,7 +1206,7 @@ test("NOT-215: lowering 2 → 1 never preempts; admission pauses until occupancy
   assert.equal(getIssue(a.id)!.status, "developing", "lowering never stops running work");
   assert.equal(getIssue(b.id)!.status, "developing", "lowering never stops running work");
   assert.equal(getIssue(c.id)!.status, "ready");
-  assert.match(getQueuedEntryForIssue(c.id)?.waitReason ?? "", /waiting for slot/);
+  assert.match(getQueuedEntryForIssue(c.id)?.waitReason ?? "", /Waiting for slot/);
 
   const over = getAdmissionStatus();
   assert.equal(over.active, 2);
@@ -1256,7 +1256,7 @@ test("NOT-378: limit 5 fills all five slots in one tick across same and differen
   assert.equal(instanceCount(sixth.id), 0);
   // Live global wait reason on read — never a repository-slot reason anywhere.
   const live = queueStatusForIssue(sixth.id)?.waitReason ?? "";
-  assert.match(live, /waiting for slot/);
+  assert.match(live, /Waiting for slot/);
   assert.doesNotMatch(live, /repository slot/);
   for (const read of listQueuedEntriesForRead()) {
     assert.doesNotMatch(read.waitReason ?? "", /repository slot/);
@@ -1264,7 +1264,7 @@ test("NOT-378: limit 5 fills all five slots in one tick across same and differen
 
   // A second tick persists the slot reason and admits nothing new.
   assert.equal(await admitNext(), null);
-  assert.match(getQueuedEntryForIssue(sixth.id)?.waitReason ?? "", /waiting for slot/);
+  assert.match(getQueuedEntryForIssue(sixth.id)?.waitReason ?? "", /Waiting for slot/);
   assert.equal(instanceCount(sixth.id), 0);
 });
 
@@ -1303,7 +1303,7 @@ test("NOT-378: declared blockers skip ahead correctly with five slots; the waite
   assert.equal(instanceCount(blocked.id), 0);
   const entry = getQueuedEntryForIssue(blocked.id)!;
   assert.equal(entry.state, "queued");
-  assert.match(entry.waitReason ?? "", /waiting on NOT-1/);
+  assert.match(entry.waitReason ?? "", /Blocked by NOT-1/);
   assert.doesNotMatch(entry.waitReason ?? "", /repository slot/);
 
   // The declared blocker is satisfied and a slot frees — the next tick admits the waiter.
@@ -1336,7 +1336,7 @@ test("NOT-378: lowering 5 → 2 never preempts; admission pauses until occupancy
     assert.equal(getIssue(issue.id)!.status, "developing", "lowering never stops running work");
   }
   assert.equal(getIssue(waiter.id)!.status, "ready");
-  assert.match(getQueuedEntryForIssue(waiter.id)?.waitReason ?? "", /waiting for slot/);
+  assert.match(getQueuedEntryForIssue(waiter.id)?.waitReason ?? "", /Waiting for slot/);
 
   const over = getAdmissionStatus();
   assert.equal(over.active, 5);
@@ -1409,7 +1409,7 @@ test("NOT-215: ungated human resume may exceed the limit; status reports over-ca
   enqueueIssue(c.id);
   assert.equal(await admitNext(), null);
   assert.equal(getIssue(c.id)!.status, "ready");
-  assert.match(getQueuedEntryForIssue(c.id)?.waitReason ?? "", /waiting for slot/);
+  assert.match(getQueuedEntryForIssue(c.id)?.waitReason ?? "", /Waiting for slot/);
   assert.equal(getIssue(a.id)!.status, "developing", "over-cap never preempts running work");
   assert.equal(getIssue(b.id)!.status, "developing", "over-cap never preempts running work");
 });
@@ -1733,4 +1733,59 @@ test("NOT-733: account switch admits past the previous account's cap", async () 
   } finally {
     setAccountIdentityForTests(null);
   }
+});
+
+test("NOT-921: wait reasons compose slot and unresolved Linear IDs without titles or states", async () => {
+  const { formatQueueWaitReason, blockedByIdsFromWaitReason } = await import("./admission.js");
+  const { unsatisfiedBlockerIds, unsatisfiedBlockerReason } = await import("./dependencies.js");
+
+  // Two unresolved blockers; a resolved third (completed) is excluded everywhere below.
+  const blockers = [
+    { id: "", identifier: "NOT-904", stateName: "In Progress", stateType: "started" },
+    { id: "", identifier: "NOT-910", stateName: "Todo", stateType: "unstarted" },
+    { id: "", identifier: "NOT-911", stateName: "Done", stateType: "completed" },
+  ];
+  assert.deepEqual(unsatisfiedBlockerIds(blockers), ["NOT-904", "NOT-910"]);
+  assert.equal(unsatisfiedBlockerReason(blockers), "Blocked by NOT-904, NOT-910");
+
+  const cases: Array<{ waitingForSlot: boolean; blockedByIds: string[]; expected: string }> = [
+    { waitingForSlot: true, blockedByIds: [], expected: "Waiting for slot" },
+    {
+      waitingForSlot: false,
+      blockedByIds: ["NOT-904", "NOT-910"],
+      expected: "Blocked by NOT-904, NOT-910",
+    },
+    {
+      waitingForSlot: true,
+      blockedByIds: ["NOT-904", "NOT-910"],
+      expected: "Waiting for slot · Blocked by NOT-904, NOT-910",
+    },
+  ];
+  for (const { waitingForSlot, blockedByIds, expected } of cases) {
+    const actual = formatQueueWaitReason({ waitingForSlot, blockedByIds });
+    assert.equal(actual, expected);
+    // No running titles, counts, or parenthesized states leak into the shared vocabulary.
+    assert.doesNotMatch(actual ?? "", /running:/);
+    assert.doesNotMatch(actual ?? "", /\(.*\)/);
+  }
+
+  // Clearing either condition leaves only the other reason.
+  assert.equal(
+    formatQueueWaitReason({ waitingForSlot: false, blockedByIds: ["NOT-904", "NOT-910"] }),
+    "Blocked by NOT-904, NOT-910"
+  );
+  assert.equal(formatQueueWaitReason({ waitingForSlot: true, blockedByIds: [] }), "Waiting for slot");
+
+  // The read model recomposes from persisted prose — new and legacy alike.
+  assert.deepEqual(blockedByIdsFromWaitReason("Blocked by NOT-904, NOT-910"), ["NOT-904", "NOT-910"]);
+  assert.deepEqual(
+    blockedByIdsFromWaitReason("Waiting for slot · Blocked by NOT-904, NOT-910"),
+    ["NOT-904", "NOT-910"]
+  );
+  assert.deepEqual(blockedByIdsFromWaitReason("waiting on NOT-904 (In Progress), NOT-910 (Todo)"), [
+    "NOT-904",
+    "NOT-910",
+  ]);
+  assert.deepEqual(blockedByIdsFromWaitReason("Waiting for slot"), []);
+  assert.deepEqual(blockedByIdsFromWaitReason(null), []);
 });

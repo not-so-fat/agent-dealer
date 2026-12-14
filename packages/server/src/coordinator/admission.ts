@@ -52,9 +52,55 @@ import {
   blockerUnavailableReason,
   DEPENDENCY_STATE_UNAVAILABLE,
   isDependencyTracked,
+  unsatisfiedBlockerIds,
   unsatisfiedBlockerReason,
   type BlockerSnapshot,
 } from "./dependencies.js";
+
+/**
+ * NOT-921: the shared Dealer wait-reason vocabulary. Capacity and unresolved Linear
+ * identifiers compose with ` · ` — never ticket titles, running names, counts, or states.
+ * Other diagnostics (health, readiness, unavailable data) keep their own prose.
+ */
+export const SLOT_WAIT_REASON = "Waiting for slot";
+
+export function formatQueueWaitReason(args: {
+  waitingForSlot: boolean;
+  blockedByIds: string[];
+}): string | null {
+  const parts: string[] = [];
+  if (args.waitingForSlot) parts.push(SLOT_WAIT_REASON);
+  const ids = args.blockedByIds.filter((id) => id.length > 0);
+  if (ids.length > 0) parts.push(`Blocked by ${ids.join(", ")}`);
+  if (parts.length === 0) return null;
+  return parts.join(" · ");
+}
+
+/**
+ * NOT-921: blocker identifiers carried in a persisted wait reason, new
+ * (`Blocked by NOT-904, NOT-910`) or legacy (`waiting on NOT-1 (In Progress), ...`).
+ * Anything else (health, readiness, unavailable data, slot-only) yields no IDs.
+ */
+export function blockedByIdsFromWaitReason(reason: string | null | undefined): string[] {
+  if (!reason) return [];
+  const blockedBy = reason.match(/blocked by\s+(.+)/i);
+  if (blockedBy?.[1]) {
+    // New format never carries states — but strip a parenthesized suffix per part anyway
+    // so a mixed legacy row cannot leak states into the recomposed reason.
+    return blockedBy[1]
+      .split(",")
+      .map((part) => part.split("(")[0]!.trim())
+      .filter((id) => id.length > 0);
+  }
+  const waitingOn = reason.match(/waiting on\s+(.+)/i);
+  if (waitingOn?.[1]) {
+    return waitingOn[1]
+      .split(",")
+      .map((part) => part.split("(")[0]!.trim())
+      .filter((id) => id.length > 0);
+  }
+  return [];
+}
 
 /** Statuses that occupy an admission slot (Decision 2). */
 export const occupyingStatuses = new Set<IssueStatus>(["developing", "reviewing", "repairing"]);
@@ -376,14 +422,30 @@ export async function admitNext(): Promise<AdmittedIssue | null> {
   }
 
   // NOT-168: capacity-full time is durable evidence, not just a read-time overlay.
-  // Persist the slot reason only where it differs — setQueueWaitReason no-ops on
+  // Persist the composed reason only where it differs — setQueueWaitReason no-ops on
   // repeats, so a full system writes once per entry per transition, never per tick.
+  // NOT-921: a full system still resolves declared Linear blockers, so an issue queued
+  // while full reads `Waiting for slot · Blocked by ...` instead of slot-only. Each part
+  // refreshes independently: clearing blockers persists slot-only, freeing a slot lets
+  // the next tick persist the blocker-only reason. Other gates (health, readiness,
+  // unavailable data) stay masked until a slot frees, as before.
   if (freeSlots <= 0) {
-    const slotReason = slotWaitReason();
-    if (slotReason) {
-      for (const entry of listQueuedEntries()) {
-        setQueueWaitReason(entry.id, slotReason);
+    const fullEntries = listQueuedEntries();
+    const fullIssues = fullEntries
+      .map((entry) => getIssue(entry.issueId))
+      .filter((issue): issue is Issue => issue !== null);
+    const fullBlockers = await blockerSnapshotFor(fullIssues);
+    for (const entry of fullEntries) {
+      const issue = getIssue(entry.issueId);
+      let blockedByIds: string[] = [];
+      if (issue && isDependencyTracked(issue)) {
+        const snapshot = fullBlockers.get(issue.externalId);
+        // Missing snapshot means unknown, not unblocked — but when full the slot part
+        // is the durable evidence; the unavailable diagnostic surfaces once a slot frees.
+        if (snapshot) blockedByIds = unsatisfiedBlockerIds(snapshot);
       }
+      const combined = formatQueueWaitReason({ waitingForSlot: true, blockedByIds });
+      if (combined) setQueueWaitReason(entry.id, combined);
     }
     return null;
   }
@@ -398,8 +460,8 @@ export async function admitNext(): Promise<AdmittedIssue | null> {
   // serially stalls this loop, which worker-loop runs before any real work dispatch.
   //
   // Same shape for NOT-104's blocker snapshot: one batched, timeout-bounded Linear query
-  // for the whole remaining queue, and only on a tick that actually has a slot to fill —
-  // the early return above means a busy system makes zero Linear calls.
+  // for the whole remaining queue. NOT-921: the full-capacity path above already fetched
+  // its own snapshot, so a busy system still makes one batched call per tick.
   const queuedIssues = remaining
     .map((entry) => getIssue(entry.issueId))
     .filter((issue): issue is Issue => issue !== null);
@@ -467,15 +529,12 @@ export async function admitNext(): Promise<AdmittedIssue | null> {
 }
 
 /**
- * NOT-118 read-time wait reason. `admitNext` returns before evaluating anything when no
- * slot is free, so a full system would otherwise leave every queued entry with no reason
- * (or a stale one from an earlier tick). Derived on read instead of written every tick.
+ * NOT-118 read-time wait reason. NOT-921: exactly `Waiting for slot` — never running
+ * titles, IDs, names, or counts. The row's own title stays separate in the UI.
  */
 export function slotWaitReason(): string | null {
-  const running = listIssues([...occupyingStatuses]);
-  if (capacityPolicy(running.map((i) => ({ id: i.id, status: i.status }))) > 0) return null;
-  const titles = running.map((i) => i.title).join(", ");
-  return titles ? `waiting for slot — running: ${titles}` : "waiting for slot";
+  if (capacityPolicy(listOccupyingIssues()) > 0) return null;
+  return SLOT_WAIT_REASON;
 }
 
 /**
@@ -488,22 +547,46 @@ const staleRepositorySlotReason = /waiting for repository slot/;
 
 /**
  * The queue as operators read it: 1-based positions (rank, not the raw stored column, which
- * legacy rows may have left sparse) and the current blocker per entry. While capacity is
- * full that blocker *is* the missing slot, so the derived reason wins over whatever an
- * earlier tick persisted; once a slot frees, the entry's own reason (missing acceptance
- * criteria, unhealthy agent, capped runtime) surfaces again on the next tick.
+ * legacy rows may have left sparse) and the current blocker per entry.
+ *
+ * NOT-921: the slot part is live on every read while the blocker part comes from the last
+ * persisted tick. When full, every row carries the live `Waiting for slot` plus any blocker
+ * IDs its persisted reason names (`Waiting for slot · Blocked by ...`); other persisted
+ * diagnostics (health, readiness, unavailable data) stay masked until a slot frees, as
+ * before. When free, a stale persisted slot part clears live to the blocker-only reason
+ * (or "next up"), and legacy blocker prose normalizes to `Blocked by ...` without states.
  */
 export function listQueuedEntriesForRead(): QueueEntryView[] {
-  const slotReason = slotWaitReason();
-  return listQueuedEntries().map((entry, index) => ({
-    ...entry,
-    position: index + 1,
-    waitReason:
-      slotReason ??
-      (entry.waitReason && staleRepositorySlotReason.test(entry.waitReason)
-        ? null
-        : entry.waitReason),
-  }));
+  const waitingForSlot = slotWaitReason() !== null;
+  return listQueuedEntries().map((entry, index) => {
+    let persisted = entry.waitReason;
+    if (persisted && staleRepositorySlotReason.test(persisted)) persisted = null;
+    // Pre-NOT-921 slot rows carried running titles (`waiting for slot — running: ...`).
+    // They never surface: when full they recompose to the live slot reason below, and
+    // when free they are stale capacity. Slot-only (new or legacy) has no blocker IDs.
+    const slotOnlyWithoutBlockers =
+      persisted != null &&
+      /waiting for slot/i.test(persisted) &&
+      blockedByIdsFromWaitReason(persisted).length === 0;
+    let waitReason: string | null;
+    if (waitingForSlot) {
+      const blockedByIds = blockedByIdsFromWaitReason(persisted);
+      waitReason = formatQueueWaitReason({ waitingForSlot: true, blockedByIds });
+    } else if (persisted == null || slotOnlyWithoutBlockers) {
+      waitReason = null;
+    } else {
+      const blockedByIds = blockedByIdsFromWaitReason(persisted);
+      if (blockedByIds.length > 0) {
+        // Blocker-only (new or legacy) or stale combined: strip any stale slot part and
+        // normalize legacy `waiting on ... (state)` to identifiers-only.
+        waitReason = formatQueueWaitReason({ waitingForSlot: false, blockedByIds });
+      } else {
+        // Health, readiness, capped runtime, unavailable data — own prose, unchanged.
+        waitReason = persisted;
+      }
+    }
+    return { ...entry, position: index + 1, waitReason };
+  });
 }
 
 export function queueStatusForIssue(
@@ -608,8 +691,18 @@ export async function executeIssueNow(issueId: string): Promise<ExecuteIssueOutc
   // Fail-closed pre-checks, same order as the admitNext walk: global capacity, then
   // the shared eligibility rules. Read-only — the queue is never written on any path
   // below except startWorkflowCore's own force-admit.
+  // NOT-921: a full system still resolves declared blockers so the refusal names both
+  // causes (`Waiting for slot · Blocked by ...`), like the queue wait reason.
   if (capacityPolicy(listOccupyingIssues()) <= 0) {
-    return { state: "refused", reason: slotWaitReason() ?? "waiting for slot" };
+    const fullBlockers = await blockerSnapshotFor([issue]);
+    let blockedByIds: string[] = [];
+    if (isDependencyTracked(issue)) {
+      const snapshot = fullBlockers.get(issue.externalId);
+      if (snapshot) blockedByIds = unsatisfiedBlockerIds(snapshot);
+    }
+    const reason =
+      formatQueueWaitReason({ waitingForSlot: true, blockedByIds }) ?? SLOT_WAIT_REASON;
+    return { state: "refused", reason };
   }
   const [deckOnline, blockers] = await Promise.all([
     checkAgentDeckHealth(),
@@ -634,7 +727,7 @@ export async function executeIssueNow(issueId: string): Promise<ExecuteIssueOutc
         throw new StartPreconditionError(409, activeWorkflowConflictMessage(issueId));
       }
       if (capacityPolicy(listOccupyingIssues()) <= 0) {
-        throw new StartPreconditionError(409, slotWaitReason() ?? "waiting for slot");
+        throw new StartPreconditionError(409, slotWaitReason() ?? SLOT_WAIT_REASON);
       }
       return startWorkflowCore(issueId);
     })();
@@ -666,8 +759,16 @@ export async function refreshQueueWaitReasonForIssue(
   const issue = getIssue(issueId);
   if (!issue) return null;
   if (capacityPolicy(listOccupyingIssues()) <= 0) {
-    const slotReason = slotWaitReason();
-    if (slotReason) setQueueWaitReason(entry.id, slotReason);
+    // NOT-921: same composed full-capacity reason as admitNext — slot plus any
+    // unresolved Linear identifiers, each part refreshing independently.
+    const fullBlockers = await blockerSnapshotFor([issue]);
+    let blockedByIds: string[] = [];
+    if (isDependencyTracked(issue)) {
+      const snapshot = fullBlockers.get(issue.externalId);
+      if (snapshot) blockedByIds = unsatisfiedBlockerIds(snapshot);
+    }
+    const combined = formatQueueWaitReason({ waitingForSlot: true, blockedByIds });
+    if (combined) setQueueWaitReason(entry.id, combined);
     return queueStatusForIssue(issueId);
   }
   const [deckOnline, blockers] = await Promise.all([

@@ -15,8 +15,9 @@ import { setMaxActiveIssues } from "../repository/admission-settings.js";
 import { getAdmissionStatus, listQueuedEntriesForRead } from "../coordinator/admission.js";
 
 export async function registerQueueRoutes(app: FastifyInstance): Promise<void> {
-  /** NOT-118: positions are 1-based ranks and a full system derives its own
-   * "waiting for slot — running: X" reason at read time (never written per tick). */
+  /** NOT-118 positions are 1-based ranks. NOT-921: the read model composes the live
+   * slot part with persisted blocker IDs (`Waiting for slot · Blocked by ...`) — the same
+   * concise reason feeds the queue list, tooltip, and detail views. */
   app.get("/api/queue", async () => {
     return listQueuedEntriesForRead();
   });
