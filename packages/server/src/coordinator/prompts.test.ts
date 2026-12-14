@@ -919,3 +919,55 @@ test("NOT-728: developer and reviewer prompts send scratch to $TMPDIR and delive
   const reviewer = buildReviewerPrompt(reviewerBase);
   assert.match(reviewer, /Use `\$TMPDIR` for scratch \(it is deleted when the session ends\) and keep deliverables in the worktree\./);
 });
+
+// NOT-964: a self-contained review proceeds when Deck tools are absent — the
+// exception takes precedence over the bind-first requirement, in both first
+// and repair rounds. Configured failures, incomplete briefs, and required
+// playbooks keep the gate.
+test("NOT-964: reviewer prompt lets a self-contained review skip Deck bootstrap when tools are absent (first and repair rounds)", () => {
+  const exception =
+    "If Agent Deck MCP tools are absent in this read-only review and the supplied task and acceptance criteria are complete, skip Deck bootstrap and review the diff and test evidence directly.";
+  for (const round of [1, 2]) {
+    const prompt = buildReviewerPrompt({ ...reviewerBase, round, worktreePath: "/wt", deckId: "deck-1" });
+    assert.ok(prompt.includes(exception), `round ${round} must carry the Deck-absent exception verbatim`);
+    assert.match(prompt, /This exception takes precedence over the bind-first requirement in this section\./);
+    // The bind gate stays for the configured case — the exception qualifies it, not removes it.
+    assert.match(prompt, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
+    assert.match(prompt, /bootstrap is a hard gate/i);
+    // Configured failures, incomplete briefs, and required playbooks retain the gate.
+    assert.match(prompt, /bootstrap gate still applies/);
+    assert.match(prompt, /If the tools are present but bind_workspace, get_bound_deck, or any configured get_playbook call fails/);
+    assert.match(prompt, /only reference a ticket id/);
+    assert.match(prompt, /require Deck context or playbooks/);
+  }
+});
+
+// NOT-964: without a configured deck the reviewer prompt has no unconditional
+// misconfigured stop — a complete brief still reviews from supplied evidence,
+// while incomplete briefs keep the gate.
+test("NOT-964: deckless reviewer prompt carries the exception without an unconditional stop", () => {
+  const prompt = buildReviewerPrompt(reviewerBase);
+  assert.ok(
+    prompt.includes("If Agent Deck MCP tools are absent in this read-only review and the supplied task and acceptance criteria are complete, skip Deck bootstrap and review the diff and test evidence directly."),
+    "deckless reviewer must still carry the exception"
+  );
+  assert.match(prompt, /This exception takes precedence over the bind-first requirement/);
+  assert.doesNotMatch(prompt, /misconfigured: Agent Deck is required but missing/);
+  assert.doesNotMatch(prompt, /do not improvise without the deck/i);
+  assert.match(prompt, /bootstrap gate still applies/);
+  assert.match(prompt, /only reference a ticket id/);
+});
+
+// NOT-964: developers keep the unconditional gate — no reviewer exception leaks
+// into either the configured bootstrap or the misconfigured stop.
+test("NOT-964: developer prompt keeps the unconditional gate with no reviewer exception", () => {
+  const withDeck = buildDeveloperPrompt({ taskSnapshot, round: 1, worktreePath: "/wt", deckId: "deck-1" });
+  assert.match(withDeck, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
+  assert.match(withDeck, /bootstrap is a hard gate/i);
+  assert.doesNotMatch(withDeck, /If Agent Deck MCP tools are absent/);
+  assert.doesNotMatch(withDeck, /takes precedence over the bind-first/);
+  assert.doesNotMatch(withDeck, /bootstrap gate still applies/);
+  const misconfigured = buildDeveloperPrompt({ taskSnapshot, round: 1, worktreePath: "/wt", deckId: null });
+  assert.match(misconfigured, /misconfigured: Agent Deck is required but missing/);
+  assert.doesNotMatch(misconfigured, /If Agent Deck MCP tools are absent/);
+});
