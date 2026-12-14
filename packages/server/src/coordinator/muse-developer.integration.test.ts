@@ -37,8 +37,16 @@ const RECORD = path.join(process.env.AGENT_DEALER_HOME, "muse-invocation.json");
 process.env.FAKE_MUSE_RECORD = RECORD;
 
 const { migrate, getDb } = await import("../db/index.js");
-const { MUSE_CODE_CONTRIBUTOR_MODEL, parseProfileSnapshot } = await import("@agent-dealer/shared");
-const { createAgent } = await import("../repository/agents.js");
+const { MUSE_CODE_CONTRIBUTOR_MODEL, MUSE_CODE_EMBER_MODEL, parseProfileSnapshot } = await import("@agent-dealer/shared");
+const {
+  AgentModelSelectionError,
+  createAgent,
+  getAgent,
+  listAgents,
+  museModelSelectionError,
+  reviewerAssignmentError,
+  updateAgent,
+} = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
 const { listWorkerSessionsForIssue } = await import("../repository/worker-sessions.js");
 const { listWorkItemsForIssue } = await import("../repository/work-items.js");
@@ -715,4 +723,159 @@ test("a missing deckId fails before spawn: nothing is written and no process sta
   } finally {
     fs.rmSync(wt, { recursive: true, force: true });
   }
+});
+
+// ── NOT-919: Muse Dev model selection — profile round-trip, launch, log evidence ─────────────
+
+test("NOT-919: a Muse Dev profile saves and reloads Ember and Spark; unset and existing Spark profiles keep Spark", () => {
+  const ember = createAgent({ name: `muse-ember-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID, defaultModel: MUSE_CODE_EMBER_MODEL });
+  assert.equal(getAgent(ember.id)!.defaultModel, MUSE_CODE_EMBER_MODEL, "Ember round-trips");
+  // Restoring Spark is one profile edit.
+  assert.equal(updateAgent(ember.id, { defaultModel: MUSE_CODE_CONTRIBUTOR_MODEL })!.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL);
+  assert.equal(getAgent(ember.id)!.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL, "Spark round-trips");
+  assert.equal(updateAgent(ember.id, { defaultModel: MUSE_CODE_EMBER_MODEL })!.defaultModel, MUSE_CODE_EMBER_MODEL);
+  // An edit that does not touch the model keeps the selection.
+  assert.equal(updateAgent(ember.id, { name: `renamed-${Math.random()}` })!.defaultModel, MUSE_CODE_EMBER_MODEL);
+
+  // Unset → Spark, on create and when explicitly cleared.
+  const unset = createAgent({ name: `muse-unset-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID });
+  assert.equal(unset.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL);
+  assert.equal(updateAgent(ember.id, { defaultModel: null })!.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL);
+
+  // An existing Spark profile (pre-NOT-919 row) keeps Spark through unrelated edits.
+  const legacy = createAgent({ name: `muse-legacy-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID });
+  assert.equal(updateAgent(legacy.id, { purpose: "existing Spark profile" })!.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL);
+  // A legacy row with no stored model, and a row switched in from another runtime, resolve to Spark.
+  getDb().prepare("UPDATE agents SET default_model = NULL WHERE id = ?").run(legacy.id);
+  assert.equal(updateAgent(legacy.id, { purpose: "legacy null" })!.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL);
+  const codex = createAgent({ name: `codex-${Math.random()}`, runtime: "codex_local", deckId: TEST_DECK_ID, defaultModel: "gpt-5.6-sol" });
+  assert.equal(updateAgent(codex.id, { runtime: "muse_code" })!.defaultModel, MUSE_CODE_CONTRIBUTOR_MODEL);
+});
+
+test("NOT-919: unsupported Muse model ids are rejected before save, and before launch", async () => {
+  for (const bad of ["muse-ember-9.9", "gpt-5.6-sol", "muse-spark-1.3"]) {
+    assert.match(museModelSelectionError("muse_code", bad) ?? "", /Unsupported Muse Code model/, bad);
+    const name = `muse-bad-${Math.random()}`;
+    assert.throws(
+      () => createAgent({ name, runtime: "muse_code", deckId: TEST_DECK_ID, defaultModel: bad }),
+      AgentModelSelectionError
+    );
+    assert.equal(listAgents().some((a) => a.name === name), false, "nothing stored");
+  }
+  assert.equal(museModelSelectionError("muse_code", MUSE_CODE_EMBER_MODEL), null);
+  assert.equal(museModelSelectionError("muse_code", null), null);
+  assert.equal(museModelSelectionError("codex_local", "anything"), null, "other runtimes are unaffected");
+  const ember = createAgent({ name: `muse-keep-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID, defaultModel: MUSE_CODE_EMBER_MODEL });
+  assert.throws(() => updateAgent(ember.id, { defaultModel: "muse-ember-9.9" }), AgentModelSelectionError);
+  assert.equal(getAgent(ember.id)!.defaultModel, MUSE_CODE_EMBER_MODEL, "a rejected edit changes nothing");
+
+  // A frozen snapshot carrying an unsupported id (e.g. a row edited outside Dealer) never launches.
+  const wt = scratchWorktree();
+  try {
+    await assert.rejects(
+      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000919", { model: "muse-ember-9.9" })),
+      /Unsupported Muse Code developer model/
+    );
+    assert.equal(fs.existsSync(RECORD), false, "no Muse process ever started");
+  } finally {
+    fs.rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test("NOT-919: Muse stays ineligible for review whichever model it selects", () => {
+  for (const model of [MUSE_CODE_EMBER_MODEL, MUSE_CODE_CONTRIBUTOR_MODEL]) {
+    const muse = createAgent({ name: `muse-rev-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID, defaultModel: model });
+    assert.match(reviewerAssignmentError(muse.id) ?? "", /Muse Code cannot be a reviewer \(developer role only\)/, model);
+  }
+});
+
+/** The developer session's normalized log `result` event — where the confirmed model is logged. */
+function loggedMuseResult(issueId: string): { requestedModel: string; confirmedModel: string | null; failure: unknown } {
+  const dev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
+  const logPath = dev.logPath;
+  assert.ok(logPath, "the developer session records its log path");
+  const line = fs.readFileSync(logPath, "utf8").split("\n").find((l) => l.includes('"type":"result"'));
+  assert.ok(line, "the session log carries a result event");
+  const { muse } = JSON.parse(line) as { muse: { requestedModel: string; confirmedModel: string | null; failure: unknown } };
+  return { requestedModel: muse.requestedModel, confirmedModel: muse.confirmedModel, failure: muse.failure };
+}
+
+test("NOT-919 exit predicate: a Muse Dev session confirms Ember in its log; switching back confirms Spark with the same developer-only restrictions", async () => {
+  const shapes: string[][] = [];
+  const dev = createAgent({ name: `muse-pilot-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID, defaultModel: MUSE_CODE_EMBER_MODEL });
+  const rev = createAgent({ name: `rev-${Math.random()}`, runtime: "codex_local", deckId: TEST_DECK_ID });
+  registerMuseDeveloper();
+  process.env.FAKE_MUSE_SCENARIO = "success";
+  for (const model of [MUSE_CODE_EMBER_MODEL, MUSE_CODE_CONTRIBUTOR_MODEL]) {
+    if (model === MUSE_CODE_CONTRIBUTOR_MODEL) {
+      // Restore Spark: one profile edit, no other change.
+      updateAgent(dev.id, { defaultModel: MUSE_CODE_CONTRIBUTOR_MODEL });
+    }
+    // Each run starts like a fresh test: the previous issue's queued review must not hold the slot.
+    getDb().exec("DELETE FROM work_items");
+    fs.rmSync(RECORD, { force: true });
+    const issueId = createIssue({
+      title: `Pilot ${model}`,
+      description: "Build the widget.",
+      acceptanceCriteria: "Widget renders.",
+      repo,
+      baseBranch: "main",
+      developerAgentId: dev.id,
+      reviewerAgentId: rev.id,
+      maxReviewRounds: 3,
+      maxInfraAttempts: 3,
+      source: "manual",
+    }).id;
+    assert.equal(startWorkflow(issueId).ok, true);
+    await pump();
+
+    assert.equal(getIssue(issueId)!.status, "reviewing", `${model} session handed off`);
+    const session = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
+    assert.equal(parseProfileSnapshot(session.profileSnapshotJson)!.model, model, "the frozen snapshot carries the selection");
+    const rec = recorded();
+    assert.equal(rec.argv.filter((a) => a === "--model").length, 1);
+    assert.equal(rec.argv[rec.argv.indexOf("--model") + 1], model, "launched with exactly the selected --model");
+    expectDeckSettings(rec, issueId);
+    const masked = [...rec.argv];
+    for (const flag of ["--model", "--session-id", "--prompt-file"]) masked[masked.indexOf(flag) + 1] = "<value>";
+    shapes.push(masked);
+
+    const logged = loggedMuseResult(issueId);
+    console.log(`[NOT-919] developer session log (${model}): ${JSON.stringify({ type: "result", muse: logged })}`);
+    assert.deepEqual(logged, { requestedModel: model, confirmedModel: model, failure: null });
+    assert.equal(listUsageEventsForIssue(issueId)[0]!.model, model, "usage records the confirmed model");
+  }
+  assert.deepEqual(shapes[0], shapes[1], "Spark and Ember launch with identical developer-only restrictions");
+  assert.ok(!shapes[0]!.includes("--disable-write") && !shapes[0]!.includes("--disable-shell"));
+});
+
+test("NOT-919: an Ember session the runtime does not confirm fails visibly and records no model as having run", async () => {
+  const dev = createAgent({ name: `muse-unconf-${Math.random()}`, runtime: "muse_code", deckId: TEST_DECK_ID, defaultModel: MUSE_CODE_EMBER_MODEL });
+  const rev = createAgent({ name: `rev-${Math.random()}`, runtime: "codex_local", deckId: TEST_DECK_ID });
+  registerMuseDeveloper();
+  process.env.FAKE_MUSE_SCENARIO = "unconfirmed-model";
+  const issueId = createIssue({
+    title: "Unconfirmed",
+    description: "Build the widget.",
+    acceptanceCriteria: "Widget renders.",
+    repo,
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+  }).id;
+  startWorkflow(issueId);
+  await pump();
+
+  assert.notEqual(getIssue(issueId)!.status, "reviewing");
+  const session = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
+  assert.equal(session.status, "failed");
+  const logged = loggedMuseResult(issueId);
+  console.log(`[NOT-919] unconfirmed session log: ${JSON.stringify({ type: "result", muse: logged })}`);
+  assert.equal(logged.requestedModel, MUSE_CODE_EMBER_MODEL);
+  assert.equal(logged.confirmedModel, null);
+  assert.match(JSON.stringify(logged.failure), /server did not confirm model muse-ember-1\.1/);
+  assert.equal(listUsageEventsForIssue(issueId)[0]!.model, null, "the requested model is never credited as having run");
 });

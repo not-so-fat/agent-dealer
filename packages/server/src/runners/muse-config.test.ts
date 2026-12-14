@@ -4,8 +4,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  MUSE_CODE_CONTRIBUTOR_MODEL,
+  MUSE_CODE_DEVELOPER_MODELS,
+  MUSE_CODE_EMBER_MODEL,
+  reviewerIneligibilityReason,
+} from "@agent-dealer/shared";
+import {
+  allowedMuseModels,
   assertMuseArgv,
   buildMuseArgv,
+  MUSE_DEVELOPER_MODELS,
+  MUSE_EMBER_MODEL,
+  MUSE_MODEL,
   MuseIsolationError,
   NOT_177_EVIDENCE,
   prepareMuseAttempt as prepareMuseAttemptPinned,
@@ -717,4 +727,85 @@ test("Muse settings carry the exact correlation header only when the session has
     );
   assert.equal(code(bad), "invalid_input");
   assert.deepEqual(fs.readdirSync(fxBad.baseDir), []);
+});
+
+// ── NOT-919: developer model selection (Spark default, Ember pilot) ───────────
+
+test("NOT-919: the launch guard's developer models match the shared profile list", () => {
+  assert.deepEqual([...MUSE_DEVELOPER_MODELS], [...MUSE_CODE_DEVELOPER_MODELS]);
+  assert.equal(MUSE_MODEL, MUSE_CODE_CONTRIBUTOR_MODEL);
+  assert.equal(MUSE_EMBER_MODEL, MUSE_CODE_EMBER_MODEL);
+  assert.deepEqual([...allowedMuseModels("developer")], ["muse-spark-1.3-contributor", "muse-ember-1.1"]);
+  assert.deepEqual([...allowedMuseModels("reviewer")], ["muse-spark-1.3-contributor"], "reviewers stay on Spark");
+});
+
+test("NOT-919: each allowed developer model launches with exactly that --model and verifies", () => {
+  for (const model of [MUSE_EMBER_MODEL, MUSE_MODEL]) {
+    const fx = fixture();
+    const attempt = prepareMuseAttemptPinned(input(fx, "developer", { model }));
+    try {
+      assert.equal(attempt.argv.filter((a) => a === "--model").length, 1);
+      assert.equal(attempt.argv[attempt.argv.indexOf("--model") + 1], model);
+      assert.equal(attempt.argv.includes("--disable-write"), false);
+      assert.equal(attempt.argv.includes("--disable-shell"), false);
+      assert.doesNotThrow(() => attempt.verify());
+      // The launch must carry the same selection: a swapped --model is not the approved launch.
+      const other = model === MUSE_MODEL ? MUSE_EMBER_MODEL : MUSE_MODEL;
+      const swapped = attempt.argv.map((a) => (a === model ? other : a));
+      assert.equal(code(() => attempt.verify({ cwd: attempt.cwd, argv: swapped, env: attempt.env, stdin: attempt.stdin })), "invalid_argv");
+    } finally {
+      attempt.cleanup();
+    }
+  }
+  // Unset stays Spark.
+  const fx = fixture();
+  const unset = prepareMuseAttemptPinned(input(fx, "developer"));
+  try {
+    assert.equal(unset.argv[unset.argv.indexOf("--model") + 1], MUSE_MODEL);
+  } finally {
+    unset.cleanup();
+  }
+});
+
+test("NOT-919: the argv guard rejects a --model that differs from the selection, a duplicate, or an unsupported id", () => {
+  const argvFor = (model: string) =>
+    buildMuseArgv({ role: "developer", sessionId: SESSION, maxModelSteps: 5, promptFile: "/prompt.txt", model });
+  const ember = argvFor(MUSE_EMBER_MODEL);
+  const spark = argvFor(MUSE_MODEL);
+  assert.doesNotThrow(() => assertMuseArgv(ember, "developer", MUSE_EMBER_MODEL));
+  assert.doesNotThrow(() => assertMuseArgv(spark, "developer", MUSE_MODEL));
+  assert.doesNotThrow(() => assertMuseArgv(spark, "developer"), "the selection defaults to Spark");
+  // Mismatched argument: argv says Ember, the selection is Spark (and vice versa).
+  assert.equal(code(() => assertMuseArgv(ember, "developer", MUSE_MODEL)), "invalid_argv");
+  assert.equal(code(() => assertMuseArgv(ember, "developer")), "invalid_argv");
+  assert.equal(code(() => assertMuseArgv(spark, "developer", MUSE_EMBER_MODEL)), "invalid_argv");
+  // A second --model cannot sneak a different model past the first.
+  const dup = [...ember.slice(0, -2), "--model", MUSE_MODEL, ...ember.slice(-2)];
+  assert.equal(code(() => assertMuseArgv(dup, "developer", MUSE_EMBER_MODEL)), "invalid_argv");
+  const dupEq = [...ember.slice(0, -2), `--model=${MUSE_MODEL}`, ...ember.slice(-2)];
+  assert.equal(code(() => assertMuseArgv(dupEq, "developer", MUSE_EMBER_MODEL)), "invalid_argv");
+  // Unsupported ids never build.
+  for (const bad of ["muse-ember-9.9", "some-other-model", ""]) {
+    assert.equal(code(() => argvFor(bad)), "invalid_argv", bad);
+  }
+  const fx = fixture();
+  assert.equal(code(() => prepareMuseAttemptPinned(input(fx, "developer", { model: "muse-ember-9.9" }))), "invalid_input");
+  assert.deepEqual(fs.readdirSync(fx.baseDir), [], "nothing written for an unsupported model");
+});
+
+test("NOT-919: Muse stays ineligible for review — Ember is never a reviewer model", async () => {
+  // Pinned evidence: a Muse reviewer is refused outright, whatever model it asks for.
+  for (const model of [MUSE_EMBER_MODEL, MUSE_MODEL]) {
+    const fx = fixture();
+    assert.equal(code(() => prepareMuseAttemptPinned(input(fx, "reviewer", { model }))), "unenforceable_restriction");
+    assert.deepEqual(fs.readdirSync(fx.baseDir), []);
+  }
+  // Even on a hypothetical build that proves reviewer enforcement, Ember is not a reviewer model.
+  const fx = fixture();
+  assert.equal(code(() => prepareMuseAttempt(input(fx, "reviewer", { model: MUSE_EMBER_MODEL }))), "invalid_input");
+  assert.equal(
+    code(() => buildMuseArgv({ role: "reviewer", sessionId: SESSION, maxModelSteps: 5, promptFile: "/prompt.txt", model: MUSE_EMBER_MODEL })),
+    "invalid_argv"
+  );
+  assert.equal(reviewerIneligibilityReason({ runtime: "muse_code" }), "Muse Code cannot be a reviewer (developer role only)");
 });

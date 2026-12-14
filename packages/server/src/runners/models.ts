@@ -7,6 +7,7 @@ import {
   CURSOR_DEFAULT_MODEL,
   CURSOR_SUBSCRIPTION_MODEL_IDS,
   MUSE_CODE_CONTRIBUTOR_MODEL,
+  MUSE_CODE_EMBER_MODEL,
 } from "@agent-dealer/shared";
 import { cursorInvokeArgs, resolveCursorBin, resolveCodexBin } from "../cli-env.js";
 
@@ -33,9 +34,13 @@ const CODEX_FALLBACK: RuntimeModelOption[] = [
   { id: "gpt-5.6-luna", label: "GPT-5.6 Luna" },
 ];
 
-/** Muse Code is pinned to the one contributor-tier model (NOT-177); there is no catalog probe. */
+/**
+ * Muse Code has no catalog probe: the developer may select exactly these (NOT-177 Spark default,
+ * NOT-919 Ember pilot). Spark stays first, the default for unset profiles.
+ */
 const MUSE_PINNED: RuntimeModelOption[] = [
   { id: MUSE_CODE_CONTRIBUTOR_MODEL, label: "Muse Spark 1.3 Contributor" },
+  { id: MUSE_CODE_EMBER_MODEL, label: "Muse Ember 1.1 (developer pilot)" },
 ];
 
 type ModelsResult = { models: RuntimeModelOption[]; source: "live" | "fallback" };
