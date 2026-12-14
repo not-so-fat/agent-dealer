@@ -105,8 +105,13 @@ export function isUiAffectingChange(changedFiles: readonly string[]): boolean {
 
 export type VisualEvidenceState = "available" | "missing" | "failed" | "not_applicable";
 
-/** Conclusions where the run completed and its captures are trustworthy. */
-const SUCCESS_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+/**
+ * Conclusions where the run completed and its captures are trustworthy.
+ * NOT-967: `skipped` is deliberately absent — a skipped draft run (Visual
+ * skips drafts by design) never authorizes a merge, even when it shares the
+ * head SHA. Skipped reads as `missing` below.
+ */
+const SUCCESS_CONCLUSIONS = new Set(["success", "neutral"]);
 
 /** Conclusions where the run reached a verdict and its captures are unusable. */
 const FAILED_CONCLUSIONS = new Set([
@@ -123,8 +128,9 @@ const FAILED_CONCLUSIONS = new Set([
  *
  * - `not_applicable`: the head is not UI-affecting (nothing to capture).
  * - `missing`: no run for this head, the run targets another SHA, the run has
- *   not completed, or a completed-successful run lacks any of the three
- *   artifacts. A stale-SHA run is never evidence, however green.
+ *   not completed, the run concluded `skipped` (a draft skip shares the SHA
+ *   but captured nothing), or a completed-successful run lacks any of the
+ *   three artifacts. A stale-SHA run is never evidence, however green.
  * - `failed`: the run for this head completed with a failure conclusion.
  * - `available`: a completed-successful run for this head with all three
  *   artifacts present.
@@ -154,8 +160,9 @@ export function classifyVisualEvidence(opts: {
  * fake that writes fixture files instead of shelling out to `gh`.
  */
 export interface VisualEvidenceFetcher {
-  /** The newest Visual run for exactly `headSha`, or null when the workflow
-   * never ran for it. Must only ever return an exact-SHA run. */
+  /** The newest usable Visual run for exactly `headSha`, or null when the
+   * workflow never ran for it. Must only ever return an exact-SHA run, and
+   * must never return a `skipped` draft run (NOT-967). */
   findRunForHead(opts: { cwd: string; headSha: string }): Promise<WorkflowRunInfo | null>;
   /** Downloads one artifact into `destDir` (files land directly inside it).
    * Throws when the artifact is absent or the download fails. */
@@ -175,8 +182,14 @@ export function githubVisualEvidenceFetcher(github: GithubAdapter): VisualEviden
     async findRunForHead({ cwd, headSha }) {
       const runs = await list({ cwd, workflow: VISUAL_WORKFLOW_FILE, commitSha: headSha });
       // `--commit` already filters server-side; re-verify client-side so a run
-      // for any other SHA can never slip through.
-      return runs.find((run) => run.headSha === headSha) ?? null;
+      // for any other SHA can never slip through. NOT-967: skipped draft runs
+      // share the head SHA but captured nothing, so they never count — pick
+      // the newest non-skipped run for the head.
+      return (
+        runs.find(
+          (run) => run.headSha === headSha && (run.conclusion ?? "").toLowerCase() !== "skipped"
+        ) ?? null
+      );
     },
     async downloadArtifact({ cwd, runId, name, destDir }) {
       await download({ cwd, runId, name, destDir });

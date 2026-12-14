@@ -19,7 +19,12 @@ const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import(
 const { claimWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { startWorkflow, applyCompletion } = await import("./commands.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
-const { setMergePrForTests, clearFinalizeInflightForTests } = await import("./auto-merge.js");
+const {
+  setMergePrForTests,
+  setReadyCiGateForTests,
+  setVisualEvidenceFetcherForTests,
+  clearFinalizeInflightForTests,
+} = await import("./auto-merge.js");
 const { managedRepoPath } = await import("../adapters/managed-repo.js");
 const { buildDeveloperPrompt } = await import("./prompts.js");
 const {
@@ -53,29 +58,33 @@ beforeEach(() => {
     DELETE FROM workflow_events;
     DELETE FROM findings;
     DELETE FROM review_publications;
-    DELETE FROM worker_sessions;
     DELETE FROM artifacts;
     DELETE FROM usage_events;
+    DELETE FROM worker_sessions;
     DELETE FROM workflow_instances;
     DELETE FROM issues;
   `);
   clearFinalizeInflightForTests();
   setMergePrForTests(async () => ({ ok: true }));
+  setReadyCiGateForTests(null);
+  setVisualEvidenceFetcherForTests(null);
   setConflictSyncGitExecForTests(null);
   setConflictSyncGithubForTests(null);
 });
 afterEach(() => {
   setMergePrForTests(null);
+  setReadyCiGateForTests(null);
+  setVisualEvidenceFetcherForTests(null);
   clearFinalizeInflightForTests();
   setConflictSyncGitExecForTests(null);
   setConflictSyncGithubForTests(null);
 });
 
-function newIssue(opts: { autoMerge?: boolean; repo?: string } = {}): string {
+function newIssue(opts: { autoMerge?: boolean; repo?: string; acceptanceCriteria?: string } = {}): string {
   return createIssue({
     title: "Coordinate me",
     description: "d",
-    acceptanceCriteria: "It works",
+    acceptanceCriteria: opts.acceptanceCriteria ?? "It works",
     repo: opts.repo ?? fixtureRepo,
     developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
     reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
@@ -2198,5 +2207,836 @@ test("NOT-747: a PR merged between the gate's head read and the merge call recon
     assert.equal(gh.mergeCalls().length, 1, "replays after done never call merge again");
   } finally {
     gh.restore();
+  }
+});
+
+// NOT-967: an approved UI draft with missing visual evidence promotes first
+// through the normal ready gate, refreshes its evidence, and sends the
+// refreshed screenshots for one same-head review — instead of asking the
+// operator to replace screenshots CI has yet to capture (#286).
+const { finalizeAutoMerge: finalizeAutoMerge967, VISUAL_REFRESH_REVIEW_EVENT: VISUAL_REFRESH_REVIEW_EVENT967 } =
+  await import("./auto-merge.js");
+const { promoteAndAwaitReadyCi: promoteAndAwaitReadyCi967, READY_PROMOTED_EVENT: READY_PROMOTED_EVENT967 } =
+  await import("./ready-ci-gate.js");
+const { createIssueArtifact: createIssueArtifact967 } = await import("../repository/artifacts.js");
+const { createWorkerSession: createWorkerSession967 } = await import("../repository/worker-sessions.js");
+const { listArtifactsForIssueByKind: listArtifactsForIssueByKind967 } = await import(
+  "../repository/artifacts-for-issue.js"
+);
+const {
+  VISUAL_EVIDENCE_ARTIFACT_KIND: VISUAL_EVIDENCE_ARTIFACT_KIND967,
+  reviewerVisualStagingDir: reviewerVisualStagingDir967,
+} = await import("./reviewer-visual-evidence.js");
+
+type ReadyCiGh967 = import("./ready-ci-gate.js").ReadyCiGh;
+type ReadyCiRun967 = import("./ready-ci-gate.js").ReadyCiRun;
+type VisualFetcher967 = import("./reviewer-visual-evidence.js").VisualEvidenceFetcher;
+
+const HEAD967 = "abc123";
+const STALE967 = "f".repeat(40);
+const skippedDraft967: ReadyCiRun967 = {
+  id: 1,
+  status: "completed",
+  conclusion: "skipped",
+  event: "pull_request",
+  name: "CI",
+};
+const freshRunning967: ReadyCiRun967 = {
+  id: 2,
+  status: "in_progress",
+  conclusion: null,
+  event: "pull_request",
+  name: "CI",
+};
+const freshGreen967: ReadyCiRun967 = {
+  id: 2,
+  status: "completed",
+  conclusion: "success",
+  event: "pull_request",
+  name: "CI",
+};
+const freshRed967: ReadyCiRun967 = {
+  id: 2,
+  status: "completed",
+  conclusion: "failure",
+  event: "pull_request",
+  name: "CI",
+};
+
+/** Scripted GitHub for the ready gate: the pre-promotion draft runs plus the per-listing ready sequence. */
+function fakeGateGh967(opts: {
+  log: string[];
+  head?: string | string[];
+  preRuns?: ReadyCiRun967[];
+  runsAfterReady?: ReadyCiRun967[][];
+}): ReadyCiGh967 & { state: { draft: boolean } } {
+  const state = { draft: true };
+  const heads = Array.isArray(opts.head) ? [...opts.head] : [opts.head ?? HEAD967];
+  let afterIdx = 0;
+  return {
+    state,
+    async viewPr() {
+      opts.log.push("viewPr");
+      const head = heads.length > 1 ? heads.shift()! : heads[0]!;
+      return { isDraft: state.draft, headSha: head, state: "OPEN" };
+    },
+    async markReady() {
+      opts.log.push("markReady");
+      state.draft = false;
+    },
+    async listRunsForHead({ headSha }) {
+      opts.log.push(`listRuns ${headSha}`);
+      if (state.draft) return opts.preRuns ?? [];
+      const seq = opts.runsAfterReady ?? [opts.preRuns ?? []];
+      const runs = seq[Math.min(afterIdx, seq.length - 1)]!;
+      afterIdx++;
+      return runs;
+    },
+    async readyWorkflows() {
+      return [
+        { name: "CI", pathFiltered: false },
+        { name: "Visual", pathFiltered: true },
+      ];
+    },
+  };
+}
+
+/** Injects the real gate with a fake GitHub and a virtual clock (no real sleeping). */
+function useGate967(gh: ReadyCiGh967, log: string[], timeoutMs = 60_000): void {
+  let clock = 0;
+  setReadyCiGateForTests((o) =>
+    promoteAndAwaitReadyCi967({
+      ...o,
+      timeoutMs,
+      intervalMs: 15_000,
+      gh,
+      now: () => clock,
+      sleep: async (ms) => {
+        log.push(`sleep ${ms}`);
+        clock += ms;
+      },
+    })
+  );
+}
+
+const SUMMARY967 = "## UI diff (base vs head, report-only)\n\nhead: `abc123`\n\nbase: `base1`\n";
+
+/** Fake Visual run lookup + artifact downloads writing fixture captures. */
+function fakeVisualFetcher967(opts: {
+  calls: { finds: number; downloads: string[] };
+  run?: { databaseId: number; headSha: string; conclusion: string | null; status: string | null } | null;
+  failDownload?: string[];
+}): VisualFetcher967 {
+  return {
+    async findRunForHead() {
+      opts.calls.finds += 1;
+      return opts.run === undefined
+        ? { databaseId: 42, headSha: HEAD967, conclusion: "success", status: "completed" }
+        : opts.run;
+    },
+    async downloadArtifact({ name, destDir }) {
+      opts.calls.downloads.push(name);
+      if (opts.failDownload?.includes(name)) throw new Error(`no such artifact ${name}`);
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(path.join(destDir, "issues-home-1440x900.png"), `fake-png-${name}`);
+      fs.writeFileSync(path.join(destDir, "issues-home-390x800.png"), `fake-png-${name}`);
+      if (name === "ui-diff") fs.writeFileSync(path.join(destDir, "SUMMARY.md"), SUMMARY967);
+    },
+  };
+}
+
+/** Records one draft-time visual-evidence row, as the approving review left it. */
+function recordVisual967(
+  issueId: string,
+  opts: {
+    headSha: string;
+    state: "available" | "missing" | "failed" | "not_applicable";
+    workerSessionId?: string | null;
+  }
+): void {
+  createIssueArtifact967({
+    issueId,
+    workerSessionId: opts.workerSessionId ?? null,
+    kind: VISUAL_EVIDENCE_ARTIFACT_KIND967,
+    content: {
+      headSha: opts.headSha,
+      baseSha: "base1",
+      uiAffecting: true,
+      state: opts.state,
+      runId: opts.state === "available" || opts.state === "failed" ? 42 : null,
+      artifactNames: opts.state === "available" ? ["ui-screenshots", "ui-baseline", "ui-diff"] : [],
+      reason:
+        opts.state === "available"
+          ? null
+          : opts.state === "failed"
+            ? "Visual run 42 for this head concluded failure — its captures are unusable"
+            : opts.state === "not_applicable"
+              ? "repository has no Visual workflow (workflow visual.yml not found on the default branch) — nothing to capture"
+              : "no Visual workflow run found for head abc123",
+    },
+    author: "system",
+  });
+}
+
+function openOperatorVerification967(issueId: string) {
+  const action = listHumanActionsForIssue(issueId).find(
+    (a) => a.actionType === "operator_verification" && a.status === "open"
+  );
+  assert.ok(action, "expected an open operator_verification action");
+  return action!;
+}
+
+test("NOT-967: approved UI draft with missing evidence promotes, refreshes, and earns one same-head review before merging", async () => {
+  const log: string[] = [];
+  const visualCalls = { finds: 0, downloads: [] as string[] };
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  const repo = initFixtureRepo();
+  try {
+    useGate967(
+      fakeGateGh967({
+        log,
+        preRuns: [skippedDraft967],
+        runsAfterReady: [
+          [skippedDraft967],
+          [skippedDraft967, freshRunning967],
+          [skippedDraft967, freshGreen967],
+        ],
+      }),
+      log
+    );
+    setVisualEvidenceFetcherForTests(fakeVisualFetcher967({ calls: visualCalls }));
+
+    const issueId = newIssue({ autoMerge: true, repo });
+    startWorkflow(issueId);
+    recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+    await complete(issueId, cleanHandoff);
+    const parked = await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    // Promoted once, waited within the bound, refreshed — then parked for the
+    // one same-head review instead of asking the operator.
+    assert.equal(parked.applied, true);
+    if (parked.applied) assert.equal(parked.issueStatus, "reviewing");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(log.filter((l) => l === "markReady").length, 1, "promotes once");
+    assert.equal(log.filter((l) => l.startsWith("sleep")).length, 2, "waits while the ready run is pending");
+    assert.equal(mergeCalls.length, 0, "no merge before the refreshed evidence is judged");
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "no spurious operator action"
+    );
+    // The skipped draft run shares the SHA but never authorizes: the merge
+    // waits for the fresh ready-head green above. No dispatch, push, or rerun.
+    for (const entry of log) {
+      assert.doesNotMatch(entry, /rerun|dispatch|workflow run|push|git /);
+    }
+
+    // The refresh persisted one system-recorded available for the approved SHA.
+    const records = listArtifactsForIssueByKind967(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND967);
+    assert.equal(records.length, 2, "draft-time missing plus the refresh");
+    const refreshed = JSON.parse(records[0]!.contentJson!) as { state: string; headSha: string; runId: number };
+    assert.equal(refreshed.state, "available");
+    assert.equal(refreshed.headSha, HEAD967);
+    assert.equal(refreshed.runId, 42);
+    assert.equal(records[0]!.workerSessionId, null, "system refresh, not a reviewer judgment");
+    assert.equal(visualCalls.finds, 1, "one lookup for the approved head");
+    assert.deepEqual(visualCalls.downloads, ["ui-screenshots", "ui-baseline", "ui-diff"]);
+
+    // Staged read-only with a matching SUMMARY.md.
+    const stagedDir = reviewerVisualStagingDir967(repo);
+    for (const name of ["ui-screenshots", "ui-baseline", "ui-diff"]) {
+      assert.ok(fs.existsSync(path.join(stagedDir, name, "issues-home-1440x900.png")), name);
+      const mode = fs.statSync(path.join(stagedDir, name, "issues-home-1440x900.png")).mode;
+      assert.equal(mode & 0o222, 0, `${name} staged read-only`);
+    }
+    assert.equal(fs.readFileSync(path.join(stagedDir, "ui-diff", "SUMMARY.md"), "utf8"), SUMMARY967);
+
+    // Exactly one same-head reviewer, pinned to the approved head.
+    const pending = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "reviewer");
+    const payload = JSON.parse(pending[0]!.payloadJson!) as { inputSha: string; visualRefresh: boolean };
+    assert.equal(payload.inputSha, HEAD967);
+    assert.equal(payload.visualRefresh, true);
+    assert.equal(getIssue(issueId)!.headSha, HEAD967, "same head, re-pinned");
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      1
+    );
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT967).length,
+      1,
+      "one promotion record"
+    );
+
+    // A racing finalize while the review is pending parks as a no-op.
+    const raced = await finalizeAutoMerge967(issueId);
+    assert.equal(raced.issueStatus, "reviewing");
+    assert.equal(raced.nextWorkItemId, null);
+    assert.equal(mergeCalls.length, 0);
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length,
+      1,
+      "no second review queued"
+    );
+    assert.equal(log.filter((l) => l === "markReady").length, 1, "no duplicate promotion");
+
+    // The same-head reviewer judges the screenshots and approves: the next
+    // finalize merges without refreshing again or promoting again.
+    const r2session = createWorkerSession967({
+      issueId,
+      role: "reviewer",
+      round: getIssue(issueId)!.currentRound,
+      agentId: BUILTIN_AGENT_CURSOR_ID,
+      runtime: "claude_code",
+      inputSha: HEAD967,
+    });
+    recordVisual967(issueId, { headSha: HEAD967, state: "available", workerSessionId: r2session.id });
+    const r2 = claim(issueId);
+    assert.equal(r2.kind, "reviewer");
+    const merged = await applyCompletion(r2.id, r2.leaseToken!, {
+      kind: "verdict",
+      result: okReview("approved"),
+    });
+    assert.equal(merged.applied, true);
+    if (merged.applied) assert.equal(merged.issueStatus, "done");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
+    assert.equal(log.filter((l) => l === "markReady").length, 1, "recovery reuses the promotion");
+    assert.equal(visualCalls.finds, 1, "reviewer-judged available needs no second refresh");
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      1,
+      "one same-head review total"
+    );
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "reviewed merge eligibility without a missing-artifacts hold"
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("NOT-967: genuinely unavailable capture still blocks with an actionable reason, then merges after verify", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const log: string[] = [];
+  const visualCalls = { finds: 0, downloads: [] as string[] };
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  const repo = initFixtureRepo();
+  try {
+    useGate967(
+      fakeGateGh967({ log, preRuns: [skippedDraft967], runsAfterReady: [[skippedDraft967, freshGreen967]] }),
+      log
+    );
+    setVisualEvidenceFetcherForTests(fakeVisualFetcher967({ calls: visualCalls, run: null }));
+
+    const issueId = newIssue({ autoMerge: true, repo });
+    startWorkflow(issueId);
+    recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+    await complete(issueId, cleanHandoff);
+    const parked = await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.equal(parked.applied, true);
+    if (parked.applied) assert.equal(parked.issueStatus, "needs_human");
+    assert.equal(mergeCalls.length, 0);
+    assert.equal(log.filter((l) => l === "markReady").length, 1, "promoted once before deciding the hold");
+    assert.equal(visualCalls.finds, 1, "the wait is followed by exactly one refresh");
+    // Missing evidence never queues a review round.
+    assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length, 0);
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      0
+    );
+
+    const action = openOperatorVerification967(issueId);
+    assert.match(action.question, /abc123/, "names the head");
+    assert.match(action.question, /ui-screenshots/, "names the missing artifacts");
+    assert.match(action.question, /missing/, "names the evidence state");
+    assert.match(action.question, /no Visual workflow run found/, "actionable reason");
+    const evidence = JSON.parse(action.evidenceJson!) as {
+      operatorVerification: { visualEvidence: { runId: number | null } };
+    };
+    assert.equal(evidence.operatorVerification.visualEvidence.runId, null);
+
+    // The recorded result releases the hold: verify merges without refreshing
+    // again or promoting again.
+    const resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "verified", {
+      note: "Checked the ready CI run by hand — screenshots match the AC.",
+    });
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) assert.equal(resolved.issueStatus, "done");
+    assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
+    assert.equal(log.filter((l) => l === "markReady").length, 1, "no duplicate promotion");
+    assert.equal(visualCalls.finds, 1, "a recorded result needs no second refresh");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+for (const kind of ["failed", "incomplete", "stale"] as const) {
+  test(`NOT-967: ${kind} evidence after the wait still blocks with the run reference`, async () => {
+    const log: string[] = [];
+    const visualCalls = { finds: 0, downloads: [] as string[] };
+    const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+    setMergePrForTests(async (opts) => {
+      mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+      return { ok: true };
+    });
+    const repo = initFixtureRepo();
+    try {
+      useGate967(
+        fakeGateGh967({ log, preRuns: [skippedDraft967], runsAfterReady: [[skippedDraft967, freshGreen967]] }),
+        log
+      );
+      if (kind === "failed") {
+        setVisualEvidenceFetcherForTests(
+          fakeVisualFetcher967({
+            calls: visualCalls,
+            run: { databaseId: 42, headSha: HEAD967, conclusion: "failure", status: "completed" },
+          })
+        );
+      } else if (kind === "incomplete") {
+        setVisualEvidenceFetcherForTests(
+          fakeVisualFetcher967({ calls: visualCalls, failDownload: ["ui-diff"] })
+        );
+      } else {
+        setVisualEvidenceFetcherForTests(
+          fakeVisualFetcher967({
+            calls: visualCalls,
+            run: { databaseId: 43, headSha: STALE967, conclusion: "success", status: "completed" },
+          })
+        );
+      }
+
+      const issueId = newIssue({ autoMerge: true, repo });
+      startWorkflow(issueId);
+      recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+      await complete(issueId, cleanHandoff);
+      const parked = await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+      assert.equal(parked.applied, true);
+      if (parked.applied) assert.equal(parked.issueStatus, "needs_human");
+      assert.equal(mergeCalls.length, 0, "unusable evidence never merges");
+      assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length, 0);
+      assert.equal(
+        listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+        0,
+        "no same-head review for unusable evidence"
+      );
+
+      const action = openOperatorVerification967(issueId);
+      assert.match(action.question, /abc123/);
+      if (kind === "failed") {
+        assert.match(action.question, /failed/);
+        assert.match(action.question, /Visual run 42/, "run reference");
+      } else if (kind === "incomplete") {
+        assert.match(action.question, /missing/);
+        assert.match(action.question, /ui-diff/, "names the absent artifact");
+        assert.match(action.question, /Visual run 42/, "run reference");
+      } else {
+        assert.match(action.question, /missing/);
+        assert.match(action.question, /instead of this head/, "stale-SHA reason");
+      }
+      const evidence = JSON.parse(action.evidenceJson!) as {
+        operatorVerification: { visualEvidence: { runId: number | null } };
+      };
+      assert.equal(evidence.operatorVerification.visualEvidence.runId, kind === "stale" ? 43 : 42);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+}
+
+test("NOT-967: genuine [operator] criteria gate before promotion — no refresh, no ready run", async () => {
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  setReadyCiGateForTests(async () => {
+    log.push("gate-called");
+    return { kind: "proceed", headSha: HEAD967, waited: false };
+  });
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("refresh must not run behind genuine operator criteria");
+    },
+    async downloadArtifact() {
+      throw new Error("refresh must not run behind genuine operator criteria");
+    },
+  });
+
+  const issueId = newIssue({
+    autoMerge: true,
+    acceptanceCriteria: "- [ ] Operator signs in with SSO [operator]\n  Evidence: operator run | paste the output | dashboard shown",
+  });
+  startWorkflow(issueId);
+  recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+  await complete(issueId, cleanHandoff);
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(mergeCalls.length, 0);
+  assert.deepEqual(log, [], "no promotion before the operator gate");
+  const action = openOperatorVerification967(issueId);
+  assert.match(action.question, /SSO/, "genuine criteria still gate");
+  assert.match(action.question, /ui-screenshots/, "combined action keeps today's shape");
+});
+
+test("NOT-967: a head that moved before finalization still re-reviews — no visual refresh", async () => {
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  useGate967(fakeGateGh967({ log, head: "def456", preRuns: [skippedDraft967] }), log);
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("no refresh on a moved head");
+    },
+    async downloadArtifact() {
+      throw new Error("no refresh on a moved head");
+    },
+  });
+
+  const issueId = newIssue({ autoMerge: true });
+  startWorkflow(issueId);
+  recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+  await complete(issueId, cleanHandoff);
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+  assert.equal(getIssue(issueId)!.headSha, "def456");
+  const pending = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]!.kind, "reviewer");
+  assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, "def456");
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "never promote a moved head");
+});
+
+test("NOT-967: failed ready-head CI escalates without refreshing visual evidence", async () => {
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  useGate967(
+    fakeGateGh967({ log, preRuns: [skippedDraft967], runsAfterReady: [[skippedDraft967, freshRed967]] }),
+    log
+  );
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("no refresh when ready-head CI failed");
+    },
+    async downloadArtifact() {
+      throw new Error("no refresh when ready-head CI failed");
+    },
+  });
+
+  const issueId = newIssue({ autoMerge: true });
+  startWorkflow(issueId);
+  recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+  await complete(issueId, cleanHandoff);
+  const parked = await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(parked.applied, true);
+  if (parked.applied) assert.equal(parked.issueStatus, "needs_human");
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 1, "promoted, then CI failed");
+  const escalation = listHumanActionsForIssue(issueId).find(
+    (a) => a.actionType === "policy_escalation" && a.status === "open"
+  );
+  assert.ok(escalation, "CI failure keeps the bounded operator handoff");
+  assert.equal(
+    (JSON.parse(escalation!.evidenceJson!) as { readyCi: { kind: string } }).readyCi.kind,
+    "ci_failed"
+  );
+  assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length, 0);
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+    0
+  );
+});
+
+test("NOT-967: absent Visual workflow still merges without a refresh", async () => {
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  useGate967(
+    fakeGateGh967({ log, preRuns: [skippedDraft967], runsAfterReady: [[skippedDraft967, freshGreen967]] }),
+    log
+  );
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("absent workflow needs no refresh");
+    },
+    async downloadArtifact() {
+      throw new Error("absent workflow needs no refresh");
+    },
+  });
+
+  const issueId = newIssue({ autoMerge: true });
+  startWorkflow(issueId);
+  recordVisual967(issueId, { headSha: HEAD967, state: "not_applicable" });
+  await complete(issueId, cleanHandoff);
+  const parked = await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(parked.applied, true);
+  if (parked.applied) assert.equal(parked.issueStatus, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
+});
+
+test("NOT-967: non-UI head with no visual record merges without a refresh", async () => {
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  useGate967(
+    fakeGateGh967({ log, preRuns: [skippedDraft967], runsAfterReady: [[skippedDraft967, freshGreen967]] }),
+    log
+  );
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("non-UI head needs no refresh");
+    },
+    async downloadArtifact() {
+      throw new Error("non-UI head needs no refresh");
+    },
+  });
+
+  const issueId = newIssue({ autoMerge: true });
+  startWorkflow(issueId);
+  await complete(issueId, cleanHandoff);
+  const parked = await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(parked.applied, true);
+  if (parked.applied) assert.equal(parked.issueStatus, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
+});
+
+test("NOT-967: already-merged recovery with a visual hold reconciles to done without refresh, hold, or re-review", async () => {
+  const { recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string; alreadyMerged?: boolean }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha, alreadyMerged: true });
+    return { ok: true, alreadyMerged: true };
+  });
+  // Crash after GitHub merged but before the done-write (or a human merge
+  // before recovery): the gate sees MERGED and reports proceed with a null
+  // head so recovery reconciles via the merge adapter.
+  const mergedGh: ReadyCiGh967 = {
+    async viewPr() {
+      log.push("viewPr");
+      return { isDraft: false, headSha: HEAD967, state: "MERGED" };
+    },
+    async markReady() {
+      log.push("markReady");
+      throw new Error("already-merged recovery must not promote");
+    },
+    async listRunsForHead({ headSha }) {
+      log.push(`listRuns ${headSha}`);
+      return [];
+    },
+    async readyWorkflows() {
+      return [
+        { name: "CI", pathFiltered: false },
+        { name: "Visual", pathFiltered: true },
+      ];
+    },
+  };
+  useGate967(mergedGh, log);
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("already-merged recovery must not refresh visual evidence");
+    },
+    async downloadArtifact() {
+      throw new Error("already-merged recovery must not refresh visual evidence");
+    },
+  });
+
+  const issueId = newIssue({ autoMerge: true });
+  startWorkflow(issueId);
+  recordVisual967(issueId, { headSha: HEAD967, state: "missing" });
+  await complete(issueId, cleanHandoff);
+  // Simulate the crash: approve routing parked for auto-merge with its
+  // approval, then GitHub merged before recovery ran.
+  await parkForAutoMerge(issueId);
+
+  const recovered = await recoverStrandedAutoMerges();
+  assert.deepEqual(recovered.errors, []);
+  assert.ok(recovered.finalized.includes(issueId));
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.equal(getActiveWorkflowInstance(issueId), null);
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967, alreadyMerged: true }]);
+  assert.equal(log.filter((l) => l === "viewPr").length, 1, "gate runs once; the second gate is skipped");
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "no promotion on already-merged recovery");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+    0,
+    "no operator hold on the merged PR"
+  );
+  assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length, 0, "no re-review queued");
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+    0,
+    "merged PR never reopens review"
+  );
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT967).length,
+    0,
+    "no promotion record for an already-merged PR"
+  );
+  // The refresh never ran, so only the draft-time missing row exists — and the
+  // stale hold does not block reconciliation of the merged PR.
+  assert.equal(listArtifactsForIssueByKind967(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND967).length, 1);
+});
+
+test("NOT-967: crash after the refresh persisted but before the review was queued still earns one same-head review", async () => {
+  const { recoverStrandedAutoMerges } = await import("./auto-merge.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const log: string[] = [];
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push({ number: opts.number, expectedHeadSha: opts.expectedHeadSha });
+    return { ok: true };
+  });
+  // The first attempt already promoted (non-draft persists on GitHub) and
+  // recorded its pre-promotion snapshot; the ready run is green. Recovery
+  // must neither promote again nor re-resolve the persisted refresh.
+  const gateGh = fakeGateGh967({
+    log,
+    preRuns: [skippedDraft967],
+    runsAfterReady: [[skippedDraft967, freshGreen967]],
+  });
+  gateGh.state.draft = false;
+  useGate967(gateGh, log);
+  setVisualEvidenceFetcherForTests({
+    async findRunForHead() {
+      throw new Error("recovery must reuse the persisted refresh, not re-resolve it");
+    },
+    async downloadArtifact() {
+      throw new Error("recovery must reuse the persisted refresh, not re-resolve it");
+    },
+  });
+
+  const repo = initFixtureRepo();
+  try {
+    const issueId = newIssue({ autoMerge: true, repo });
+    startWorkflow(issueId);
+    await complete(issueId, cleanHandoff);
+    // Crash state: the refresh persisted a system `available` for the
+    // approved head, but the process died before routeVisualRefreshToReview
+    // recorded the review — no review event, no work item, still parked.
+    // (Without the recovery head, `available` reads as no hold and recovery
+    // would merge screenshots no reviewer judged.)
+    recordVisual967(issueId, { headSha: HEAD967, state: "available", workerSessionId: null });
+    appendWorkflowEvent({
+      issueId,
+      workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+      workerSessionId: null,
+      type: READY_PROMOTED_EVENT967,
+      actorType: "system",
+      stage: "final_review",
+      round: getIssue(issueId)!.currentRound,
+      payload: { headSha: HEAD967, prNumber: 42, preRunIds: [skippedDraft967.id] },
+    });
+    await parkForAutoMerge(issueId);
+
+    const recovered = await recoverStrandedAutoMerges();
+    assert.deepEqual(recovered.errors, []);
+    assert.ok(recovered.finalized.includes(issueId));
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(mergeCalls.length, 0, "no merge before the refreshed evidence is judged");
+    assert.equal(log.filter((l) => l === "markReady").length, 0, "no duplicate promotion on recovery");
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT967).length,
+      1,
+      "recovery records no second promotion"
+    );
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "no spurious operator action"
+    );
+    assert.equal(
+      listArtifactsForIssueByKind967(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND967).length,
+      1,
+      "the persisted refresh is reused, not re-resolved"
+    );
+
+    // Exactly one same-head reviewer, pinned to the approved head.
+    const pending = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "reviewer");
+    const payload = JSON.parse(pending[0]!.payloadJson!) as { inputSha: string; visualRefresh: boolean };
+    assert.equal(payload.inputSha, HEAD967);
+    assert.equal(payload.visualRefresh, true);
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      1
+    );
+
+    // A racing finalize while the review is pending parks as a no-op — no
+    // second review, no merge, no promotion.
+    const raced = await finalizeAutoMerge967(issueId);
+    assert.equal(raced.issueStatus, "reviewing");
+    assert.equal(raced.nextWorkItemId, null);
+    assert.equal(mergeCalls.length, 0);
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length,
+      1,
+      "no second review queued"
+    );
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === VISUAL_REFRESH_REVIEW_EVENT967).length,
+      1,
+      "one same-head review total"
+    );
+    assert.equal(log.filter((l) => l === "markReady").length, 0, "still no promotion");
+
+    // The same-head reviewer judges the screenshots and approves: the next
+    // finalize merges without refreshing or promoting again.
+    const r2session = createWorkerSession967({
+      issueId,
+      role: "reviewer",
+      round: getIssue(issueId)!.currentRound,
+      agentId: BUILTIN_AGENT_CURSOR_ID,
+      runtime: "claude_code",
+      inputSha: HEAD967,
+    });
+    recordVisual967(issueId, { headSha: HEAD967, state: "available", workerSessionId: r2session.id });
+    const r2 = claim(issueId);
+    assert.equal(r2.kind, "reviewer");
+    const merged = await applyCompletion(r2.id, r2.leaseToken!, {
+      kind: "verdict",
+      result: okReview("approved"),
+    });
+    assert.equal(merged.applied, true);
+    if (merged.applied) assert.equal(merged.issueStatus, "done");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD967 }]);
+    assert.equal(log.filter((l) => l === "markReady").length, 0, "recovery reuses the promotion");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });
