@@ -609,3 +609,37 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_issue_source_attachments_issue_linear
   ON issue_source_attachments(issue_id, linear_attachment_id);
 CREATE INDEX IF NOT EXISTS idx_issue_source_attachments_issue
   ON issue_source_attachments(issue_id);
+
+-- NOT-961: the one automatic operator round per issue (UNIQUE issue_id — the owner's
+-- rule applies once). `findings_json` freezes the last review's findings the round
+-- carries; `report_json` is the operator's dispositions/validation/final SHA;
+-- `follow_up_ids_json` lists linked child issue ids (persisted before completion).
+CREATE TABLE IF NOT EXISTS operator_rounds (
+  id TEXT PRIMARY KEY,
+  issue_id TEXT NOT NULL REFERENCES issues(id),
+  workflow_instance_id TEXT NOT NULL,
+  work_item_id TEXT,
+  trigger TEXT NOT NULL CHECK (trigger IN ('changes_requested', 'bare_escalation')),
+  outcome TEXT NOT NULL,
+  findings_json TEXT NOT NULL,
+  start_head_sha TEXT,
+  validated_head_sha TEXT,
+  report_json TEXT,
+  hold_reason TEXT,
+  filing_attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_operator_rounds_issue ON operator_rounds(issue_id);
+
+-- NOT-961: lineage for operator follow-ups and spec-exception replacements. One child
+-- per (parent, finding) — the primary key is what makes a replayed filing reuse the
+-- persisted child instead of creating a duplicate.
+CREATE TABLE IF NOT EXISTS operator_follow_ups (
+  parent_issue_id TEXT NOT NULL REFERENCES issues(id),
+  finding_key TEXT NOT NULL,
+  child_issue_id TEXT NOT NULL REFERENCES issues(id),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (parent_issue_id, finding_key)
+);
+CREATE INDEX IF NOT EXISTS idx_operator_follow_ups_child ON operator_follow_ups(child_issue_id);

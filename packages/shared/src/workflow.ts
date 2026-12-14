@@ -117,6 +117,17 @@ export const WorkflowEventType = z.enum([
    * running its probe (payload: headSha the waiver covers, waivedBy, note).
    * The gate re-blocks when the head moves past the waived SHA. */
   "operator_verification.waived",
+  /** NOT-961: the one automatic operator round after the last allowed review ended
+   * without approval. `started` carries the trigger (changes_requested | bare_escalation),
+   * the head and the carried findings; `reported` the operator's per-finding
+   * dispositions, validation commands/results and final SHA; `follow_ups_filed` the
+   * linked child issue ids; `held` the plain reason (and question, for a spec/secret
+   * exception) it stopped on; `merged` the confirmed merge. Each is appended once. */
+  "operator_round.started",
+  "operator_round.reported",
+  "operator_round.follow_ups_filed",
+  "operator_round.held",
+  "operator_round.merged",
   /** Migration-only — the NOT-66 cutover repoints a legacy `events` row under this type,
    * preserving the original type/payload inside `payloadJson` (see `role: "legacy"` on
    * `WorkerSessionRole` and `outcome: "migrated"` on `WorkflowInstanceOutcome` for the same

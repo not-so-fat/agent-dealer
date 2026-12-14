@@ -1,5 +1,5 @@
 // packages/server/src/coordinator/routing.ts
-import { DEFAULT_MAX_CI_ATTEMPTS } from "@agent-dealer/shared";
+import { DEFAULT_MAX_CI_ATTEMPTS, type OperatorRoundReport } from "@agent-dealer/shared";
 import { normalizeReviewerResult, type ReviewerResult } from "./reviewer-result.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { PushRejectionFacts } from "../adapters/git-worktree.js";
@@ -11,8 +11,23 @@ import {
   type RuntimeAuthParkEvidence,
 } from "./runtime-auth-park.js";
 
+/** NOT-961: the operator session's parsed ````operator-round block (or why it is unusable). */
+export interface OperatorReportEnvelope {
+  report: OperatorRoundReport | null;
+  error?: string;
+}
+
 export type DeveloperOutcome =
-  | { kind: "clean_handoff"; branch: string; headSha: string; baseSha: string; prNumber: number; prUrl: string }
+  | {
+      kind: "clean_handoff";
+      branch: string;
+      headSha: string;
+      baseSha: string;
+      prNumber: number;
+      prUrl: string;
+      /** NOT-961: present only on the operator round's handoff. */
+      operatorReport?: OperatorReportEnvelope;
+    }
   | { kind: "no_pr" }
   /** Optional `reason` surfaces auth/runtime classifiers (NOT-113) while keeping preservation.
    * Optional `path` + `recoveryCommands` make the escalation actionable like worktree_conflict
@@ -49,7 +64,7 @@ export type DeveloperOutcome =
    * decides — never an infra retry, since a retry would hand the same model the same tool.
    * The worktree is left as it was (`path`) and `logPath` points at the normalized session log. */
   | { kind: "muse_cron_used"; reason: string; path?: string; logPath?: string }
-  | { kind: "checks_failed"; details?: string }
+  | { kind: "checks_failed"; details?: string; operatorReport?: OperatorReportEnvelope }
   /** NOT-311: CI still queued/running (or not yet registered) at the poll timeout.
    * The developer session ended cleanly, so this never spends an infra attempt — the
    * item waits on backoff and re-polls. `waitStartedAt` is the first poll's start,
@@ -190,6 +205,13 @@ export interface RouteLimits {
    * keeps the generic infra-retry path unchanged.
    */
   authFailure?: AuthFailureRouting;
+  /**
+   * NOT-961: true while this issue has not yet used its one automatic operator round.
+   * At the last allowed review an exhausted changes_requested (or a bare escalation
+   * with no product-scope question) routes to that round instead of parking on
+   * `attempts_exhausted`. Absent/false keeps the pre-NOT-961 park — the round is spent.
+   */
+  operatorRoundAvailable?: boolean;
 }
 
 function roundsRemain(limits: RouteLimits): boolean {
@@ -569,6 +591,11 @@ export type ReviewerRouteResult =
   /** Reviewer approved and the issue opted into per-issue auto-merge (NOT-102). */
   | { next: "auto_merge" }
   | { next: "retry_developer_with_findings" }
+  /** NOT-961: the last allowed review ended without approval — run the issue's one
+   * automatic operator round (fresh developer session, same branch and head, frozen
+   * criteria and every last-review finding) instead of parking on attempts_exhausted.
+   * Spends no review round and resets no budget. */
+  | { next: "operator_round"; trigger: "changes_requested" | "bare_escalation"; reason: string }
   /** Head moved mid-review — re-review at the freshly verified SHA, never the stale one.
    * Never spends a review round, but DOES spend an infra attempt: an unbounded chain of
    * these (the head kept moving faster than the reviewer could catch up) would otherwise
@@ -660,19 +687,38 @@ function routeVerdict(result: ReviewerResult, limits: RouteLimits & { autoMerge?
     case "approved":
       return limits.autoMerge ? { next: "auto_merge" } : { next: "final_review" };
     case "changes_requested":
-      return roundsRemain(limits)
-        ? { next: "retry_developer_with_findings" }
-        : { next: "human_action", actionType: "attempts_exhausted", reason: "Reviewer requested changes and the review-round limit is reached." };
+      if (roundsRemain(limits)) return { next: "retry_developer_with_findings" };
+      // NOT-150 remaps a bare escalate to changes_requested before routing; the raw
+      // verdict still tells the two exhausted triggers apart for the operator round.
+      return exhaustedRoute(
+        limits,
+        result.verdict === "escalated" ? "bare_escalation" : "changes_requested"
+      );
     case "escalated":
       return normalized.productScopeQuestion
         ? { next: "human_action", actionType: "product_scope_decision", reason: normalized.productScopeQuestion }
         : // Illegal bare escalate — treat as changes_requested so repair can run (NOT-150).
           roundsRemain(limits)
           ? { next: "retry_developer_with_findings" }
-          : {
-              next: "human_action",
-              actionType: "attempts_exhausted",
-              reason: "Reviewer escalated without a product scope question and the review-round limit is reached.",
-            };
+          : exhaustedRoute(limits, "bare_escalation");
   }
+}
+
+/**
+ * NOT-961: the review-round limit is reached without approval. The issue's one
+ * operator round runs first; only once it is spent does the old attempts_exhausted
+ * park apply (a human retry then grants a round as before).
+ */
+function exhaustedRoute(
+  limits: RouteLimits,
+  trigger: "changes_requested" | "bare_escalation"
+): ReviewerRouteResult {
+  const reason =
+    trigger === "changes_requested"
+      ? "Reviewer requested changes and the review-round limit is reached."
+      : "Reviewer escalated without a product scope question and the review-round limit is reached.";
+  if (limits.operatorRoundAvailable) {
+    return { next: "operator_round", trigger, reason: `${reason} Running the one automatic operator round.` };
+  }
+  return { next: "human_action", actionType: "attempts_exhausted", reason };
 }

@@ -1,0 +1,506 @@
+// packages/server/src/coordinator/operator-round.ts
+//
+// NOT-961: the one automatic operator round. When the last allowed review still ends
+// without approval, routing (routing.ts `operator_round`) queues a fresh developer
+// session on the configured developer runtime — same branch, current PR head, frozen
+// criteria, every last-review finding. That session classifies each finding, fixes only
+// reproducible blocking defects once, validates locally and ends with a structured
+// ````operator-round block. This module:
+//   - parses and evaluates that report against the carried findings and the
+//     coordinator-verified head (never trusting a failed validation or an unresolved
+//     blocker as success),
+//   - stops safely (one needs_human action, one plain question) on an exception,
+//   - files each non-blocker once as a linked follow-up (resumable, IDs persisted
+//     before completion and reused on replay),
+//   - hands the validated head to the existing guarded merge policy.
+import {
+  OperatorRoundReport,
+  type Issue,
+  type OperatorException,
+  type OperatorFindingResult,
+} from "@agent-dealer/shared";
+import { getDb } from "../db/index.js";
+import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
+import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
+import { createHumanAction, getHumanAction } from "../repository/human-actions.js";
+import {
+  getOperatorFollowUp,
+  getOperatorRoundForIssue,
+  linkOperatorFollowUp,
+  listOperatorFollowUps,
+  OPERATOR_REPLACEMENT_KEY,
+  updateOperatorRound,
+  type OperatorCarriedFinding,
+  type OperatorRound,
+} from "../repository/operator-rounds.js";
+import { operatorIntake } from "./operator-intake.js";
+import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval } from "./auto-merge.js";
+
+/** Work-item payload marker for the operator developer item (and its infra retries). */
+export const OPERATOR_ROUND_PAYLOAD_KEY = "operatorRound";
+/** Human-action evidence key for a hold raised by the operator round. */
+export const OPERATOR_ROUND_EVIDENCE_KEY = "operatorRound";
+/** Follow-up filing is retried by recovery this many times before it holds for a human. */
+export const MAX_OPERATOR_FILING_ATTEMPTS = 3;
+/** Issue intent while follow-ups are filed (recovery re-drives issues parked on it). */
+export const OPERATOR_FILING_INTENT = "Operator round: filing follow-ups";
+
+export function isOperatorRoundPayload(payloadJson: string | null | undefined): boolean {
+  if (!payloadJson) return false;
+  try {
+    return (JSON.parse(payloadJson) as Record<string, unknown>)[OPERATOR_ROUND_PAYLOAD_KEY] === true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Report parsing + evaluation (pure)
+
+/** The last four-backtick ````operator-round block in the transcript, schema-validated. */
+export function extractOperatorReport(transcript: string): { report: OperatorRoundReport | null; error?: string } {
+  const blocks = transcript.matchAll(/^````operator-round[ \t]*\r?\n([\s\S]*?)^````[ \t]*(?:\r?\n|$)/gm);
+  let last: string | null = null;
+  for (const block of blocks) last = block[1] ?? "";
+  if (last == null) return { report: null, error: "the operator session ended without an operator-round report" };
+  let json: unknown;
+  try {
+    json = JSON.parse(last);
+  } catch (err) {
+    return { report: null, error: `the operator-round report is not valid JSON (${String(err).slice(0, 120)})` };
+  }
+  const parsed = OperatorRoundReport.safeParse(json);
+  if (!parsed.success) {
+    return { report: null, error: `the operator-round report does not match the contract (${parsed.error.issues[0]?.message ?? "invalid"})` };
+  }
+  return { report: parsed.data };
+}
+
+/**
+ * Never surface secret-looking values in a question, reason or follow-up. The prompt
+ * forbids including them; this is defense in depth for the persisted/visible text.
+ */
+export function redactSensitive(text: string): string {
+  return text
+    .replace(/\b(?:gh[pousr]|github_pat|sk|sk-ant|lin_api|xox[abprs]|AKIA)[-_A-Za-z0-9]{8,}\b/g, "[REDACTED]")
+    .replace(
+      /\b((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|database_url)\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi,
+      "$1[REDACTED]"
+    )
+    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}\b/g, (m) => (/^[0-9a-f]{40}$/i.test(m) ? m : "[REDACTED]"))
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi, (m) => m.replace(/:[^:@/]+@$/, ":[REDACTED]@"));
+}
+
+const EXCEPTION_LABEL: Record<OperatorException["kind"], string> = {
+  wrong_spec: "the frozen spec is wrong",
+  contradictory_spec: "the frozen criteria contradict each other",
+  unbuildable_spec: "the frozen spec cannot be built as written",
+  needs_production_data: "the repair needs production data",
+  needs_secrets: "the repair needs secrets",
+};
+
+export type OperatorDecision =
+  | { kind: "proceed"; followUps: Array<OperatorFindingResult & { finding: OperatorCarriedFinding | null }> }
+  | { kind: "hold"; reason: string; question: string; exception?: OperatorException };
+
+function shaMatches(reported: string | undefined, verified: string): boolean {
+  if (!reported) return false;
+  const r = reported.trim().toLowerCase();
+  return r.length >= 7 && verified.toLowerCase().startsWith(r);
+}
+
+/**
+ * Decides what the coordinator may do with an operator handoff. Only a report that
+ * classifies every carried finding, leaves no blocker unresolved, passed local
+ * validation and names the exact verified head may proceed toward a merge.
+ */
+export function evaluateOperatorHandoff(input: {
+  report: OperatorRoundReport | null;
+  reportError?: string;
+  findings: OperatorCarriedFinding[];
+  verifiedHeadSha: string;
+}): OperatorDecision {
+  const { report } = input;
+  if (!report) {
+    const reason = `Operator round held: ${input.reportError ?? "no operator-round report"}.`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
+  if (report.exception) {
+    const ex: OperatorException = {
+      ...report.exception,
+      question: redactSensitive(report.exception.question),
+      ...(report.exception.replacement
+        ? {
+            replacement: {
+              title: redactSensitive(report.exception.replacement.title),
+              description: redactSensitive(report.exception.replacement.description),
+              acceptanceCriteria: redactSensitive(report.exception.replacement.acceptanceCriteria),
+            },
+          }
+        : {}),
+    };
+    return {
+      kind: "hold",
+      reason: `Operator round stopped before any edit: ${EXCEPTION_LABEL[ex.kind]}.`,
+      question: ex.question,
+      exception: ex,
+    };
+  }
+  const byFingerprint = new Map(report.findings.map((f) => [f.fingerprint, f]));
+  const missing = input.findings.filter((f) => !byFingerprint.has(f.fingerprint));
+  if (missing.length > 0) {
+    const reason = `Operator round held: ${missing.length} finding(s) have no disposition (${missing
+      .map((f) => f.fingerprint)
+      .join(", ")}).`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
+  const unresolved = report.findings.filter((f) => f.blocking === true && f.disposition !== "fixed");
+  if (unresolved.length > 0) {
+    const reason = `Operator round held: blocking finding(s) not fixed (${unresolved
+      .map((f) => f.fingerprint)
+      .join(", ")}).`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
+  const validation = report.validation;
+  const failed = validation?.commands.filter((c) => c.result === "fail") ?? [];
+  if (!validation || validation.commands.length === 0 || !validation.passed || failed.length > 0) {
+    const detail = !validation || validation.commands.length === 0
+      ? "no local validation was recorded"
+      : failed.length > 0
+        ? `local validation failed (${failed.map((c) => c.command).join("; ")})`
+        : "local validation did not pass";
+    const reason = `Operator round held: ${detail}.`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
+  if (!shaMatches(report.finalSha, input.verifiedHeadSha)) {
+    const reason =
+      `Operator round held: the validated SHA ${report.finalSha ?? "(none)"} is not the published head ` +
+      `${input.verifiedHeadSha.slice(0, 12)}.`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
+  const carried = new Map(input.findings.map((f) => [f.fingerprint, f]));
+  return {
+    kind: "proceed",
+    followUps: report.findings
+      .filter((f) => f.disposition === "follow_up")
+      .map((f) => ({ ...f, finding: carried.get(f.fingerprint) ?? null })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Holds (run inside the caller's transaction)
+
+const HOLD_RESPONSE_OPTIONS = [
+  { choice: "resume", label: "Resume development" },
+  { choice: "close", label: "Close" },
+];
+const EXCEPTION_RESPONSE_OPTIONS = [{ choice: "close", label: "Close and propose a corrected replacement" }];
+
+/**
+ * Opens the round's one needs_human hold. Idempotent: a round already held returns
+ * null and creates nothing (repeated callbacks never open a second action).
+ */
+export function holdOperatorRoundTx(input: {
+  issue: Issue;
+  workflowInstanceId: string;
+  reason: string;
+  question: string;
+  exception?: OperatorException;
+  stage: "handoff" | "ci" | "filing" | "session" | "merge";
+}): { humanActionId: string | null } {
+  const round = getOperatorRoundForIssue(input.issue.id);
+  if (round?.outcome === "needs_human") return { humanActionId: null };
+  const current = getIssue(input.issue.id)!;
+  const reason = redactSensitive(input.reason);
+  const question = redactSensitive(input.question);
+  if (current.status !== "needs_human") {
+    transitionIssue(input.issue.id, "needs_human", { currentOwner: "human", currentIntent: reason });
+  }
+  const action = createHumanAction({
+    issueId: input.issue.id,
+    workflowInstanceId: input.workflowInstanceId,
+    actionType: "policy_escalation",
+    reason,
+    question,
+    evidence: {
+      [OPERATOR_ROUND_EVIDENCE_KEY]: {
+        reason,
+        stage: input.stage,
+        ...(input.exception ? { exception: input.exception } : {}),
+      },
+    },
+    responseOptions: input.exception ? [...EXCEPTION_RESPONSE_OPTIONS] : [...HOLD_RESPONSE_OPTIONS],
+  });
+  if (round) updateOperatorRound(input.issue.id, { outcome: "needs_human", holdReason: reason });
+  const emit = (type: "operator_round.held" | "human_action.requested", payload: unknown) =>
+    appendWorkflowEvent({
+      issueId: input.issue.id,
+      workflowInstanceId: input.workflowInstanceId,
+      workerSessionId: null,
+      type,
+      actorType: "system",
+      stage: "needs_human",
+      round: current.currentRound,
+      payload,
+    });
+  emit("operator_round.held", {
+    reason,
+    stage: input.stage,
+    ...(input.exception ? { question, exceptionKind: input.exception.kind } : {}),
+    actionId: action.id,
+  });
+  emit("human_action.requested", { actionType: "policy_escalation", actionId: action.id, operatorRound: true });
+  return { humanActionId: action.id };
+}
+
+/** Parses an action's operator-round evidence (null for every other action). */
+export function parseOperatorHoldEvidence(
+  evidenceJson: string | null
+): { reason: string; stage: string; exception?: OperatorException } | null {
+  if (!evidenceJson) return null;
+  try {
+    const e = (JSON.parse(evidenceJson) as Record<string, unknown>)[OPERATOR_ROUND_EVIDENCE_KEY] as
+      | { reason?: unknown; stage?: unknown; exception?: OperatorException }
+      | undefined;
+    if (!e || typeof e.reason !== "string") return null;
+    return { reason: e.reason, stage: String(e.stage ?? ""), ...(e.exception ? { exception: e.exception } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up filing + merge hand-off (async, outside the routing transaction)
+
+export type OperatorFinalizeResult = {
+  applied: true;
+  issueStatus: Issue["status"];
+  nextWorkItemId: string | null;
+  humanActionId: string | null;
+  instanceCompleted: boolean;
+  triggerReflect?: boolean;
+};
+
+const finalizeInflight = new Map<string, Promise<OperatorFinalizeResult>>();
+
+function snapshot(issueId: string): OperatorFinalizeResult {
+  const issue = getIssue(issueId)!;
+  return {
+    applied: true,
+    issueStatus: issue.status,
+    nextWorkItemId: null,
+    humanActionId: null,
+    instanceCompleted: issue.status === "done" || issue.status === "closed",
+  };
+}
+
+function followUpEvidence(f: OperatorFindingResult & { finding: OperatorCarriedFinding | null }): string {
+  const finding = f.finding;
+  const where = finding?.file ? ` (${finding.file}${finding.line ? `:${finding.line}` : ""})` : "";
+  const reviewer = finding ? `Reviewer: [${finding.severity}] ${finding.title}${where}: ${finding.rationale}` : "";
+  return redactSensitive([reviewer, `Operator: ${f.rationale}`].filter(Boolean).join(" — "));
+}
+
+/**
+ * Files every follow-up of a `filing` round once, then parks the validated head for
+ * the guarded merge (or final review when auto-merge is off). Single-flight per issue;
+ * a replay after a crash or partial failure reuses every child already linked.
+ */
+export function finalizeOperatorRound(issueId: string): Promise<OperatorFinalizeResult> {
+  const existing = finalizeInflight.get(issueId);
+  if (existing) return existing;
+  const p = finalizeOperatorRoundOnce(issueId).finally(() => {
+    if (finalizeInflight.get(issueId) === p) finalizeInflight.delete(issueId);
+  });
+  finalizeInflight.set(issueId, p);
+  return p;
+}
+
+async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinalizeResult> {
+  const round = getOperatorRoundForIssue(issueId);
+  const parent = getIssue(issueId);
+  if (!round || !parent || round.outcome !== "filing") return snapshot(issueId);
+  const instance = getActiveWorkflowInstance(issueId);
+  if (!instance || instance.id !== round.workflowInstanceId) return snapshot(issueId);
+
+  const decision = evaluateOperatorHandoff({
+    report: round.report,
+    findings: round.findings,
+    verifiedHeadSha: round.validatedHeadSha ?? "",
+  });
+  if (decision.kind !== "proceed") {
+    // A stored report that no longer evaluates cleanly (should not happen) still holds safely.
+    return getDb().transaction(() => {
+      const held = holdOperatorRoundTx({
+        issue: parent,
+        workflowInstanceId: instance.id,
+        reason: decision.reason,
+        question: decision.question,
+        stage: "filing",
+      });
+      return { ...snapshot(issueId), humanActionId: held.humanActionId };
+    })();
+  }
+
+  const intake = operatorIntake();
+  let failure: string | null = null;
+  for (const f of decision.followUps) {
+    if (getOperatorFollowUp(issueId, f.fingerprint)) continue; // persisted earlier — reuse
+    const proposal = f.followUp ?? {
+      title: `Follow-up: ${f.finding?.title ?? f.fingerprint}`,
+      description: "",
+      acceptanceCriteria: `- [ ] ${f.finding?.title ?? f.fingerprint} is resolved as described in the evidence.`,
+    };
+    try {
+      const child = await intake.file({
+        parent,
+        findingKey: f.fingerprint,
+        proposal: {
+          title: redactSensitive(proposal.title),
+          description: redactSensitive(proposal.description),
+          acceptanceCriteria: redactSensitive(proposal.acceptanceCriteria),
+        },
+        evidence: followUpEvidence(f),
+        kind: "follow_up",
+      });
+      // Persisted immediately — before anything else can fail — so a replay reuses it.
+      linkOperatorFollowUp(issueId, f.fingerprint, child.issueId);
+    } catch (err) {
+      failure = `could not file the follow-up for ${f.fingerprint}: ${redactSensitive(String(err)).slice(0, 300)}`;
+      break;
+    }
+  }
+
+  if (failure) {
+    const attempts = round.filingAttempts + 1;
+    if (attempts < MAX_OPERATOR_FILING_ATTEMPTS) {
+      updateOperatorRound(issueId, { filingAttempts: attempts });
+      // Stays `filing`: recovery re-drives it; already-linked children are reused.
+      return snapshot(issueId);
+    }
+    return getDb().transaction(() => {
+      updateOperatorRound(issueId, { filingAttempts: attempts });
+      const reason = `Operator round held: ${failure}.`;
+      const held = holdOperatorRoundTx({
+        issue: parent,
+        workflowInstanceId: instance.id,
+        reason,
+        question: `${reason} Resume development, or close the issue?`,
+        stage: "filing",
+      });
+      return { ...snapshot(issueId), humanActionId: held.humanActionId };
+    })();
+  }
+
+  const parked = getDb().transaction((): { autoMerge: boolean; result: OperatorFinalizeResult } => {
+    const current = getIssue(issueId)!;
+    const fresh = getOperatorRoundForIssue(issueId)!;
+    if (fresh.outcome !== "filing") return { autoMerge: false, result: snapshot(issueId) };
+    const followUpIds = listOperatorFollowUps(issueId)
+      .filter((l) => l.findingKey !== OPERATOR_REPLACEMENT_KEY)
+      .map((l) => l.childIssueId);
+    const emit = (type: Parameters<typeof appendWorkflowEvent>[0]["type"], stage: string, payload?: unknown) =>
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: instance.id,
+        workerSessionId: null,
+        type,
+        actorType: "system",
+        stage,
+        round: current.currentRound,
+        payload,
+      });
+    emit("operator_round.follow_ups_filed", "repairing", { followUpIds });
+    const headSha = fresh.validatedHeadSha!;
+    if (current.autoMerge) {
+      // Existing guarded merge: the approval pins the exact validated, CI-green head.
+      recordMergeApproval({
+        issueId,
+        workflowInstanceId: instance.id,
+        headSha,
+        source: "operator",
+        stage: "final_review",
+        round: current.currentRound,
+      });
+      transitionIssue(issueId, "final_review", { currentOwner: "system", currentIntent: AUTO_MERGE_INTENT });
+      updateOperatorRound(issueId, { outcome: "awaiting_merge" });
+      return { autoMerge: true, result: snapshot(issueId) };
+    }
+    // Auto-merge off: final review stays with the human, exactly as after an approval.
+    transitionIssue(issueId, "final_review", {
+      currentOwner: "human",
+      currentIntent: "Awaiting final human review of the operator-validated head",
+    });
+    updateOperatorRound(issueId, { outcome: "final_review" });
+    const action = createHumanAction({
+      issueId,
+      workflowInstanceId: instance.id,
+      actionType: "final_review",
+      reason: "Operator round validated the final head; auto-merge is off.",
+      question: "Merge this work, send it back for another repair round, or close it?",
+      evidence: { [OPERATOR_ROUND_EVIDENCE_KEY]: { validatedHeadSha: headSha, followUpIds } },
+      responseOptions: [
+        { choice: "merge", label: "Merge" },
+        { choice: "repair", label: "Request repair" },
+        { choice: "close", label: "Close" },
+      ],
+    });
+    emit("final_review.requested", "final_review");
+    emit("human_action.requested", "final_review", { actionType: "final_review", actionId: action.id });
+    return { autoMerge: false, result: { ...snapshot(issueId), humanActionId: action.id } };
+  })();
+
+  if (!parked.autoMerge) return parked.result;
+  return finalizeAutoMerge(issueId);
+}
+
+/** Issues whose operator round is still filing (crash or partial failure) — re-driven on recovery ticks. */
+export async function recoverStrandedOperatorRounds(): Promise<{ finalized: string[]; errors: string[] }> {
+  const finalized: string[] = [];
+  const errors: string[] = [];
+  for (const issue of listIssues("repairing")) {
+    if (issue.currentIntent !== OPERATOR_FILING_INTENT || finalizeInflight.has(issue.id)) continue;
+    try {
+      await finalizeOperatorRound(issue.id);
+      finalized.push(issue.id);
+    } catch (err) {
+      errors.push(`${issue.id}: ${String(err)}`);
+      console.error("[coordinator] recoverStrandedOperatorRounds", issue.id, err);
+    }
+  }
+  return { finalized, errors };
+}
+
+/**
+ * Spec-exception resolution: the frozen issue was closed unchanged; propose the
+ * corrected replacement as a linked draft issue. Idempotent (one per parent).
+ */
+export async function fileOperatorReplacement(actionId: string): Promise<string | null> {
+  const action = getHumanAction(actionId);
+  if (!action?.issueId) return null;
+  const hold = parseOperatorHoldEvidence(action.evidenceJson);
+  if (!hold?.exception) return null;
+  const existing = getOperatorFollowUp(action.issueId, OPERATOR_REPLACEMENT_KEY);
+  if (existing) return existing;
+  const parent = getIssue(action.issueId);
+  if (!parent) return null;
+  const proposal = hold.exception.replacement ?? {
+    title: `Corrected spec: ${parent.title}`,
+    description: `Open question from the operator round: ${hold.exception.question}`,
+    acceptanceCriteria: "",
+  };
+  const child = await operatorIntake().file({
+    parent,
+    findingKey: OPERATOR_REPLACEMENT_KEY,
+    proposal: {
+      title: proposal.title,
+      description: proposal.description,
+      acceptanceCriteria: proposal.acceptanceCriteria || `- [ ] ${hold.exception.question}`,
+    },
+    evidence: `${hold.reason} Question: ${hold.exception.question}`,
+    kind: "replacement",
+  });
+  return linkOperatorFollowUp(action.issueId, OPERATOR_REPLACEMENT_KEY, child.issueId);
+}
+
+export type { OperatorRound };

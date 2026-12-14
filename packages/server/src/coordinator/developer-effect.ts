@@ -27,6 +27,9 @@ import {
 } from "./source-attachments.js";
 import { operatorCriteriaForSnapshot } from "./operator-criteria.js";
 import { buildDeveloperPrompt } from "./prompts.js";
+import { extractOperatorReport, isOperatorRoundPayload } from "./operator-round.js";
+import { getOperatorRoundForIssue, updateOperatorRound } from "../repository/operator-rounds.js";
+import type { OperatorReportEnvelope } from "./routing.js";
 import { VISUAL_QA_EXCLUDE_LINE, collectDeveloperVisualQa } from "./visual-qa.js";
 import { ensureWorktreeExcluded } from "../adapters/worktree-exclude.js";
 import { guidanceForNextSession } from "./guidance.js";
@@ -1109,6 +1112,9 @@ export async function runDeveloperEffect(
   } catch {
     payload = {};
   }
+  // NOT-961: the issue's one automatic operator round (or an infra retry of it).
+  const operatorRound = isOperatorRoundPayload(workItem.payloadJson) ? getOperatorRoundForIssue(issue.id) : null;
+  let operatorReport: OperatorReportEnvelope | undefined;
 
   // No-agent infra retry: the branch already carries the work, so publish it — push only if
   // origin is behind (NOT-129's reclaim), then gh/PR/checks.
@@ -1501,7 +1507,11 @@ export async function runDeveloperEffect(
     const prompt = buildDeveloperPrompt({
       taskSnapshot,
       round: workItem.round,
-      findings: openFindings.length ? openFindings : undefined,
+      // NOT-961: the operator round classifies exactly the last review's findings.
+      findings: operatorRound ? undefined : openFindings.length ? openFindings : undefined,
+      ...(operatorRound
+        ? { operatorRound: { trigger: operatorRound.trigger, findings: operatorRound.findings } }
+        : {}),
       retryReason,
       priorConclusion,
       priorVerificationReceipt,
@@ -2026,6 +2036,16 @@ export async function runDeveloperEffect(
     // NOT-61 requires the conclusion/raw trace to stay available through the evidence API
     // regardless of how the handoff subsequently resolves.
     const prDescription = extractPrDescription(spawned.transcript);
+    if (operatorRound) {
+      // Persisted as soon as the session completes, so a publish-only retry of this
+      // round still evaluates the same report.
+      operatorReport = extractOperatorReport(spawned.transcript);
+      try {
+        updateOperatorRound(issue.id, { report: operatorReport.report });
+      } catch (err) {
+        console.warn(`[dealer] operator report persist failed for ${issue.id}: ${String(err)}`);
+      }
+    }
     createIssueArtifact({
       issueId: issue.id,
       workerSessionId: sessionId,
@@ -2335,7 +2355,7 @@ export async function runDeveloperEffect(
         sessionId,
       });
       await bestEffortRemove(repoPath, worktreePath);
-      return outcome;
+      return operatorReport && outcome.kind === "checks_failed" ? { ...outcome, operatorReport } : outcome;
     }
     createIssueArtifact({
       issueId: issue.id,
@@ -2382,6 +2402,7 @@ export async function runDeveloperEffect(
       baseSha,
       prNumber: prView.number,
       prUrl: prView.url,
+      ...(operatorReport ? { operatorReport } : {}),
     };
   } catch (err) {
     // NOT-225: only a throw before the worker's process existed (worktree setup,

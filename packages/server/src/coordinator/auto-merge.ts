@@ -57,6 +57,7 @@ import {
 } from "./operator-criteria.js";
 import { readVisualEvidenceHold, type VisualEvidenceHold } from "./reviewer-visual-evidence.js";
 import { promoteAndAwaitReadyCi, type ReadyCiGateOpts, type ReadyCiOutcome } from "./ready-ci-gate.js";
+import { getOperatorRoundForIssue, updateOperatorRound, type OperatorRound } from "../repository/operator-rounds.js";
 
 const run = promisify(execFile);
 
@@ -234,7 +235,33 @@ export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha }) => 
 };
 
 /** NOT-747: who approved the head a merge park may merge. */
-export type MergeApprovalSource = "reviewer" | "final_review";
+/** NOT-961: `operator` — the head the issue's one operator round validated locally and CI confirmed. */
+export type MergeApprovalSource = "reviewer" | "final_review" | "operator";
+
+/**
+ * NOT-961: the issue's operator round when it is waiting on this instance's merge
+ * (auto-merge park or final review). While it is, a moved head or a conflicting base
+ * holds for a human instead of opening another review or repair loop.
+ */
+export function mergeableOperatorRound(issueId: string, workflowInstanceId: string): OperatorRound | null {
+  const round = getOperatorRoundForIssue(issueId);
+  if (!round || round.workflowInstanceId !== workflowInstanceId) return null;
+  return round.outcome === "awaiting_merge" || round.outcome === "final_review" ? round : null;
+}
+
+function operatorHeadMovedHold(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvedHeadSha: string,
+  currentHeadSha: string
+): AutoMergeFinalizeResult {
+  return escalateMergeFailure(
+    issue,
+    workflowInstanceId,
+    `Operator round held: the PR head moved from the validated ${approvedHeadSha.slice(0, 8)} to ` +
+      `${currentHeadSha.slice(0, 8)}. A stale green cannot merge and no further review or repair runs automatically.`
+  );
+}
 
 /**
  * NOT-747: durably record the exact head a merge park is authorized to merge.
@@ -443,6 +470,9 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       intervalMs: readyCiConfig.intervalMs,
     });
     if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approval.headSha) {
+      if (mergeableOperatorRound(issue.id, instance.id)) {
+        return operatorHeadMovedHold(issue, instance.id, approval.headSha, ready.headSha);
+      }
       return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
     }
     if (ready.kind !== "proceed") {
@@ -454,6 +484,9 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     // A proceed on any head but the approved one (null = already merged) is a
     // move the approval never covered.
     if (ready.headSha && ready.headSha !== approval.headSha) {
+      if (mergeableOperatorRound(issue.id, instance.id)) {
+        return operatorHeadMovedHold(issue, instance.id, approval.headSha, ready.headSha);
+      }
       return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, ready.headSha);
     }
   }
@@ -465,7 +498,15 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     expectedHeadSha: approval.headSha,
   });
   if (!merge.ok && merge.headMoved) {
+    if (mergeableOperatorRound(issue.id, instance.id)) {
+      return operatorHeadMovedHold(issue, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
+    }
     return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
+  }
+  // NOT-961: after the operator round, a base conflict is held for a human — the
+  // sync's conflict-repair round or re-review would be a second loop.
+  if (!merge.ok && mergeableOperatorRound(issue.id, instance.id)) {
+    return escalateMergeFailure(issue, instance.id, `Operator round held: auto-merge failed: ${merge.reason}`);
   }
   // NOT-310: a not-mergeable failure is staleness Dealer can resolve itself —
   // sync the base, re-verify, retry — instead of escalating with no way forward.
@@ -550,10 +591,29 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         });
       }
     }
+    // NOT-961: only a confirmed merge marks the operator round merged.
+    const operatorRound = mergeableOperatorRound(issueId, active.id);
     transitionIssue(issueId, "done", {
       currentOwner: "system",
-      currentIntent: "Merged approved PR",
+      currentIntent: operatorRound ? "Merged operator-validated PR" : "Merged approved PR",
     });
+    if (operatorRound) {
+      updateOperatorRound(issueId, { outcome: "merged", holdReason: null });
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: active.id,
+        workerSessionId: null,
+        type: "operator_round.merged",
+        actorType: "system",
+        stage: "done",
+        round: current.currentRound,
+        payload: {
+          prNumber: current.prNumber,
+          headSha: operatorRound.validatedHeadSha,
+          alreadyMerged: merge.ok && merge.alreadyMerged === true,
+        },
+      });
+    }
     completeWorkflowInstance(active.id, "done");
     appendWorkflowEvent({
       issueId,
@@ -952,10 +1012,26 @@ function escalateMergeFailure(
         triggerReflect: false,
       };
     }
+    // NOT-961: a hold after the operator round is recorded on the round once, so the
+    // timeline and API explain why it stopped (red CI, moved head, conflict, refusal).
+    const operatorRound = mergeableOperatorRound(issue.id, workflowInstanceId);
     transitionIssue(issue.id, "needs_human", {
       currentOwner: "human",
       currentIntent: reason,
     });
+    if (operatorRound) {
+      updateOperatorRound(issue.id, { outcome: "needs_human", holdReason: reason });
+      appendWorkflowEvent({
+        issueId: issue.id,
+        workflowInstanceId,
+        workerSessionId: null,
+        type: "operator_round.held",
+        actorType: "system",
+        stage: "needs_human",
+        round: issue.currentRound,
+        payload: { reason, stage: "merge" },
+      });
+    }
     // NOT-194: the work is approved, so "Resume development" is wrong. Offer a merge
     // retry on the current PR head, another repair round (same as final_review:repair),
     // or close. The reason keeps the underlying failure text verbatim so the operator can

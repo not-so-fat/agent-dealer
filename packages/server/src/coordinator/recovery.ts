@@ -67,6 +67,7 @@ import {
   recoverStrandedAutoMerges,
   resolveAutoMergeCwd,
 } from "./auto-merge.js";
+import { OPERATOR_FILING_INTENT, recoverStrandedOperatorRounds } from "./operator-round.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { PRESUMED_DEAD_REASON, presumedDeadReclaimReason } from "./failure-reason.js";
@@ -685,6 +686,8 @@ export async function recoverCoordinator(opts?: {
   }
 
   const stranded = await recoverStrandedAutoMerges();
+  // NOT-961: resume an operator round whose follow-up filing was interrupted.
+  await recoverStrandedOperatorRounds();
   // NOT-333: re-enqueue a reviewer for issues stranded in `reviewing` with no active
   // work (runs every tick alongside the lease reclaim above — the fresh pending row
   // makes the next pass a no-op, so this recovers exactly once per stranding).
@@ -1047,6 +1050,11 @@ async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
     };
   }
   if (openAction) return { ...base, verdict: "human_wait", humanActionId: openAction.id, prNumber };
+  // NOT-961: an operator round parked while filing follow-ups is re-driven by
+  // recoverStrandedOperatorRounds (persisted children are reused) — never re-run the developer.
+  if (snapshot.status === "repairing" && snapshot.currentIntent === OPERATOR_FILING_INTENT) {
+    return { ...base, verdict: "pending_next_step", prNumber, detail: "operator round filing follow-ups" };
+  }
 
   switch (snapshot.status) {
     case "developing":

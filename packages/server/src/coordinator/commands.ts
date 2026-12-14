@@ -158,6 +158,21 @@ import {
   markQueueEntryAdmitted,
 } from "../repository/queue-entries.js";
 import { fetchResumeLiveHeadSha } from "./resume-live-head.js";
+import {
+  createOperatorRound,
+  getOperatorRoundForIssue,
+  updateOperatorRound,
+} from "../repository/operator-rounds.js";
+import {
+  evaluateOperatorHandoff,
+  fileOperatorReplacement,
+  finalizeOperatorRound,
+  holdOperatorRoundTx,
+  isOperatorRoundPayload,
+  OPERATOR_FILING_INTENT,
+  OPERATOR_ROUND_PAYLOAD_KEY,
+  parseOperatorHoldEvidence,
+} from "./operator-round.js";
 import { getWorkflow } from "./workflows/registry.js";
 import { DEV_REVIEWER_V1_VERSION } from "./workflows/dev-reviewer-v1.js";
 
@@ -821,6 +836,9 @@ export type ApplyResult =
       triggerReflect?: boolean;
       /** Internal: routing parked for auto-merge; applyCompletion finalizes outside the txn. */
       pendingAutoMerge?: boolean;
+      /** NOT-961: the operator round's report was accepted; applyCompletion files its
+       * follow-ups and hands the validated head to the merge policy outside the txn. */
+      pendingOperatorFinalize?: boolean;
     }
   | { applied: false; reason: "already_terminal" | "lease_lost" | "no_active_instance" | "not_found" };
 
@@ -862,6 +880,14 @@ export async function applyCompletion(
   // NOT-354: the PR conflicts with its base, so CI will never start. The effect
   // already ran the base sync; this re-polls the synced head, queues the one
   // conflict-repair round, or escalates once — never a "Waiting for CI" deferral.
+  // NOT-961: the operator round never queues a second (conflict) repair round — a
+  // base conflict on its head holds for a human instead.
+  if (
+    (outcome.kind === "checks_conflicting" || outcome.kind === "base_conflict") &&
+    isOperatorRoundPayload(getWorkItem(workItemId)?.payloadJson)
+  ) {
+    return applyOperatorConflictHold(workItemId, leaseToken, outcome);
+  }
   if (outcome.kind === "checks_conflicting") {
     return applyChecksConflictCompletion(workItemId, leaseToken, outcome);
   }
@@ -916,7 +942,48 @@ export async function applyCompletion(
     // Await async `gh` merge outside the routing txn — never block the event loop with spawnSync.
     return finalizeAutoMerge(getWorkItem(workItemId)!.issueId);
   }
+  if (routed.applied && routed.pendingOperatorFinalize) {
+    // NOT-961: follow-up intake (possibly Linear) and the guarded merge run outside the txn.
+    return finalizeOperatorRound(getWorkItem(workItemId)!.issueId);
+  }
   return routed;
+}
+
+/** NOT-961: a conflicting base after the operator round holds once (no conflict-repair round). */
+function applyOperatorConflictHold(
+  workItemId: string,
+  leaseToken: string,
+  outcome: Extract<DeveloperOutcome, { kind: "checks_conflicting" | "base_conflict" }>
+): ApplyResult {
+  return getDb().transaction((): ApplyResult => {
+    const before = getWorkItem(workItemId);
+    if (!before) return { applied: false, reason: "not_found" };
+    if (before.status === "done" || before.status === "dead" || before.status === "cancelled") {
+      return { applied: false, reason: "already_terminal" };
+    }
+    const issue = getIssue(before.issueId);
+    if (!issue) return { applied: false, reason: "not_found" };
+    const instance = getActiveWorkflowInstance(before.issueId);
+    if (!instance || instance.id !== before.workflowInstanceId) return { applied: false, reason: "no_active_instance" };
+    const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: outcome });
+    if (!item) return { applied: false, reason: "lease_lost" };
+    const reason = `Operator round held: branch ${outcome.branch} conflicts with ${outcome.baseBranch}; no further repair round runs automatically.`;
+    const held = holdOperatorRoundTx({
+      issue,
+      workflowInstanceId: instance.id,
+      reason,
+      question: `${reason} Resume development, or close the issue?`,
+      stage: "ci",
+    });
+    const now = getIssue(issue.id)!;
+    return {
+      applied: true,
+      issueStatus: now.status,
+      nextWorkItemId: null,
+      humanActionId: held.humanActionId,
+      instanceCompleted: false,
+    };
+  })();
 }
 
 /**
@@ -1571,6 +1638,14 @@ function applyDeveloper(
   outcome: DeveloperOutcome,
   authFailure?: AuthFailureRouting
 ): ApplyResult {
+  // NOT-961: the operator round's handoff never goes back to a reviewer, and its red CI
+  // never spends a CI-repair round — both resolve here. Every other outcome (crash,
+  // timeout, adapter error) takes the normal developer route; its retries keep the
+  // operator marker (applyEffect) and its escalations mark the round held.
+  const operatorItem = isOperatorRoundPayload(item.payloadJson);
+  if (operatorItem && (outcome.kind === "clean_handoff" || outcome.kind === "checks_failed")) {
+    return applyOperatorHandoff(issue, instance, item, outcome);
+  }
   const route = routeDeveloperOutcome(outcome, {
     currentRound: issue.currentRound,
     maxReviewRounds: issue.maxReviewRounds,
@@ -1664,7 +1739,124 @@ function applyDeveloper(
   else if (advance === "ci") incrementIssueCiAttempts(issue.id);
   const issueNow = getIssue(issue.id)!;
 
+  if (operatorItem && effect.kind === "human_action") {
+    // The session itself failed past its infra budget — the round stops here, once.
+    updateOperatorRound(issue.id, { outcome: "needs_human", holdReason: effect.reason });
+    ev.emit("operator_round.held", { payload: { reason: effect.reason, stage: "session" } });
+  }
   return applyEffect(issue, instance, effect, route, issueNow, ev, item.id);
+}
+
+/**
+ * NOT-961: evaluates the operator session's report against the carried findings and
+ * the coordinator-verified head. Success parks the issue for follow-up filing (then the
+ * guarded merge); anything else — red CI, missing/failed validation, an unresolved
+ * blocker, a stale SHA, or a spec/secret exception — opens exactly one needs_human hold.
+ */
+function applyOperatorHandoff(
+  issue: Issue,
+  instance: WorkflowInstance,
+  item: WorkItem,
+  outcome: Extract<DeveloperOutcome, { kind: "clean_handoff" | "checks_failed" }>
+): ApplyResult {
+  const round = getOperatorRoundForIssue(issue.id);
+  const ev = eventEmitter(issue, instance, item.workerSessionId, issue.status, issue.currentRound);
+  const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
+  ev.emit("worker.completed", {
+    actorType: "developer",
+    payload: {
+      ...workerSessionPayload({
+        runtime: session?.runtime,
+        model: session?.model,
+        sessionId: item.workerSessionId ?? session?.id ?? "",
+        worktreePath: session?.worktreePath,
+      }),
+      outcome: outcome.kind,
+      operatorRound: true,
+    },
+  });
+  // A publish-only retry carries no transcript — it reuses the report the session persisted.
+  const envelope =
+    outcome.operatorReport ??
+    (round?.report
+      ? { report: round.report }
+      : { report: null, error: "the operator session ended without an operator-round report" });
+  const verifiedHeadSha = outcome.kind === "clean_handoff" ? outcome.headSha : null;
+  if (envelope.report) {
+    ev.emit("operator_round.reported", {
+      actorType: "developer",
+      payload: {
+        findings: envelope.report.findings,
+        validation: envelope.report.validation ?? null,
+        finalSha: envelope.report.finalSha ?? null,
+        verifiedHeadSha,
+        exceptionKind: envelope.report.exception?.kind ?? null,
+      },
+    });
+  }
+  if (round) {
+    updateOperatorRound(issue.id, {
+      report: envelope.report,
+      ...(verifiedHeadSha ? { validatedHeadSha: verifiedHeadSha } : {}),
+      workItemId: item.id,
+    });
+  }
+
+  const base = {
+    applied: true as const,
+    nextWorkItemId: null,
+    instanceCompleted: false,
+  };
+
+  if (outcome.kind === "checks_failed") {
+    const details = outcome.details?.trim() ? outcome.details.trim() : "CI checks failed.";
+    const reason = `Operator round held: CI failed on the operator round's head — no further repair runs automatically. ${details}`;
+    const held = holdOperatorRoundTx({
+      issue,
+      workflowInstanceId: instance.id,
+      reason,
+      question: `${reason} Resume development, or close the issue?`,
+      stage: "ci",
+    });
+    return { ...base, issueStatus: getIssue(issue.id)!.status, humanActionId: held.humanActionId };
+  }
+
+  // Record the coordinator-verified PR identity before deciding.
+  transitionIssue(issue.id, issue.status, {
+    currentOwner: "system",
+    currentIntent: "Operator round: evaluating report",
+    branch: outcome.branch,
+    headSha: outcome.headSha,
+    baseSha: outcome.baseSha,
+    prNumber: outcome.prNumber,
+    prUrl: outcome.prUrl,
+  });
+  const decision = evaluateOperatorHandoff({
+    report: envelope.report,
+    reportError: envelope.error,
+    findings: round?.findings ?? [],
+    verifiedHeadSha: outcome.headSha,
+  });
+  if (decision.kind === "hold" || !round) {
+    const reason = decision.kind === "hold" ? decision.reason : "Operator round held: the round record is missing.";
+    const held = holdOperatorRoundTx({
+      issue: getIssue(issue.id)!,
+      workflowInstanceId: instance.id,
+      reason,
+      question: decision.kind === "hold" ? decision.question : `${reason} Resume development, or close the issue?`,
+      ...(decision.kind === "hold" && decision.exception ? { exception: decision.exception } : {}),
+      stage: "handoff",
+    });
+    return { ...base, issueStatus: getIssue(issue.id)!.status, humanActionId: held.humanActionId };
+  }
+  updateOperatorRound(issue.id, { outcome: "filing" });
+  transitionIssue(issue.id, issue.status, { currentOwner: "system", currentIntent: OPERATOR_FILING_INTENT });
+  return {
+    ...base,
+    issueStatus: getIssue(issue.id)!.status,
+    humanActionId: null,
+    pendingOperatorFinalize: true,
+  };
 }
 
 function applyReviewer(
@@ -1682,6 +1874,8 @@ function applyReviewer(
       infraAttempts: issue.infraAttempts,
       maxInfraAttempts: issue.maxInfraAttempts,
       autoMerge: issue.autoMerge,
+      // NOT-961: the owner's rule applies once per issue.
+      operatorRoundAvailable: getOperatorRoundForIssue(issue.id) == null,
       ...(authFailure ? { authFailure } : {}),
     },
     issue.headSha!
@@ -1860,6 +2054,31 @@ function applyEffect(
 
   if (effect.kind === "enqueue") {
     const kind = effect.workItem;
+    // NOT-961: the operator round (and every infra retry of its developer item) carries
+    // the operator marker so its handoff never goes back to a reviewer.
+    const causative = getWorkItem(causativeItemId);
+    const operatorItem =
+      route.next === "operator_round" ||
+      (kind === "developer" && causative?.kind === "developer" && isOperatorRoundPayload(causative.payloadJson));
+    if (route.next === "operator_round") {
+      const raw = reviewerOutcome?.kind === "verdict" ? reviewerOutcome.result.findings : [];
+      const created = createOperatorRound({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        trigger: route.trigger,
+        findings: raw.map((f) => ({
+          fingerprint: f.fingerprint,
+          severity: f.severity,
+          title: f.title,
+          rationale: f.rationale,
+          file: f.file ?? null,
+          line: f.line ?? null,
+        })),
+        startHeadSha: issueNow.headSha,
+      });
+      // Routing only offers the round when none exists, inside this same transaction.
+      if (!created) throw new Error(`operator round already exists for issue ${issue.id}`);
+    }
     const headSuffix = effect.atHeadSha ? `:${effect.atHeadSha}` : "";
     // Keyed on the causative (just-completed) work item's own id, not the infraAttempts
     // counter — that counter RESETS on a human policy_escalation:resume, so a post-resume
@@ -1870,7 +2089,9 @@ function applyEffect(
     // row instead of enqueueing a new one, stranding the issue with zero pending work).
     const attemptSuffix = isInfraRetry(route) ? `:retry-of:${causativeItemId}` : "";
     if (route.next === "retry_developer_with_findings") ev.emit("repair.started");
-    let idempotencyKey = `${instance.id}:${kind}:${issueNow.currentRound}${headSuffix}${attemptSuffix}`;
+    let idempotencyKey = `${instance.id}:${kind}:${issueNow.currentRound}${headSuffix}${attemptSuffix}${
+      route.next === "operator_round" ? ":operator" : ""
+    }`;
     // NOT-333: a developer round that pushes nothing (e.g. a resume round that only
     // updates the PR description) re-derives the exact key of the already-terminal
     // reviewer item it follows — same instance, same round, same head — so the enqueue
@@ -1899,10 +2120,26 @@ function applyEffect(
         ...(effect.branch ? { branch: effect.branch } : {}),
         // NOT-368: persist that this infra retry spent the one transient auth retry.
         ...(effect.authTransientRetry ? { [AUTH_TRANSIENT_RETRY_PAYLOAD_KEY]: true } : {}),
+        ...(operatorItem ? { [OPERATOR_ROUND_PAYLOAD_KEY]: true } : {}),
         profileSnapshot: queuedProfileSnapshot(issue, kind),
       },
       idempotencyKey,
     });
+    if (operatorItem) {
+      updateOperatorRound(issue.id, { workItemId: next.id });
+      if (route.next === "operator_round") {
+        const round = getOperatorRoundForIssue(issue.id)!;
+        ev.emit("operator_round.started", {
+          payload: {
+            trigger: route.trigger,
+            headSha: issueNow.headSha,
+            branch: issueNow.branch,
+            workItemId: next.id,
+            findings: round.findings,
+          },
+        });
+      }
+    }
     return { ...base, nextWorkItemId: next.id };
   }
 
@@ -2379,11 +2616,16 @@ export function resolveHumanActionAndAdvance(
   if (resolution.actionType === "policy_escalation") {
     const mergeFailure = isMergeFailureAction(action);
     const divergedPush = !mergeFailure && isPushDivergenceAction(action);
-    const allowed = mergeFailure
-      ? ["retry_merge", "repair", "close"]
-      : divergedPush
-        ? ["push_with_lease", "resume", "close"]
-        : ["resume", "close"];
+    // NOT-961: an operator spec/secret exception resolves only by closing the frozen
+    // issue (the corrected replacement is proposed on close) — never by resuming it.
+    const operatorException = parseOperatorHoldEvidence(action.evidenceJson)?.exception != null;
+    const allowed = operatorException
+      ? ["close"]
+      : mergeFailure
+        ? ["retry_merge", "repair", "close"]
+        : divergedPush
+          ? ["push_with_lease", "resume", "close"]
+          : ["resume", "close"];
     if (!allowed.includes(resolution.choice)) {
       return {
         ok: false,
@@ -2922,6 +3164,18 @@ export async function resolveHumanActionAndAdvanceAsync(
     externalMergePrNumber: externalMergePreRead?.prNumber,
     note: opts?.note,
   });
+  // NOT-961: closing an operator spec/secret exception closes the frozen issue unchanged
+  // and proposes the corrected replacement as a linked draft issue.
+  if (result.ok && choice === "close") {
+    const closed = getHumanAction(actionId);
+    if (closed && parseOperatorHoldEvidence(closed.evidenceJson)?.exception) {
+      try {
+        await fileOperatorReplacement(actionId);
+      } catch (err) {
+        console.error("[coordinator] operator replacement proposal", actionId, err);
+      }
+    }
+  }
   if (!result.ok || !result.pendingMerge) {
     // NOT-362: the sync core may have landed a terminal merge without going
     // through finalize (external-merge close-as-done) — confirm the Linear
