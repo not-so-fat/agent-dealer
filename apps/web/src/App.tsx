@@ -64,7 +64,9 @@ export function ShellHeader({
 }) {
   return (
     <header className="px-6 py-3 border-b border-white/10 flex flex-wrap gap-4 items-center justify-between glass-header shrink-0">
-      <div className="flex items-center gap-6">
+      {/* NOT-965: the wordmark + primary nav group wraps (nav drops under the
+          wordmark) instead of pushing past a 390px viewport with fallback fonts. */}
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 min-w-0">
         <Link
           to="/issues"
           className="flex items-center gap-3 text-left rounded hover:opacity-90 transition-opacity focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyber-teal/45"
