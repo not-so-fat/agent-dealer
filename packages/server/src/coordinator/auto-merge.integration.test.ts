@@ -1911,7 +1911,7 @@ function installStubGh(headSha: string): StubGh {
       'if [ "$1" != "pr" ]; then exit 0; fi',
       'case "$2" in',
       "  view)",
-      '    printf \'{"headRefOid":"%s","state":"%s"}\' "$(cat "$D/head")" "$(cat "$D/state")"',
+      '    printf \'{"headRefOid":"%s","state":"%s","baseRefName":"main"}\' "$(cat "$D/head")" "$(cat "$D/state")"',
       '    if [ -f "$D/move-after-view" ]; then mv "$D/move-after-view" "$D/head"; fi',
       '    if [ -f "$D/merge-after-view" ]; then rm "$D/merge-after-view"; printf MERGED > "$D/state"; fi',
       "    exit 0 ;;",

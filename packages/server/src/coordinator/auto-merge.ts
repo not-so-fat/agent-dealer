@@ -189,22 +189,29 @@ export function ghErrorReason(err: unknown, fallback: string, cwd?: string): str
   return (e.stderr || e.stdout || e.message || fallback).trim() || fallback;
 }
 
-/** NOT-747: one bounded `gh pr view` read of the PR's head and state. */
+/**
+ * NOT-747: one bounded `gh pr view` read of the PR's head and state.
+ * NOT-1060: also reads `baseRefName` (null when absent — missing identity);
+ * the merge-site re-read compares it with the approved branch.
+ */
 async function readPrHead(
   cwd: string,
   number: number
-): Promise<{ ok: true; headRefOid: string; state: string } | { ok: false; reason: string }> {
+): Promise<
+  { ok: true; headRefOid: string; state: string; baseRefName: string | null } | { ok: false; reason: string }
+> {
   try {
-    const { stdout } = await run("gh", ["pr", "view", String(number), "--json", "headRefOid,state"], {
+    const { stdout } = await run("gh", ["pr", "view", String(number), "--json", "headRefOid,state,baseRefName"], {
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
     });
-    const parsed = JSON.parse(stdout) as { headRefOid?: unknown; state?: unknown };
+    const parsed = JSON.parse(stdout) as { headRefOid?: unknown; state?: unknown; baseRefName?: unknown };
     if (typeof parsed.headRefOid !== "string" || !parsed.headRefOid || typeof parsed.state !== "string") {
       return { ok: false, reason: "gh pr view returned no head SHA" };
     }
-    return { ok: true, headRefOid: parsed.headRefOid, state: parsed.state };
+    const baseRefName = typeof parsed.baseRefName === "string" && parsed.baseRefName ? parsed.baseRefName : null;
+    return { ok: true, headRefOid: parsed.headRefOid, state: parsed.state, baseRefName };
   } catch (err) {
     return { ok: false, reason: ghErrorReason(err, "gh pr view failed", cwd) };
   }
@@ -742,6 +749,10 @@ function readyOptions(issue: Issue, workflowInstanceId: string, cwd: string, exp
 
 // A no-op sync may retry on a different base, even when the original gate
 // stopped at stale ancestry before discovering any workflows.
+// NOT-1060: the retry re-runs the whole gate, whose entry read verifies the
+// live base target still matches the approved branch — a retarget landing
+// during the sync therefore fails the retry (the sync escalates) instead of
+// merging the approved head onto the new target.
 function checkedSyncRetry(issue: Issue, workflowInstanceId: string): MergePr {
   if (mergePrImpl !== realMergePr) return mergePrImpl;
   return async (opts) => {
@@ -768,6 +779,11 @@ function checkedSyncRetry(issue: Issue, workflowInstanceId: string): MergePr {
  * base, so the merge is held instead of authorized. (The gate's own
  * ancestry read already required the object locally, so reaching the merge
  * with it unreadable means the clone changed under the finalize.)
+ * NOT-1060: the same re-read also verifies the live base target
+ * (`baseRefName`) is still the approved branch — a retarget landing between
+ * the gate verdict and this call (during a wait, a visual refresh, or a
+ * sync) holds here instead of merging onto an unapproved target. Missing
+ * identity holds too; neither case syncs or re-reviews.
  * Returns null when the merge may proceed.
  */
 async function mergeSiteStaleBase(
@@ -790,6 +806,21 @@ async function mergeSiteStaleBase(
     };
   }
   if (head.state.toUpperCase() === "MERGED") return null;
+  // NOT-1060: live target identity, immediately before merge. Checked before
+  // the head move so a retarget holds for a human instead of routing the
+  // (possibly unchanged) head to a re-review approved against the old base.
+  if (head.baseRefName !== issue.baseBranch) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Auto-merge held: PR base target ${head.baseRefName ?? "(baseRefName missing)"} does not match the ` +
+          `approved ${issue.baseBranch} immediately before merge, so this head was not approved against its ` +
+          `live target. The PR stays unmerged.`
+      ),
+    };
+  }
   if (head.headRefOid !== approvalHeadSha) {
     return {
       action: "result",
