@@ -38,6 +38,13 @@
 // the append-only `auto_merge.conflict_repair_queued` event, which no
 // requeue/defer can rewrite the way a work-item payload could be.
 //
+// NOT-976 carve-out: a `base_advanced` advance deferred because a worker session
+// was running (`deferredBaseSync`) still gets a fresh head-pinned merge attempt
+// after that session ends, even when the episode's guards are spent — a clean
+// merge spends neither counter. An actual textual conflict keeps the bound:
+// repair round spent → escalate with the files; otherwise `repair_needed`
+// queues the one repair round.
+//
 // Safety: the sync checkout starts at exactly what Dealer pushed (NOT-219 reuse
 // semantics) and is removed afterwards; the push is always a plain
 // `git push -u origin HEAD:refs/heads/<branch>` — never force, never a lease
@@ -364,6 +371,60 @@ export function checksWaitSyncSpent(issueId: string, instanceId: string): boolea
     }
   });
   return lastSync > lastResolved;
+}
+
+/**
+ * NOT-976: a `base.advanced` scan that found a worker session running recorded
+ * `active_worker` and dropped the sync — the session's own paths only pick the
+ * base up on a textual conflict, so a clean advance (new tests/workflows on
+ * the base, no conflict) was lost and CI repair attempts were spent on a
+ * branch that could never pass. The deferred event is the durable pending
+ * marker: the latest `active_worker` advance in this instance that no later
+ * resolution consumed. A push-only sync (or merge-entry sync) that pushed a
+ * base merge after it, a `synced` / `repair_queued` / `repair_spent` /
+ * `hand_edited` scan outcome after it, or a human resolution (new episode)
+ * clears it; `clean` / `failed` / `skipped` scan outcomes do not — a clean
+ * textual probe never proved the branch carries the new base.
+ */
+export function pendingDeferredBaseSync(
+  issueId: string,
+  instanceId: string
+): { baseSha: string } | null {
+  const events = listWorkflowEventsForIssue(issueId).filter(
+    (e) => e.workflowInstanceId === instanceId
+  );
+  let pending: { baseSha: string } | null = null;
+  for (const e of events) {
+    if (e.type === "human_action.resolved") {
+      pending = null;
+    } else if (e.type === "base.advanced") {
+      try {
+        const payload = JSON.parse(e.payloadJson ?? "{}") as { action?: unknown; baseSha?: unknown };
+        if (payload.action === "active_worker" && typeof payload.baseSha === "string" && payload.baseSha) {
+          pending = { baseSha: payload.baseSha };
+        } else if (
+          payload.action === "synced" ||
+          payload.action === "repair_queued" ||
+          payload.action === "repair_spent" ||
+          payload.action === "hand_edited"
+        ) {
+          pending = null;
+        }
+      } catch {
+        // unreadable audit payload cannot mark or clear a pending sync
+      }
+    } else if (e.type === "auto_merge.conflict_sync") {
+      try {
+        const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown };
+        if (payload.outcome === "synced" || payload.outcome === "merged" || payload.outcome === "rereview_queued") {
+          pending = null;
+        }
+      } catch {
+        // unreadable audit payload cannot clear a pending sync
+      }
+    }
+  }
+  return pending;
 }
 
 /**
@@ -747,6 +808,16 @@ export async function runMergeConflictSync(opts: {
   entry?: ConflictSyncEntry;
   /** NOT-356: the origin tip the caller validated; any other tip is not synced. */
   expectedHeadSha?: string;
+  /** NOT-976: the `base_advanced` scan deferred this advance because a worker
+   * session was running (`active_worker`); the session has since ended. The
+   * episode's historical guards (a spent conflict-repair round, an earlier
+   * push-only sync) must not block the merge attempt itself: a textually
+   * clean merge spends neither counter. Only ever attempted head-pinned
+   * (`expectedHeadSha` required — otherwise ignored) and only on the
+   * `base_advanced` entry. The bound still applies to an actual conflict:
+   * repair round already spent → escalate with the conflicting files;
+   * otherwise the push-only `repair_needed` (the one repair round). */
+  deferredBaseSync?: boolean;
   /** NOT-356: re-checked right before the push — a non-null reason refuses it. */
   beforePush?: () => string | null;
   /** NOT-747 merge entry: the head the approval covers. The sync only starts from
@@ -758,6 +829,9 @@ export async function runMergeConflictSync(opts: {
   const entry: ConflictSyncEntry = opts.entry ?? "merge";
   // NOT-356: `base_advanced` takes the checks-wait shape (push-only, caller queues).
   const pushOnly = PUSH_ONLY_ENTRIES.has(entry);
+  // NOT-976: a deferred base advance (worker was running at scan time) gets a
+  // fresh head-pinned merge attempt despite the episode's spent guards below.
+  const deferred = opts.deferredBaseSync === true && entry === "base_advanced" && !!opts.expectedHeadSha;
   const auditInput = {
     issueId: opts.issueId,
     instanceId: opts.instanceId,
@@ -787,9 +861,11 @@ export async function runMergeConflictSync(opts: {
   };
 
   // The conflict-repair round already ran for this episode and the merge still
-  // conflicts — escalate once with the file list, never sync again.
+  // conflicts — escalate once with the file list, never sync again. NOT-976: a
+  // deferred base sync is exempt from this pre-check — it attempts the merge
+  // and only escalates here if the merge actually conflicts (below).
   const spent = conflictRepairSpent(opts.issueId, opts.instanceId);
-  if (spent.spent) {
+  if (spent.spent && !deferred) {
     auditSync(auditInput, "conflict_spent", { files: spent.files });
     const filesText =
       spent.files.length > 0
@@ -810,8 +886,10 @@ export async function runMergeConflictSync(opts: {
 
   // NOT-354: a checks-wait sync already pushed this episode and the PR conflicts
   // again (the base moved under it) — the one repair round re-syncs and resolves,
-  // never a second automatic sync.
-  if (pushOnly && checksWaitSyncSpent(opts.issueId, opts.instanceId)) {
+  // never a second automatic sync. NOT-976: a deferred base advance still gets
+  // its merge attempt (head-pinned above); an actual conflict below returns
+  // the same `repair_needed` this guard would have returned blind.
+  if (pushOnly && !deferred && checksWaitSyncSpent(opts.issueId, opts.instanceId)) {
     auditSync(auditInput, "repair_needed", { files: [], baseMovedAgain: true });
     return { outcome: "repair_needed", files: [] };
   }
@@ -977,6 +1055,23 @@ export async function runMergeConflictSync(opts: {
       return failed(`merge failed: ${mergeError.message}`);
     }
     if (pushOnly) {
+      // NOT-976: the deferred merge really conflicts and this episode already
+      // spent its conflict-repair round — the bound holds: escalate once with
+      // the actual conflicting files, never a second repair round.
+      if (deferred && spent.spent) {
+        auditSync(auditInput, "conflict_spent", { files: unmerged });
+        return {
+          outcome: "escalate",
+          reason:
+            `${lead} ` +
+            `Dealer already synced ${opts.baseBranch} and ran one conflict-repair round; ` +
+            `the PR still conflicts. Conflicting files: ${formatFileList(unmerged)}.`,
+          evidence: {
+            ...escalationEvidence,
+            [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
+          },
+        };
+      }
       const files = unmerged.slice(0, CONFLICTING_FILES_MAX);
       auditSync(auditInput, "repair_needed", { files: unmerged });
       return { outcome: "repair_needed", files };

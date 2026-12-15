@@ -10,6 +10,9 @@
 //   - a running worker session, a leased work item, or its own auto-merge in
 //     flight in this process: `active_worker` — its own pre-publish probe
 //     (NOT-355), CI-wait check (NOT-354) or merge path (NOT-310) picks the base up.
+//     NOT-976: the event is also the durable pending marker for a clean advance
+//     none of those paths merge; the developer effect runs the deferred sync
+//     before a red-CI outcome becomes a CI repair attempt.
 //     Workflow ownership alone never skips a sibling: an idle PR parked on a
 //     needs_human or final_review gate is probed like any other.
 //   - origin's tip is not the SHA Dealer last pushed: `hand_edited` — never touched.
