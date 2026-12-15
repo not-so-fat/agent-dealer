@@ -4,6 +4,16 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.16 — 2026-12-15
+
+Operator reports are re-asked or extracted instead of failing, and auto-merge waits up to 45 min for running ready-head CI
+
+### Changes
+
+- NOT-1025: Wait for running ready-head CI before holding Dealer auto-merge (#296)
+- NOT-1024: Extract operator reports from wrapped JSON and retry once on parse failure (#295)
+- NOT-1008: Re-ask the operator once when its operator-round report is malformed (#294)
+
 ## 1.4.15 — 2026-12-15
 
 Divergent retry branches merge cleanly before the developer launches, and deferred base syncs run before CI repair
