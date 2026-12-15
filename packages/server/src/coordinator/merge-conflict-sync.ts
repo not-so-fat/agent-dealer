@@ -346,6 +346,11 @@ export const POST_APPROVAL_SYNC_LIMIT = 1;
  * update and the later finalize holds at 1 of 1 instead of syncing again.
  * Push-only syncs made before any approval (the head they replace was never
  * approved) never charge, and a verified no-op merge never charges either.
+ *
+ * Repair round 6: {@link runMergeConflictSync} also enforces the budget at
+ * its own mutation boundary — a push-only sync that would replace the
+ * approved head on a different tip than the one already spent refuses
+ * before pushing, so no caller can bypass the scan's pre-check.
  */
 
 /**
@@ -1082,6 +1087,40 @@ export async function runMergeConflictSync(opts: {
   }
   const base = await fetchFreshBase(repoPath, opts.baseBranch, timeoutMs);
   if (!base.ok) return skip(`fetch origin/${opts.baseBranch} failed: ${base.reason}`);
+
+  // NOT-1050 (repair round 6): enforce the shared post-approval budget at the
+  // mutation boundary, not only in the scan caller. A push-only sync that
+  // would replace the currently approved head is a post-approval base update
+  // (charged by tip at its push below); when the budget is already spent on a
+  // different tip, refuse BEFORE creating the checkout or pushing, whatever
+  // the entry (`base_advanced` scan, deferred sync, `checks_wait`). A replay
+  // of the already-charged tip stays allowed — it is the same update, counted
+  // once. Pre-approval syncs (the head they replace was never approved) and
+  // the merge entry (guarded at the top of this function) are unaffected.
+  if (pushOnly) {
+    const approvedNow = latestApprovedHeadSha(opts.issueId, opts.instanceId);
+    if (approvedNow !== null && approvedNow === reused.remoteSha) {
+      const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+      if (budget.used >= budget.limit && !budget.tips.includes(base.sha)) {
+        auditSync(auditInput, "budget_spent", {
+          used: budget.used,
+          limit: budget.limit,
+          tips: budget.tips,
+          postApproval: true,
+          approvedHeadSha: approvedNow,
+          attemptedBaseSha: base.sha,
+        });
+        return {
+          outcome: "escalate",
+          reason:
+            `${lead} ` +
+            `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
+            `so it will not sync again. The PR stays unmerged and no push was made.`,
+          evidence: escalationEvidence,
+        };
+      }
+    }
+  }
 
   if (!adopted) {
     try {

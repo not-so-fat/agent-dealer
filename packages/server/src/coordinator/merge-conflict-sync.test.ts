@@ -805,3 +805,97 @@ test("NOT-1050: a push that errors after landing is reconciled by remote tip and
     setConflictSyncGithubForTests(null);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1050 (repair round 6): the shared budget binds inside the sync itself.
+// A push-only sync replacing the approved head refuses before pushing when
+// the one update was already spent on a different tip — no caller (scan,
+// deferred sync, checks_wait) can bypass the scan's pre-check.
+
+function emitApproval(issueId: string, instanceId: string, headSha: string): void {
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "auto_merge.approved",
+    actorType: "system",
+    stage: "final_review",
+    round: 1,
+    payload: { headSha, source: "reviewer" },
+  });
+}
+
+test("NOT-1050: a spent post-approval budget refuses a push-only sync onto a new tip before any push", async () => {
+  const { origin, local, baseMovedSha } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  emitApproval(issueId, instanceId, approvedHeadSha);
+  // The one update was already spent on a different (earlier) tip by the
+  // merge entry. (A push-only `synced` charge would trip the older
+  // one-sync-per-episode guard first; this test targets the budget guard.)
+  emitBudgetSync(issueId, instanceId, {
+    outcome: "base_update_pushed", baseSha: "earlier-tip",
+    approvedHeadSha, headSha: "h-earlier", mergeChangedHead: true,
+  });
+  const calls = recordGit();
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "main advanced and PR #7 now conflicts with it.",
+      entry: "base_advanced",
+      expectedHeadSha: approvedHeadSha,
+    });
+    assert.equal(result.outcome, "escalate");
+    const reason = result.outcome === "escalate" ? result.reason : "";
+    assert.match(reason, /already used 1 of 1 post-approval base sync/);
+    assert.match(reason, /no push was made/);
+    assert.deepEqual(calls.filter((a) => a[0] === "push"), [], "no push ran past the spent budget");
+    assert.equal(g(origin, "rev-parse", "issue-1"), approvedHeadSha, "origin tip unchanged");
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["earlier-tip"] });
+    assert.notEqual(baseMovedSha, "earlier-tip");
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
+test("NOT-1050: a replay of the already-charged tip is allowed and still counts once", async () => {
+  const { origin, local, baseMovedSha } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  emitApproval(issueId, instanceId, approvedHeadSha);
+  emitBudgetSync(issueId, instanceId, {
+    outcome: "base_update_pushed", baseSha: baseMovedSha,
+    approvedHeadSha, headSha: "h-synced", mergeChangedHead: true,
+  });
+  const calls = recordGit();
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "main advanced and PR #7 now conflicts with it.",
+      entry: "base_advanced",
+      expectedHeadSha: approvedHeadSha,
+    });
+    assert.equal(result.outcome, "synced");
+    const syncedSha = g(origin, "rev-parse", "issue-1");
+    assert.notEqual(syncedSha, approvedHeadSha, "the same-tip update really pushed");
+    assert.equal(calls.filter((a) => a[0] === "push").length, 1);
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: [baseMovedSha] });
+    assertSafeGit(calls);
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
