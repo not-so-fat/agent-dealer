@@ -190,13 +190,15 @@ function scanOperatorFences(lines: string[]): { fences: OperatorFence[]; inFence
 }
 
 /**
- * Maximal top-level `{…}` spans (string-aware inside an object); nested
- * objects stay inside their parent span. Only an object whose `{` starts at
- * depth 0 can become a span, so an unbalanced opener yields no span at all
- * and the objects nested inside it are never mistaken for top-level reports
- * (NOT-1080: a fence missing one `}` left `finalSha`/`exception` nested
- * inside `validation`, and the balanced validation object was recovered as
- * the report instead of spending the one re-ask).
+ * Maximal top-level `{…}` spans; nested objects stay inside their parent
+ * span. Depth counts both `{`/`[` openers (and their closers) across the
+ * whole scan, string-aware everywhere, so only an object whose `{` starts
+ * at depth 0 can become a span. An unbalanced opener — a fence missing one
+ * `}` (NOT-1080: `finalSha`/`exception` left nested inside `validation`), or
+ * one missing `]` (a balanced report nested in an unclosed array) — yields
+ * no span at all, and objects nested inside it are never mistaken for
+ * top-level reports; recovery then surfaces the repairable not-valid-JSON
+ * error so the one re-ask fires instead of a genuine hold.
  */
 function topLevelObjectSpans(text: string): string[] {
   const spans: string[] = [];
@@ -212,16 +214,12 @@ function topLevelObjectSpans(text: string): string[] {
       else if (ch === '"') inString = false;
       continue;
     }
-    if (depth === 0) {
-      if (ch === "{") {
-        spanStart = i;
-        depth = 1;
-      }
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}") {
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      if (depth === 0 && ch === "{") spanStart = i;
+      depth++;
+    } else if ((ch === "}" || ch === "]") && depth > 0) {
       depth--;
       if (depth === 0 && spanStart >= 0) {
         spans.push(text.slice(spanStart, i + 1));

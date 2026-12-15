@@ -1052,3 +1052,22 @@ test("NOT-1080: a fence with validation left unclosed (finalSha/exception nested
     assert.equal(decision.error, "the operator-round report is not valid JSON");
   }
 });
+
+// NOT-1080 repair: the same malformed-fence rule for arrays — a balanced valid
+// report object nested inside an unclosed `[` is at JSON depth 1, not a
+// top-level object. Recovery must refuse it and surface the repairable
+// not-valid-JSON error so the one corrected-report re-ask fires.
+test("NOT-1080 repair: a valid report nested in an unclosed array yields no report and re-asks once", () => {
+  const arrayNested = `[${JSON.stringify(fixedReport(FIXED_OMITTED))}`;
+  const extracted = extractOperatorReport(
+    `operator session prose\n${FENCE}operator-round\n${arrayNested}\n${FENCE}\n`
+  );
+  assert.equal(extracted.report, null, "a report built from the array-nested object must never win");
+  assert.equal(extracted.error, "the operator-round report is not valid JSON");
+
+  const decision = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+  assert.equal(decision.kind, "reask");
+  if (decision.kind === "reask") {
+    assert.equal(decision.error, "the operator-round report is not valid JSON");
+  }
+});
