@@ -816,6 +816,7 @@ test("NOT-961: two follow-ups with a partial intake failure are filed once each 
         disposition: "follow_up",
         blocking: false,
         rationale: `${f.title} is polish`,
+        followUp: { title: `Follow-up: ${f.title}`, description: f.rationale, acceptanceCriteria: `- [ ] ${f.title} done` },
       })),
       validation: { commands: [{ command: "npm test -- x", result: "pass" }], passed: true },
       finalSha: "head1",
@@ -853,7 +854,13 @@ test("NOT-961: a failed validation or an unfixed blocker holds once — never me
       {
         ...mixedReport("head2"),
         findings: [
-          { fingerprint: "regression", disposition: "follow_up", blocking: true, rationale: "too big" },
+          {
+            fingerprint: "regression",
+            disposition: "follow_up",
+            blocking: true,
+            rationale: "too big",
+            followUp: { title: "Regression in AC1", description: "AC1 broke", acceptanceCriteria: "- [ ] AC1 fixed" },
+          },
           { fingerprint: "polish", disposition: "rejected", blocking: false, rationale: "fine" },
         ],
       },
@@ -1219,7 +1226,13 @@ test("NOT-961: a report that fixes a non-blocker, repeats a finding or invents o
       [
         regression[0],
         regression[1],
-        { fingerprint: "made-up", disposition: "follow_up", blocking: false, rationale: "new idea" },
+        {
+          fingerprint: "made-up",
+          disposition: "follow_up",
+          blocking: false,
+          rationale: "new idea",
+          followUp: { title: "New idea", description: "Not raised by the review.", acceptanceCriteria: "- [ ] idea done" },
+        },
       ],
       /did not raise \(made-up\)/,
     ],
@@ -1288,8 +1301,12 @@ test("NOT-961: an all-follow-up report cannot publish an unrelated head", async 
   const issueId = newOperatorIssue();
   registerDeveloper(h, () => opHandoff("head2", {
     ...mixedReport("head2"),
-    findings: OP_FINDINGS.map(({ fingerprint }) => ({
-      fingerprint, disposition: "follow_up", blocking: false, rationale: "Only polish",
+    findings: OP_FINDINGS.map(({ fingerprint, title, rationale }) => ({
+      fingerprint,
+      disposition: "follow_up",
+      blocking: false,
+      rationale: "Only polish",
+      followUp: { title, description: rationale, acceptanceCriteria: `- [ ] ${title} done` },
     })),
   }));
   registerEffectHandler("reviewer", async () => exhaustedVerdict());

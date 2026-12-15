@@ -13,6 +13,7 @@
 //   - files each non-blocker once as a linked follow-up (resumable, IDs persisted
 //     before completion and reused on replay),
 //   - hands the validated head to the existing guarded merge policy.
+import { z } from "zod";
 import {
   OperatorRoundReport,
   type Issue,
@@ -61,6 +62,40 @@ export function isOperatorRoundPayload(payloadJson: string | null | undefined): 
 // ---------------------------------------------------------------------------
 // Report parsing + evaluation (pure)
 
+/**
+ * NOT-991: renders one schema issue as `findings[0].followUp: expected object,
+ * received null` — the failing field path plus type names only. Never the raw
+ * Zod message or any payload value, so a malformed report cannot echo session
+ * text (which may carry secrets) into the hold reason.
+ */
+function formatOperatorReportIssue(issue: z.ZodIssue): string {
+  let where = "";
+  for (const seg of issue.path) {
+    where += typeof seg === "number" ? `[${seg}]` : where ? `.${seg}` : `${seg}`;
+  }
+  let detail: string;
+  switch (issue.code) {
+    case "invalid_type":
+      detail = `expected ${issue.expected}, received ${issue.received}`;
+      break;
+    case "invalid_enum_value":
+      detail = `expected one of ${issue.options.join(", ")}`;
+      break;
+    case "invalid_literal":
+      detail = `expected ${String(issue.expected)}`;
+      break;
+    case "too_small":
+      detail = issue.type === "string" ? `shorter than ${issue.minimum} character(s)` : "too small";
+      break;
+    case "too_big":
+      detail = issue.type === "string" ? `longer than ${issue.maximum} character(s)` : "too big";
+      break;
+    default:
+      detail = "invalid value";
+  }
+  return `${where || "(root)"}: ${detail}`;
+}
+
 /** The last four-backtick ````operator-round block in the transcript, schema-validated. */
 export function extractOperatorReport(transcript: string): { report: OperatorRoundReport | null; error?: string } {
   const blocks = transcript.matchAll(/^````operator-round[ \t]*\r?\n([\s\S]*?)^````[ \t]*(?:\r?\n|$)/gm);
@@ -70,12 +105,15 @@ export function extractOperatorReport(transcript: string): { report: OperatorRou
   let json: unknown;
   try {
     json = JSON.parse(last);
-  } catch (err) {
-    return { report: null, error: `the operator-round report is not valid JSON (${String(err).slice(0, 120)})` };
+  } catch {
+    // No parser snippet in the diagnostic: V8 echoes part of the input there.
+    return { report: null, error: "the operator-round report is not valid JSON" };
   }
   const parsed = OperatorRoundReport.safeParse(json);
   if (!parsed.success) {
-    return { report: null, error: `the operator-round report does not match the contract (${parsed.error.issues[0]?.message ?? "invalid"})` };
+    const issue = parsed.error.issues[0];
+    const detail = issue ? formatOperatorReportIssue(issue) : "invalid";
+    return { report: null, error: `the operator-round report does not match the contract (${detail})` };
   }
   return { report: parsed.data };
 }
@@ -157,6 +195,30 @@ export function evaluateOperatorHandoff(input: {
   const missing = input.findings.filter((f) => !seen.has(f.fingerprint));
   if (missing.length > 0) {
     return hold(`${missing.length} finding(s) have no disposition (${missing.map((f) => f.fingerprint).join(", ")})`);
+  }
+  // NOT-991: a follow_up finding is filed from its proposal, so a missing or null
+  // proposal holds here even for a report that bypassed the schema (the schema
+  // already rejects both at extraction: missing at `followUp` as undefined, null
+  // as a non-object). Fixed findings need no proposal — null there is normalized.
+  const nullProposal = report.findings.filter(
+    (f) => f.disposition === "follow_up" && (f.followUp as unknown) === null
+  );
+  if (nullProposal.length > 0) {
+    return hold(
+      `follow_up finding(s) carry followUp: null instead of a proposal object (${nullProposal
+        .map((f) => f.fingerprint)
+        .join(", ")})`
+    );
+  }
+  const missingProposal = report.findings.filter(
+    (f) => f.disposition === "follow_up" && f.followUp === undefined
+  );
+  if (missingProposal.length > 0) {
+    return hold(
+      `follow_up finding(s) have no followUp proposal object (${missingProposal
+        .map((f) => f.fingerprint)
+        .join(", ")})`
+    );
   }
   // Only reproducible blocking defects may be fixed — a "fixed" non-blocker is out-of-scope work.
   const outOfScope = report.findings.filter((f) => f.disposition === "fixed" && f.blocking !== true);
@@ -365,11 +427,14 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
   let failure: string | null = null;
   for (const f of decision.followUps) {
     if (getOperatorFollowUp(issueId, f.fingerprint)) continue; // persisted earlier — reuse
-    const proposal = f.followUp ?? {
-      title: `Follow-up: ${f.finding?.title ?? f.fingerprint}`,
-      description: "",
-      acceptanceCriteria: `- [ ] ${f.finding?.title ?? f.fingerprint} is resolved as described in the evidence.`,
-    };
+    // evaluateOperatorHandoff holds a follow_up finding with no proposal, so a
+    // proceed decision always carries one. Guard anyway: never synthesize a
+    // proposal the operator did not write — fail closed through the filing hold.
+    const proposal = f.followUp;
+    if (!proposal) {
+      failure = `could not file the follow-up for ${f.fingerprint}: missing followUp proposal`;
+      break;
+    }
     try {
       // The key is durable before any child exists; a replay after a crash between
       // creating the child and linking it below lands on that same child.

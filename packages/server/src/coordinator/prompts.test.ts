@@ -971,3 +971,25 @@ test("NOT-964: developer prompt keeps the unconditional gate with no reviewer ex
   assert.match(misconfigured, /misconfigured: Agent Deck is required but missing/);
   assert.doesNotMatch(misconfigured, /If Agent Deck MCP tools are absent/);
 });
+
+// NOT-991: the operator-round example shape carries `followUp` on every finding,
+// and sessions copied it as `"followUp": null` on fixed findings — rejected by the
+// schema. The prompt now says to omit the field off follow_up findings.
+test("NOT-991: operator round prompt says to omit followUp on fixed and rejected findings", () => {
+  const prompt = buildDeveloperPrompt({
+    taskSnapshot,
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+    operatorRound: {
+      trigger: "changes_requested",
+      findings: [
+        { fingerprint: "regression-a", severity: "blocking", title: "Regression A", rationale: "AC1 broke" },
+      ],
+    },
+  });
+  assert.match(prompt, /The `followUp` field belongs only to `follow_up` findings/);
+  assert.match(prompt, /omit `followUp` entirely — never send `"followUp": null`/);
+  assert.match(prompt, /every `follow_up` finding must carry a `followUp` proposal object/);
+  assert.match(prompt, /missing, null or malformed proposal on a `follow_up` finding holds the round/);
+});

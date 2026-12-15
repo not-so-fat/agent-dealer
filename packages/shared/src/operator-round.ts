@@ -43,15 +43,50 @@ export const OperatorFollowUpProposal = z.object({
 });
 export type OperatorFollowUpProposal = z.infer<typeof OperatorFollowUpProposal>;
 
-export const OperatorFindingResult = z.object({
-  fingerprint: z.string().min(1),
-  disposition: OperatorFindingDisposition,
-  /** The operator's classification: a reproducible blocking defect against the frozen
-   * contract. A blocking finding must be `fixed` — anything else holds the round. */
-  blocking: z.boolean(),
-  rationale: z.string().min(1),
-  followUp: OperatorFollowUpProposal.optional(),
-});
+export const OperatorFindingResult = z.preprocess(
+  (value: unknown) => {
+    // NOT-991: sessions routinely emit `"followUp": null` on a fixed finding (the
+    // prompt's example shape carries the field for every finding). An explicit null
+    // on a `fixed` finding means exactly what omission means — no follow-up is
+    // filed for it — so normalize it away here, at the one schema every report
+    // boundary parses through. A missing or null proposal on a `follow_up` finding
+    // is NOT normalized: it fails at `followUp` below and holds the round.
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      if (record.disposition === "fixed" && record.followUp === null) {
+        const copy = { ...record };
+        delete copy.followUp;
+        return copy;
+      }
+    }
+    return value;
+  },
+  z
+    .object({
+      fingerprint: z.string().min(1),
+      disposition: OperatorFindingDisposition,
+      /** The operator's classification: a reproducible blocking defect against the frozen
+       * contract. A blocking finding must be `fixed` — anything else holds the round. */
+      blocking: z.boolean(),
+      rationale: z.string().min(1),
+      followUp: OperatorFollowUpProposal.optional(),
+    })
+    .superRefine((finding, ctx) => {
+      // A `follow_up` finding is filed from its proposal, so the proposal is
+      // required there (missing fails here; null already fails the object schema).
+      // `fixed`/`rejected` findings carry no proposal. The issue names only the
+      // field path and expected/received types — never a payload value.
+      if (finding.disposition === "follow_up" && finding.followUp === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.invalid_type,
+          expected: "object",
+          received: "undefined",
+          path: ["followUp"],
+          message: "follow_up findings require a followUp proposal object",
+        });
+      }
+    })
+);
 export type OperatorFindingResult = z.infer<typeof OperatorFindingResult>;
 
 export const OperatorValidationCommand = z.object({
