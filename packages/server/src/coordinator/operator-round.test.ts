@@ -73,7 +73,10 @@ test("NOT-991: a null proposal on a follow_up finding holds at extraction, namin
     )
   );
   assert.equal(extracted.report, null);
-  assert.match(extracted.error ?? "", /findings\[0\]\.followUp: expected object, received null/);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].followUp: expected object, received null)"
+  );
 
   // Even a report that bypassed the schema (constructed programmatically) holds.
   const decision = evaluate({
@@ -109,7 +112,10 @@ test("NOT-991: a malformed non-null proposal holds, naming the nested field with
     )
   );
   assert.equal(extracted.report, null);
-  assert.match(extracted.error ?? "", /findings\[0\]\.followUp\.description: expected string, received number/);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].followUp.description: expected string, received number)"
+  );
   assert.equal((extracted.error ?? "").includes(sentinel), false, "diagnostic must not echo report payloads");
 });
 
@@ -124,7 +130,10 @@ test("NOT-991: schema diagnostics never echo an invalid enum value from the payl
     )
   );
   assert.equal(extracted.report, null);
-  assert.match(extracted.error ?? "", /findings\[0\]\.disposition: expected one of fixed, follow_up, rejected/);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].disposition: expected one of fixed, follow_up, rejected)"
+  );
   assert.equal((extracted.error ?? "").includes(sentinel), false);
 });
 
@@ -161,7 +170,10 @@ test("NOT-991: a missing proposal on a follow_up finding holds, naming findings[
     )
   );
   assert.equal(extracted.report, null);
-  assert.match(extracted.error ?? "", /findings\[0\]\.followUp: expected object, received undefined/);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].followUp: expected object, received undefined)"
+  );
 
   // Even a report that bypassed the schema (constructed programmatically) holds.
   const decision = evaluate({

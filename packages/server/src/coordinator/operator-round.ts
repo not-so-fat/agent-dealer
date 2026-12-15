@@ -71,7 +71,7 @@ export function isOperatorRoundPayload(payloadJson: string | null | undefined): 
 function formatOperatorReportIssue(issue: z.ZodIssue): string {
   let where = "";
   for (const seg of issue.path) {
-    where += typeof seg === "number" ? `${where}[${seg}]` : where ? `${where}.${seg}` : `${seg}`;
+    where += typeof seg === "number" ? `[${seg}]` : where ? `.${seg}` : `${seg}`;
   }
   let detail: string;
   switch (issue.code) {
