@@ -318,12 +318,19 @@ export const POST_APPROVAL_SYNC_LIMIT = 1;
 /**
  * NOT-1050: the shared post-approval sync + re-review budget for this workflow
  * instance, counted from the same durable audit events as
- * {@link mergeSyncRereviewSpent} (merge-entry `rereview_queued` syncs in the
- * current episode — a human resolution starts a fresh episode, exactly as
- * before). Successful base updates count once per distinct base tip synced;
+ * {@link mergeSyncRereviewSpent} (merge-entry `rereview_queued` syncs).
+ * Successful base updates count once per distinct base tip synced;
  * finalizes, recovery sweeps, and replays re-read the same events, so the
  * count persists across retries and can never double-spend. `used` is the
  * number of distinct tips already synced onto a re-reviewed head.
+ *
+ * Repair round 2: the budget is per workflow instance, not per episode — a
+ * `human_action.resolved` (retry_merge after a hold, a repair click, …) does
+ * NOT refund it. Discarding syncs at or before the latest resolution let one
+ * automatic sync + re-review be spent again after every resolution, looping
+ * sync → re-review whenever the base kept moving. Unlike
+ * {@link conflictRepairSpent} / {@link checksWaitSyncSpent}, this count spans
+ * the instance's whole life.
  */
 export function postApprovalSyncBudget(
   issueId: string,
@@ -332,28 +339,19 @@ export function postApprovalSyncBudget(
   const events = listWorkflowEventsForIssue(issueId).filter(
     (e) => e.workflowInstanceId === instanceId
   );
-  let lastResolved = -1;
-  const syncIndexes: number[] = [];
-  events.forEach((e, index) => {
-    if (e.type === "auto_merge.conflict_sync") {
-      try {
-        const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown; entry?: unknown };
-        if (payload.entry === undefined && payload.outcome === "rereview_queued") syncIndexes.push(index);
-      } catch {
-        // unreadable audit payload cannot mark a sync
-      }
-    } else if (e.type === "human_action.resolved") {
-      lastResolved = index;
-    }
-  });
   const tips = new Set<string>();
-  for (const index of syncIndexes) {
-    if (index <= lastResolved) continue;
+  for (const e of events) {
+    if (e.type !== "auto_merge.conflict_sync") continue;
     try {
-      const payload = JSON.parse(events[index]!.payloadJson ?? "{}") as { baseSha?: unknown };
+      const payload = JSON.parse(e.payloadJson ?? "{}") as {
+        outcome?: unknown;
+        entry?: unknown;
+        baseSha?: unknown;
+      };
+      if (payload.entry !== undefined || payload.outcome !== "rereview_queued") continue;
       tips.add(typeof payload.baseSha === "string" && payload.baseSha ? payload.baseSha : "(unknown tip)");
     } catch {
-      tips.add("(unknown tip)");
+      // unreadable audit payload cannot mark a sync
     }
   }
   return { used: tips.size, limit: POST_APPROVAL_SYNC_LIMIT, tips: [...tips] };
@@ -361,11 +359,11 @@ export function postApprovalSyncBudget(
 
 /**
  * NOT-747: whether a merge-entry sync already pushed a base merge and sent it to
- * re-review this episode (same episode rule as {@link conflictRepairSpent}). A
- * second not-mergeable failure then spends the one conflict-repair round instead
- * of syncing again, so sync → re-review cannot cycle while the base keeps moving.
+ * re-review. A second not-mergeable failure then holds for a human instead of
+ * syncing again, so sync → re-review cannot cycle while the base keeps moving.
  * NOT-1050: derived from the shared {@link postApprovalSyncBudget} so the
- * merge-failure path and the stale-base path spend one and the same budget.
+ * merge-failure path and the stale-base path spend one and the same budget —
+ * one update per workflow instance, never refunded by a human resolution.
  */
 export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boolean {
   const budget = postApprovalSyncBudget(issueId, instanceId);
@@ -929,20 +927,28 @@ export async function runMergeConflictSync(opts: {
   if (!pushOnly && !opts.mergePr) return skip("merge entry requires mergePr");
   if (entry === "merge" && !opts.approvedHeadSha) return skip("merge entry requires the approved head SHA");
 
-  // NOT-747: a merge-entry sync already sent a synced head to re-review this
-  // episode and the approved re-review still is not mergeable — spend the one
-  // conflict-repair round rather than sync → re-review again.
+  // NOT-747 + NOT-1050 (repair round 2): a merge-entry sync already sent a
+  // synced head to re-review and the approved re-review still is not
+  // mergeable — the shared post-approval budget is spent, so hold for a
+  // human BEFORE any push or repair round. Queueing a conflict-repair round
+  // here (the old behavior) let a base landing racing the final ancestry
+  // read buy a second automated update + re-review past the 1-of-1 limit.
   if (entry === "merge" && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
-    const queued = queueConflictRepairRound({
-      issueId: opts.issueId,
-      instanceId: opts.instanceId,
-      baseBranch: opts.baseBranch,
-      branch: opts.branch,
-      files: [],
+    const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+    auditSync(auditInput, "budget_spent", {
+      used: budget.used,
+      limit: budget.limit,
+      tips: budget.tips,
+      resyncAfterRereview: true,
     });
-    if (!queued) return skip("issue left the merge park before the repair round queued");
-    auditSync(auditInput, "repair_queued", { files: [], resyncAfterRereview: true });
-    return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
+    return {
+      outcome: "escalate",
+      reason:
+        `${lead} ` +
+        `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
+        `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made.`,
+      evidence: escalationEvidence,
+    };
   }
 
   if (!opts.branch.trim()) return skip("issue has no branch to sync");
