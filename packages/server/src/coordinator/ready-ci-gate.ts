@@ -237,6 +237,176 @@ function isCommentOnlyLine(line: string): boolean {
   return line.trimStart().startsWith("#");
 }
 
+/** Block-scalar header value (`|`, `>-`, `|2-`, …) after a mapping colon or `-`. */
+function isBlockScalarHeader(value: string): boolean {
+  return /^[|>][+-]?\d*$/.test(value) || /^[|>]\d+[+-]?$/.test(value);
+}
+
+/**
+ * Index of the mapping colon in `text` (colon at flow depth 0, outside
+ * quotes, followed by space/tab/EOL), or -1 for a plain scalar. Lets the
+ * structural check tell `key: value` from a bare scalar continuation.
+ */
+function findMappingColon(text: string): number {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") {
+        if (text[i + 1] === "'") i++;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const prev = i === 0 ? "" : text[i - 1]!;
+      if (prev === "" || prev === " " || prev === "\t" || prev === ":" || prev === "[" || prev === "{" || prev === "," || prev === "-") {
+        if (ch === '"') inDouble = true;
+        else inSingle = true;
+      }
+      continue;
+    }
+    if (ch === "[" || ch === "{") depth++;
+    else if (ch === "]" || ch === "}") depth--;
+    else if (ch === ":" && depth === 0) {
+      const next = text[i + 1];
+      if (next === undefined || next === " " || next === "\t") return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * NOT-1059 (repair): whole-document structural validation. The trigger scan
+ * below is a text scan, so it used to return "ready" the moment it saw
+ * `ready_for_review` — a workflow whose `on:` block looked valid but whose
+ * `jobs:` held an unterminated flow sequence was still unparseable, yet it
+ * joined the required list and a green run on the approved head could
+ * authorize the merge. No YAML dependency is available, so validate the
+ * document shape directly: balanced flow collections and quotes (outside
+ * comments and block scalars), no tab indentation, no stray document
+ * markers, and every structural line a mapping entry, a sequence entry, or
+ * a plain-scalar continuation of the previous line. Anything else is
+ * unparseable here and scans as "unknown" (fail closed), never ready.
+ * Valid-but-exotic YAML this subset rejects also fails closed (a hold for
+ * a human) rather than merging unverified.
+ */
+function hasUnparseableYaml(content: string): boolean {
+  const flowStack: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let blockScalarIndent = -1;
+  let seenContent = false;
+  let docEnded = false;
+  let prev: { indent: number; hasInlineValue: boolean } | null = null;
+
+  for (const rawLine of content.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (blockScalarIndent >= 0) {
+      if (!line.trim()) continue;
+      if (line.length - line.trimStart().length > blockScalarIndent) continue;
+      blockScalarIndent = -1;
+    }
+    const quoteAtStart = inSingle || inDouble;
+    const flowAtStart = flowStack.length > 0;
+    let commentIdx = -1;
+    let escaped = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]!;
+      if (inDouble) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'") {
+          if (line[i + 1] === "'") i++;
+          else inSingle = false;
+        }
+        continue;
+      }
+      if (ch === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+        commentIdx = i;
+        break;
+      }
+      if (ch === '"' || ch === "'") {
+        const prevChar = i === 0 ? "" : line[i - 1]!;
+        if (prevChar === "" || prevChar === " " || prevChar === "\t" || prevChar === ":" || prevChar === "[" || prevChar === "{" || prevChar === "," || prevChar === "-") {
+          if (ch === '"') inDouble = true;
+          else inSingle = true;
+        }
+        continue;
+      }
+      if (ch === "[" || ch === "{") flowStack.push(ch);
+      else if (ch === "]" || ch === "}") {
+        const open = flowStack.pop();
+        if ((ch === "]" && open !== "[") || (ch === "}" && open !== "{")) return true;
+      }
+    }
+    const cleaned = commentIdx >= 0 ? line.slice(0, commentIdx) : line;
+    if (!cleaned.trim()) continue;
+    const leading = /^[ \t]*/.exec(cleaned)![0];
+    if (leading.includes("\t")) return true;
+    if (docEnded) return true;
+    const indent = leading.length;
+    let body = cleaned.trim();
+    if (!seenContent && indent === 0 && body.startsWith("%")) continue;
+    if (body === "..." || body.startsWith("... ")) {
+      if (!seenContent) return true;
+      docEnded = true;
+      continue;
+    }
+    if (body === "---" || body.startsWith("--- ")) {
+      if (seenContent) return true;
+      seenContent = true;
+      body = body.slice(3).trim();
+      if (!body) continue;
+    }
+    if (quoteAtStart || flowAtStart) {
+      seenContent = true;
+      continue;
+    }
+    seenContent = true;
+    if (body === "-" || body.startsWith("- ")) {
+      const item = body.slice(1).trim();
+      if (!item) {
+        prev = { indent, hasInlineValue: false };
+        continue;
+      }
+      if (isBlockScalarHeader(item)) blockScalarIndent = indent;
+      const colonIdx = findMappingColon(item);
+      prev = {
+        indent,
+        hasInlineValue: colonIdx >= 0 ? item.slice(colonIdx + 1).trim().length > 0 : true,
+      };
+      continue;
+    }
+    const colonIdx = findMappingColon(body);
+    if (colonIdx >= 0) {
+      if (!body.slice(0, colonIdx).trim()) return true;
+      const value = body.slice(colonIdx + 1).trim();
+      if (isBlockScalarHeader(value)) blockScalarIndent = indent;
+      prev = { indent, hasInlineValue: value.length > 0 };
+      continue;
+    }
+    // Bare scalar: only a plain-scalar continuation of the previous
+    // mapping/sequence value (deeper indented) is structural YAML here.
+    if (prev && prev.hasInlineValue && indent > prev.indent) continue;
+    return true;
+  }
+  return inSingle || inDouble || flowStack.length > 0;
+}
+
 type ReadyTriggerScan = "ready" | "not-ready" | "unknown";
 
 /**
@@ -251,8 +421,16 @@ type ReadyTriggerScan = "ready" | "not-ready" | "unknown";
  * confidently — no `on:` key, tab indentation, or a document marker inside
  * the block — is "unknown" so discovery fails closed instead of dropping
  * the workflow.
+ *
+ * NOT-1059 (repair): the whole document is validated first. Returning
+ * "ready" on sight of `ready_for_review` without checking the remainder
+ * let an unparseable workflow (e.g. an unterminated flow sequence under
+ * `jobs:`) join the required list, where a green run could authorize the
+ * merge. Unparseable documents are now always "unknown"; the early
+ * returns below are safe only because validation already passed.
  */
 function scanReadyTrigger(content: string): ReadyTriggerScan {
+  if (hasUnparseableYaml(content)) return "unknown";
   const lines = content.split("\n");
   const onIdx = lines.findIndex((l) => /^\s*["']?on["']?\s*:/.test(l));
   if (onIdx < 0) return "unknown";

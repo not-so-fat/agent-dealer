@@ -1130,6 +1130,45 @@ test("NOT-1059: column-one comments inside the on: block do not hide pull_reques
     "on:\n  pull_request:\n    types: [ready_for_review]\n# paths: [docs/**]\njobs: {}\n";
   assert.equal(workflowPullRequestPathFiltered(commentedPaths), false);
   assert.equal(workflowRunsOnReadyForReview(commentedPaths), true);
+  // Repair: a recognizable ready trigger must not bypass malformed-YAML
+  // detection. Returning "ready" on sight of ready_for_review let an
+  // unparseable remainder (here an unterminated flow sequence under jobs)
+  // join the required list, where a green run could authorize merging.
+  // Every malformation below scans as unknown, hence false here.
+  const malformedAfterReady =
+    "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Broken\n        run: [unterminated, flow\n";
+  assert.equal(workflowRunsOnReadyForReview(malformedAfterReady), false);
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify: {runs-on: ubuntu-latest\n"
+    ),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]]\njobs: {}\n"),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n\tverify: {}\n"),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    run: \"echo hi\n"),
+    false
+  );
+  // A bare word where a mapping key belongs is not a workflow shape the
+  // gate can trust either — fail closed, never ready.
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify\n"),
+    false
+  );
+  // A flow sequence legitimately spanning lines is still parseable.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [opened,\n      ready_for_review]\njobs: {}\n"
+    ),
+    true
+  );
 });
 
 test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
@@ -1268,18 +1307,19 @@ esac
 
 // NOT-1059: run finalize (production gate + merge adapter, fake `gh` only)
 // against a base whose single workflow is ci.yml rewritten by `mutateCi`.
-// B (the base tip) is contained in H; the stub offers one completed failing
-// pull_request CI run for H.
+// B (the base tip) is contained in H; the stub offers one completed
+// pull_request CI run for H with the given conclusion (failing by default).
 async function finalizeAgainstBaseCi(
   t: import("node:test").TestContext,
-  mutateCi?: (content: string) => string
+  mutateCi?: (content: string) => string,
+  conclusion = "failure"
 ) {
   const { root, cwd, head } = baseCiFixture(t, false, mutateCi);
   fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
 echo "$*" >> "$(dirname "$0")/calls"
 case "$1 $2" in
   "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN"}' ;;
-  "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"failure","event":"pull_request","workflowName":"CI"}]' ;;
+  "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"${conclusion}","event":"pull_request","workflowName":"CI"}]' ;;
   "pr merge") exit 0 ;;
   *) exit 1 ;;
 esac
@@ -1329,6 +1369,22 @@ test("NOT-1059: malformed workflow holds at needs_human through finalize without
     t,
     () =>
       "name: CI\non\n  pull_request:\n    types: [opened, ready_for_review\njobs:\n  verify:\n    runs-on: ubuntu-latest\n"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
+});
+
+// Repair regression: the malformation sits under `jobs:`, after a fully
+// recognizable ready trigger. The old scan returned "ready" on sight of
+// ready_for_review, so this workflow joined the required list and the
+// stub's green run for H authorized the merge. Unparseable must stay
+// unknown: hold at needs_human, no run read, no merge — even with green CI.
+test("NOT-1059: malformed workflow with ready trigger holds through finalize even with green CI", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Broken\n        run: [unterminated, flow\n",
+    "success"
   );
   assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
   assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
