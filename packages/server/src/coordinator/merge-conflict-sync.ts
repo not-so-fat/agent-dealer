@@ -337,7 +337,38 @@ export const POST_APPROVAL_SYNC_LIMIT = 1;
  * sync → re-review whenever the base kept moving. Unlike
  * {@link conflictRepairSpent} / {@link checksWaitSyncSpent}, this count spans
  * the instance's whole life.
+ *
+ * Repair round 5: the budget binds in both directions. A push-only sync
+ * (`base_advanced` scan, `checks_wait`) that replaces the currently approved
+ * head is a post-approval base update: {@link runMergeConflictSync} audits it
+ * with `postApproval: true` at the push, and this count charges it by tip
+ * exactly like a merge-entry push — so scan-first ordering spends the one
+ * update and the later finalize holds at 1 of 1 instead of syncing again.
+ * Push-only syncs made before any approval (the head they replace was never
+ * approved) never charge, and a verified no-op merge never charges either.
  */
+
+/**
+ * Mirrors auto-merge.ts's `readMergeApproval` (kept local: auto-merge imports
+ * this module, so the reverse runtime import would cycle). The latest
+ * recorded approval's head for this workflow instance, or null.
+ */
+function latestApprovedHeadSha(issueId: string, instanceId: string): string | null {
+  const events = listWorkflowEventsForIssue(issueId).filter(
+    (e) => e.workflowInstanceId === instanceId
+  );
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.type !== "auto_merge.approved") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown };
+      return typeof payload.headSha === "string" && payload.headSha ? payload.headSha : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 export function postApprovalSyncBudget(
   issueId: string,
   instanceId: string
@@ -353,12 +384,22 @@ export function postApprovalSyncBudget(
         outcome?: unknown;
         entry?: unknown;
         baseSha?: unknown;
+        postApproval?: unknown;
+        mergeChangedHead?: unknown;
       };
-      if (
-        payload.entry !== undefined ||
-        (payload.outcome !== "rereview_queued" && payload.outcome !== "base_update_pushed")
-      )
+      if (payload.entry === undefined) {
+        if (payload.outcome !== "rereview_queued" && payload.outcome !== "base_update_pushed")
+          continue;
+      } else if (
+        payload.outcome !== "synced" ||
+        payload.postApproval !== true ||
+        payload.mergeChangedHead === false
+      ) {
+        // Push-only entries charge only when the pushed sync replaced the
+        // approved head (audited `postApproval` at the push); every other
+        // push-only sync is pre-approval or a verified no-op.
         continue;
+      }
       tips.add(typeof payload.baseSha === "string" && payload.baseSha ? payload.baseSha : "(unknown tip)");
     } catch {
       // unreadable audit payload cannot mark a sync
@@ -1237,8 +1278,35 @@ export async function runMergeConflictSync(opts: {
   // NOT-354: the push-only entries stop at the push — the deferred CI wait
   // re-polls the pushed head through the normal publish-only path.
   if (pushOnly) {
+    // NOT-1050 (repair round 5): a push-only sync that replaces the currently
+    // approved head is a post-approval base update even though no merge entry
+    // ran it (a `base_advanced` scan on a final_review / needs_human sibling
+    // pushes a new head, invalidates the approval, and queues checks plus
+    // re-review). Charge the shared budget at this push — audited
+    // `postApproval` on the `synced` event, counted by tip in
+    // {@link postApprovalSyncBudget} — so scan-first ordering spends the one
+    // update and a later finalize holds at 1 of 1 instead of syncing again.
+    // A sync onto a never-approved head, and a verified no-op merge, never
+    // charge. Like the merge-entry charge above, a lost audit append fails
+    // closed instead of leaving the pushed update uncounted.
+    const approvedHeadSha = latestApprovedHeadSha(opts.issueId, opts.instanceId);
+    const postApproval =
+      approvedHeadSha !== null && approvedHeadSha === reused.remoteSha && mergeChangedHead !== false;
     await cleanupSyncCheckout(repoPath, syncPath);
-    auditSync(auditInput, "synced", { baseSha: base.sha, headSha: headAfterMerge, mergeChangedHead });
+    auditSync(auditInput, "synced", {
+      baseSha: base.sha,
+      headSha: headAfterMerge,
+      mergeChangedHead,
+      ...(postApproval ? { postApproval: true, approvedHeadSha } : {}),
+    });
+    if (postApproval) {
+      const charged = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+      if (!charged.tips.includes(base.sha)) {
+        return failed(
+          `pushed the ${opts.baseBranch} ${base.sha.slice(0, 12)} update but could not durably record the post-approval sync budget; not proceeding until a human checks`
+        );
+      }
+    }
     return { outcome: "synced", headSha: headAfterMerge };
   }
 

@@ -618,7 +618,7 @@ function emitBudgetSync(issueId: string, instanceId: string, payload: Record<str
   });
 }
 
-test("NOT-1050: postApprovalSyncBudget counts a pushed tip once across pushed+rereview audits, per distinct tip, merge entry only", () => {
+test("NOT-1050: postApprovalSyncBudget counts a pushed tip once across pushed+rereview audits, per distinct tip, plus post-approval push-only syncs", () => {
   const { issueId, instanceId } = newIssueWithWorkflow();
   assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
 
@@ -630,13 +630,28 @@ test("NOT-1050: postApprovalSyncBudget counts a pushed tip once across pushed+re
   emitBudgetSync(issueId, instanceId, { outcome: "rereview_queued", baseSha: "tip-c", headSha: "h1" });
   assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["tip-c"] });
 
-  // Push-only entries never charge the post-approval budget.
+  // Pre-approval push-only syncs (no postApproval mark) never charge.
   emitBudgetSync(issueId, instanceId, { outcome: "synced", entry: "base_advanced", baseSha: "tip-d" });
   assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["tip-c"] });
 
+  // Repair round 5: a push-only sync audited postApproval (it replaced the
+  // approved head) charges by tip, exactly like a merge-entry push.
+  emitBudgetSync(issueId, instanceId, {
+    outcome: "synced", entry: "base_advanced", baseSha: "tip-e",
+    postApproval: true, approvedHeadSha: "h1", headSha: "h3", mergeChangedHead: true,
+  });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 2, limit: 1, tips: ["tip-c", "tip-e"] });
+
+  // A verified no-op post-approval sync never charges.
+  emitBudgetSync(issueId, instanceId, {
+    outcome: "synced", entry: "checks_wait", baseSha: "tip-f",
+    postApproval: true, approvedHeadSha: "h1", headSha: "h1", mergeChangedHead: false,
+  });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 2, limit: 1, tips: ["tip-c", "tip-e"] });
+
   // A distinct tip synced by a pushed merge-entry update counts separately.
   emitBudgetSync(issueId, instanceId, { outcome: "base_update_pushed", baseSha: "tip-d", headSha: "h2" });
-  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 2, limit: 1, tips: ["tip-c", "tip-d"] });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 3, limit: 1, tips: ["tip-c", "tip-e", "tip-d"] });
 });
 
 test("NOT-1050: a verified no-op merge-entry sync (already up to date) pushes without charging the budget", async () => {

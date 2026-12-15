@@ -3844,3 +3844,83 @@ test("one CI per PR: a spent post-approval sync budget binds the base-advanced s
     "no scan sync ran"
   );
 });
+
+test("one CI per PR: scan-first post-approval sync charges the shared budget; second landing holds 1 of 1 at scan and finalize with no second push", async () => {
+  const { scanSiblingsAfterMerge } = await import("./base-advanced-scan.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { readMergeApproval } = await import("./auto-merge.js");
+  const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "sib-first", conflict: false }]);
+  const mergedId = await parkedMergeIn(local);
+  const siblingHead = heads["sib-first"]!;
+
+  // An auto-merge sibling handed off at its head; the reviewer approves it
+  // (approval recorded, auto-merge parked) but the ready gate holds with no
+  // fresh run yet — needs_human, approval pinned to the sibling head.
+  const siblingId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(siblingId);
+  await recordDealerPush(siblingId, "sib-first", siblingHead);
+  await complete(siblingId, { ...cleanHandoff, branch: "sib-first", headSha: siblingHead, prNumber: 98, prUrl: "https://gh/pr/98" });
+  const instanceId = getActiveWorkflowInstance(siblingId)!.id;
+  const gh = installStubGh(siblingHead);
+  try {
+    const landing = { tip: "base-tip", ancestor: true };
+    const gate = makeGate1050({
+      head: siblingHead,
+      draft: false,
+      runsByHead: { [siblingHead]: [[]] },
+      ancestryByHead: () => landing,
+    });
+    gate.use();
+    await complete(siblingId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(siblingId)!.status, "needs_human", "gate held: no fresh CI run");
+    assert.equal(readMergeApproval(siblingId, instanceId)?.headSha, siblingHead);
+    assert.deepEqual(gh.mergeCalls(), []);
+
+    // First landing: the scan (fake conflict probe, clean merge) pushes the
+    // base update onto the approved sibling — and that push spends the one
+    // post-approval update, exactly like a merge-entry push would.
+    setBaseAdvancedProbeForTests(async () => ({ state: "conflict", files: ["shared.txt"] }) as never);
+    const tip1 = landMergedPr();
+    const first = await scanSiblingsAfterMerge(getIssue(mergedId)!);
+    assert.deepEqual(first, [{ issueId: siblingId, action: "synced" }]);
+    const syncedSha = originTip(origin, "sib-first");
+    assert.notEqual(syncedSha, siblingHead);
+    assert.deepEqual(postApprovalSyncBudget(siblingId, instanceId), { used: 1, limit: 1, tips: [tip1] });
+    const syncedEvents = syncEvents(siblingId).filter((p) => p.outcome === "synced");
+    assert.equal(syncedEvents.length, 1);
+    assert.equal(syncedEvents[0]!.postApproval, true);
+    assert.equal(syncedEvents[0]!.approvedHeadSha, siblingHead);
+    assert.equal(syncedEvents[0]!.baseSha, tip1);
+
+    // The pushed head goes through the checks wait + re-review.
+    await complete(siblingId, { ...cleanHandoff, branch: "sib-first", headSha: syncedSha, prNumber: 98, prUrl: "https://gh/pr/98" });
+    assert.equal(getIssue(siblingId)!.status, "reviewing");
+
+    // Second landing: the scan holds at the spent budget — no sync, no repair —
+    // and the re-review's own finalize meets the same spent budget:
+    // base_stale holds BEFORE any push. No second automatic update, no merge.
+    const tip2 = landMergedPr();
+    const second = await scanSiblingsAfterMerge(getIssue(mergedId)!);
+    assert.deepEqual(second, [{ issueId: siblingId, action: "skipped" }]);
+    assert.equal(originTip(origin, "sib-first"), syncedSha, "the scan pushed nothing past the spent budget");
+
+    gh.setHead(syncedSha);
+    gate.script.head = syncedSha;
+    landing.tip = tip2;
+    landing.ancestor = false;
+    await complete(siblingId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(siblingId)!.status, "needs_human");
+    assert.match(getIssue(siblingId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.match(getIssue(siblingId)!.currentIntent ?? "", /no push was made/);
+    assert.equal(originTip(origin, "sib-first"), syncedSha, "finalize pushed nothing past the spent budget");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.deepEqual(postApprovalSyncBudget(siblingId, instanceId), { used: 1, limit: 1, tips: [tip1] });
+    assert.equal(
+      syncEvents(siblingId).filter((p) => p.outcome === "base_update_pushed").length,
+      0,
+      "no merge-entry update ever ran"
+    );
+  } finally {
+    gh.restore();
+  }
+});

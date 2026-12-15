@@ -206,12 +206,16 @@ async function scanSibling(
     return { action: "repair_spent", detail: probeDetail };
   }
 
-  // NOT-1050 (repair round 4): the shared post-approval budget binds this
-  // scan too. Once the one merge-time update is spent, the sibling is on a
-  // stable human hold (1 of 1) — a scan push here would be a second automatic
-  // post-approval update and would break that hold by queueing a checks wait
-  // or repair round behind it. Push-only scan syncs before any approval are
-  // unaffected: the budget is still 0 until a merge-entry sync spends it.
+  // NOT-1050 (repair rounds 4–5): the shared post-approval budget binds this
+  // scan too, in both directions. Once the one merge-time update is spent,
+  // the sibling is on a stable human hold (1 of 1) — a scan push here would
+  // be a second automatic post-approval update and would break that hold by
+  // queueing a checks wait or repair round behind it. Conversely, a scan
+  // sync that replaces the approved head charges the budget at its own push
+  // (the `postApproval` audit in merge-conflict-sync), so scan-first
+  // ordering spends the one update and the later finalize holds instead of
+  // syncing again. Push-only scan syncs before any approval are unaffected:
+  // they never charge the post-approval budget.
   const budget = postApprovalSyncBudget(issue.id, instance.id);
   if (budget.used >= budget.limit) {
     return {
