@@ -1978,7 +1978,7 @@ test("NOT-917/NOT-987: dirty files and untracked files are preserved; clean dive
   // NOT-987: a failed base fetch still stops before any merge — tip preserved, clean.
   {
     const divergent = await makeStalePartialClone("merge-fetchfail");
-    const stopFetch = failGitWhen((a) => a.join(" ") === "fetch origin main", "injected fetch failure");
+    const stopFetch = failGitWhen((a) => a[0] === "fetch" && a.includes("+refs/heads/main:refs/remotes/origin/main"), "injected fetch failure");
     try {
       const own = commitFileAs(divergent.leftover, "own-work.txt", "mine\n", "own work");
       const resolved = await resolve917(divergent, "s-917-merge-fetchfail");
@@ -2121,7 +2121,7 @@ test("NOT-987: rejecting hooks and required signing do not block the clean pre-l
 
 test("NOT-917: a failed base fetch, materialization or fast-forward stops before launch with a specific reason and leaves the checkout as found", async () => {
   const cases: Array<{ tag: string; matches: (a: readonly string[]) => boolean; reason: RegExp }> = [
-    { tag: "fetch", matches: (a) => a.join(" ") === "fetch origin main", reason: /refreshing retry branch .*\(fetch_base\): git fetch origin main failed/ },
+    { tag: "fetch", matches: (a) => a[0] === "fetch" && a.includes("+refs/heads/main:refs/remotes/origin/main"), reason: /refreshing retry branch .*\(fetch_base\): git fetch origin main failed/ },
     { tag: "materialize", matches: (a) => a.includes("--filter=blob:none"), reason: /\(materialize\): fetching \d+ missing object\(s\)/ },
     { tag: "ff", matches: (a) => a[0] === "merge" && a.includes("--ff-only"), reason: /\(fast-forward to main\)/ },
   ];

@@ -77,7 +77,7 @@
 // now-non-draft PR as already verified.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { fetchFreshBase } from "../adapters/git-worktree.js";
+import { fetchRemoteBase } from "../adapters/git-worktree.js";
 import { appendWorkflowEvent, listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 
 const run = promisify(execFile);
@@ -362,7 +362,7 @@ export const realReadyCiGh: ReadyCiGh = {
   // NOT-1050: latest base tip via the shared fresh-fetch (bounded, never a
   // stale local ref when an origin exists); null = unknown (fail closed).
   async latestBaseTip({ cwd, baseRef }) {
-    const fresh = await fetchFreshBase(cwd, baseRef, READY_CI_GH_TIMEOUT_MS).catch(() => null);
+    const fresh = await fetchRemoteBase(cwd, baseRef, READY_CI_GH_TIMEOUT_MS).catch(() => null);
     return fresh?.ok ? fresh.sha : null;
   },
   // NOT-1050: tri-state ancestry. `git merge-base --is-ancestor` exits 0

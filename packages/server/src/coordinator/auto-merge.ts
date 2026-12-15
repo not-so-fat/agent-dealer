@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 import type { Issue } from "@agent-dealer/shared";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
 import { realGithubAdapter } from "../adapters/github.js";
-import { fetchFreshBase, listChangedFiles } from "../adapters/git-worktree.js";
+import { fetchRemoteBase, listChangedFiles } from "../adapters/git-worktree.js";
 import { getDb } from "../db/index.js";
 import { latestIssueArtifact } from "../repository/artifacts.js";
 import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
@@ -798,7 +798,7 @@ async function mergeSiteStaleBase(
         : routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, head.headRefOid),
     };
   }
-  const fresh = await fetchFreshBase(cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+  const fresh = await fetchRemoteBase(cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
   if (!fresh?.ok) {
     return {
       action: "result",

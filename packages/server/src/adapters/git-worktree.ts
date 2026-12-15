@@ -107,7 +107,6 @@ export async function fetchFreshBase(
   baseBranch: string,
   timeoutMs?: number
 ): Promise<FreshBaseFetch> {
-  const boundMs = clampFetchTimeoutMs(timeoutMs);
   if (!(await hasOriginRemote(repo))) {
     try {
       const { stdout } = await git(repo, ["rev-parse", baseBranch]);
@@ -116,8 +115,23 @@ export async function fetchFreshBase(
       return { ok: false, reason: `no origin remote and local base ${baseBranch} does not resolve: ${(err as Error).message}` };
     }
   }
+  return fetchRemoteBase(repo, baseBranch, timeoutMs);
+}
+
+/** Merge checks require remote evidence even when local developer checkouts can work offline. */
+export async function fetchRemoteBase(
+  repo: string,
+  baseBranch: string,
+  timeoutMs?: number
+): Promise<FreshBaseFetch> {
+  // An implicit destination can leave origin/main stale in a single-branch clone.
+  const dest = `refs/remotes/origin/${baseBranch}`;
+  const refspec = `+refs/heads/${baseBranch}:${dest}`;
+  const boundMs = clampFetchTimeoutMs(timeoutMs);
   try {
-    await run("git", ["fetch", "origin", baseBranch], { cwd: repo, timeout: boundMs });
+    await run("git", ["fetch", "--no-write-fetch-head", "--refmap=", "origin", refspec], {
+      cwd: repo, timeout: boundMs,
+    });
   } catch (err) {
     const e = err as { message?: string; stderr?: string; killed?: boolean };
     const timedOut = e?.killed === true;
@@ -130,7 +144,7 @@ export async function fetchFreshBase(
     };
   }
   try {
-    const { stdout } = await git(repo, ["rev-parse", `origin/${baseBranch}`]);
+    const { stdout } = await git(repo, ["rev-parse", "--verify", `${dest}^{commit}`]);
     return { ok: true, sha: stdout.trim(), ref: `origin/${baseBranch}` };
   } catch (err) {
     return { ok: false, reason: `fetched origin ${baseBranch} but origin/${baseBranch} does not resolve: ${(err as Error).message}` };
