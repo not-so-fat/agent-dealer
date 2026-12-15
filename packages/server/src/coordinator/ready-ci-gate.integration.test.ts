@@ -95,6 +95,8 @@ function fakeGh(opts: {
   preRuns?: ReadyCiRun[];
   runsAfterReady?: ReadyCiRun[][];
   listThrows?: string;
+  /** Throw once this many post-ready reads have succeeded (unreadable API after promotion). */
+  listThrowsAfterReady?: number;
 }): ReadyCiGh & { state: { draft: boolean } } {
   const state = { draft: opts.draft ?? true };
   const heads = Array.isArray(opts.head) ? [...opts.head] : [opts.head ?? HEAD];
@@ -114,6 +116,9 @@ function fakeGh(opts: {
       log.push(`listRuns ${headSha}`);
       if (opts.listThrows) throw Object.assign(new Error(opts.listThrows), { stderr: opts.listThrows });
       if (state.draft) return opts.preRuns ?? [];
+      if (opts.listThrowsAfterReady != null && afterIdx >= opts.listThrowsAfterReady) {
+        throw Object.assign(new Error("HTTP 503: Actions unavailable"), { stderr: "HTTP 503: Actions unavailable" });
+      }
       const seq = opts.runsAfterReady ?? [opts.preRuns ?? []];
       const runs = seq[Math.min(afterIdx, seq.length - 1)]!;
       afterIdx++;
@@ -470,6 +475,74 @@ test("ready-head past window: red after the window holds as ci_failed on the ver
   const sleeps = log.filter((l) => l.startsWith("sleep ")).map((l) => Number(l.slice("sleep ".length)));
   assert.equal(sleeps.length, 5);
   assert.ok(sleeps.every((ms) => ms > 0), `past-window polls keep a positive interval, got ${sleeps.join(",")}`);
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1044 repair: the run first observed pending for a required workflow is
+// the tracked run — a later same-workflow run cannot substitute for its
+// verdict, even when the tracked run completes skipped and the later run
+// completes green with every fresh run completed.
+test("ready-head past window: a later same-workflow green run cannot substitute for the tracked run", async () => {
+  const ci2Skipped: ReadyCiRun = { id: 2, status: "completed", conclusion: "skipped", event: "pull_request", name: "CI" };
+  const ci3Pending: ReadyCiRun = { id: 3, status: "in_progress", conclusion: null, event: "pull_request", name: "CI" };
+  const ci3Green: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "CI" };
+  const clockOf = useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      // t=0: #2 pending (tracked/pinned). t=15: #3 also pending. t=30: #2
+      // completed skipped, #3 completed green — all completed, but #3's green
+      // must not satisfy the tracked #2. Repeats to the 60s deadline.
+      runsAfterReady: [
+        [skippedDraftRun, freshRunning],
+        [skippedDraftRun, freshRunning, ci3Pending],
+        [skippedDraftRun, ci2Skipped, ci3Green],
+      ],
+    }),
+    60_000,
+    15_000,
+    600_000
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0, "a substitute run's green must never authorize the merge");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /did not finish green within 1 min/);
+  assert.doesNotMatch(intent, /stalled/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(clockOf(), 60_000, "holds on the original window once every run has completed");
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1044 repair: unavailable evidence keeps the original window. A pending
+// run observed before the deadline does not extend the wait when the
+// deadline poll cannot read Actions — the original timeout verdict stands
+// instead of polling on to the stall bound.
+test("ready-head past window: an unreadable Actions read at the deadline keeps the original window verdict", async () => {
+  const clockOf = useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [[skippedDraftRun, freshRunning]],
+      // Polls at t=0/15/30/45s read the pending run; the t=60s deadline poll throws.
+      listThrowsAfterReady: 4,
+    }),
+    60_000,
+    15_000,
+    600_000
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /timed out after waiting 1m 0s/);
+  assert.match(intent, /last Actions read failed: HTTP 503: Actions unavailable/);
+  assert.doesNotMatch(intent, /stalled/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(clockOf(), 60_000, "the original window verdict lands at the deadline, not the stall bound");
+  const sleeps = log.filter((l) => l.startsWith("sleep ")).map((l) => Number(l.slice("sleep ".length)));
+  assert.equal(sleeps.length, 4);
+  assert.ok(sleeps.every((ms) => ms > 0));
   assertNoRerunDispatchOrPush();
 });
 

@@ -414,9 +414,10 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   const waitStartedAt = now();
   const deadline = waitStartedAt + opts.timeoutMs;
   // NOT-1044 past-window tracking, keyed by run id for this exact head:
-  // `trackedPending` holds required runs observed queued/in-progress and not
-  // yet observed completed; `pinnedIdsByName` remembers every such run id per
-  // required workflow so a different run can never substitute for it.
+  // `trackedPending` holds the required runs observed queued/in-progress and
+  // not yet observed completed; `pinnedIdByName` pins the single run id
+  // first observed pending per required workflow — only that run's verdict
+  // satisfies the workflow, so a different run can never substitute for it.
   // Genuine progress for a tracked run is its first observation here and then
   // a status/conclusion signature change for that same id — identical polls
   // and unrelated runs never move `lastProgressAt`.
@@ -424,13 +425,15 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     number,
     { id: number; name: string | null; signature: string; lastProgressAt: number }
   >();
-  const pinnedIdsByName = new Map<string, Set<number>>();
+  const pinnedIdByName = new Map<string, number>();
   let lastFresh: ReadyCiRun[] = [];
   let lastError: string | null = null;
+  let lastReadOk = false;
   for (;;) {
     try {
       const runs = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
       lastError = null;
+      lastReadOk = true;
       lastFresh = runs.filter((r) => !pre.has(r.id) && (r.event == null || r.event === "pull_request"));
       const polledAt = now();
       for (const r of lastFresh) {
@@ -439,9 +442,14 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
           continue;
         }
         if (r.name == null || !requiredSet.has(r.name) || !PENDING_STATUSES.has(r.status ?? "")) continue;
-        const pinned = pinnedIdsByName.get(r.name) ?? new Set<number>();
-        pinned.add(r.id);
-        pinnedIdsByName.set(r.name, pinned);
+        // Pin the first pending run observed for this workflow; a later run
+        // for the same workflow is neither tracked nor able to substitute.
+        const pinnedId = pinnedIdByName.get(r.name);
+        if (pinnedId === undefined) {
+          pinnedIdByName.set(r.name, r.id);
+        } else if (pinnedId !== r.id) {
+          continue;
+        }
         const signature = `${r.status}|${r.conclusion ?? ""}`;
         const tracked = trackedPending.get(r.id);
         if (!tracked) {
@@ -474,22 +482,23 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
         };
       }
       const completed = lastFresh.every((r) => r.status === "completed");
-      // NOT-1044: once a required workflow's pending run is tracked, only
-      // that same run (by id) completing green satisfies it — a different
-      // run for the same workflow cannot substitute. Workflows never
-      // observed pending keep the existing any-green rule.
+      // NOT-1044: once a required workflow's pending run is pinned, only
+      // that exact run id completing green satisfies it — a different run
+      // for the same workflow cannot substitute. Workflows never observed
+      // pending keep the existing any-green rule.
       const requiredGreen = required.every((name) => {
-        const pinned = pinnedIdsByName.get(name);
+        const pinnedId = pinnedIdByName.get(name);
         return lastFresh.some(
           (r) =>
             r.name === name &&
             OK_CONCLUSIONS.has(r.conclusion ?? "") &&
-            (!pinned || pinned.has(r.id))
+            (pinnedId === undefined || r.id === pinnedId)
         );
       });
       if (lastFresh.length > 0 && completed && requiredGreen) break;
     } catch (err) {
       lastError = errText(err);
+      lastReadOk = false;
     }
     if (now() < deadline) {
       await sleep(Math.max(0, Math.min(pollIntervalMs, deadline - now())));
@@ -501,9 +510,18 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     // genuine progress) holds — never a merge, rerun, dispatch, or push.
     // With no tracked pending run (missing run, skipped/unavailable
     // evidence, unreadable API), the original window verdict below stands.
-    if (trackedPending.size > 0) {
+    // Extension also requires the current poll to be a successful read that
+    // still shows a tracked run pending — an unreadable or vanished run at
+    // the deadline is unavailable evidence, not a stall, and keeps the
+    // original window verdict instead of polling on to the stall bound.
+    const presentTracked = lastReadOk
+      ? [...trackedPending.values()].filter((t) =>
+          lastFresh.some((r) => r.id === t.id && PENDING_STATUSES.has(r.status ?? ""))
+        )
+      : [];
+    if (presentTracked.length > 0) {
       const current = now();
-      const stale = [...trackedPending.values()]
+      const stale = presentTracked
         .filter((t) => current - t.lastProgressAt >= stallTimeoutMs)
         .sort((a, b) => a.lastProgressAt - b.lastProgressAt)[0];
       if (stale) {
