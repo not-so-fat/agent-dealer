@@ -75,6 +75,8 @@ function initFixtureRepo(): string {
 before(() => {
   migrate();
   fixtureRepo = initFixtureRepo();
+  // Give the production pre-merge fetch a local origin with the fixture main tip.
+  execFileSync("git", ["remote", "add", "origin", fixtureRepo], { cwd: fixtureRepo });
   SHA_A = realFixtureHead("NOT-747 approved head A");
   SHA_B = realFixtureHead("NOT-747 moved head B", SHA_A);
 });
@@ -1940,8 +1942,8 @@ function installStubGh(headSha: string): StubGh {
   // Route finalize through the production adapter, not a test fake.
   setMergePrForTests(null);
   // NOT-1050: the production ready gate now waits for exact-head green CI and
-  // latest-base ancestry even on this already-ready stub PR (the fixture has
-  // no origin and fake SHAs, so the real git reads cannot answer). Inject the
+  // latest-base ancestry even on this already-ready stub PR (the gate stub
+  // controls head movements and CI timing). Inject the
   // production gate with a fake whose viewPr mirrors the stub files above
   // (including move/merge-after-view landing right after the read answers),
   // whose required CI run is already green, and whose base tip is contained.

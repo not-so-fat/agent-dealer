@@ -1163,3 +1163,17 @@ esac
   }, { reads: 1, status: "needs_human", merges: 0 });
   assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
 });
+
+test("NOT-1050: a local main cannot authorize finalize without an origin", async (t) => {
+  const { cwd, git, head } = baseCiFixture(t);
+  git(cwd, "remote", "remove", "origin");
+  useGate({
+    ...realReadyCiGh,
+    ...fakeGh({ draft: false, head }),
+    readyWorkflows: realReadyCiGh.readyWorkflows,
+  });
+  const issueId = await approveIssue(cwd, head);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /latest main tip could not be read/);
+  assert.equal(mergeCalls.length, 0);
+});
