@@ -11,6 +11,7 @@ import {
   isRepairableOperatorReportError,
 } from "./operator-round.js";
 import type { OperatorCarriedFinding } from "../repository/operator-rounds.js";
+import { redactSensitive } from "./operator-redact.js";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const START = "89abcdef0123456789abcdef0123456789abcdef";
@@ -986,5 +987,39 @@ test("NOT-1024 repair: a malformed sparse attempt re-asks once as invalid JSON, 
   if (second.kind === "hold") {
     assert.match(second.reason, /the operator-round report is not valid JSON/);
     assert.match(second.reason, /re-ask for a corrected operator-round report was already tried once/);
+  }
+});
+
+// 2026-12-15 false holds (NOT-1056, NOT-1062): carried fingerprints of 40+ chars were
+// redacted to "[REDACTED]" before matching, so one became "unknown" and two became
+// "duplicated", and the round held after its one re-ask.
+test("long kebab-case fingerprints survive redaction and match the carried findings", () => {
+  const longA = "incomplete-leader-evidence-still-archives";
+  const longB = "missing-exact-head-connector-visual-evidence";
+  assert.equal(redactSensitive(longA), longA);
+  assert.equal(redactSensitive(longB), longB);
+  const carried: OperatorCarriedFinding[] = [
+    { fingerprint: longA, severity: "blocking", title: "A", rationale: "a" },
+    { fingerprint: longB, severity: "blocking", title: "B", rationale: "b" },
+  ];
+  const report = fixedReport([
+    { fingerprint: longA, disposition: "fixed", blocking: true, rationale: "fixed" },
+    { fingerprint: longB, disposition: "fixed", blocking: true, rationale: "fixed" },
+  ]);
+  const extracted = extractOperatorReport(transcript(report));
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.equal(evaluate(extracted.report, { findings: carried }).kind, "proceed");
+});
+
+test("secret-looking 40+ char tokens are still redacted", () => {
+  for (const token of [
+    "AbCdEf0123456789AbCdEf0123456789AbCdEf0123",
+    "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0e1f2",
+    "9f3a-81bc-77de-4a2f-9c0e-55aa-12bb-0cd1-ee99-1a2b",
+    "dGhpcyBpcyBhIGxvbmcgYmFzZTY0IHNlY3JldCB0b2tlbg==",
+  ]) {
+    const out = redactSensitive(`value ${token} end`);
+    assert.match(out, /\[REDACTED\]/, token);
+    assert.equal(out.includes(token.replace(/=+$/, "")), false, token);
   }
 });
