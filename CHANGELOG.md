@@ -4,6 +4,17 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.15 — 2026-12-15
+
+Divergent retry branches merge cleanly before the developer launches, and deferred base syncs run before CI repair
+
+### Changes
+
+- NOT-991: Accept null followUp on fixed Dealer operator findings (#292)
+- NOT-987: Merge cleanly divergent retry branches before launching the developer (#291)
+- NOT-976: Run a base sync that was deferred because a worker was active, before the next CI repair (#290)
+- NOT-975: Keep Muse sandbox mountpoint markers out of developer commits (#289)
+
 ## 1.4.14 — 2026-12-14
 
 Reviews that exhaust their rounds get one automatic operator round, and MCP sessions close cleanly
