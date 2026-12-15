@@ -25,6 +25,7 @@ const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTest
 );
 const {
   promoteAndAwaitReadyCi,
+  realReadyCiGh,
   formatReadyCiElapsed,
   workflowRunsOnReadyForReview,
   workflowName,
@@ -1064,4 +1065,47 @@ test("this repo's own ci.yml and visual.yml are draft-gated", () => {
     const content = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
     assert.equal(workflowRunsOnReadyForReview(content), true, file);
   }
+});
+
+test("NOT-1050: first gate reads failing CI added by a base already contained in the approved head", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-base-ci-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "source");
+  const cwd = path.join(root, "clone");
+  const git = (dir: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args],
+      { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(root, "init", "-b", "main", source);
+  git(source, "commit", "--allow-empty", "-m", "A");
+  const a = git(source, "rev-parse", "HEAD");
+  git(root, "clone", source, cwd);
+  fs.mkdirSync(path.join(source, ".github/workflows"), { recursive: true });
+  fs.copyFileSync(new URL("../../../../.github/workflows/ci.yml", import.meta.url),
+    path.join(source, ".github/workflows/ci.yml"));
+  git(source, "add", ".");
+  git(source, "commit", "-m", "B");
+  const b = git(source, "rev-parse", "HEAD");
+  git(source, "checkout", "-b", "candidate");
+  git(source, "commit", "--allow-empty", "-m", "H");
+  git(cwd, "fetch", "origin", "candidate");
+  const head = git(cwd, "rev-parse", "FETCH_HEAD");
+  git(cwd, "merge-base", "--is-ancestor", b, head);
+
+  const observations = [];
+  for (const start of [a, b]) {
+    assert.equal(git(cwd, "rev-parse", "origin/main"), start);
+    log = [];
+    const github = fakeGh({ draft: false, head, runsAfterReady: [[freshRed]] });
+    const result = await promoteAndAwaitReadyCi({
+      issueId: "fixture", workflowInstanceId: "fixture", round: 1, cwd, number: 1,
+      expectedHeadSha: head, baseRef: "main", timeoutMs: 100, intervalMs: 10,
+      gh: { ...realReadyCiGh, ...github, readyWorkflows: realReadyCiGh.readyWorkflows },
+    });
+    assert.equal(git(cwd, "rev-parse", "origin/main"), b);
+    observations.push({ reads: log.filter((line) => line === `listRuns ${head}`).length, verdict: result.kind });
+  }
+  assert.deepEqual(observations, [
+    { reads: 1, verdict: "ci_failed" },
+    { reads: 1, verdict: "ci_failed" },
+  ]);
 });
