@@ -1212,6 +1212,32 @@ test("NOT-1059: column-one comments inside the on: block do not hide pull_reques
   );
 });
 
+// Repair (round 4): valid shell scalars must not scan as unparseable. The
+// handwritten balance lexer only recognized a quote after a small delimiter
+// set, so `run: FLAG="[" ./script` pushed `[` from inside the quotes and
+// never popped it — every such workflow scanned unknown and Dealer held
+// every finalize with ci_unavailable. Validation is the real YAML parser
+// plus parsed shape now; shell contents are never lexed.
+test("NOT-1059: shell scalars with unmatched brackets inside quotes stay parseable", () => {
+  const withStep = (run: string) =>
+    "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    steps:\n      - run: " + run + "\n";
+  // The reviewer's case: the quote follows `=`, the bracket unmatched inside it.
+  assert.equal(workflowRunsOnReadyForReview(withStep('FLAG="[" ./script')), true);
+  assert.equal(workflowRunsOnReadyForReview(withStep("FLAG='{' ./script")), true);
+  assert.equal(workflowRunsOnReadyForReview(withStep('./script --flag="["')), true);
+  // An unmatched bracket in a plain (unquoted) block scalar is literal YAML.
+  assert.equal(workflowRunsOnReadyForReview(withStep("echo [")), true);
+  // An apostrophe mid-scalar is literal, not a quote opener.
+  assert.equal(workflowRunsOnReadyForReview(withStep("echo don't panic")), true);
+  // Block-scalar script bodies are content, not structure.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    steps:\n      - run: |\n          FLAG=\"[\"\n          echo \"}\"\n"
+    ),
+    true
+  );
+});
+
 test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
   assert.equal(workflowName("# c\nname: \"My CI\" # x\non: push\n"), "My CI");
   assert.equal(workflowName("on: push\njobs:\n  a:\n    name: job\n"), null);
@@ -1403,6 +1429,21 @@ test("NOT-1059: column-one comment before pull_request keeps required CI visible
     assert.notEqual(commented, content, "fixture must insert the comment before pull_request");
     return commented;
   });
+  assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+// Repair (round 4): the reviewer's shell scalar in the single required
+// workflow. Before the fix this scanned unknown, so finalize held with
+// ci_unavailable and never read the failing CI. Now the workflow stays
+// visible: one failing-CI read, needs_human, zero merges — exactly like
+// the unchanged-workflow control above.
+test("NOT-1059: quoted shell brackets keep required CI visible through finalize", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: FLAG=\"[\" ./script\n"
+  );
   assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
   assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
 });
