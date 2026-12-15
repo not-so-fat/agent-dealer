@@ -312,23 +312,33 @@ export function conflictRepairSpent(
     : { spent: false, files: [] };
 }
 
+/** NOT-1050: post-approval base-sync budget — at most one merge-time update. */
+export const POST_APPROVAL_SYNC_LIMIT = 1;
+
 /**
- * NOT-747: whether a merge-entry sync already pushed a base merge and sent it to
- * re-review this episode (same episode rule as {@link conflictRepairSpent}). A
- * second not-mergeable failure then spends the one conflict-repair round instead
- * of syncing again, so sync → re-review cannot cycle while the base keeps moving.
+ * NOT-1050: the shared post-approval sync + re-review budget for this workflow
+ * instance, counted from the same durable audit events as
+ * {@link mergeSyncRereviewSpent} (merge-entry `rereview_queued` syncs in the
+ * current episode — a human resolution starts a fresh episode, exactly as
+ * before). Successful base updates count once per distinct base tip synced;
+ * finalizes, recovery sweeps, and replays re-read the same events, so the
+ * count persists across retries and can never double-spend. `used` is the
+ * number of distinct tips already synced onto a re-reviewed head.
  */
-export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boolean {
+export function postApprovalSyncBudget(
+  issueId: string,
+  instanceId: string
+): { used: number; limit: number; tips: string[] } {
   const events = listWorkflowEventsForIssue(issueId).filter(
     (e) => e.workflowInstanceId === instanceId
   );
-  let lastSync = -1;
   let lastResolved = -1;
+  const syncIndexes: number[] = [];
   events.forEach((e, index) => {
     if (e.type === "auto_merge.conflict_sync") {
       try {
         const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown; entry?: unknown };
-        if (payload.entry === undefined && payload.outcome === "rereview_queued") lastSync = index;
+        if (payload.entry === undefined && payload.outcome === "rereview_queued") syncIndexes.push(index);
       } catch {
         // unreadable audit payload cannot mark a sync
       }
@@ -336,7 +346,30 @@ export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boo
       lastResolved = index;
     }
   });
-  return lastSync > lastResolved;
+  const tips = new Set<string>();
+  for (const index of syncIndexes) {
+    if (index <= lastResolved) continue;
+    try {
+      const payload = JSON.parse(events[index]!.payloadJson ?? "{}") as { baseSha?: unknown };
+      tips.add(typeof payload.baseSha === "string" && payload.baseSha ? payload.baseSha : "(unknown tip)");
+    } catch {
+      tips.add("(unknown tip)");
+    }
+  }
+  return { used: tips.size, limit: POST_APPROVAL_SYNC_LIMIT, tips: [...tips] };
+}
+
+/**
+ * NOT-747: whether a merge-entry sync already pushed a base merge and sent it to
+ * re-review this episode (same episode rule as {@link conflictRepairSpent}). A
+ * second not-mergeable failure then spends the one conflict-repair round instead
+ * of syncing again, so sync → re-review cannot cycle while the base keeps moving.
+ * NOT-1050: derived from the shared {@link postApprovalSyncBudget} so the
+ * merge-failure path and the stale-base path spend one and the same budget.
+ */
+export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boolean {
+  const budget = postApprovalSyncBudget(issueId, instanceId);
+  return budget.used >= budget.limit;
 }
 
 /**
@@ -1194,6 +1227,28 @@ export async function runMergeConflictSync(opts: {
       headSha: headAfterMerge,
     });
     return { outcome: "head_moved", headSha: headAfterMerge };
+  }
+
+  // NOT-1050: re-read the latest base ancestry immediately before the retry
+  // merge. A landing between the sync fetch and this retry would otherwise
+  // merge the approved head onto a base it no longer contains; an advanced
+  // base takes the same repair round a post-retry conflict earns, and an
+  // unreadable base fails closed — never a stale pinned merge.
+  const preRetryAdvance = await checkBaseAdvanced(repoPath, opts.baseBranch, base.sha, timeoutMs);
+  if (preRetryAdvance.fetchFailed) {
+    return failed(`could not re-check ${opts.baseBranch} ancestry before the retry merge`);
+  }
+  if (preRetryAdvance.advanced) {
+    const queued = queueConflictRepairRound({
+      issueId: opts.issueId,
+      instanceId: opts.instanceId,
+      baseBranch: opts.baseBranch,
+      branch: opts.branch,
+      files: [],
+    });
+    if (!queued) return skip("issue left the merge park before the repair round queued");
+    auditSync(auditInput, "repair_queued", { files: [], baseMovedAgain: true });
+    return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
   }
 
   const retry = await opts.mergePr!({

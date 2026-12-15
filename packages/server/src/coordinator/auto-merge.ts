@@ -46,7 +46,7 @@ import {
   resolveHumanAction,
 } from "../repository/human-actions.js";
 import { MERGE_FAILURE_EVIDENCE_KEY, MERGE_FAILURE_RESPONSE_OPTIONS } from "./human-resolution.js";
-import { isMergeConflictFailure, runMergeConflictSync } from "./merge-conflict-sync.js";
+import { isMergeConflictFailure, postApprovalSyncBudget, runMergeConflictSync } from "./merge-conflict-sync.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { startBaseAdvancedScan } from "./base-advanced-scan.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
@@ -556,38 +556,175 @@ function unreviewedVisualRefreshHead(issue: Issue, workflowInstanceId: string): 
 }
 
 /**
+ * NOT-1050: how a ready-gate outcome was handled — a terminal finalize
+ * result, or proceed toward the pinned merge (`mergedBySync` when the
+ * stale-base sync's own retry already merged the unchanged approved head,
+ * so the caller must not call the merge adapter a second time).
+ */
+type ReadyGateHandling =
+  | { action: "result"; result: AutoMergeFinalizeResult }
+  | { action: "proceed"; mergedBySync?: boolean };
+
+/**
+ * NOT-1050: the approved head does not contain the latest base tip. Sync it
+ * once inside the shared post-approval budget (the same budget NOT-747's
+ * mergeSyncRereviewSpent reads): the push invalidates this approval and CI,
+ * and the synced head goes to exactly one pinned re-review. A spent budget
+ * enters needs_human BEFORE any push, reporting the actual update count
+ * against the limit — replaying this finalize re-reads the same durable
+ * count and lands on the same single hold, never a second sync or review.
+ * An operator round holds the same way NOT-961 holds a moved head: its
+ * validation covered the old base, so no automatic sync follows it.
+ */
+async function handleStaleBase(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvalHeadSha: string,
+  baseSha: string
+): Promise<ReadyGateHandling> {
+  const short = (sha: string) => sha.slice(0, 12);
+  const staleText =
+    `latest ${issue.baseBranch} tip ${short(baseSha)} is not an ancestor of approved head ${short(approvalHeadSha)} ` +
+    `(stale base)`;
+  if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Operator round held: the ${staleText}. A stale green cannot merge and no automatic sync, review, or repair runs after the operator round.`
+      ),
+    };
+  }
+  const budget = postApprovalSyncBudget(issue.id, workflowInstanceId);
+  if (budget.used >= budget.limit) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Auto-merge held: the ${staleText}, but Dealer already used ${budget.used} of ${budget.limit} ` +
+          `post-approval base sync(s) for this PR, so it will not sync again. The PR stays unmerged and no push was made.`
+      ),
+    };
+  }
+  if (!issue.branch) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Auto-merge held: the ${staleText} and the issue has no branch to sync. The PR stays unmerged.`
+      ),
+    };
+  }
+  const sync = await runMergeConflictSync({
+    issueId: issue.id,
+    instanceId: workflowInstanceId,
+    repo: issue.repo,
+    branch: issue.branch,
+    baseBranch: issue.baseBranch,
+    prNumber: issue.prNumber!,
+    mergeReason: `the ${staleText}, so the approved head was reviewed against an older base`,
+    mergePr: mergePrImpl,
+    approvedHeadSha: approvalHeadSha,
+  });
+  if (sync.outcome === "merged") {
+    // The sync found the branch already containing the fetched base and its
+    // pinned retry merged the unchanged approved head.
+    return { action: "proceed", mergedBySync: true };
+  }
+  if (sync.outcome === "head_moved") {
+    if (!sync.headSha) {
+      return {
+        action: "result",
+        result: escalateMergeFailure(
+          issue,
+          workflowInstanceId,
+          `Auto-merge held: the ${staleText} (Dealer synced ${issue.baseBranch} but could not read the new head to re-review). The PR stays unmerged.`
+        ),
+      };
+    }
+    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+      return {
+        action: "result",
+        result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, sync.headSha),
+      };
+    }
+    return {
+      action: "result",
+      result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, sync.headSha),
+    };
+  }
+  if (sync.outcome === "repair_queued") {
+    return {
+      action: "result",
+      result: {
+        applied: true,
+        issueStatus: "repairing",
+        nextWorkItemId: sync.workItemId,
+        humanActionId: null,
+        instanceCompleted: false,
+        triggerReflect: false,
+      },
+    };
+  }
+  if (sync.outcome === "escalate") {
+    return { action: "result", result: escalateMergeFailure(issue, workflowInstanceId, sync.reason, sync.evidence) };
+  }
+  const syncDetail =
+    sync.outcome === "skipped" ? sync.reason : `unexpected sync outcome ${sync.outcome} for the merge entry`;
+  return {
+    action: "result",
+    result: escalateMergeFailure(
+      issue,
+      workflowInstanceId,
+      `Auto-merge held: the ${staleText} and Dealer could not sync ${issue.baseBranch}: ${syncDetail}. The PR stays unmerged.`
+    ),
+  };
+}
+
+/**
  * NOT-967: shared ready-gate outcome handling for the normal path and the
  * visual-refresh path. Returns the terminal result (head-moved re-review or
  * bounded operator handoff), or null when the caller may proceed toward the
- * merge.
+ * merge. NOT-1050: `base_stale` is handled by {@link handleStaleBase} on
+ * both paths, so neither finalize path can promote, wait, or merge a head
+ * that misses the latest base.
  */
-function handleReadyOutcome(
+async function handleReadyOutcome(
   issue: Issue,
   workflowInstanceId: string,
   approvalHeadSha: string,
   ready: ReadyCiOutcome
-): AutoMergeFinalizeResult | null {
+): Promise<ReadyGateHandling> {
+  if (ready.kind === "base_stale") {
+    return handleStaleBase(issue, workflowInstanceId, approvalHeadSha, ready.baseSha);
+  }
   if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approvalHeadSha) {
     if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
-      return operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
+      return { action: "result", result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
     }
-    return routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha);
+    return { action: "result", result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha) };
   }
   if (ready.kind !== "proceed") {
-    return escalateMergeFailure(issue, workflowInstanceId, `Auto-merge held: ${ready.reason}`, {
-      [MERGE_FAILURE_EVIDENCE_KEY]: true,
-      [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
-    });
+    return {
+      action: "result",
+      result: escalateMergeFailure(issue, workflowInstanceId, `Auto-merge held: ${ready.reason}`, {
+        [MERGE_FAILURE_EVIDENCE_KEY]: true,
+        [READY_CI_EVIDENCE_KEY]: { kind: ready.kind, headSha: ready.headSha, prNumber: issue.prNumber },
+      }),
+    };
   }
   // A proceed on any head but the approved one (null = already merged) is a
   // move the approval never covered.
   if (ready.headSha && ready.headSha !== approvalHeadSha) {
     if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
-      return operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
+      return { action: "result", result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
     }
-    return routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha);
+    return { action: "result", result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha) };
   }
-  return null;
+  return { action: "proceed" };
 }
 
 export type AutoMergeFinalizeResult = {
@@ -691,6 +828,9 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   // promotion) to the one same-head review the first attempt never queued.
   let fastCwd: string | null = null;
   let fastHeadSha: string | null = null;
+  // NOT-1050: the stale-base sync's pinned retry already merged the approved
+  // head — the merge site below must not call the adapter a second time.
+  let mergedBySync = false;
   const refreshHead = visualRefreshHead(issue, instance.id);
   const recoveryHead = refreshHead ? null : unreviewedVisualRefreshHead(issue, instance.id);
   const visualHead = refreshHead ?? recoveryHead;
@@ -713,15 +853,17 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         stallTimeoutMs: readyCiConfig.stallTimeoutMs,
         intervalMs: readyCiConfig.intervalMs,
       });
-      const held = handleReadyOutcome(issue, instance.id, earlyApproval.headSha, ready);
-      if (held) return held;
+      const handled = await handleReadyOutcome(issue, instance.id, earlyApproval.headSha, ready);
+      if (handled.action === "result") return handled.result;
+      if (handled.mergedBySync) mergedBySync = true;
       // Already merged (crash after GitHub merged but before the done-write,
       // or a human merge before recovery): the gate reports proceed with a
       // null head so recovery can reconcile via the merge adapter below. Skip
       // the visual refresh, hold, and same-head review — refreshing here would
       // reopen review on a merged PR or open an operator hold instead of
-      // completing the workflow.
-      if (ready.kind === "proceed" && ready.headSha === null) {
+      // completing the workflow. The NOT-1050 sync-merged case is the same:
+      // the PR is merged, so no refresh or review may follow.
+      if (mergedBySync || (ready.kind === "proceed" && ready.headSha === null)) {
         fastCwd = earlyCwd.cwd;
         fastHeadSha = earlyApproval.headSha;
       } else {
@@ -807,16 +949,21 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       stallTimeoutMs: readyCiConfig.stallTimeoutMs,
       intervalMs: readyCiConfig.intervalMs,
     });
-    const held = handleReadyOutcome(issue, instance.id, approval.headSha, ready);
-    if (held) return held;
+    const handled = await handleReadyOutcome(issue, instance.id, approval.headSha, ready);
+    if (handled.action === "result") return handled.result;
+    if (handled.mergedBySync) mergedBySync = true;
   }
 
   // The merge is always pinned to the approved SHA (atomic expected-head guard).
-  let merge = await mergePrImpl({
-    cwd: resolvedCwd.cwd,
-    number: issue.prNumber,
-    expectedHeadSha: approval.headSha,
-  });
+  // NOT-1050: when the stale-base sync already merged that exact head through
+  // its own pinned retry, the adapter is not called again.
+  let merge: MergePrResult = mergedBySync
+    ? { ok: true, alreadyMerged: true }
+    : await mergePrImpl({
+        cwd: resolvedCwd.cwd,
+        number: issue.prNumber,
+        expectedHeadSha: approval.headSha,
+      });
   if (!merge.ok && merge.headMoved) {
     if (mergeableOperatorRound(issue.id, instance.id)) {
       return operatorHeadMovedHold(issue, instance.id, approval.headSha, merge.headMoved.currentHeadSha);

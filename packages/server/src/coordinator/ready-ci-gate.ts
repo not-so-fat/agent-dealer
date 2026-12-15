@@ -56,12 +56,27 @@
 // reads and unrelated runs never reset that clock. This module never reruns,
 // dispatches, or pushes — it only reads runs and promotes the PR.
 //
+// NOT-1050: promotion history is no longer CI eligibility. The snapshot is
+// taken only for an actual draft promotion (never for an already-ready PR),
+// and every gated candidate — promoted here, recovered, or a repair/base-sync
+// push onto an already-ready PR — waits for the required runs green on the
+// exact approved SHA. An already-ready new SHA has no snapshot, so its
+// qualifying push run (even one completed before finalize entered) counts.
+// Before promotion, before any wait, and again after a green wait, the
+// latest base tip must be an ancestor of the head: stale yields `base_stale`
+// (the caller syncs once within the post-approval budget and re-reviews),
+// unknown ancestry fails closed. A failed/cancelled fresh run re-reads the
+// head before classification, so a base push that replaced the tracked head
+// (its run cancelled by concurrency) is `head_moved`, never `ci_failed`;
+// same-head red keeps today's prompt `ci_failed`.
+//
 // Crash/retry safety: the pre-promotion snapshot lives in a workflow event, so
 // a re-entry after `gh pr ready` (crash recovery, or the operator's
 // retry_merge) resumes the same wait for the same head instead of treating the
 // now-non-draft PR as already verified.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { fetchFreshBase } from "../adapters/git-worktree.js";
 import { appendWorkflowEvent, listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 
 const run = promisify(execFile);
@@ -139,6 +154,20 @@ export interface ReadyCiGh {
   listJobsForRun?(opts: { cwd: string; runId: number }): Promise<ReadyCiJob[]>;
   /** Base-ref workflows that run on `ready_for_review`. null = unknown. */
   readyWorkflows(opts: { cwd: string; baseRef: string }): Promise<ReadyWorkflow[] | null>;
+  /**
+   * NOT-1050: the latest observed base tip for `baseRef`, or null when it
+   * cannot be observed (unknown ancestry — the gate then fails closed).
+   * Optional only so pre-NOT-1050 test fakes keep compiling; the production
+   * adapter always implements it, and an absent pair skips the ancestry
+   * check exactly like those fakes did before this gate existed.
+   */
+  latestBaseTip?(opts: { cwd: string; baseRef: string }): Promise<string | null>;
+  /**
+   * NOT-1050: whether `ancestor` is an ancestor of `descendant` — true/false,
+   * or null when ancestry cannot be determined (unknown — fail closed).
+   * Throws are treated by the gate as unknown as well.
+   */
+  isAncestor?(opts: { cwd: string; ancestor: string; descendant: string }): Promise<boolean | null>;
 }
 
 /** A base-ref workflow that runs on `pull_request` `ready_for_review`. */
@@ -155,7 +184,15 @@ export type ReadyCiOutcome =
       kind: "ci_failed" | "ci_unavailable" | "head_moved" | "gh_failed";
       reason: string;
       headSha: string | null;
-    };
+    }
+  /**
+   * NOT-1050: the latest observed base tip is known and is NOT an ancestor
+   * of the approved head (even though the merge may be conflict-free). The
+   * caller syncs the base once within the shared post-approval budget,
+   * invalidates this approval/CI, and re-reviews the synced head; a spent
+   * budget holds for a human instead of pushing again.
+   */
+  | { kind: "base_stale"; reason: string; headSha: string; baseSha: string };
 
 const OK_CONCLUSIONS = new Set(["success", "neutral"]);
 /** `skipped` is neither pass nor fail here: a skipped run cannot authorize a merge. */
@@ -321,12 +358,40 @@ export const realReadyCiGh: ReadyCiGh = {
     return parseJobs(stdout);
   },
   readyWorkflows: ({ cwd, baseRef }) => baseRefReadyWorkflows(cwd, baseRef),
+  // NOT-1050: latest base tip via the shared fresh-fetch (bounded, never a
+  // stale local ref when an origin exists); null = unknown (fail closed).
+  async latestBaseTip({ cwd, baseRef }) {
+    const fresh = await fetchFreshBase(cwd, baseRef, READY_CI_GH_TIMEOUT_MS).catch(() => null);
+    return fresh?.ok ? fresh.sha : null;
+  },
+  // NOT-1050: tri-state ancestry. `git merge-base --is-ancestor` exits 0
+  // (ancestor) or 1 (not an ancestor); any other failure (unknown object,
+  // unreadable repo) is unknown, never a silent "not an ancestor" — the
+  // adapter-level `isAncestor` collapses those, so read the exit code here.
+  async isAncestor({ cwd, ancestor, descendant }) {
+    try {
+      await run("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+        cwd,
+        encoding: "utf8",
+        timeout: READY_CI_GH_TIMEOUT_MS,
+      });
+      return true;
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      return code === 1 ? false : null;
+    }
+  },
 };
 
-/** The pre-promotion run ids recorded for `headSha`, or null when this head was never promoted by the gate. */
+/**
+ * The pre-promotion run ids recorded for `headSha`, or null when this head was never promoted by the gate.
+ * NOT-1050: the *earliest* record for the head wins, so retries always reuse
+ * the original exclusion set taken at promotion — a later duplicate record
+ * (there should never be one) can never widen what the wait excludes.
+ */
 export function readPromotionRecord(issueId: string, headSha: string): number[] | null {
   const events = listWorkflowEventsForIssue(issueId);
-  for (let i = events.length - 1; i >= 0; i--) {
+  for (let i = 0; i < events.length; i++) {
     const ev = events[i]!;
     if (ev.type !== READY_PROMOTED_EVENT) continue;
     let payload: { headSha?: unknown; preRunIds?: unknown } = {};
@@ -417,6 +482,59 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   // identifies the ready-head CI, so the gate hands off after promotion.
   const required = [...new Set((readyWorkflows ?? []).filter((w) => !w.pathFiltered).map((w) => w.name))];
 
+  // NOT-1050: latest-base ancestry, checked before any promotion or wait and
+  // (below) again immediately before the merge may proceed. A clean textual
+  // merge is not enough: a head missing the latest base tip was never
+  // reviewed or verified against it. Seam absent (pre-NOT-1050 test fakes)
+  // skips the check; a present seam that cannot answer fails closed.
+  type AncestryCheck =
+    | { state: "ok"; baseSha: string | null }
+    | { state: "stale"; baseSha: string }
+    | { state: "unknown"; reason: string };
+  const checkAncestry = async (): Promise<AncestryCheck> => {
+    if (!gh.latestBaseTip || !gh.isAncestor) return { state: "ok", baseSha: null };
+    let tip: string | null;
+    try {
+      tip = await gh.latestBaseTip({ cwd: opts.cwd, baseRef: opts.baseRef });
+    } catch (err) {
+      return { state: "unknown", reason: errText(err) };
+    }
+    if (!tip) return { state: "unknown", reason: `latest ${opts.baseRef} tip could not be read` };
+    let ancestor: boolean | null;
+    try {
+      ancestor = await gh.isAncestor({ cwd: opts.cwd, ancestor: tip, descendant: head });
+    } catch (err) {
+      return { state: "unknown", reason: errText(err) };
+    }
+    if (ancestor === null) {
+      return { state: "unknown", reason: `ancestry of ${opts.baseRef} tip ${short(tip)} in ${short(head)} could not be determined` };
+    }
+    return ancestor ? { state: "ok", baseSha: tip } : { state: "stale", baseSha: tip };
+  };
+  const ancestryBlocked = (check: AncestryCheck): ReadyCiOutcome | null => {
+    if (check.state === "ok") return null;
+    if (check.state === "stale") {
+      return {
+        kind: "base_stale",
+        reason:
+          `Latest ${opts.baseRef} tip ${short(check.baseSha)} is not an ancestor of approved head ${short(head)} ` +
+          `(stale base), so this head was not reviewed against the latest base. ${NO_AUTOMATIC_RETRY}`,
+        headSha: head,
+        baseSha: check.baseSha,
+      };
+    }
+    return {
+      kind: "ci_unavailable",
+      reason:
+        `Cannot verify that the latest ${opts.baseRef} tip is an ancestor of approved head ${short(head)}: ${check.reason}. ` +
+        `${NO_AUTOMATIC_RETRY} An authorized operator can merge by hand once ancestry and CI for this head are verified.`,
+      headSha: head,
+    };
+  };
+
+  const beforeAncestry = ancestryBlocked(await checkAncestry());
+  if (beforeAncestry) return beforeAncestry;
+
   let preRunIds: number[] | null = readPromotionRecord(opts.issueId, head);
 
   if (view.isDraft) {
@@ -452,9 +570,22 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     }
   }
 
-  // Not draft-gated, or a non-draft PR this gate never promoted (made ready by
-  // a human or before the gate existed): its CI already ran on a ready head.
-  if (!gated || preRunIds == null) return { kind: "proceed", headSha: head, waited: false };
+  // Not draft-gated repos keep today's behavior: their draft/push runs are
+  // the real runs (no ready_for_review run exists to wait for), and the
+  // developer stage already waited on them for this head. Ancestry was
+  // checked above; re-check it now, immediately before proceeding, so a
+  // base landing during promotion cannot slip a stale head through.
+  if (!gated) {
+    const afterAncestry = ancestryBlocked(await checkAncestry());
+    if (afterAncestry) return afterAncestry;
+    return { kind: "proceed", headSha: head, waited: false };
+  }
+
+  // NOT-1050: a gated, non-draft PR with no promotion record for this head
+  // (a repair/base-sync push, a human promotion, or a pre-gate PR) waits
+  // below with an empty exclusion set — its qualifying push run counts even
+  // if it started or completed before finalize entered. Promotion history
+  // no longer doubles as CI eligibility.
 
   if (required.length === 0) {
     return {
@@ -469,7 +600,10 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     };
   }
 
-  const pre = new Set(preRunIds);
+  // Promoted-in-this-gate or recovered heads exclude their recorded draft
+  // runs; already-ready heads (preRunIds null) exclude nothing — never
+  // snapshot their push run away after the fact.
+  const pre = new Set(preRunIds ?? []);
   const requiredSet = new Set(required);
   const stallTimeoutMs = resolveStallTimeoutMs(opts.stallTimeoutMs);
   const pollIntervalMs =
@@ -477,6 +611,29 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   // NOT-1044: elapsed hold time is measured from the start of this wait.
   const waitStartedAt = now();
   const deadline = waitStartedAt + opts.timeoutMs;
+  // NOT-1050: re-read the head before classifying a failure. A base push
+  // during the wait replaces the tracked head and concurrency-cancels its
+  // run — that is `head_moved` (route to re-review), never `ci_failed`
+  // (spurious repair/escalation on a head nobody approved anymore). An
+  // unreadable re-read proves nothing, so the original verdict stands
+  // (still non-proceed: fail closed either way). Same-head red is unchanged.
+  const headMovedOutcome = async (context: string): Promise<ReadyCiOutcome | null> => {
+    try {
+      const after = await gh.viewPr({ cwd: opts.cwd, number: opts.number });
+      if (after.headSha !== head) {
+        return {
+          kind: "head_moved",
+          reason:
+            `PR head moved from ${short(head)} to ${short(after.headSha)} ${context}. ` +
+            NO_AUTOMATIC_RETRY,
+          headSha: after.headSha,
+        };
+      }
+    } catch {
+      // Unreadable head: keep the caller's verdict (never a merge).
+    }
+    return null;
+  };
   // NOT-1044 past-window tracking, keyed by run id for this exact head:
   // `trackedPending` holds the required runs observed queued/in-progress and
   // not yet observed completed; `pinnedIdByName` pins the single run id
@@ -557,6 +714,8 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
           !NEUTRAL_CONCLUSIONS.has(r.conclusion ?? "")
       );
       if (failed.length > 0) {
+        const moved = await headMovedOutcome("while ready-head CI ran (a failed/cancelled run no longer belongs to the approved head)");
+        if (moved) return moved;
         const names = failed.map((r) => `${r.name ?? "run"} #${r.id} (${r.conclusion ?? "no conclusion"})`);
         const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
         return {
@@ -631,6 +790,8 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
         .filter((t) => current - t.lastProgressAt >= stallTimeoutMs)
         .sort((a, b) => a.lastProgressAt - b.lastProgressAt)[0];
       if (stale) {
+        const moved = await headMovedOutcome("while ready-head CI ran (the tracked run stalled on a superseded head)");
+        if (moved) return moved;
         const inactive = formatReadyCiElapsed(current - stale.lastProgressAt);
         const elapsed = formatReadyCiElapsed(current - waitStartedAt);
         return {
@@ -649,6 +810,8 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
       await sleep(pollIntervalMs);
       continue;
     }
+    const movedOnTimeout = await headMovedOutcome("while ready-head CI ran without finishing green");
+    if (movedOnTimeout) return movedOnTimeout;
     const minutes = Math.round(opts.timeoutMs / 60_000);
     const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
     const what =
@@ -682,5 +845,11 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   } catch (err) {
     return { kind: "gh_failed", reason: `gh pr view failed: ${errText(err)}`, headSha: head };
   }
+  // NOT-1050: the base may have landed while CI ran green on a head that no
+  // longer contains it — re-check ancestry immediately before proceeding,
+  // exactly like the head re-read above. Green CI for a stale base never
+  // reaches the pinned merge.
+  const finalAncestry = ancestryBlocked(await checkAncestry());
+  if (finalAncestry) return finalAncestry;
   return { kind: "proceed", headSha: head, waited: true };
 }
