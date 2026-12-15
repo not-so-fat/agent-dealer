@@ -686,3 +686,107 @@ test("NOT-1050: a verified no-op merge-entry sync (already up to date) pushes wi
     setConflictSyncGithubForTests(null);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1050 (repair round 4): the sync retry merge re-verifies exact ancestry,
+// and an ambiguous push that verifiably landed is charged like a clean push.
+
+test("NOT-1050: a rewritten base during the checks poll is not contained in the approved head — escalate, never retry-merge onto it", async () => {
+  const { origin, local, baseMovedSha } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  // Bring the branch onto the moved base by hand first so the sync merge is a
+  // verified no-op whose retry merge is the only merge that could happen.
+  g(local, "fetch", "-q", "origin");
+  g(local, "checkout", "-q", "issue-1");
+  g(local, "merge", "-q", "--no-edit", "origin/main");
+  g(local, "push", "-q", "origin", "issue-1");
+  const headSha = g(local, "rev-parse", "HEAD");
+  g(local, "checkout", "-q", "main");
+  assert.equal(contains(local, baseMovedSha, "issue-1"), true);
+
+  let rewrittenSha: string | null = null;
+  let merges = 0;
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => {
+      // A sideways force-push of the base lands while checks poll: the new
+      // tip is neither a descendant of the synced tip nor in the head.
+      if (!rewrittenSha) {
+        g(origin, "checkout", "-q", "--orphan", "rewritten-tmp");
+        fs.writeFileSync(path.join(origin, "rewritten.txt"), "rewritten\n");
+        g(origin, "add", ".");
+        g(origin, "commit", "-q", "-m", "rewritten base");
+        rewrittenSha = g(origin, "rev-parse", "HEAD");
+        g(origin, "update-ref", "refs/heads/main", rewrittenSha);
+        g(origin, "checkout", "-q", "main");
+      }
+      return "success";
+    },
+  });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => {
+        merges += 1;
+        return { ok: true };
+      },
+      approvedHeadSha: headSha,
+    });
+    assert.equal(result.outcome, "escalate");
+    assert.match(result.outcome === "escalate" ? result.reason : "", /rewritten base/);
+    assert.equal(merges, 0, "the pinned retry merge never ran onto the rewritten base");
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
+test("NOT-1050: a push that errors after landing is reconciled by remote tip and charged at the push", async () => {
+  const { origin, local, baseMovedSha } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  const calls: string[][] = [];
+  let threwAfterPush = false;
+  setConflictSyncGitExecForTests(async (args, opts) => {
+    calls.push(args);
+    const done = await defaultSyncGitExec(args, opts);
+    if (args[0] === "push" && !threwAfterPush) {
+      threwAfterPush = true;
+      throw new Error("simulated ambiguous push failure after the update landed");
+    }
+    return done;
+  });
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    // The landed update is verified by tip, charged once, and the flow
+    // continues exactly like a clean push: checks pass, head goes to review.
+    const syncedSha = g(origin, "rev-parse", "issue-1");
+    assert.notEqual(syncedSha, approvedHeadSha, "the base update really landed on origin");
+    assert.deepEqual(result, { outcome: "head_moved", headSha: syncedSha });
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: [baseMovedSha] });
+    assertSafeGit(calls);
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});

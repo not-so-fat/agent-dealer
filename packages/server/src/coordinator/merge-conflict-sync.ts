@@ -1177,15 +1177,30 @@ export async function runMergeConflictSync(opts: {
   }
 
   // Plain push, never force — the refspec mirrors pushBranch exactly.
+  let pushError: string | null = null;
   try {
     await gitExecImpl(["push", "-u", "origin", `HEAD:refs/heads/${opts.branch}`], {
       cwd: syncPath,
       timeoutMs,
     });
   } catch (err) {
-    await cleanupSyncCheckout(repoPath, syncPath);
-    const detail = err instanceof Error ? err.message : String(err);
-    return failed(`could not push the synced branch: ${detail}`);
+    pushError = err instanceof Error ? err.message : String(err);
+  }
+  if (pushError !== null) {
+    // NOT-1050 (repair round 4): a push error is ambiguous — the update may
+    // have landed before the failure (timeout, dropped connection). Re-read
+    // the remote tip: only a tip verified to be our merged head counts as
+    // pushed (and is charged below); anything else fails closed uncharged,
+    // exactly as a refused push did. An unreadable merged head cannot be
+    // verified either way, so it stays uncharged — the finalize gate still
+    // routes the moved remote head to re-review instead of merging it.
+    const tip = headAfterMerge
+      ? await readRemoteTip(syncPath, opts.branch, timeoutMs).catch(() => ({ ok: false as const, reason: "unreadable" }))
+      : null;
+    if (!tip?.ok || !headAfterMerge || tip.sha !== headAfterMerge) {
+      await cleanupSyncCheckout(repoPath, syncPath);
+      return failed(`could not push the synced branch: ${pushError}`);
+    }
   }
 
   // NOT-1050 (repair round 3): charge the post-approval budget NOW, at the
@@ -1205,6 +1220,18 @@ export async function runMergeConflictSync(opts: {
       headSha: headAfterMerge,
       mergeChangedHead,
     });
+    // NOT-1050 (repair round 4): auditSync is best-effort (it swallows append
+    // failures), but this charge is budget, not observability — a lost append
+    // would let a retry earn a second automatic update. Re-read the durable
+    // budget and fail closed (before any checks poll or retry merge) when the
+    // pushed tip is not recorded as spent.
+    const charged = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+    if (!charged.tips.includes(base.sha)) {
+      await cleanupSyncCheckout(repoPath, syncPath);
+      return failed(
+        `pushed the ${opts.baseBranch} ${base.sha.slice(0, 12)} update but could not durably record the post-approval sync budget; not proceeding until a human checks`
+      );
+    }
   }
 
   // NOT-354: the push-only entries stop at the push — the deferred CI wait
@@ -1277,6 +1304,23 @@ export async function runMergeConflictSync(opts: {
   const preRetryAdvance = await checkBaseAdvanced(repoPath, opts.baseBranch, base.sha, timeoutMs);
   if (preRetryAdvance.fetchFailed) {
     return failed(`could not re-check ${opts.baseBranch} ancestry before the retry merge`);
+  }
+  // NOT-1050 (repair round 4): `advanced` only recognizes a descendant of the
+  // synced tip. A rewritten base (sideways force-push) is neither a descendant
+  // nor contained in the approved head, yet the descendant check alone would
+  // let the pinned retry merge the approved head onto that rewritten base —
+  // the exact stale-base merge this gate exists to prevent. A fresh tip the
+  // approved head does not contain fails closed here (escalate, no retry, no
+  // repair round); a rewound tip the head already contains is safe to retry.
+  if (!preRetryAdvance.advanced && preRetryAdvance.freshSha !== base.sha) {
+    const contained = await isAncestor(repoPath, preRetryAdvance.freshSha!, opts.approvedHeadSha!).catch(
+      () => false
+    );
+    if (!contained) {
+      return failed(
+        `${opts.baseBranch} moved to ${preRetryAdvance.freshSha!.slice(0, 12)} in a way the approved head does not contain (rewritten base); not retrying the merge onto it`
+      );
+    }
   }
   if (preRetryAdvance.advanced) {
     const queued = queueConflictRepairRound({

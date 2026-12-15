@@ -3801,3 +3801,46 @@ test("one CI per PR: failed post-push checks charge the sync budget at push; ret
     gh.restore();
   }
 });
+
+test("one CI per PR: a spent post-approval sync budget binds the base-advanced scan — no sync, no repair, stable sibling", async () => {
+  const { scanSiblingsAfterMerge } = await import("./base-advanced-scan.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "sib-budget", conflict: true }]);
+  const mergedId = await parkedMergeIn(local);
+  const siblingId = await idleSiblingIn(local, "sib-budget", heads["sib-budget"]!, 99);
+  const pendingBefore = listWorkItemsForIssue(siblingId).filter((i) => i.status === "pending").length;
+
+  // The sibling already spent its one post-approval update in this instance
+  // (a merge-entry sync pushed a base merge and sent it to re-review).
+  const spentTip = landMergedPr();
+  appendWorkflowEvent({
+    issueId: siblingId,
+    workflowInstanceId: getActiveWorkflowInstance(siblingId)!.id,
+    workerSessionId: null,
+    type: "auto_merge.conflict_sync",
+    actorType: "system",
+    stage: "final_review",
+    round: 1,
+    payload: { outcome: "rereview_queued", branch: "sib-budget", baseBranch: "main", baseSha: spentTip },
+  });
+
+  const results = await scanSiblingsAfterMerge(getIssue(mergedId)!);
+  assert.deepEqual(results, [{ issueId: siblingId, action: "skipped" }]);
+  const events = baseAdvancedEvents(siblingId);
+  assert.deepEqual(events.map((e) => e.action), ["skipped"]);
+  assert.match(String(events[0]!.reason), /post-approval base-sync budget already used 1 of 1/);
+  assert.equal(events[0]!.used, 1);
+  assert.equal(events[0]!.limit, 1);
+  assert.equal(originTip(origin, "sib-budget"), heads["sib-budget"], "the scan pushed nothing");
+  assert.equal(getIssue(siblingId)!.status, "reviewing", "the scan changed no stage");
+  assert.equal(
+    listWorkItemsForIssue(siblingId).filter((i) => i.status === "pending").length,
+    pendingBefore,
+    "no checks wait or repair round was queued"
+  );
+  assert.equal(
+    syncEvents(siblingId).filter((p) => p.outcome === "synced" || p.outcome === "base_update_pushed").length,
+    0,
+    "no scan sync ran"
+  );
+});
