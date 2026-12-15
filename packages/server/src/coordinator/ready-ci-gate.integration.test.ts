@@ -251,12 +251,12 @@ const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure"
 const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
 const visualRunning: ReadyCiRun = { id: 3, status: "in_progress", conclusion: null, event: "pull_request", name: "Visual" };
 
-function newIssue(): string {
+function newIssue(repo = fixtureRepo): string {
   return createIssue({
     title: "Ready CI",
     description: "d",
     acceptanceCriteria: "It works",
-    repo: fixtureRepo,
+    repo,
     developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
     reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
     baseBranch: "main",
@@ -284,18 +284,18 @@ const approve = () =>
     risks: [],
   });
 
-async function approveIssue(): Promise<string> {
-  const issueId = newIssue();
+async function approveIssue(repo = fixtureRepo, head = HEAD): Promise<string> {
+  const issueId = newIssue(repo);
   startWorkflow(issueId);
   await complete(issueId, {
     kind: "clean_handoff",
     branch: "issue-1",
-    headSha: HEAD,
+    headSha: head,
     baseSha: "base1",
     prNumber: 42,
     prUrl: "https://gh/pr/42",
   });
-  await complete(issueId, { kind: "verdict", result: approve() });
+  await complete(issueId, { kind: "verdict", result: { ...approve(), headSha: head } });
   return issueId;
 }
 
@@ -1067,7 +1067,7 @@ test("this repo's own ci.yml and visual.yml are draft-gated", () => {
   }
 });
 
-test("NOT-1050: first gate reads failing CI added by a base already contained in the approved head", async (t) => {
+function baseCiFixture(t: import("node:test").TestContext, narrow = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-base-ci-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");
@@ -1087,10 +1087,16 @@ test("NOT-1050: first gate reads failing CI added by a base already contained in
   const b = git(source, "rev-parse", "HEAD");
   git(source, "checkout", "-b", "candidate");
   git(source, "commit", "--allow-empty", "-m", "H");
+  if (narrow) git(cwd, "remote", "set-branches", "origin", "candidate");
   git(cwd, "fetch", "origin", "candidate");
-  const head = git(cwd, "rev-parse", "FETCH_HEAD");
+  const head = git(cwd, "rev-parse", "refs/remotes/origin/candidate");
   git(cwd, "merge-base", "--is-ancestor", b, head);
 
+  return { root, cwd, git, a, b, head };
+}
+
+test("NOT-1050: first gate reads failing CI added by a base already contained in the approved head", async (t) => {
+  const { cwd, git, a, b, head } = baseCiFixture(t);
   const observations = [];
   for (const start of [a, b]) {
     assert.equal(git(cwd, "rev-parse", "origin/main"), start);
@@ -1128,5 +1134,32 @@ test("NOT-1050: green CI cannot cover a workflow added by a newer ancestor durin
   assert.deepEqual(seen, ["A", "B"]);
   assert.equal(log.filter((line) => line.startsWith("listRuns")).length, 2);
   assert.equal(mergeCalls.length, 0);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1050: narrow refspec cannot bypass failing base CI during finalize", async (t) => {
+  const { root, cwd, git, a, head } = baseCiFixture(t, true);
+  assert.equal(git(cwd, "rev-parse", "origin/main"), a);
+  // Exercise the production gate and merge adapter. Only the gh executable is fake.
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN"}' ;;
+  "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"failure","event":"pull_request","workflowName":"CI"}]' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  const issueId = await approveIssue(cwd, head);
+  const calls = fs.readFileSync(path.join(root, "calls"), "utf8").trim().split("\n");
+  assert.deepEqual({
+    reads: calls.filter(line => line.startsWith(`run list --commit ${head} `)).length,
+    status: getIssue(issueId)!.status,
+    merges: calls.filter(line => line.startsWith("pr merge ")).length,
+  }, { reads: 1, status: "needs_human", merges: 0 });
   assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
 });
