@@ -33,6 +33,12 @@ export interface OperatorRound {
   report: OperatorRoundReport | null;
   holdReason: string | null;
   filingAttempts: number;
+  /** NOT-1008: corrected-report re-asks spent on this round (0 or 1, persisted so a restart/replay never re-asks twice). */
+  reportReaskAttempts: number;
+  /** NOT-1008: payload-free validation error the single re-ask prompt carries. */
+  reportReaskError: string | null;
+  /** NOT-1008: latest extraction error, so a publish-only replay still classifies a schema-failed report. */
+  reportError: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -50,6 +56,9 @@ interface Row {
   report_json: string | null;
   hold_reason: string | null;
   filing_attempts: number;
+  report_reask_attempts: number;
+  report_reask_error: string | null;
+  report_error: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -85,6 +94,9 @@ function rowTo(row: Row): OperatorRound {
     report: parseReport(row.report_json),
     holdReason: row.hold_reason,
     filingAttempts: row.filing_attempts,
+    reportReaskAttempts: row.report_reask_attempts ?? 0,
+    reportReaskError: row.report_reask_error ?? null,
+    reportError: row.report_error ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -113,8 +125,9 @@ export function createOperatorRound(input: {
     .prepare(
       `INSERT OR IGNORE INTO operator_rounds (
          id, issue_id, workflow_instance_id, work_item_id, trigger, outcome, findings_json,
-         start_head_sha, validated_head_sha, report_json, hold_reason, filing_attempts, created_at, updated_at
-       ) VALUES (?, ?, ?, NULL, ?, 'running', ?, ?, NULL, NULL, NULL, 0, ?, ?)`
+         start_head_sha, validated_head_sha, report_json, hold_reason, filing_attempts,
+         report_reask_attempts, report_reask_error, report_error, created_at, updated_at
+       ) VALUES (?, ?, ?, NULL, ?, 'running', ?, ?, NULL, NULL, NULL, 0, 0, NULL, NULL, ?, ?)`
     )
     .run(
       id,
@@ -139,6 +152,9 @@ export function updateOperatorRound(
     report: OperatorRoundReport | null;
     holdReason: string | null;
     filingAttempts: number;
+    reportReaskAttempts: number;
+    reportReaskError: string | null;
+    reportError: string | null;
   }>
 ): OperatorRound | null {
   const sets: string[] = [];
@@ -168,6 +184,18 @@ export function updateOperatorRound(
     sets.push("filing_attempts = ?");
     params.push(patch.filingAttempts);
   }
+  if (typeof patch.reportReaskAttempts === "number") {
+    sets.push("report_reask_attempts = ?");
+    params.push(patch.reportReaskAttempts);
+  }
+  if ("reportReaskError" in patch) {
+    sets.push("report_reask_error = ?");
+    params.push(patch.reportReaskError ?? null);
+  }
+  if ("reportError" in patch) {
+    sets.push("report_error = ?");
+    params.push(patch.reportError ?? null);
+  }
   if (sets.length === 0) return getOperatorRoundForIssue(issueId);
   sets.push("updated_at = ?");
   params.push(new Date().toISOString());
@@ -175,6 +203,23 @@ export function updateOperatorRound(
     .prepare(`UPDATE operator_rounds SET ${sets.join(", ")} WHERE issue_id = ?`)
     .run(...params, issueId);
   return getOperatorRoundForIssue(issueId);
+}
+
+/**
+ * NOT-1008: atomically spends the round's one corrected-report re-ask. The
+ * `report_reask_attempts = 0` guard makes concurrent or replayed handoffs lose
+ * cleanly — only the winner (inside the caller's transaction, together with the
+ * enqueued re-ask item) ever proceeds. Returns false when the re-ask is spent.
+ */
+export function reserveOperatorReportReask(issueId: string, error: string): boolean {
+  const result = getDb()
+    .prepare(
+      `UPDATE operator_rounds
+       SET report_reask_attempts = report_reask_attempts + 1, report_reask_error = ?, updated_at = ?
+       WHERE issue_id = ? AND report_reask_attempts = 0`
+    )
+    .run(error, new Date().toISOString(), issueId);
+  return result.changes > 0;
 }
 
 /** Linked children of `parentIssueId`, keyed by the finding (or `replacement`) they cover. */

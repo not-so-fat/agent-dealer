@@ -1234,7 +1234,7 @@ test("NOT-961: a report that fixes a non-blocker, repeats a finding or invents o
           followUp: { title: "New idea", description: "Not raised by the review.", acceptanceCriteria: "- [ ] idea done" },
         },
       ],
-      /did not raise \(made-up\)/,
+      /did not raise \(1 unknown fingerprint\(s\)\)/,
     ],
   ] as const) {
     const h = installOperatorHarness();
@@ -1351,4 +1351,169 @@ test("NOT-961: pending CI past the wait ceiling holds the operator round once", 
   assert.equal(events.length, 1);
   assert.equal(JSON.parse(events[0]!.payloadJson!).reason, round.holdReason);
   assert.deepEqual(h.merges, []);
+});
+
+// --- NOT-1008: one corrected-report re-ask, through the coordinator -----------------
+// The pure fixtures in operator-round.test.ts classify the error; these drive the
+// real applyCompletion lifecycle: the first malformed handoff reserves the single
+// re-ask (persisted on the round), enqueues exactly one more operator item, opens
+// no human action, and the second report alone decides proceed vs hold.
+
+const missingDispositionReport = (headSha: string): OpReport => ({
+  ...mixedReport(headSha),
+  findings: [
+    { fingerprint: "regression", blocking: true, rationale: "Reproduced with the AC1 test; fixed." },
+    (mixedReport(headSha).findings as Array<Record<string, unknown>>)[1],
+  ],
+});
+
+const duplicateFingerprintReport = (headSha: string): OpReport => {
+  const findings = mixedReport(headSha).findings as Array<Record<string, unknown>>;
+  return { ...mixedReport(headSha), findings: [findings[0], findings[1], findings[1]] };
+};
+
+function operatorItemsOf(issueId: string) {
+  return listWorkItemsForIssue(issueId).filter((w) => JSON.parse(w.payloadJson ?? "{}").operatorRound);
+}
+
+test("NOT-1008: a first malformed report reserves one persisted re-ask with no human action, and a valid corrected report on the same head proceeds", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  const seenAtReask: Array<{
+    attempts: number;
+    validatedHeadSha: string | null;
+    humans: number;
+    operatorItems: number;
+    status: string;
+  }> = [];
+  registerDeveloper(h, (n) => {
+    if (n === 1) return opHandoff("head2", missingDispositionReport("head2"));
+    // The re-ask session starts only after the first handoff applied: the spend
+    // and the pinned head must already be persisted on the round record.
+    const round = getOperatorRoundForIssue(issueId)!;
+    seenAtReask.push({
+      attempts: round.reportReaskAttempts,
+      validatedHeadSha: round.validatedHeadSha,
+      humans: listHumanActionsForIssue(issueId).length,
+      operatorItems: operatorItemsOf(issueId).length,
+      status: getIssue(issueId)!.status,
+    });
+    assert.match(round.reportReaskError ?? "", /findings\[0\]\.disposition/);
+    assert.equal((round.reportReaskError ?? "").includes("Reproduced with the AC1 test"), false, "payload-free");
+    return opHandoff("head2", mixedReport("head2"));
+  });
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.deepEqual(seenAtReask, [
+    { attempts: 1, validatedHeadSha: "head2", humans: 0, operatorItems: 2, status: "repairing" },
+  ]);
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(h.merges, [{ expectedHeadSha: "head2" }], "merged once, on the pinned first head");
+  assert.deepEqual(h.intakeCalls, ["polish"]);
+  assert.equal(listHumanActionsForIssue(issueId).length, 0, "no human action for a corrected report");
+  assert.equal(h.devPayloads.filter((p) => p.operatorRound).length, 2, "exactly one re-ask session");
+  assert.equal(operatorItemsOf(issueId).length, 2);
+  const round = getOperatorRoundForIssue(issueId)!;
+  assert.equal(round.reportReaskAttempts, 1);
+  assert.equal(round.validatedHeadSha, "head2");
+  assert.equal(round.outcome, "merged");
+  const started = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.started");
+  assert.equal(started.length, 2, "initial dispatch plus the one re-ask");
+  const reaskEvent = JSON.parse(started[1]!.payloadJson!) as { reask?: boolean; validationError?: string };
+  assert.equal(reaskEvent.reask, true);
+  assert.match(reaskEvent.validationError ?? "", /findings\[0\]\.disposition/);
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.held").length,
+    0
+  );
+
+  // A replayed/duplicate completion and a restart pass change nothing.
+  const reaskItem = operatorItemsOf(issueId).at(-1)!;
+  const dup = await applyCompletion(reaskItem.id, "stale-token", opHandoff("head2", mixedReport("head2")));
+  assert.equal(dup.applied, false);
+  await recoverStrandedOperatorRounds();
+  assert.equal(h.merges.length, 1);
+  assert.equal(listHumanActionsForIssue(issueId).length, 0);
+  assert.equal(getOperatorRoundForIssue(issueId)!.reportReaskAttempts, 1);
+});
+
+test("NOT-1008: a still-invalid corrected report holds exactly once, saying the re-ask was already tried", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  const seenAtReask: Array<{ attempts: number; validatedHeadSha: string | null; humans: number }> = [];
+  registerDeveloper(h, (n) => {
+    if (n >= 2) {
+      const round = getOperatorRoundForIssue(issueId)!;
+      seenAtReask.push({
+        attempts: round.reportReaskAttempts,
+        validatedHeadSha: round.validatedHeadSha,
+        humans: listHumanActionsForIssue(issueId).length,
+      });
+      assert.match(round.reportReaskError ?? "", /classified more than once/);
+    }
+    return opHandoff("head2", duplicateFingerprintReport("head2"));
+  });
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.deepEqual(seenAtReask, [{ attempts: 1, validatedHeadSha: "head2", humans: 0 }], "one re-ask, no third session");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.deepEqual(h.merges, []);
+  assert.deepEqual(h.intakeCalls, []);
+  assert.equal(h.devPayloads.filter((p) => p.operatorRound).length, 2, "no second re-ask");
+  assert.equal(operatorItemsOf(issueId).length, 2);
+  const actions = listHumanActionsForIssue(issueId);
+  assert.equal(actions.length, 1, "holds once");
+  assert.match(actions[0]!.reason, /classified more than once/);
+  assert.match(actions[0]!.reason, /re-ask for a corrected operator-round report was already tried once/);
+  const round = getOperatorRoundForIssue(issueId)!;
+  assert.equal(round.reportReaskAttempts, 1, "replay never re-asks twice");
+  assert.equal(round.validatedHeadSha, "head2");
+  assert.equal(round.outcome, "needs_human");
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.held").length,
+    1
+  );
+
+  const reaskItem = operatorItemsOf(issueId).at(-1)!;
+  const dup = await applyCompletion(reaskItem.id, "stale-token", opHandoff("head2", duplicateFingerprintReport("head2")));
+  assert.equal(dup.applied, false);
+  await recoverStrandedOperatorRounds();
+  assert.equal(listHumanActionsForIssue(issueId).length, 1, "still exactly one hold after replay");
+  assert.equal(operatorItemsOf(issueId).length, 2);
+});
+
+test("NOT-1008: a corrected report on a changed head holds — the first handoff head stays pinned, never merged", async () => {
+  const h = installOperatorHarness();
+  const issueId = newOperatorIssue();
+  registerDeveloper(h, (n) => {
+    if (n === 1) return opHandoff("head2", duplicateFingerprintReport("head2"));
+    // The re-ask session made a new commit (or the branch advanced): it returns a
+    // different verified head with an otherwise-valid report naming that head.
+    const round = getOperatorRoundForIssue(issueId)!;
+    assert.equal(round.validatedHeadSha, "head2", "first handoff head is pinned before the re-ask runs");
+    assert.equal(round.reportReaskAttempts, 1);
+    return opHandoff("head3", mixedReport("head3"));
+  });
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.deepEqual(h.merges, [], "changes that were never part of the completed operator work must not merge");
+  assert.deepEqual(h.intakeCalls, [], "nothing filed off the changed head");
+  assert.equal(h.devPayloads.filter((p) => p.operatorRound).length, 2, "the changed head earns no further re-ask");
+  const actions = listHumanActionsForIssue(issueId);
+  assert.equal(actions.length, 1, "holds once");
+  assert.match(actions[0]!.reason, /different head/);
+  assert.match(actions[0]!.reason, /pinned/);
+  assert.match(actions[0]!.reason, /head2/);
+  const round = getOperatorRoundForIssue(issueId)!;
+  assert.equal(round.validatedHeadSha, "head2", "the pinned head is never overwritten by the second handoff");
+  assert.equal(round.reportReaskAttempts, 1);
+  assert.equal(round.outcome, "needs_human");
+  assert.equal(operatorItemsOf(issueId).length, 2);
 });

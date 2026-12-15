@@ -161,6 +161,7 @@ import { fetchResumeLiveHeadSha } from "./resume-live-head.js";
 import {
   createOperatorRound,
   getOperatorRoundForIssue,
+  reserveOperatorReportReask,
   updateOperatorRound,
 } from "../repository/operator-rounds.js";
 import {
@@ -1771,6 +1772,8 @@ function applyDeveloper(
  * the coordinator-verified head. Success parks the issue for follow-up filing (then the
  * guarded merge); anything else — red CI, missing/failed validation, an unresolved
  * blocker, a stale SHA, or a spec/secret exception — opens exactly one needs_human hold.
+ * NOT-1008: the three repairable report-shape failures (missing/invalid disposition,
+ * duplicate or unknown fingerprints) re-ask once instead of holding; see below.
  */
 function applyOperatorHandoff(
   issue: Issue,
@@ -1795,11 +1798,14 @@ function applyOperatorHandoff(
     },
   });
   // A publish-only retry carries no transcript — it reuses the report the session persisted.
+  // NOT-1008: a schema-failed report persists as null, so its extraction error rides
+  // along (`reportError`, persisted at extraction) or the replay would lose the
+  // repairable classification and hold without the one re-ask.
   const rawEnvelope =
     outcome.operatorReport ??
     (round?.report
       ? { report: round.report }
-      : { report: null, error: "the operator session ended without an operator-round report" });
+      : { report: null, error: round?.reportError ?? "the operator session ended without an operator-round report" });
   // Redacted before anything is emitted or persisted — the timeline event, the stored
   // round and the issue API only ever see the redacted report.
   const envelope = {
@@ -1819,10 +1825,19 @@ function applyOperatorHandoff(
       },
     });
   }
+  // NOT-1008: capture the pinned head BEFORE persisting this handoff. The first
+  // clean handoff pins its verified head; a later (re-ask) handoff must never
+  // overwrite it — the re-ask resubmits on that head with no new edits, so a
+  // changed verified head is rejected by evaluateOperatorHandoff below instead
+  // of silently re-pinning (and merging) whatever head the re-ask produced.
+  const pinnedHeadSha = round?.validatedHeadSha ?? null;
   if (round) {
     updateOperatorRound(issue.id, {
       report: envelope.report,
-      ...(verifiedHeadSha ? { validatedHeadSha: verifiedHeadSha } : {}),
+      // NOT-1008: keep the latest extraction error beside the (possibly null)
+      // report so a later publish-only replay classifies the same failure.
+      reportError: envelope.error ?? null,
+      ...(verifiedHeadSha && !pinnedHeadSha ? { validatedHeadSha: verifiedHeadSha } : {}),
       workItemId: item.id,
     });
   }
@@ -1862,7 +1877,60 @@ function applyOperatorHandoff(
     findings: round?.findings ?? [],
     verifiedHeadSha: outcome.headSha,
     startHeadSha: round?.startHeadSha ?? null,
+    reportReaskAttempts: round?.reportReaskAttempts ?? 0,
+    pinnedHeadSha,
   });
+  // NOT-1008: a repairable report error (missing/invalid disposition, duplicate or
+  // unknown fingerprints) re-asks the operator once on the same branch/head instead
+  // of holding a finished PR for a human. No runtime here resumes a finished
+  // developer session, so the re-ask is a fresh operator item; its prompt (built
+  // from the round record in developer-effect) carries the payload-free error and
+  // the carried fingerprints and asks only for a corrected report block. The
+  // spend is reserved atomically in this transaction, so a restart or replay can
+  // never re-ask twice — the loser falls through to the hold below.
+  if (decision.kind === "reask" && round) {
+    const errorText = redactSensitive(decision.error);
+    if (reserveOperatorReportReask(issue.id, errorText)) {
+      const next = enqueueWorkItem({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        kind: "developer",
+        round: item.round,
+        payload: {
+          [OPERATOR_ROUND_PAYLOAD_KEY]: true,
+          profileSnapshot: queuedProfileSnapshot(issue, "developer"),
+        },
+        idempotencyKey: `${instance.id}:developer:${item.round}:operator:reask:${item.id}`,
+      });
+      updateOperatorRound(issue.id, { workItemId: next.id, outcome: "running" });
+      transitionIssue(issue.id, getIssue(issue.id)!.status, {
+        currentOwner: "developer",
+        currentIntent: "Operator round: re-asking for a corrected report",
+      });
+      ev.emit("operator_round.started", {
+        payload: {
+          trigger: round.trigger,
+          headSha: outcome.headSha,
+          branch: outcome.branch,
+          workItemId: next.id,
+          findings: round.findings,
+          reask: true,
+          reportReaskAttempts: 1,
+          validationError: errorText,
+        },
+      });
+      return { ...base, nextWorkItemId: next.id, humanActionId: null, issueStatus: getIssue(issue.id)!.status };
+    }
+    const reason = `${decision.reason} A re-ask for a corrected operator-round report was already tried once.`;
+    const held = holdOperatorRoundTx({
+      issue: getIssue(issue.id)!,
+      workflowInstanceId: instance.id,
+      reason,
+      question: `${reason} Resume development, or close the issue?`,
+      stage: "handoff",
+    });
+    return { ...base, issueStatus: getIssue(issue.id)!.status, humanActionId: held.humanActionId };
+  }
   if (decision.kind === "hold" || !round) {
     const reason = decision.kind === "hold" ? decision.reason : "Operator round held: the round record is missing.";
     const held = holdOperatorRoundTx({

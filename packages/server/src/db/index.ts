@@ -612,6 +612,20 @@ export function migrate(): void {
     `);
   }
 
+  // NOT-1008: the operator round's one corrected-report re-ask (count + the
+  // payload-free error it carries) and the latest extraction error for
+  // publish-only replays of a schema-failed report.
+  const operatorRoundCols = db.prepare("PRAGMA table_info(operator_rounds)").all() as Array<{ name: string }>;
+  if (!operatorRoundCols.some((c) => c.name === "report_reask_attempts")) {
+    db.exec("ALTER TABLE operator_rounds ADD COLUMN report_reask_attempts INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!operatorRoundCols.some((c) => c.name === "report_reask_error")) {
+    db.exec("ALTER TABLE operator_rounds ADD COLUMN report_reask_error TEXT");
+  }
+  if (!operatorRoundCols.some((c) => c.name === "report_error")) {
+    db.exec("ALTER TABLE operator_rounds ADD COLUMN report_error TEXT");
+  }
+
   seedBuiltinAgents(db);
   seedIntakeSettings(db);
   migrateLegacyAgentDeckPort(db);
