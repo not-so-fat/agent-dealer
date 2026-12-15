@@ -753,6 +753,15 @@ function readyOptions(issue: Issue, workflowInstanceId: string, cwd: string, exp
 // live base target still matches the approved branch — a retarget landing
 // during the sync therefore fails the retry (the sync escalates) instead of
 // merging the approved head onto the new target.
+// NOT-1060 repair round 2: the gate verdict is not the last look. A retarget
+// landing after the retry gate's final view and before the pinned merge
+// would otherwise merge the approved head into the new, unapproved target
+// (`--match-head-commit` pins only the head SHA), so the retry re-reads the
+// live target immediately before calling `realMergePr` — the same last-look
+// check the normal finalize path runs in `mergeSiteStaleBase`. Missing or
+// changed identity, or an unreadable re-read, fails the retry without
+// merging (the sync escalates to needs_human); a confirmed head move is
+// reported as `headMoved` so the sync routes it to re-review.
 function checkedSyncRetry(issue: Issue, workflowInstanceId: string): MergePr {
   if (mergePrImpl !== realMergePr) return mergePrImpl;
   return async (opts) => {
@@ -762,6 +771,33 @@ function checkedSyncRetry(issue: Issue, workflowInstanceId: string): MergePr {
       return { ok: false, reason: ready.reason, headMoved: { currentHeadSha: ready.headSha } };
     }
     if (ready.kind !== "proceed") return { ok: false, reason: ready.reason };
+    const live = await readPrHead(opts.cwd, opts.number);
+    if (!live.ok) {
+      return {
+        ok: false,
+        reason:
+          `cannot re-read the PR base target immediately before the sync-retry merge: ${live.reason}. ` +
+          `The PR stays unmerged.`,
+      };
+    }
+    if (live.state.toUpperCase() !== "MERGED") {
+      if (live.baseRefName !== issue.baseBranch) {
+        return {
+          ok: false,
+          reason:
+            `PR base target ${live.baseRefName ?? "(baseRefName missing)"} does not match the ` +
+            `approved ${issue.baseBranch} immediately before merge, so this head was not approved against its ` +
+            `live target. The PR stays unmerged.`,
+        };
+      }
+      if (live.headRefOid !== opts.expectedHeadSha) {
+        return {
+          ok: false,
+          reason: `PR head moved from the approved ${opts.expectedHeadSha} to ${live.headRefOid} before the sync-retry merge.`,
+          headMoved: { currentHeadSha: live.headRefOid },
+        };
+      }
+    }
     return realMergePr(opts);
   };
 }

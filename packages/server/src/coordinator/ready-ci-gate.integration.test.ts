@@ -1277,3 +1277,86 @@ esac
     /PR base target release does not match the approved main immediately before merge/
   );
 });
+
+// NOT-1060 repair round 2: the sync-retry path must re-read the live base
+// target immediately before its pinned merge. The retry gate proceeds on the
+// approved target, but a retarget landing after that gate's final view (the
+// PATH `gh` stub below is the only view that sees it) must hold the retry —
+// `--match-head-commit` pins only the head SHA, so merging would land the
+// approved head on the new, unapproved target. Drives finalize through a
+// stale-base sync whose no-op merge retries via `checkedSyncRetry` with the
+// production merge adapter; only the gate verdicts and the `gh` executable
+// are faked.
+async function runSyncRetryScenario(t: import("node:test").TestContext, viewJson: (head: string) => string) {
+  const { root, cwd, git, b, head } = baseCiFixture(t);
+  const source = path.join(root, "source");
+  git(source, "branch", "issue-1", head);
+  git(cwd, "fetch", "origin", "issue-1");
+  git(cwd, "branch", "issue-1", head);
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '${viewJson(head)}' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  // The sync's merge/push shell-outs run real git against the fixture clone.
+  setConflictSyncGitExecForTests(async (args, opts) => {
+    const out = execFileSync("git", args, { cwd: opts.cwd, timeout: opts.timeoutMs, encoding: "utf8" });
+    return { stdout: out, stderr: "" };
+  });
+  let gateCalls = 0;
+  setReadyCiGateForTests(async () =>
+    ++gateCalls === 1
+      ? { kind: "base_stale" as const, reason: `latest main tip ${b} is not an ancestor of approved head ${head} (stale base)`, headSha: head, baseSha: b }
+      : { kind: "proceed" as const, headSha: head, waited: false, baseSha: b }
+  );
+  const issueId = await approveIssue(cwd, head);
+  const calls = fs.existsSync(path.join(root, "calls"))
+    ? fs.readFileSync(path.join(root, "calls"), "utf8").trim().split("\n").filter(Boolean)
+    : [];
+  return { issueId, gateCalls, merges: calls.filter((line) => line.startsWith("pr merge ")).length };
+}
+
+test("NOT-1060: retarget after the sync-retry gate verdict holds before the pinned merge with zero merges", async (t) => {
+  const { issueId, gateCalls, merges } = await runSyncRetryScenario(
+    t,
+    (head) => `{"headRefOid":"${head}","state":"OPEN","baseRefName":"release"}`
+  );
+
+  assert.equal(gateCalls, 2, "the stale-base sync retried through the ready gate, which proceeded");
+  assert.equal(merges, 0, "the retargeted retry merge is never issued");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(
+    getIssue(issueId)!.currentIntent ?? "",
+    /PR base target release does not match the approved main immediately before merge/
+  );
+});
+
+test("NOT-1060: sync-retry merge proceeds when the live target still matches the approved branch", async (t) => {
+  const { issueId, gateCalls, merges } = await runSyncRetryScenario(
+    t,
+    (head) => `{"headRefOid":"${head}","state":"OPEN","baseRefName":"main"}`
+  );
+
+  assert.equal(gateCalls, 2, "the stale-base sync retried through the ready gate, which proceeded");
+  assert.equal(merges, 1, "exactly one pinned retry merge");
+  assert.equal(getIssue(issueId)!.status, "done");
+});
+
+test("NOT-1060: missing base identity at the sync-retry re-read holds with zero merges", async (t) => {
+  const { issueId, gateCalls, merges } = await runSyncRetryScenario(
+    t,
+    (head) => `{"headRefOid":"${head}","state":"OPEN"}`
+  );
+
+  assert.equal(gateCalls, 2, "the stale-base sync retried through the ready gate, which proceeded");
+  assert.equal(merges, 0, "no merge without a verified live target");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /baseRefName missing/);
+});
