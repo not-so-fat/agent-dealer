@@ -426,7 +426,16 @@ function agentDeckReviewerSection(
 }
 
 export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
-  const opening = input.operatorRound
+  // NOT-1008 repair round 3: the corrected-report re-ask turn is report-only.
+  // Every work-directing section below (retry continuation, conflict repair,
+  // scope/operator-repair notes, guidance, visual-QA attempts, tag semantics,
+  // and the generic Required commit/conclusion block) is suppressed for it, so
+  // nothing in the full prompt instructs this session to edit, validate, or
+  // commit — only to resubmit the corrected operator-round block.
+  const isReportReask = Boolean(input.operatorRound?.reask);
+  const opening = isReportReask
+    ? `This is the one corrected-report re-ask turn of the issue's operator round. The operator's work already stands on this branch at the current PR head; this turn only resubmits a corrected operator-round report on that same head. Make no new edits in this turn.`
+    : input.operatorRound
     ? `This is the issue's one automatic operator round: the last allowed review ended without approval (${
         input.operatorRound.trigger === "bare_escalation" ? "the reviewer escalated without a product question" : "changes requested"
       }). You are on the same branch at the current PR head. No further review runs after this round.`
@@ -440,7 +449,7 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     ``,
   ];
 
-  if (input.retryReason) {
+  if (input.retryReason && !isReportReask) {
     parts.push(
       `## Previous attempt`,
       `- **Last failure:** ${input.retryReason}`,
@@ -457,11 +466,14 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   }
 
   // NOT-310: the conflict repair leads — it is this round's purpose, read before the task.
-  parts.push(...conflictRepairSection(input.conflictRepair));
-  // NOT-272: the scope decision leads — the developer reads it before the task itself.
-  parts.push(...scopeDecisionSection(input.scopeDecisionNote));
-  // NOT-314: operator repair feedback leads for the same reason.
-  parts.push(...operatorRepairSection(input.operatorRepairNote));
+  // NOT-1008 repair: none of these work directives render on a report-only re-ask.
+  if (!isReportReask) {
+    parts.push(...conflictRepairSection(input.conflictRepair));
+    // NOT-272: the scope decision leads — the developer reads it before the task itself.
+    parts.push(...scopeDecisionSection(input.scopeDecisionNote));
+    // NOT-314: operator repair feedback leads for the same reason.
+    parts.push(...operatorRepairSection(input.operatorRepairNote));
+  }
 
   parts.push(
     `## Task`,
@@ -473,11 +485,11 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     ``,
     // NOT-314: operator criteria render separately right after the criteria —
     // the worker must not attempt them, only ship the probe + doc.
-    ...operatorDeveloperSection(input.operatorCriteria),
+    ...(isReportReask ? [] : operatorDeveloperSection(input.operatorCriteria)),
     // NOT-316: tag semantics render only for Muse developers whose AC text
     // carries the tags — otherwise nothing, so untagged and non-Muse prompts
     // stay byte-for-byte.
-    ...(input.museDeveloper
+    ...(input.museDeveloper && !isReportReask
       ? tagSemanticsDeveloperSection(input.taskSnapshot.acceptanceCriteria)
       : []),
     ...executionContractSection(input.taskSnapshot.executionContract),
@@ -489,7 +501,7 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
 
   parts.push(...operatorRoundSection(input.operatorRound));
 
-  if (input.findings?.length) {
+  if (input.findings?.length && !isReportReask) {
     parts.push(`## Findings to address`);
     for (const f of input.findings) {
       const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
@@ -498,7 +510,7 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     parts.push(``);
   }
 
-  parts.push(...guidanceSection(input.guidance));
+  if (!isReportReask) parts.push(...guidanceSection(input.guidance));
   parts.push(...agentDeckSection(input.worktreePath, input.deckId));
   if (input.museDeveloper) parts.push(...museCronProhibitionSection());
   // NOT-316: sandbox limits rendered from MUSE_SANDBOX_CAPABILITIES — Muse
@@ -509,10 +521,23 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   // mid-session. NOT-381: non-Muse runtimes get the capable-runtime in-session
   // attempt instead of the old blanket no-browser assumption.
   const visualQaPolicy = input.museDeveloper ? "muse" : developerVisualQaPolicy(input.runtime);
-  if (visualQaPolicy === "muse") {
-    parts.push(...museVisualQaPromptSection(input.museVisualQa ?? checkMuseVisualQa()));
-  } else {
-    parts.push(...capableDeveloperVisualQaPromptSection());
+  if (!isReportReask) {
+    if (visualQaPolicy === "muse") {
+      parts.push(...museVisualQaPromptSection(input.museVisualQa ?? checkMuseVisualQa()));
+    } else {
+      parts.push(...capableDeveloperVisualQaPromptSection());
+    }
+  }
+
+  // NOT-1008 repair: a report-only re-ask ends with only the corrected
+  // operator-round block — none of the generic commit/conclusion requirements.
+  if (isReportReask) {
+    parts.push(
+      `## Required (report-only re-ask)`,
+      `Do not edit files, do not run tests or validation, and do not commit anything in this turn.`,
+      `Stay on this branch at the current head. End with only the corrected operator-round block described above.`
+    );
+    return parts.join("\n");
   }
 
   parts.push(
@@ -550,9 +575,11 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
     lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
   }
   // NOT-1008: the one re-ask turn. The work from the first turn already stands on
-  // this branch/head — this turn only resubmits a corrected report block. The
-  // classification rules below still describe how to fill that block; they do
-  // not authorize new edits here.
+  // this branch/head — this turn only resubmits a corrected report block.
+  // Repair round 3: the re-ask renders ONLY the report shape below. The work
+  // rules that follow for an ordinary operator turn (fix defects, validate,
+  // commit) are deliberately absent here, so nothing in this section can
+  // send the re-ask session back to editing.
   if (op.reask) {
     lines.push(
       ``,
@@ -562,9 +589,18 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
       ...(op.findings.length === 0
         ? [`- (the reviewer reported no findings)`]
         : op.findings.map((f) => `- \`${f.fingerprint}\``)),
-      `Make no new edits and no new commits in this re-ask: stay on the same branch at the current head and end with only a corrected operator-round block that fixes the validation error above. Report the current \`git rev-parse HEAD\` as \`finalSha\` and repeat the validation you already recorded.`,
+      `Make no new edits and no new commits in this re-ask: stay on the same branch at the current head and end with only a corrected operator-round block that fixes the validation error above.`,
+      ``,
+      `End with exactly one block fenced by four backticks whose info string is \`operator-round\`, containing only this JSON:`,
+      `\`\`\`\`operator-round`,
+      `{"findings":[{"fingerprint":"...","disposition":"fixed"|"follow_up"|"rejected","blocking":true|false,"rationale":"...","followUp":{"title":"...","description":"...","acceptanceCriteria":"- [ ] ..."}}],"validation":{"commands":[{"command":"...","result":"pass"|"fail","summary":"..."}],"passed":true|false},"finalSha":"<full sha>","exception":null}`,
+      `\`\`\`\``,
+      `The \`followUp\` field belongs only to \`follow_up\` findings: for \`fixed\` and \`rejected\` findings omit \`followUp\` entirely — never send \`"followUp": null\`. (Dealer accepts an explicit null on a fixed finding as omitted, but every \`follow_up\` finding must carry a \`followUp\` proposal object — a missing, null or malformed proposal on a \`follow_up\` finding holds the round.)`,
+      `For an exception use \`"exception":{"kind":"wrong_spec"|"contradictory_spec"|"unbuildable_spec"|"needs_production_data"|"needs_secrets","question":"...","replacement":{"title":"...","description":"...","acceptanceCriteria":"..."}}\`.`,
+      `Report the current \`git rev-parse HEAD\` as \`finalSha\` and repeat the validation results already recorded for this head.`,
       ``
     );
+    return lines;
   }
   lines.push(
     ``,

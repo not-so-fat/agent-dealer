@@ -1026,3 +1026,81 @@ test("NOT-1008: operator re-ask prompt carries the validation error and carried 
   assert.match(prompt, /Make no new edits and no new commits in this re-ask/);
   assert.match(prompt, /only a corrected operator-round block/);
 });
+
+// Repair round 3: the FULL built re-ask prompt must be report-only. The
+// re-ask sentence alone is not enough — the operator-round work rules and
+// the generic Required block previously told the fresh session to fix
+// defects, run validation, commit, and emit an implementation conclusion
+// plus a pr-description. Every work-directing input is supplied here so
+// the absence assertions cover the whole prompt, not one section.
+test("NOT-1008 repair: the full re-ask prompt carries no edit, validation-run, commit, conclusion or pr-description requirements", () => {
+  const error = "finding(s) classified more than once (1 duplicated fingerprint(s))";
+  const prompt = buildDeveloperPrompt({
+    taskSnapshot: { ...taskSnapshot, acceptanceCriteria: "Widget renders [agent]." },
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+    museDeveloper: true,
+    runtime: "claude_code",
+    retryReason: "Developer session failed or crashed.",
+    priorConclusion: "PRIOR-CONCLUSION-SENTINEL did the thing.",
+    guidance: ["GUIDANCE-SENTINEL fix the other thing."],
+    conflictRepair: { baseBranch: "main", branch: "issue-9", files: ["a.ts"] },
+    scopeDecisionNote: "SCOPE-SENTINEL proceed with the wide option.",
+    operatorRepairNote: "REPAIR-SENTINEL fix the probe path.",
+    operatorCriteria: [{ text: "Operator can sign in [operator]", commands: ["`npm run probe`"] }],
+    findings: [{ fingerprint: "f1", severity: "blocking", title: "Bug", rationale: "It breaks", file: "a.ts", line: 10, status: "open", firstRound: 1, lastRound: 1, issueId: "i" } as never],
+    operatorRound: {
+      trigger: "changes_requested",
+      findings: [
+        { fingerprint: "regression-a", severity: "blocking", title: "Regression A", rationale: "AC1 broke" },
+        { fingerprint: "regression-b", severity: "blocking", title: "Regression B", rationale: "AC2 broke" },
+      ],
+      reask: { error },
+    },
+  });
+
+  // Present: the payload-free error, the carried fingerprints, the shape.
+  assert.ok(prompt.includes(error), "prompt carries the payload-free validation error verbatim");
+  assert.match(prompt, /Carried fingerprints \(classify each exactly once, with a disposition\):/);
+  assert.match(prompt, /- `regression-a`/);
+  assert.match(prompt, /- `regression-b`/);
+  assert.match(prompt, /````operator-round/);
+  assert.match(prompt, /Do not edit files, do not run tests or validation, and do not commit anything in this turn\./);
+  assert.match(prompt, /End with only the corrected operator-round block/);
+
+  // Absent: every edit / validation-run / commit / conclusion requirement,
+  // from the operator rules and from the generic Required block alike.
+  for (const pattern of [
+    /Fix every blocking defect/,
+    /smallest change/,
+    /defect you can reproduce/,
+    /Validate locally/,
+    /run the targeted tests/,
+    /Run targeted tests/,
+    /run the repo-local tests/,
+    /Commit your fixes/,
+    /Commit your work there/,
+    /Commit any remaining changes/,
+    /final commit/i,
+    /incremental commits/i,
+    /implementation conclusion/i,
+    /pr-description/,
+    /After the pr-description block/,
+    /gh run rerun/,
+    /actionlint/,
+    /## Previous attempt/,
+    /## Merge conflict/,
+    /## Human decision/,
+    /## Operator verification feedback/,
+    /## Guidance from the team/,
+    /## Visual QA/,
+    /verify yourself/,
+    /PRIOR-CONCLUSION-SENTINEL/,
+    /GUIDANCE-SENTINEL/,
+    /SCOPE-SENTINEL/,
+    /REPAIR-SENTINEL/,
+  ]) {
+    assert.doesNotMatch(prompt, pattern, `re-ask prompt must not contain ${pattern}`);
+  }
+});
