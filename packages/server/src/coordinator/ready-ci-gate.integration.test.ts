@@ -1169,6 +1169,47 @@ test("NOT-1059: column-one comments inside the on: block do not hide pull_reques
     ),
     true
   );
+  // Repair 3: balanced brackets and well-shaped lines are not enough —
+  // flow-collection grammar and block indentation are real YAML validity.
+  // `[ready_for_review,, opened]` (empty flow entry) and a `steps:` key
+  // outdented to a column between its parent job's levels both passed the
+  // shape validator, joined the required list, and let a green run on the
+  // approved head authorize the merge. The whole document now also goes
+  // through the real `yaml` parser; every malformation scans unknown.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review,, opened]\njobs: {}\n"
+    ),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [, ready_for_review]\njobs: {}\n"
+    ),
+    false
+  );
+  // A trailing comma is valid flow grammar and stays ready.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review, ]\njobs: {}\n"
+    ),
+    true
+  );
+  // `steps:` at column 3 dedents to no ancestor level (0 / 2 / 4).
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n   steps:\n      - name: x\n        run: y\n"
+    ),
+    false
+  );
+  // A sequence-item key outdented between the dash column and the item's
+  // mapping column is likewise unparseable, never ready.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    steps:\n      - name: x\n       run: y\n"
+    ),
+    false
+  );
 });
 
 test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
@@ -1384,6 +1425,37 @@ test("NOT-1059: malformed workflow with ready trigger holds through finalize eve
     t,
     () =>
       "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Broken\n        run: [unterminated, flow\n",
+    "success"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
+});
+
+// Repair 3 regression: the malformation is in the trigger itself — an
+// empty flow entry in `types`. Brackets balance, so the shape validator
+// alone saw a ready workflow; the stub's green run for H then authorized
+// the merge. Unparseable must stay unknown: hold at needs_human with
+// ci_unavailable, no run read, no merge — even with green CI.
+test("NOT-1059: ready trigger with malformed flow types holds through finalize even with green CI", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize,, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n",
+    "success"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
+});
+
+// Repair 3 regression, indentation form: `steps:` outdented between its
+// parent job's levels (column 3 against 0 / 2 / 4) is rejected by a real
+// YAML parser but passed the shape validator. Same required hold even
+// though the ready trigger is intact and the stub's run for H is green.
+test("NOT-1059: outdented steps under a ready trigger holds through finalize even with green CI", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n   steps:\n      - name: Verify\n        run: echo hi\n",
     "success"
   );
   assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");

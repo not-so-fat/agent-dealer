@@ -86,6 +86,7 @@
 // now-non-draft PR as already verified.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { parseAllDocuments } from "yaml";
 import { fetchRemoteBase } from "../adapters/git-worktree.js";
 import { appendWorkflowEvent, listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 
@@ -291,14 +292,24 @@ function findMappingColon(text: string): number {
  * `ready_for_review` — a workflow whose `on:` block looked valid but whose
  * `jobs:` held an unterminated flow sequence was still unparseable, yet it
  * joined the required list and a green run on the approved head could
- * authorize the merge. No YAML dependency is available, so validate the
- * document shape directly: balanced flow collections and quotes (outside
- * comments and block scalars), no tab indentation, no stray document
- * markers, and every structural line a mapping entry, a sequence entry, or
- * a plain-scalar continuation of the previous line. Anything else is
- * unparseable here and scans as "unknown" (fail closed), never ready.
- * Valid-but-exotic YAML this subset rejects also fails closed (a hold for
- * a human) rather than merging unverified.
+ * authorize the merge. Validate the document shape directly: balanced
+ * flow collections and quotes (outside comments and block scalars), no
+ * tab indentation, no stray document markers, and every structural line
+ * a mapping entry, a sequence entry, or a plain-scalar continuation of
+ * the previous line. Anything else is unparseable here and scans as
+ * "unknown" (fail closed), never ready. Valid-but-exotic YAML this
+ * subset rejects also fails closed (a hold for a human) rather than
+ * merging unverified.
+ *
+ * NOT-1059 (repair 3): shape checks alone missed real YAML grammar —
+ * flow-collection entry syntax (`[ready_for_review,, opened]`) and
+ * block-mapping indentation (a `steps:` outdented between its parent
+ * job's levels) both looked balanced/well-shaped, joined the required
+ * list, and let a green run authorize the merge. `hasYamlParseError`
+ * below runs the real `yaml` parser over the whole document as well;
+ * the structural subset stays as an additional fail-closed layer (it
+ * also rejects workflow shapes YAML allows but the text scan cannot
+ * cover, e.g. a bare scalar where a mapping key belongs).
  */
 function hasUnparseableYaml(content: string): boolean {
   const flowStack: string[] = [];
@@ -407,6 +418,28 @@ function hasUnparseableYaml(content: string): boolean {
   return inSingle || inDouble || flowStack.length > 0;
 }
 
+/**
+ * NOT-1059 (repair 3): whole-document parse with the real YAML parser.
+ * Catches what balance/shape checks cannot: flow-collection grammar
+ * (empty entries like `[a,, b]` or `[, a]`), block-mapping indentation
+ * that dedents to no ancestor level, duplicate keys, unresolved
+ * aliases (via `toJS` composition), and multi-document files (a
+ * workflow is exactly one document). Any parse/compose failure scans
+ * as "unknown" (fail closed), never ready.
+ */
+function hasYamlParseError(content: string): boolean {
+  try {
+    const docs = parseAllDocuments(content);
+    if (docs.length !== 1) return true;
+    const doc = docs[0];
+    if (!doc || doc.errors.length > 0) return true;
+    doc.toJS();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 type ReadyTriggerScan = "ready" | "not-ready" | "unknown";
 
 /**
@@ -430,7 +463,7 @@ type ReadyTriggerScan = "ready" | "not-ready" | "unknown";
  * returns below are safe only because validation already passed.
  */
 function scanReadyTrigger(content: string): ReadyTriggerScan {
-  if (hasUnparseableYaml(content)) return "unknown";
+  if (hasUnparseableYaml(content) || hasYamlParseError(content)) return "unknown";
   const lines = content.split("\n");
   const onIdx = lines.findIndex((l) => /^\s*["']?on["']?\s*:/.test(l));
   if (onIdx < 0) return "unknown";
