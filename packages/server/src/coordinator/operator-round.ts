@@ -192,8 +192,10 @@ function scanOperatorFences(lines: string[]): { fences: OperatorFence[]; inFence
 /**
  * Maximal top-level `{…}` spans; nested objects stay inside their parent
  * span. A delimiter stack tracks `{`/`[` openers across the whole scan,
- * string-aware everywhere, so only an object whose `{` starts with an empty
- * stack can become a span, and only its matching `}` ends one. A closer that
+ * string-aware only while inside a tracked delimiter (a prose quote at
+ * depth 0 never opens a JSON string, so it cannot hide the next object's
+ * `{`), so only an object whose `{` starts with an empty stack can become a
+ * span, and only its matching `}` ends one. A closer that
  * does not match the outstanding opener is ignored and never pops the stack:
  * a mismatched `}`/`]` (e.g. `[}` or `{]` in a malformed fence) therefore
  * cannot return the scan to top-level and expose the balanced object after
@@ -219,7 +221,7 @@ function topLevelObjectSpans(text: string): string[] {
       else if (ch === '"') inString = false;
       continue;
     }
-    if (ch === '"') {
+    if (ch === '"' && stack.length > 0) {
       inString = true;
     } else if (ch === "{" || ch === "[") {
       if (stack.length === 0 && ch === "{") spanStart = i;

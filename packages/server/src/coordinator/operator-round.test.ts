@@ -1095,3 +1095,23 @@ test("NOT-1080 repair: a mismatched closer cannot expose a nested report as top-
     }
   }
 });
+
+// NOT-1080 repair round 4: an unmatched prose quote before a valid top-level
+// report must not hide it. String mode begins only inside a tracked JSON
+// delimiter, so a `"` at depth 0 (prose punctuation) cannot suppress the
+// report's opening `{`; the valid object is still recovered (NOT-1004/1008).
+test("NOT-1080 repair: an unmatched prose quote before a valid top-level report does not hide it", () => {
+  const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(canonical.report !== null, true, canonical.error);
+  const valid = JSON.stringify(fixedReport(FIXED_OMITTED));
+  const forms: Array<[string, string]> = [
+    ["operator-round fence", `prose\n${FENCE}operator-round\nIntro "note\n${valid}\n${FENCE}\n`],
+    ["bare prose", `Intro "note\n${valid}`],
+  ];
+  for (const [label, wrapped] of forms) {
+    const extracted = extractOperatorReport(wrapped);
+    assert.equal(extracted.report !== null, true, `${label}: ${extracted.error}`);
+    assert.deepEqual(extracted.report, canonical.report, label);
+    assert.equal(evaluate(extracted.report).kind, "proceed", `${label}: a recovered valid report needs no re-ask`);
+  }
+});
