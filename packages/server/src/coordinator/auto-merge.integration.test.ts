@@ -36,6 +36,31 @@ const {
 /** Real local checkout so resolveAutoMergeCwd accepts the default legacy repo. */
 let fixtureRepo = "";
 
+/**
+ * NOT-1050 (repair round 2): a real commit in fixtureRepo descending from
+ * `parent` (default: the main tip), created by plumbing so no checkout is
+ * disturbed. Production-adapter stub tests approve these heads, because the
+ * merge-site ancestry re-check resolves the approved head with real git —
+ * a fake SHA is now (correctly) unknown ancestry and fails closed.
+ */
+function realFixtureHead(label: string, parent?: string): string {
+  const p =
+    parent ??
+    execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
+  const tree = execFileSync("git", ["rev-parse", `${p}^{tree}`], {
+    cwd: fixtureRepo,
+    encoding: "utf8",
+  }).trim();
+  return execFileSync("git", ["commit-tree", tree, "-p", p, "-m", label], {
+    cwd: fixtureRepo,
+    encoding: "utf8",
+  }).trim();
+}
+
+/** NOT-747: real fixture heads — A is approved, B is its child (a later push). */
+let SHA_A = "";
+let SHA_B = "";
+
 function initFixtureRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not102-repo-"));
   execFileSync("git", ["init", "-b", "main"], { cwd: dir });
@@ -50,6 +75,8 @@ function initFixtureRepo(): string {
 before(() => {
   migrate();
   fixtureRepo = initFixtureRepo();
+  SHA_A = realFixtureHead("NOT-747 approved head A");
+  SHA_B = realFixtureHead("NOT-747 moved head B", SHA_A);
 });
 beforeEach(() => {
   getDb().exec(`
@@ -1964,8 +1991,10 @@ function installStubGh(headSha: string): StubGh {
   };
 }
 
-const SHA_A = "abc123"; // cleanHandoff.headSha — the head the reviewer approves
-const SHA_B = "bbb222";
+// SHA_A / SHA_B are real fixtureRepo commits assigned in before() — the head
+// the reviewer approves and a later push on top of it. Stub tests hand off
+// { ...cleanHandoff, headSha: SHA_A } so the production merge-site ancestry
+// re-check can resolve the approved head with real git.
 
 function eventsOfType(issueId: string, type: string) {
   return listWorkflowEventsForIssue(issueId).filter((e) => e.type === type);
@@ -1985,7 +2014,7 @@ test("NOT-747: approved unchanged head merges through the production adapter wit
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
     assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_A}`]);
@@ -2008,7 +2037,7 @@ test("NOT-747: head moved before finalization — no merge, no success, one re-r
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     // A push lands after the review approved A but before finalize runs.
     gh.setHead(SHA_B);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
@@ -2043,7 +2072,7 @@ test("NOT-747: head moved during the merge call — the atomic guard refuses B a
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     // The original reproduction: the gate's head read sees A, B lands before `gh pr merge`.
     // NOT-1050: the gate's post-wait head re-read now catches B before the merge
     // call is ever made (zero merges); the atomic guard itself is covered by the
@@ -2067,7 +2096,7 @@ test("NOT-747: head moved at the instant of the merge call — guard refuses, on
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     gh.moveOnMerge(SHA_B);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
     assert.equal(gh.state(), "OPEN");
@@ -2084,7 +2113,7 @@ test("NOT-747: crash-recovered park whose PR moved re-reviews once, even across 
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await parkForAutoMerge(issueId); // approval for A recorded with the park
     gh.setHead(SHA_B); // moved while Dealer was down
 
@@ -2108,7 +2137,7 @@ test("NOT-747: a park with no recorded approval fails closed — gh is never ask
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await parkForAutoMerge(issueId, { approve: false });
 
     const result = await finalizeAutoMerge(issueId);
@@ -2146,7 +2175,7 @@ test("NOT-747: finalize with an unreadable PR head fails closed — no merge, no
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     fs.writeFileSync(path.join(gh.dir, "head"), ""); // `gh pr view` returns no head SHA
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
@@ -2169,7 +2198,7 @@ test("NOT-747: retry_merge after a moved head re-uses only the recorded approval
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     for (const item of listWorkItemsForIssue(issueId)) {
       if (item.status === "pending") getDb().prepare("DELETE FROM work_items WHERE id = ?").run(item.id);
     }
@@ -2219,7 +2248,7 @@ test("NOT-747: already-merged reconciliation stays idempotent through the produc
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await parkForAutoMerge(issueId);
     // Crash after GitHub merged A but before the done-transition.
     gh.setState("MERGED");
@@ -2248,7 +2277,7 @@ test("NOT-747: a PR merged between the gate's head read and the merge call recon
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     gh.mergeAfterView(); // someone merges A right after the gate reads the head
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
     assert.equal(getIssue(issueId)!.status, "done");
@@ -3185,7 +3214,7 @@ function handoff1050(headSha: string) {
 test("one CI per PR: pending B never merges on green A, then exactly one pinned merge of B after B passes", async () => {
   const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
   const A = "aaaa1111aaaa1111";
-  const B = "bbbb2222bbbb2222";
+  const B = realFixtureHead("NOT-1050 pending B");
   const gh = installStubGh(B);
   try {
     const runsByHead: Record<string, Run1050[][]> = {
@@ -3227,7 +3256,7 @@ test("one CI per PR: pending B never merges on green A, then exactly one pinned 
 });
 
 test("one CI per PR: green run completed before finalize on already-ready B merges with no promotion; skipped draft run never qualifies", async () => {
-  const B = "bbbb3333bbbb3333";
+  const B = realFixtureHead("NOT-1050 pre-entry green B");
   const gh = installStubGh(B);
   try {
     const gate = makeGate1050({
@@ -3340,8 +3369,8 @@ test("one CI per PR: stale draft A syncs before promotion with no wait on A; can
   // ready-head wait. A base push replaces the tracked head X with Y and
   // cancels X's run; the outcome is head_moved (one re-review pinned to Y),
   // never ci_failed, with no stale merge and no spurious repair.
-  const X = "1111aaaa1111aaaa";
-  const Y = "2222bbbb2222bbbb";
+  const X = realFixtureHead("NOT-1050 cancelled X");
+  const Y = realFixtureHead("NOT-1050 replacement Y", X);
   const gh2 = installStubGh(X);
   try {
     const gate2 = makeGate1050({
@@ -3474,7 +3503,7 @@ test("one CI per PR: draft H1 to changes requested to draft H2 to approval to re
   const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
   const H1 = "1111aaaa1111aaaa";
   const H2 = "2222bbbb2222bbbb";
-  const H3 = "3333cccc3333cccc";
+  const H3 = realFixtureHead("NOT-1050 repair H3");
   const gh = installStubGh(H1);
   try {
     const runsByHead: Record<string, Run1050[][]> = {

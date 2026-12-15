@@ -734,10 +734,12 @@ async function handleReadyOutcome(
  * this merge, and a base landing in that window must not slip through).
  * Production-adapter only: test fakes of the merge bypass the ready gate by
  * design, so there is no gate verdict for this re-check to compound. An
- * already-merged PR skips the check (the adapter reconciles it). When the
- * approved head's commit object is absent from this clone the ancestry half
- * is skipped — the gate's own seam already enforced it in production, and
- * an object that was verifiable then cannot vanish before this merge.
+ * already-merged PR skips the check (the adapter reconciles it). Unknown
+ * ancestry fails closed: an approved head whose commit object cannot be
+ * resolved in this clone cannot be proven to contain the freshly fetched
+ * base, so the merge is held instead of authorized. (The gate's own
+ * ancestry read already required the object locally, so reaching the merge
+ * with it unreadable means the clone changed under the finalize.)
  * Returns null when the merge may proceed.
  */
 async function mergeSiteStaleBase(
@@ -786,7 +788,16 @@ async function mergeSiteStaleBase(
       timeout: GH_MERGE_TIMEOUT_MS,
     });
   } catch {
-    return null;
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Auto-merge held: cannot verify that the latest ${issue.baseBranch} tip ${short(fresh.sha)} ` +
+          `is an ancestor of approved head ${short(approvalHeadSha)} immediately before merge ` +
+          `because the approved head commit is unreadable in this clone. The PR stays unmerged.`
+      ),
+    };
   }
   let ancestorExit: number | null;
   try {
