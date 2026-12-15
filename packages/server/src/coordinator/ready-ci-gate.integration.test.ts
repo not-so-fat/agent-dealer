@@ -1350,6 +1350,8 @@ esac
 // against a base whose single workflow is ci.yml rewritten by `mutateCi`.
 // B (the base tip) is contained in H; the stub offers one completed
 // pull_request CI run for H with the given conclusion (failing by default).
+// The PR view reports the approved target (main) so NOT-1060's live-target
+// identity check passes and the gate reaches workflow discovery.
 async function finalizeAgainstBaseCi(
   t: import("node:test").TestContext,
   mutateCi?: (content: string) => string,
@@ -1359,7 +1361,7 @@ async function finalizeAgainstBaseCi(
   fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
 echo "$*" >> "$(dirname "$0")/calls"
 case "$1 $2" in
-  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN"}' ;;
+  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN","baseRefName":"main"}' ;;
   "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"${conclusion}","event":"pull_request","workflowName":"CI"}]' ;;
   "pr merge") exit 0 ;;
   *) exit 1 ;;
