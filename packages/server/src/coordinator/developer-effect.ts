@@ -21,7 +21,6 @@ import type { EffectContext } from "./effect-registry.js";
 import type { DeveloperOutcome } from "./routing.js";
 import {
   CONFLICTING_FILES_MAX,
-  conflictRepairSpent,
   pendingDeferredBaseSync,
   runMergeConflictSync,
 } from "./merge-conflict-sync.js";
@@ -638,11 +637,15 @@ async function checksConflictOutcome(
  * gets): a clean merge pushes the base and the outcome becomes a normal CI
  * wait on the new head (no CI attempt, no review round spent); a textual
  * conflict becomes the one conflict-repair round via `checks_conflicting`.
- * Null — today's `checks_failed` stands — when nothing is pending, the
- * branch already contains the deferred base, the episode's repair round is
- * spent, this is the operator round (its red CI holds, never repairs), or
- * the sync refuses/escalates. The caller must already have removed any
- * checkout holding the branch.
+ * The sync runs as a deferred base sync, so earlier episode activity (a spent
+ * repair round, an earlier push-only sync) does not block the merge attempt:
+ * a clean merge still spends neither counter. The bound applies only to an
+ * actual conflict — repair round spent → the sync escalates and this returns
+ * null (no second repair round); otherwise `repair_needed` queues the one
+ * round. Null — today's `checks_failed` stands — when nothing is pending,
+ * the branch already contains the deferred base, this is the operator round
+ * (its red CI holds, never repairs), or the sync refuses/escalates. The
+ * caller must already have removed any checkout holding the branch.
  */
 async function deferredBaseSyncOutcome(
   ctx: EffectContext,
@@ -652,7 +655,6 @@ async function deferredBaseSyncOutcome(
   if (isOperatorRoundPayload(ctx.workItem.payloadJson)) return null;
   const pending = pendingDeferredBaseSync(ctx.issue.id, ctx.instance.id);
   if (!pending) return null;
-  if (conflictRepairSpent(ctx.issue.id, ctx.instance.id).spent) return null;
   const containsBase = await isAncestor(opts.repoPath, pending.baseSha, opts.headSha).catch(() => false);
   if (containsBase) return null;
   const waitStartedAt = checksWaitStartedAtFromPayload(ctx.workItem.payloadJson) ?? opts.pollStartedAt;
@@ -671,6 +673,7 @@ async function deferredBaseSyncOutcome(
         `merging the deferred base advance before any CI repair attempt.`,
       entry: "base_advanced",
       expectedHeadSha: opts.headSha,
+      deferredBaseSync: true,
     });
   } catch (err) {
     console.error("[coordinator] deferred base sync", opts.branch, err);

@@ -463,3 +463,136 @@ test("NOT-356: base_advanced conflict returns the files; the repair round supers
     setConflictSyncGitExecForTests(null);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-976: a base advance deferred because a worker session was running gets a
+// fresh head-pinned merge attempt after the session ends, even when earlier
+// episode activity spent both guards. A clean merge spends neither counter;
+// an actual conflict keeps the existing bound.
+
+function emitPushOnlySynced(issueId: string, instanceId: string): void {
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "auto_merge.conflict_sync",
+    actorType: "system",
+    stage: "developing",
+    round: 1,
+    payload: { outcome: "synced", entry: "checks_wait", branch: "issue-1", baseBranch: "main" },
+  });
+}
+
+test("NOT-976: a deferred clean sync merges despite a spent repair round and a spent push-only sync", async () => {
+  const { origin, local, baseMovedSha } = initChecksWaitRepos(false);
+  const { issueId, instanceId } = developingIssueIn(local);
+  emitRepairQueued(issueId, instanceId, ["shared.txt"]);
+  emitPushOnlySynced(issueId, instanceId);
+  assert.equal(conflictRepairSpent(issueId, instanceId).spent, true);
+  assert.equal(checksWaitSyncSpent(issueId, instanceId), true);
+  const headSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+  const calls = recordGit();
+  const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+  try {
+    const base = {
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: BASE_ADVANCED_REASON,
+      entry: "base_advanced" as const,
+      expectedHeadSha: headSha,
+    };
+    // Without the deferred flag the historical guards still block blind.
+    const blocked = await runMergeConflictSync(base);
+    assert.equal(blocked.outcome, "escalate");
+    assert.equal(calls.length, 0, "no git runs while the guards block");
+
+    // The deferred attempt stays head-pinned: a moved tip is not synced.
+    const moved = await runMergeConflictSync({ ...base, expectedHeadSha: "0".repeat(40), deferredBaseSync: true });
+    assert.equal(moved.outcome, "skipped");
+    assert.equal(calls.filter((a) => a[0] === "push").length, 0);
+
+    const synced = await runMergeConflictSync({ ...base, deferredBaseSync: true });
+    assert.equal(synced.outcome, "synced");
+    assert.equal(contains(origin, baseMovedSha, "issue-1"), true, "origin's branch now contains the deferred base");
+    assert.deepEqual(
+      calls.filter((a) => a[0] === "push"),
+      [["push", "-u", "origin", "HEAD:refs/heads/issue-1"]]
+    );
+    assertSafeGit(calls);
+    assert.equal(getIssue(issueId)!.currentRound, 1, "no review round spent");
+    const repairQueued = listWorkflowEventsForIssue(issueId).filter(
+      (e) => e.type === "auto_merge.conflict_repair_queued"
+    );
+    assert.equal(repairQueued.length, 1, "only the seeded repair round exists — none queued by the sync");
+  } finally {
+    setConflictSyncGitExecForTests(null);
+  }
+});
+
+test("NOT-976: a deferred sync that actually conflicts keeps the bound — repair round spent escalates, otherwise one repair round", async () => {
+  // Repair round already spent this episode: escalate with the actual files.
+  {
+    const { origin, local, baseMovedSha } = initChecksWaitRepos(true);
+    const { issueId, instanceId } = developingIssueIn(local);
+    emitRepairQueued(issueId, instanceId, ["shared.txt"]);
+    const headSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync({
+        issueId,
+        instanceId,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: BASE_ADVANCED_REASON,
+        entry: "base_advanced",
+        expectedHeadSha: headSha,
+        deferredBaseSync: true,
+      });
+      assert.equal(result.outcome, "escalate", "no second repair round once the episode's round is spent");
+      if (result.outcome === "escalate") {
+        assert.match(result.reason, /still conflicts/);
+        assert.match(result.reason, /shared\.txt/);
+        assert.deepEqual(result.evidence.conflictingFiles, ["shared.txt"]);
+      }
+      assert.equal(calls.filter((a) => a[0] === "push").length, 0, "a conflicted merge is never pushed");
+      assert.equal(contains(origin, baseMovedSha, "issue-1"), false, "the merge was aborted");
+      assert.equal(getIssue(issueId)!.currentRound, 1, "no review round spent");
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+  // Only the push-only sync is spent: the actual conflict earns the one repair round.
+  {
+    const { local } = initChecksWaitRepos(true);
+    const { issueId, instanceId } = developingIssueIn(local);
+    emitPushOnlySynced(issueId, instanceId);
+    assert.equal(conflictRepairSpent(issueId, instanceId).spent, false);
+    const headSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: local, encoding: "utf8" }).trim();
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync({
+        issueId,
+        instanceId,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: BASE_ADVANCED_REASON,
+        entry: "base_advanced",
+        expectedHeadSha: headSha,
+        deferredBaseSync: true,
+      });
+      assert.deepEqual(result, { outcome: "repair_needed", files: ["shared.txt"] });
+      assert.equal(calls.filter((a) => a[0] === "push").length, 0);
+      assertSafeGit(calls);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+});

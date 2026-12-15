@@ -1201,6 +1201,121 @@ test("NOT-976: a base advance deferred for an active session syncs before any CI
   });
 });
 
+test("NOT-976: a deferred clean sync still spends neither counter when earlier episode activity spent the repair round and the push-only sync", async () => {
+  await withShortDeferralBackoff(async () => {
+    const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+    const issueId = await makeIssue();
+    const branch = issueBranchName(issueId);
+    const oldMainSha = git(remote, "rev-parse", "main");
+    let clone = "";
+    let advancedMainSha = "";
+    let spawns = 0;
+    let polls = 0;
+    const advancingSpawn: SpawnFn = async (input) => {
+      spawns++;
+      const result = await commitingSpawn(input);
+      clone = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not976b-clone-"));
+      git(clone, "clone", "-q", remote, ".");
+      git(clone, "config", "user.email", "test@example.com");
+      git(clone, "config", "user.name", "Test");
+      fs.mkdirSync(path.join(clone, "tests"), { recursive: true });
+      fs.writeFileSync(path.join(clone, "tests", "test_team_rename.py"), "def test_renamed():\n    pass\n");
+      git(clone, "add", ".");
+      git(clone, "commit", "-q", "-m", "sibling: add rename tests");
+      git(clone, "push", "-q", "origin", "main");
+      advancedMainSha = git(clone, "rev-parse", "HEAD");
+      const instanceId = getActiveWorkflowInstance(issueId)!.id;
+      // Earlier in this episode a push-only sync already pushed the base and
+      // the one conflict-repair round already ran — both historical guards spent.
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: instanceId,
+        workerSessionId: null,
+        type: "auto_merge.conflict_repair_queued",
+        actorType: "system",
+        stage: "repairing",
+        round: 1,
+        payload: { baseBranch: "main", branch, files: ["feature.txt"], round: 1, workItemId: "seeded" },
+      });
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: instanceId,
+        workerSessionId: null,
+        type: "auto_merge.conflict_sync",
+        actorType: "system",
+        stage: "developing",
+        round: 1,
+        payload: { outcome: "synced", entry: "checks_wait", branch, baseBranch: "main" },
+      });
+      // Then main advances again while this session runs: deferred.
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: instanceId,
+        workerSessionId: null,
+        type: "base.advanced",
+        actorType: "system",
+        stage: "developing",
+        round: 1,
+        payload: {
+          action: "active_worker",
+          reason: "a worker session is running",
+          baseSha: advancedMainSha,
+          baseBranch: "main",
+          mergedPrNumber: 68,
+        },
+      });
+      return result;
+    };
+    const github = fakeGithub({ checks: () => (++polls === 1 ? "failure" : "success") });
+    registerEffectHandler("developer", (ctx) =>
+      runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: advancingSpawn, github })
+    );
+    startWorkflow(issueId);
+    await pump(1);
+
+    // The deferred merge is textually clean, so it must sync and spend
+    // neither a CI repair attempt nor a review round — the spent guards
+    // must not turn it into a repair.
+    let issue = getIssue(issueId)!;
+    assert.equal(issue.status, "developing", "no CI repair round was queued");
+    assert.equal(issue.ciAttempts, 0, "the clean deferred sync spends no CI repair attempt");
+    assert.equal(issue.currentRound, 1, "the clean deferred sync spends no review round");
+    const syncedTip = git(remote, "rev-parse", branch);
+    execFileSync("git", ["merge-base", "--is-ancestor", advancedMainSha, syncedTip], { cwd: remote });
+    const events = listWorkflowEventsForIssue(issueId);
+    const syncs = events
+      .filter((e) => e.type === "auto_merge.conflict_sync")
+      .map((e) => JSON.parse(e.payloadJson ?? "{}"));
+    assert.deepEqual(
+      syncs.map((s) => [s.entry, s.outcome]),
+      [
+        ["checks_wait", "synced"],
+        ["base_advanced", "synced"],
+      ],
+      "the deferred sync merged instead of short-circuiting to repair_needed"
+    );
+    assert.equal(
+      events.filter((e) => e.type === "auto_merge.conflict_repair_queued").length,
+      1,
+      "only the seeded repair round exists — the deferred sync queued none"
+    );
+
+    git(clone, "push", "-qf", "origin", `${oldMainSha}:main`);
+    fs.rmSync(clone, { recursive: true, force: true });
+
+    for (let i = 0; i < 30 && getIssue(issueId)!.status !== "reviewing"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await pump(1);
+    }
+
+    issue = getIssue(issueId)!;
+    assert.equal(issue.status, "reviewing", "CI on the synced head hands off cleanly");
+    assert.equal(spawns, 1, "no CI repair session ever spawned");
+    assert.equal(issue.ciAttempts, 0);
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
+  });
+});
+
 test("NOT-354: CONFLICTING with an unresolvable conflict queues exactly one conflict-repair round; still conflicting after it escalates once with the files", async () => {
   const issueId = await makeIssue();
   const prompts: string[] = [];
