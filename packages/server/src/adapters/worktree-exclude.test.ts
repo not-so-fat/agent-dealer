@@ -40,7 +40,9 @@ function writeMarker(worktree: string, relativeDir: string, pid: number): void {
 test("NOT-975: sandbox mountpoint markers are invisible to status and git add -A at any depth", () => {
   const worktree = initWorktree();
 
-  // Worktree preparation (developer-effect) adds the exclude before the session spawns.
+  // Helper-level check of the pattern semantics. That developer-worktree preparation
+  // (runDeveloperEffect) adds this exclude before spawn is covered end-to-end by the
+  // NOT-975 spawn-spy test in coordinator/developer-effect.test.ts.
   ensureWorktreeExcluded(worktree, SANDBOX_MOUNTPOINT_EXCLUDE_LINE);
 
   writeMarker(worktree, ".agents", 123);

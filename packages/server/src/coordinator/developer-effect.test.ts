@@ -3627,3 +3627,62 @@ test("NOT-961: an operator session's raw report never reaches the conclusion art
   assert.doesNotMatch(stored.report_json!, /ghp_/);
   fs.rmSync(logDir, { recursive: true, force: true });
 });
+
+test("NOT-975: developer-worktree preparation excludes sandbox mountpoint markers before spawn", async () => {
+  const { SANDBOX_MOUNTPOINT_EXCLUDE_LINE } = await import("../adapters/worktree-exclude.js");
+  const issueId = await makeIssue();
+  const branch = issueBranchName(issueId);
+
+  // The exclude lives in the shared repo info/exclude, so an earlier test's preparation
+  // could have left the line behind. Strip it first: only this run's preparation —
+  // before the spawn below — may put it back. That makes the test fail if the
+  // runDeveloperEffect wiring is deleted or moved after the spawn.
+  const excludeOut = git(repo, "rev-parse", "--git-path", "info/exclude");
+  const excludePath = path.resolve(repo, excludeOut);
+  let existingExclude = "";
+  try {
+    existingExclude = fs.readFileSync(excludePath, "utf8");
+  } catch {
+    existingExclude = "";
+  }
+  const kept = existingExclude
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "" && line.trim() !== SANDBOX_MOUNTPOINT_EXCLUDE_LINE);
+  fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+  fs.writeFileSync(excludePath, kept.length > 0 ? `${kept.join("\n")}\n` : "", { mode: 0o644 });
+
+  const observed: { excludeLines?: string[]; status?: string; staged?: string; statusAfterCommit?: string } = {};
+  const spawn: SpawnFn = async (input) => {
+    const spawnExcludeOut = git(input.cwd, "rev-parse", "--git-path", "info/exclude");
+    observed.excludeLines = fs
+      .readFileSync(path.resolve(input.cwd, spawnExcludeOut), "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+    fs.mkdirSync(path.join(input.cwd, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(input.cwd, ".agents", ".tbh-sandbox-mountpoint.123"), "");
+    fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
+    observed.status = git(input.cwd, "status", "--porcelain");
+    git(input.cwd, "add", "-A");
+    observed.staged = git(input.cwd, "diff", "--cached", "--name-only");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    observed.statusAfterCommit = git(input.cwd, "status", "--porcelain");
+    return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.ok(
+    observed.excludeLines?.includes(SANDBOX_MOUNTPOINT_EXCLUDE_LINE),
+    "preparation adds the sandbox-mountpoint exclude before the session spawns"
+  );
+  assert.match(observed.status ?? "", /\?\? feature\.txt/);
+  assert.doesNotMatch(observed.status ?? "", /tbh-sandbox-mountpoint/, "marker is invisible to git status during the session");
+  assert.equal(observed.staged, "feature.txt", "git add -A stages the real file only, never the marker");
+  assert.equal(observed.statusAfterCommit, "", "worktree still reads clean with the marker present after commit");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+  const tree = git(remote, "ls-tree", "-r", "--name-only", branch);
+  assert.match(tree, /feature\.txt/);
+  assert.doesNotMatch(tree, /tbh-sandbox-mountpoint/, "the pushed branch never carries the marker");
+});
