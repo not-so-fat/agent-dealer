@@ -1,7 +1,7 @@
 // NOT-991: regression fixtures for the fixed-finding `"followUp": null` rejection.
 // A four-backtick report whose fixed findings carry followUp: null (and exception:
 // null) must evaluate exactly as the omitted-field report — proceed, no follow-ups
-// filed — while null/malformed follow_up proposals, missing validation and a
+// filed — while missing/null/malformed follow_up proposals, missing validation and a
 // mismatched SHA still hold, with diagnostics naming the field and no payload echo.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -151,7 +151,7 @@ test("NOT-991: missing validation and a mismatched SHA still hold after a fixed-
   if (heldStale.kind === "hold") assert.match(heldStale.reason, /is not the published head/);
 });
 
-test("NOT-991: an omitted follow_up proposal keeps the pre-existing proceed-and-synthesize behavior", () => {
+test("NOT-991: a missing proposal on a follow_up finding holds, naming findings[].followUp", () => {
   const extracted = extractOperatorReport(
     transcript(
       fixedReport([
@@ -160,12 +160,23 @@ test("NOT-991: an omitted follow_up proposal keeps the pre-existing proceed-and-
       ])
     )
   );
-  assert.equal(extracted.report !== null, true, extracted.error);
-  const decision = evaluate(extracted.report);
-  assert.equal(decision.kind, "proceed");
-  if (decision.kind === "proceed") {
-    assert.equal(decision.followUps.length, 1);
-    assert.equal(decision.followUps[0]?.fingerprint, "regression-a");
+  assert.equal(extracted.report, null);
+  assert.match(extracted.error ?? "", /findings\[0\]\.followUp: expected object, received undefined/);
+
+  // Even a report that bypassed the schema (constructed programmatically) holds.
+  const decision = evaluate({
+    findings: [
+      { fingerprint: "regression-a", disposition: "follow_up", blocking: false, rationale: "polish, later" },
+      FIXED_OMITTED[1],
+    ],
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  });
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.match(decision.reason, /no followUp proposal/);
+    assert.match(decision.reason, /regression-a/);
   }
 });
 

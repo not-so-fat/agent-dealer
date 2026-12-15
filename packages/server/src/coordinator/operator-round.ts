@@ -196,16 +196,26 @@ export function evaluateOperatorHandoff(input: {
   if (missing.length > 0) {
     return hold(`${missing.length} finding(s) have no disposition (${missing.map((f) => f.fingerprint).join(", ")})`);
   }
-  // NOT-991: an explicit null proposal on a follow_up finding is malformed, not
-  // absent — it holds here even for a report that bypassed the schema (the schema
-  // already rejects it at extraction). An omitted proposal stays tolerated: filing
-  // synthesizes one from the carried finding, as before.
+  // NOT-991: a follow_up finding is filed from its proposal, so a missing or null
+  // proposal holds here even for a report that bypassed the schema (the schema
+  // already rejects both at extraction: missing at `followUp` as undefined, null
+  // as a non-object). Fixed findings need no proposal — null there is normalized.
   const nullProposal = report.findings.filter(
     (f) => f.disposition === "follow_up" && (f.followUp as unknown) === null
   );
   if (nullProposal.length > 0) {
     return hold(
       `follow_up finding(s) carry followUp: null instead of a proposal object (${nullProposal
+        .map((f) => f.fingerprint)
+        .join(", ")})`
+    );
+  }
+  const missingProposal = report.findings.filter(
+    (f) => f.disposition === "follow_up" && f.followUp === undefined
+  );
+  if (missingProposal.length > 0) {
+    return hold(
+      `follow_up finding(s) have no followUp proposal object (${missingProposal
         .map((f) => f.fingerprint)
         .join(", ")})`
     );
@@ -417,11 +427,14 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
   let failure: string | null = null;
   for (const f of decision.followUps) {
     if (getOperatorFollowUp(issueId, f.fingerprint)) continue; // persisted earlier — reuse
-    const proposal = f.followUp ?? {
-      title: `Follow-up: ${f.finding?.title ?? f.fingerprint}`,
-      description: "",
-      acceptanceCriteria: `- [ ] ${f.finding?.title ?? f.fingerprint} is resolved as described in the evidence.`,
-    };
+    // evaluateOperatorHandoff holds a follow_up finding with no proposal, so a
+    // proceed decision always carries one. Guard anyway: never synthesize a
+    // proposal the operator did not write — fail closed through the filing hold.
+    const proposal = f.followUp;
+    if (!proposal) {
+      failure = `could not file the follow-up for ${f.fingerprint}: missing followUp proposal`;
+      break;
+    }
     try {
       // The key is durable before any child exists; a replay after a crash between
       // creating the child and linking it below lands on that same child.

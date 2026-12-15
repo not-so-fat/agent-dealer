@@ -559,7 +559,7 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
     // NOT-991: the example shape above carries `followUp` on every finding, and
     // sessions copied it as `"followUp": null` for fixed findings — rejected by the
     // schema. Say plainly that the field is omitted, not nulled, off follow_up.
-    `The \`followUp\` field belongs only to \`follow_up\` findings: for \`fixed\` and \`rejected\` findings omit \`followUp\` entirely — never send \`"followUp": null\`. (Dealer accepts an explicit null on a fixed finding as omitted, but a null or malformed proposal on a \`follow_up\` finding holds the round.)`,
+    `The \`followUp\` field belongs only to \`follow_up\` findings: for \`fixed\` and \`rejected\` findings omit \`followUp\` entirely — never send \`"followUp": null\`. (Dealer accepts an explicit null on a fixed finding as omitted, but every \`follow_up\` finding must carry a \`followUp\` proposal object — a missing, null or malformed proposal on a \`follow_up\` finding holds the round.)`,
     ``
   );
   return lines;

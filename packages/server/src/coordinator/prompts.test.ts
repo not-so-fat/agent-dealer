@@ -990,5 +990,6 @@ test("NOT-991: operator round prompt says to omit followUp on fixed and rejected
   });
   assert.match(prompt, /The `followUp` field belongs only to `follow_up` findings/);
   assert.match(prompt, /omit `followUp` entirely — never send `"followUp": null`/);
-  assert.match(prompt, /null or malformed proposal on a `follow_up` finding holds the round/);
+  assert.match(prompt, /every `follow_up` finding must carry a `followUp` proposal object/);
+  assert.match(prompt, /missing, null or malformed proposal on a `follow_up` finding holds the round/);
 });

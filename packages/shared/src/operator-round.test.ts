@@ -1,6 +1,6 @@
 // NOT-991: an operator session that emits `"followUp": null` on a fixed finding
 // (copying the prompt's example shape) must parse exactly as if the field were
-// omitted — while a null or malformed proposal on a follow_up finding still fails.
+// omitted — while a missing, null or malformed proposal on a follow_up finding fails.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OperatorRoundReport } from "./operator-round.js";
@@ -55,11 +55,13 @@ test("NOT-991: a valid proposal on a follow_up finding parses unchanged", () => 
   assert.deepEqual(parsed.findings[0]?.followUp, proposal);
 });
 
-test("NOT-991: an omitted proposal on a follow_up finding stays tolerated (filing synthesizes one)", () => {
+test("NOT-991: a missing proposal on a follow_up finding fails at findings[0].followUp", () => {
   const parsed = OperatorRoundReport.safeParse(
     report([{ fingerprint: "a", disposition: "follow_up", blocking: false, rationale: "later" }])
   );
-  assert.equal(parsed.success, true);
+  assert.equal(parsed.success, false);
+  if (parsed.success) return;
+  assert.deepEqual(parsed.error.issues[0]?.path, ["findings", 0, "followUp"]);
 });
 
 test("NOT-991: normalization is scoped to fixed findings — rejected with followUp null still fails", () => {
