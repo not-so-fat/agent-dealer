@@ -1023,3 +1023,122 @@ test("secret-looking 40+ char tokens are still redacted", () => {
     assert.equal(out.includes(token.replace(/=+$/, "")), false, token);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1081: before-fix reproductions (`expected_fail`) and sandbox-unavailable
+// commands must not false-hold the round as `local validation failed`.
+
+test("NOT-1081: an expected_fail reproduction paired with a passing run of the same command at the final head proceeds", () => {
+  const cmd = "python -m pytest tests/test_qm_prune.py -k InstructionPrune";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: cmd, result: "expected_fail", summary: "failed before the fix, as reproduced" },
+            { command: cmd, result: "pass", summary: "passes after the fix" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "proceed");
+  if (decision.kind === "proceed") assert.deepEqual(decision.followUps, []);
+});
+
+test("NOT-1081: an expected_fail with no passing pair holds, naming the command", () => {
+  const cmd = "python /tmp/probe_boundary.py";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [{ command: cmd, result: "expected_fail", summary: "reproduced before the fix" }],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.match(decision.reason, /expected-fail reproduction\(s\) have no passing run/);
+    assert.ok(decision.reason.includes(cmd), "hold names the unpaired command");
+    assert.equal(decision.unavailable, undefined);
+    assert.match(decision.question, /Resume development, or close the issue\?/);
+  }
+});
+
+test("NOT-1081: an unavailable command holds for operator_verification naming the command and the head SHA", () => {
+  const cmd = "npm run probe:postgres -- --pg-url disposable-instance";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: "npm test -- operator", result: "pass", summary: "ok" },
+            { command: cmd, result: "unavailable", summary: "no Postgres or psycopg in the sandbox" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.deepEqual(decision.unavailable, {
+      commands: [{ command: cmd, summary: "no Postgres or psycopg in the sandbox" }],
+      headSha: HEAD,
+    });
+    assert.ok(decision.question.includes(cmd), "question names the unavailable command");
+    assert.ok(decision.question.includes(HEAD), "question names the head SHA");
+    assert.match(decision.question, /paste the output/i);
+    assert.match(decision.question, /waive/i);
+    assert.doesNotMatch(decision.question, /Resume development, or close the issue\?/);
+  }
+});
+
+test("NOT-1081: a real fail still holds as local validation failed, even alongside a paired expected_fail", () => {
+  const cmd = "python -m pytest tests/test_qm_prune.py";
+  const decision = evaluate({
+    findings: FIXED_OMITTED,
+    validation: {
+      commands: [
+        { command: cmd, result: "expected_fail", summary: "before fix" },
+        { command: cmd, result: "pass", summary: "after fix" },
+        { command: "npm test", result: "fail", summary: "1 failing" },
+      ],
+      passed: false,
+    },
+    finalSha: HEAD,
+    exception: null,
+  });
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.match(decision.reason, /^Operator round held: local validation failed \(npm test\)\.$/);
+    assert.equal(decision.unavailable, undefined);
+  }
+});
+
+test("NOT-1081: an unavailable command without a summary fails the contract at validation.commands[].summary", () => {
+  for (const command of [
+    { command: "npm run probe:postgres", result: "unavailable" },
+    { command: "npm run probe:postgres", result: "unavailable", summary: "   " },
+  ]) {
+    const extracted = extractOperatorReport(
+      transcript(fixedReport(FIXED_OMITTED, { validation: { commands: [command], passed: true } }))
+    );
+    assert.equal(extracted.report, null);
+    assert.match(
+      extracted.error ?? "",
+      /validation\.commands\[0\]\.summary: unavailable commands require a summary/
+    );
+    // A contract failure is the repairable shape error — it spends the one re-ask.
+    assert.equal(evaluate(null, { reportError: extracted.error }).kind, "reask");
+  }
+});

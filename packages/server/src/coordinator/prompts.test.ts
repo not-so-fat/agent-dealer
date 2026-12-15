@@ -1104,3 +1104,47 @@ test("NOT-1008 repair: the full re-ask prompt carries no edit, validation-run, c
     assert.doesNotMatch(prompt, pattern, `re-ask prompt must not contain ${pattern}`);
   }
 });
+
+// NOT-1081: the operator-round prompt (ordinary and re-ask shapes) carries all
+// four validation results and says to record only final-head commands, to use
+// `expected_fail` for before-fix reproductions and `unavailable` for commands
+// the sandbox cannot run — never either as `fail`.
+test("NOT-1081: operator prompt carries expected_fail and unavailable results with final-head-only recording", () => {
+  const base = {
+    taskSnapshot,
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+    operatorRound: {
+      trigger: "changes_requested" as const,
+      findings: [
+        { fingerprint: "regression-a", severity: "blocking" as const, title: "Regression A", rationale: "AC1 broke" },
+      ],
+    },
+  };
+  const ordinary = buildDeveloperPrompt(base);
+  assert.ok(
+    ordinary.includes('"result":"pass"|"fail"|"expected_fail"|"unavailable"'),
+    "ordinary shape lists all four results"
+  );
+  assert.match(ordinary, /record only commands run at the final head/);
+  assert.match(ordinary, /`"expected_fail"` only for a before-fix reproduction/);
+  assert.match(ordinary, /pair it with a `pass` entry for the exact same command/);
+  assert.match(ordinary, /`"unavailable"` \(with a `summary` saying why\)/);
+  assert.match(ordinary, /sandbox cannot run/);
+  assert.match(
+    ordinary,
+    /Never record a before-fix reproduction or a sandbox-unavailable command as `fail`/
+  );
+
+  const reask = buildDeveloperPrompt({
+    ...base,
+    operatorRound: { ...base.operatorRound, reask: { error: "some validation error" } },
+  });
+  assert.ok(
+    reask.includes('"result":"pass"|"fail"|"expected_fail"|"unavailable"'),
+    "re-ask shape lists all four results"
+  );
+  assert.match(reask, /Record only commands run at the final head/);
+  assert.match(reask, /never record either as `"fail"`/);
+});
