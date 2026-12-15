@@ -8,6 +8,19 @@
 import type { OperatorRoundReport } from "@agent-dealer/shared";
 
 /**
+ * A reviewer finding fingerprint is a kebab-case slug of words ("missing-exact-head-
+ * connector-visual-evidence"). Long slugs are not secret-looking tokens: redacting them
+ * turned every carried fingerprint of 40+ chars into "[REDACTED]", so operator-round
+ * reports could never match the carried findings (2026-12-15: NOT-1056, NOT-1062 held as
+ * duplicated/unknown fingerprints). A slug here is 3+ lowercase segments, each a word
+ * with at most two digits — random/hex/base64 tokens do not have that shape.
+ */
+function isWordSlug(m: string): boolean {
+  const parts = m.split("-");
+  return parts.length >= 3 && parts.every((p) => /^[a-z]{0,20}[0-9]{0,2}[a-z]{0,20}$/.test(p) && p.length > 0 && p.length <= 24);
+}
+
+/**
  * Never surface secret-looking values in a question, reason or follow-up. The prompt
  * forbids including them; this is defense in depth for the persisted/visible text.
  */
@@ -18,7 +31,7 @@ export function redactSensitive(text: string): string {
       /\b((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|database_url)\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi,
       "$1[REDACTED]"
     )
-    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}\b/g, (m) => (/^[0-9a-f]{40}$/i.test(m) ? m : "[REDACTED]"))
+    .replace(/\b[A-Za-z0-9+/_-]{40,}={0,2}\b/g, (m) => (/^[0-9a-f]{40}$/i.test(m) || isWordSlug(m) ? m : "[REDACTED]"))
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s@/]+@/gi, (m) => m.replace(/:[^:@/]+@$/, ":[REDACTED]@"));
 }
 
