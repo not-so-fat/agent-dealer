@@ -1821,8 +1821,9 @@ test("NOT-356: idle siblings parked on a needs_human gate or a stranded auto-mer
 // models GitHub's `--match-head-commit` guard. The stub keeps the PR's head and
 // state in files; `pr merge` refuses when the supplied expected head is not the
 // current head, exactly like the remote's atomic precondition. Finalize runs the
-// real ready-CI gate first (the stub PR is not a draft, so the gate reads the
-// head and proceeds). `move-after-view` / `move-on-merge` simulate a push landing
+// real ready-CI gate first (NOT-1050: injected over a file-backed fake — the
+// stub PR is not a draft, its required CI run reads green, and its base tip
+// reads contained). `move-after-view` / `move-on-merge` simulate a push landing
 // between the gate's head read and the merge (the original race: approved A,
 // moved to B before `gh pr merge`). No network: everything runs against
 // PATH-shimmed `gh`.
@@ -1892,6 +1893,55 @@ function installStubGh(headSha: string): StubGh {
   process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
   // Route finalize through the production adapter, not a test fake.
   setMergePrForTests(null);
+  // NOT-1050: the production ready gate now waits for exact-head green CI and
+  // latest-base ancestry even on this already-ready stub PR (the fixture has
+  // no origin and fake SHAs, so the real git reads cannot answer). Inject the
+  // production gate with a fake whose viewPr mirrors the stub files above
+  // (including move/merge-after-view landing right after the read answers),
+  // whose required CI run is already green, and whose base tip is contained.
+  // The merge itself still goes through realMergePr against the PATH stub.
+  const stubGateGh = {
+    async viewPr() {
+      const headSha = fs.readFileSync(path.join(dir, "head"), "utf8");
+      if (!headSha) throw new Error("gh pr view returned no headRefOid");
+      const state = fs.readFileSync(path.join(dir, "state"), "utf8");
+      const result = { isDraft: false, headSha, state };
+      if (fs.existsSync(path.join(dir, "move-after-view"))) {
+        fs.renameSync(path.join(dir, "move-after-view"), path.join(dir, "head"));
+      }
+      if (fs.existsSync(path.join(dir, "merge-after-view"))) {
+        fs.rmSync(path.join(dir, "merge-after-view"));
+        fs.writeFileSync(path.join(dir, "state"), "MERGED");
+      }
+      return result;
+    },
+    async markReady() {},
+    async listRunsForHead() {
+      return [{ id: 99, status: "completed", conclusion: "success", event: "pull_request", name: "CI" }];
+    },
+    async listJobsForRun() {
+      return [];
+    },
+    async readyWorkflows() {
+      return [{ name: "CI", pathFiltered: false }];
+    },
+    async latestBaseTip() {
+      return "base-tip";
+    },
+    async isAncestor() {
+      return true;
+    },
+  };
+  setReadyCiGateForTests((o) =>
+    promoteAndAwaitReadyCi967({
+      ...o,
+      timeoutMs: 60_000,
+      intervalMs: 1_000,
+      gh: stubGateGh,
+      sleep: async () => {},
+      now: () => Date.now(),
+    })
+  );
   const calls = () =>
     fs
       .readFileSync(path.join(dir, "log"), "utf8")
@@ -1909,6 +1959,7 @@ function installStubGh(headSha: string): StubGh {
     state: () => fs.readFileSync(path.join(dir, "state"), "utf8"),
     restore: () => {
       process.env.PATH = savedPath;
+      setReadyCiGateForTests(null);
     },
   };
 }
@@ -1994,10 +2045,13 @@ test("NOT-747: head moved during the merge call — the atomic guard refuses B a
     startWorkflow(issueId);
     await complete(issueId, cleanHandoff);
     // The original reproduction: the gate's head read sees A, B lands before `gh pr merge`.
+    // NOT-1050: the gate's post-wait head re-read now catches B before the merge
+    // call is ever made (zero merges); the atomic guard itself is covered by the
+    // move-on-merge test below.
     gh.moveAfterView(SHA_B);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
-    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_A}`]);
+    assert.deepEqual(gh.mergeCalls(), []);
     assert.equal(gh.state(), "OPEN", "B must not merge on A's approval");
     assert.equal(getIssue(issueId)!.status, "reviewing");
     assert.equal(eventsOfType(issueId, "issue.completed").length, 0);

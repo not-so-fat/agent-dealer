@@ -96,6 +96,8 @@ function fakeGh(opts: {
   preRuns?: ReadyCiRun[];
   runsAfterReady?: ReadyCiRun[][];
   listThrows?: string;
+  /** NOT-1050: when set, the fake answers ancestry reads (tip null = unknown tip, ancestor null = unknown ancestry). */
+  ancestry?: { tip?: string | null; ancestor?: boolean | null };
   /** Throw once this many post-ready reads have succeeded (unreadable API after promotion). */
   listThrowsAfterReady?: number;
   /** Required (non-path-filtered) ready workflows by name; defaults to CI only. */
@@ -148,6 +150,18 @@ function fakeGh(opts: {
         { name: "Visual", pathFiltered: true },
       ];
     },
+    ...(opts.ancestry
+      ? {
+          async latestBaseTip() {
+            log.push("latestBaseTip");
+            return opts.ancestry!.tip === undefined ? "base-tip" : opts.ancestry!.tip;
+          },
+          async isAncestor({ ancestor, descendant }: { ancestor: string; descendant: string }) {
+            log.push(`isAncestor ${ancestor} in ${descendant}`);
+            return opts.ancestry!.ancestor === undefined ? true : opts.ancestry!.ancestor;
+          },
+        }
+      : {}),
   };
 }
 
@@ -892,6 +906,93 @@ test("unknown workflow triggers fail closed: promote, then hand off without merg
   const issueId = await approveIssue();
   assert.equal(mergeCalls.length, 0);
   assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+});
+
+// NOT-1050: a stale draft is synced (or held) BEFORE promotion — the gate
+// never marks it ready and never starts a wait on the stale head.
+test("NOT-1050: stale base ancestry blocks promotion and any wait on the stale head", async () => {
+  const gh = fakeGh({
+    preRuns: [skippedDraftRun],
+    runsAfterReady: [[skippedDraftRun, freshGreen]],
+    ancestry: { tip: "base-tip-2", ancestor: false },
+  });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "stale head is never promoted");
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0, "no CI wait starts on the stale head");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  // The shared sync refuses here (the fixture branch was never pushed to a
+  // real origin), so the hold says so instead of promoting.
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /could not sync/);
+  assert.ok(log.some((l) => l.startsWith("isAncestor base-tip-2 in abc123")));
+});
+
+test("NOT-1050: unknown base ancestry fails closed before promotion", async () => {
+  const gh = fakeGh({ preRuns: [skippedDraftRun], ancestry: { tip: "base-tip", ancestor: null } });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "unknown ancestry never promotes");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /Cannot verify that the latest main tip is an ancestor/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+});
+
+// NOT-1050: concurrency cancellation during the wait — a base push replaces
+// the tracked head and cancels its run. The gate re-reads the head before
+// classifying and routes one re-review pinned to the new head: no merge, no
+// ci_failed escalation, and no repair work item.
+test("NOT-1050: a cancelled run on a replaced head routes to re-review as head_moved, never ci_failed", async () => {
+  const cancelled: ReadyCiRun = { id: 2, status: "completed", conclusion: "cancelled", event: "pull_request", name: "CI" };
+  useGate(
+    fakeGh({
+      head: [HEAD, "def456"],
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [
+        [skippedDraftRun, freshRunning],
+        [skippedDraftRun, cancelled],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0, "the cancelled stale head never merges");
+  assertReReviewPinnedTo(issueId, "def456");
+  assert.equal(openEscalation(issueId), undefined, "no ci_failed escalation for a superseded head");
+  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+  assert.ok(pending.every((i) => i.kind === "reviewer"), "no spurious repair round queued");
+  assertNoRerunDispatchOrPush();
+});
+
+test("NOT-1050: a cancelled run on the same head keeps same-head red handling as ci_failed", async () => {
+  const cancelled: ReadyCiRun = { id: 2, status: "completed", conclusion: "cancelled", event: "pull_request", name: "CI" };
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, cancelled]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /Ready-head CI failed for abc123: CI #2 \(cancelled\)/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1050 criterion 2 at gate level: an already-ready head whose push run
+// completed green before finalize entered merges with no promotion and no
+// second run; a skipped pre-promotion draft run still cannot qualify.
+test("NOT-1050: already-ready green-before-entry run merges without promotion; skipped draft run cannot qualify", async () => {
+  const gh = fakeGh({ draft: false, runsAfterReady: [[freshGreen]] });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "already-ready PR is never promoted");
+  assert.equal(listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT).length, 0, "no snapshot is taken for a non-promotion");
+  assertNoRerunDispatchOrPush();
 });
 
 test("workflowRunsOnReadyForReview reads the on: block only", () => {
