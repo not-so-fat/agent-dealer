@@ -107,9 +107,13 @@ function fakeGh(opts: {
   requiredNames?: string[];
   /** Per `listJobsForRun` call (the last entry repeats); defaults to no jobs. */
   jobsAfterReady?: ReadyCiJob[][];
+  /** NOT-1060: live PR base target per `viewPr` call (the last entry repeats); null = missing identity. Defaults to "main". */
+  baseRefName?: string | null | string[];
 }): ReadyCiGh & { state: { draft: boolean } } {
   const state = { draft: opts.draft ?? true };
   const heads = Array.isArray(opts.head) ? [...opts.head] : [opts.head ?? HEAD];
+  const bases =
+    opts.baseRefName === undefined ? ["main"] : Array.isArray(opts.baseRefName) ? [...opts.baseRefName] : [opts.baseRefName];
   let afterIdx = 0;
   let jobsIdx = 0;
   return {
@@ -117,7 +121,8 @@ function fakeGh(opts: {
     async viewPr() {
       log.push("viewPr");
       const head = heads.length > 1 ? heads.shift()! : heads[0]!;
-      return { isDraft: state.draft, headSha: head, state: "OPEN" };
+      const baseRefName = bases.length > 1 ? bases.shift()! : bases[0]!;
+      return { isDraft: state.draft, headSha: head, state: "OPEN", baseRefName };
     },
     async markReady() {
       log.push("markReady");
@@ -251,7 +256,7 @@ const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure"
 const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
 const visualRunning: ReadyCiRun = { id: 3, status: "in_progress", conclusion: null, event: "pull_request", name: "Visual" };
 
-function newIssue(repo = fixtureRepo): string {
+function newIssue(repo = fixtureRepo, baseBranch = "main"): string {
   return createIssue({
     title: "Ready CI",
     description: "d",
@@ -259,7 +264,7 @@ function newIssue(repo = fixtureRepo): string {
     repo,
     developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
     reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
-    baseBranch: "main",
+    baseBranch,
     maxReviewRounds: 3,
     maxInfraAttempts: 3,
     source: "manual",
@@ -284,8 +289,8 @@ const approve = () =>
     risks: [],
   });
 
-async function approveIssue(repo = fixtureRepo, head = HEAD): Promise<string> {
-  const issueId = newIssue(repo);
+async function approveIssue(repo = fixtureRepo, head = HEAD, baseBranch = "main"): Promise<string> {
+  const issueId = newIssue(repo, baseBranch);
   startWorkflow(issueId);
   await complete(issueId, {
     kind: "clean_handoff",
@@ -974,6 +979,70 @@ test("NOT-1050: unknown base ancestry fails closed before promotion", async () =
   assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
 });
 
+// NOT-1060 direction 1: the PR was published against main and its run went
+// green there; a maintainer then retargets it to release. The saved-branch
+// ancestry check cannot see that, so the earlier green run must not merge.
+test("NOT-1060: PR retargeted from main to release after publication holds despite the earlier green run", async () => {
+  useGate(fakeGh({ draft: false, baseRefName: "release", runsAfterReady: [[freshGreen]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0, "a retargeted PR never merges on the old target's green run");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /PR base target changed from the approved main to release/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "base_mismatch");
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0, "the first guard holds before any run is read");
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "no promotion on a retargeted PR");
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1060 direction 2 (reverse): the saved branch is a workflow-less
+// integration branch, but the live target is main — which added CI (already
+// in the head) with a failing run available. Reading the saved branch's
+// workflows alone would proceed without ever looking at that red run.
+test("NOT-1060: live target main under a workflow-less saved release branch holds without reading runs", async () => {
+  useGate(fakeGh({ gated: false, baseRefName: "main", runsAfterReady: [[freshRed]] }));
+  const issueId = await approveIssue(fixtureRepo, HEAD, "release");
+
+  assert.equal(mergeCalls.length, 0, "the workflow-less saved branch must not authorize the merge");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /PR base target changed from the approved release to main/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "base_mismatch");
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0, "no runs are read once identity mismatches");
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "no promotion on a retargeted PR");
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1060: a view with no base identity at all (missing baseRefName) fails
+// closed at the first guard — before the promotion snapshot lands.
+test("NOT-1060: missing baseRefName identity holds before promotion with no merge", async () => {
+  const gh = fakeGh({ baseRefName: null, preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshGreen]] });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /baseRefName is missing/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "base_mismatch");
+  assert.equal(gh.state.draft, true, "never promoted when the base identity is missing");
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0, "no snapshot or wait starts");
+  assert.equal(listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT).length, 0, "no promotion snapshot is recorded");
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1060: the retarget lands while CI runs. The green wait completes, but
+// the post-wait view shows the new target — the merge must still hold.
+test("NOT-1060: retarget during the CI wait holds after green instead of merging", async () => {
+  useGate(fakeGh({ draft: false, baseRefName: ["main", "release"], runsAfterReady: [[freshGreen]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0, "green on the old target cannot merge onto the new one");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /PR base target changed from the approved main to release/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "base_mismatch");
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 1, "the green run was read before the post-wait guard held");
+  assertNoRerunDispatchOrPush();
+});
+
 // NOT-1050: concurrency cancellation during the wait — a base push replaces
 // the tracked head and cancels its run. The gate re-reads the head before
 // classifying and routes one re-review pinned to the new head: no merge, no
@@ -1144,7 +1213,7 @@ test("NOT-1050: narrow refspec cannot bypass failing base CI during finalize", a
   fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
 echo "$*" >> "$(dirname "$0")/calls"
 case "$1 $2" in
-  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN"}' ;;
+  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN","baseRefName":"main"}' ;;
   "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"failure","event":"pull_request","workflowName":"CI"}]' ;;
   "pr merge") exit 0 ;;
   *) exit 1 ;;
@@ -1176,4 +1245,118 @@ test("NOT-1050: a local main cannot authorize finalize without an origin", async
   assert.equal(getIssue(issueId)!.status, "needs_human");
   assert.match(getIssue(issueId)!.currentIntent ?? "", /latest main tip could not be read/);
   assert.equal(mergeCalls.length, 0);
+});
+
+// NOT-1060: the gate's views still show the approved target, but by the
+// immediate-before-merge re-read the PR has been retargeted. The production
+// merge site (real `readPrHead` against the PATH stub) must hold there —
+// the last look before `gh pr merge` — with zero merges.
+test("NOT-1060: retarget seen only at the merge site holds immediately before merge", async (t) => {
+  const { root, cwd, head } = baseCiFixture(t);
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '{"headRefOid":"${head}","state":"OPEN","baseRefName":"release"}' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  // The gate (fake GitHub) still sees main with a green run; only the real
+  // gh stub at the merge site reports the retarget.
+  useGate(fakeGh({ draft: false, head, runsAfterReady: [[freshGreen]] }));
+  const issueId = await approveIssue(cwd, head);
+  const calls = fs.readFileSync(path.join(root, "calls"), "utf8").trim().split("\n");
+  assert.equal(calls.filter(line => line.startsWith("pr merge ")).length, 0, "no merge is issued onto the new target");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(
+    getIssue(issueId)!.currentIntent ?? "",
+    /PR base target release does not match the approved main immediately before merge/
+  );
+});
+
+// NOT-1060 repair round 2: the sync-retry path must re-read the live base
+// target immediately before its pinned merge. The retry gate proceeds on the
+// approved target, but a retarget landing after that gate's final view (the
+// PATH `gh` stub below is the only view that sees it) must hold the retry —
+// `--match-head-commit` pins only the head SHA, so merging would land the
+// approved head on the new, unapproved target. Drives finalize through a
+// stale-base sync whose no-op merge retries via `checkedSyncRetry` with the
+// production merge adapter; only the gate verdicts and the `gh` executable
+// are faked.
+async function runSyncRetryScenario(t: import("node:test").TestContext, viewJson: (head: string) => string) {
+  const { root, cwd, git, b, head } = baseCiFixture(t);
+  const source = path.join(root, "source");
+  git(source, "branch", "issue-1", head);
+  git(cwd, "fetch", "origin", "issue-1");
+  git(cwd, "branch", "issue-1", head);
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '${viewJson(head)}' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  // The sync's merge/push shell-outs run real git against the fixture clone.
+  setConflictSyncGitExecForTests(async (args, opts) => {
+    const out = execFileSync("git", args, { cwd: opts.cwd, timeout: opts.timeoutMs, encoding: "utf8" });
+    return { stdout: out, stderr: "" };
+  });
+  let gateCalls = 0;
+  setReadyCiGateForTests(async () =>
+    ++gateCalls === 1
+      ? { kind: "base_stale" as const, reason: `latest main tip ${b} is not an ancestor of approved head ${head} (stale base)`, headSha: head, baseSha: b }
+      : { kind: "proceed" as const, headSha: head, waited: false, baseSha: b }
+  );
+  const issueId = await approveIssue(cwd, head);
+  const calls = fs.existsSync(path.join(root, "calls"))
+    ? fs.readFileSync(path.join(root, "calls"), "utf8").trim().split("\n").filter(Boolean)
+    : [];
+  return { issueId, gateCalls, merges: calls.filter((line) => line.startsWith("pr merge ")).length };
+}
+
+test("NOT-1060: retarget after the sync-retry gate verdict holds before the pinned merge with zero merges", async (t) => {
+  const { issueId, gateCalls, merges } = await runSyncRetryScenario(
+    t,
+    (head) => `{"headRefOid":"${head}","state":"OPEN","baseRefName":"release"}`
+  );
+
+  assert.equal(gateCalls, 2, "the stale-base sync retried through the ready gate, which proceeded");
+  assert.equal(merges, 0, "the retargeted retry merge is never issued");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(
+    getIssue(issueId)!.currentIntent ?? "",
+    /PR base target release does not match the approved main immediately before merge/
+  );
+});
+
+test("NOT-1060: sync-retry merge proceeds when the live target still matches the approved branch", async (t) => {
+  const { issueId, gateCalls, merges } = await runSyncRetryScenario(
+    t,
+    (head) => `{"headRefOid":"${head}","state":"OPEN","baseRefName":"main"}`
+  );
+
+  assert.equal(gateCalls, 2, "the stale-base sync retried through the ready gate, which proceeded");
+  assert.equal(merges, 1, "exactly one pinned retry merge");
+  assert.equal(getIssue(issueId)!.status, "done");
+});
+
+test("NOT-1060: missing base identity at the sync-retry re-read holds with zero merges", async (t) => {
+  const { issueId, gateCalls, merges } = await runSyncRetryScenario(
+    t,
+    (head) => `{"headRefOid":"${head}","state":"OPEN"}`
+  );
+
+  assert.equal(gateCalls, 2, "the stale-base sync retried through the ready gate, which proceeded");
+  assert.equal(merges, 0, "no merge without a verified live target");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /baseRefName missing/);
 });

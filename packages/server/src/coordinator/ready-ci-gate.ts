@@ -71,6 +71,15 @@
 // (its run cancelled by concurrency) is `head_moved`, never `ci_failed`;
 // same-head red keeps today's prompt `ci_failed`.
 //
+// NOT-1060: every PR view also reads `baseRefName`, and the live target must
+// still equal the approved branch (`opts.baseRef`) — at entry (before any
+// promotion), on the wait's re-reads, and after a green wait. A maintainer
+// retargeting the PR after publication otherwise escapes the saved-branch
+// ancestry check entirely: an earlier green run from the old target, or a
+// saved branch with no ready workflows, would merge a head that was never
+// approved against its live target. Missing or changed identity is
+// `base_mismatch` (the caller holds at needs_human; no sync follows it).
+//
 // Crash/retry safety: the pre-promotion snapshot lives in a workflow event, so
 // a re-entry after `gh pr ready` (crash recovery, or the operator's
 // retry_merge) resumes the same wait for the same head instead of treating the
@@ -107,6 +116,14 @@ export interface ReadyCiPrView {
   isDraft: boolean;
   headSha: string;
   state: string;
+  /**
+   * NOT-1060: the PR's live base branch (`baseRefName`). The production
+   * adapter always sends a string or null (null = the field was absent —
+   * missing identity, which fails closed). Optional only so pre-NOT-1060
+   * test fakes keep compiling; an absent (`undefined`) value skips the
+   * identity check exactly like those fakes did before it existed.
+   */
+  baseRefName?: string | null;
 }
 
 export interface ReadyCiRun {
@@ -193,7 +210,16 @@ export type ReadyCiOutcome =
    * invalidates this approval/CI, and re-reviews the synced head; a spent
    * budget holds for a human instead of pushing again.
    */
-  | { kind: "base_stale"; reason: string; headSha: string; baseSha: string };
+  | { kind: "base_stale"; reason: string; headSha: string; baseSha: string }
+  /**
+   * NOT-1060: the PR's live base target (`baseRefName`) is missing or is no
+   * longer the approved base branch — a maintainer retargeted the PR after
+   * publication. The saved-branch ancestry/workflow reads cannot detect
+   * this, and an earlier green run (or a saved branch with no workflows)
+   * must not authorize merging onto a target the approval never covered.
+   * The caller holds for a human; there is no promotion, wait, or merge.
+   */
+  | { kind: "base_mismatch"; reason: string; headSha: string };
 
 const OK_CONCLUSIONS = new Set(["success", "neutral"]);
 /** `skipped` is neither pass nor fail here: a skipped run cannot authorize a merge. */
@@ -330,14 +356,21 @@ function parseJobs(stdout: string): ReadyCiJob[] {
 
 export const realReadyCiGh: ReadyCiGh = {
   async viewPr({ cwd, number }) {
-    const { stdout } = await run("gh", ["pr", "view", String(number), "--json", "isDraft,headRefOid,state"], {
-      cwd,
-      encoding: "utf8",
-      timeout: READY_CI_GH_TIMEOUT_MS,
-    });
-    const raw = JSON.parse(stdout) as { isDraft?: unknown; headRefOid?: unknown; state?: unknown };
+    const { stdout } = await run(
+      "gh",
+      ["pr", "view", String(number), "--json", "isDraft,headRefOid,state,baseRefName"],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: READY_CI_GH_TIMEOUT_MS,
+      }
+    );
+    const raw = JSON.parse(stdout) as { isDraft?: unknown; headRefOid?: unknown; state?: unknown; baseRefName?: unknown };
     if (typeof raw.headRefOid !== "string" || !raw.headRefOid) throw new Error("gh pr view returned no headRefOid");
-    return { isDraft: raw.isDraft === true, headSha: raw.headRefOid, state: String(raw.state ?? "") };
+    // NOT-1060: missing/empty baseRefName maps to null (missing identity —
+    // the gate fails closed), never to undefined (the legacy-fake skip).
+    const baseRefName = typeof raw.baseRefName === "string" && raw.baseRefName ? raw.baseRefName : null;
+    return { isDraft: raw.isDraft === true, headSha: raw.headRefOid, state: String(raw.state ?? ""), baseRefName };
   },
   async markReady({ cwd, number }) {
     await run("gh", ["pr", "ready", String(number)], { cwd, encoding: "utf8", timeout: READY_CI_GH_TIMEOUT_MS });
@@ -438,6 +471,37 @@ const NO_AUTOMATIC_RETRY =
   "The PR stays unmerged; Dealer did not rerun or dispatch Actions and did not push.";
 
 /**
+ * NOT-1060: does this view's live base target still match the approved base
+ * branch? Returns the hold outcome, or null when the target matches (or the
+ * seam does not provide the field — `undefined`, pre-NOT-1060 fakes only;
+ * the production adapter sends null for a missing identity, which holds).
+ * Applied to every PR view the gate takes: the entry read (before any
+ * promotion), the failure-classification re-reads during the wait, and the
+ * post-wait read — so a retarget landing at any point in the wait holds
+ * instead of merging on the earlier evidence.
+ */
+function baseIdentityBlocked(
+  view: ReadyCiPrView,
+  approvedBaseRef: string,
+  headSha: string
+): Extract<ReadyCiOutcome, { kind: "base_mismatch" }> | null {
+  if (view.baseRefName === undefined || view.baseRefName === approvedBaseRef) return null;
+  const live = view.baseRefName;
+  return {
+    kind: "base_mismatch",
+    reason:
+      live === null || live === ""
+        ? `Cannot read the PR base target (baseRefName is missing) to verify it still matches the approved ` +
+          `base branch ${approvedBaseRef} for head ${short(headSha)}. ${NO_AUTOMATIC_RETRY} ` +
+          `An authorized operator can merge by hand once the PR target and CI for this head are verified.`
+        : `PR base target changed from the approved ${approvedBaseRef} to ${live} (baseRefName), so this head ` +
+          `was not approved or verified against its live target. ${NO_AUTOMATIC_RETRY} ` +
+          `An authorized operator can merge by hand once the PR target and CI for this head are verified.`,
+    headSha,
+  };
+}
+
+/**
  * NOT-1025: human elapsed wait for a hold reason — `0s`, `45s`, `1m 0s`,
  * `12m 27s`. Measured by the caller from the start of the ready-head wait
  * (never from the configured ceiling).
@@ -463,6 +527,12 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   }
   // Already merged (crash after merge, or a human merged it): the merge call reports alreadyMerged.
   if (view.state.toUpperCase() === "MERGED") return { kind: "proceed", headSha: null, waited: false };
+  // NOT-1060: the live base target must still be the approved branch before
+  // any promotion, snapshot, ancestry read, or wait — checked first, so a
+  // retargeted PR holds here even when the head is unchanged and an earlier
+  // green run (or a workflow-less saved branch) would otherwise authorize.
+  const baseBlocked = baseIdentityBlocked(view, opts.baseRef, view.headSha);
+  if (baseBlocked) return baseBlocked;
   if (opts.expectedHeadSha && view.headSha !== opts.expectedHeadSha) {
     return {
       kind: "head_moved",
@@ -638,6 +708,11 @@ async function waitForRequiredRuns(
   const headMovedOutcome = async (context: string): Promise<ReadyCiOutcome | null> => {
     try {
       const after = await gh.viewPr({ cwd: opts.cwd, number: opts.number });
+      // NOT-1060: a retarget during the wait holds as base_mismatch even when
+      // this re-read was only classifying a failed run — the live target is
+      // no longer the approved branch either way.
+      const baseBlocked = baseIdentityBlocked(after, opts.baseRef, head);
+      if (baseBlocked) return baseBlocked;
       if (after.headSha !== head) {
         return {
           kind: "head_moved",
@@ -851,8 +926,12 @@ async function waitForRequiredRuns(
   }
 
   // The head must not have moved while CI ran — the merge is pinned to it too.
+  // NOT-1060: the live base target must also still be the approved branch
+  // after the green wait, before the caller may merge.
   try {
     const after = await gh.viewPr({ cwd: opts.cwd, number: opts.number });
+    const baseBlocked = baseIdentityBlocked(after, opts.baseRef, head);
+    if (baseBlocked) return baseBlocked;
     if (after.headSha !== head) {
       return {
         kind: "head_moved",
