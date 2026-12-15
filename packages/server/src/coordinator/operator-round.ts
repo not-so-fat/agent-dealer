@@ -181,6 +181,14 @@ export function evaluateOperatorHandoff(input: {
    * this is 0; at 1 they hold. Defaults to 0 for direct/unit evaluation.
    */
   reportReaskAttempts?: number;
+  /**
+   * NOT-1008: the head the round's first clean handoff verified (persisted as
+   * `validatedHeadSha`), when one is already pinned. A corrected-report re-ask
+   * must land on exactly this head: a different verified head means the re-ask
+   * session committed (or the branch advanced), so its report is rejected even
+   * when it names that new head. Null/absent on the first handoff.
+   */
+  pinnedHeadSha?: string | null;
 }): OperatorDecision {
   const report = input.report ? redactOperatorReport(input.report) : null;
   const reasksSpent = input.reportReaskAttempts ?? 0;
@@ -203,6 +211,23 @@ export function evaluateOperatorHandoff(input: {
       repairable: true,
     };
   };
+  // NOT-1008: the re-ask resubmits a report on the head the first handoff
+  // verified — it authorizes no new edits. A handoff whose coordinator-verified
+  // head differs from that pinned head is a SHA mismatch (genuine hold, never a
+  // further re-ask), even if the report itself is valid and names the new head;
+  // otherwise a re-ask session's own commit could be filed and merged unchecked.
+  const pinnedHeadSha = input.pinnedHeadSha ?? null;
+  if (
+    pinnedHeadSha &&
+    !shaMatches(input.verifiedHeadSha, pinnedHeadSha) &&
+    !shaMatches(pinnedHeadSha, input.verifiedHeadSha)
+  ) {
+    return hold(
+      `the corrected-report re-ask landed on a different head (${input.verifiedHeadSha.slice(0, 12)}) than the ` +
+        `pinned operator-round head (${pinnedHeadSha.slice(0, 12)}); the re-ask must resubmit the report on the ` +
+        `same head with no new edits`
+    );
+  }
   if (!report) {
     const error = input.reportError ?? "no operator-round report";
     return isRepairableOperatorReportError(error) ? repairable(error, error) : hold(error);
@@ -475,6 +500,8 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
     verifiedHeadSha: round.validatedHeadSha ?? "",
     startHeadSha: round.startHeadSha,
     reportReaskAttempts: round.reportReaskAttempts,
+    // Filing re-evaluates the stored report against the pinned head itself.
+    pinnedHeadSha: round.validatedHeadSha,
   });
   if (decision.kind !== "proceed") {
     // A stored report that no longer evaluates cleanly (should not happen) still holds safely.

@@ -450,3 +450,49 @@ test("NOT-1008: genuine holds still hold immediately at zero re-asks — validat
   assert.equal(exception.kind, "hold");
   if (exception.kind === "hold") assert.match(exception.reason, /stopped before any edit/);
 });
+
+const HEAD_CHANGED = "fedcba9876543210fedcba9876543210fedcba98";
+
+test("NOT-1008: a re-ask handoff on a different verified head than the pinned first head holds, even when the report is valid and names the new head", () => {
+  const validOnChangedHead = {
+    findings: FIXED_OMITTED,
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD_CHANGED,
+    exception: null,
+  };
+  // The re-ask session committed (or the branch advanced): verified head and
+  // the report's finalSha agree with each other, but not with the pinned head
+  // the first handoff verified. That must never proceed toward filing/merge.
+  const changed = evaluate(validOnChangedHead, {
+    verifiedHeadSha: HEAD_CHANGED,
+    pinnedHeadSha: HEAD,
+    reportReaskAttempts: 1,
+  });
+  assert.equal(changed.kind, "hold");
+  if (changed.kind === "hold") {
+    assert.match(changed.reason, /different head/);
+    assert.match(changed.reason, /pinned operator-round head/);
+    assert.match(changed.reason, new RegExp(HEAD_CHANGED.slice(0, 12)));
+    assert.match(changed.reason, new RegExp(HEAD.slice(0, 12)));
+    assert.equal(changed.repairable, undefined, "a changed head is a genuine hold, not another re-ask");
+  }
+
+  // The same valid report on the pinned head proceeds exactly as today.
+  const sameHead = evaluate(
+    { ...validOnChangedHead, finalSha: HEAD },
+    { verifiedHeadSha: HEAD, pinnedHeadSha: HEAD, reportReaskAttempts: 1 }
+  );
+  assert.equal(sameHead.kind, "proceed");
+
+  // Pin precedence: a changed head holds even when the report is also
+  // repairable-malformed — it never earns a (further) re-ask off a new head.
+  const malformedOnChangedHead = evaluate(null, {
+    reportError:
+      "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)",
+    verifiedHeadSha: HEAD_CHANGED,
+    pinnedHeadSha: HEAD,
+    reportReaskAttempts: 0,
+  });
+  assert.equal(malformedOnChangedHead.kind, "hold");
+  if (malformedOnChangedHead.kind === "hold") assert.match(malformedOnChangedHead.reason, /different head/);
+});

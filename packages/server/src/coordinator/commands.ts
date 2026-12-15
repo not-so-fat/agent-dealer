@@ -1825,13 +1825,19 @@ function applyOperatorHandoff(
       },
     });
   }
+  // NOT-1008: capture the pinned head BEFORE persisting this handoff. The first
+  // clean handoff pins its verified head; a later (re-ask) handoff must never
+  // overwrite it — the re-ask resubmits on that head with no new edits, so a
+  // changed verified head is rejected by evaluateOperatorHandoff below instead
+  // of silently re-pinning (and merging) whatever head the re-ask produced.
+  const pinnedHeadSha = round?.validatedHeadSha ?? null;
   if (round) {
     updateOperatorRound(issue.id, {
       report: envelope.report,
       // NOT-1008: keep the latest extraction error beside the (possibly null)
       // report so a later publish-only replay classifies the same failure.
       reportError: envelope.error ?? null,
-      ...(verifiedHeadSha ? { validatedHeadSha: verifiedHeadSha } : {}),
+      ...(verifiedHeadSha && !pinnedHeadSha ? { validatedHeadSha: verifiedHeadSha } : {}),
       workItemId: item.id,
     });
   }
@@ -1872,6 +1878,7 @@ function applyOperatorHandoff(
     verifiedHeadSha: outcome.headSha,
     startHeadSha: round?.startHeadSha ?? null,
     reportReaskAttempts: round?.reportReaskAttempts ?? 0,
+    pinnedHeadSha,
   });
   // NOT-1008: a repairable report error (missing/invalid disposition, duplicate or
   // unknown fingerprints) re-asks the operator once on the same branch/head instead
