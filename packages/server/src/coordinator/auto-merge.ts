@@ -359,10 +359,24 @@ function numEnv(name: string, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-/** Ready-head CI wait bounds — the same operator knobs as the developer checks poll. */
+/**
+ * NOT-1025: ready-head CI default ceiling. Healthy ready-head runs on this
+ * repo routinely take 11–13 minutes (NOT-1015 passed at 12m 27s after a
+ * 10-minute hold), so the old shared 10-minute fallback held healthy PRs
+ * for a human. The ready-head wait now defaults to 45 minutes; the
+ * developer / merge-sync checks polls keep their own 10-minute defaults in
+ * their modules (unrelated polling is unchanged).
+ */
+export const READY_CI_DEFAULT_TIMEOUT_MS = 45 * 60_000;
+
+/**
+ * Ready-head CI wait bounds. `READY_CI_TIMEOUT_MS` is the dedicated knob;
+ * an explicit legacy `CHECKS_POLL_TIMEOUT_MS` still wins over the default
+ * so existing operator overrides keep working.
+ */
 export const readyCiConfig = {
   get timeoutMs(): number {
-    return numEnv("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);
+    return numEnv("READY_CI_TIMEOUT_MS", numEnv("CHECKS_POLL_TIMEOUT_MS", READY_CI_DEFAULT_TIMEOUT_MS));
   },
   get intervalMs(): number {
     return numEnv("CHECKS_POLL_INTERVAL_MS", 15_000);

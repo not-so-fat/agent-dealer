@@ -35,8 +35,12 @@
 //
 // Failure is a bounded operator handoff: a failed fresh run, Actions never
 // starting one inside the bound, an unreadable runs API, or a moved head all
-// return a non-proceed outcome that the caller escalates. This module never
-// reruns, dispatches, or pushes — it only reads runs and promotes the PR.
+// return a non-proceed outcome that the caller escalates. NOT-1025: while
+// required CI is queued/in-progress the wait keeps polling to its ceiling
+// (45m by default in auto-merge.ts); it holds only on a completed red check
+// or on expiry without green, and each hold names which happened and how
+// long the wait actually lasted. This module never reruns, dispatches, or
+// pushes — it only reads runs and promotes the PR.
 //
 // Crash/retry safety: the pre-promotion snapshot lives in a workflow event, so
 // a re-entry after `gh pr ready` (crash recovery, or the operator's
@@ -272,6 +276,18 @@ const NO_AUTOMATIC_RETRY =
   "The PR stays unmerged; Dealer did not rerun or dispatch Actions and did not push.";
 
 /**
+ * NOT-1025: human elapsed wait for a hold reason — `0s`, `45s`, `1m 0s`,
+ * `12m 27s`. Measured by the caller from the start of the ready-head wait
+ * (never from the configured ceiling).
+ */
+export function formatReadyCiElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+}
+
+/**
  * Promote the PR (when draft) and wait for existing CI on the exact unchanged
  * head. See the module header for the full contract.
  */
@@ -358,7 +374,9 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   }
 
   const pre = new Set(preRunIds);
-  const deadline = now() + opts.timeoutMs;
+  // NOT-1025: elapsed hold time is measured from the start of this wait.
+  const waitStartedAt = now();
+  const deadline = waitStartedAt + opts.timeoutMs;
   let lastFresh: ReadyCiRun[] = [];
   let lastError: string | null = null;
   for (;;) {
@@ -376,9 +394,12 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
         );
         if (failed.length > 0) {
           const names = failed.map((r) => `${r.name ?? "run"} #${r.id} (${r.conclusion ?? "no conclusion"})`);
+          const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
           return {
             kind: "ci_failed",
-            reason: `Ready-head CI failed for ${short(head)}: ${names.join(", ")}. ${NO_AUTOMATIC_RETRY}`,
+            reason:
+              `Ready-head CI failed for ${short(head)}: ${names.join(", ")} ` +
+              `after waiting ${elapsed} (red CI). ${NO_AUTOMATIC_RETRY}`,
             headSha: head,
           };
         }
@@ -391,6 +412,7 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     }
     if (now() >= deadline) {
       const minutes = Math.round(opts.timeoutMs / 60_000);
+      const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
       const missing = required.filter((name) => !lastFresh.some((r) => r.name === name));
       const what =
         lastFresh.length === 0
@@ -403,7 +425,8 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
       return {
         kind: "ci_unavailable",
         reason:
-          `${what}${lastError ? `; last Actions read failed: ${lastError}` : ""}. ${NO_AUTOMATIC_RETRY} ` +
+          `${what} — timed out after waiting ${elapsed} without green (timeout expiry, not a failed check)` +
+          `${lastError ? `; last Actions read failed: ${lastError}` : ""}. ${NO_AUTOMATIC_RETRY} ` +
           `An authorized operator can merge by hand once CI for this head is verified.`,
         headSha: head,
       };
