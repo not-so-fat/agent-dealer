@@ -1634,7 +1634,18 @@ export async function runDeveloperEffect(
       // NOT-961: the operator round classifies exactly the last review's findings.
       findings: operatorRound ? undefined : openFindings.length ? openFindings : undefined,
       ...(operatorRound
-        ? { operatorRound: { trigger: operatorRound.trigger, findings: operatorRound.findings } }
+        ? {
+            operatorRound: {
+              trigger: operatorRound.trigger,
+              findings: operatorRound.findings,
+              // NOT-1008: the spent re-ask (count + payload-free error persisted on
+              // the round) renders the corrected-report-only section — including
+              // on an infra retry of the re-ask item, which reads the same record.
+              ...(operatorRound.reportReaskAttempts > 0 && operatorRound.reportReaskError
+                ? { reask: { error: operatorRound.reportReaskError } }
+                : {}),
+            },
+          }
         : {}),
       retryReason,
       priorConclusion,
@@ -2167,10 +2178,12 @@ export async function runDeveloperEffect(
     const prDescription = extractPrDescription(evidenceTranscript);
     if (operatorRound) {
       // Persisted as soon as the session completes, so a publish-only retry of this
-      // round still evaluates the same report.
+      // round still evaluates the same report. NOT-1008: the extraction error rides
+      // beside it — a schema-failed (null) report would otherwise be
+      // indistinguishable from a missing one on that replay.
       operatorReport = extractOperatorReport(spawned.transcript);
       try {
-        updateOperatorRound(issue.id, { report: operatorReport.report });
+        updateOperatorRound(issue.id, { report: operatorReport.report, reportError: operatorReport.error ?? null });
       } catch (err) {
         console.warn(`[dealer] operator report persist failed for ${issue.id}: ${String(err)}`);
       }

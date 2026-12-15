@@ -628,6 +628,9 @@ CREATE TABLE IF NOT EXISTS operator_rounds (
   report_json TEXT,
   hold_reason TEXT,
   filing_attempts INTEGER NOT NULL DEFAULT 0,
+  report_reask_attempts INTEGER NOT NULL DEFAULT 0,
+  report_reask_error TEXT,
+  report_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

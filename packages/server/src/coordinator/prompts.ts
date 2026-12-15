@@ -140,6 +140,12 @@ export interface DeveloperPromptInput {
       file?: string | null;
       line?: number | null;
     }>;
+    /**
+     * NOT-1008: set only on the one corrected-report re-ask turn. `error` is the
+     * payload-free validation error from the rejected report (type/field names
+     * only — never report payload values).
+     */
+    reask?: { error: string };
   };
   /** NOT-314: the frozen snapshot's `[operator]` criteria, parsed by the
    * coordinator (never re-derived by the worker). Renders the do-not-attempt
@@ -542,6 +548,23 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
   for (const f of op.findings) {
     const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
     lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+  }
+  // NOT-1008: the one re-ask turn. The work from the first turn already stands on
+  // this branch/head — this turn only resubmits a corrected report block. The
+  // classification rules below still describe how to fill that block; they do
+  // not authorize new edits here.
+  if (op.reask) {
+    lines.push(
+      ``,
+      `## Operator-round report re-ask — corrected report only`,
+      `Your previous operator-round report was rejected: ${op.reask.error}.`,
+      `Carried fingerprints (classify each exactly once, with a disposition):`,
+      ...(op.findings.length === 0
+        ? [`- (the reviewer reported no findings)`]
+        : op.findings.map((f) => `- \`${f.fingerprint}\``)),
+      `Make no new edits and no new commits in this re-ask: stay on the same branch at the current head and end with only a corrected operator-round block that fixes the validation error above. Report the current \`git rev-parse HEAD\` as \`finalSha\` and repeat the validation you already recorded.`,
+      ``
+    );
   }
   lines.push(
     ``,

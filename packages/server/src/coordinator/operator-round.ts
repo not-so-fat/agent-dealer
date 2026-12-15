@@ -128,7 +128,33 @@ const EXCEPTION_LABEL: Record<OperatorException["kind"], string> = {
 
 export type OperatorDecision =
   | { kind: "proceed"; followUps: Array<OperatorFindingResult & { finding: OperatorCarriedFinding | null }> }
-  | { kind: "hold"; reason: string; question: string; exception?: OperatorException };
+  /**
+   * NOT-1008: the report is repairable — a missing/invalid disposition, a duplicate
+   * fingerprint, or a fingerprint the last review did not raise. The coordinator
+   * re-asks the operator once with `error` (payload-free) instead of holding for a
+   * human. `reason` is the hold reason the same report would have produced.
+   */
+  | { kind: "reask"; error: string; reason: string }
+  | { kind: "hold"; reason: string; question: string; exception?: OperatorException; repairable?: boolean };
+
+const OPERATOR_DISPOSITIONS: ReadonlySet<string> = new Set(["fixed", "follow_up", "rejected"]);
+
+/**
+ * NOT-1008: classifies a payload-free report error string as repairable. Only the
+ * three report-shape failures the operator can fix by resubmitting the block count:
+ * a schema failure on `findings[N].disposition`, duplicate fingerprints, and
+ * fingerprints the last review did not raise. Everything else (missing validation,
+ * JSON/syntax failures, SHA mismatches, genuine holds) is not repairable here.
+ */
+export function isRepairableOperatorReportError(error: string | null | undefined): boolean {
+  if (!error) return false;
+  return (
+    /findings\[\d+\]\.disposition\b/.test(error) ||
+    error.includes("classified more than once") ||
+    error.includes("classifies finding(s) the last review did not raise") ||
+    error.includes("classify finding(s) the last review did not raise")
+  );
+}
 
 function shaMatches(reported: string | undefined, verified: string): boolean {
   if (!reported) return false;
@@ -149,13 +175,38 @@ export function evaluateOperatorHandoff(input: {
   verifiedHeadSha: string;
   /** The PR head the round started from (the last review's head). */
   startHeadSha: string | null;
+  /**
+   * NOT-1008: how many corrected-report re-asks this round has already spent
+   * (persisted on the round record). Repairable report errors re-ask only while
+   * this is 0; at 1 they hold. Defaults to 0 for direct/unit evaluation.
+   */
+  reportReaskAttempts?: number;
 }): OperatorDecision {
   const report = input.report ? redactOperatorReport(input.report) : null;
+  const reasksSpent = input.reportReaskAttempts ?? 0;
   const hold = (detail: string): OperatorDecision => {
     const reason = `Operator round held: ${detail}.`;
     return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
   };
-  if (!report) return hold(input.reportError ?? "no operator-round report");
+  // NOT-1008: a repairable report error re-asks once (carrying the payload-free
+  // `error`) and holds only when that one re-ask was already spent. The hold
+  // reason says so, so a human sees the correction was already tried.
+  const repairable = (detail: string, error: string): OperatorDecision => {
+    if (reasksSpent < 1) {
+      return { kind: "reask", error, reason: `Operator round held: ${detail}.` };
+    }
+    const reason = `Operator round held: ${detail}. A re-ask for a corrected operator-round report was already tried once.`;
+    return {
+      kind: "hold",
+      reason,
+      question: `${reason} Resume development, or close the issue?`,
+      repairable: true,
+    };
+  };
+  if (!report) {
+    const error = input.reportError ?? "no operator-round report";
+    return isRepairableOperatorReportError(error) ? repairable(error, error) : hold(error);
+  }
   if (report.exception) {
     const ex = report.exception;
     // Stop-before-edits is verified by the coordinator, not taken on the session's word:
@@ -175,6 +226,19 @@ export function evaluateOperatorHandoff(input: {
       exception: ex,
     };
   }
+  // NOT-1008: a schema-valid report always carries a real disposition, but a
+  // programmatically built report that bypassed extraction can still omit or
+  // invent one. That is the same repairable shape failure as NOT-1004 — name
+  // only the field path and the expected values, never the payload value.
+  for (let i = 0; i < report.findings.length; i++) {
+    const disposition = report.findings[i]!.disposition as unknown;
+    if (typeof disposition !== "string" || !OPERATOR_DISPOSITIONS.has(disposition)) {
+      const detail =
+        `the operator-round report does not match the contract ` +
+        `(findings[${i}].disposition: expected one of fixed, follow_up, rejected)`;
+      return repairable(detail, detail);
+    }
+  }
   // The report must classify exactly the carried findings: once each, nothing invented.
   const carriedKeys = new Set(input.findings.map((f) => f.fingerprint));
   const seen = new Set<string>();
@@ -184,13 +248,15 @@ export function evaluateOperatorHandoff(input: {
     seen.add(f.fingerprint);
   }
   if (duplicated.size > 0) {
-    return hold(`finding(s) classified more than once (${[...duplicated].join(", ")})`);
+    const detail = `finding(s) classified more than once (${[...duplicated].join(", ")})`;
+    return repairable(detail, detail);
   }
   const invented = report.findings.filter((f) => !carriedKeys.has(f.fingerprint));
   if (invented.length > 0) {
-    return hold(
-      `the report classifies finding(s) the last review did not raise (${invented.map((f) => f.fingerprint).join(", ")})`
-    );
+    const detail = `the report classifies finding(s) the last review did not raise (${invented
+      .map((f) => f.fingerprint)
+      .join(", ")})`;
+    return repairable(detail, detail);
   }
   const missing = input.findings.filter((f) => !seen.has(f.fingerprint));
   if (missing.length > 0) {
@@ -408,15 +474,20 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
     findings: round.findings,
     verifiedHeadSha: round.validatedHeadSha ?? "",
     startHeadSha: round.startHeadSha,
+    reportReaskAttempts: round.reportReaskAttempts,
   });
   if (decision.kind !== "proceed") {
     // A stored report that no longer evaluates cleanly (should not happen) still holds safely.
+    // Filing never spawns a re-ask session, so a reask decision here holds on its reason.
+    const reason = decision.reason;
+    const question =
+      decision.kind === "hold" ? decision.question : `${reason} Resume development, or close the issue?`;
     return getDb().transaction(() => {
       const held = holdOperatorRoundTx({
         issue: parent,
         workflowInstanceId: instance.id,
-        reason: decision.reason,
-        question: decision.question,
+        reason,
+        question,
         stage: "filing",
       });
       return { ...snapshot(issueId), humanActionId: held.humanActionId };
