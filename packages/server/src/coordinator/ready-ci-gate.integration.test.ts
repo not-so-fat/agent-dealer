@@ -1108,6 +1108,30 @@ test("workflowRunsOnReadyForReview reads the on: block only", () => {
   assert.equal(workflowRunsOnReadyForReview("jobs: {}\n"), false);
 });
 
+// NOT-1059: a column-one comment inside the `on:` block is still inside the
+// block — YAML comments carry no indentation. Ending the scan at the comment
+// hid the pull_request trigger below it and dropped the workflow entirely.
+test("NOT-1059: column-one comments inside the on: block do not hide pull_request", () => {
+  const commented =
+    "name: CI\non:\n  push:\n    branches: [main]\n# Run full verification when ready\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs: {}\n";
+  assert.equal(workflowRunsOnReadyForReview(commented), true);
+  assert.equal(workflowPullRequestPathFiltered(commented), false);
+  // Indented comment-only lines inside the block are skipped the same way.
+  const indentedComment =
+    "on:\n  push:\n    branches: [main]\n  # run on ready too\n  pull_request:\n    types: [ready_for_review]\njobs: {}\n";
+  assert.equal(workflowRunsOnReadyForReview(indentedComment), true);
+  // A comment mentioning ready_for_review does not count as the trigger (and
+  // must not end the scan early either).
+  const commentOnlyMention =
+    "on:\n# ready_for_review happens below\n  pull_request:\n    branches: [main]\njobs: {}\n";
+  assert.equal(workflowRunsOnReadyForReview(commentOnlyMention), false);
+  // A commented-out paths filter under pull_request is not a filter.
+  const commentedPaths =
+    "on:\n  pull_request:\n    types: [ready_for_review]\n# paths: [docs/**]\njobs: {}\n";
+  assert.equal(workflowPullRequestPathFiltered(commentedPaths), false);
+  assert.equal(workflowRunsOnReadyForReview(commentedPaths), true);
+});
+
 test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
   assert.equal(workflowName("# c\nname: \"My CI\" # x\non: push\n"), "My CI");
   assert.equal(workflowName("on: push\njobs:\n  a:\n    name: job\n"), null);
@@ -1136,7 +1160,12 @@ test("this repo's own ci.yml and visual.yml are draft-gated", () => {
   }
 });
 
-function baseCiFixture(t: import("node:test").TestContext, narrow = false) {
+function baseCiFixture(
+  t: import("node:test").TestContext,
+  narrow = false,
+  // NOT-1059: rewrite the copied ci.yml before commit B (base tip) is made.
+  mutateCi?: (content: string) => string
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-base-ci-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");
@@ -1151,6 +1180,10 @@ function baseCiFixture(t: import("node:test").TestContext, narrow = false) {
   fs.mkdirSync(path.join(source, ".github/workflows"), { recursive: true });
   fs.copyFileSync(new URL("../../../../.github/workflows/ci.yml", import.meta.url),
     path.join(source, ".github/workflows/ci.yml"));
+  if (mutateCi) {
+    const ciPath = path.join(source, ".github/workflows/ci.yml");
+    fs.writeFileSync(ciPath, mutateCi(fs.readFileSync(ciPath, "utf8")));
+  }
   git(source, "add", ".");
   git(source, "commit", "-m", "B");
   const b = git(source, "rev-parse", "HEAD");
@@ -1231,6 +1264,74 @@ esac
     merges: calls.filter(line => line.startsWith("pr merge ")).length,
   }, { reads: 1, status: "needs_human", merges: 0 });
   assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+// NOT-1059: run finalize (production gate + merge adapter, fake `gh` only)
+// against a base whose single workflow is ci.yml rewritten by `mutateCi`.
+// B (the base tip) is contained in H; the stub offers one completed failing
+// pull_request CI run for H.
+async function finalizeAgainstBaseCi(
+  t: import("node:test").TestContext,
+  mutateCi?: (content: string) => string
+) {
+  const { root, cwd, head } = baseCiFixture(t, false, mutateCi);
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN"}' ;;
+  "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"failure","event":"pull_request","workflowName":"CI"}]' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  const issueId = await approveIssue(cwd, head);
+  const callsPath = path.join(root, "calls");
+  const calls = fs.existsSync(callsPath) ? fs.readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean) : [];
+  return {
+    issueId,
+    reads: calls.filter((line) => line.startsWith(`run list --commit ${head} `)).length,
+    merges: calls.filter((line) => line.startsWith("pr merge ")).length,
+  };
+}
+
+function assertFinalizeHeld(issueId: string, actual: { reads: number; merges: number }, expectedReads: number, kind: string) {
+  assert.equal(actual.reads, expectedReads);
+  assert.equal(actual.merges, 0, "a held head is never merged");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, kind);
+}
+
+test("NOT-1059: unchanged single required workflow reads failing CI through finalize and holds", async (t) => {
+  const actual = await finalizeAgainstBaseCi(t);
+  assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1059: column-one comment before pull_request keeps required CI visible through finalize", async (t) => {
+  const actual = await finalizeAgainstBaseCi(t, (content) => {
+    const commented = content.replace(
+      "\n  pull_request:",
+      "\n# Run full verification when ready\n  pull_request:"
+    );
+    assert.notEqual(commented, content, "fixture must insert the comment before pull_request");
+    return commented;
+  });
+  assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1059: malformed workflow holds at needs_human through finalize without reading or merging", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non\n  pull_request:\n    types: [opened, ready_for_review\njobs:\n  verify:\n    runs-on: ubuntu-latest\n"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
 });
 
 test("NOT-1050: a local main cannot authorize finalize without an origin", async (t) => {
