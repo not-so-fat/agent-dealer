@@ -36,6 +36,7 @@ const {
 const { setConflictSyncGitExecForTests, setConflictSyncGithubForTests } = await import("./merge-conflict-sync.js");
 type ReadyCiGh = import("./ready-ci-gate.js").ReadyCiGh;
 type ReadyCiRun = import("./ready-ci-gate.js").ReadyCiRun;
+type ReadyCiJob = import("./ready-ci-gate.js").ReadyCiJob;
 
 const HEAD = "abc123";
 let fixtureRepo = "";
@@ -97,10 +98,15 @@ function fakeGh(opts: {
   listThrows?: string;
   /** Throw once this many post-ready reads have succeeded (unreadable API after promotion). */
   listThrowsAfterReady?: number;
+  /** Required (non-path-filtered) ready workflows by name; defaults to CI only. */
+  requiredNames?: string[];
+  /** Per `listJobsForRun` call (the last entry repeats); defaults to no jobs. */
+  jobsAfterReady?: ReadyCiJob[][];
 }): ReadyCiGh & { state: { draft: boolean } } {
   const state = { draft: opts.draft ?? true };
   const heads = Array.isArray(opts.head) ? [...opts.head] : [opts.head ?? HEAD];
   let afterIdx = 0;
+  let jobsIdx = 0;
   return {
     state,
     async viewPr() {
@@ -124,16 +130,23 @@ function fakeGh(opts: {
       afterIdx++;
       return runs;
     },
+    async listJobsForRun({ runId }) {
+      log.push(`listJobs ${runId}`);
+      const seq = opts.jobsAfterReady ?? [[]];
+      const jobs = seq[Math.min(jobsIdx, seq.length - 1)]!;
+      jobsIdx++;
+      return jobs;
+    },
     async readyWorkflows() {
       const gated = opts.gated === undefined ? true : opts.gated;
       if (gated == null) return null;
+      if (!gated) return [];
       // Mirrors this repo: `CI` always runs on ready; `Visual` is path-filtered.
-      return gated
-        ? [
-            { name: "CI", pathFiltered: false },
-            { name: "Visual", pathFiltered: true },
-          ]
-        : [];
+      const requiredNames = opts.requiredNames ?? ["CI"];
+      return [
+        ...requiredNames.map((name) => ({ name, pathFiltered: false })),
+        { name: "Visual", pathFiltered: true },
+      ];
     },
   };
 }
@@ -586,6 +599,96 @@ test("ready-head past window: stall expiry holds with run id, head and inactive 
   assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
   // 90s (60s progress + 30s inactivity) proves the transition reset the
   // clock and the identical t=75 poll did not.
+  assert.equal(clockOf(), 90_000);
+  const sleeps = log.filter((l) => l.startsWith("sleep ")).map((l) => Number(l.slice("sleep ".length)));
+  assert.equal(sleeps.length, 6);
+  assert.ok(sleeps.every((ms) => ms === 15_000));
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1044 repair (round 3): a pending tracked run must not extend the wait
+// when another required workflow has no fresh run at all — missing runs keep
+// the original window even while a sibling required run is still pending.
+test("ready-head past window: pending CI plus a missing required Lint run keeps the original window", async () => {
+  const clockOf = useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      requiredNames: ["CI", "Lint"],
+      // CI fresh-pending on every poll; Lint never starts a ready-head run.
+      runsAfterReady: [[skippedDraftRun, freshRunning]],
+    }),
+    60_000,
+    15_000,
+    600_000
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /did not start a ready-head run of Lint for abc123/);
+  assert.match(intent, /timed out after waiting 1m 0s/);
+  assert.doesNotMatch(intent, /stalled/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(clockOf(), 60_000, "the missing Lint run holds at the original window despite pending CI");
+  const sleeps = log.filter((l) => l.startsWith("sleep ")).map((l) => Number(l.slice("sleep ".length)));
+  assert.equal(sleeps.length, 4);
+  assert.ok(sleeps.every((ms) => ms > 0));
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1044 repair (round 3): job advancement inside a run that stays
+// in_progress is genuine progress and resets the inactivity clock; identical
+// job reads do not. Without job awareness the clock starts at t=0 and the
+// 30s stall bound fires at the 60s deadline; with it, the t=60 job
+// advancement resets the clock and identical polls at t=75/90 stall at 90s.
+test("ready-head past window: job advancement resets the stall clock while identical job polls do not", async () => {
+  const job = (id: number, name: string, status: string, conclusion: string | null = null): ReadyCiJob => ({
+    id,
+    name,
+    status,
+    conclusion,
+  });
+  const buildQueued = [job(11, "build", "queued")];
+  const buildRunning = [job(11, "build", "in_progress")];
+  const buildRunningTestQueued = [job(11, "build", "in_progress"), job(12, "test", "queued")];
+  const clockOf = useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      // The run itself stays in_progress on every poll; only its jobs move.
+      runsAfterReady: [[skippedDraftRun, freshRunning]],
+      // One jobs read per poll: t=0 queued, t=15 identical, t=30 build starts
+      // (progress), t=45 identical, t=60 test job appears (progress at the
+      // deadline), t=75/90 identical (inactive reaches the 30s bound at 90s).
+      jobsAfterReady: [
+        buildQueued,
+        buildQueued,
+        buildRunning,
+        buildRunning,
+        buildRunningTestQueued,
+        buildRunningTestQueued,
+        buildRunningTestQueued,
+      ],
+    }),
+    60_000,
+    15_000,
+    30_000
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /stalled/);
+  assert.match(intent, /CI run #2/);
+  assert.match(intent, /abc123/);
+  assert.match(intent, /no progress for 30s/);
+  assert.match(intent, /inactive 30s/);
+  assert.doesNotMatch(intent, /red CI/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  // 90s proves both halves: job advancement at t=30/t=60 reset the clock
+  // (else a stall at the 60s deadline), and the identical t=75 read did not
+  // (else the stall would land at 105s).
   assert.equal(clockOf(), 90_000);
   const sleeps = log.filter((l) => l.startsWith("sleep ")).map((l) => Number(l.slice("sleep ".length)));
   assert.equal(sleeps.length, 6);
