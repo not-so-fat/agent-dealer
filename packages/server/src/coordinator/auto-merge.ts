@@ -626,7 +626,7 @@ async function handleStaleBase(
     baseBranch: issue.baseBranch,
     prNumber: issue.prNumber!,
     mergeReason: `the ${staleText}, so the approved head was reviewed against an older base`,
-    mergePr: mergePrImpl,
+    mergePr: checkedSyncRetry(issue, workflowInstanceId),
     approvedHeadSha: approvalHeadSha,
   });
   if (sync.outcome === "merged") {
@@ -727,6 +727,34 @@ async function handleReadyOutcome(
   return { action: "proceed" };
 }
 
+function readyOptions(issue: Issue, workflowInstanceId: string, cwd: string, expectedHeadSha: string): ReadyCiGateOpts {
+  return {
+    issueId: issue.id,
+    workflowInstanceId,
+    round: issue.currentRound,
+    cwd,
+    number: issue.prNumber!,
+    expectedHeadSha,
+    baseRef: issue.baseBranch,
+    ...readyCiConfig,
+  };
+}
+
+// A no-op sync may retry on a different base, even when the original gate
+// stopped at stale ancestry before discovering any workflows.
+function checkedSyncRetry(issue: Issue, workflowInstanceId: string): MergePr {
+  if (mergePrImpl !== realMergePr) return mergePrImpl;
+  return async (opts) => {
+    const gate = readyCiGateOverride ?? promoteAndAwaitReadyCi;
+    const ready = await gate(readyOptions(issue, workflowInstanceId, opts.cwd, opts.expectedHeadSha));
+    if (ready.kind === "head_moved" && ready.headSha) {
+      return { ok: false, reason: ready.reason, headMoved: { currentHeadSha: ready.headSha } };
+    }
+    if (ready.kind !== "proceed") return { ok: false, reason: ready.reason };
+    return realMergePr(opts);
+  };
+}
+
 /**
  * NOT-1050: re-read the PR head and the latest base ancestry immediately
  * before the pinned merge — the last look, after every wait and refresh
@@ -746,7 +774,8 @@ async function mergeSiteStaleBase(
   issue: Issue,
   workflowInstanceId: string,
   approvalHeadSha: string,
-  cwd: string
+  cwd: string,
+  validatedBaseSha: string | null
 ): Promise<ReadyGateHandling | null> {
   const short = (sha: string) => sha.slice(0, 12);
   const head = await readPrHead(cwd, issue.prNumber!);
@@ -811,7 +840,13 @@ async function mergeSiteStaleBase(
     const code = (err as { code?: unknown }).code;
     ancestorExit = typeof code === "number" ? code : null;
   }
-  if (ancestorExit === 0) return null;
+  if (ancestorExit === 0) {
+    if (fresh.sha === validatedBaseSha) return null;
+    // A contained tip can still have different required workflows.
+    const gate = readyCiGateOverride ?? promoteAndAwaitReadyCi;
+    const ready = await gate(readyOptions(issue, workflowInstanceId, cwd, approvalHeadSha));
+    return handleReadyOutcome(issue, workflowInstanceId, approvalHeadSha, ready);
+  }
   if (ancestorExit === 1) {
     return handleStaleBase(issue, workflowInstanceId, approvalHeadSha, fresh.sha);
   }
@@ -933,6 +968,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   const refreshHead = visualRefreshHead(issue, instance.id);
   const recoveryHead = refreshHead ? null : unreviewedVisualRefreshHead(issue, instance.id);
   const visualHead = refreshHead ?? recoveryHead;
+  let validatedBaseSha: string | null = null;
   if (visualHead && readyGate) {
     const earlyCwd = resolveAutoMergeCwd(issue.repo);
     if (!earlyCwd.ok) {
@@ -940,18 +976,8 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     }
     const earlyApproval = readMergeApproval(issue.id, instance.id);
     if (earlyApproval && earlyApproval.headSha === visualHead) {
-      const ready = await readyGate({
-        issueId: issue.id,
-        workflowInstanceId: instance.id,
-        round: issue.currentRound,
-        cwd: earlyCwd.cwd,
-        number: issue.prNumber,
-        expectedHeadSha: earlyApproval.headSha,
-        baseRef: issue.baseBranch,
-        timeoutMs: readyCiConfig.timeoutMs,
-        stallTimeoutMs: readyCiConfig.stallTimeoutMs,
-        intervalMs: readyCiConfig.intervalMs,
-      });
+      const ready = await readyGate(readyOptions(issue, instance.id, earlyCwd.cwd, earlyApproval.headSha));
+      if (ready.kind === "proceed") validatedBaseSha = ready.baseSha ?? null;
       const handled = await handleReadyOutcome(issue, instance.id, earlyApproval.headSha, ready);
       if (handled.action === "result") return handled.result;
       if (handled.mergedBySync) mergedBySync = true;
@@ -1035,19 +1061,8 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   // NOT-747 routes to one re-review pinned to the new head. Skipped when the
   // NOT-967 refresh path above already ran the gate for this head.
   if (fastHeadSha === null && readyGate) {
-    const ready = await readyGate({
-      issueId: issue.id,
-      workflowInstanceId: instance.id,
-      round: issue.currentRound,
-      cwd: resolvedCwd.cwd,
-      number: issue.prNumber,
-      // NOT-747: the gate compares the sampled head with the persisted approval.
-      expectedHeadSha: approval.headSha,
-      baseRef: issue.baseBranch,
-      timeoutMs: readyCiConfig.timeoutMs,
-      stallTimeoutMs: readyCiConfig.stallTimeoutMs,
-      intervalMs: readyCiConfig.intervalMs,
-    });
+    const ready = await readyGate(readyOptions(issue, instance.id, resolvedCwd.cwd, approval.headSha));
+    if (ready.kind === "proceed") validatedBaseSha = ready.baseSha ?? null;
     const handled = await handleReadyOutcome(issue, instance.id, approval.headSha, ready);
     if (handled.action === "result") return handled.result;
     if (handled.mergedBySync) mergedBySync = true;
@@ -1057,7 +1072,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   // latest-base ancestry (covers any base landing between the gate verdict
   // and this call, e.g. during the visual-evidence refresh).
   if (!mergedBySync && mergePrImpl === realMergePr) {
-    const site = await mergeSiteStaleBase(issue, instance.id, approval.headSha, resolvedCwd.cwd);
+    const site = await mergeSiteStaleBase(issue, instance.id, approval.headSha, resolvedCwd.cwd, validatedBaseSha);
     if (site?.action === "result") return site.result;
     if (site?.mergedBySync) mergedBySync = true;
   }
@@ -1098,7 +1113,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       baseBranch: issue.baseBranch,
       prNumber: issue.prNumber,
       mergeReason: merge.reason,
-      mergePr: mergePrImpl,
+      mergePr: checkedSyncRetry(issue, instance.id),
       approvedHeadSha: approval.headSha,
     });
     if (sync.outcome === "merged") {

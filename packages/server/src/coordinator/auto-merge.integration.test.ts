@@ -3199,7 +3199,7 @@ function makeGate1050(opts: {
     },
     async latestBaseTip() {
       script.log.push("latestBaseTip");
-      return opts.ancestryByHead?.(script.head).tip ?? "base-tip";
+      return opts.ancestryByHead?.(script.head).tip ?? execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
     },
     async isAncestor({ descendant }) {
       const a = opts.ancestryByHead?.(descendant);
@@ -3229,6 +3229,29 @@ function makeGate1050(opts: {
 function handoff1050(headSha: string) {
   return { ...cleanHandoff, headSha };
 }
+
+test("NOT-1050: a different contained base at the merge site requires another CI check", async () => {
+  const head = realFixtureHead("NOT-1050 merge site");
+  const gh = installStubGh(head);
+  try {
+    const gate = makeGate1050({
+      head,
+      draft: false,
+      ancestryByHead: () => ({ tip: "earlier-base", ancestor: true }),
+      runsByHead: { [head]: [[run1050(1, "success")], [run1050(2, "failure")]] },
+    });
+    gate.use();
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, handoff1050(head));
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(gate.script.log.filter((line) => line.startsWith("listRuns")).length, 2);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+  } finally {
+    gh.restore();
+  }
+});
 
 test("one CI per PR: pending B never merges on green A, then exactly one pinned merge of B after B passes", async () => {
   const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
