@@ -392,17 +392,32 @@ function refreshStopReason(branch: string, step: string, detail: string): string
 
 /** Explicit identity for the pre-launch merge commit — coordinator-managed
  * worktrees may lack user.name/email, and the merge must not depend on whatever
- * a worker happened to configure (mirrors the salvage commit above). */
-const RETRY_MERGE_IDENTITY_ARGS = [
+ * a worker happened to configure (mirrors the salvage commit above). The same
+ * per-invocation `-c` overrides keep this autonomous merge independent of the
+ * repository's interactive policy: a required signing key or a rejecting
+ * pre-merge/commit hook must never turn a cleanly mergeable divergence into a
+ * launch failure (the merge flags below repeat the intent at the command
+ * level as well). Nothing here persists — the repo config is untouched. */
+const RETRY_MERGE_ARGS = [
   "-c",
   "user.email=agent-dealer@localhost",
   "-c",
   "user.name=Agent Dealer",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "core.hooksPath=/dev/null",
 ];
 
 export type RetryBaseMergeAttempt =
   | { kind: "merged"; mergeSha: string }
-  | { kind: "conflict"; conflictedFiles: string[]; detail: string };
+  | { kind: "conflict"; conflictedFiles: string[]; detail: string }
+  /** The merge failed for an operational reason (hook/signing policy is bypassed
+   * above, so: timeout, a missing-object fetch failure, another transient Git
+   * error) with NO unmerged paths, and the checkout was restored to the
+   * original tip clean. Not a conflict — the caller defers via
+   * `base_unavailable` so a later retry can attempt the merge again. */
+  | { kind: "failed"; detail: string };
 
 /**
  * NOT-987: merge the exact fetched `baseSha` into the owned clean retry worktree
@@ -412,7 +427,13 @@ export type RetryBaseMergeAttempt =
  * restored to `tipSha` clean — the branch tip never moves on a failed merge.
  * A successful merge is verified to descend from both tips with a clean index
  * before it is reported, so a launch can never start from a half-merged tree.
- * Never throws: every failure returns `conflict` for the caller to hold.
+ * Never throws. A failure with actual unmerged paths is a genuine `conflict`
+ * for the caller to hold; a failure with none (after restoration to the clean
+ * original tip) is `failed`, so the caller follows the retryable
+ * `base_unavailable` path instead of creating a human conflict hold for what
+ * may be a transient Git error. A failure that could not even restore the
+ * clean tip stays a `conflict` — the checkout state is unknown/dirty, which
+ * only a human should untangle.
  */
 async function attemptRetryBaseMerge(opts: {
   worktreePath: string;
@@ -423,7 +444,19 @@ async function attemptRetryBaseMerge(opts: {
   const boundMs = clampFetchTimeoutMs(opts.timeoutMs);
   let mergeError: string | null = null;
   try {
-    await git(opts.worktreePath, [...RETRY_MERGE_IDENTITY_ARGS, "merge", "--no-edit", opts.baseSha], boundMs);
+    await git(
+      opts.worktreePath,
+      [
+        ...RETRY_MERGE_ARGS,
+        "merge",
+        "--no-edit",
+        "--no-verify",
+        "--no-gpg-sign",
+        "--no-verify-signatures",
+        opts.baseSha,
+      ],
+      boundMs
+    );
   } catch (err) {
     mergeError = (err as Error).message;
   }
@@ -466,15 +499,29 @@ async function attemptRetryBaseMerge(opts: {
   }
   const headAfter = await revParseHead(opts.worktreePath).catch(() => null);
   const cleanAfter = await isWorktreeClean(opts.worktreePath).catch(() => false);
+  const restored = headAfter === opts.tipSha && cleanAfter;
+  // Only actual unmerged paths are a genuine conflict. A nonzero merge with
+  // none — a hook/signing rejection the bypassed policy somehow still caused,
+  // a timeout, a missing-object fetch failure, any other transient Git error —
+  // is operational: once the checkout above is restored clean, the caller
+  // defers (`base_unavailable`) instead of holding for a human. When the
+  // unmerged-path listing itself failed (null) we cannot prove a conflict, so
+  // a restored checkout is likewise operational, not a hold. Restoration
+  // failure stays a conflict either way (see the helper doc).
+  const genuineConflict = conflictedFiles !== null && conflictedFiles.length > 0;
   const baseDetail =
     conflictedFiles !== null && conflictedFiles.length > 0
       ? `conflicted in ${conflictedFiles.join(", ")}`
-      : `failed: ${mergeError}`;
-  const detail =
-    headAfter === opts.tipSha && cleanAfter
-      ? `${baseDetail} and was aborted, restoring ${shortSha(opts.tipSha)} clean`
-      : `${baseDetail}; aborting it could not fully restore the checkout (HEAD ${headAfter ? shortSha(headAfter) : "unreadable"}, clean ${cleanAfter})`;
-  return { kind: "conflict", conflictedFiles: conflictedFiles ?? [], detail };
+      : conflictedFiles === null
+        ? `failed (its unmerged paths could not be listed): ${mergeError}`
+        : `failed without unmerged paths: ${mergeError}`;
+  const detail = restored
+    ? `${baseDetail} and was aborted, restoring ${shortSha(opts.tipSha)} clean`
+    : `${baseDetail}; aborting it could not fully restore the checkout (HEAD ${headAfter ? shortSha(headAfter) : "unreadable"}, clean ${cleanAfter})`;
+  if (genuineConflict || !restored) {
+    return { kind: "conflict", conflictedFiles: conflictedFiles ?? [], detail };
+  }
+  return { kind: "failed", detail };
 }
 
 /**
@@ -1302,6 +1349,9 @@ export type DeveloperWorktreeResolution =
    * exactly the false-divergence bug, so the start is deferred the same way.
    * NOT-917: so does a failed retry-branch refresh (base fetch, blob materialization
    * or fast-forward) — the developer never launches on the stale checkout.
+   * NOT-987: so does an operational failure of the pre-launch base merge (no
+   * unmerged paths, checkout restored clean) — a genuine merge conflict is a
+   * `conflict` hold instead.
    */
   | { kind: "base_unavailable"; reason: string };
 
@@ -1626,6 +1676,15 @@ export async function resolveDeveloperWorktree(opts: {
                 mergeDetail: attempt.detail,
               });
             }
+            if (attempt.kind === "failed") {
+              // Operational failure, no unmerged paths, checkout already
+              // restored to the clean original tip by the helper: defer like
+              // a failed base fetch instead of holding for a human.
+              return {
+                kind: "base_unavailable",
+                reason: refreshStopReason(opts.branchName, `merge origin/${opts.baseBranch}`, attempt.detail),
+              };
+            }
             baseRefresh = {
               fromSha: tipSha,
               toSha: attempt.mergeSha,
@@ -1861,6 +1920,24 @@ export async function resolveDeveloperWorktree(opts: {
           baseSha: pendingMerge.baseSha,
           mergeDetail: attempt.detail,
         });
+      }
+      if (attempt.kind === "failed") {
+        // Operational failure, no unmerged paths: the helper already restored
+        // this just-created checkout to the clean original tip. Removing it
+        // restores the no-checkout state, then defer like a failed base fetch
+        // instead of holding for a human; a later retry recreates the
+        // checkout and re-attempts the merge. (If removal itself fails, the
+        // clean leftover is simply reused by that later retry.)
+        try {
+          await removeWorktree({ repo: opts.repo, path: worktreePath });
+          await pruneWorktrees(opts.repo);
+        } catch {
+          // Fall through: still deferred, never launched from here.
+        }
+        return {
+          kind: "base_unavailable",
+          reason: refreshStopReason(opts.branchName, `merge origin/${opts.baseBranch}`, attempt.detail),
+        };
       }
       baseRefresh = {
         fromSha: pendingMerge.tipSha,

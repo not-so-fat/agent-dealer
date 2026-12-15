@@ -2038,6 +2038,87 @@ test("NOT-917/NOT-987: dirty files and untracked files are preserved; clean dive
   }
 });
 
+test("NOT-987: rejecting hooks and required signing do not block the clean pre-launch merge, and an operational merge failure (no unmerged paths) defers as base_unavailable instead of a conflict hold", async () => {
+  // Policy independence: every commit hook rejects, signing is required and
+  // signature verification of the (unsigned) base commit is demanded — the
+  // autonomous merge must still land, because none of that is a conflict.
+  {
+    const fx = await makeStalePartialClone("merge-policy");
+    try {
+      const own = commitFileAs(fx.leftover, "own-work.txt", "mine\n", "own work");
+      const hooksDir = path.join(fx.root, "hooks");
+      fs.mkdirSync(hooksDir);
+      for (const hook of ["pre-commit", "pre-merge-commit", "commit-msg"]) {
+        fs.writeFileSync(path.join(hooksDir, hook), "#!/bin/sh\necho 'policy hook rejects this commit' >&2\nexit 1\n", { mode: 0o755 });
+      }
+      git(fx.clone, "config", "core.hooksPath", hooksDir);
+      git(fx.clone, "config", "commit.gpgsign", "true");
+      git(fx.clone, "config", "merge.verifySignatures", "true");
+      const resolved = await resolve917(fx, "s-917-merge-policy");
+      assert.equal(resolved.kind, "reused");
+      if (resolved.kind !== "reused") return;
+      const head = git(resolved.path, "rev-parse", "HEAD");
+      assert.equal(await adapter.isAncestor(fx.clone, own, head), true, "own tip is an ancestor of the merged HEAD despite rejecting hooks");
+      assert.equal(await adapter.isAncestor(fx.clone, fx.baseTip, head), true, "base tip is an ancestor of the merged HEAD despite required signing");
+      assert.equal(fs.readFileSync(path.join(resolved.path, "own-work.txt"), "utf8"), "mine\n", "own edit survives");
+      assert.equal(fs.readFileSync(path.join(resolved.path, "prereq.ts"), "utf8"), "export const PREREQ = 'merged prerequisite';\n", "base edit survives");
+      assert.equal(git(resolved.path, "status", "--porcelain"), "", "index and worktree clean");
+      assert.equal(git(resolved.path, "log", "-1", "--format=%G?"), "N", "merge commit is unsigned: repo signing policy was not applied to the autonomous merge");
+    } finally {
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+
+  // Operational failure: the merge command fails with NO unmerged paths (here
+  // injected at the git runner, as a timeout / missing-object fetch failure /
+  // transient Git error would surface). Both shapes must defer as
+  // base_unavailable — never a human conflict hold — with the original tip
+  // preserved clean, and a later resolution must merge and launch.
+  for (const shape of ["leftover", "created"] as const) {
+    const fx = await makeStalePartialClone(`merge-opfail-${shape}`);
+    try {
+      const own = commitFileAs(fx.leftover, "own-work.txt", "mine\n", "own work");
+      const sessionId = `s-917-merge-opfail-${shape}`;
+      const target = path.join(worktreesRoot(fx.clone), `${sessionId}-developer`);
+      if (shape === "created") {
+        fs.rmSync(fx.leftover, { recursive: true, force: true });
+        await withRepoLock(fx.clone, async () => execFileSync("git", ["worktree", "prune"], { cwd: fx.clone }));
+      }
+      const stopMerge = failGitWhen((a) => a.includes("merge") && a.includes("--no-edit"), "injected merge failure");
+      let resolved: Awaited<ReturnType<typeof resolve917>>;
+      try {
+        resolved = await resolve917(fx, sessionId);
+      } finally {
+        stopMerge();
+      }
+      assert.equal(resolved.kind, "base_unavailable", `${shape}: operational merge failure defers, no conflict hold`);
+      if (resolved.kind !== "base_unavailable") return;
+      assert.match(resolved.reason, /refreshing retry branch .*\(merge origin\/main\)/, shape);
+      assert.match(resolved.reason, /failed without unmerged paths/, shape);
+      assert.match(resolved.reason, /injected merge failure/, shape);
+      assert.match(resolved.reason, /was aborted, restoring [0-9a-f]{12} clean/, shape);
+      assert.equal(git(fx.clone, "rev-parse", fx.branch), own, `${shape}: original branch tip preserved`);
+      if (shape === "leftover") {
+        assert.equal(git(fx.leftover, "rev-parse", "HEAD"), own, "checkout restored at the original tip");
+        assert.equal(git(fx.leftover, "status", "--porcelain"), "", "checkout clean after the abort");
+      } else {
+        assert.equal(fs.existsSync(target), false, "no checkout left behind for a deferred launch");
+      }
+
+      // The deferral spent no hold: the next resolution merges cleanly.
+      const retried = await resolve917(fx, `${sessionId}-retry`);
+      assert.equal(retried.kind, shape === "leftover" ? "reused" : "created", `${shape}: retry after the deferral launches`);
+      if (retried.kind !== "reused" && retried.kind !== "created") return;
+      const head = git(retried.path, "rev-parse", "HEAD");
+      assert.equal(await adapter.isAncestor(fx.clone, own, head), true, `${shape}: own tip is an ancestor of the merged HEAD on retry`);
+      assert.equal(await adapter.isAncestor(fx.clone, fx.baseTip, head), true, `${shape}: base tip is an ancestor of the merged HEAD on retry`);
+      assert.equal(git(retried.path, "status", "--porcelain"), "", `${shape}: clean on retry`);
+    } finally {
+      fs.rmSync(fx.root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("NOT-917: a failed base fetch, materialization or fast-forward stops before launch with a specific reason and leaves the checkout as found", async () => {
   const cases: Array<{ tag: string; matches: (a: readonly string[]) => boolean; reason: RegExp }> = [
     { tag: "fetch", matches: (a) => a.join(" ") === "fetch origin main", reason: /refreshing retry branch .*\(fetch_base\): git fetch origin main failed/ },
