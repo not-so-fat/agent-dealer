@@ -3712,3 +3712,92 @@ test("one CI per PR: spent sync budget survives retry_merge resolution; a later 
     gh.restore();
   }
 });
+
+test("one CI per PR: failed post-push checks charge the sync budget at push; retry review then a second landing holds 1 of 1 with no second push", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
+  // Post-push checks on the synced head FAIL: the sync pushes first, then
+  // escalates — the pushed base update must already be charged by then.
+  let checksResult: "success" | "failure" = "failure";
+  setConflictSyncGithubForTests({ checksSnapshot: async () => checksResult });
+  const gh = installStubGh(B);
+  try {
+    const landing = { tip: baseMovedSha, second: false };
+    const gate = makeGate1050({
+      head: B,
+      draft: true,
+      ancestryByHead: (head) => ({
+        tip: landing.tip,
+        ancestor: head === B ? false : !landing.second,
+      }),
+    });
+    gate.use();
+    const tip1050 = () => execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    const openEscalation1050 = (id: string) =>
+      listHumanActionsForIssue(id).find((a) => a.actionType === "policy_escalation" && a.status === "open")!;
+    const syncPayloads1050 = (id: string) =>
+      listWorkflowEventsForIssue(id)
+        .filter((e) => e.type === "auto_merge.conflict_sync")
+        .map((e) => JSON.parse(e.payloadJson!) as Record<string, unknown>);
+
+    // First landing (C): the sync pushes the merged head, checks fail, and
+    // the finalize escalates — but the budget is spent at the push.
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    const syncedSha = tip1050();
+    assert.notEqual(syncedSha, B, "the base update was pushed before checks failed");
+    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /checks failed on the merged head/);
+    assert.deepEqual(gh.mergeCalls(), []);
+    const instanceId = getActiveWorkflowInstance(issueId)!.id;
+    assert.deepEqual(
+      postApprovalSyncBudget(issueId, instanceId),
+      { used: 1, limit: 1, tips: [baseMovedSha] },
+      "a pushed base update counts even though post-push checks failed"
+    );
+    const firstSyncs = syncPayloads1050(issueId);
+    assert.equal(firstSyncs.filter((p) => p.outcome === "base_update_pushed").length, 1);
+    assert.equal(firstSyncs.filter((p) => p.outcome === "rereview_queued").length, 0, "no re-review was queued");
+    const pushed = firstSyncs.find((p) => p.outcome === "base_update_pushed")!;
+    assert.equal(pushed.baseSha, baseMovedSha);
+    assert.equal(pushed.headSha, syncedSha);
+    assert.equal(pushed.approvedHeadSha, B);
+
+    // Retry routes the pushed head through review — no second push, no merge.
+    checksResult = "success";
+    gate.script.head = syncedSha;
+    gh.setHead(syncedSha);
+    const resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assertOneReviewerPinnedTo(issueId, syncedSha);
+    assert.equal(tip1050(), syncedSha, "retry pushes nothing");
+
+    // Second landing (D): approving the synced head must hold at the spent
+    // budget BEFORE any push — the failed-checks push already spent it.
+    fs.writeFileSync(path.join(origin, "other.txt"), "d\n");
+    execFileSync("git", ["add", "."], { cwd: origin });
+    execFileSync("git", ["commit", "-m", "D second landing"], { cwd: origin });
+    landing.tip = execFileSync("git", ["rev-parse", "HEAD"], { cwd: origin, encoding: "utf8" }).trim();
+    landing.second = true;
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /no push was made/);
+    assert.equal(tip1050(), syncedSha, "no second automatic base-update push");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no duplicate review");
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: [baseMovedSha] });
+    assert.equal(syncPayloads1050(issueId).filter((p) => p.outcome === "base_update_pushed").length, 1);
+    assert.equal(syncPayloads1050(issueId).filter((p) => p.outcome === "rereview_queued").length, 0);
+  } finally {
+    gh.restore();
+  }
+});

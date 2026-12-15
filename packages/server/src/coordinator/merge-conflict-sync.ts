@@ -318,11 +318,17 @@ export const POST_APPROVAL_SYNC_LIMIT = 1;
 /**
  * NOT-1050: the shared post-approval sync + re-review budget for this workflow
  * instance, counted from the same durable audit events as
- * {@link mergeSyncRereviewSpent} (merge-entry `rereview_queued` syncs).
- * Successful base updates count once per distinct base tip synced;
- * finalizes, recovery sweeps, and replays re-read the same events, so the
+ * {@link mergeSyncRereviewSpent}. A merge-entry base update is charged the
+ * moment its push succeeds (`base_update_pushed`, audited before the fallible
+ * post-push checks poll), and the later `rereview_queued` audit for the same
+ * tip dedupes against it — so an update whose checks then fail, time out, or
+ * cannot be confirmed still spends the one update, and a retry that routes
+ * the pushed head through review cannot earn a second automatic push.
+ * Successful base updates count once per distinct base tip synced; a verified
+ * no-op merge ("Already up to date", head unchanged) is never charged.
+ * Finalizes, recovery sweeps, and replays re-read the same events, so the
  * count persists across retries and can never double-spend. `used` is the
- * number of distinct tips already synced onto a re-reviewed head.
+ * number of distinct tips already synced onto a pushed head.
  *
  * Repair round 2: the budget is per workflow instance, not per episode — a
  * `human_action.resolved` (retry_merge after a hold, a repair click, …) does
@@ -348,7 +354,11 @@ export function postApprovalSyncBudget(
         entry?: unknown;
         baseSha?: unknown;
       };
-      if (payload.entry !== undefined || payload.outcome !== "rereview_queued") continue;
+      if (
+        payload.entry !== undefined ||
+        (payload.outcome !== "rereview_queued" && payload.outcome !== "base_update_pushed")
+      )
+        continue;
       tips.add(typeof payload.baseSha === "string" && payload.baseSha ? payload.baseSha : "(unknown tip)");
     } catch {
       // unreadable audit payload cannot mark a sync
@@ -447,7 +457,12 @@ export function pendingDeferredBaseSync(
     } else if (e.type === "auto_merge.conflict_sync") {
       try {
         const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown };
-        if (payload.outcome === "synced" || payload.outcome === "merged" || payload.outcome === "rereview_queued") {
+        if (
+          payload.outcome === "synced" ||
+          payload.outcome === "merged" ||
+          payload.outcome === "rereview_queued" ||
+          payload.outcome === "base_update_pushed"
+        ) {
           pending = null;
         }
       } catch {
@@ -1171,6 +1186,25 @@ export async function runMergeConflictSync(opts: {
     await cleanupSyncCheckout(repoPath, syncPath);
     const detail = err instanceof Error ? err.message : String(err);
     return failed(`could not push the synced branch: ${detail}`);
+  }
+
+  // NOT-1050 (repair round 3): charge the post-approval budget NOW, at the
+  // successful push — before the fallible checks poll and tip confirmation
+  // below. Counting only the later `rereview_queued` audit let a pushed head
+  // whose checks failed (or timed out, or could not be confirmed) spend
+  // nothing, so a retry routing that head through review could earn a second
+  // automatic base update in the same instance. A verified no-op merge
+  // (`mergeChangedHead === false`, head unchanged) pushes nothing new and is
+  // never charged; an unreadable head (`null`) is not verified no-op, so it
+  // charges by base tip. The success path's `rereview_queued` audit below
+  // names the same tip and dedupes in {@link postApprovalSyncBudget}.
+  if (!pushOnly && mergeChangedHead !== false) {
+    auditSync(auditInput, "base_update_pushed", {
+      baseSha: base.sha,
+      approvedHeadSha: opts.approvedHeadSha,
+      headSha: headAfterMerge,
+      mergeChangedHead,
+    });
   }
 
   // NOT-354: the push-only entries stop at the push — the deferred CI wait

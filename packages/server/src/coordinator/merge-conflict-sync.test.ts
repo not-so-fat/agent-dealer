@@ -16,7 +16,9 @@ const { startWorkflow } = await import("./commands.js");
 const { appendWorkflowEvent, getActiveWorkflowInstance } = await import(
   "../repository/workflow-events.js"
 );
-const { conflictRepairSpent, isMergeConflictFailure } = await import("./merge-conflict-sync.js");
+const { conflictRepairSpent, isMergeConflictFailure, postApprovalSyncBudget } = await import(
+  "./merge-conflict-sync.js"
+);
 
 before(() => {
   migrate();
@@ -160,6 +162,7 @@ const {
   queueConflictRepairRound,
   runMergeConflictSync,
   setConflictSyncGitExecForTests,
+  setConflictSyncGithubForTests,
 } = await import("./merge-conflict-sync.js");
 const { claimWorkItem, getWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { getIssue } = await import("../repository/issues.js");
@@ -594,5 +597,92 @@ test("NOT-976: a deferred sync that actually conflicts keeps the bound — repai
     } finally {
       setConflictSyncGitExecForTests(null);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1050 (repair round 3): the post-approval budget is charged at the push
+// (`base_update_pushed`), deduped against the later `rereview_queued` audit
+// for the same tip, and never charged for a verified no-op merge.
+
+function emitBudgetSync(issueId: string, instanceId: string, payload: Record<string, unknown>): void {
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "auto_merge.conflict_sync",
+    actorType: "system",
+    stage: "final_review",
+    round: 1,
+    payload: { branch: "issue-1", baseBranch: "main", ...payload },
+  });
+}
+
+test("NOT-1050: postApprovalSyncBudget counts a pushed tip once across pushed+rereview audits, per distinct tip, merge entry only", () => {
+  const { issueId, instanceId } = newIssueWithWorkflow();
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+
+  // The push-time charge alone (checks later failed, no rereview_queued).
+  emitBudgetSync(issueId, instanceId, { outcome: "base_update_pushed", baseSha: "tip-c", headSha: "h1" });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["tip-c"] });
+
+  // The success-path re-review audit for the same tip must not double-count.
+  emitBudgetSync(issueId, instanceId, { outcome: "rereview_queued", baseSha: "tip-c", headSha: "h1" });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["tip-c"] });
+
+  // Push-only entries never charge the post-approval budget.
+  emitBudgetSync(issueId, instanceId, { outcome: "synced", entry: "base_advanced", baseSha: "tip-d" });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["tip-c"] });
+
+  // A distinct tip synced by a pushed merge-entry update counts separately.
+  emitBudgetSync(issueId, instanceId, { outcome: "base_update_pushed", baseSha: "tip-d", headSha: "h2" });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 2, limit: 1, tips: ["tip-c", "tip-d"] });
+});
+
+test("NOT-1050: a verified no-op merge-entry sync (already up to date) pushes without charging the budget", async () => {
+  const { local, baseMovedSha } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  // Bring the branch onto the moved base by hand first: the sync's merge is
+  // then "Already up to date" — a verified no-op that must not be charged.
+  g(local, "fetch", "-q", "origin");
+  g(local, "checkout", "-q", "issue-1");
+  g(local, "merge", "-q", "--no-edit", "origin/main");
+  g(local, "push", "-q", "origin", "issue-1");
+  const headSha = g(local, "rev-parse", "HEAD");
+  g(local, "checkout", "-q", "main");
+  assert.equal(contains(local, baseMovedSha, "issue-1"), true);
+
+  const { issueId, instanceId } = developingIssueIn(local);
+  const calls = recordGit();
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha: headSha,
+    });
+    assert.deepEqual(result, { outcome: "merged" });
+    assert.deepEqual(
+      calls.filter((a) => a[0] === "push"),
+      [["push", "-u", "origin", "HEAD:refs/heads/issue-1"]],
+      "the plain (no-op) push still runs"
+    );
+    assertSafeGit(calls);
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+    const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+    const outcomes = listWorkflowEventsForIssue(issueId)
+      .filter((e) => e.type === "auto_merge.conflict_sync")
+      .map((e) => (JSON.parse(e.payloadJson!) as { outcome?: string }).outcome);
+    assert.ok(!outcomes.includes("base_update_pushed"), "a verified no-op is never charged");
+    assert.ok(!outcomes.includes("rereview_queued"), "a verified no-op never re-reviews");
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
   }
 });
