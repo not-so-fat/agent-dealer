@@ -993,3 +993,36 @@ test("NOT-991: operator round prompt says to omit followUp on fixed and rejected
   assert.match(prompt, /every `follow_up` finding must carry a `followUp` proposal object/);
   assert.match(prompt, /missing, null or malformed proposal on a `follow_up` finding holds the round/);
 });
+
+// NOT-1008: the one re-ask turn carries the payload-free validation error and the
+// carried fingerprints, and asks only for a corrected report block — no new edits.
+// An ordinary operator prompt renders none of it.
+test("NOT-1008: operator re-ask prompt carries the validation error and carried fingerprints with no new edits", () => {
+  const base = {
+    taskSnapshot,
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+    operatorRound: {
+      trigger: "changes_requested" as const,
+      findings: [
+        { fingerprint: "regression-a", severity: "blocking", title: "Regression A", rationale: "AC1 broke" },
+        { fingerprint: "regression-b", severity: "blocking", title: "Regression B", rationale: "AC2 broke" },
+      ],
+    },
+  };
+  const ordinary = buildDeveloperPrompt(base);
+  assert.doesNotMatch(ordinary, /report re-ask/);
+  assert.doesNotMatch(ordinary, /corrected report only/);
+
+  const error =
+    "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)";
+  const prompt = buildDeveloperPrompt({ ...base, operatorRound: { ...base.operatorRound, reask: { error } } });
+  assert.match(prompt, /## Operator-round report re-ask — corrected report only/);
+  assert.ok(prompt.includes(error), "prompt carries the payload-free validation error verbatim");
+  assert.match(prompt, /Carried fingerprints \(classify each exactly once, with a disposition\):/);
+  assert.match(prompt, /- `regression-a`/);
+  assert.match(prompt, /- `regression-b`/);
+  assert.match(prompt, /Make no new edits and no new commits in this re-ask/);
+  assert.match(prompt, /only a corrected operator-round block/);
+});

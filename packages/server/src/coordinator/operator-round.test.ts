@@ -5,7 +5,11 @@
 // mismatched SHA still hold, with diagnostics naming the field and no payload echo.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { evaluateOperatorHandoff, extractOperatorReport } from "./operator-round.js";
+import {
+  evaluateOperatorHandoff,
+  extractOperatorReport,
+  isRepairableOperatorReportError,
+} from "./operator-round.js";
 import type { OperatorCarriedFinding } from "../repository/operator-rounds.js";
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -206,4 +210,243 @@ test("NOT-991: a valid follow_up proposal proceeds and is carried into the filin
   const decision = evaluate(extracted.report);
   assert.equal(decision.kind, "proceed");
   if (decision.kind === "proceed") assert.deepEqual(decision.followUps[0]?.followUp, proposal);
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1008: a malformed operator-round report re-asks once instead of holding a
+// finished PR for a human. Repairable: missing/invalid disposition (NOT-1004),
+// duplicate fingerprints (NOT-1005), unknown fingerprints. The re-ask decision
+// carries only the payload-free validation error; a second invalid report holds
+// (saying the re-ask was already tried) and a valid second report proceeds.
+
+test("NOT-1008: only disposition, duplicate and unknown-fingerprint errors classify as repairable", () => {
+  assert.equal(
+    isRepairableOperatorReportError(
+      "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)"
+    ),
+    true
+  );
+  assert.equal(isRepairableOperatorReportError("finding(s) classified more than once (regression-a)"), true);
+  assert.equal(
+    isRepairableOperatorReportError("the report classifies finding(s) the last review did not raise (made-up)"),
+    true
+  );
+  // Genuine holds and other schema failures stay non-repairable.
+  assert.equal(
+    isRepairableOperatorReportError(
+      "the operator-round report does not match the contract (findings[0].followUp: expected object, received null)"
+    ),
+    false
+  );
+  assert.equal(isRepairableOperatorReportError("the operator-round report is not valid JSON"), false);
+  assert.equal(isRepairableOperatorReportError("the operator session ended without an operator-round report"), false);
+  assert.equal(isRepairableOperatorReportError(undefined), false);
+  assert.equal(isRepairableOperatorReportError(null), false);
+});
+
+test("NOT-1008 NOT-1004: a fixed finding with disposition omitted re-asks once with the payload-free error, then a valid second report proceeds", () => {
+  // The operator fixed the finding but left out "disposition":"fixed".
+  const missingDisposition = [
+    { fingerprint: "regression-a", blocking: true, rationale: "Reproduced; fixed." },
+    FIXED_OMITTED[1],
+  ];
+  const extracted = extractOperatorReport(transcript(fixedReport(missingDisposition)));
+  assert.equal(extracted.report, null);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)"
+  );
+
+  // First report: re-ask (no hold, no human action), carrying the same error.
+  const first = evaluate(null, { reportError: extracted.error });
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") {
+    assert.equal(first.error, extracted.error);
+    assert.match(first.reason, /findings\[0\]\.disposition/);
+  }
+
+  // Second report still invalid (re-ask spent): holds once, saying so.
+  const second = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 1 });
+  assert.equal(second.kind, "hold");
+  if (second.kind === "hold") {
+    assert.match(second.reason, /findings\[0\]\.disposition/);
+    assert.match(second.reason, /re-ask for a corrected operator-round report was already tried once/);
+    assert.equal(second.repairable, true);
+  }
+
+  // Second report corrected: proceeds exactly as a first valid report.
+  const corrected = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(corrected.report !== null, true, corrected.error);
+  const proceeded = evaluate(corrected.report, { reportReaskAttempts: 1 });
+  assert.equal(proceeded.kind, "proceed");
+  if (proceeded.kind === "proceed") assert.deepEqual(proceeded.followUps, []);
+});
+
+test("NOT-1008: an invalid disposition value re-asks without echoing the payload value", () => {
+  const sentinel = "SENTINEL-DISPOSITION-5c1e";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport([
+        { fingerprint: "regression-a", disposition: sentinel, blocking: true, rationale: "fixed" },
+        FIXED_OMITTED[1],
+      ])
+    )
+  );
+  assert.equal(extracted.report, null);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].disposition: expected one of fixed, follow_up, rejected)"
+  );
+  assert.equal((extracted.error ?? "").includes(sentinel), false);
+  const decision = evaluate(null, { reportError: extracted.error });
+  assert.equal(decision.kind, "reask");
+  if (decision.kind === "reask") assert.equal(decision.error.includes(sentinel), false);
+
+  // A report that bypassed extraction with no disposition is the same shape failure.
+  const bypassed = evaluate({
+    findings: [{ fingerprint: "regression-a", blocking: true, rationale: "fixed" }, FIXED_OMITTED[1]],
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  });
+  assert.equal(bypassed.kind, "reask");
+  if (bypassed.kind === "reask") {
+    assert.match(bypassed.error, /findings\[0\]\.disposition: expected one of fixed, follow_up, rejected/);
+  }
+});
+
+const CARRIED_THREE: OperatorCarriedFinding[] = [
+  { fingerprint: "finding-a", severity: "blocking", title: "Finding A", rationale: "A broke" },
+  { fingerprint: "finding-b", severity: "non_blocking", title: "Finding B", rationale: "B polish" },
+  { fingerprint: "finding-c", severity: "non_blocking", title: "Finding C", rationale: "C polish" },
+];
+
+test("NOT-1008 NOT-1005: one fingerprint repeated three times over distinct carried findings re-asks once, holds on a still-invalid second report, and proceeds on a corrected one", () => {
+  const duplicated = extractOperatorReport(
+    transcript(
+      fixedReport([
+        { fingerprint: "finding-a", disposition: "fixed", blocking: true, rationale: "Reproduced A; fixed." },
+        { fingerprint: "finding-a", disposition: "follow_up", blocking: false, rationale: "B filed under A.", followUp: { title: "B", description: "b", acceptanceCriteria: "- [ ] b" } },
+        { fingerprint: "finding-a", disposition: "rejected", blocking: false, rationale: "C dismissed under A." },
+      ])
+    )
+  );
+  assert.equal(duplicated.report !== null, true, duplicated.error);
+  const first = evaluate(duplicated.report, { findings: CARRIED_THREE });
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") {
+    assert.match(first.error, /finding\(s\) classified more than once \(finding-a\)/);
+  }
+
+  const second = evaluate(duplicated.report, { findings: CARRIED_THREE, reportReaskAttempts: 1 });
+  assert.equal(second.kind, "hold");
+  if (second.kind === "hold") {
+    assert.match(second.reason, /classified more than once/);
+    assert.match(second.reason, /already tried once/);
+  }
+
+  const correctedReport = {
+    findings: [
+      { fingerprint: "finding-a", disposition: "fixed", blocking: true, rationale: "Reproduced A; fixed." },
+      { fingerprint: "finding-b", disposition: "follow_up", blocking: false, rationale: "B later.", followUp: { title: "B", description: "b", acceptanceCriteria: "- [ ] b" } },
+      { fingerprint: "finding-c", disposition: "rejected", blocking: false, rationale: "C is not a defect." },
+    ],
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  };
+  const proceeded = evaluate(correctedReport, { findings: CARRIED_THREE, reportReaskAttempts: 1 });
+  assert.equal(proceeded.kind, "proceed");
+  if (proceeded.kind === "proceed") {
+    assert.deepEqual(
+      proceeded.followUps.map((f) => f.fingerprint),
+      ["finding-b"]
+    );
+  }
+});
+
+test("NOT-1008: an unknown fingerprint re-asks once, holds on a still-invalid second report, and proceeds on a corrected one", () => {
+  const unknown = {
+    findings: [
+      FIXED_OMITTED[0],
+      {
+        fingerprint: "made-up",
+        disposition: "follow_up",
+        blocking: false,
+        rationale: "new idea",
+        followUp: { title: "New idea", description: "Not raised.", acceptanceCriteria: "- [ ] idea done" },
+      },
+    ],
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  };
+  const first = evaluate(unknown);
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") {
+    assert.match(first.error, /classifies finding\(s\) the last review did not raise \(made-up\)/);
+  }
+  const second = evaluate(unknown, { reportReaskAttempts: 1 });
+  assert.equal(second.kind, "hold");
+  if (second.kind === "hold") {
+    assert.match(second.reason, /did not raise \(made-up\)/);
+    assert.match(second.reason, /already tried once/);
+  }
+  const corrected = {
+    ...unknown,
+    findings: [FIXED_OMITTED[0], { fingerprint: "regression-b", disposition: "rejected", blocking: false, rationale: "not a defect" }],
+  };
+  assert.equal(evaluate(corrected, { reportReaskAttempts: 1 }).kind, "proceed");
+});
+
+test("NOT-1008: genuine holds still hold immediately at zero re-asks — validation, SHA, blockers, out-of-scope fixes, omitted findings, exceptions", () => {
+  const valid = {
+    findings: FIXED_OMITTED,
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  };
+  const cases: Array<[string, unknown, RegExp]> = [
+    ["missing validation", { ...valid, validation: undefined }, /no local validation was recorded/],
+    [
+      "failed validation",
+      { ...valid, validation: { commands: [{ command: "npm test", result: "fail" }], passed: false } },
+      /local validation failed \(npm test\)/,
+    ],
+    ["SHA mismatch", { ...valid, finalSha: START }, /is not the published head/],
+    [
+      "unfixed blocker",
+      {
+        ...valid,
+        findings: [
+          { fingerprint: "regression-a", disposition: "follow_up", blocking: true, rationale: "later", followUp: { title: "A", description: "a", acceptanceCriteria: "- [ ] a" } },
+          FIXED_OMITTED[1],
+        ],
+      },
+      /blocking finding\(s\) not fixed/,
+    ],
+    [
+      "out-of-scope fix",
+      { ...valid, findings: [{ ...FIXED_OMITTED[0], blocking: false }, FIXED_OMITTED[1]] },
+      /non-blocking finding\(s\) were changed/,
+    ],
+    ["omitted carried finding", { ...valid, findings: [FIXED_OMITTED[0]] }, /have no disposition/],
+  ];
+  for (const [label, report, pattern] of cases) {
+    const decision = evaluate(report);
+    assert.equal(decision.kind, "hold", label);
+    if (decision.kind === "hold") assert.match(decision.reason, pattern, label);
+  }
+
+  const exception = evaluate(
+    {
+      findings: [],
+      validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+      finalSha: HEAD,
+      exception: { kind: "wrong_spec", question: "Is AC1 right?" },
+    },
+    { startHeadSha: HEAD }
+  );
+  assert.equal(exception.kind, "hold");
+  if (exception.kind === "hold") assert.match(exception.reason, /stopped before any edit/);
 });
