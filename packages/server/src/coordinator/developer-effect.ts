@@ -1321,9 +1321,11 @@ export async function runDeveloperEffect(
       worktreePath: desiredWorktreePath,
       ownerLiveness: checkDeveloperWorktreeOwnerLiveness,
       fetchTimeoutMs: developerEffectConfig.baseFetchTimeoutMs,
-      // NOT-917: a retry branch that diverged from its base stops before launch, unless
-      // this round itself owns integrating the base: a NOT-355 conflict-repair round, or
-      // a repair round on a published PR (base drift there is NOT-354/310 base sync's).
+      // NOT-917/NOT-987: an ordinary retry whose branch diverged from its base merges
+      // the freshly fetched base in its clean worktree before launch and holds only on
+      // a genuine conflict; a round that itself owns integrating the base keeps the
+      // preserved branch instead: a NOT-355 conflict-repair round, or a repair round
+      // on a published PR (base drift there is NOT-354/310 base sync's).
       divergentBase: payload.conflictRepair || issue.prNumber != null ? "integrate" : "stop",
     });
     if (resolved.kind === "base_unavailable") {
