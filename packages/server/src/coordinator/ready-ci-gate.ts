@@ -38,12 +38,23 @@
 //
 // Failure is a bounded operator handoff: a failed fresh run, Actions never
 // starting one inside the bound, an unreadable runs API, or a moved head all
-// return a non-proceed outcome that the caller escalates. NOT-1025: while
-// required CI is queued/in-progress the wait keeps polling to its ceiling
-// (45m by default in auto-merge.ts); it holds only on a completed red check
-// or on expiry without green, and each hold names which happened and how
-// long the wait actually lasted. This module never reruns, dispatches, or
-// pushes — it only reads runs and promotes the PR.
+// return a non-proceed outcome that the caller escalates. NOT-1025 raised the
+// window (45m by default in auto-merge.ts); NOT-1044 keeps polling the same
+// fresh required run past that window: a required run already queued or
+// in-progress at the deadline is tracked by id and head, failures and success
+// are still evaluated on every poll at the normal cadence, and a different
+// run cannot substitute for the tracked one. Missing runs and unavailable
+// evidence keep the original window — past the window, extension requires
+// every required workflow to be covered on the current poll by either its
+// pinned pending run or an authorizing green result, so a pending run for
+// one workflow never covers another workflow that never started or whose
+// only fresh run completed skipped. Past the window a tracked pending run
+// holds only once it has shown no genuine progress (first observation,
+// then a status/conclusion change for that same run or job advancement
+// within that run) for the
+// stall bound (`READY_CI_STALL_TIMEOUT_MS`, default 90m); repeated identical
+// reads and unrelated runs never reset that clock. This module never reruns,
+// dispatches, or pushes — it only reads runs and promotes the PR.
 //
 // Crash/retry safety: the pre-promotion snapshot lives in a workflow event, so
 // a re-entry after `gh pr ready` (crash recovery, or the operator's
@@ -60,6 +71,22 @@ export const READY_CI_GH_TIMEOUT_MS = 20_000;
 
 export const READY_PROMOTED_EVENT = "auto_merge.ready_promoted" as const;
 
+/**
+ * NOT-1044: default stall bound for a tracked pending ready-head run past
+ * the normal wait window. `READY_CI_STALL_TIMEOUT_MS` overrides it; unset or
+ * invalid (non-positive-integer) values fall back to this default.
+ */
+export const READY_CI_DEFAULT_STALL_TIMEOUT_MS = 5_400_000;
+
+/** Statuses that mean a run is still pending (queued or running) rather than decided. */
+const PENDING_STATUSES = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
+
+function resolveStallTimeoutMs(value: number | undefined): number {
+  return value !== undefined && Number.isInteger(value) && value > 0
+    ? value
+    : READY_CI_DEFAULT_STALL_TIMEOUT_MS;
+}
+
 export interface ReadyCiPrView {
   isDraft: boolean;
   headSha: string;
@@ -74,6 +101,27 @@ export interface ReadyCiRun {
   name: string | null;
 }
 
+/** One job of a tracked pending run, as read for stall-progress detection. */
+export interface ReadyCiJob {
+  id: number;
+  name: string | null;
+  status: string | null;
+  conclusion: string | null;
+}
+
+/**
+ * NOT-1044: stable signature of a run's jobs (sorted by id, then name).
+ * A run commonly stays `in_progress` while individual jobs start or finish,
+ * so a signature change here is genuine progress even when the run-level
+ * status/conclusion never moves; identical job reads never change it.
+ */
+function jobsSignatureOf(jobs: ReadyCiJob[]): string {
+  return [...jobs]
+    .sort((a, b) => a.id - b.id || String(a.name ?? "").localeCompare(String(b.name ?? "")))
+    .map((j) => `${j.id}:${j.name ?? ""}:${j.status ?? ""}:${j.conclusion ?? ""}`)
+    .join(",");
+}
+
 /** The `gh`/git reads the gate needs — a seam so tests never shell out. */
 export interface ReadyCiGh {
   /** Throws on any `gh` failure. */
@@ -82,6 +130,13 @@ export interface ReadyCiGh {
   markReady(opts: { cwd: string; number: number }): Promise<void>;
   /** Actions runs for exactly `headSha`. Throws on any `gh` failure. */
   listRunsForHead(opts: { cwd: string; headSha: string }): Promise<ReadyCiRun[]>;
+  /**
+   * Jobs of one run, for stall-progress detection. Optional: implementations
+   * without it fall back to run-level status/conclusion progress only.
+   * Throws on any `gh` failure (the gate then keeps the last known jobs
+   * signature — a failed read is neither progress nor a change).
+   */
+  listJobsForRun?(opts: { cwd: string; runId: number }): Promise<ReadyCiJob[]>;
   /** Base-ref workflows that run on `ready_for_review`. null = unknown. */
   readyWorkflows(opts: { cwd: string; baseRef: string }): Promise<ReadyWorkflow[] | null>;
 }
@@ -212,6 +267,29 @@ function parseRuns(stdout: string): ReadyCiRun[] {
   return out;
 }
 
+function parseJobs(stdout: string): ReadyCiJob[] {
+  const rows = JSON.parse(stdout) as unknown;
+  const jobsRaw =
+    rows != null && typeof rows === "object" && !Array.isArray(rows) && Array.isArray((rows as { jobs?: unknown }).jobs)
+      ? ((rows as { jobs: unknown[] }).jobs)
+      : Array.isArray(rows)
+        ? rows
+        : null;
+  if (jobsRaw == null) throw new Error("gh run view returned no jobs array");
+  const out: ReadyCiJob[] = [];
+  for (const raw of jobsRaw) {
+    const j = raw as Record<string, unknown>;
+    const str = (v: unknown) => (typeof v === "string" && v ? v.toLowerCase() : null);
+    out.push({
+      id: typeof j.databaseId === "number" ? j.databaseId : typeof j.id === "number" ? j.id : 0,
+      status: str(j.status),
+      conclusion: str(j.conclusion),
+      name: typeof j.name === "string" ? j.name : null,
+    });
+  }
+  return out;
+}
+
 export const realReadyCiGh: ReadyCiGh = {
   async viewPr({ cwd, number }) {
     const { stdout } = await run("gh", ["pr", "view", String(number), "--json", "isDraft,headRefOid,state"], {
@@ -233,6 +311,14 @@ export const realReadyCiGh: ReadyCiGh = {
       { cwd, encoding: "utf8", timeout: READY_CI_GH_TIMEOUT_MS }
     );
     return parseRuns(stdout);
+  },
+  async listJobsForRun({ cwd, runId }) {
+    const { stdout } = await run("gh", ["run", "view", String(runId), "--json", "jobs"], {
+      cwd,
+      encoding: "utf8",
+      timeout: READY_CI_GH_TIMEOUT_MS,
+    });
+    return parseJobs(stdout);
   },
   readyWorkflows: ({ cwd, baseRef }) => baseRefReadyWorkflows(cwd, baseRef),
 };
@@ -265,6 +351,13 @@ export interface ReadyCiGateOpts {
   expectedHeadSha: string | null;
   baseRef: string;
   timeoutMs: number;
+  /**
+   * NOT-1044: past-window stall bound for a tracked pending required run.
+   * Optional for direct callers; production passes
+   * `readyCiConfig.stallTimeoutMs`. Unset or non-positive-integer falls back
+   * to `READY_CI_DEFAULT_STALL_TIMEOUT_MS`.
+   */
+  stallTimeoutMs?: number;
   intervalMs: number;
   gh?: ReadyCiGh;
   sleep?: (ms: number) => Promise<void>;
@@ -377,16 +470,82 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   }
 
   const pre = new Set(preRunIds);
-  // NOT-1025: elapsed hold time is measured from the start of this wait.
+  const requiredSet = new Set(required);
+  const stallTimeoutMs = resolveStallTimeoutMs(opts.stallTimeoutMs);
+  const pollIntervalMs =
+    Number.isFinite(opts.intervalMs) && opts.intervalMs > 0 ? opts.intervalMs : 15_000;
+  // NOT-1044: elapsed hold time is measured from the start of this wait.
   const waitStartedAt = now();
   const deadline = waitStartedAt + opts.timeoutMs;
+  // NOT-1044 past-window tracking, keyed by run id for this exact head:
+  // `trackedPending` holds the required runs observed queued/in-progress and
+  // not yet observed completed; `pinnedIdByName` pins the single run id
+  // first observed pending per required workflow — only that run's verdict
+  // satisfies the workflow, so a different run can never substitute for it.
+  // Genuine progress for a tracked run is its first observation here and then
+  // a status/conclusion signature change for that same id, or job advancement
+  // within that same run (jobs starting/finishing while the run-level status
+  // stays in_progress) — identical polls and unrelated runs never move
+  // `lastProgressAt`. `jobsSignature` is the last *successful* jobs read
+  // (null until one succeeds); a failed jobs read keeps it unchanged.
+  const trackedPending = new Map<
+    number,
+    { id: number; name: string | null; signature: string; jobsSignature: string | null; lastProgressAt: number }
+  >();
+  const pinnedIdByName = new Map<string, number>();
   let lastFresh: ReadyCiRun[] = [];
   let lastError: string | null = null;
+  let lastReadOk = false;
   for (;;) {
     try {
       const runs = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
       lastError = null;
+      lastReadOk = true;
       lastFresh = runs.filter((r) => !pre.has(r.id) && (r.event == null || r.event === "pull_request"));
+      const polledAt = now();
+      for (const r of lastFresh) {
+        if (r.status === "completed") {
+          trackedPending.delete(r.id);
+          continue;
+        }
+        if (r.name == null || !requiredSet.has(r.name) || !PENDING_STATUSES.has(r.status ?? "")) continue;
+        // Pin the first pending run observed for this workflow; a later run
+        // for the same workflow is neither tracked nor able to substitute.
+        const pinnedId = pinnedIdByName.get(r.name);
+        if (pinnedId === undefined) {
+          pinnedIdByName.set(r.name, r.id);
+        } else if (pinnedId !== r.id) {
+          continue;
+        }
+        const signature = `${r.status}|${r.conclusion ?? ""}`;
+        const tracked = trackedPending.get(r.id);
+        // Job advancement for this same pinned run is genuine progress even
+        // when its run-level status never moves. A failed jobs read keeps the
+        // last successful signature: neither progress nor a spurious change
+        // when a later read succeeds. The first successful read only sets
+        // the baseline — it does not by itself reset the clock.
+        let jobsSignature = tracked?.jobsSignature ?? null;
+        let jobsAdvanced = false;
+        if (gh.listJobsForRun) {
+          try {
+            const computed = jobsSignatureOf(await gh.listJobsForRun({ cwd: opts.cwd, runId: r.id }));
+            jobsAdvanced = jobsSignature !== null && computed !== jobsSignature;
+            jobsSignature = computed;
+          } catch {
+            // Keep the previous jobs signature; verdicts below still apply.
+          }
+        }
+        if (!tracked) {
+          trackedPending.set(r.id, { id: r.id, name: r.name, signature, jobsSignature, lastProgressAt: polledAt });
+        } else if (tracked.signature !== signature || jobsAdvanced) {
+          tracked.signature = signature;
+          tracked.name = r.name;
+          tracked.jobsSignature = jobsSignature;
+          tracked.lastProgressAt = polledAt;
+        } else {
+          tracked.jobsSignature = jobsSignature;
+        }
+      }
       // NOT-1025 repair: a completed red run holds promptly on the poll that
       // observes it, even while another fresh run (e.g. path-filtered Visual)
       // is still queued/in-progress. Nesting this under "all fresh completed"
@@ -409,35 +568,105 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
         };
       }
       const completed = lastFresh.every((r) => r.status === "completed");
-      const requiredGreen = required.every((name) =>
-        lastFresh.some((r) => r.name === name && OK_CONCLUSIONS.has(r.conclusion ?? ""))
-      );
+      // NOT-1044: once a required workflow's pending run is pinned, only
+      // that exact run id completing green satisfies it — a different run
+      // for the same workflow cannot substitute. Workflows never observed
+      // pending keep the existing any-green rule.
+      const requiredGreen = required.every((name) => {
+        const pinnedId = pinnedIdByName.get(name);
+        return lastFresh.some(
+          (r) =>
+            r.name === name &&
+            OK_CONCLUSIONS.has(r.conclusion ?? "") &&
+            (pinnedId === undefined || r.id === pinnedId)
+        );
+      });
       if (lastFresh.length > 0 && completed && requiredGreen) break;
     } catch (err) {
       lastError = errText(err);
+      lastReadOk = false;
     }
-    if (now() >= deadline) {
-      const minutes = Math.round(opts.timeoutMs / 60_000);
-      const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
-      const missing = required.filter((name) => !lastFresh.some((r) => r.name === name));
-      const what =
-        lastFresh.length === 0
-          ? `GitHub Actions did not start a ready-head run for ${short(head)} within ${minutes} min ` +
-            `(draft runs were skipped and cannot authorize the merge)`
-          : missing.length > 0
-            ? `GitHub Actions did not start a ready-head run of ${missing.join(", ")} for ${short(head)} ` +
-              `within ${minutes} min (other workflows' runs cannot authorize the merge)`
-            : `the ready-head run of ${required.join(", ")} for ${short(head)} did not finish green within ${minutes} min`;
-      return {
-        kind: "ci_unavailable",
-        reason:
-          `${what} — timed out after waiting ${elapsed} without green (timeout expiry, not a failed check)` +
-          `${lastError ? `; last Actions read failed: ${lastError}` : ""}. ${NO_AUTOMATIC_RETRY} ` +
-          `An authorized operator can merge by hand once CI for this head is verified.`,
-        headSha: head,
-      };
+    if (now() < deadline) {
+      await sleep(Math.max(0, Math.min(pollIntervalMs, deadline - now())));
+      continue;
     }
-    await sleep(Math.max(0, Math.min(opts.intervalMs, deadline - now())));
+    // NOT-1044: past the normal window, a tracked pending required run keeps
+    // the wait alive at the normal cadence. Only sustained inactivity for
+    // the stall bound (from first observation or the tracked run's last
+    // genuine progress) holds — never a merge, rerun, dispatch, or push.
+    // With no tracked pending run (missing run, skipped/unavailable
+    // evidence, unreadable API), the original window verdict below stands.
+    // Extension also requires the current poll to be a successful read that
+    // still shows a tracked run pending — an unreadable or vanished run at
+    // the deadline is unavailable evidence, not a stall, and keeps the
+    // original window verdict instead of polling on to the stall bound.
+    // It further requires every required workflow to be covered on this
+    // poll by either its pinned pending run or an authorizing green result
+    // (the same pinned-id rule as `requiredGreen` above): mere presence is
+    // not coverage — a completed skipped (or otherwise non-green) run for
+    // a sibling required workflow is unavailable evidence and keeps the
+    // original window, as does a missing run.
+    const missingRequired = required.filter((name) => !lastFresh.some((r) => r.name === name));
+    const uncoveredRequired = required.filter((name) => {
+      const pinnedId = pinnedIdByName.get(name);
+      const coveredByPending =
+        pinnedId !== undefined &&
+        lastFresh.some((r) => r.id === pinnedId && r.name === name && PENDING_STATUSES.has(r.status ?? ""));
+      const coveredByGreen = lastFresh.some(
+        (r) =>
+          r.name === name &&
+          OK_CONCLUSIONS.has(r.conclusion ?? "") &&
+          (pinnedId === undefined || r.id === pinnedId)
+      );
+      return !coveredByPending && !coveredByGreen;
+    });
+    const presentTracked = lastReadOk
+      ? [...trackedPending.values()].filter((t) =>
+          lastFresh.some((r) => r.id === t.id && PENDING_STATUSES.has(r.status ?? ""))
+        )
+      : [];
+    if (presentTracked.length > 0 && uncoveredRequired.length === 0) {
+      const current = now();
+      const stale = presentTracked
+        .filter((t) => current - t.lastProgressAt >= stallTimeoutMs)
+        .sort((a, b) => a.lastProgressAt - b.lastProgressAt)[0];
+      if (stale) {
+        const inactive = formatReadyCiElapsed(current - stale.lastProgressAt);
+        const elapsed = formatReadyCiElapsed(current - waitStartedAt);
+        return {
+          kind: "ci_unavailable",
+          reason:
+            `Ready-head CI stalled for ${short(head)}: ${stale.name ?? "run"} run #${stale.id} ` +
+            `for head ${short(head)} showed no progress for ${inactive} ` +
+            `(inactive ${inactive}, stall bound ${formatReadyCiElapsed(stallTimeoutMs)}), ` +
+            `after waiting ${elapsed} past the ${Math.round(opts.timeoutMs / 60_000)} min ready-head window` +
+            `${lastError ? `; last Actions read failed: ${lastError}` : ""} (stalled CI, not a failed check). ` +
+            `${NO_AUTOMATIC_RETRY} ` +
+            `An authorized operator can merge by hand once CI for this head is verified.`,
+          headSha: head,
+        };
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    const minutes = Math.round(opts.timeoutMs / 60_000);
+    const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
+    const what =
+      lastFresh.length === 0
+        ? `GitHub Actions did not start a ready-head run for ${short(head)} within ${minutes} min ` +
+          `(draft runs were skipped and cannot authorize the merge)`
+        : missingRequired.length > 0
+          ? `GitHub Actions did not start a ready-head run of ${missingRequired.join(", ")} for ${short(head)} ` +
+            `within ${minutes} min (other workflows' runs cannot authorize the merge)`
+          : `the ready-head run of ${required.join(", ")} for ${short(head)} did not finish green within ${minutes} min`;
+    return {
+      kind: "ci_unavailable",
+      reason:
+        `${what} — timed out after waiting ${elapsed} without green (timeout expiry, not a failed check)` +
+        `${lastError ? `; last Actions read failed: ${lastError}` : ""}. ${NO_AUTOMATIC_RETRY} ` +
+        `An authorized operator can merge by hand once CI for this head is verified.`,
+      headSha: head,
+    };
   }
 
   // The head must not have moved while CI ran — the merge is pinned to it too.

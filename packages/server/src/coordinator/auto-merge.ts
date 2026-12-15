@@ -66,7 +66,14 @@ import {
   type VisualEvidenceFetcher,
   type VisualEvidenceHold,
 } from "./reviewer-visual-evidence.js";
-import { promoteAndAwaitReadyCi, type ReadyCiGateOpts, type ReadyCiOutcome } from "./ready-ci-gate.js";
+import {
+  promoteAndAwaitReadyCi,
+  READY_CI_DEFAULT_STALL_TIMEOUT_MS,
+  type ReadyCiGateOpts,
+  type ReadyCiOutcome,
+} from "./ready-ci-gate.js";
+
+export { READY_CI_DEFAULT_STALL_TIMEOUT_MS };
 import { getOperatorRoundForIssue, updateOperatorRound, type OperatorRound } from "../repository/operator-rounds.js";
 
 const run = promisify(execFile);
@@ -359,6 +366,13 @@ function numEnv(name: string, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+/** NOT-1044: positive-integer env knob; unset or invalid falls back to `fallback`. */
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const n = raw == null || raw === "" ? NaN : Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
 /**
  * NOT-1025: ready-head CI default ceiling. Healthy ready-head runs on this
  * repo routinely take 11–13 minutes (NOT-1015 passed at 12m 27s after a
@@ -373,10 +387,18 @@ export const READY_CI_DEFAULT_TIMEOUT_MS = 45 * 60_000;
  * Ready-head CI wait bounds. `READY_CI_TIMEOUT_MS` is the dedicated knob;
  * an explicit legacy `CHECKS_POLL_TIMEOUT_MS` still wins over the default
  * so existing operator overrides keep working.
+ *
+ * NOT-1044: `READY_CI_STALL_TIMEOUT_MS` bounds past-window inactivity for a
+ * tracked pending required run (positive integer ms, default 5_400_000;
+ * unset or invalid falls back to the default). It never extends missing-run
+ * or unavailable-evidence holds — those keep `timeoutMs` above.
  */
 export const readyCiConfig = {
   get timeoutMs(): number {
     return numEnv("READY_CI_TIMEOUT_MS", numEnv("CHECKS_POLL_TIMEOUT_MS", READY_CI_DEFAULT_TIMEOUT_MS));
+  },
+  get stallTimeoutMs(): number {
+    return positiveIntEnv("READY_CI_STALL_TIMEOUT_MS", READY_CI_DEFAULT_STALL_TIMEOUT_MS);
   },
   get intervalMs(): number {
     return numEnv("CHECKS_POLL_INTERVAL_MS", 15_000);
@@ -688,6 +710,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         expectedHeadSha: earlyApproval.headSha,
         baseRef: issue.baseBranch,
         timeoutMs: readyCiConfig.timeoutMs,
+        stallTimeoutMs: readyCiConfig.stallTimeoutMs,
         intervalMs: readyCiConfig.intervalMs,
       });
       const held = handleReadyOutcome(issue, instance.id, earlyApproval.headSha, ready);
@@ -781,6 +804,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       expectedHeadSha: approval.headSha,
       baseRef: issue.baseBranch,
       timeoutMs: readyCiConfig.timeoutMs,
+      stallTimeoutMs: readyCiConfig.stallTimeoutMs,
       intervalMs: readyCiConfig.intervalMs,
     });
     const held = handleReadyOutcome(issue, instance.id, approval.headSha, ready);
