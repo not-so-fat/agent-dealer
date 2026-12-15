@@ -98,6 +98,8 @@ function fakeGh(opts: {
   listThrows?: string;
   /** NOT-1050: when set, the fake answers ancestry reads (tip null = unknown tip, ancestor null = unknown ancestry). */
   ancestry?: { tip?: string | null; ancestor?: boolean | null };
+  /** Ancestry answers once the PR is no longer draft (promotion landed a base). */
+  ancestryAfterReady?: { tip?: string | null; ancestor?: boolean | null };
   /** Throw once this many post-ready reads have succeeded (unreadable API after promotion). */
   listThrowsAfterReady?: number;
   /** Required (non-path-filtered) ready workflows by name; defaults to CI only. */
@@ -150,15 +152,17 @@ function fakeGh(opts: {
         { name: "Visual", pathFiltered: true },
       ];
     },
-    ...(opts.ancestry
+    ...(opts.ancestry || opts.ancestryAfterReady
       ? {
           async latestBaseTip() {
             log.push("latestBaseTip");
-            return opts.ancestry!.tip === undefined ? "base-tip" : opts.ancestry!.tip;
+            const now = !state.draft && opts.ancestryAfterReady ? opts.ancestryAfterReady : opts.ancestry;
+            return now?.tip === undefined ? "base-tip" : now!.tip;
           },
           async isAncestor({ ancestor, descendant }: { ancestor: string; descendant: string }) {
             log.push(`isAncestor ${ancestor} in ${descendant}`);
-            return opts.ancestry!.ancestor === undefined ? true : opts.ancestry!.ancestor;
+            const now = !state.draft && opts.ancestryAfterReady ? opts.ancestryAfterReady : opts.ancestry;
+            return now?.ancestor === undefined ? true : now!.ancestor;
           },
         }
       : {}),
@@ -928,6 +932,33 @@ test("NOT-1050: stale base ancestry blocks promotion and any wait on the stale h
   // real origin), so the hold says so instead of promoting.
   assert.match(getIssue(issueId)!.currentIntent ?? "", /could not sync/);
   assert.ok(log.some((l) => l.startsWith("isAncestor base-tip-2 in abc123")));
+});
+
+// NOT-1050 (repair round 5): the base advances while promotion is in
+// flight. The pre-promotion check passed on the old tip, so the gate must
+// re-read ancestry after `gh pr ready` and return `base_stale` without ever
+// listing or sleeping on the now-stale head.
+test("NOT-1050: base advancing during promotion returns base_stale before any wait on the stale head", async () => {
+  const gh = fakeGh({
+    preRuns: [skippedDraftRun],
+    runsAfterReady: [[skippedDraftRun, freshGreen]],
+    ancestry: { tip: "base-tip", ancestor: true },
+    ancestryAfterReady: { tip: "base-tip-2", ancestor: false },
+  });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 1, "the draft was promoted once");
+  assert.equal(
+    log.filter((l) => l.startsWith("listRuns")).length,
+    1,
+    "only the pre-promotion snapshot listed runs; the polling wait never started"
+  );
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0, "no wait slept on the stale head");
+  assert.ok(log.some((l) => l.startsWith("isAncestor base-tip-2 in abc123")), "post-promotion ancestry was re-read");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /could not sync/);
 });
 
 test("NOT-1050: unknown base ancestry fails closed before promotion", async () => {

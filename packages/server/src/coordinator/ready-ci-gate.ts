@@ -62,8 +62,9 @@
 // push onto an already-ready PR — waits for the required runs green on the
 // exact approved SHA. An already-ready new SHA has no snapshot, so its
 // qualifying push run (even one completed before finalize entered) counts.
-// Before promotion, before any wait, and again after a green wait, the
-// latest base tip must be an ancestor of the head: stale yields `base_stale`
+// Before promotion, again after promotion and before any wait, and again
+// after a green wait, the latest base tip must be an ancestor of the head:
+// stale yields `base_stale`
 // (the caller syncs once within the post-approval budget and re-reviews),
 // unknown ancestry fails closed. A failed/cancelled fresh run re-reads the
 // head before classification, so a base push that replaced the tracked head
@@ -570,14 +571,18 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     }
   }
 
+  // NOT-1050 (repair round 5): re-read latest-base ancestry after any
+  // promotion and before any wait (or proceed, for non-gated repos). A base
+  // landing while `gh pr ready` was in flight must not start — or sustain —
+  // a wait on the now-stale head, only to discover staleness after its CI
+  // turns green; this same re-read is the non-gated path's pre-proceed check.
+  const afterPromotionAncestry = ancestryBlocked(await checkAncestry());
+  if (afterPromotionAncestry) return afterPromotionAncestry;
+
   // Not draft-gated repos keep today's behavior: their draft/push runs are
   // the real runs (no ready_for_review run exists to wait for), and the
-  // developer stage already waited on them for this head. Ancestry was
-  // checked above; re-check it now, immediately before proceeding, so a
-  // base landing during promotion cannot slip a stale head through.
+  // developer stage already waited on them for this head.
   if (!gated) {
-    const afterAncestry = ancestryBlocked(await checkAncestry());
-    if (afterAncestry) return afterAncestry;
     return { kind: "proceed", headSha: head, waited: false };
   }
 
