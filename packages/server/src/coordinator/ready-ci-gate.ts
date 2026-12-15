@@ -27,10 +27,13 @@
 //   4. Poll the existing Actions runs for that exact head until every
 //      required workflow has a fresh run (not in the pre-promotion snapshot)
 //      that completed success/neutral, and every visible fresh run has
-//      completed without failing. Run listing is eventually consistent, so an
-//      unrelated fresh green run never authorizes the merge while a required
-//      workflow's run is absent or pending; a pre-promotion (skipped) run
-//      never can. Unknown/empty required sets hand off (fail closed).
+//      completed without failing. A completed failing run holds promptly on
+//      the poll that observes it, even while another fresh run is still
+//      pending — it is never deferred to (or misreported as) a timeout.
+//      Run listing is eventually consistent, so an unrelated fresh green
+//      run never authorizes the merge while a required workflow's run is
+//      absent or pending; a pre-promotion (skipped) run never can.
+//      Unknown/empty required sets hand off (fail closed).
 //   5. Re-read the head; the caller merges with `--match-head-commit`.
 //
 // Failure is a bounded operator handoff: a failed fresh run, Actions never
@@ -384,29 +387,32 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
       const runs = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
       lastError = null;
       lastFresh = runs.filter((r) => !pre.has(r.id) && (r.event == null || r.event === "pull_request"));
+      // NOT-1025 repair: a completed red run holds promptly on the poll that
+      // observes it, even while another fresh run (e.g. path-filtered Visual)
+      // is still queued/in-progress. Nesting this under "all fresh completed"
+      // delayed the hold to the ceiling and misreported it as a timeout.
+      const failed = lastFresh.filter(
+        (r) =>
+          r.status === "completed" &&
+          !OK_CONCLUSIONS.has(r.conclusion ?? "") &&
+          !NEUTRAL_CONCLUSIONS.has(r.conclusion ?? "")
+      );
+      if (failed.length > 0) {
+        const names = failed.map((r) => `${r.name ?? "run"} #${r.id} (${r.conclusion ?? "no conclusion"})`);
+        const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
+        return {
+          kind: "ci_failed",
+          reason:
+            `Ready-head CI failed for ${short(head)}: ${names.join(", ")} ` +
+            `after waiting ${elapsed} (red CI). ${NO_AUTOMATIC_RETRY}`,
+          headSha: head,
+        };
+      }
       const completed = lastFresh.every((r) => r.status === "completed");
       const requiredGreen = required.every((name) =>
         lastFresh.some((r) => r.name === name && OK_CONCLUSIONS.has(r.conclusion ?? ""))
       );
-      if (lastFresh.length > 0 && completed) {
-        const failed = lastFresh.filter(
-          (r) => !OK_CONCLUSIONS.has(r.conclusion ?? "") && !NEUTRAL_CONCLUSIONS.has(r.conclusion ?? "")
-        );
-        if (failed.length > 0) {
-          const names = failed.map((r) => `${r.name ?? "run"} #${r.id} (${r.conclusion ?? "no conclusion"})`);
-          const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
-          return {
-            kind: "ci_failed",
-            reason:
-              `Ready-head CI failed for ${short(head)}: ${names.join(", ")} ` +
-              `after waiting ${elapsed} (red CI). ${NO_AUTOMATIC_RETRY}`,
-            headSha: head,
-          };
-        }
-        // Every required workflow (CI) observed green; an unrelated fresh green
-        // run alone never authorizes while CI is absent from the listing.
-        if (requiredGreen) break;
-      }
+      if (lastFresh.length > 0 && completed && requiredGreen) break;
     } catch (err) {
       lastError = errText(err);
     }

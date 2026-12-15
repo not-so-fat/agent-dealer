@@ -211,6 +211,7 @@ const freshRunning: ReadyCiRun = { id: 2, status: "in_progress", conclusion: nul
 const freshGreen: ReadyCiRun = { id: 2, status: "completed", conclusion: "success", event: "pull_request", name: "CI" };
 const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure", event: "pull_request", name: "CI" };
 const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
+const visualRunning: ReadyCiRun = { id: 3, status: "in_progress", conclusion: null, event: "pull_request", name: "Visual" };
 
 function newIssue(): string {
   return createIssue({
@@ -323,6 +324,49 @@ test("a failed ready-head run escalates immediately without merging, rerunning, 
   const evidence = JSON.parse(openEscalation(issueId)!.evidenceJson!);
   assert.equal(evidence.readyCi.kind, "ci_failed");
   assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0);
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1025 repair: a completed red CI run holds promptly on the poll that
+// observes it, even while another fresh run (path-filtered Visual) is still
+// in-progress. Previously failure detection waited for every fresh run to
+// complete, so this shape polled to the ceiling and misreported as a timeout.
+test("NOT-1025 repair: red CI plus a still-pending Visual run holds promptly as red, not timeout", async () => {
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshRed, visualRunning]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /Ready-head CI failed for abc123: CI #2 \(failure\)/);
+  assert.match(intent, /after waiting 0s \(red CI\)/);
+  assert.doesNotMatch(intent, /timed out/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0, "holds on the first poll, no waiting for Visual");
+  assertNoRerunDispatchOrPush();
+});
+
+test("NOT-1025 repair: red observed on a later poll while Visual is still pending holds then, with elapsed time", async () => {
+  useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [
+        [skippedDraftRun, freshRunning, visualRunning],
+        [skippedDraftRun, freshRed, visualRunning],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /Ready-head CI failed for abc123: CI #2 \(failure\)/);
+  assert.match(intent, /after waiting 15s \(red CI\)/);
+  assert.doesNotMatch(intent, /timed out/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  // Exactly one poll interval elapsed before the red was observed — not the 60s ceiling.
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 1);
   assertNoRerunDispatchOrPush();
 });
 
