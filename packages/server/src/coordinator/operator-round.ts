@@ -191,18 +191,23 @@ function scanOperatorFences(lines: string[]): { fences: OperatorFence[]; inFence
 
 /**
  * Maximal top-level `{…}` spans; nested objects stay inside their parent
- * span. Depth counts both `{`/`[` openers (and their closers) across the
- * whole scan, string-aware everywhere, so only an object whose `{` starts
- * at depth 0 can become a span. An unbalanced opener — a fence missing one
- * `}` (NOT-1080: `finalSha`/`exception` left nested inside `validation`), or
- * one missing `]` (a balanced report nested in an unclosed array) — yields
- * no span at all, and objects nested inside it are never mistaken for
- * top-level reports; recovery then surfaces the repairable not-valid-JSON
- * error so the one re-ask fires instead of a genuine hold.
+ * span. A delimiter stack tracks `{`/`[` openers across the whole scan,
+ * string-aware everywhere, so only an object whose `{` starts with an empty
+ * stack can become a span, and only its matching `}` ends one. A closer that
+ * does not match the outstanding opener is ignored and never pops the stack:
+ * a mismatched `}`/`]` (e.g. `[}` or `{]` in a malformed fence) therefore
+ * cannot return the scan to top-level and expose the balanced object after
+ * it as a top-level report. An unbalanced opener — a fence missing one `}`
+ * (NOT-1080: `finalSha`/`exception` left nested inside `validation`), or one
+ * missing `]` (a balanced report nested in an unclosed array) — likewise
+ * yields no span for the objects inside it; recovery then surfaces the
+ * repairable not-valid-JSON error so the one re-ask fires instead of a
+ * genuine hold. A stray closer with an empty stack is ignored (prose
+ * punctuation), leaving the next object top-level.
  */
 function topLevelObjectSpans(text: string): string[] {
   const spans: string[] = [];
-  let depth = 0;
+  const stack: string[] = [];
   let spanStart = -1;
   let inString = false;
   let escaped = false;
@@ -217,11 +222,16 @@ function topLevelObjectSpans(text: string): string[] {
     if (ch === '"') {
       inString = true;
     } else if (ch === "{" || ch === "[") {
-      if (depth === 0 && ch === "{") spanStart = i;
-      depth++;
-    } else if ((ch === "}" || ch === "]") && depth > 0) {
-      depth--;
-      if (depth === 0 && spanStart >= 0) {
+      if (stack.length === 0 && ch === "{") spanStart = i;
+      stack.push(ch);
+    } else if (ch === "}" || ch === "]") {
+      // Only the closer matching the outstanding opener pops. A mismatched
+      // closer is ignored so it can never return the scan to top-level; a
+      // stray closer at top level is likewise ignored.
+      const expected = ch === "}" ? "{" : "[";
+      if (stack[stack.length - 1] !== expected) continue;
+      stack.pop();
+      if (stack.length === 0 && spanStart >= 0) {
         spans.push(text.slice(spanStart, i + 1));
         spanStart = -1;
       }

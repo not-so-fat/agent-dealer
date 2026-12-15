@@ -1071,3 +1071,27 @@ test("NOT-1080 repair: a valid report nested in an unclosed array yields no repo
     assert.equal(decision.error, "the operator-round report is not valid JSON");
   }
 });
+
+// NOT-1080 repair round 3: a mismatched closer must never return the scan to
+// top-level. Counting both closer kinds let `[}` or `{]` "close" the wrong
+// opener, so the balanced valid report after it was recovered as top-level.
+// The delimiter stack ignores mismatched closers, so the report stays nested
+// (or inside the malformed outer span) and recovery surfaces the repairable
+// not-valid-JSON error so the one corrected-report re-ask fires.
+test("NOT-1080 repair: a mismatched closer cannot expose a nested report as top-level", () => {
+  const valid = JSON.stringify(fixedReport(FIXED_OMITTED));
+  const malformedForms = [`[}${valid}`, `{]${valid}`, `[}${valid}]`, `{]${valid}}`];
+  for (const [index, content] of malformedForms.entries()) {
+    const extracted = extractOperatorReport(
+      `operator session prose\n${FENCE}operator-round\n${content}\n${FENCE}\n`
+    );
+    assert.equal(extracted.report, null, `mismatched-closer form ${index} must yield no report built from a nested object`);
+    assert.equal(extracted.error, "the operator-round report is not valid JSON", `form ${index}`);
+
+    const decision = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+    assert.equal(decision.kind, "reask", `form ${index}`);
+    if (decision.kind === "reask") {
+      assert.equal(decision.error, "the operator-round report is not valid JSON", `form ${index}`);
+    }
+  }
+});
