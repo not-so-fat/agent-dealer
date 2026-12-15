@@ -367,6 +367,60 @@ export function checksWaitSyncSpent(issueId: string, instanceId: string): boolea
 }
 
 /**
+ * NOT-976: a `base.advanced` scan that found a worker session running recorded
+ * `active_worker` and dropped the sync — the session's own paths only pick the
+ * base up on a textual conflict, so a clean advance (new tests/workflows on
+ * the base, no conflict) was lost and CI repair attempts were spent on a
+ * branch that could never pass. The deferred event is the durable pending
+ * marker: the latest `active_worker` advance in this instance that no later
+ * resolution consumed. A push-only sync (or merge-entry sync) that pushed a
+ * base merge after it, a `synced` / `repair_queued` / `repair_spent` /
+ * `hand_edited` scan outcome after it, or a human resolution (new episode)
+ * clears it; `clean` / `failed` / `skipped` scan outcomes do not — a clean
+ * textual probe never proved the branch carries the new base.
+ */
+export function pendingDeferredBaseSync(
+  issueId: string,
+  instanceId: string
+): { baseSha: string } | null {
+  const events = listWorkflowEventsForIssue(issueId).filter(
+    (e) => e.workflowInstanceId === instanceId
+  );
+  let pending: { baseSha: string } | null = null;
+  for (const e of events) {
+    if (e.type === "human_action.resolved") {
+      pending = null;
+    } else if (e.type === "base.advanced") {
+      try {
+        const payload = JSON.parse(e.payloadJson ?? "{}") as { action?: unknown; baseSha?: unknown };
+        if (payload.action === "active_worker" && typeof payload.baseSha === "string" && payload.baseSha) {
+          pending = { baseSha: payload.baseSha };
+        } else if (
+          payload.action === "synced" ||
+          payload.action === "repair_queued" ||
+          payload.action === "repair_spent" ||
+          payload.action === "hand_edited"
+        ) {
+          pending = null;
+        }
+      } catch {
+        // unreadable audit payload cannot mark or clear a pending sync
+      }
+    } else if (e.type === "auto_merge.conflict_sync") {
+      try {
+        const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown };
+        if (payload.outcome === "synced" || payload.outcome === "merged" || payload.outcome === "rereview_queued") {
+          pending = null;
+        }
+      } catch {
+        // unreadable audit payload cannot clear a pending sync
+      }
+    }
+  }
+  return pending;
+}
+
+/**
  * Mirrors commands.ts's `queuedProfileSnapshot` (kept local: auto-merge →
  * commands would close an import cycle — commands already imports auto-merge).
  */

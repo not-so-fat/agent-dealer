@@ -1106,6 +1106,101 @@ test("NOT-354: none + pull_request workflow + CONFLICTING runs the base sync ins
   });
 });
 
+test("NOT-976: a base advance deferred for an active session syncs before any CI repair attempt and spends no round", async () => {
+  await withShortDeferralBackoff(async () => {
+    const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+    const issueId = await makeIssue();
+    const branch = issueBranchName(issueId);
+    const oldMainSha = git(remote, "rev-parse", "main");
+    let clone = "";
+    let advancedMainSha = "";
+    let spawns = 0;
+    let polls = 0;
+    const advancingSpawn: SpawnFn = async (input) => {
+      spawns++;
+      const result = await commitingSpawn(input);
+      // A sibling PR merges while this developer session is running: main gains
+      // a new test file (a textually clean merge against the feature branch).
+      clone = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not976-clone-"));
+      git(clone, "clone", "-q", remote, ".");
+      git(clone, "config", "user.email", "test@example.com");
+      git(clone, "config", "user.name", "Test");
+      fs.mkdirSync(path.join(clone, "tests"), { recursive: true });
+      fs.writeFileSync(path.join(clone, "tests", "test_team_rename.py"), "def test_renamed():\n    pass\n");
+      git(clone, "add", ".");
+      git(clone, "commit", "-q", "-m", "sibling: add rename tests");
+      git(clone, "push", "-q", "origin", "main");
+      advancedMainSha = git(clone, "rev-parse", "HEAD");
+      // The sibling scan found this issue busy and deferred the sync.
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+        workerSessionId: null,
+        type: "base.advanced",
+        actorType: "system",
+        stage: "developing",
+        round: 1,
+        payload: {
+          action: "active_worker",
+          reason: "a worker session is running",
+          baseSha: advancedMainSha,
+          baseBranch: "main",
+          mergedPrNumber: 68,
+        },
+      });
+      return result;
+    };
+    const github = fakeGithub({ checks: () => (++polls === 1 ? "failure" : "success") });
+    registerEffectHandler("developer", (ctx) =>
+      runDeveloperEffect(ctx, {
+        deckCallTool: okDeckCallTool,
+        spawn: advancingSpawn,
+        github,
+      })
+    );
+    startWorkflow(issueId);
+    await pump(1);
+
+    // The session ended with red CI on the stale head. Before any CI repair
+    // attempt starts, the deferred sync must put the new base commit on the
+    // branch and re-wait on CI — spending neither a review round nor a CI
+    // repair attempt.
+    let issue = getIssue(issueId)!;
+    assert.equal(issue.status, "developing", "no CI repair round was queued");
+    assert.equal(issue.ciAttempts, 0, "the clean deferred sync spends no CI repair attempt");
+    assert.equal(issue.currentRound, 1, "the clean deferred sync spends no review round");
+    const syncedTip = git(remote, "rev-parse", branch);
+    execFileSync("git", ["merge-base", "--is-ancestor", advancedMainSha, syncedTip], { cwd: remote });
+    const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+    assert.equal(pending.length, 1);
+    const pendingPayload = JSON.parse(pending[0]!.payloadJson ?? "{}");
+    assert.equal(pendingPayload.publishOnly, true, "the synced head re-polls CI without an agent");
+    assert.equal(pendingPayload.conflictRepair, undefined);
+    const syncs = listWorkflowEventsForIssue(issueId)
+      .filter((e) => e.type === "auto_merge.conflict_sync")
+      .map((e) => JSON.parse(e.payloadJson ?? "{}"));
+    assert.deepEqual(
+      syncs.map((s) => [s.entry, s.outcome]),
+      [["base_advanced", "synced"]]
+    );
+
+    // Restore the shared remote's main for the tests after this one.
+    git(clone, "push", "-qf", "origin", `${oldMainSha}:main`);
+    fs.rmSync(clone, { recursive: true, force: true });
+
+    for (let i = 0; i < 30 && getIssue(issueId)!.status !== "reviewing"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await pump(1);
+    }
+
+    issue = getIssue(issueId)!;
+    assert.equal(issue.status, "reviewing", "CI on the synced head hands off cleanly");
+    assert.equal(spawns, 1, "no CI repair session ever spawned");
+    assert.equal(issue.ciAttempts, 0);
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
+  });
+});
+
 test("NOT-354: CONFLICTING with an unresolvable conflict queues exactly one conflict-repair round; still conflicting after it escalates once with the files", async () => {
   const issueId = await makeIssue();
   const prompts: string[] = [];

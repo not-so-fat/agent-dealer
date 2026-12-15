@@ -19,7 +19,12 @@ import path from "node:path";
 import { parsePhaseBudget, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
 import type { EffectContext } from "./effect-registry.js";
 import type { DeveloperOutcome } from "./routing.js";
-import { CONFLICTING_FILES_MAX, runMergeConflictSync } from "./merge-conflict-sync.js";
+import {
+  CONFLICTING_FILES_MAX,
+  conflictRepairSpent,
+  pendingDeferredBaseSync,
+  runMergeConflictSync,
+} from "./merge-conflict-sync.js";
 import { getTaskSnapshot } from "./commands.js";
 import {
   materializeSourceAttachments,
@@ -59,6 +64,7 @@ import {
   withRepoLock,
   leftoverFingerprint,
   fetchFreshBase,
+  isAncestor,
   probeBaseConflict,
   refExists,
   type ProbeGitExec,
@@ -622,6 +628,79 @@ async function checksConflictOutcome(
   }
 }
 
+/**
+ * NOT-976: red CI on a branch whose base advanced while a worker session was
+ * running. The sibling scan deferred that advance (`active_worker`) and no
+ * later path picked it up when the merge was textually clean — so CI kept
+ * failing on tests/workflows the branch never received and every repair
+ * attempt was wasted. Before this outcome becomes a CI repair attempt, run
+ * the deferred sync (the same push-only `base_advanced` path an idle sibling
+ * gets): a clean merge pushes the base and the outcome becomes a normal CI
+ * wait on the new head (no CI attempt, no review round spent); a textual
+ * conflict becomes the one conflict-repair round via `checks_conflicting`.
+ * Null — today's `checks_failed` stands — when nothing is pending, the
+ * branch already contains the deferred base, the episode's repair round is
+ * spent, this is the operator round (its red CI holds, never repairs), or
+ * the sync refuses/escalates. The caller must already have removed any
+ * checkout holding the branch.
+ */
+async function deferredBaseSyncOutcome(
+  ctx: EffectContext,
+  deps: DeveloperEffectDeps,
+  opts: { repoPath: string; branch: string; baseBranch: string; prNumber: number; headSha: string; pollStartedAt: string }
+): Promise<DeveloperOutcome | null> {
+  if (isOperatorRoundPayload(ctx.workItem.payloadJson)) return null;
+  const pending = pendingDeferredBaseSync(ctx.issue.id, ctx.instance.id);
+  if (!pending) return null;
+  if (conflictRepairSpent(ctx.issue.id, ctx.instance.id).spent) return null;
+  const containsBase = await isAncestor(opts.repoPath, pending.baseSha, opts.headSha).catch(() => false);
+  if (containsBase) return null;
+  const waitStartedAt = checksWaitStartedAtFromPayload(ctx.workItem.payloadJson) ?? opts.pollStartedAt;
+  const sync = deps.conflictSync ?? runMergeConflictSync;
+  let result: Awaited<ReturnType<typeof runMergeConflictSync>>;
+  try {
+    result = await sync({
+      issueId: ctx.issue.id,
+      instanceId: ctx.instance.id,
+      repo: ctx.issue.repo,
+      branch: opts.branch,
+      baseBranch: opts.baseBranch,
+      prNumber: opts.prNumber,
+      mergeReason:
+        `${opts.baseBranch} advanced while a worker session was running; ` +
+        `merging the deferred base advance before any CI repair attempt.`,
+      entry: "base_advanced",
+      expectedHeadSha: opts.headSha,
+    });
+  } catch (err) {
+    console.error("[coordinator] deferred base sync", opts.branch, err);
+    return null;
+  }
+  if (result.outcome === "synced") {
+    const headSha = result.headSha ?? opts.headSha;
+    return {
+      kind: "checks_pending",
+      reason: `Synced ${opts.baseBranch} into PR #${opts.prNumber} (deferred base advance); waiting for CI on ${headSha.slice(0, 12)} - no attempt spent`,
+      branch: opts.branch,
+      prNumber: opts.prNumber,
+      headSha,
+      waitStartedAt,
+    };
+  }
+  if (result.outcome === "repair_needed") {
+    return {
+      kind: "checks_conflicting",
+      branch: opts.branch,
+      baseBranch: opts.baseBranch,
+      prNumber: opts.prNumber,
+      headSha: opts.headSha,
+      waitStartedAt,
+      sync: { result: "repair", files: result.files },
+    };
+  }
+  return null;
+}
+
 /** What stops a first push: a real conflict, a base we could not fetch, or a probe
  * that established nothing. */
 type PrePublishBlock = Extract<DeveloperOutcome, { kind: "base_conflict" | "base_fetch_failed" | "unpushed_commit" }>;
@@ -1048,7 +1127,7 @@ async function runPublishOnlyHandoff(
     prView = postPollView;
 
     if (checks === "failure") {
-      return checksFailedOutcome({
+      const failed = await checksFailedOutcome({
         github: deps.github,
         cwd,
         prNumber: prView.number,
@@ -1057,6 +1136,18 @@ async function runPublishOnlyHandoff(
         issueId: issue.id,
         sessionId,
       });
+      // NOT-976: a deferred base advance syncs before this becomes a CI
+      // repair attempt (a publish-only re-poll is where a still-red head
+      // lands after an earlier deferral).
+      const deferred = await deferredBaseSyncOutcome(ctx, deps, {
+        repoPath: cwd,
+        branch: branchName,
+        baseBranch: prView.baseRefName,
+        prNumber: prView.number,
+        headSha: prView.headRefOid,
+        pollStartedAt,
+      });
+      return deferred ?? failed;
     }
     createIssueArtifact({
       issueId: issue.id,
@@ -2380,6 +2471,18 @@ export async function runDeveloperEffect(
         sessionId,
       });
       await bestEffortRemove(repoPath, worktreePath);
+      // NOT-976: the session has ended and its worktree is gone — run any
+      // base advance the sibling scan deferred for this session before the
+      // failure becomes a CI repair attempt on a branch missing the new base.
+      const deferred = await deferredBaseSyncOutcome(ctx, deps, {
+        repoPath,
+        branch: branchName,
+        baseBranch: prView.baseRefName,
+        prNumber: prView.number,
+        headSha: prView.headRefOid,
+        pollStartedAt,
+      });
+      if (deferred) return deferred;
       return operatorReport && outcome.kind === "checks_failed" ? { ...outcome, operatorReport } : outcome;
     }
     createIssueArtifact({
