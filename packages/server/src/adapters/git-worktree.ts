@@ -325,11 +325,12 @@ export async function materializeTreeBlobs(
  * NOT-917: what refreshing a reused retry branch against its configured base decided.
  * - `current`: the branch already contains the fresh base — left exactly alone.
  * - `divergent`: the branch carries commits of its own AND lacks the base — not a
- *   fast-forward, so the branch is always preserved untouched. Under the default
- *   `divergentBase: "stop"` the update is required and unsafe, so the launch stops
- *   (the restricted developer sandbox could neither integrate nor materialize the base
- *   itself) and no blobs are fetched. Under `"integrate"` — a round whose own job is
- *   merging the base — the base's blobs are materialized so that merge works offline.
+ *   fast-forward, so the branch is never moved by the plan itself. The base's blobs
+ *   are always materialized now (NOT-987): under `"integrate"` (a round whose own job
+ *   is merging the base) the caller launches on the preserved branch so that merge
+ *   works offline; under the default `"stop"` the caller attempts a noninteractive
+ *   merge of `baseSha` in the owned clean retry worktree before launch and holds
+ *   only when that merge genuinely conflicts.
  * - `advance`: the branch has nothing of its own beyond the base (an unmodified retry
  *   branch) and is behind it; `baseSha`'s blobs are already materialized, so the
  *   caller may fast-forward to it.
@@ -337,14 +338,16 @@ export async function materializeTreeBlobs(
  */
 export type RetryBaseRefreshPlan =
   | { kind: "current"; baseSha: string }
-  | { kind: "divergent"; baseSha: string; materializedObjects: number | null }
+  | { kind: "divergent"; baseSha: string; baseRef: string; materializedObjects: number }
   | { kind: "advance"; baseSha: string; baseRef: string; materializedObjects: number }
   | { kind: "failed"; step: "fetch_base" | "materialize"; reason: string };
 
 /**
  * NOT-917: what a retry branch that diverged from its base means for the launch.
- * - `stop` (default): the round needs the base and cannot get it by fast-forward, so
- *   stop before launch as a worktree conflict — branch preserved, no retry spent.
+ * - `stop` (default, NOT-987): the coordinator merges the freshly fetched base into
+ *   the owned clean retry worktree before launch; a clean merge launches from the
+ *   merged HEAD, a genuine conflict aborts back to the original tip and stops before
+ *   launch as a worktree conflict — branch preserved, no retry spent.
  * - `integrate`: the round itself owns integrating the base (a NOT-355 conflict-repair
  *   round, or a repair round on a published PR whose base drift NOT-354/310 base sync
  *   owns), so launch on the preserved branch with the base's blobs materialized.
@@ -370,12 +373,12 @@ export async function planRetryBaseRefresh(opts: {
   if (!fresh.ok) return { kind: "failed", step: "fetch_base", reason: fresh.reason };
   if (await isAncestor(opts.repo, fresh.sha, opts.tipSha)) return { kind: "current", baseSha: fresh.sha };
   if (!(await isAncestor(opts.repo, opts.tipSha, fresh.sha))) {
-    if ((opts.divergentBase ?? "stop") === "stop") {
-      return { kind: "divergent", baseSha: fresh.sha, materializedObjects: null };
-    }
+    // NOT-987: materialize under both policies — `"integrate"` launches on the
+    // preserved branch for its own merge, `"stop"` merges `baseSha` here before
+    // launch; either way the merge must work offline in the sandbox's checkout.
     const forMerge = await materializeTreeBlobs(opts.repo, fresh.sha, opts.timeoutMs);
     if (!forMerge.ok) return { kind: "failed", step: "materialize", reason: forMerge.reason };
-    return { kind: "divergent", baseSha: fresh.sha, materializedObjects: forMerge.fetched };
+    return { kind: "divergent", baseSha: fresh.sha, baseRef: fresh.ref, materializedObjects: forMerge.fetched };
   }
   const materialized = await materializeTreeBlobs(opts.repo, fresh.sha, opts.timeoutMs);
   if (!materialized.ok) return { kind: "failed", step: "materialize", reason: materialized.reason };
@@ -387,10 +390,146 @@ function refreshStopReason(branch: string, step: string, detail: string): string
   return `Developer launch stopped while refreshing retry branch ${branch} (${step}): ${detail}`;
 }
 
+/** Explicit identity for the pre-launch merge commit — coordinator-managed
+ * worktrees may lack user.name/email, and the merge must not depend on whatever
+ * a worker happened to configure (mirrors the salvage commit above). The same
+ * per-invocation `-c` overrides keep this autonomous merge independent of the
+ * repository's interactive policy: a required signing key or a rejecting
+ * pre-merge/commit hook must never turn a cleanly mergeable divergence into a
+ * launch failure (the merge flags below repeat the intent at the command
+ * level as well). Nothing here persists — the repo config is untouched. */
+const RETRY_MERGE_ARGS = [
+  "-c",
+  "user.email=agent-dealer@localhost",
+  "-c",
+  "user.name=Agent Dealer",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+
+export type RetryBaseMergeAttempt =
+  | { kind: "merged"; mergeSha: string }
+  | { kind: "conflict"; conflictedFiles: string[]; detail: string }
+  /** The merge failed for an operational reason (hook/signing policy is bypassed
+   * above, so: timeout, a missing-object fetch failure, another transient Git
+   * error) with NO unmerged paths, and the checkout was restored to the
+   * original tip clean. Not a conflict — the caller defers via
+   * `base_unavailable` so a later retry can attempt the merge again. */
+  | { kind: "failed"; detail: string };
+
+/**
+ * NOT-987: merge the exact fetched `baseSha` into the owned clean retry worktree
+ * before launch, noninteractively. The caller verified the checkout clean at
+ * `tipSha` immediately beforehand (under the repo lock), so any state this
+ * creates is ours alone: on failure the merge is aborted and the checkout is
+ * restored to `tipSha` clean — the branch tip never moves on a failed merge.
+ * A successful merge is verified to descend from both tips with a clean index
+ * before it is reported, so a launch can never start from a half-merged tree.
+ * Never throws. A failure with actual unmerged paths is a genuine `conflict`
+ * for the caller to hold; a failure with none (after restoration to the clean
+ * original tip) is `failed`, so the caller follows the retryable
+ * `base_unavailable` path instead of creating a human conflict hold for what
+ * may be a transient Git error. A failure that could not even restore the
+ * clean tip stays a `conflict` — the checkout state is unknown/dirty, which
+ * only a human should untangle.
+ */
+async function attemptRetryBaseMerge(opts: {
+  worktreePath: string;
+  baseSha: string;
+  tipSha: string;
+  timeoutMs?: number;
+}): Promise<RetryBaseMergeAttempt> {
+  const boundMs = clampFetchTimeoutMs(opts.timeoutMs);
+  let mergeError: string | null = null;
+  try {
+    await git(
+      opts.worktreePath,
+      [
+        ...RETRY_MERGE_ARGS,
+        "merge",
+        "--no-edit",
+        "--no-verify",
+        "--no-gpg-sign",
+        "--no-verify-signatures",
+        opts.baseSha,
+      ],
+      boundMs
+    );
+  } catch (err) {
+    mergeError = (err as Error).message;
+  }
+  if (mergeError === null) {
+    const head = await revParseHead(opts.worktreePath).catch(() => null);
+    const clean = await isWorktreeClean(opts.worktreePath).catch(() => false);
+    if (
+      head !== null &&
+      head !== opts.tipSha &&
+      (await isAncestor(opts.worktreePath, opts.tipSha, head)) &&
+      (await isAncestor(opts.worktreePath, opts.baseSha, head)) &&
+      clean
+    ) {
+      return { kind: "merged", mergeSha: head };
+    }
+    mergeError = "merge reported success but HEAD did not become a clean descendant of both tips";
+  }
+  // Failure: name the conflicted paths before undoing the merge, then restore
+  // the checkout to the original tip. `merge --abort` is the undo; when it has
+  // nothing to undo (tool failure before git started), a hard reset to the tip
+  // is equivalent — the checkout was verified clean at that tip before merging,
+  // so the reset can only discard this attempt's own merge state.
+  const conflictedFiles = await git(opts.worktreePath, ["diff", "--name-only", "--diff-filter=U"])
+    .then((r) =>
+      r.stdout
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+    )
+    .catch((): string[] | null => null);
+  try {
+    await git(opts.worktreePath, ["merge", "--abort"]);
+  } catch {
+    // No merge in progress — fall through to the reset below.
+  }
+  const headBeforeReset = await revParseHead(opts.worktreePath).catch(() => null);
+  const cleanBeforeReset = await isWorktreeClean(opts.worktreePath).catch(() => false);
+  if (headBeforeReset !== opts.tipSha || !cleanBeforeReset) {
+    await git(opts.worktreePath, ["reset", "--hard", "-q", opts.tipSha]).catch(() => {});
+  }
+  const headAfter = await revParseHead(opts.worktreePath).catch(() => null);
+  const cleanAfter = await isWorktreeClean(opts.worktreePath).catch(() => false);
+  const restored = headAfter === opts.tipSha && cleanAfter;
+  // Only actual unmerged paths are a genuine conflict. A nonzero merge with
+  // none — a hook/signing rejection the bypassed policy somehow still caused,
+  // a timeout, a missing-object fetch failure, any other transient Git error —
+  // is operational: once the checkout above is restored clean, the caller
+  // defers (`base_unavailable`) instead of holding for a human. When the
+  // unmerged-path listing itself failed (null) we cannot prove a conflict, so
+  // a restored checkout is likewise operational, not a hold. Restoration
+  // failure stays a conflict either way (see the helper doc).
+  const genuineConflict = conflictedFiles !== null && conflictedFiles.length > 0;
+  const baseDetail =
+    conflictedFiles !== null && conflictedFiles.length > 0
+      ? `conflicted in ${conflictedFiles.join(", ")}`
+      : conflictedFiles === null
+        ? `failed (its unmerged paths could not be listed): ${mergeError}`
+        : `failed without unmerged paths: ${mergeError}`;
+  const detail = restored
+    ? `${baseDetail} and was aborted, restoring ${shortSha(opts.tipSha)} clean`
+    : `${baseDetail}; aborting it could not fully restore the checkout (HEAD ${headAfter ? shortSha(headAfter) : "unreadable"}, clean ${cleanAfter})`;
+  if (genuineConflict || !restored) {
+    return { kind: "conflict", conflictedFiles: conflictedFiles ?? [], detail };
+  }
+  return { kind: "failed", detail };
+}
+
 /**
  * NOT-917: a divergent retry branch lacks the required base and cannot be fast-forwarded
  * to it. Preserved exactly as found; the launch stops as a worktree conflict (no developer
  * retry is spent) with the commands to integrate the base outside the sandbox.
+ * NOT-987: `mergeDetail` (from {@link attemptRetryBaseMerge}) records that the
+ * automatic pre-launch merge was attempted and aborted back to the original tip.
  */
 async function divergentRefreshConflict(opts: {
   path: string;
@@ -398,11 +537,14 @@ async function divergentRefreshConflict(opts: {
   baseBranch: string;
   tipSha: string;
   baseSha: string;
+  mergeDetail?: string;
 }): Promise<Extract<DeveloperWorktreeResolution, { kind: "conflict" }>> {
   const reason = refreshStopReason(
     opts.branch,
     "divergent from base",
-    `${opts.branch} at ${shortSha(opts.tipSha)} has commits of its own and lacks origin/${opts.baseBranch} ${shortSha(opts.baseSha)}, so it cannot be fast-forwarded; the branch was preserved unchanged and the developer was not launched`
+    opts.mergeDetail
+      ? `${opts.branch} at ${shortSha(opts.tipSha)} has commits of its own and lacks origin/${opts.baseBranch} ${shortSha(opts.baseSha)}; an automatic noninteractive merge of origin/${opts.baseBranch} ${shortSha(opts.baseSha)} ${opts.mergeDetail}; the branch was preserved unchanged and the developer was not launched`
+      : `${opts.branch} at ${shortSha(opts.tipSha)} has commits of its own and lacks origin/${opts.baseBranch} ${shortSha(opts.baseSha)}, so it cannot be fast-forwarded; the branch was preserved unchanged and the developer was not launched`
   );
   return {
     kind: "conflict",
@@ -1207,6 +1349,9 @@ export type DeveloperWorktreeResolution =
    * exactly the false-divergence bug, so the start is deferred the same way.
    * NOT-917: so does a failed retry-branch refresh (base fetch, blob materialization
    * or fast-forward) — the developer never launches on the stale checkout.
+   * NOT-987: so does an operational failure of the pre-launch base merge (no
+   * unmerged paths, checkout restored clean) — a genuine merge conflict is a
+   * `conflict` hold instead.
    */
   | { kind: "base_unavailable"; reason: string };
 
@@ -1495,14 +1640,57 @@ export async function resolveDeveloperWorktree(opts: {
           if (plan.kind === "failed") {
             return { kind: "base_unavailable", reason: refreshStopReason(opts.branchName, plan.step, plan.reason) };
           }
-          if (plan.kind === "divergent" && plan.materializedObjects === null) {
-            return await divergentRefreshConflict({
-              path: existing,
-              branch: opts.branchName,
-              baseBranch: opts.baseBranch,
-              tipSha,
+          // NOT-987: an ordinary retry merges the fetched base here before launch —
+          // the sandbox can neither fetch nor write the shared `.git` to do it itself.
+          // A genuine conflict aborts back to `tipSha` clean and holds as before.
+          // `"integrate"` rounds fall through and launch on the preserved branch.
+          if (plan.kind === "divergent" && (opts.divergentBase ?? "stop") === "stop") {
+            // Re-checked right before touching the checkout: never merge over dirt.
+            if (!(await isWorktreeClean(existing))) {
+              const reason = refreshStopReason(
+                opts.branchName,
+                "unsafe update",
+                `the checkout at ${existing} has uncommitted or untracked changes, so origin/${opts.baseBranch} ${shortSha(plan.baseSha)} was not merged into it`
+              );
+              return {
+                kind: "conflict",
+                path: existing,
+                reason,
+                recoveryCommands: [`cd ${existing}`, "git status", `# commit or remove the changes, then Resume`],
+                fingerprint: await leftoverFingerprint(existing, reason),
+              };
+            }
+            const attempt = await attemptRetryBaseMerge({
+              worktreePath: existing,
               baseSha: plan.baseSha,
+              tipSha,
+              timeoutMs: opts.fetchTimeoutMs,
             });
+            if (attempt.kind === "conflict") {
+              return await divergentRefreshConflict({
+                path: existing,
+                branch: opts.branchName,
+                baseBranch: opts.baseBranch,
+                tipSha,
+                baseSha: plan.baseSha,
+                mergeDetail: attempt.detail,
+              });
+            }
+            if (attempt.kind === "failed") {
+              // Operational failure, no unmerged paths, checkout already
+              // restored to the clean original tip by the helper: defer like
+              // a failed base fetch instead of holding for a human.
+              return {
+                kind: "base_unavailable",
+                reason: refreshStopReason(opts.branchName, `merge origin/${opts.baseBranch}`, attempt.detail),
+              };
+            }
+            baseRefresh = {
+              fromSha: tipSha,
+              toSha: attempt.mergeSha,
+              baseRef: plan.baseRef,
+              materializedObjects: plan.materializedObjects,
+            };
           }
           if (plan.kind === "advance") {
             // Re-checked right before touching the checkout: never fast-forward over dirt.
@@ -1648,6 +1836,15 @@ export async function resolveDeveloperWorktree(opts: {
     // already lands on the base with every blob present. Fresh cuts above start at the
     // fetched base and need nothing.
     let baseRefresh: RetryBaseRefresh | undefined;
+    // NOT-987: a divergent ordinary retry merges after its checkout is created
+    // below (there is no owned worktree to merge in yet); `"integrate"` launches
+    // on the preserved branch instead.
+    let pendingMerge: {
+      tipSha: string;
+      baseSha: string;
+      baseRef: string;
+      materializedObjects: number;
+    } | null = null;
     if (opts.reuseBranch && baseRef === null) {
       const tipSha = await revParseRef(opts.repo, newBranch ? ref : `refs/heads/${opts.branchName}`);
       const plan = await planRetryBaseRefresh({
@@ -1660,15 +1857,13 @@ export async function resolveDeveloperWorktree(opts: {
       if (plan.kind === "failed") {
         return { kind: "base_unavailable", reason: refreshStopReason(opts.branchName, plan.step, plan.reason) };
       }
-      if (plan.kind === "divergent" && plan.materializedObjects === null) {
-        // No checkout was created; the conflict points at the shared clone.
-        return await divergentRefreshConflict({
-          path: opts.repo,
-          branch: opts.branchName,
-          baseBranch: opts.baseBranch,
+      if (plan.kind === "divergent" && (opts.divergentBase ?? "stop") === "stop") {
+        pendingMerge = {
           tipSha,
           baseSha: plan.baseSha,
-        });
+          baseRef: plan.baseRef,
+          materializedObjects: plan.materializedObjects,
+        };
       }
       if (plan.kind === "advance") {
         if (newBranch) {
@@ -1697,6 +1892,60 @@ export async function resolveDeveloperWorktree(opts: {
       detach: false,
       newBranch,
     });
+    // NOT-987: the checkout just created at the divergent tip is clean by
+    // construction, so the pending base merge can run in it directly. On
+    // conflict the attempt is aborted inside the helper; removing this
+    // just-created checkout then restores the no-checkout state a stopped
+    // launch previously left, and the conflict points at the shared clone.
+    if (pendingMerge !== null) {
+      const attempt = await attemptRetryBaseMerge({
+        worktreePath,
+        baseSha: pendingMerge.baseSha,
+        tipSha: pendingMerge.tipSha,
+        timeoutMs: opts.fetchTimeoutMs,
+      });
+      if (attempt.kind === "conflict") {
+        let conflictPath = opts.repo;
+        try {
+          await removeWorktree({ repo: opts.repo, path: worktreePath });
+          await pruneWorktrees(opts.repo);
+        } catch {
+          conflictPath = tryRealpath(worktreePath);
+        }
+        return await divergentRefreshConflict({
+          path: conflictPath,
+          branch: opts.branchName,
+          baseBranch: opts.baseBranch,
+          tipSha: pendingMerge.tipSha,
+          baseSha: pendingMerge.baseSha,
+          mergeDetail: attempt.detail,
+        });
+      }
+      if (attempt.kind === "failed") {
+        // Operational failure, no unmerged paths: the helper already restored
+        // this just-created checkout to the clean original tip. Removing it
+        // restores the no-checkout state, then defer like a failed base fetch
+        // instead of holding for a human; a later retry recreates the
+        // checkout and re-attempts the merge. (If removal itself fails, the
+        // clean leftover is simply reused by that later retry.)
+        try {
+          await removeWorktree({ repo: opts.repo, path: worktreePath });
+          await pruneWorktrees(opts.repo);
+        } catch {
+          // Fall through: still deferred, never launched from here.
+        }
+        return {
+          kind: "base_unavailable",
+          reason: refreshStopReason(opts.branchName, `merge origin/${opts.baseBranch}`, attempt.detail),
+        };
+      }
+      baseRefresh = {
+        fromSha: pendingMerge.tipSha,
+        toSha: attempt.mergeSha,
+        baseRef: pendingMerge.baseRef,
+        materializedObjects: pendingMerge.materializedObjects,
+      };
+    }
     return {
       kind: "created",
       path: tryRealpath(worktreePath),

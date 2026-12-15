@@ -2071,6 +2071,120 @@ test("NOT-280: Resume salvages a dead predecessor's dirty managed checkout once,
   assert.equal(checkpoints[0].workerSessionId, round1.id, "tied to the predecessor session");
 });
 
+test("NOT-987: an unpublished divergent retry merges the advanced base and launches once from the merged HEAD — again after a second independent advance", async () => {
+  // This test advances the shared fixture's origin/main twice; restore it in
+  // `finally` (the same force-push restore the NOT-197 tests above use) so
+  // later tests' branches stay based on the main they were cut from.
+  const mainBefore = git(remote, "rev-parse", "main");
+  const issueId = await makeIssue();
+  const branch = issueBranchName(issueId);
+  const ancestorOf = (ancestor: string, descendant: string): boolean => {
+    try {
+      execFileSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], { cwd: repo, encoding: "utf8" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // A divergent retry branch on origin: its own commit off the base, touching a file
+  // the advancing base never touches. The base then advances independently.
+  const setup = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-987-"));
+  try {
+    execFileSync("git", ["clone", "-q", remote, setup]);
+    git(setup, "config", "user.email", "test@example.com");
+    git(setup, "config", "user.name", "Test");
+    git(setup, "checkout", "-q", "-b", branch);
+    fs.writeFileSync(path.join(setup, "retry-work.txt"), "mine\n");
+    git(setup, "add", ".");
+    git(setup, "commit", "-q", "-m", "retry work");
+    git(setup, "push", "-q", "origin", branch);
+    const ownSha = git(setup, "rev-parse", "HEAD");
+    // A real retry leaves the local branch ref behind in Dealer's clone (the
+    // worktree was removed, the ref was not) — seed it so the effect takes the
+    // reuse path instead of cutting a fresh branch at the base.
+    git(repo, "fetch", "-q", "origin", branch);
+    git(repo, "branch", branch, ownSha);
+
+    git(setup, "checkout", "-q", "main");
+    fs.writeFileSync(path.join(setup, "upstream-987.txt"), "upstream one\n");
+    git(setup, "add", ".");
+    git(setup, "commit", "-q", "-m", "upstream one");
+    git(setup, "push", "-q", "origin", "main");
+    const baseTip1 = git(setup, "rev-parse", "HEAD");
+
+    // Recording spawn that commits nothing. PR creation reports `noCommits`, so
+    // each launch ends `no_pr` — the retry stays unpublished (no PR number, no
+    // human action) and the merged tip carries over to the next launch.
+    const spawns: Array<{ head: string; retryWork: string | null; upstream1: string | null; upstream2: string | null }> = [];
+    const spawn: SpawnFn = async (input) => {
+      const read = (name: string) => {
+        const p = path.join(input.cwd, name);
+        return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
+      };
+      spawns.push({
+        head: git(input.cwd, "rev-parse", "HEAD"),
+        retryWork: read("retry-work.txt"),
+        upstream1: read("upstream-987.txt"),
+        upstream2: read("upstream-987b.txt"),
+      });
+      return { exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false };
+    };
+    const github = fakeGithub();
+    github.createDraftPr = async () => ({ ok: false, reason: "gh: no commits between base and head (simulated)", noCommits: true });
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+
+    assert.equal(spawns.length, 1, "the unpublished retry launched exactly once, with no extra retry spent first");
+    assert.equal(getIssue(issueId)!.prNumber, null, "the retry stayed unpublished (no PR)");
+    assert.notEqual(spawns[0].head, ownSha, "launch HEAD is the merge, not the stale retry tip");
+    assert.notEqual(spawns[0].head, baseTip1, "launch HEAD keeps the retry history, not the bare base");
+    assert.equal(ancestorOf(ownSha, spawns[0].head), true, "own tip is an ancestor of the launch HEAD");
+    assert.equal(ancestorOf(baseTip1, spawns[0].head), true, "advanced base tip is an ancestor of the launch HEAD");
+    assert.equal(spawns[0].retryWork, "mine\n", "own edit present at launch");
+    assert.equal(spawns[0].upstream1, "upstream one\n", "base edit present at launch");
+    assert.equal(listHumanActionsForIssue(issueId).length, 0, "no human action for a clean merge");
+    assert.notEqual(getIssue(issueId)!.status, "needs_human");
+    const tipAfter1 = git(repo, "rev-parse", branch);
+    assert.equal(tipAfter1, spawns[0].head, "the merged HEAD is the branch tip the retry carries over");
+
+    // The base advances again, independently; the carried-over merge tip diverges
+    // from it once more and must merge again on the next launch.
+    fs.writeFileSync(path.join(setup, "upstream-987b.txt"), "upstream two\n");
+    git(setup, "add", ".");
+    git(setup, "commit", "-q", "-m", "upstream two");
+    git(setup, "push", "-q", "origin", "main");
+    const baseTip2 = git(setup, "rev-parse", "HEAD");
+    await pump(1);
+
+    assert.equal(spawns.length, 2, "the second advance launched exactly once more");
+    assert.equal(ancestorOf(tipAfter1, spawns[1].head), true, "first merged tip is an ancestor of the second launch HEAD");
+    assert.equal(ancestorOf(baseTip2, spawns[1].head), true, "second base tip is an ancestor of the second launch HEAD");
+    assert.equal(spawns[1].retryWork, "mine\n", "own edit survives the second merge");
+    assert.equal(spawns[1].upstream1, "upstream one\n", "first base edit survives the second merge");
+    assert.equal(spawns[1].upstream2, "upstream two\n", "second base edit present at launch");
+    assert.equal(listHumanActionsForIssue(issueId).length, 0, "still no human action after the second merge");
+    assert.notEqual(getIssue(issueId)!.status, "needs_human");
+  } finally {
+    try {
+      git(setup, "push", "-qf", "origin", `${mainBefore}:main`);
+    } catch {
+      // Best-effort restore; a failure here surfaces in later tests' asserts.
+    }
+    fs.rmSync(setup, { recursive: true, force: true });
+    try {
+      git(repo, "branch", "-D", branch);
+    } catch {
+      // No local ref was cut — nothing to clean.
+    }
+    try {
+      git(remote, "update-ref", "-d", `refs/heads/${branch}`);
+    } catch {
+      // Remote branch cleanup is best-effort; the name is unique to this issue.
+    }
+  }
+});
+
 test("NOT-280: a salvage checkpoint that cannot be persisted blocks before spawning, keeps the checkout, and never duplicates its action", async () => {
   const issueId = await makeIssue();
   const commonDir = git(repo, "rev-parse", "--git-common-dir");
