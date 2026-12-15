@@ -25,6 +25,7 @@ const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTest
 );
 const {
   promoteAndAwaitReadyCi,
+  realReadyCiGh,
   formatReadyCiElapsed,
   workflowRunsOnReadyForReview,
   workflowName,
@@ -96,6 +97,10 @@ function fakeGh(opts: {
   preRuns?: ReadyCiRun[];
   runsAfterReady?: ReadyCiRun[][];
   listThrows?: string;
+  /** NOT-1050: when set, the fake answers ancestry reads (tip null = unknown tip, ancestor null = unknown ancestry). */
+  ancestry?: { tip?: string | null; ancestor?: boolean | null };
+  /** Ancestry answers once the PR is no longer draft (promotion landed a base). */
+  ancestryAfterReady?: { tip?: string | null; ancestor?: boolean | null };
   /** Throw once this many post-ready reads have succeeded (unreadable API after promotion). */
   listThrowsAfterReady?: number;
   /** Required (non-path-filtered) ready workflows by name; defaults to CI only. */
@@ -148,6 +153,20 @@ function fakeGh(opts: {
         { name: "Visual", pathFiltered: true },
       ];
     },
+    ...(opts.ancestry || opts.ancestryAfterReady
+      ? {
+          async latestBaseTip() {
+            log.push("latestBaseTip");
+            const now = !state.draft && opts.ancestryAfterReady ? opts.ancestryAfterReady : opts.ancestry;
+            return now?.tip === undefined ? "base-tip" : now!.tip;
+          },
+          async isAncestor({ ancestor, descendant }: { ancestor: string; descendant: string }) {
+            log.push(`isAncestor ${ancestor} in ${descendant}`);
+            const now = !state.draft && opts.ancestryAfterReady ? opts.ancestryAfterReady : opts.ancestry;
+            return now?.ancestor === undefined ? true : now!.ancestor;
+          },
+        }
+      : {}),
   };
 }
 
@@ -232,12 +251,12 @@ const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure"
 const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
 const visualRunning: ReadyCiRun = { id: 3, status: "in_progress", conclusion: null, event: "pull_request", name: "Visual" };
 
-function newIssue(): string {
+function newIssue(repo = fixtureRepo): string {
   return createIssue({
     title: "Ready CI",
     description: "d",
     acceptanceCriteria: "It works",
-    repo: fixtureRepo,
+    repo,
     developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
     reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
     baseBranch: "main",
@@ -265,18 +284,18 @@ const approve = () =>
     risks: [],
   });
 
-async function approveIssue(): Promise<string> {
-  const issueId = newIssue();
+async function approveIssue(repo = fixtureRepo, head = HEAD): Promise<string> {
+  const issueId = newIssue(repo);
   startWorkflow(issueId);
   await complete(issueId, {
     kind: "clean_handoff",
     branch: "issue-1",
-    headSha: HEAD,
+    headSha: head,
     baseSha: "base1",
     prNumber: 42,
     prUrl: "https://gh/pr/42",
   });
-  await complete(issueId, { kind: "verdict", result: approve() });
+  await complete(issueId, { kind: "verdict", result: { ...approve(), headSha: head } });
   return issueId;
 }
 
@@ -894,6 +913,120 @@ test("unknown workflow triggers fail closed: promote, then hand off without merg
   assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
 });
 
+// NOT-1050: a stale draft is synced (or held) BEFORE promotion — the gate
+// never marks it ready and never starts a wait on the stale head.
+test("NOT-1050: stale base ancestry blocks promotion and any wait on the stale head", async () => {
+  const gh = fakeGh({
+    preRuns: [skippedDraftRun],
+    runsAfterReady: [[skippedDraftRun, freshGreen]],
+    ancestry: { tip: "base-tip-2", ancestor: false },
+  });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "stale head is never promoted");
+  assert.equal(log.filter((l) => l.startsWith("listRuns")).length, 0, "no CI wait starts on the stale head");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  // The shared sync refuses here (the fixture branch was never pushed to a
+  // real origin), so the hold says so instead of promoting.
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /could not sync/);
+  assert.ok(log.some((l) => l.startsWith("isAncestor base-tip-2 in abc123")));
+});
+
+// NOT-1050 (repair round 5): the base advances while promotion is in
+// flight. The pre-promotion check passed on the old tip, so the gate must
+// re-read ancestry after `gh pr ready` and return `base_stale` without ever
+// listing or sleeping on the now-stale head.
+test("NOT-1050: base advancing during promotion returns base_stale before any wait on the stale head", async () => {
+  const gh = fakeGh({
+    preRuns: [skippedDraftRun],
+    runsAfterReady: [[skippedDraftRun, freshGreen]],
+    ancestry: { tip: "base-tip", ancestor: true },
+    ancestryAfterReady: { tip: "base-tip-2", ancestor: false },
+  });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 1, "the draft was promoted once");
+  assert.equal(
+    log.filter((l) => l.startsWith("listRuns")).length,
+    1,
+    "only the pre-promotion snapshot listed runs; the polling wait never started"
+  );
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0, "no wait slept on the stale head");
+  assert.ok(log.some((l) => l.startsWith("isAncestor base-tip-2 in abc123")), "post-promotion ancestry was re-read");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /could not sync/);
+});
+
+test("NOT-1050: unknown base ancestry fails closed before promotion", async () => {
+  const gh = fakeGh({ preRuns: [skippedDraftRun], ancestry: { tip: "base-tip", ancestor: null } });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "unknown ancestry never promotes");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /Cannot verify that the latest main tip is an ancestor/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+});
+
+// NOT-1050: concurrency cancellation during the wait — a base push replaces
+// the tracked head and cancels its run. The gate re-reads the head before
+// classifying and routes one re-review pinned to the new head: no merge, no
+// ci_failed escalation, and no repair work item.
+test("NOT-1050: a cancelled run on a replaced head routes to re-review as head_moved, never ci_failed", async () => {
+  const cancelled: ReadyCiRun = { id: 2, status: "completed", conclusion: "cancelled", event: "pull_request", name: "CI" };
+  useGate(
+    fakeGh({
+      head: [HEAD, "def456"],
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [
+        [skippedDraftRun, freshRunning],
+        [skippedDraftRun, cancelled],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0, "the cancelled stale head never merges");
+  assertReReviewPinnedTo(issueId, "def456");
+  assert.equal(openEscalation(issueId), undefined, "no ci_failed escalation for a superseded head");
+  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+  assert.ok(pending.every((i) => i.kind === "reviewer"), "no spurious repair round queued");
+  assertNoRerunDispatchOrPush();
+});
+
+test("NOT-1050: a cancelled run on the same head keeps same-head red handling as ci_failed", async () => {
+  const cancelled: ReadyCiRun = { id: 2, status: "completed", conclusion: "cancelled", event: "pull_request", name: "CI" };
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, cancelled]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /Ready-head CI failed for abc123: CI #2 \(cancelled\)/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1050 criterion 2 at gate level: an already-ready head whose push run
+// completed green before finalize entered merges with no promotion and no
+// second run; a skipped pre-promotion draft run still cannot qualify.
+test("NOT-1050: already-ready green-before-entry run merges without promotion; skipped draft run cannot qualify", async () => {
+  const gh = fakeGh({ draft: false, runsAfterReady: [[freshGreen]] });
+  useGate(gh);
+  const issueId = await approveIssue();
+
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
+  assert.equal(log.filter((l) => l === "markReady").length, 0, "already-ready PR is never promoted");
+  assert.equal(listWorkflowEventsForIssue(issueId).filter((e) => e.type === READY_PROMOTED_EVENT).length, 0, "no snapshot is taken for a non-promotion");
+  assertNoRerunDispatchOrPush();
+});
+
 test("workflowRunsOnReadyForReview reads the on: block only", () => {
   assert.equal(
     workflowRunsOnReadyForReview(
@@ -932,4 +1065,115 @@ test("this repo's own ci.yml and visual.yml are draft-gated", () => {
     const content = fs.readFileSync(path.join(root, ".github/workflows", file), "utf8");
     assert.equal(workflowRunsOnReadyForReview(content), true, file);
   }
+});
+
+function baseCiFixture(t: import("node:test").TestContext, narrow = false) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-base-ci-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "source");
+  const cwd = path.join(root, "clone");
+  const git = (dir: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args],
+      { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(root, "init", "-b", "main", source);
+  git(source, "commit", "--allow-empty", "-m", "A");
+  const a = git(source, "rev-parse", "HEAD");
+  git(root, "clone", source, cwd);
+  fs.mkdirSync(path.join(source, ".github/workflows"), { recursive: true });
+  fs.copyFileSync(new URL("../../../../.github/workflows/ci.yml", import.meta.url),
+    path.join(source, ".github/workflows/ci.yml"));
+  git(source, "add", ".");
+  git(source, "commit", "-m", "B");
+  const b = git(source, "rev-parse", "HEAD");
+  git(source, "checkout", "-b", "candidate");
+  git(source, "commit", "--allow-empty", "-m", "H");
+  if (narrow) git(cwd, "remote", "set-branches", "origin", "candidate");
+  git(cwd, "fetch", "origin", "candidate");
+  const head = git(cwd, "rev-parse", "refs/remotes/origin/candidate");
+  git(cwd, "merge-base", "--is-ancestor", b, head);
+
+  return { root, cwd, git, a, b, head };
+}
+
+test("NOT-1050: first gate reads failing CI added by a base already contained in the approved head", async (t) => {
+  const { cwd, git, a, b, head } = baseCiFixture(t);
+  const observations = [];
+  for (const start of [a, b]) {
+    assert.equal(git(cwd, "rev-parse", "origin/main"), start);
+    log = [];
+    const github = fakeGh({ draft: false, head, runsAfterReady: [[freshRed]] });
+    const result = await promoteAndAwaitReadyCi({
+      issueId: "fixture", workflowInstanceId: "fixture", round: 1, cwd, number: 1,
+      expectedHeadSha: head, baseRef: "main", timeoutMs: 100, intervalMs: 10,
+      gh: { ...realReadyCiGh, ...github, readyWorkflows: realReadyCiGh.readyWorkflows },
+    });
+    assert.equal(git(cwd, "rev-parse", "origin/main"), b);
+    observations.push({ reads: log.filter((line) => line === `listRuns ${head}`).length, verdict: result.kind });
+  }
+  assert.deepEqual(observations, [
+    { reads: 1, verdict: "ci_failed" },
+    { reads: 1, verdict: "ci_failed" },
+  ]);
+});
+
+test("NOT-1050: green CI cannot cover a workflow added by a newer ancestor during the wait", async () => {
+  const gh = fakeGh({
+    draft: false,
+    ancestry: { tip: "A" },
+    runsAfterReady: [[freshGreen], [freshGreen, { ...freshRed, id: 3, name: "Extra" }]],
+  });
+  let fetches = 0;
+  gh.latestBaseTip = async () => ++fetches <= 2 ? "A" : "B";
+  const seen: Array<string | null> = [];
+  gh.readyWorkflows = async ({ baseSha }) => {
+    seen.push(baseSha);
+    return (baseSha === "B" ? ["CI", "Extra"] : ["CI"]).map((name) => ({ name, pathFiltered: false }));
+  };
+  useGate(gh);
+  const issueId = await approveIssue();
+  assert.deepEqual(seen, ["A", "B"]);
+  assert.equal(log.filter((line) => line.startsWith("listRuns")).length, 2);
+  assert.equal(mergeCalls.length, 0);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1050: narrow refspec cannot bypass failing base CI during finalize", async (t) => {
+  const { root, cwd, git, a, head } = baseCiFixture(t, true);
+  assert.equal(git(cwd, "rev-parse", "origin/main"), a);
+  // Exercise the production gate and merge adapter. Only the gh executable is fake.
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN"}' ;;
+  "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"failure","event":"pull_request","workflowName":"CI"}]' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  const issueId = await approveIssue(cwd, head);
+  const calls = fs.readFileSync(path.join(root, "calls"), "utf8").trim().split("\n");
+  assert.deepEqual({
+    reads: calls.filter(line => line.startsWith(`run list --commit ${head} `)).length,
+    status: getIssue(issueId)!.status,
+    merges: calls.filter(line => line.startsWith("pr merge ")).length,
+  }, { reads: 1, status: "needs_human", merges: 0 });
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1050: a local main cannot authorize finalize without an origin", async (t) => {
+  const { cwd, git, head } = baseCiFixture(t);
+  git(cwd, "remote", "remove", "origin");
+  useGate({
+    ...realReadyCiGh,
+    ...fakeGh({ draft: false, head }),
+    readyWorkflows: realReadyCiGh.readyWorkflows,
+  });
+  const issueId = await approveIssue(cwd, head);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /latest main tip could not be read/);
+  assert.equal(mergeCalls.length, 0);
 });

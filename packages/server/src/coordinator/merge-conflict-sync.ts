@@ -312,31 +312,118 @@ export function conflictRepairSpent(
     : { spent: false, files: [] };
 }
 
+/** NOT-1050: post-approval base-sync budget — at most one merge-time update. */
+export const POST_APPROVAL_SYNC_LIMIT = 1;
+
 /**
- * NOT-747: whether a merge-entry sync already pushed a base merge and sent it to
- * re-review this episode (same episode rule as {@link conflictRepairSpent}). A
- * second not-mergeable failure then spends the one conflict-repair round instead
- * of syncing again, so sync → re-review cannot cycle while the base keeps moving.
+ * NOT-1050: the shared post-approval sync + re-review budget for this workflow
+ * instance, counted from the same durable audit events as
+ * {@link mergeSyncRereviewSpent}. A merge-entry base update is charged the
+ * moment its push succeeds (`base_update_pushed`, audited before the fallible
+ * post-push checks poll), and the later `rereview_queued` audit for the same
+ * tip dedupes against it — so an update whose checks then fail, time out, or
+ * cannot be confirmed still spends the one update, and a retry that routes
+ * the pushed head through review cannot earn a second automatic push.
+ * Successful base updates count once per distinct base tip synced; a verified
+ * no-op merge ("Already up to date", head unchanged) is never charged.
+ * Finalizes, recovery sweeps, and replays re-read the same events, so the
+ * count persists across retries and can never double-spend. `used` is the
+ * number of distinct tips already synced onto a pushed head.
+ *
+ * Repair round 2: the budget is per workflow instance, not per episode — a
+ * `human_action.resolved` (retry_merge after a hold, a repair click, …) does
+ * NOT refund it. Discarding syncs at or before the latest resolution let one
+ * automatic sync + re-review be spent again after every resolution, looping
+ * sync → re-review whenever the base kept moving. Unlike
+ * {@link conflictRepairSpent} / {@link checksWaitSyncSpent}, this count spans
+ * the instance's whole life.
+ *
+ * Repair round 5: the budget binds in both directions. A push-only sync
+ * (`base_advanced` scan, `checks_wait`) that replaces the currently approved
+ * head is a post-approval base update: {@link runMergeConflictSync} audits it
+ * with `postApproval: true` at the push, and this count charges it by tip
+ * exactly like a merge-entry push — so scan-first ordering spends the one
+ * update and the later finalize holds at 1 of 1 instead of syncing again.
+ * Push-only syncs made before any approval (the head they replace was never
+ * approved) never charge, and a verified no-op merge never charges either.
+ *
+ * Repair round 6: {@link runMergeConflictSync} also enforces the budget at
+ * its own mutation boundary — a push-only sync that would replace the
+ * approved head on a different tip than the one already spent refuses
+ * before pushing, so no caller can bypass the scan's pre-check.
  */
-export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boolean {
+
+/**
+ * Mirrors auto-merge.ts's `readMergeApproval` (kept local: auto-merge imports
+ * this module, so the reverse runtime import would cycle). The latest
+ * recorded approval's head for this workflow instance, or null.
+ */
+function latestApprovedHeadSha(issueId: string, instanceId: string): string | null {
   const events = listWorkflowEventsForIssue(issueId).filter(
     (e) => e.workflowInstanceId === instanceId
   );
-  let lastSync = -1;
-  let lastResolved = -1;
-  events.forEach((e, index) => {
-    if (e.type === "auto_merge.conflict_sync") {
-      try {
-        const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown; entry?: unknown };
-        if (payload.entry === undefined && payload.outcome === "rereview_queued") lastSync = index;
-      } catch {
-        // unreadable audit payload cannot mark a sync
-      }
-    } else if (e.type === "human_action.resolved") {
-      lastResolved = index;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.type !== "auto_merge.approved") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown };
+      return typeof payload.headSha === "string" && payload.headSha ? payload.headSha : null;
+    } catch {
+      return null;
     }
-  });
-  return lastSync > lastResolved;
+  }
+  return null;
+}
+export function postApprovalSyncBudget(
+  issueId: string,
+  instanceId: string
+): { used: number; limit: number; tips: string[] } {
+  const events = listWorkflowEventsForIssue(issueId).filter(
+    (e) => e.workflowInstanceId === instanceId
+  );
+  const tips = new Set<string>();
+  for (const e of events) {
+    if (e.type !== "auto_merge.conflict_sync") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as {
+        outcome?: unknown;
+        entry?: unknown;
+        baseSha?: unknown;
+        postApproval?: unknown;
+        mergeChangedHead?: unknown;
+      };
+      if (payload.entry === undefined) {
+        if (payload.outcome !== "rereview_queued" && payload.outcome !== "base_update_pushed")
+          continue;
+      } else if (
+        payload.outcome !== "synced" ||
+        payload.postApproval !== true ||
+        payload.mergeChangedHead === false
+      ) {
+        // Push-only entries charge only when the pushed sync replaced the
+        // approved head (audited `postApproval` at the push); every other
+        // push-only sync is pre-approval or a verified no-op.
+        continue;
+      }
+      tips.add(typeof payload.baseSha === "string" && payload.baseSha ? payload.baseSha : "(unknown tip)");
+    } catch {
+      // unreadable audit payload cannot mark a sync
+    }
+  }
+  return { used: tips.size, limit: POST_APPROVAL_SYNC_LIMIT, tips: [...tips] };
+}
+
+/**
+ * NOT-747: whether a merge-entry sync already pushed a base merge and sent it to
+ * re-review. A second not-mergeable failure then holds for a human instead of
+ * syncing again, so sync → re-review cannot cycle while the base keeps moving.
+ * NOT-1050: derived from the shared {@link postApprovalSyncBudget} so the
+ * merge-failure path and the stale-base path spend one and the same budget —
+ * one update per workflow instance, never refunded by a human resolution.
+ */
+export function mergeSyncRereviewSpent(issueId: string, instanceId: string): boolean {
+  const budget = postApprovalSyncBudget(issueId, instanceId);
+  return budget.used >= budget.limit;
 }
 
 /**
@@ -416,7 +503,12 @@ export function pendingDeferredBaseSync(
     } else if (e.type === "auto_merge.conflict_sync") {
       try {
         const payload = JSON.parse(e.payloadJson ?? "{}") as { outcome?: unknown };
-        if (payload.outcome === "synced" || payload.outcome === "merged" || payload.outcome === "rereview_queued") {
+        if (
+          payload.outcome === "synced" ||
+          payload.outcome === "merged" ||
+          payload.outcome === "rereview_queued" ||
+          payload.outcome === "base_update_pushed"
+        ) {
           pending = null;
         }
       } catch {
@@ -896,20 +988,28 @@ export async function runMergeConflictSync(opts: {
   if (!pushOnly && !opts.mergePr) return skip("merge entry requires mergePr");
   if (entry === "merge" && !opts.approvedHeadSha) return skip("merge entry requires the approved head SHA");
 
-  // NOT-747: a merge-entry sync already sent a synced head to re-review this
-  // episode and the approved re-review still is not mergeable — spend the one
-  // conflict-repair round rather than sync → re-review again.
+  // NOT-747 + NOT-1050 (repair round 2): a merge-entry sync already sent a
+  // synced head to re-review and the approved re-review still is not
+  // mergeable — the shared post-approval budget is spent, so hold for a
+  // human BEFORE any push or repair round. Queueing a conflict-repair round
+  // here (the old behavior) let a base landing racing the final ancestry
+  // read buy a second automated update + re-review past the 1-of-1 limit.
   if (entry === "merge" && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
-    const queued = queueConflictRepairRound({
-      issueId: opts.issueId,
-      instanceId: opts.instanceId,
-      baseBranch: opts.baseBranch,
-      branch: opts.branch,
-      files: [],
+    const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+    auditSync(auditInput, "budget_spent", {
+      used: budget.used,
+      limit: budget.limit,
+      tips: budget.tips,
+      resyncAfterRereview: true,
     });
-    if (!queued) return skip("issue left the merge park before the repair round queued");
-    auditSync(auditInput, "repair_queued", { files: [], resyncAfterRereview: true });
-    return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
+    return {
+      outcome: "escalate",
+      reason:
+        `${lead} ` +
+        `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
+        `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made.`,
+      evidence: escalationEvidence,
+    };
   }
 
   if (!opts.branch.trim()) return skip("issue has no branch to sync");
@@ -987,6 +1087,40 @@ export async function runMergeConflictSync(opts: {
   }
   const base = await fetchFreshBase(repoPath, opts.baseBranch, timeoutMs);
   if (!base.ok) return skip(`fetch origin/${opts.baseBranch} failed: ${base.reason}`);
+
+  // NOT-1050 (repair round 6): enforce the shared post-approval budget at the
+  // mutation boundary, not only in the scan caller. A push-only sync that
+  // would replace the currently approved head is a post-approval base update
+  // (charged by tip at its push below); when the budget is already spent on a
+  // different tip, refuse BEFORE creating the checkout or pushing, whatever
+  // the entry (`base_advanced` scan, deferred sync, `checks_wait`). A replay
+  // of the already-charged tip stays allowed — it is the same update, counted
+  // once. Pre-approval syncs (the head they replace was never approved) and
+  // the merge entry (guarded at the top of this function) are unaffected.
+  if (pushOnly) {
+    const approvedNow = latestApprovedHeadSha(opts.issueId, opts.instanceId);
+    if (approvedNow !== null && approvedNow === reused.remoteSha) {
+      const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+      if (budget.used >= budget.limit && !budget.tips.includes(base.sha)) {
+        auditSync(auditInput, "budget_spent", {
+          used: budget.used,
+          limit: budget.limit,
+          tips: budget.tips,
+          postApproval: true,
+          approvedHeadSha: approvedNow,
+          attemptedBaseSha: base.sha,
+        });
+        return {
+          outcome: "escalate",
+          reason:
+            `${lead} ` +
+            `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
+            `so it will not sync again. The PR stays unmerged and no push was made.`,
+          evidence: escalationEvidence,
+        };
+      }
+    }
+  }
 
   if (!adopted) {
     try {
@@ -1123,22 +1257,95 @@ export async function runMergeConflictSync(opts: {
   }
 
   // Plain push, never force — the refspec mirrors pushBranch exactly.
+  let pushError: string | null = null;
   try {
     await gitExecImpl(["push", "-u", "origin", `HEAD:refs/heads/${opts.branch}`], {
       cwd: syncPath,
       timeoutMs,
     });
   } catch (err) {
-    await cleanupSyncCheckout(repoPath, syncPath);
-    const detail = err instanceof Error ? err.message : String(err);
-    return failed(`could not push the synced branch: ${detail}`);
+    pushError = err instanceof Error ? err.message : String(err);
+  }
+  if (pushError !== null) {
+    // NOT-1050 (repair round 4): a push error is ambiguous — the update may
+    // have landed before the failure (timeout, dropped connection). Re-read
+    // the remote tip: only a tip verified to be our merged head counts as
+    // pushed (and is charged below); anything else fails closed uncharged,
+    // exactly as a refused push did. An unreadable merged head cannot be
+    // verified either way, so it stays uncharged — the finalize gate still
+    // routes the moved remote head to re-review instead of merging it.
+    const tip = headAfterMerge
+      ? await readRemoteTip(syncPath, opts.branch, timeoutMs).catch(() => ({ ok: false as const, reason: "unreadable" }))
+      : null;
+    if (!tip?.ok || !headAfterMerge || tip.sha !== headAfterMerge) {
+      await cleanupSyncCheckout(repoPath, syncPath);
+      return failed(`could not push the synced branch: ${pushError}`);
+    }
+  }
+
+  // NOT-1050 (repair round 3): charge the post-approval budget NOW, at the
+  // successful push — before the fallible checks poll and tip confirmation
+  // below. Counting only the later `rereview_queued` audit let a pushed head
+  // whose checks failed (or timed out, or could not be confirmed) spend
+  // nothing, so a retry routing that head through review could earn a second
+  // automatic base update in the same instance. A verified no-op merge
+  // (`mergeChangedHead === false`, head unchanged) pushes nothing new and is
+  // never charged; an unreadable head (`null`) is not verified no-op, so it
+  // charges by base tip. The success path's `rereview_queued` audit below
+  // names the same tip and dedupes in {@link postApprovalSyncBudget}.
+  if (!pushOnly && mergeChangedHead !== false) {
+    auditSync(auditInput, "base_update_pushed", {
+      baseSha: base.sha,
+      approvedHeadSha: opts.approvedHeadSha,
+      headSha: headAfterMerge,
+      mergeChangedHead,
+    });
+    // NOT-1050 (repair round 4): auditSync is best-effort (it swallows append
+    // failures), but this charge is budget, not observability — a lost append
+    // would let a retry earn a second automatic update. Re-read the durable
+    // budget and fail closed (before any checks poll or retry merge) when the
+    // pushed tip is not recorded as spent.
+    const charged = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+    if (!charged.tips.includes(base.sha)) {
+      await cleanupSyncCheckout(repoPath, syncPath);
+      return failed(
+        `pushed the ${opts.baseBranch} ${base.sha.slice(0, 12)} update but could not durably record the post-approval sync budget; not proceeding until a human checks`
+      );
+    }
   }
 
   // NOT-354: the push-only entries stop at the push — the deferred CI wait
   // re-polls the pushed head through the normal publish-only path.
   if (pushOnly) {
+    // NOT-1050 (repair round 5): a push-only sync that replaces the currently
+    // approved head is a post-approval base update even though no merge entry
+    // ran it (a `base_advanced` scan on a final_review / needs_human sibling
+    // pushes a new head, invalidates the approval, and queues checks plus
+    // re-review). Charge the shared budget at this push — audited
+    // `postApproval` on the `synced` event, counted by tip in
+    // {@link postApprovalSyncBudget} — so scan-first ordering spends the one
+    // update and a later finalize holds at 1 of 1 instead of syncing again.
+    // A sync onto a never-approved head, and a verified no-op merge, never
+    // charge. Like the merge-entry charge above, a lost audit append fails
+    // closed instead of leaving the pushed update uncounted.
+    const approvedHeadSha = latestApprovedHeadSha(opts.issueId, opts.instanceId);
+    const postApproval =
+      approvedHeadSha !== null && approvedHeadSha === reused.remoteSha && mergeChangedHead !== false;
     await cleanupSyncCheckout(repoPath, syncPath);
-    auditSync(auditInput, "synced", { baseSha: base.sha, headSha: headAfterMerge, mergeChangedHead });
+    auditSync(auditInput, "synced", {
+      baseSha: base.sha,
+      headSha: headAfterMerge,
+      mergeChangedHead,
+      ...(postApproval ? { postApproval: true, approvedHeadSha } : {}),
+    });
+    if (postApproval) {
+      const charged = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+      if (!charged.tips.includes(base.sha)) {
+        return failed(
+          `pushed the ${opts.baseBranch} ${base.sha.slice(0, 12)} update but could not durably record the post-approval sync budget; not proceeding until a human checks`
+        );
+      }
+    }
     return { outcome: "synced", headSha: headAfterMerge };
   }
 
@@ -1194,6 +1401,45 @@ export async function runMergeConflictSync(opts: {
       headSha: headAfterMerge,
     });
     return { outcome: "head_moved", headSha: headAfterMerge };
+  }
+
+  // NOT-1050: re-read the latest base ancestry immediately before the retry
+  // merge. A landing between the sync fetch and this retry would otherwise
+  // merge the approved head onto a base it no longer contains; an advanced
+  // base takes the same repair round a post-retry conflict earns, and an
+  // unreadable base fails closed — never a stale pinned merge.
+  const preRetryAdvance = await checkBaseAdvanced(repoPath, opts.baseBranch, base.sha, timeoutMs);
+  if (preRetryAdvance.fetchFailed) {
+    return failed(`could not re-check ${opts.baseBranch} ancestry before the retry merge`);
+  }
+  // NOT-1050 (repair round 4): `advanced` only recognizes a descendant of the
+  // synced tip. A rewritten base (sideways force-push) is neither a descendant
+  // nor contained in the approved head, yet the descendant check alone would
+  // let the pinned retry merge the approved head onto that rewritten base —
+  // the exact stale-base merge this gate exists to prevent. A fresh tip the
+  // approved head does not contain fails closed here (escalate, no retry, no
+  // repair round); a rewound tip the head already contains is safe to retry.
+  if (!preRetryAdvance.advanced && preRetryAdvance.freshSha !== base.sha) {
+    const contained = await isAncestor(repoPath, preRetryAdvance.freshSha!, opts.approvedHeadSha!).catch(
+      () => false
+    );
+    if (!contained) {
+      return failed(
+        `${opts.baseBranch} moved to ${preRetryAdvance.freshSha!.slice(0, 12)} in a way the approved head does not contain (rewritten base); not retrying the merge onto it`
+      );
+    }
+  }
+  if (preRetryAdvance.advanced) {
+    const queued = queueConflictRepairRound({
+      issueId: opts.issueId,
+      instanceId: opts.instanceId,
+      baseBranch: opts.baseBranch,
+      branch: opts.branch,
+      files: [],
+    });
+    if (!queued) return skip("issue left the merge park before the repair round queued");
+    auditSync(auditInput, "repair_queued", { files: [], baseMovedAgain: true });
+    return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
   }
 
   const retry = await opts.mergePr!({

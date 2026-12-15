@@ -36,6 +36,31 @@ const {
 /** Real local checkout so resolveAutoMergeCwd accepts the default legacy repo. */
 let fixtureRepo = "";
 
+/**
+ * NOT-1050 (repair round 2): a real commit in fixtureRepo descending from
+ * `parent` (default: the main tip), created by plumbing so no checkout is
+ * disturbed. Production-adapter stub tests approve these heads, because the
+ * merge-site ancestry re-check resolves the approved head with real git —
+ * a fake SHA is now (correctly) unknown ancestry and fails closed.
+ */
+function realFixtureHead(label: string, parent?: string): string {
+  const p =
+    parent ??
+    execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
+  const tree = execFileSync("git", ["rev-parse", `${p}^{tree}`], {
+    cwd: fixtureRepo,
+    encoding: "utf8",
+  }).trim();
+  return execFileSync("git", ["commit-tree", tree, "-p", p, "-m", label], {
+    cwd: fixtureRepo,
+    encoding: "utf8",
+  }).trim();
+}
+
+/** NOT-747: real fixture heads — A is approved, B is its child (a later push). */
+let SHA_A = "";
+let SHA_B = "";
+
 function initFixtureRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not102-repo-"));
   execFileSync("git", ["init", "-b", "main"], { cwd: dir });
@@ -50,6 +75,10 @@ function initFixtureRepo(): string {
 before(() => {
   migrate();
   fixtureRepo = initFixtureRepo();
+  // Give the production pre-merge fetch a local origin with the fixture main tip.
+  execFileSync("git", ["remote", "add", "origin", fixtureRepo], { cwd: fixtureRepo });
+  SHA_A = realFixtureHead("NOT-747 approved head A");
+  SHA_B = realFixtureHead("NOT-747 moved head B", SHA_A);
 });
 beforeEach(() => {
   getDb().exec(`
@@ -739,7 +768,7 @@ test("NOT-310: up-to-date branch that stays not mergeable escalates directly, no
   assert.equal(branchContains(local, baseMovedSha, "issue-1"), true);
 });
 
-test("NOT-310/NOT-747: base advancing again after the synced head's re-review still earns the repair round", async () => {
+test("NOT-310/NOT-747/NOT-1050: base advancing again after the synced head's re-review holds needs_human at 1 of 1 — no second sync, repair round, or push", async () => {
   const { origin, local, handoff } = initNot310Repos({ conflict: false });
   // D lands on origin/main while the sync poll runs — a genuine new conflict.
   let advanced = false;
@@ -767,19 +796,38 @@ test("NOT-310/NOT-747: base advancing again after the synced head's re-review st
   // NOT-747: the synced head goes to re-review first, never merged on the old approval.
   assert.equal(merges, 1);
   assert.equal(getIssue(issueId)!.status, "reviewing");
-  // The re-review approves; the base moved again, so the merge still fails — the
-  // episode already synced once, so it spends the one repair round (no 2nd sync).
+  const syncedSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+  // The re-review approves; the base moved again, so the merge still fails — but
+  // the one post-approval sync + re-review is already spent (NOT-1050 repair
+  // round 2): hold needs_human before any push, queue no repair round.
   await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
   assert.equal(merges, 2);
-  assert.equal(getIssue(issueId)!.status, "repairing");
-  assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
-  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
-  assert.equal(pending.length, 1);
-  const payload = JSON.parse(pending[0]!.payloadJson!) as {
-    conflictRepair?: { baseBranch: string; branch: string; files: string[] };
-  };
-  assert.deepEqual(payload.conflictRepair, { baseBranch: "main", branch: "issue-1", files: [] });
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /no push was made/);
+  assert.equal(
+    execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim(),
+    syncedSha,
+    "no second sync push"
+  );
+  assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no repair round queued");
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.conflict_repair_queued").length,
+    0
+  );
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter(
+      (e) =>
+        e.type === "auto_merge.conflict_sync" &&
+        (JSON.parse(e.payloadJson!) as { outcome?: string }).outcome === "budget_spent"
+    ).length,
+    1
+  );
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1);
+  assert.equal(open[0]!.actionType, "policy_escalation");
+  assert.match(open[0]!.reason, /already used 1 of 1 post-approval base sync/);
 });
 
 test("NOT-310: textual conflict aborts the sync and queues a conflict-repair round, no human action yet", async () => {
@@ -1821,8 +1869,9 @@ test("NOT-356: idle siblings parked on a needs_human gate or a stranded auto-mer
 // models GitHub's `--match-head-commit` guard. The stub keeps the PR's head and
 // state in files; `pr merge` refuses when the supplied expected head is not the
 // current head, exactly like the remote's atomic precondition. Finalize runs the
-// real ready-CI gate first (the stub PR is not a draft, so the gate reads the
-// head and proceeds). `move-after-view` / `move-on-merge` simulate a push landing
+// real ready-CI gate first (NOT-1050: injected over a file-backed fake — the
+// stub PR is not a draft, its required CI run reads green, and its base tip
+// reads contained). `move-after-view` / `move-on-merge` simulate a push landing
 // between the gate's head read and the merge (the original race: approved A,
 // moved to B before `gh pr merge`). No network: everything runs against
 // PATH-shimmed `gh`.
@@ -1892,6 +1941,55 @@ function installStubGh(headSha: string): StubGh {
   process.env.PATH = `${bin}${path.delimiter}${savedPath ?? ""}`;
   // Route finalize through the production adapter, not a test fake.
   setMergePrForTests(null);
+  // NOT-1050: the production ready gate now waits for exact-head green CI and
+  // latest-base ancestry even on this already-ready stub PR (the gate stub
+  // controls head movements and CI timing). Inject the
+  // production gate with a fake whose viewPr mirrors the stub files above
+  // (including move/merge-after-view landing right after the read answers),
+  // whose required CI run is already green, and whose base tip is contained.
+  // The merge itself still goes through realMergePr against the PATH stub.
+  const stubGateGh = {
+    async viewPr() {
+      const headSha = fs.readFileSync(path.join(dir, "head"), "utf8");
+      if (!headSha) throw new Error("gh pr view returned no headRefOid");
+      const state = fs.readFileSync(path.join(dir, "state"), "utf8");
+      const result = { isDraft: false, headSha, state };
+      if (fs.existsSync(path.join(dir, "move-after-view"))) {
+        fs.renameSync(path.join(dir, "move-after-view"), path.join(dir, "head"));
+      }
+      if (fs.existsSync(path.join(dir, "merge-after-view"))) {
+        fs.rmSync(path.join(dir, "merge-after-view"));
+        fs.writeFileSync(path.join(dir, "state"), "MERGED");
+      }
+      return result;
+    },
+    async markReady() {},
+    async listRunsForHead() {
+      return [{ id: 99, status: "completed", conclusion: "success", event: "pull_request", name: "CI" }];
+    },
+    async listJobsForRun() {
+      return [];
+    },
+    async readyWorkflows() {
+      return [{ name: "CI", pathFiltered: false }];
+    },
+    async latestBaseTip() {
+      return "base-tip";
+    },
+    async isAncestor() {
+      return true;
+    },
+  };
+  setReadyCiGateForTests((o) =>
+    promoteAndAwaitReadyCi967({
+      ...o,
+      timeoutMs: 60_000,
+      intervalMs: 1_000,
+      gh: stubGateGh,
+      sleep: async () => {},
+      now: () => Date.now(),
+    })
+  );
   const calls = () =>
     fs
       .readFileSync(path.join(dir, "log"), "utf8")
@@ -1909,12 +2007,15 @@ function installStubGh(headSha: string): StubGh {
     state: () => fs.readFileSync(path.join(dir, "state"), "utf8"),
     restore: () => {
       process.env.PATH = savedPath;
+      setReadyCiGateForTests(null);
     },
   };
 }
 
-const SHA_A = "abc123"; // cleanHandoff.headSha — the head the reviewer approves
-const SHA_B = "bbb222";
+// SHA_A / SHA_B are real fixtureRepo commits assigned in before() — the head
+// the reviewer approves and a later push on top of it. Stub tests hand off
+// { ...cleanHandoff, headSha: SHA_A } so the production merge-site ancestry
+// re-check can resolve the approved head with real git.
 
 function eventsOfType(issueId: string, type: string) {
   return listWorkflowEventsForIssue(issueId).filter((e) => e.type === type);
@@ -1934,7 +2035,7 @@ test("NOT-747: approved unchanged head merges through the production adapter wit
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
     assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_A}`]);
@@ -1957,7 +2058,7 @@ test("NOT-747: head moved before finalization — no merge, no success, one re-r
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     // A push lands after the review approved A but before finalize runs.
     gh.setHead(SHA_B);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
@@ -1992,12 +2093,15 @@ test("NOT-747: head moved during the merge call — the atomic guard refuses B a
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     // The original reproduction: the gate's head read sees A, B lands before `gh pr merge`.
+    // NOT-1050: the gate's post-wait head re-read now catches B before the merge
+    // call is ever made (zero merges); the atomic guard itself is covered by the
+    // move-on-merge test below.
     gh.moveAfterView(SHA_B);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
-    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${SHA_A}`]);
+    assert.deepEqual(gh.mergeCalls(), []);
     assert.equal(gh.state(), "OPEN", "B must not merge on A's approval");
     assert.equal(getIssue(issueId)!.status, "reviewing");
     assert.equal(eventsOfType(issueId, "issue.completed").length, 0);
@@ -2013,7 +2117,7 @@ test("NOT-747: head moved at the instant of the merge call — guard refuses, on
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     gh.moveOnMerge(SHA_B);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
     assert.equal(gh.state(), "OPEN");
@@ -2030,7 +2134,7 @@ test("NOT-747: crash-recovered park whose PR moved re-reviews once, even across 
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await parkForAutoMerge(issueId); // approval for A recorded with the park
     gh.setHead(SHA_B); // moved while Dealer was down
 
@@ -2054,7 +2158,7 @@ test("NOT-747: a park with no recorded approval fails closed — gh is never ask
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await parkForAutoMerge(issueId, { approve: false });
 
     const result = await finalizeAutoMerge(issueId);
@@ -2092,7 +2196,7 @@ test("NOT-747: finalize with an unreadable PR head fails closed — no merge, no
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     fs.writeFileSync(path.join(gh.dir, "head"), ""); // `gh pr view` returns no head SHA
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
@@ -2115,7 +2219,7 @@ test("NOT-747: retry_merge after a moved head re-uses only the recorded approval
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     for (const item of listWorkItemsForIssue(issueId)) {
       if (item.status === "pending") getDb().prepare("DELETE FROM work_items WHERE id = ?").run(item.id);
     }
@@ -2165,7 +2269,7 @@ test("NOT-747: already-merged reconciliation stays idempotent through the produc
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     await parkForAutoMerge(issueId);
     // Crash after GitHub merged A but before the done-transition.
     gh.setState("MERGED");
@@ -2194,7 +2298,7 @@ test("NOT-747: a PR merged between the gate's head read and the merge call recon
   try {
     const issueId = newIssue({ autoMerge: true });
     startWorkflow(issueId);
-    await complete(issueId, cleanHandoff);
+    await complete(issueId, { ...cleanHandoff, headSha: SHA_A });
     gh.mergeAfterView(); // someone merges A right after the gate reads the head
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
     assert.equal(getIssue(issueId)!.status, "done");
@@ -3038,5 +3142,810 @@ test("NOT-967: crash after the refresh persisted but before the review was queue
     assert.equal(log.filter((l) => l === "markReady").length, 0, "recovery reuses the promotion");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1050: one CI per PR. Finalize runs through the production ready gate
+// (promoteAndAwaitReadyCi over a scripted fake GitHub) and the production
+// merge adapter (realMergePr against the PATH-stubbed `gh` above, so merge
+// argv is really captured). `setMergePrForTests` alone would bypass the
+// gate and prove nothing here.
+// ---------------------------------------------------------------------------
+
+type Run1050 = { id: number; status: string; conclusion: string | null; event: string | null; name: string | null };
+const run1050 = (id: number, conclusion: string | null, name = "CI", status = "completed"): Run1050 => ({
+  id,
+  status,
+  conclusion,
+  event: "pull_request",
+  name,
+});
+
+function makeGate1050(opts: {
+  head: string;
+  draft: boolean;
+  preRunsByHead?: Record<string, Run1050[]>;
+  runsByHead?: Record<string, Run1050[][]>;
+  ancestryByHead?: (head: string) => { tip: string; ancestor: boolean | null };
+  onListRuns?: (headSha: string, callIndex: number, script: { head: string; draft: boolean }) => void;
+}) {
+  const script = { head: opts.head, draft: opts.draft, log: [] as string[] };
+  const idxByHead = new Map<string, number>();
+  const gh: ReadyCiGh967 = {
+    async viewPr() {
+      script.log.push("viewPr");
+      return { isDraft: script.draft, headSha: script.head, state: "OPEN" };
+    },
+    async markReady() {
+      script.log.push("markReady");
+      script.draft = false;
+    },
+    async listRunsForHead({ headSha }) {
+      script.log.push(`listRuns ${headSha}`);
+      if (script.draft) return opts.preRunsByHead?.[headSha] ?? [];
+      const seq = opts.runsByHead?.[headSha] ?? [[]];
+      const i = idxByHead.get(headSha) ?? 0;
+      idxByHead.set(headSha, i + 1);
+      opts.onListRuns?.(headSha, i, script);
+      return seq[Math.min(i, seq.length - 1)]!;
+    },
+    async listJobsForRun() {
+      return [];
+    },
+    async readyWorkflows() {
+      return [
+        { name: "CI", pathFiltered: false },
+        { name: "Visual", pathFiltered: true },
+      ];
+    },
+    async latestBaseTip() {
+      script.log.push("latestBaseTip");
+      return opts.ancestryByHead?.(script.head).tip ?? execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
+    },
+    async isAncestor({ descendant }) {
+      const a = opts.ancestryByHead?.(descendant);
+      script.log.push(`isAncestor ${descendant}=${a?.ancestor ?? true}`);
+      return a?.ancestor ?? true;
+    },
+  };
+  const use = (timeoutMs = 60_000) => {
+    let clock = 0;
+    setReadyCiGateForTests((o) =>
+      promoteAndAwaitReadyCi967({
+        ...o,
+        timeoutMs,
+        intervalMs: 15_000,
+        gh,
+        now: () => clock,
+        sleep: async (ms) => {
+          script.log.push(`sleep ${ms}`);
+          clock += ms;
+        },
+      })
+    );
+  };
+  return { script, use };
+}
+
+function handoff1050(headSha: string) {
+  return { ...cleanHandoff, headSha };
+}
+
+test("NOT-1050: a different contained base at the merge site requires another CI check", async () => {
+  const head = realFixtureHead("NOT-1050 merge site");
+  const gh = installStubGh(head);
+  try {
+    const gate = makeGate1050({
+      head,
+      draft: false,
+      ancestryByHead: () => ({ tip: "earlier-base", ancestor: true }),
+      runsByHead: { [head]: [[run1050(1, "success")], [run1050(2, "failure")]] },
+    });
+    gate.use();
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, handoff1050(head));
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(gate.script.log.filter((line) => line.startsWith("listRuns")).length, 2);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: pending B never merges on green A, then exactly one pinned merge of B after B passes", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const A = "aaaa1111aaaa1111";
+  const B = realFixtureHead("NOT-1050 pending B");
+  const gh = installStubGh(B);
+  try {
+    const runsByHead: Record<string, Run1050[][]> = {
+      [A]: [[run1050(10, "success")]],
+      [B]: [[run1050(20, null, "CI", "in_progress")]],
+    };
+    const gate = makeGate1050({ head: B, draft: false, runsByHead });
+    gate.use();
+
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, handoff1050(B));
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    // Green A exists in GitHub's history, but the approved head is B and B's
+    // run is still pending: zero merges, and the gate only ever listed B.
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.ok(gate.script.log.filter((l) => l.startsWith("listRuns")).every((l) => l === `listRuns ${B}`));
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    // NOT-1044: the tracked pending run is followed past the window until its
+    // inactivity stall bound — either way it never merges while pending.
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /stalled|did not finish green/);
+    assert.equal(gate.script.log.filter((l) => l === "markReady").length, 0);
+
+    // B's run completes green; retry_merge re-enters the same production
+    // gate + adapter and merges exactly once, pinned to B.
+    runsByHead[B] = [[run1050(20, "success")]];
+    const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation" && a.status === "open")!;
+    const resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${B}`]);
+    assert.equal(gh.state(), "MERGED");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(gate.script.log.filter((l) => l === "markReady").length, 0, "no promotion for an already-ready repair head");
+    assert.ok(!gate.script.log.some((l) => /rerun|dispatch|undo/.test(l)), "never rerun, dispatch, or undo");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: green run completed before finalize on already-ready B merges with no promotion; skipped draft run never qualifies", async () => {
+  const B = realFixtureHead("NOT-1050 pre-entry green B");
+  const gh = installStubGh(B);
+  try {
+    const gate = makeGate1050({
+      head: B,
+      draft: false,
+      runsByHead: { [B]: [[run1050(30, "success")]] },
+    });
+    gate.use();
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, handoff1050(B));
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.equal(getIssue(issueId)!.status, "done", "the pre-entry green push run counts — no second run is needed");
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${B}`]);
+    assert.equal(gate.script.log.filter((l) => l === "markReady").length, 0, "no promotion for an already-ready head");
+    assert.equal(gate.script.log.filter((l) => l.startsWith("listRuns")).length, 1, "one listing observes the completed run");
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.ready_promoted").length,
+      0,
+      "no snapshot is taken when nothing was promoted"
+    );
+  } finally {
+    gh.restore();
+  }
+
+  // A skipped pre-promotion draft run cannot qualify the promoted head.
+  const C = "cccc4444cccc4444";
+  const gh2 = installStubGh(C);
+  try {
+    const skipped40 = run1050(40, "skipped");
+    const gate2 = makeGate1050({
+      head: C,
+      draft: true,
+      preRunsByHead: { [C]: [skipped40] },
+      runsByHead: { [C]: [[skipped40, run1050(41, "skipped")]] },
+    });
+    gate2.use();
+    const issueId2 = newIssue({ autoMerge: true });
+    startWorkflow(issueId2);
+    await complete(issueId2, handoff1050(C));
+    await complete(issueId2, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh2.mergeCalls(), []);
+    assert.equal(getIssue(issueId2)!.status, "needs_human");
+    assert.equal(gate2.script.log.filter((l) => l === "markReady").length, 1);
+    const promoted = listWorkflowEventsForIssue(issueId2).filter((e) => e.type === "auto_merge.ready_promoted");
+    assert.equal(promoted.length, 1);
+    assert.deepEqual(JSON.parse(promoted[0]!.payloadJson!), { headSha: C, prNumber: 42, preRunIds: [40] });
+  } finally {
+    gh2.restore();
+  }
+});
+
+test("one CI per PR: stale draft A syncs before promotion with no wait on A; cancellation during a later wait is head_moved", async () => {
+  // Phase 1: real-git stale draft. The base tip C is not an ancestor of the
+  // approved draft head B (yet the merge is conflict-free), so finalize
+  // syncs once, re-reviews the synced head, and only then promotes+merges.
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  const gh = installStubGh(B);
+  try {
+    const preRunsByHead: Record<string, Run1050[]> = {};
+    const runsByHead: Record<string, Run1050[][]> = {};
+    const gate = makeGate1050({
+      head: B,
+      draft: true,
+      preRunsByHead,
+      runsByHead,
+      ancestryByHead: (head) => ({ tip: baseMovedSha, ancestor: head !== B }),
+    });
+    gate.use();
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    const syncedSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    assert.notEqual(syncedSha, B, "the stale head was synced onto the new base");
+    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
+    assert.deepEqual(gh.mergeCalls(), [], "the synced head never merges on the pre-sync approval");
+    assert.equal(gate.script.log.filter((l) => l === "markReady").length, 0, "no promotion of the stale head");
+    assert.equal(gate.script.log.filter((l) => l.startsWith("listRuns")).length, 0, "no CI wait on the stale head");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assertOneReviewerPinnedTo(issueId, syncedSha);
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter(
+        (e) => e.type === "auto_merge.conflict_sync" && (JSON.parse(e.payloadJson!) as { outcome?: string }).outcome === "rereview_queued"
+      ).length,
+      1,
+      "exactly one budget-spending sync"
+    );
+
+    // The re-review approves the synced head: now it promotes and merges,
+    // pinned to the synced SHA, on its natural ready-head green run.
+    gate.script.head = syncedSha;
+    gh.setHead(syncedSha);
+    preRunsByHead[syncedSha] = [run1050(501, "skipped")];
+    runsByHead[syncedSha] = [[run1050(501, "skipped"), run1050(502, "success")]];
+    setConflictSyncGithubForTests(null);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${syncedSha}`]);
+    assert.equal(getIssue(issueId)!.status, "done");
+  } finally {
+    gh.restore();
+  }
+
+  // Phase 2 (separate fixture): concurrency cancellation during a later
+  // ready-head wait. A base push replaces the tracked head X with Y and
+  // cancels X's run; the outcome is head_moved (one re-review pinned to Y),
+  // never ci_failed, with no stale merge and no spurious repair.
+  const X = realFixtureHead("NOT-1050 cancelled X");
+  const Y = realFixtureHead("NOT-1050 replacement Y", X);
+  const gh2 = installStubGh(X);
+  try {
+    const gate2 = makeGate1050({
+      head: X,
+      draft: true,
+      preRunsByHead: { [X]: [run1050(601, "skipped")] },
+      runsByHead: {
+        [X]: [
+          [run1050(601, "skipped"), run1050(602, null, "CI", "in_progress")],
+          [run1050(601, "skipped"), run1050(602, "cancelled")],
+        ],
+        [Y]: [[run1050(701, "success")]],
+      },
+      onListRuns: (headSha, callIndex, script) => {
+        if (headSha === X && callIndex === 1) script.head = Y;
+      },
+    });
+    gate2.use();
+    const issueId2 = newIssue({ autoMerge: true });
+    startWorkflow(issueId2);
+    await complete(issueId2, handoff1050(X));
+    await complete(issueId2, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh2.mergeCalls(), []);
+    assert.equal(getIssue(issueId2)!.status, "reviewing");
+    assert.equal(getIssue(issueId2)!.headSha, Y);
+    assert.equal(listHumanActionsForIssue(issueId2).filter((a) => a.status === "open").length, 0, "no ci_failed escalation");
+    const pending = listWorkItemsForIssue(issueId2).filter((i) => i.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "reviewer", "no spurious repair queued");
+    gh2.setHead(Y);
+    await complete(issueId2, { kind: "verdict", result: okReview("approved") });
+    assert.deepEqual(gh2.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${Y}`]);
+    assert.equal(gate2.script.log.filter((l) => l === "markReady").length, 1, "exactly one promotion total");
+  } finally {
+    gh2.restore();
+  }
+});
+
+test("one CI per PR: two sibling landings spend one sync and one re-review total, then a stable 1 of 1 hold; pre-spent budget never pushes", async () => {
+  const { finalizeAutoMerge } = await import("./auto-merge.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  const gh = installStubGh(B);
+  try {
+    const landing = { tip: baseMovedSha, second: false };
+    const gate = makeGate1050({
+      head: B,
+      draft: true,
+      ancestryByHead: (head) => ({
+        tip: landing.tip,
+        ancestor: head === B ? false : !landing.second,
+      }),
+    });
+    gate.use();
+    const tip1050 = () => execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+
+    // First landing (C): one sync, one pinned re-review.
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    const syncedSha = tip1050();
+    assert.notEqual(syncedSha, B);
+    assertOneReviewerPinnedTo(issueId, syncedSha);
+    assert.equal(listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.head_moved").length, 1);
+
+    // Second landing (D) before the re-review merges: the budget is spent.
+    fs.writeFileSync(path.join(origin, "other.txt"), "d\n");
+    execFileSync("git", ["add", "."], { cwd: origin });
+    execFileSync("git", ["commit", "-m", "D second landing"], { cwd: origin });
+    landing.tip = execFileSync("git", ["rev-parse", "HEAD"], { cwd: origin, encoding: "utf8" }).trim();
+    landing.second = true;
+    gate.script.head = syncedSha;
+    gh.setHead(syncedSha);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /no push was made/);
+    assert.equal(tip1050(), syncedSha, "no second sync push");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no duplicate review queued");
+    const open1 = listHumanActionsForIssue(issueId).filter((a) => a.status === "open" && a.actionType === "policy_escalation");
+    assert.equal(open1.length, 1);
+
+    // Replay: repeated finalize + recovery land on the same stable hold.
+    await finalizeAutoMerge(issueId);
+    const { recoverStrandedAutoMerges } = await import("./auto-merge.js");
+    await recoverStrandedAutoMerges();
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1/);
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open" && a.actionType === "policy_escalation").length,
+      1,
+      "replay opens no second escalation"
+    );
+    assert.equal(tip1050(), syncedSha);
+    assert.deepEqual(gh.mergeCalls(), []);
+
+    // A pre-spent budget permits no further push either: seed the durable
+    // rereview_queued audit event for a fresh issue on the same branch.
+    const issueId2 = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId2);
+    const instance2 = getActiveWorkflowInstance(issueId2)!.id;
+    appendWorkflowEvent({
+      issueId: issueId2,
+      workflowInstanceId: instance2,
+      workerSessionId: null,
+      type: "auto_merge.conflict_sync",
+      actorType: "system",
+      stage: "final_review",
+      round: 1,
+      payload: { outcome: "rereview_queued", baseSha: landing.tip, approvedHeadSha: B, headSha: syncedSha },
+    });
+    await complete(issueId2, { ...handoff, headSha: syncedSha });
+    await complete(issueId2, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(issueId2)!.status, "needs_human");
+    assert.match(getIssue(issueId2)!.currentIntent ?? "", /already used 1 of 1/);
+    assert.equal(tip1050(), syncedSha, "pre-spent budget: still no push");
+    assert.deepEqual(gh.mergeCalls(), []);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: draft H1 to changes requested to draft H2 to approval to ready H2 to retry red to one repair push H3 merges only on approved green H3", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const H1 = "1111aaaa1111aaaa";
+  const H2 = "2222bbbb2222bbbb";
+  const H3 = realFixtureHead("NOT-1050 repair H3");
+  const gh = installStubGh(H1);
+  try {
+    const runsByHead: Record<string, Run1050[][]> = {
+      [H2]: [[run1050(201, null, "CI", "in_progress")]],
+      [H3]: [[run1050(301, "success")]],
+    };
+    const gate = makeGate1050({
+      head: H1,
+      draft: true,
+      preRunsByHead: { [H1]: [run1050(101, "skipped")], [H2]: [run1050(102, "skipped")] },
+      runsByHead,
+    });
+    gate.use();
+    const markReadyCount = () => gate.script.log.filter((l) => l === "markReady").length;
+    const openEscalation1050 = (id: string) =>
+      listHumanActionsForIssue(id).find((a) => a.actionType === "policy_escalation" && a.status === "open")!;
+
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, handoff1050(H1));
+    await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
+    assert.equal(markReadyCount(), 0, "still draft through review and pre-approval repair");
+    assert.equal(gate.script.draft, true);
+    assert.deepEqual(gh.mergeCalls(), []);
+
+    // One consolidated repair push H2 (still draft), reviewed and approved.
+    gate.script.head = H2;
+    gh.setHead(H2);
+    await complete(issueId, handoff1050(H2));
+    const reviewerH2 = listWorkItemsForIssue(issueId).find((i) => i.status === "pending" && i.kind === "reviewer")!;
+    assert.equal((JSON.parse(reviewerH2.payloadJson!) as { inputSha: string }).inputSha, H2);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    // Promotion happens exactly once, at H2; its run never finishes in the
+    // first window, so the hold is a timeout — still no merge.
+    assert.equal(markReadyCount(), 1);
+    assert.equal(gate.script.draft, false);
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.equal(JSON.parse(openEscalation1050(issueId).evidenceJson!).readyCi.kind, "ci_unavailable");
+
+    // retry_merge resumes the same head's wait (same exclusion set, no
+    // second promotion) and the run is red: ci_failed, still no merge.
+    runsByHead[H2] = [[run1050(201, "failure")]];
+    let resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.equal(markReadyCount(), 1, "recovery never promotes twice");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(JSON.parse(openEscalation1050(issueId).evidenceJson!).readyCi.kind, "ci_failed");
+
+    // One consolidated repair push H3 onto the ready PR; renewed approval
+    // and exact-head green CI are required before H3 may merge.
+    resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "repair");
+    assert.equal(resolved.ok, true);
+    gate.script.head = H3;
+    gh.setHead(H3);
+    await complete(issueId, handoff1050(H3));
+    assert.deepEqual(gh.mergeCalls(), [], "no merge before approved green H3");
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh.mergeCalls(), [`pr merge 42 --squash --match-head-commit ${H3}`]);
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(markReadyCount(), 1, "one promotion total across the whole sequence");
+    assert.ok(!gh.calls().some((c) => c.includes("undo")), "never gh pr ready --undo");
+    const promoted = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.ready_promoted");
+    assert.equal(promoted.length, 1);
+    assert.deepEqual(JSON.parse(promoted[0]!.payloadJson!), { headSha: H2, prNumber: 42, preRunIds: [102] });
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: unreadable approved head fails closed at the merge site — zero merges despite a green gate", async () => {
+  // Repair round 2, finding 1: the scripted gate proves green CI + ancestry,
+  // but the approved head SHA does not resolve in the real clone, so the
+  // merge-site re-check cannot prove latest-base ancestry and must hold.
+  const FAKE = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+  const gh = installStubGh(FAKE);
+  try {
+    const gate = makeGate1050({
+      head: FAKE,
+      draft: false,
+      runsByHead: { [FAKE]: [[run1050(80, "success")]] },
+    });
+    gate.use();
+    const issueId = newIssue({ autoMerge: true });
+    startWorkflow(issueId);
+    await complete(issueId, handoff1050(FAKE));
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.deepEqual(gh.mergeCalls(), [], "unknown ancestry never reaches the merge adapter");
+    assert.equal(gh.state(), "OPEN");
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /cannot verify/);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /ancestor of approved head/);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /unreadable in this clone/);
+    assert.equal(eventsOfType(issueId, "issue.completed").length, 0);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: spent sync budget survives retry_merge resolution; a later merge conflict holds needs_human with no repair queue or push", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  const gh = installStubGh(B);
+  try {
+    const landing = { tip: baseMovedSha, second: false };
+    const runsByHead: Record<string, Run1050[][]> = {};
+    const gate = makeGate1050({
+      head: B,
+      draft: true,
+      runsByHead,
+      ancestryByHead: (head) => ({
+        tip: landing.tip,
+        ancestor: head === B ? false : !landing.second,
+      }),
+    });
+    gate.use();
+    const tip1050 = () => execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    const openEscalation1050 = (id: string) =>
+      listHumanActionsForIssue(id).find((a) => a.actionType === "policy_escalation" && a.status === "open")!;
+    const rereviewSyncs1050 = (id: string) =>
+      listWorkflowEventsForIssue(id).filter(
+        (e) =>
+          e.type === "auto_merge.conflict_sync" &&
+          (JSON.parse(e.payloadJson!) as { outcome?: string }).outcome === "rereview_queued"
+      ).length;
+
+    // First landing: one sync + one pinned re-review (budget spent 1 of 1).
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    const syncedSha = tip1050();
+    assert.notEqual(syncedSha, B);
+    assert.equal(rereviewSyncs1050(issueId), 1);
+
+    // Second landing: approving the synced head hits the spent budget.
+    fs.writeFileSync(path.join(origin, "other.txt"), "d\n");
+    execFileSync("git", ["add", "."], { cwd: origin });
+    execFileSync("git", ["commit", "-m", "D second landing"], { cwd: origin });
+    landing.tip = execFileSync("git", ["rev-parse", "HEAD"], { cwd: origin, encoding: "utf8" }).trim();
+    landing.second = true;
+    gate.script.head = syncedSha;
+    gh.setHead(syncedSha);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1/);
+
+    // Finding 2: resolving the hold (retry_merge writes human_action.resolved)
+    // must NOT refund the budget — re-entry holds again at 1 of 1, no push.
+    let resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.equal(tip1050(), syncedSha, "the resolution did not refund the budget into a second sync");
+    assert.equal(rereviewSyncs1050(issueId), 1);
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      1,
+      "one stable hold, no duplicate escalation"
+    );
+
+    // Finding 3: with ancestry green again, a not-mergeable failure reaches the
+    // merge-conflict sync — the spent budget holds needs_human instead of
+    // queueing a conflict-repair round or pushing a second update.
+    landing.second = false;
+    runsByHead[syncedSha] = [[run1050(901, "success")]];
+    setMergePrForTests(async () => ({ ok: false, reason: "Pull request is not mergeable: conflicts with base" }));
+    resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.equal(tip1050(), syncedSha, "no push from the spent-budget conflict path");
+    assert.equal(rereviewSyncs1050(issueId), 1);
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.conflict_repair_queued").length,
+      0,
+      "no conflict-repair round queued past the spent budget"
+    );
+    assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0);
+    assert.deepEqual(gh.mergeCalls(), [], "the stub gh never merged");
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: failed post-push checks charge the sync budget at push; retry review then a second landing holds 1 of 1 with no second push", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
+  // Post-push checks on the synced head FAIL: the sync pushes first, then
+  // escalates — the pushed base update must already be charged by then.
+  let checksResult: "success" | "failure" = "failure";
+  setConflictSyncGithubForTests({ checksSnapshot: async () => checksResult });
+  const gh = installStubGh(B);
+  try {
+    const landing = { tip: baseMovedSha, second: false };
+    const gate = makeGate1050({
+      head: B,
+      draft: true,
+      ancestryByHead: (head) => ({
+        tip: landing.tip,
+        ancestor: head === B ? false : !landing.second,
+      }),
+    });
+    gate.use();
+    const tip1050 = () => execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    const openEscalation1050 = (id: string) =>
+      listHumanActionsForIssue(id).find((a) => a.actionType === "policy_escalation" && a.status === "open")!;
+    const syncPayloads1050 = (id: string) =>
+      listWorkflowEventsForIssue(id)
+        .filter((e) => e.type === "auto_merge.conflict_sync")
+        .map((e) => JSON.parse(e.payloadJson!) as Record<string, unknown>);
+
+    // First landing (C): the sync pushes the merged head, checks fail, and
+    // the finalize escalates — but the budget is spent at the push.
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    const syncedSha = tip1050();
+    assert.notEqual(syncedSha, B, "the base update was pushed before checks failed");
+    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /checks failed on the merged head/);
+    assert.deepEqual(gh.mergeCalls(), []);
+    const instanceId = getActiveWorkflowInstance(issueId)!.id;
+    assert.deepEqual(
+      postApprovalSyncBudget(issueId, instanceId),
+      { used: 1, limit: 1, tips: [baseMovedSha] },
+      "a pushed base update counts even though post-push checks failed"
+    );
+    const firstSyncs = syncPayloads1050(issueId);
+    assert.equal(firstSyncs.filter((p) => p.outcome === "base_update_pushed").length, 1);
+    assert.equal(firstSyncs.filter((p) => p.outcome === "rereview_queued").length, 0, "no re-review was queued");
+    const pushed = firstSyncs.find((p) => p.outcome === "base_update_pushed")!;
+    assert.equal(pushed.baseSha, baseMovedSha);
+    assert.equal(pushed.headSha, syncedSha);
+    assert.equal(pushed.approvedHeadSha, B);
+
+    // Retry routes the pushed head through review — no second push, no merge.
+    checksResult = "success";
+    gate.script.head = syncedSha;
+    gh.setHead(syncedSha);
+    const resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "retry_merge");
+    assert.equal(resolved.ok, true);
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assertOneReviewerPinnedTo(issueId, syncedSha);
+    assert.equal(tip1050(), syncedSha, "retry pushes nothing");
+
+    // Second landing (D): approving the synced head must hold at the spent
+    // budget BEFORE any push — the failed-checks push already spent it.
+    fs.writeFileSync(path.join(origin, "other.txt"), "d\n");
+    execFileSync("git", ["add", "."], { cwd: origin });
+    execFileSync("git", ["commit", "-m", "D second landing"], { cwd: origin });
+    landing.tip = execFileSync("git", ["rev-parse", "HEAD"], { cwd: origin, encoding: "utf8" }).trim();
+    landing.second = true;
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /no push was made/);
+    assert.equal(tip1050(), syncedSha, "no second automatic base-update push");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no duplicate review");
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: [baseMovedSha] });
+    assert.equal(syncPayloads1050(issueId).filter((p) => p.outcome === "base_update_pushed").length, 1);
+    assert.equal(syncPayloads1050(issueId).filter((p) => p.outcome === "rereview_queued").length, 0);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("one CI per PR: a spent post-approval sync budget binds the base-advanced scan — no sync, no repair, stable sibling", async () => {
+  const { scanSiblingsAfterMerge } = await import("./base-advanced-scan.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "sib-budget", conflict: true }]);
+  const mergedId = await parkedMergeIn(local);
+  const siblingId = await idleSiblingIn(local, "sib-budget", heads["sib-budget"]!, 99);
+  const pendingBefore = listWorkItemsForIssue(siblingId).filter((i) => i.status === "pending").length;
+
+  // The sibling already spent its one post-approval update in this instance
+  // (a merge-entry sync pushed a base merge and sent it to re-review).
+  const spentTip = landMergedPr();
+  appendWorkflowEvent({
+    issueId: siblingId,
+    workflowInstanceId: getActiveWorkflowInstance(siblingId)!.id,
+    workerSessionId: null,
+    type: "auto_merge.conflict_sync",
+    actorType: "system",
+    stage: "final_review",
+    round: 1,
+    payload: { outcome: "rereview_queued", branch: "sib-budget", baseBranch: "main", baseSha: spentTip },
+  });
+
+  const results = await scanSiblingsAfterMerge(getIssue(mergedId)!);
+  assert.deepEqual(results, [{ issueId: siblingId, action: "skipped" }]);
+  const events = baseAdvancedEvents(siblingId);
+  assert.deepEqual(events.map((e) => e.action), ["skipped"]);
+  assert.match(String(events[0]!.reason), /post-approval base-sync budget already used 1 of 1/);
+  assert.equal(events[0]!.used, 1);
+  assert.equal(events[0]!.limit, 1);
+  assert.equal(originTip(origin, "sib-budget"), heads["sib-budget"], "the scan pushed nothing");
+  assert.equal(getIssue(siblingId)!.status, "reviewing", "the scan changed no stage");
+  assert.equal(
+    listWorkItemsForIssue(siblingId).filter((i) => i.status === "pending").length,
+    pendingBefore,
+    "no checks wait or repair round was queued"
+  );
+  assert.equal(
+    syncEvents(siblingId).filter((p) => p.outcome === "synced" || p.outcome === "base_update_pushed").length,
+    0,
+    "no scan sync ran"
+  );
+});
+
+test("one CI per PR: scan-first post-approval sync charges the shared budget; second landing holds 1 of 1 at scan and finalize with no second push", async () => {
+  const { scanSiblingsAfterMerge } = await import("./base-advanced-scan.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { readMergeApproval } = await import("./auto-merge.js");
+  const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "sib-first", conflict: false }]);
+  const mergedId = await parkedMergeIn(local);
+  const siblingHead = heads["sib-first"]!;
+
+  // An auto-merge sibling handed off at its head; the reviewer approves it
+  // (approval recorded, auto-merge parked) but the ready gate holds with no
+  // fresh run yet — needs_human, approval pinned to the sibling head.
+  const siblingId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(siblingId);
+  await recordDealerPush(siblingId, "sib-first", siblingHead);
+  await complete(siblingId, { ...cleanHandoff, branch: "sib-first", headSha: siblingHead, prNumber: 98, prUrl: "https://gh/pr/98" });
+  const instanceId = getActiveWorkflowInstance(siblingId)!.id;
+  const gh = installStubGh(siblingHead);
+  try {
+    const landing = { tip: "base-tip", ancestor: true };
+    const gate = makeGate1050({
+      head: siblingHead,
+      draft: false,
+      runsByHead: { [siblingHead]: [[]] },
+      ancestryByHead: () => landing,
+    });
+    gate.use();
+    await complete(siblingId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(siblingId)!.status, "needs_human", "gate held: no fresh CI run");
+    assert.equal(readMergeApproval(siblingId, instanceId)?.headSha, siblingHead);
+    assert.deepEqual(gh.mergeCalls(), []);
+
+    // First landing: the scan (fake conflict probe, clean merge) pushes the
+    // base update onto the approved sibling — and that push spends the one
+    // post-approval update, exactly like a merge-entry push would.
+    setBaseAdvancedProbeForTests(async () => ({ state: "conflict", files: ["shared.txt"] }) as never);
+    const tip1 = landMergedPr();
+    const first = await scanSiblingsAfterMerge(getIssue(mergedId)!);
+    assert.deepEqual(first, [{ issueId: siblingId, action: "synced" }]);
+    const syncedSha = originTip(origin, "sib-first");
+    assert.notEqual(syncedSha, siblingHead);
+    assert.deepEqual(postApprovalSyncBudget(siblingId, instanceId), { used: 1, limit: 1, tips: [tip1] });
+    const syncedEvents = syncEvents(siblingId).filter((p) => p.outcome === "synced");
+    assert.equal(syncedEvents.length, 1);
+    assert.equal(syncedEvents[0]!.postApproval, true);
+    assert.equal(syncedEvents[0]!.approvedHeadSha, siblingHead);
+    assert.equal(syncedEvents[0]!.baseSha, tip1);
+
+    // The pushed head goes through the checks wait + re-review.
+    await complete(siblingId, { ...cleanHandoff, branch: "sib-first", headSha: syncedSha, prNumber: 98, prUrl: "https://gh/pr/98" });
+    assert.equal(getIssue(siblingId)!.status, "reviewing");
+
+    // Second landing: the scan holds at the spent budget — no sync, no repair —
+    // and the re-review's own finalize meets the same spent budget:
+    // base_stale holds BEFORE any push. No second automatic update, no merge.
+    const tip2 = landMergedPr();
+    const second = await scanSiblingsAfterMerge(getIssue(mergedId)!);
+    assert.deepEqual(second, [{ issueId: siblingId, action: "skipped" }]);
+    assert.equal(originTip(origin, "sib-first"), syncedSha, "the scan pushed nothing past the spent budget");
+
+    gh.setHead(syncedSha);
+    gate.script.head = syncedSha;
+    landing.tip = tip2;
+    landing.ancestor = false;
+    await complete(siblingId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(siblingId)!.status, "needs_human");
+    assert.match(getIssue(siblingId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+    assert.match(getIssue(siblingId)!.currentIntent ?? "", /no push was made/);
+    assert.equal(originTip(origin, "sib-first"), syncedSha, "finalize pushed nothing past the spent budget");
+    assert.deepEqual(gh.mergeCalls(), []);
+    assert.deepEqual(postApprovalSyncBudget(siblingId, instanceId), { used: 1, limit: 1, tips: [tip1] });
+    assert.equal(
+      syncEvents(siblingId).filter((p) => p.outcome === "base_update_pushed").length,
+      0,
+      "no merge-entry update ever ran"
+    );
+  } finally {
+    gh.restore();
   }
 });

@@ -27,7 +27,10 @@
 //     queues one conflict-repair round naming the files (`repair_queued`).
 //
 // Bounds: one sync and one repair round per issue per episode, shared with the
-// merge and checks-wait entries. A failure for one sibling — a throw included —
+// merge and checks-wait entries. NOT-1050 (repair round 4): once the shared
+// post-approval budget (one merge-time update per workflow instance) is spent,
+// the scan neither syncs nor queues a repair — the human hold stays stable.
+// A failure for one sibling — a throw included —
 // is recorded and never reaches the merge that triggered the scan, nor the other
 // siblings. The scan runs after the merge's success transaction and is not awaited
 // by it; scans for one repo + base are serialized so two quick merges cannot sync
@@ -52,6 +55,7 @@ import {
   BASE_ADVANCED_STATUSES,
   checksWaitSyncSpent,
   conflictRepairSpent,
+  postApprovalSyncBudget,
   queueChecksWaitAfterBaseSync,
   queueConflictRepairRound,
   runMergeConflictSync,
@@ -200,6 +204,32 @@ async function scanSibling(
 
   if (conflictRepairSpent(issue.id, instance.id).spent) {
     return { action: "repair_spent", detail: probeDetail };
+  }
+
+  // NOT-1050 (repair rounds 4–5): the shared post-approval budget binds this
+  // scan too, in both directions. Once the one merge-time update is spent,
+  // the sibling is on a stable human hold (1 of 1) — a scan push here would
+  // be a second automatic post-approval update and would break that hold by
+  // queueing a checks wait or repair round behind it. Conversely, a scan
+  // sync that replaces the approved head charges the budget at its own push
+  // (the `postApproval` audit in merge-conflict-sync), so scan-first
+  // ordering spends the one update and the later finalize holds instead of
+  // syncing again. Push-only scan syncs before any approval are unaffected:
+  // they never charge the post-approval budget.
+  const budget = postApprovalSyncBudget(issue.id, instance.id);
+  if (budget.used >= budget.limit) {
+    return {
+      action: "skipped",
+      detail: {
+        ...probeDetail,
+        reason:
+          `post-approval base-sync budget already used ${budget.used} of ${budget.limit} ` +
+          `for this PR; no automatic sync or repair push`,
+        used: budget.used,
+        limit: budget.limit,
+        tips: budget.tips,
+      },
+    };
   }
 
   // Every mutation re-checks the sibling: it may have been closed, re-targeted or
