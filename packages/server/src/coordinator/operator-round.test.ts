@@ -219,7 +219,7 @@ test("NOT-991: a valid follow_up proposal proceeds and is carried into the filin
 // carries only the payload-free validation error; a second invalid report holds
 // (saying the re-ask was already tried) and a valid second report proceeds.
 
-test("NOT-1008: only disposition, duplicate and unknown-fingerprint errors classify as repairable", () => {
+test("NOT-1008 NOT-1024: disposition, duplicate, unknown-fingerprint, parse and contract errors classify as repairable", () => {
   assert.equal(
     isRepairableOperatorReportError(
       "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)"
@@ -231,15 +231,21 @@ test("NOT-1008: only disposition, duplicate and unknown-fingerprint errors class
     isRepairableOperatorReportError("the report classifies finding(s) the last review did not raise (made-up)"),
     true
   );
-  // Genuine holds and other schema failures stay non-repairable.
+  // NOT-1024: every other payload-free contract validation failure is the same
+  // resubmittable shape error — the re-ask fixes it on the pinned head.
   assert.equal(
     isRepairableOperatorReportError(
       "the operator-round report does not match the contract (findings[0].followUp: expected object, received null)"
     ),
-    false
+    true
   );
-  assert.equal(isRepairableOperatorReportError("the operator-round report is not valid JSON"), false);
-  assert.equal(isRepairableOperatorReportError("the operator session ended without an operator-round report"), false);
+  // NOT-1024 updates the NOT-1008 exclusion: invalid JSON and a missing report
+  // are extraction failures the one re-ask exists to recover.
+  assert.equal(isRepairableOperatorReportError("the operator-round report is not valid JSON"), true);
+  assert.equal(isRepairableOperatorReportError("the operator session ended without an operator-round report"), true);
+  // Semantic/genuine-hold reasons and empty errors stay non-repairable.
+  assert.equal(isRepairableOperatorReportError("Operator round held: local validation failed (npm test)."), false);
+  assert.equal(isRepairableOperatorReportError(""), false);
   assert.equal(isRepairableOperatorReportError(undefined), false);
   assert.equal(isRepairableOperatorReportError(null), false);
 });
@@ -644,5 +650,183 @@ test("NOT-1008 repair: a repairable fingerprint error never preempts a genuine v
       assert.match(decision.reason, pattern, label);
       assert.equal(/already tried once/.test(decision.reason), false, `${label}: a genuine hold is not a spent re-ask`);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1024: a valid report wrapped in prose or the wrong fence proceeds on the
+// first pass; a malformed report (extraction, JSON parse or contract failure)
+// spends the one NOT-1008 re-ask — shared across error types — and only a
+// second failure holds.
+
+const TICK3 = "`".repeat(3);
+
+test("NOT-1024: prose plus a triple-backtick json fence extracts the canonical report and proceeds without a re-ask", () => {
+  const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(canonical.report !== null, true, canonical.error);
+  const wrapped =
+    "Fixed both regressions; targeted tests pass.\n" +
+    "Visual QA: not run (headless browser unavailable in this session)\n" +
+    `${TICK3}json\n${JSON.stringify(fixedReport(FIXED_OMITTED))}\n${TICK3}\n`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.deepEqual(extracted.report, canonical.report);
+  assert.equal(evaluate(extracted.report).kind, "proceed", "a wrapped valid report needs no retry");
+});
+
+test("NOT-1024: multiple fences with the report last — four-backtick pr-description first, operator-round last", () => {
+  const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(canonical.report !== null, true, canonical.error);
+  const prBody =
+    "## Summary\nFixed both regressions.\n" +
+    `${TICK3}json\n{"unrelated":true}\n${TICK3}\n` +
+    `${TICK3}\nplain snippet\n${TICK3}\n`;
+  const wrapped =
+    "Markdown summary.\nVisual QA: not run (see above).\n" +
+    `${FENCE}pr-description\n${prBody}${FENCE}\n` +
+    `${FENCE}operator-round\n${JSON.stringify(fixedReport(FIXED_OMITTED))}\n${FENCE}\n`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.deepEqual(extracted.report, canonical.report);
+  assert.equal(evaluate(extracted.report).kind, "proceed");
+});
+
+test("NOT-1024: report JSON as the final four-backtick pr-description fence (the NOT-1016 shape) extracts and proceeds", () => {
+  const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(canonical.report !== null, true, canonical.error);
+  const wrapped =
+    "Markdown summary of the fixes.\nVisual QA: not run (headless browser unavailable).\n" +
+    `${FENCE}pr-description\n${JSON.stringify(fixedReport(FIXED_OMITTED))}\n${FENCE}\n`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.deepEqual(extracted.report, canonical.report);
+  assert.equal(evaluate(extracted.report).kind, "proceed");
+});
+
+test("NOT-1024: unrelated fences never win and the last report fence beats an earlier stale one", () => {
+  const stale = fixedReport(FIXED_OMITTED, { finalSha: START });
+  const wrapped =
+    `${FENCE}operator-round\n${JSON.stringify(stale)}\n${FENCE}\n` +
+    `${TICK3}bash\ngit log -1 --format=%H\necho '${JSON.stringify(fixedReport(FIXED_NULL))}'\n${TICK3}\n` +
+    `${TICK3}json\n{"unrelated":true}\n${TICK3}\n` +
+    `${TICK3}json\n${JSON.stringify(fixedReport(FIXED_OMITTED))}\n${TICK3}\n`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.equal(extracted.report?.finalSha, HEAD, "the last report fence wins, not the stale canonical one");
+  assert.equal(evaluate(extracted.report).kind, "proceed");
+
+  // Unrelated fences after a good canonical report are ignored, not selected.
+  const goodThenUnrelated =
+    transcript(fixedReport(FIXED_OMITTED)) +
+    `${TICK3}bash\necho '{"findings":[],"validation":{},"finalSha":"x"}'\n${TICK3}\n` +
+    `${TICK3}json\n{"unrelated":true}\n${TICK3}\n`;
+  const kept = extractOperatorReport(goodThenUnrelated);
+  assert.equal(kept.report !== null, true, kept.error);
+  assert.equal(kept.report?.finalSha, HEAD);
+});
+
+test("NOT-1024: prose around a bare top-level object extracts the canonical report (NOT-991 normalization included); nested-only reports do not count", () => {
+  const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(canonical.report !== null, true, canonical.error);
+  const wrapped =
+    `Working notes {draft} and {"note":"wip"} before the result.\n` +
+    `${JSON.stringify(fixedReport(FIXED_NULL))}\n` +
+    `That is the report — see {appendix} for detail.`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.deepEqual(extracted.report, canonical.report, "bare JSON yields the same report as the canonical fence");
+  assert.equal(evaluate(extracted.report).kind, "proceed", "valid bare JSON proceeds without a retry");
+
+  const nestedOnly = `Result: {"wrapper":${JSON.stringify(fixedReport(FIXED_OMITTED))}}`;
+  const nested = extractOperatorReport(nestedOnly);
+  assert.equal(nested.report, null, "a report nested inside another object is not a top-level report");
+  assert.equal(nested.error, "the operator session ended without an operator-round report");
+});
+
+test("NOT-1024: truly invalid JSON re-asks once payload-free; a valid correction proceeds; a second failure (any error type) holds naming that error", () => {
+  const sentinel = "SENTINEL-BROKEN-1024";
+  const broken = extractOperatorReport(`prose\n${FENCE}operator-round\n{"findings":"${sentinel}",\n${FENCE}\n`);
+  assert.equal(broken.report, null);
+  assert.equal(broken.error, "the operator-round report is not valid JSON");
+  assert.equal((broken.error ?? "").includes(sentinel), false);
+
+  // First failure at zero spent re-asks: re-ask once (persisted counter = 0 → 1
+  // in the coordinator flow), carrying only the payload-free parse error.
+  const first = evaluate(null, { reportError: broken.error, reportReaskAttempts: 0 });
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") {
+    assert.equal(first.error, broken.error);
+    assert.equal(first.error.includes(sentinel), false);
+  }
+
+  // The correction lands on the pinned head with the budget now spent: proceeds.
+  const corrected = extractOperatorReport(`Corrected report:\n${JSON.stringify(fixedReport(FIXED_OMITTED))}`);
+  assert.equal(corrected.report !== null, true, corrected.error);
+  assert.equal(evaluate(corrected.report, { reportReaskAttempts: 1 }).kind, "proceed");
+
+  // A second invalid-JSON failure holds — second error included, prior retry noted, never a third attempt.
+  const secondInvalid = evaluate(null, { reportError: broken.error, reportReaskAttempts: 1 });
+  assert.equal(secondInvalid.kind, "hold");
+  if (secondInvalid.kind === "hold") {
+    assert.match(secondInvalid.reason, /the operator-round report is not valid JSON/);
+    assert.match(secondInvalid.reason, /re-ask for a corrected operator-round report was already tried once/);
+  }
+
+  // The budget is shared across error types: invalid JSON first, a contract
+  // failure second still holds at once, naming the second error.
+  const contract = extractOperatorReport(
+    transcript(fixedReport([{ fingerprint: "regression-a", blocking: true, rationale: "fixed" }, FIXED_OMITTED[1]]))
+  );
+  assert.equal(contract.report, null);
+  const secondContract = evaluate(null, { reportError: contract.error, reportReaskAttempts: 1 });
+  assert.equal(secondContract.kind, "hold");
+  if (secondContract.kind === "hold") {
+    assert.match(secondContract.reason, /findings\[0\]\.disposition/);
+    assert.match(secondContract.reason, /already tried once/);
+  }
+});
+
+test("NOT-1024: a malformed report in a generic json fence surfaces its contract error and re-asks; broken bare JSON and a missing report re-ask once too", () => {
+  const missingDisposition = [
+    { fingerprint: "regression-a", blocking: true, rationale: "Reproduced; fixed." },
+    FIXED_OMITTED[1],
+  ];
+  const wrapped =
+    "Here is the report:\n" + `${TICK3}json\n${JSON.stringify(fixedReport(missingDisposition))}\n${TICK3}\n`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report, null);
+  assert.equal(
+    extracted.error,
+    "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)"
+  );
+  assert.equal(evaluate(null, { reportError: extracted.error }).kind, "reask");
+
+  const brokenBare = extractOperatorReport(
+    `Report: {"findings":[],"validation":{"commands":[],"passed":true},"finalSha":"${HEAD}",} trailing prose`
+  );
+  assert.equal(brokenBare.report, null);
+  assert.equal(brokenBare.error, "the operator-round report is not valid JSON");
+  assert.equal(evaluate(null, { reportError: brokenBare.error }).kind, "reask");
+
+  const missing = extractOperatorReport("All done — no structured report attached.");
+  assert.equal(missing.report, null);
+  assert.equal(missing.error, "the operator session ended without an operator-round report");
+  assert.equal(evaluate(null, { reportError: missing.error }).kind, "reask");
+  const missingSecond = evaluate(null, { reportError: missing.error, reportReaskAttempts: 1 });
+  assert.equal(missingSecond.kind, "hold");
+  if (missingSecond.kind === "hold") assert.match(missingSecond.reason, /already tried once/);
+});
+
+test("NOT-1024: a wrapped report with failed local validation still holds immediately — a genuine hold is never downgraded to a re-ask", () => {
+  const failed = fixedReport(FIXED_OMITTED, {
+    validation: { commands: [{ command: "npm test", result: "fail" }], passed: false },
+  });
+  const extracted = extractOperatorReport(`Summary.\n${TICK3}json\n${JSON.stringify(failed)}\n${TICK3}\n`);
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.match(decision.reason, /local validation failed \(npm test\)/);
+    assert.equal(/already tried once/.test(decision.reason), false, "an immediate hold spends no re-ask");
   }
 });

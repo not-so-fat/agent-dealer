@@ -96,26 +96,210 @@ function formatOperatorReportIssue(issue: z.ZodIssue): string {
   return `${where || "(root)"}: ${detail}`;
 }
 
-/** The last four-backtick ````operator-round block in the transcript, schema-validated. */
-export function extractOperatorReport(transcript: string): { report: OperatorRoundReport | null; error?: string } {
-  const blocks = transcript.matchAll(/^````operator-round[ \t]*\r?\n([\s\S]*?)^````[ \t]*(?:\r?\n|$)/gm);
-  let last: string | null = null;
-  for (const block of blocks) last = block[1] ?? "";
-  if (last == null) return { report: null, error: "the operator session ended without an operator-round report" };
-  let json: unknown;
+// ---------------------------------------------------------------------------
+// NOT-1024: report extraction from the operator's final message. Sessions wrap
+// the report in prose, Markdown summaries and extra fences often enough that
+// the strict four-backtick ````operator-round block alone lost finished PRs
+// (NOT-1016/NOT-1017 held for a human over a valid report in the wrong fence).
+// Selection, in order: the last fenced report — an ````operator-round fence
+// (canonical), or any other fence whose content is a report-shaped JSON
+// object (a ````pr-description fence carrying the report JSON counts; one
+// carrying Markdown does not); failing that, a fence that looks like a broken
+// report attempt; failing that, the last top-level JSON object in the unfenced
+// text. Earlier candidates, unrelated fences and nested objects never win.
+// Diagnostics stay payload-free (field paths and error class only).
+
+const REPORT_OBJECT_KEYS = ["findings", "validation", "finalSha", "exception"] as const;
+
+/** At least two report keys: a lone `{"findings": …}` scrap is not a report attempt. */
+function isReportLikeObject(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return REPORT_OBJECT_KEYS.filter((key) => key in record).length >= 2;
+}
+
+/** The same at-least-two-keys test over raw (possibly unparseable) text. */
+function hasReportKeyText(text: string): boolean {
+  const found = new Set<string>();
+  for (const match of text.matchAll(/"(findings|validation|finalSha|exception)"\s*:/g)) found.add(match[1]!);
+  return found.size >= 2;
+}
+
+function tryParseJson(text: string): { ok: true; value: unknown } | { ok: false } {
   try {
-    json = JSON.parse(last);
+    return { ok: true, value: JSON.parse(text) };
   } catch {
-    // No parser snippet in the diagnostic: V8 echoes part of the input there.
+    return { ok: false };
+  }
+}
+
+interface OperatorFence {
+  info: string;
+  content: string;
+}
+
+/**
+ * Line-anchored fenced-block scan: an opening fence is 3+ backticks/tildes at
+ * line start (up to 3 spaces indent) plus an optional info string; the closing
+ * fence needs at least as many marker characters and nothing else on the line,
+ * so a four-backtick ````pr-description block survives the triple-backtick
+ * fences inside it. An unclosed fence runs to the end of the transcript.
+ */
+function scanOperatorFences(lines: string[]): { fences: OperatorFence[]; inFence: boolean[] } {
+  const fences: OperatorFence[] = [];
+  const inFence = new Array<boolean>(lines.length).fill(false);
+  const openRe = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+  let open: { char: string; len: number; info: string } | null = null;
+  let content: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!open) {
+      const match = openRe.exec(line);
+      if (!match) continue;
+      const marker = match[1]!;
+      const info = (match[2] ?? "").trim();
+      if (marker.startsWith("`") && info.includes("`")) continue; // not a fence line
+      open = { char: marker[0]!, len: marker.length, info };
+      content = [];
+      inFence[i] = true;
+      continue;
+    }
+    inFence[i] = true;
+    const closeRe = open.char === "`" ? /^[ \t]{0,3}(`{3,})[ \t]*$/ : /^[ \t]{0,3}(~{3,})[ \t]*$/;
+    const closing = closeRe.exec(line);
+    if (closing && closing[1]!.length >= open.len) {
+      fences.push({ info: open.info, content: content.join("\n") });
+      open = null;
+      content = [];
+      continue;
+    }
+    content.push(line);
+  }
+  if (open) fences.push({ info: open.info, content: content.join("\n") });
+  return { fences, inFence };
+}
+
+/** Maximal top-level `{…}` spans (string-aware); nested objects stay inside their parent span. */
+function topLevelObjectSpans(text: string): string[] {
+  const spans: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "{") {
+      i++;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i; j < text.length; j++) {
+      const ch = text[j]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      i++; // unbalanced from here — a later "{" may still start a complete object
+      continue;
+    }
+    spans.push(text.slice(i, end + 1));
+    i = end + 1;
+  }
+  return spans;
+}
+
+type ReportObjectText = { kind: "parsed"; value: unknown } | { kind: "unparseable" };
+
+/** The last top-level object in `text` that reads as a report attempt, if any. */
+function lastReportLikeObject(text: string): ReportObjectText | null {
+  let last: ReportObjectText | null = null;
+  for (const span of topLevelObjectSpans(text)) {
+    const parsed = tryParseJson(span);
+    if (parsed.ok) {
+      if (isReportLikeObject(parsed.value)) last = { kind: "parsed", value: parsed.value };
+    } else if (hasReportKeyText(span)) {
+      last = { kind: "unparseable" };
+    }
+  }
+  return last;
+}
+
+/**
+ * Strong: an ````operator-round fence (canonical, content judged as-is), or a
+ * fence whose content parses to a report-shaped object — including a
+ * ````pr-description fence the operator filled with the report JSON instead of
+ * prose. Weak: an unlabeled/```json fence whose content does not parse but
+ * still reads as a broken report attempt. Everything else (bash/text fences,
+ * Markdown PR descriptions, unrelated JSON) is not a report fence.
+ */
+function classifyOperatorFence(fence: OperatorFence): "strong" | "weak" | null {
+  const info = fence.info.split(/\s+/)[0]?.toLowerCase() ?? "";
+  if (info === "operator-round") return "strong";
+  if (info === "pr-description") {
+    const parsed = tryParseJson(fence.content);
+    return parsed.ok && isReportLikeObject(parsed.value) ? "strong" : null;
+  }
+  if (info === "" || info === "json") {
+    const parsed = tryParseJson(fence.content);
+    if (parsed.ok) return isReportLikeObject(parsed.value) ? "strong" : null;
+    return hasReportKeyText(fence.content) ? "weak" : null;
+  }
+  return null;
+}
+
+/** The last fenced JSON report in the transcript — or, absent a matching fence, the last top-level object — schema-validated. */
+export function extractOperatorReport(transcript: string): { report: OperatorRoundReport | null; error?: string } {
+  const validate = (json: unknown): { report: OperatorRoundReport | null; error?: string } => {
+    const parsed = OperatorRoundReport.safeParse(json);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const detail = issue ? formatOperatorReportIssue(issue) : "invalid";
+      return { report: null, error: `the operator-round report does not match the contract (${detail})` };
+    }
+    return { report: parsed.data };
+  };
+  // A selected fence whose content is not pure JSON (prose wrapped around the
+  // object) still yields its last top-level report object; a content that
+  // parses as-is is judged as-is, so nested objects never substitute for it.
+  // No parser snippet in the invalid-JSON diagnostic: V8 echoes part of the
+  // input there.
+  const fromFenceContent = (text: string): { report: OperatorRoundReport | null; error?: string } => {
+    const direct = tryParseJson(text);
+    if (direct.ok) return validate(direct.value);
+    const recovered = lastReportLikeObject(text);
+    if (recovered?.kind === "parsed") return validate(recovered.value);
     return { report: null, error: "the operator-round report is not valid JSON" };
+  };
+
+  const lines = transcript.split(/\r?\n/);
+  const { fences, inFence } = scanOperatorFences(lines);
+  let strong: OperatorFence | null = null;
+  let weak: OperatorFence | null = null;
+  for (const fence of fences) {
+    const kind = classifyOperatorFence(fence);
+    if (kind === "strong") strong = fence;
+    else if (kind === "weak") weak = fence;
   }
-  const parsed = OperatorRoundReport.safeParse(json);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const detail = issue ? formatOperatorReportIssue(issue) : "invalid";
-    return { report: null, error: `the operator-round report does not match the contract (${detail})` };
-  }
-  return { report: parsed.data };
+  if (strong) return fromFenceContent(strong.content);
+  if (weak) return fromFenceContent(weak.content);
+
+  const prose = lines.filter((_, index) => !inFence[index]).join("\n");
+  const bare = lastReportLikeObject(prose);
+  if (bare?.kind === "parsed") return validate(bare.value);
+  if (bare?.kind === "unparseable") return { report: null, error: "the operator-round report is not valid JSON" };
+  return { report: null, error: "the operator session ended without an operator-round report" };
 }
 
 const EXCEPTION_LABEL: Record<OperatorException["kind"], string> = {
@@ -140,11 +324,16 @@ export type OperatorDecision =
 const OPERATOR_DISPOSITIONS: ReadonlySet<string> = new Set(["fixed", "follow_up", "rejected"]);
 
 /**
- * NOT-1008: classifies a payload-free report error string as repairable. Only the
- * three report-shape failures the operator can fix by resubmitting the block count:
- * a schema failure on `findings[N].disposition`, duplicate fingerprints, and
- * fingerprints the last review did not raise. Everything else (missing validation,
- * JSON/syntax failures, SHA mismatches, genuine holds) is not repairable here.
+ * NOT-1008 + NOT-1024: classifies a payload-free report error string as repairable.
+ * Repairable is every report-shape failure the operator can fix by resubmitting
+ * the report on the same pinned head with no edits: the extraction errors
+ * `extractOperatorReport` produces (no report found, invalid JSON, contract
+ * validation — which includes the `findings[N].disposition` schema failure), plus
+ * duplicate fingerprints and fingerprints the last review did not raise. All of
+ * these are payload-free strings, so the one persisted re-ask can carry them.
+ * Semantic failures are never classified here — failed or missing local checks,
+ * SHA mismatches, unresolved blockers and scope violations are detected in
+ * `evaluateOperatorHandoff` after the schema passes and hold immediately.
  */
 export function isRepairableOperatorReportError(error: string | null | undefined): boolean {
   if (!error) return false;
@@ -152,7 +341,10 @@ export function isRepairableOperatorReportError(error: string | null | undefined
     /findings\[\d+\]\.disposition\b/.test(error) ||
     error.includes("classified more than once") ||
     error.includes("classifies finding(s) the last review did not raise") ||
-    error.includes("classify finding(s) the last review did not raise")
+    error.includes("classify finding(s) the last review did not raise") ||
+    error.includes("the operator-round report is not valid JSON") ||
+    error.includes("the operator session ended without an operator-round report") ||
+    error.includes("the operator-round report does not match the contract")
   );
 }
 
