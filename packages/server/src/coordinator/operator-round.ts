@@ -251,6 +251,26 @@ export function evaluateOperatorHandoff(input: {
       exception: ex,
     };
   }
+  // Genuine holds are checked before any repairable-report re-ask below: failed
+  // or missing local validation and a SHA mismatch hold immediately, even when
+  // the same report also has a duplicate or unknown fingerprint.
+  const validation = report.validation;
+  const failed = validation?.commands.filter((c) => c.result === "fail") ?? [];
+  if (!validation || validation.commands.length === 0 || !validation.passed || failed.length > 0) {
+    const detail = !validation || validation.commands.length === 0
+      ? "no local validation was recorded"
+      : failed.length > 0
+        ? `local validation failed (${failed.map((c) => c.command).join("; ")})`
+        : "local validation did not pass";
+    const reason = `Operator round held: ${detail}.`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
+  if (!shaMatches(report.finalSha, input.verifiedHeadSha)) {
+    const reason =
+      `Operator round held: the validated SHA ${report.finalSha ?? "(none)"} is not the published head ` +
+      `${input.verifiedHeadSha.slice(0, 12)}.`;
+    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
+  }
   // NOT-1008: a schema-valid report always carries a real disposition, but a
   // programmatically built report that bypassed extraction can still omit or
   // invent one. That is the same repairable shape failure as NOT-1004 — name
@@ -263,32 +283,6 @@ export function evaluateOperatorHandoff(input: {
         `(findings[${i}].disposition: expected one of fixed, follow_up, rejected)`;
       return repairable(detail, detail);
     }
-  }
-  // The report must classify exactly the carried findings: once each, nothing invented.
-  const carriedKeys = new Set(input.findings.map((f) => f.fingerprint));
-  const seen = new Set<string>();
-  const duplicated = new Set<string>();
-  for (const f of report.findings) {
-    if (seen.has(f.fingerprint)) duplicated.add(f.fingerprint);
-    seen.add(f.fingerprint);
-  }
-  // NOT-1008 (repair round 3): counts only, never the report's fingerprint
-  // values — the error is persisted, emitted, and carried into the re-ask
-  // prompt, and `redactSensitive` cannot scrub arbitrary operator-controlled
-  // payload. The carried fingerprints reach the re-ask separately.
-  if (duplicated.size > 0) {
-    const detail = `finding(s) classified more than once (${duplicated.size} duplicated fingerprint(s))`;
-    return repairable(detail, detail);
-  }
-  const invented = report.findings.filter((f) => !carriedKeys.has(f.fingerprint));
-  if (invented.length > 0) {
-    const unknownCount = new Set(invented.map((f) => f.fingerprint)).size;
-    const detail = `the report classifies finding(s) the last review did not raise (${unknownCount} unknown fingerprint(s))`;
-    return repairable(detail, detail);
-  }
-  const missing = input.findings.filter((f) => !seen.has(f.fingerprint));
-  if (missing.length > 0) {
-    return hold(`${missing.length} finding(s) have no disposition (${missing.map((f) => f.fingerprint).join(", ")})`);
   }
   // NOT-991: a follow_up finding is filed from its proposal, so a missing or null
   // proposal holds here even for a report that bypassed the schema (the schema
@@ -329,28 +323,37 @@ export function evaluateOperatorHandoff(input: {
       .join(", ")}).`;
     return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
   }
-  const validation = report.validation;
-  const failed = validation?.commands.filter((c) => c.result === "fail") ?? [];
-  if (!validation || validation.commands.length === 0 || !validation.passed || failed.length > 0) {
-    const detail = !validation || validation.commands.length === 0
-      ? "no local validation was recorded"
-      : failed.length > 0
-        ? `local validation failed (${failed.map((c) => c.command).join("; ")})`
-        : "local validation did not pass";
-    const reason = `Operator round held: ${detail}.`;
-    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
-  }
-  if (!shaMatches(report.finalSha, input.verifiedHeadSha)) {
-    const reason =
-      `Operator round held: the validated SHA ${report.finalSha ?? "(none)"} is not the published head ` +
-      `${input.verifiedHeadSha.slice(0, 12)}.`;
-    return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
-  }
   if (
     !report.findings.some((f) => f.disposition === "fixed") &&
     (!input.startHeadSha || input.verifiedHeadSha !== input.startHeadSha)
   ) {
     return hold("a report with no fixed findings requires an unchanged, verified starting head");
+  }
+  // The report must classify exactly the carried findings: once each, nothing invented.
+  const carriedKeys = new Set(input.findings.map((f) => f.fingerprint));
+  const seen = new Set<string>();
+  const duplicated = new Set<string>();
+  for (const f of report.findings) {
+    if (seen.has(f.fingerprint)) duplicated.add(f.fingerprint);
+    seen.add(f.fingerprint);
+  }
+  // NOT-1008 (repair round 3): counts only, never the report's fingerprint
+  // values — the error is persisted, emitted, and carried into the re-ask
+  // prompt, and `redactSensitive` cannot scrub arbitrary operator-controlled
+  // payload. The carried fingerprints reach the re-ask separately.
+  if (duplicated.size > 0) {
+    const detail = `finding(s) classified more than once (${duplicated.size} duplicated fingerprint(s))`;
+    return repairable(detail, detail);
+  }
+  const invented = report.findings.filter((f) => !carriedKeys.has(f.fingerprint));
+  if (invented.length > 0) {
+    const unknownCount = new Set(invented.map((f) => f.fingerprint)).size;
+    const detail = `the report classifies finding(s) the last review did not raise (${unknownCount} unknown fingerprint(s))`;
+    return repairable(detail, detail);
+  }
+  const missing = input.findings.filter((f) => !seen.has(f.fingerprint));
+  if (missing.length > 0) {
+    return hold(`${missing.length} finding(s) have no disposition (${missing.map((f) => f.fingerprint).join(", ")})`);
   }
   const carried = new Map(input.findings.map((f) => [f.fingerprint, f]));
   return {

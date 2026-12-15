@@ -559,3 +559,90 @@ test("NOT-1008: a re-ask handoff on a different verified head than the pinned fi
   assert.equal(malformedOnChangedHead.kind, "hold");
   if (malformedOnChangedHead.kind === "hold") assert.match(malformedOnChangedHead.reason, /different head/);
 });
+
+// Repair round 4: a repairable fingerprint error must not preempt an independently
+// detectable genuine hold. A report that duplicates a fingerprint AND failed
+// validation (or names the wrong SHA, leaves a blocker unfixed, or fixes a
+// non-blocker) holds immediately at zero re-asks — the re-ask is only for a
+// report whose only defect is its shape.
+test("NOT-1008 repair: a repairable fingerprint error never preempts a genuine validation, SHA, blocker or scope hold", () => {
+  const dupFindings = [
+    { fingerprint: "finding-a", disposition: "fixed", blocking: true, rationale: "Reproduced A; fixed." },
+    {
+      fingerprint: "finding-a",
+      disposition: "follow_up",
+      blocking: false,
+      rationale: "B filed under A.",
+      followUp: { title: "B", description: "b", acceptanceCriteria: "- [ ] b" },
+    },
+    { fingerprint: "finding-a", disposition: "rejected", blocking: false, rationale: "C dismissed under A." },
+  ];
+  const dupBase = {
+    findings: dupFindings,
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  };
+  const unknownFindings = [
+    FIXED_OMITTED[0],
+    { fingerprint: "made-up", disposition: "rejected", blocking: false, rationale: "new idea" },
+  ];
+  const cases: Array<[string, unknown, OperatorCarriedFinding[], RegExp]> = [
+    [
+      "duplicate + validation did not pass",
+      { ...dupBase, validation: { commands: [{ command: "npm test", result: "pass" }], passed: false } },
+      CARRIED_THREE,
+      /local validation did not pass/,
+    ],
+    [
+      "duplicate + failed command",
+      { ...dupBase, validation: { commands: [{ command: "npm test", result: "fail" }], passed: false } },
+      CARRIED_THREE,
+      /local validation failed \(npm test\)/,
+    ],
+    ["duplicate + missing validation", { ...dupBase, validation: undefined }, CARRIED_THREE, /no local validation was recorded/],
+    ["duplicate + SHA mismatch", { ...dupBase, finalSha: START }, CARRIED_THREE, /is not the published head/],
+    [
+      "duplicate + unfixed blocker",
+      { ...dupBase, findings: [dupFindings[0], { ...dupFindings[1], blocking: true }, dupFindings[2]] },
+      CARRIED_THREE,
+      /blocking finding\(s\) not fixed/,
+    ],
+    [
+      "duplicate + out-of-scope fix",
+      { ...dupBase, findings: [{ ...dupFindings[0], blocking: false }, dupFindings[1], dupFindings[2]] },
+      CARRIED_THREE,
+      /non-blocking finding\(s\) were changed/,
+    ],
+    [
+      "unknown + failed validation",
+      {
+        findings: unknownFindings,
+        validation: { commands: [{ command: "npm test", result: "fail" }], passed: false },
+        finalSha: HEAD,
+        exception: null,
+      },
+      CARRIED,
+      /local validation failed \(npm test\)/,
+    ],
+    [
+      "unknown + SHA mismatch",
+      {
+        findings: unknownFindings,
+        validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+        finalSha: START,
+        exception: null,
+      },
+      CARRIED,
+      /is not the published head/,
+    ],
+  ];
+  for (const [label, report, findings, pattern] of cases) {
+    const decision = evaluate(report, { findings });
+    assert.equal(decision.kind, "hold", label);
+    if (decision.kind === "hold") {
+      assert.match(decision.reason, pattern, label);
+      assert.equal(/already tried once/.test(decision.reason), false, `${label}: a genuine hold is not a spent re-ask`);
+    }
+  }
+});
