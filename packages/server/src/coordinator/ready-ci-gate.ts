@@ -232,21 +232,50 @@ function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** NOT-1059: YAML comment-only lines carry no indentation and never end a block. */
+function isCommentOnlyLine(line: string): boolean {
+  return line.trimStart().startsWith("#");
+}
+
+type ReadyTriggerScan = "ready" | "not-ready" | "unknown";
+
 /**
- * Does any workflow in `content` list `ready_for_review` among its
- * `pull_request` activity types? Text scan of the `on:` block, same style as
- * `workflowHasPullRequestTrigger`; leans toward true (waiting) on ambiguity.
+ * Scan the `on:` block for `ready_for_review`. Text scan, same style as
+ * `workflowHasPullRequestTrigger` elsewhere; leans toward ready (waiting) on
+ * ambiguity inside the block.
+ *
+ * NOT-1059: blank and comment-only lines are skipped before any indentation
+ * check. A column-one comment between `push:` and `pull_request:` previously
+ * ended the scan, dropped the workflow from discovery, and let finalize
+ * merge without ever reading its CI. A block that cannot be scanned
+ * confidently — no `on:` key, tab indentation, or a document marker inside
+ * the block — is "unknown" so discovery fails closed instead of dropping
+ * the workflow.
  */
-export function workflowRunsOnReadyForReview(content: string): boolean {
+function scanReadyTrigger(content: string): ReadyTriggerScan {
   const lines = content.split("\n");
   const onIdx = lines.findIndex((l) => /^\s*["']?on["']?\s*:/.test(l));
-  if (onIdx < 0) return false;
-  for (let i = onIdx; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (i > onIdx && /^\S/.test(line)) break;
-    if (/\bready_for_review\b/.test(line.replace(/#.*$/, ""))) return true;
+  if (onIdx < 0) return "unknown";
+  // Flow-style triggers can carry the type on the `on:` line itself.
+  if (/\bready_for_review\b/.test(lines[onIdx]!.replace(/#.*$/, ""))) return "ready";
+  for (let i = onIdx + 1; i < lines.length; i++) {
+    const raw = lines[i]!;
+    if (!raw.trim() || isCommentOnlyLine(raw)) continue;
+    if (/^(---|\.\.\.)(\s|$)/.test(raw)) return "unknown";
+    if (/^[ \t]*\t/.test(raw)) return "unknown";
+    if (/^\S/.test(raw)) break;
+    if (/\bready_for_review\b/.test(raw.replace(/#.*$/, ""))) return "ready";
   }
-  return false;
+  return "not-ready";
+}
+
+/**
+ * Does any workflow in `content` list `ready_for_review` among its
+ * `pull_request` activity types? Unparseable blocks read as false here;
+ * `baseRefReadyWorkflows` uses the tri-state scan and fails closed on them.
+ */
+export function workflowRunsOnReadyForReview(content: string): boolean {
+  return scanReadyTrigger(content) === "ready";
 }
 
 /** Top-level `name:` of a workflow file (what Actions reports as `workflowName`), else null. */
@@ -267,7 +296,11 @@ export function workflowPullRequestPathFiltered(content: string): boolean {
   if (onIdx < 0) return false;
   let prIndent = -1;
   for (let i = onIdx + 1; i < lines.length; i++) {
-    const line = lines[i]!.replace(/#.*$/, "");
+    const raw = lines[i]!;
+    // NOT-1059: comment-only lines never end the block or reset the
+    // pull_request indent, whatever column they start at.
+    if (isCommentOnlyLine(raw)) continue;
+    const line = raw.replace(/#.*$/, "");
     if (!line.trim()) continue;
     if (/^\S/.test(line)) break;
     const indent = line.length - line.trimStart().length;
@@ -306,7 +339,12 @@ async function baseRefReadyWorkflows(cwd: string, baseSha: string): Promise<Read
     } catch {
       return null;
     }
-    if (!workflowRunsOnReadyForReview(content)) continue;
+    // NOT-1059: an unparseable workflow (no scannable `on:` block) makes the
+    // whole discovery unknown — fail closed rather than dropping the file
+    // and possibly proceeding with an empty workflow list.
+    const scan = scanReadyTrigger(content);
+    if (scan === "unknown") return null;
+    if (scan === "not-ready") continue;
     out.push({ name: workflowName(content) ?? file, pathFiltered: workflowPullRequestPathFiltered(content) });
   }
   return out;
