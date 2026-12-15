@@ -1023,3 +1023,32 @@ test("secret-looking 40+ char tokens are still redacted", () => {
     assert.equal(out.includes(token.replace(/=+$/, "")), false, token);
   }
 });
+
+// NOT-1080: the NOT-1068 shape — the validation object is left unclosed, so
+// finalSha and exception nest inside it and the fence no longer parses. The
+// nested validation object parses on its own and is report-like, but it is
+// not a top-level object: recovery must refuse it and surface the repairable
+// not-valid-JSON error so the one corrected-report re-ask fires, instead of
+// accepting it as a sparse report and holding genuinely on missing validation.
+test("NOT-1080: a fence with validation left unclosed (finalSha/exception nested) yields no report and re-asks once", () => {
+  const malformed = `{
+  "findings": [
+    {"fingerprint":"regression-a","disposition":"fixed","blocking":true,"rationale":"Reproduced; fixed."},
+    {"fingerprint":"regression-b","disposition":"fixed","blocking":true,"rationale":"Reproduced; fixed."}
+  ],
+  "validation": {"commands":[{"command":"npm test -- operator","result":"pass","summary":"ok"}],"passed":true,
+  "finalSha":"${HEAD}",
+  "exception":null
+}`;
+  const extracted = extractOperatorReport(
+    `operator session prose\n${FENCE}operator-round\n${malformed}\n${FENCE}\n`
+  );
+  assert.equal(extracted.report, null, "a report built from the nested validation object must never win");
+  assert.equal(extracted.error, "the operator-round report is not valid JSON");
+
+  const decision = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+  assert.equal(decision.kind, "reask");
+  if (decision.kind === "reask") {
+    assert.equal(decision.error, "the operator-round report is not valid JSON");
+  }
+});

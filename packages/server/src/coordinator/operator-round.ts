@@ -189,43 +189,45 @@ function scanOperatorFences(lines: string[]): { fences: OperatorFence[]; inFence
   return { fences, inFence };
 }
 
-/** Maximal top-level `{…}` spans (string-aware); nested objects stay inside their parent span. */
+/**
+ * Maximal top-level `{…}` spans (string-aware inside an object); nested
+ * objects stay inside their parent span. Only an object whose `{` starts at
+ * depth 0 can become a span, so an unbalanced opener yields no span at all
+ * and the objects nested inside it are never mistaken for top-level reports
+ * (NOT-1080: a fence missing one `}` left `finalSha`/`exception` nested
+ * inside `validation`, and the balanced validation object was recovered as
+ * the report instead of spending the one re-ask).
+ */
 function topLevelObjectSpans(text: string): string[] {
   const spans: string[] = [];
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] !== "{") {
-      i++;
+  let depth = 0;
+  let spanStart = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
       continue;
     }
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    let end = -1;
-    for (let j = i; j < text.length; j++) {
-      const ch = text[j]!;
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inString = false;
-        continue;
+    if (depth === 0) {
+      if (ch === "{") {
+        spanStart = i;
+        depth = 1;
       }
-      if (ch === '"') inString = true;
-      else if (ch === "{") depth++;
-      else if (ch === "}") {
-        depth--;
-        if (depth === 0) {
-          end = j;
-          break;
-        }
-      }
-    }
-    if (end === -1) {
-      i++; // unbalanced from here — a later "{" may still start a complete object
       continue;
     }
-    spans.push(text.slice(i, end + 1));
-    i = end + 1;
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0 && spanStart >= 0) {
+        spans.push(text.slice(spanStart, i + 1));
+        spanStart = -1;
+      }
+    }
   }
   return spans;
 }
