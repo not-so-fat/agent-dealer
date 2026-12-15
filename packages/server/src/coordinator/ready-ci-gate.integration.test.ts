@@ -637,6 +637,39 @@ test("ready-head past window: pending CI plus a missing required Lint run keeps 
   assertNoRerunDispatchOrPush();
 });
 
+// NOT-1044 repair: a pending tracked run must not extend the wait when
+// another required workflow's only fresh evidence is a completed skipped
+// run — skipped cannot authorize a merge, so it is unavailable evidence
+// and keeps the original window (presence in the poll is not coverage).
+test("ready-head past window: pending CI plus a skipped required Lint run keeps the original window", async () => {
+  const lintSkipped: ReadyCiRun = { id: 4, status: "completed", conclusion: "skipped", event: "pull_request", name: "Lint" };
+  const clockOf = useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      requiredNames: ["CI", "Lint"],
+      // CI fresh-pending on every poll; Lint's only fresh run completed skipped.
+      runsAfterReady: [[skippedDraftRun, freshRunning, lintSkipped]],
+    }),
+    60_000,
+    15_000,
+    600_000
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /did not finish green within 1 min/);
+  assert.match(intent, /timed out after waiting 1m 0s/);
+  assert.doesNotMatch(intent, /stalled/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(clockOf(), 60_000, "the skipped Lint run holds at the original window despite pending CI");
+  const sleeps = log.filter((l) => l.startsWith("sleep ")).map((l) => Number(l.slice("sleep ".length)));
+  assert.equal(sleeps.length, 4);
+  assert.ok(sleeps.every((ms) => ms > 0));
+  assertNoRerunDispatchOrPush();
+});
+
 // NOT-1044 repair (round 3): job advancement inside a run that stays
 // in_progress is genuine progress and resets the inactivity clock; identical
 // job reads do not. Without job awareness the clock starts at t=0 and the

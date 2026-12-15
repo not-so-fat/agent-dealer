@@ -45,11 +45,13 @@
 // are still evaluated on every poll at the normal cadence, and a different
 // run cannot substitute for the tracked one. Missing runs and unavailable
 // evidence keep the original window — past the window, extension requires
-// every required workflow to have a fresh run on the current poll, so a
-// pending run for one workflow never covers another workflow that never
-// started. Past the window a tracked pending run holds only once it has
-// shown no genuine progress (first observation, then a status/conclusion
-// change for that same run or job advancement within that run) for the
+// every required workflow to be covered on the current poll by either its
+// pinned pending run or an authorizing green result, so a pending run for
+// one workflow never covers another workflow that never started or whose
+// only fresh run completed skipped. Past the window a tracked pending run
+// holds only once it has shown no genuine progress (first observation,
+// then a status/conclusion change for that same run or job advancement
+// within that run) for the
 // stall bound (`READY_CI_STALL_TIMEOUT_MS`, default 90m); repeated identical
 // reads and unrelated runs never reset that clock. This module never reruns,
 // dispatches, or pushes — it only reads runs and promotes the PR.
@@ -598,17 +600,32 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     // still shows a tracked run pending — an unreadable or vanished run at
     // the deadline is unavailable evidence, not a stall, and keeps the
     // original window verdict instead of polling on to the stall bound.
-    // It further requires every required workflow to have a fresh run on
-    // this poll: a pending tracked run for one workflow never extends the
-    // wait while another required workflow's run is missing — missing runs
-    // keep the original window verdict below.
+    // It further requires every required workflow to be covered on this
+    // poll by either its pinned pending run or an authorizing green result
+    // (the same pinned-id rule as `requiredGreen` above): mere presence is
+    // not coverage — a completed skipped (or otherwise non-green) run for
+    // a sibling required workflow is unavailable evidence and keeps the
+    // original window, as does a missing run.
     const missingRequired = required.filter((name) => !lastFresh.some((r) => r.name === name));
+    const uncoveredRequired = required.filter((name) => {
+      const pinnedId = pinnedIdByName.get(name);
+      const coveredByPending =
+        pinnedId !== undefined &&
+        lastFresh.some((r) => r.id === pinnedId && r.name === name && PENDING_STATUSES.has(r.status ?? ""));
+      const coveredByGreen = lastFresh.some(
+        (r) =>
+          r.name === name &&
+          OK_CONCLUSIONS.has(r.conclusion ?? "") &&
+          (pinnedId === undefined || r.id === pinnedId)
+      );
+      return !coveredByPending && !coveredByGreen;
+    });
     const presentTracked = lastReadOk
       ? [...trackedPending.values()].filter((t) =>
           lastFresh.some((r) => r.id === t.id && PENDING_STATUSES.has(r.status ?? ""))
         )
       : [];
-    if (presentTracked.length > 0 && missingRequired.length === 0) {
+    if (presentTracked.length > 0 && uncoveredRequired.length === 0) {
       const current = now();
       const stale = presentTracked
         .filter((t) => current - t.lastProgressAt >= stallTimeoutMs)
