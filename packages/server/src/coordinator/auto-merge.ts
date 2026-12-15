@@ -26,7 +26,7 @@ import { promisify } from "node:util";
 import type { Issue } from "@agent-dealer/shared";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
 import { realGithubAdapter } from "../adapters/github.js";
-import { listChangedFiles } from "../adapters/git-worktree.js";
+import { fetchFreshBase, listChangedFiles } from "../adapters/git-worktree.js";
 import { getDb } from "../db/index.js";
 import { latestIssueArtifact } from "../repository/artifacts.js";
 import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
@@ -727,6 +727,94 @@ async function handleReadyOutcome(
   return { action: "proceed" };
 }
 
+/**
+ * NOT-1050: re-read the PR head and the latest base ancestry immediately
+ * before the pinned merge — the last look, after every wait and refresh
+ * (the visual-evidence path refreshes evidence between its gate run and
+ * this merge, and a base landing in that window must not slip through).
+ * Production-adapter only: test fakes of the merge bypass the ready gate by
+ * design, so there is no gate verdict for this re-check to compound. An
+ * already-merged PR skips the check (the adapter reconciles it). When the
+ * approved head's commit object is absent from this clone the ancestry half
+ * is skipped — the gate's own seam already enforced it in production, and
+ * an object that was verifiable then cannot vanish before this merge.
+ * Returns null when the merge may proceed.
+ */
+async function mergeSiteStaleBase(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvalHeadSha: string,
+  cwd: string
+): Promise<ReadyGateHandling | null> {
+  const short = (sha: string) => sha.slice(0, 12);
+  const head = await readPrHead(cwd, issue.prNumber!);
+  if (!head.ok) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Auto-merge held: cannot re-read the PR head immediately before merge: ${head.reason}. The PR stays unmerged.`
+      ),
+    };
+  }
+  if (head.state.toUpperCase() === "MERGED") return null;
+  if (head.headRefOid !== approvalHeadSha) {
+    return {
+      action: "result",
+      result: mergeableOperatorRound(issue.id, workflowInstanceId)
+        ? operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, head.headRefOid)
+        : routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, head.headRefOid),
+    };
+  }
+  const fresh = await fetchFreshBase(cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+  if (!fresh?.ok) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `Auto-merge held: cannot verify the latest ${issue.baseBranch} tip immediately before merge ` +
+          `(${(fresh && !fresh.ok ? fresh.reason : "base fetch failed")}). The PR stays unmerged.`
+      ),
+    };
+  }
+  try {
+    await run("git", ["cat-file", "-e", `${approvalHeadSha}^{commit}`], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+  } catch {
+    return null;
+  }
+  let ancestorExit: number | null;
+  try {
+    await run("git", ["merge-base", "--is-ancestor", fresh.sha, approvalHeadSha], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    ancestorExit = 0;
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    ancestorExit = typeof code === "number" ? code : null;
+  }
+  if (ancestorExit === 0) return null;
+  if (ancestorExit === 1) {
+    return handleStaleBase(issue, workflowInstanceId, approvalHeadSha, fresh.sha);
+  }
+  return {
+    action: "result",
+    result: escalateMergeFailure(
+      issue,
+      workflowInstanceId,
+      `Auto-merge held: cannot verify that the latest ${issue.baseBranch} tip ${short(fresh.sha)} ` +
+        `is an ancestor of approved head ${short(approvalHeadSha)} immediately before merge. The PR stays unmerged.`
+    ),
+  };
+}
+
 export type AutoMergeFinalizeResult = {
   applied: true;
   issueStatus: Issue["status"];
@@ -952,6 +1040,15 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     const handled = await handleReadyOutcome(issue, instance.id, approval.headSha, ready);
     if (handled.action === "result") return handled.result;
     if (handled.mergedBySync) mergedBySync = true;
+  }
+
+  // NOT-1050: last look immediately before the merge — re-read head and
+  // latest-base ancestry (covers any base landing between the gate verdict
+  // and this call, e.g. during the visual-evidence refresh).
+  if (!mergedBySync && mergePrImpl === realMergePr) {
+    const site = await mergeSiteStaleBase(issue, instance.id, approval.headSha, resolvedCwd.cwd);
+    if (site?.action === "result") return site.result;
+    if (site?.mergedBySync) mergedBySync = true;
   }
 
   // The merge is always pinned to the approved SHA (atomic expected-head guard).
