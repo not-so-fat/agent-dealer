@@ -937,6 +937,45 @@ test("NOT-1024 repair: an exception-only report in json, pr-description and bare
   }
 });
 
+test("NOT-1024 repair: a schema-invalid sparse final attempt supersedes an earlier valid report and spends the one re-ask", () => {
+  const sparseInvalid = `{"findings":"bad"}`;
+  const contractError =
+    "the operator-round report does not match the contract (findings: expected array, received string)";
+  const wrappedForms: Array<[string, string]> = [
+    ["json fence after valid canonical", transcript(fixedReport(FIXED_OMITTED)) + `${TICK3}json\n${sparseInvalid}\n${TICK3}\n`],
+    [
+      "pr-description fence after valid canonical",
+      transcript(fixedReport(FIXED_OMITTED)) + `${FENCE}pr-description\n${sparseInvalid}\n${FENCE}\n`,
+    ],
+    ["bare prose after valid bare", `${JSON.stringify(fixedReport(FIXED_OMITTED))}\nFinal attempt: ${sparseInvalid}`],
+    ["bare sparse-invalid alone", sparseInvalid],
+  ];
+  for (const [label, wrapped] of wrappedForms) {
+    const extracted = extractOperatorReport(wrapped);
+    assert.equal(extracted.report, null, `${label}: the final sparse attempt wins over any stale valid report`);
+    assert.equal(extracted.error, contractError, label);
+    const first = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+    assert.equal(first.kind, "reask", label);
+    if (first.kind === "reask") assert.equal(first.error, contractError, label);
+    const second = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 1 });
+    assert.equal(second.kind, "hold", label);
+    if (second.kind === "hold") {
+      assert.match(second.reason, /findings: expected array, received string/, label);
+      assert.match(second.reason, /re-ask for a corrected operator-round report was already tried once/, label);
+    }
+  }
+  // A valid correction after the re-ask proceeds normally (no third-attempt path needed).
+  const corrected = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(corrected.report !== null, true, corrected.error);
+  assert.equal(evaluate(corrected.report, { reportReaskAttempts: 1 }).kind, "proceed");
+  // Objects with no report keys are still unrelated and never supersede a valid report.
+  const unrelatedAfterValid =
+    transcript(fixedReport(FIXED_OMITTED)) + `${TICK3}json\n{"unrelated":true}\n${TICK3}\n`;
+  const kept = extractOperatorReport(unrelatedAfterValid);
+  assert.equal(kept.report?.finalSha, HEAD);
+  assert.equal(evaluate(kept.report).kind, "proceed");
+});
+
 test("NOT-1024 repair: a malformed sparse attempt re-asks once as invalid JSON, then holds on the second failure", () => {
   const extracted = extractOperatorReport(`${TICK3}json\n{"findings":[],}\n${TICK3}\n`);
   assert.equal(extracted.report, null);

@@ -113,20 +113,19 @@ function formatOperatorReportIssue(issue: z.ZodIssue): string {
 const REPORT_OBJECT_KEYS = ["findings", "validation", "finalSha", "exception"] as const;
 
 /**
- * Report-shaped: at least two report keys, or a single report key whose object
- * is schema-valid (a sparse report — `{"findings":[]}`, an exception-only
- * object). Sparse reports are real attempts and must reach the handoff checks,
- * which hold immediately for missing validation or honor an exception; a
- * one-key object that fails the schema is indistinguishable from unrelated
- * JSON sharing a key name. Objects with no report keys are unrelated (the
- * schema would strip them to an empty report, so key presence is the gate).
+ * Report-shaped: any object carrying at least one report key. A sparse valid
+ * report (`{"findings":[]}`, an exception-only object) reaches the handoff
+ * checks, which hold immediately for missing validation or honor an
+ * exception; a sparse schema-invalid attempt (`{"findings":"bad"}`) is still
+ * the operator's final attempt and must reach contract validation so it
+ * spends the one re-ask instead of losing to a stale earlier report.
+ * Objects with no report keys are unrelated (the schema would strip them
+ * to an empty report, so key presence is the gate).
  */
 function isReportLikeObject(value: unknown): boolean {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  const count = REPORT_OBJECT_KEYS.filter((key) => key in record).length;
-  if (count >= 2) return true;
-  return count === 1 && OperatorRoundReport.safeParse(value).success;
+  return REPORT_OBJECT_KEYS.some((key) => key in record);
 }
 
 /** The same report-key test over raw (possibly unparseable) text: one key brands a malformed attempt. */
