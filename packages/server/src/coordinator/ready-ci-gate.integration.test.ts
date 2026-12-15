@@ -20,11 +20,12 @@ const { listWorkflowEventsForIssue } = await import("../repository/workflow-even
 const { claimWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { startWorkflow, applyCompletion, resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
-const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTests } = await import(
+const { setMergePrForTests, setReadyCiGateForTests, clearFinalizeInflightForTests, readyCiConfig } = await import(
   "./auto-merge.js"
 );
 const {
   promoteAndAwaitReadyCi,
+  formatReadyCiElapsed,
   workflowRunsOnReadyForReview,
   workflowName,
   workflowPullRequestPathFiltered,
@@ -133,13 +134,13 @@ function fakeGh(opts: {
 }
 
 /** Inject the real gate with a fake GitHub and a virtual clock (no real sleeping). */
-function useGate(gh: ReadyCiGh, timeoutMs = 60_000) {
+function useGate(gh: ReadyCiGh, timeoutMs = 60_000, intervalMs = 15_000) {
   let clock = 0;
   setReadyCiGateForTests((o) =>
     promoteAndAwaitReadyCi({
       ...o,
       timeoutMs,
-      intervalMs: 15_000,
+      intervalMs,
       gh,
       now: () => clock,
       sleep: async (ms) => {
@@ -148,6 +149,61 @@ function useGate(gh: ReadyCiGh, timeoutMs = 60_000) {
       },
     })
   );
+  return () => clock;
+}
+
+/**
+ * NOT-1025: inject the real gate but keep the production `timeoutMs` that
+ * finalize passes from `readyCiConfig` — only the poll interval is shrunk
+ * (9s divides 12m 27s exactly) so the fake clock can land on 747s.
+ */
+function useGateWithProductionTimeout(ghForClock: (now: () => number) => ReadyCiGh) {
+  let clock = 0;
+  const now = () => clock;
+  const gh = ghForClock(now);
+  setReadyCiGateForTests((o) =>
+    promoteAndAwaitReadyCi({
+      ...o,
+      intervalMs: 9_000,
+      gh,
+      now,
+      sleep: async (ms) => {
+        log.push(`sleep ${ms}`);
+        clock += ms;
+      },
+    })
+  );
+  return () => clock;
+}
+
+/** Async variant — env stays cleared until the awaited work settles. */
+async function withReadyCiEnvClearedAsync<T>(fn: () => Promise<T>): Promise<T> {
+  const keys = ["READY_CI_TIMEOUT_MS", "CHECKS_POLL_TIMEOUT_MS", "CHECKS_POLL_INTERVAL_MS"] as const;
+  const saved = keys.map((k) => [k, process.env[k]] as const);
+  for (const k of keys) delete process.env[k];
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+/** Run `fn` with the ready-CI env knobs cleared, restoring them afterwards. */
+function withReadyCiEnvCleared<T>(fn: () => T): T {
+  const keys = ["READY_CI_TIMEOUT_MS", "CHECKS_POLL_TIMEOUT_MS", "CHECKS_POLL_INTERVAL_MS"] as const;
+  const saved = keys.map((k) => [k, process.env[k]] as const);
+  for (const k of keys) delete process.env[k];
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 }
 
 const skippedDraftRun: ReadyCiRun = { id: 1, status: "completed", conclusion: "skipped", event: "pull_request", name: "CI" };
@@ -155,6 +211,7 @@ const freshRunning: ReadyCiRun = { id: 2, status: "in_progress", conclusion: nul
 const freshGreen: ReadyCiRun = { id: 2, status: "completed", conclusion: "success", event: "pull_request", name: "CI" };
 const freshRed: ReadyCiRun = { id: 2, status: "completed", conclusion: "failure", event: "pull_request", name: "CI" };
 const visualGreen: ReadyCiRun = { id: 3, status: "completed", conclusion: "success", event: "pull_request", name: "Visual" };
+const visualRunning: ReadyCiRun = { id: 3, status: "in_progress", conclusion: null, event: "pull_request", name: "Visual" };
 
 function newIssue(): string {
   return createIssue({
@@ -260,10 +317,135 @@ test("a failed ready-head run escalates immediately without merging, rerunning, 
   assert.equal(mergeCalls.length, 0);
   assert.equal(getIssue(issueId)!.status, "needs_human");
   assert.match(getIssue(issueId)!.currentIntent ?? "", /Ready-head CI failed for abc123: CI #2 \(failure\)/);
+  // NOT-1025 (c): a red hold is identified as red and reports the elapsed wait.
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /red CI/);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /after waiting 0s/);
+  assert.doesNotMatch(getIssue(issueId)!.currentIntent ?? "", /timed out/);
   const evidence = JSON.parse(openEscalation(issueId)!.evidenceJson!);
   assert.equal(evidence.readyCi.kind, "ci_failed");
   assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0);
   assertNoRerunDispatchOrPush();
+});
+
+// NOT-1025 repair: a completed red CI run holds promptly on the poll that
+// observes it, even while another fresh run (path-filtered Visual) is still
+// in-progress. Previously failure detection waited for every fresh run to
+// complete, so this shape polled to the ceiling and misreported as a timeout.
+test("NOT-1025 repair: red CI plus a still-pending Visual run holds promptly as red, not timeout", async () => {
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshRed, visualRunning]] }));
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /Ready-head CI failed for abc123: CI #2 \(failure\)/);
+  assert.match(intent, /after waiting 0s \(red CI\)/);
+  assert.doesNotMatch(intent, /timed out/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0, "holds on the first poll, no waiting for Visual");
+  assertNoRerunDispatchOrPush();
+});
+
+test("NOT-1025 repair: red observed on a later poll while Visual is still pending holds then, with elapsed time", async () => {
+  useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      runsAfterReady: [
+        [skippedDraftRun, freshRunning, visualRunning],
+        [skippedDraftRun, freshRed, visualRunning],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /Ready-head CI failed for abc123: CI #2 \(failure\)/);
+  assert.match(intent, /after waiting 15s \(red CI\)/);
+  assert.doesNotMatch(intent, /timed out/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  // Exactly one poll interval elapsed before the red was observed — not the 60s ceiling.
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 1);
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1025: a healthy ready-head run slower than the old 10-minute bound
+// (12m 27s, the NOT-1015 shape) must merge with no human intervention when
+// the wait runs on the production default ceiling.
+test("NOT-1025: green at 12m 27s on the production default ceiling merges without intervention", async () => {
+  const GREEN_AT_MS = 12 * 60_000 + 27_000;
+  let clockNow: () => number = () => 0;
+  const clock = withReadyCiEnvCleared(() =>
+    useGateWithProductionTimeout((now) => {
+      clockNow = now;
+      const gh = fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshRunning]] });
+      const baseList = gh.listRunsForHead.bind(gh);
+      gh.listRunsForHead = async (opts) => {
+        if (gh.state.draft) return baseList(opts);
+        return now() >= GREEN_AT_MS ? [skippedDraftRun, freshGreen] : [skippedDraftRun, freshRunning];
+      };
+      return gh;
+    })
+  );
+  // The env must stay cleared while finalize reads readyCiConfig.
+  const issueId = await withReadyCiEnvClearedAsync(() => approveIssue());
+
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
+  assert.equal(clock(), GREEN_AT_MS, "the wait lasted exactly until the 12m 27s green");
+  assert.equal(clockNow(), GREEN_AT_MS);
+  const slept = log.filter((l) => l.startsWith("sleep ")).reduce((sum, l) => sum + Number(l.slice("sleep ".length)), 0);
+  assert.equal(slept, GREEN_AT_MS);
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1025 (b/c): CI still pending (queued/in-progress) past the configured
+// ceiling holds as a timeout — distinct from red — with the actual elapsed.
+test("NOT-1025: CI still pending past the configured ceiling holds as a timed-out wait with elapsed time", async () => {
+  useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, freshRunning]] }), 60_000);
+  const issueId = await approveIssue();
+
+  assert.equal(mergeCalls.length, 0);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(intent, /ready-head run of CI for abc123 did not finish green/);
+  assert.match(intent, /timed out after waiting 1m 0s/);
+  assert.match(intent, /timeout/);
+  assert.doesNotMatch(intent, /red CI/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 4);
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1025 (a): the ready-head ceiling defaults to at least 45 minutes and
+// explicit overrides (dedicated or legacy shared knob) still win.
+test("NOT-1025: readyCiConfig defaults to at least 45 minutes and preserves explicit overrides", () => {
+  withReadyCiEnvCleared(() => {
+    assert.ok(readyCiConfig.timeoutMs >= 45 * 60_000, `default ${readyCiConfig.timeoutMs}ms is under 45m`);
+    assert.equal(readyCiConfig.timeoutMs, 45 * 60_000);
+  });
+  const saved = process.env.CHECKS_POLL_TIMEOUT_MS;
+  const savedReady = process.env.READY_CI_TIMEOUT_MS;
+  try {
+    delete process.env.READY_CI_TIMEOUT_MS;
+    process.env.CHECKS_POLL_TIMEOUT_MS = "12345";
+    assert.equal(readyCiConfig.timeoutMs, 12_345, "legacy CHECKS_POLL_TIMEOUT_MS override preserved");
+    process.env.READY_CI_TIMEOUT_MS = "6789";
+    assert.equal(readyCiConfig.timeoutMs, 6_789, "dedicated READY_CI_TIMEOUT_MS override wins");
+  } finally {
+    if (saved === undefined) delete process.env.CHECKS_POLL_TIMEOUT_MS;
+    else process.env.CHECKS_POLL_TIMEOUT_MS = saved;
+    if (savedReady === undefined) delete process.env.READY_CI_TIMEOUT_MS;
+    else process.env.READY_CI_TIMEOUT_MS = savedReady;
+  }
+});
+
+test("NOT-1025: formatReadyCiElapsed renders minutes and seconds", () => {
+  assert.equal(formatReadyCiElapsed(0), "0s");
+  assert.equal(formatReadyCiElapsed(747_000), "12m 27s");
+  assert.equal(formatReadyCiElapsed(60_000), "1m 0s");
+  assert.equal(formatReadyCiElapsed(45 * 60_000), "45m 0s");
 });
 
 test("an unreadable Actions API before promotion is a handoff, and the PR stays draft", async () => {
