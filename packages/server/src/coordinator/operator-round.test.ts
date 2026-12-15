@@ -335,7 +335,8 @@ test("NOT-1008 NOT-1005: one fingerprint repeated three times over distinct carr
   const first = evaluate(duplicated.report, { findings: CARRIED_THREE });
   assert.equal(first.kind, "reask");
   if (first.kind === "reask") {
-    assert.match(first.error, /finding\(s\) classified more than once \(finding-a\)/);
+    assert.match(first.error, /finding\(s\) classified more than once \(1 duplicated fingerprint\(s\)\)/);
+    assert.equal(first.error.includes("finding-a"), false, "diagnostic must not echo report fingerprint values");
   }
 
   const second = evaluate(duplicated.report, { findings: CARRIED_THREE, reportReaskAttempts: 1 });
@@ -384,12 +385,14 @@ test("NOT-1008: an unknown fingerprint re-asks once, holds on a still-invalid se
   const first = evaluate(unknown);
   assert.equal(first.kind, "reask");
   if (first.kind === "reask") {
-    assert.match(first.error, /classifies finding\(s\) the last review did not raise \(made-up\)/);
+    assert.match(first.error, /classifies finding\(s\) the last review did not raise \(1 unknown fingerprint\(s\)\)/);
+    assert.equal(first.error.includes("made-up"), false, "diagnostic must not echo report fingerprint values");
   }
   const second = evaluate(unknown, { reportReaskAttempts: 1 });
   assert.equal(second.kind, "hold");
   if (second.kind === "hold") {
-    assert.match(second.reason, /did not raise \(made-up\)/);
+    assert.match(second.reason, /did not raise \(1 unknown fingerprint\(s\)\)/);
+    assert.equal(second.reason.includes("made-up"), false, "hold reason must not echo report fingerprint values");
     assert.match(second.reason, /already tried once/);
   }
   const corrected = {
@@ -397,6 +400,66 @@ test("NOT-1008: an unknown fingerprint re-asks once, holds on a still-invalid se
     findings: [FIXED_OMITTED[0], { fingerprint: "regression-b", disposition: "rejected", blocking: false, rationale: "not a defect" }],
   };
   assert.equal(evaluate(corrected, { reportReaskAttempts: 1 }).kind, "proceed");
+});
+
+// Repair round 3: duplicate/unknown diagnostics are persisted, emitted and
+// carried into the re-ask prompt, so they must be value-free — arbitrary
+// operator-controlled fingerprint payloads (not just secrets `redactSensitive`
+// recognizes) must never appear. Counts only; carried fingerprints are
+// supplied to the re-ask separately.
+test("NOT-1008 repair: a duplicated sentinel fingerprint never appears in the re-ask error or the hold reason", () => {
+  const sentinel = "SENTINEL-DUP-FINGERPRINT-83d2";
+  const report = {
+    findings: [
+      { fingerprint: sentinel, disposition: "fixed", blocking: true, rationale: "a" },
+      { fingerprint: sentinel, disposition: "follow_up", blocking: false, rationale: "b", followUp: { title: "B", description: "b", acceptanceCriteria: "- [ ] b" } },
+      { fingerprint: sentinel, disposition: "rejected", blocking: false, rationale: "c" },
+    ],
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  };
+  const first = evaluate(report);
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") {
+    assert.match(first.error, /classified more than once \(1 duplicated fingerprint\(s\)\)/);
+    assert.equal(first.error.includes(sentinel), false, "re-ask error must not echo the duplicated fingerprint");
+    assert.equal(first.reason.includes(sentinel), false, "re-ask reason must not echo the duplicated fingerprint");
+  }
+  const second = evaluate(report, { reportReaskAttempts: 1 });
+  assert.equal(second.kind, "hold");
+  if (second.kind === "hold") {
+    assert.match(second.reason, /classified more than once \(1 duplicated fingerprint\(s\)\)/);
+    assert.match(second.reason, /already tried once/);
+    assert.equal(second.reason.includes(sentinel), false, "hold reason must not echo the duplicated fingerprint");
+  }
+});
+
+test("NOT-1008 repair: an invented sentinel fingerprint never appears in the re-ask error or the hold reason", () => {
+  const sentinel = "SENTINEL-UNKNOWN-FINGERPRINT-19ac";
+  const report = {
+    findings: [
+      FIXED_OMITTED[0],
+      { fingerprint: sentinel, disposition: "rejected", blocking: false, rationale: "new idea" },
+    ],
+    validation: { commands: [{ command: "npm test", result: "pass" }], passed: true },
+    finalSha: HEAD,
+    exception: null,
+  };
+  const first = evaluate(report);
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") {
+    assert.match(first.error, /did not raise \(1 unknown fingerprint\(s\)\)/);
+    assert.equal(first.error.includes(sentinel), false, "re-ask error must not echo the invented fingerprint");
+    assert.equal(first.reason.includes(sentinel), false, "re-ask reason must not echo the invented fingerprint");
+  }
+  const second = evaluate(report, { reportReaskAttempts: 1 });
+  assert.equal(second.kind, "hold");
+  if (second.kind === "hold") {
+    assert.match(second.reason, /did not raise \(1 unknown fingerprint\(s\)\)/);
+    assert.match(second.reason, /already tried once/);
+    assert.equal(second.reason.includes(sentinel), false, "hold reason must not echo the invented fingerprint");
+  }
 });
 
 test("NOT-1008: genuine holds still hold immediately at zero re-asks — validation, SHA, blockers, out-of-scope fixes, omitted findings, exceptions", () => {

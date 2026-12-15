@@ -272,15 +272,18 @@ export function evaluateOperatorHandoff(input: {
     if (seen.has(f.fingerprint)) duplicated.add(f.fingerprint);
     seen.add(f.fingerprint);
   }
+  // NOT-1008 (repair round 3): counts only, never the report's fingerprint
+  // values — the error is persisted, emitted, and carried into the re-ask
+  // prompt, and `redactSensitive` cannot scrub arbitrary operator-controlled
+  // payload. The carried fingerprints reach the re-ask separately.
   if (duplicated.size > 0) {
-    const detail = `finding(s) classified more than once (${[...duplicated].join(", ")})`;
+    const detail = `finding(s) classified more than once (${duplicated.size} duplicated fingerprint(s))`;
     return repairable(detail, detail);
   }
   const invented = report.findings.filter((f) => !carriedKeys.has(f.fingerprint));
   if (invented.length > 0) {
-    const detail = `the report classifies finding(s) the last review did not raise (${invented
-      .map((f) => f.fingerprint)
-      .join(", ")})`;
+    const unknownCount = new Set(invented.map((f) => f.fingerprint)).size;
+    const detail = `the report classifies finding(s) the last review did not raise (${unknownCount} unknown fingerprint(s))`;
     return repairable(detail, detail);
   }
   const missing = input.findings.filter((f) => !seen.has(f.fingerprint));

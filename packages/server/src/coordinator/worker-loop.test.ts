@@ -1234,7 +1234,7 @@ test("NOT-961: a report that fixes a non-blocker, repeats a finding or invents o
           followUp: { title: "New idea", description: "Not raised by the review.", acceptanceCriteria: "- [ ] idea done" },
         },
       ],
-      /did not raise \(made-up\)/,
+      /did not raise \(1 unknown fingerprint\(s\)\)/,
     ],
   ] as const) {
     const h = installOperatorHarness();
