@@ -154,7 +154,7 @@ export interface ReadyCiGh {
    */
   listJobsForRun?(opts: { cwd: string; runId: number }): Promise<ReadyCiJob[]>;
   /** Base-ref workflows that run on `ready_for_review`. null = unknown. */
-  readyWorkflows(opts: { cwd: string; baseRef: string }): Promise<ReadyWorkflow[] | null>;
+  readyWorkflows(opts: { cwd: string; baseSha: string | null }): Promise<ReadyWorkflow[] | null>;
   /**
    * NOT-1050: the latest observed base tip for `baseRef`, or null when it
    * cannot be observed (unknown ancestry — the gate then fails closed).
@@ -180,7 +180,7 @@ export interface ReadyWorkflow {
 }
 
 export type ReadyCiOutcome =
-  | { kind: "proceed"; headSha: string | null; waited: boolean }
+  | { kind: "proceed"; headSha: string | null; waited: boolean; baseSha?: string | null }
   | {
       kind: "ci_failed" | "ci_unavailable" | "head_moved" | "gh_failed";
       reason: string;
@@ -255,11 +255,11 @@ export function workflowPullRequestPathFiltered(content: string): boolean {
   return false;
 }
 
-async function baseRefReadyWorkflows(cwd: string, baseRef: string): Promise<ReadyWorkflow[] | null> {
+async function baseRefReadyWorkflows(cwd: string, baseSha: string): Promise<ReadyWorkflow[] | null> {
   let listing: string;
   try {
     listing = (
-      await run("git", ["ls-tree", "-r", `origin/${baseRef}`, "--name-only", ".github/workflows"], {
+      await run("git", ["ls-tree", "-r", baseSha, "--name-only", ".github/workflows"], {
         cwd,
         timeout: READY_CI_GH_TIMEOUT_MS,
       })
@@ -275,7 +275,7 @@ async function baseRefReadyWorkflows(cwd: string, baseRef: string): Promise<Read
   for (const file of files) {
     let content: string;
     try {
-      content = (await run("git", ["show", `origin/${baseRef}:${file}`], { cwd, timeout: READY_CI_GH_TIMEOUT_MS }))
+      content = (await run("git", ["show", `${baseSha}:${file}`], { cwd, timeout: READY_CI_GH_TIMEOUT_MS }))
         .stdout;
     } catch {
       return null;
@@ -358,7 +358,7 @@ export const realReadyCiGh: ReadyCiGh = {
     });
     return parseJobs(stdout);
   },
-  readyWorkflows: ({ cwd, baseRef }) => baseRefReadyWorkflows(cwd, baseRef),
+  readyWorkflows: async ({ cwd, baseSha }) => baseSha ? baseRefReadyWorkflows(cwd, baseSha) : null,
   // NOT-1050: latest base tip via the shared fresh-fetch (bounded, never a
   // stale local ref when an origin exists); null = unknown (fail closed).
   async latestBaseTip({ cwd, baseRef }) {
@@ -455,9 +455,6 @@ export function formatReadyCiElapsed(ms: number): string {
  */
 export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<ReadyCiOutcome> {
   const gh = opts.gh ?? realReadyCiGh;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const now = opts.now ?? Date.now;
-
   let view: ReadyCiPrView;
   try {
     view = await gh.viewPr({ cwd: opts.cwd, number: opts.number });
@@ -476,13 +473,6 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     };
   }
   const head = view.headSha;
-  const readyWorkflows = await gh.readyWorkflows({ cwd: opts.cwd, baseRef: opts.baseRef });
-  const gated = readyWorkflows == null || readyWorkflows.length > 0;
-  // The workflows whose fresh ready-head run must be observed green. Empty
-  // while gated (unknown, or only path-filtered ready workflows) = nothing
-  // identifies the ready-head CI, so the gate hands off after promotion.
-  const required = [...new Set((readyWorkflows ?? []).filter((w) => !w.pathFiltered).map((w) => w.name))];
-
   // NOT-1050: latest-base ancestry, checked before any promotion or wait and
   // (below) again immediately before the merge may proceed. A clean textual
   // merge is not enough: a head missing the latest base tip was never
@@ -512,8 +502,7 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     }
     return ancestor ? { state: "ok", baseSha: tip } : { state: "stale", baseSha: tip };
   };
-  const ancestryBlocked = (check: AncestryCheck): ReadyCiOutcome | null => {
-    if (check.state === "ok") return null;
+  const ancestryBlocked = (check: Exclude<AncestryCheck, { state: "ok" }>): ReadyCiOutcome => {
     if (check.state === "stale") {
       return {
         kind: "base_stale",
@@ -533,13 +522,15 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     };
   };
 
-  const beforeAncestry = ancestryBlocked(await checkAncestry());
-  if (beforeAncestry) return beforeAncestry;
+  const before = await checkAncestry();
+  if (before.state !== "ok") return ancestryBlocked(before);
+  const discover = (baseSha: string | null) => gh.readyWorkflows({ cwd: opts.cwd, baseSha });
+  let workflows = await discover(before.baseSha);
 
   let preRunIds: number[] | null = readPromotionRecord(opts.issueId, head);
 
   if (view.isDraft) {
-    if (gated && preRunIds == null) {
+    if (workflows?.length !== 0 && preRunIds == null) {
       let pre: ReadyCiRun[];
       try {
         pre = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
@@ -576,16 +567,38 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   // landing while `gh pr ready` was in flight must not start — or sustain —
   // a wait on the now-stale head, only to discover staleness after its CI
   // turns green; this same re-read is the non-gated path's pre-proceed check.
-  const afterPromotionAncestry = ancestryBlocked(await checkAncestry());
-  if (afterPromotionAncestry) return afterPromotionAncestry;
+  let current = await checkAncestry();
+  if (current.state !== "ok") return ancestryBlocked(current);
+  if (current.baseSha !== before.baseSha) workflows = await discover(current.baseSha);
 
-  // Not draft-gated repos keep today's behavior: their draft/push runs are
-  // the real runs (no ready_for_review run exists to wait for), and the
-  // developer stage already waited on them for this head.
-  if (!gated) {
-    return { kind: "proceed", headSha: head, waited: false };
+  // Even an ancestor of the approved head can introduce new requirements.
+  // Allow one fresh wait after green, then fail closed on continued churn.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (workflows?.length === 0) return { kind: "proceed", headSha: head, waited: false, baseSha: current.baseSha };
+    const blocked = await waitForRequiredRuns(opts, gh, head, workflows, preRunIds);
+    if (blocked) return blocked;
+    const latest = await checkAncestry();
+    if (latest.state !== "ok") return ancestryBlocked(latest);
+    if (latest.baseSha === current.baseSha) {
+      return { kind: "proceed", headSha: head, waited: true, baseSha: latest.baseSha };
+    }
+    current = latest;
+    workflows = await discover(current.baseSha);
   }
+  return { kind: "ci_unavailable", headSha: head, reason: "Base kept changing during ready-head CI." };
+}
 
+async function waitForRequiredRuns(
+  opts: ReadyCiGateOpts,
+  gh: ReadyCiGh,
+  head: string,
+  readyWorkflows: ReadyWorkflow[] | null,
+  preRunIds: number[] | null
+): Promise<ReadyCiOutcome | null> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = opts.now ?? Date.now;
+
+  const required = [...new Set((readyWorkflows ?? []).filter((w) => !w.pathFiltered).map((w) => w.name))];
   // NOT-1050: a gated, non-draft PR with no promotion record for this head
   // (a repair/base-sync push, a human promotion, or a pre-gate PR) waits
   // below with an empty exclusion set — its qualifying push run counts even
@@ -850,11 +863,5 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
   } catch (err) {
     return { kind: "gh_failed", reason: `gh pr view failed: ${errText(err)}`, headSha: head };
   }
-  // NOT-1050: the base may have landed while CI ran green on a head that no
-  // longer contains it — re-check ancestry immediately before proceeding,
-  // exactly like the head re-read above. Green CI for a stale base never
-  // reaches the pinned merge.
-  const finalAncestry = ancestryBlocked(await checkAncestry());
-  if (finalAncestry) return finalAncestry;
-  return { kind: "proceed", headSha: head, waited: true };
+  return null;
 }

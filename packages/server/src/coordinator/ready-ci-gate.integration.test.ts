@@ -1109,3 +1109,24 @@ test("NOT-1050: first gate reads failing CI added by a base already contained in
     { reads: 1, verdict: "ci_failed" },
   ]);
 });
+
+test("NOT-1050: green CI cannot cover a workflow added by a newer ancestor during the wait", async () => {
+  const gh = fakeGh({
+    draft: false,
+    ancestry: { tip: "A" },
+    runsAfterReady: [[freshGreen], [freshGreen, { ...freshRed, id: 3, name: "Extra" }]],
+  });
+  let fetches = 0;
+  gh.latestBaseTip = async () => ++fetches <= 2 ? "A" : "B";
+  const seen: Array<string | null> = [];
+  gh.readyWorkflows = async ({ baseSha }) => {
+    seen.push(baseSha);
+    return (baseSha === "B" ? ["CI", "Extra"] : ["CI"]).map((name) => ({ name, pathFiltered: false }));
+  };
+  useGate(gh);
+  const issueId = await approveIssue();
+  assert.deepEqual(seen, ["A", "B"]);
+  assert.equal(log.filter((line) => line.startsWith("listRuns")).length, 2);
+  assert.equal(mergeCalls.length, 0);
+  assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+});
