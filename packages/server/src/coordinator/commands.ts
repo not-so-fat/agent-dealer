@@ -1931,6 +1931,19 @@ function applyOperatorHandoff(
     });
     return { ...base, issueStatus: getIssue(issue.id)!.status, humanActionId: held.humanActionId };
   }
+  // NOT-1081: an unavailable-commands hold is otherwise-proceeding — route it
+  // through filing (follow-ups file exactly once there) and let
+  // finalizeOperatorRound open the operator_verification hold afterwards.
+  if (decision.kind === "hold" && decision.unavailable && round) {
+    updateOperatorRound(issue.id, { outcome: "filing" });
+    transitionIssue(issue.id, issue.status, { currentOwner: "system", currentIntent: OPERATOR_FILING_INTENT });
+    return {
+      ...base,
+      issueStatus: getIssue(issue.id)!.status,
+      humanActionId: null,
+      pendingOperatorFinalize: true,
+    };
+  }
   if (decision.kind === "hold" || !round) {
     const reason = decision.kind === "hold" ? decision.reason : "Operator round held: the round record is missing.";
     const held = holdOperatorRoundTx({
@@ -1939,6 +1952,7 @@ function applyOperatorHandoff(
       reason,
       question: decision.kind === "hold" ? decision.question : `${reason} Resume development, or close the issue?`,
       ...(decision.kind === "hold" && decision.exception ? { exception: decision.exception } : {}),
+      ...(decision.kind === "hold" && decision.unavailable ? { unavailable: decision.unavailable } : {}),
       stage: "handoff",
     });
     return { ...base, issueStatus: getIssue(issue.id)!.status, humanActionId: held.humanActionId };

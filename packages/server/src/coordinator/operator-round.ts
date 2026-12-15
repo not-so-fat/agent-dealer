@@ -40,6 +40,10 @@ import { redactOperatorReport, redactProposal, redactSensitive } from "./operato
 
 export { redactOperatorReport, redactSensitive };
 import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval } from "./auto-merge.js";
+import {
+  OPERATOR_VERIFICATION_RESPONSE_OPTIONS,
+  operatorVerificationRequestId,
+} from "./operator-criteria.js";
 
 /** Work-item payload marker for the operator developer item (and its infra retries). */
 export const OPERATOR_ROUND_PAYLOAD_KEY = "operatorRound";
@@ -89,6 +93,10 @@ function formatOperatorReportIssue(issue: z.ZodIssue): string {
       break;
     case "too_big":
       detail = issue.type === "string" ? `longer than ${issue.maximum} character(s)` : "too big";
+      break;
+    case "custom":
+      // NOT-1081: our own schema refinements carry static, payload-free messages.
+      detail = issue.message;
       break;
     default:
       detail = "invalid value";
@@ -325,6 +333,12 @@ const EXCEPTION_LABEL: Record<OperatorException["kind"], string> = {
   needs_secrets: "the repair needs secrets",
 };
 
+/** NOT-1081: a validation command the sandbox could not run, for the operator-verification hold. */
+export interface OperatorUnavailableCommand {
+  command: string;
+  summary: string;
+}
+
 export type OperatorDecision =
   | { kind: "proceed"; followUps: Array<OperatorFindingResult & { finding: OperatorCarriedFinding | null }> }
   /**
@@ -334,7 +348,19 @@ export type OperatorDecision =
    * human. `reason` is the hold reason the same report would have produced.
    */
   | { kind: "reask"; error: string; reason: string }
-  | { kind: "hold"; reason: string; question: string; exception?: OperatorException; repairable?: boolean };
+  | {
+      kind: "hold";
+      reason: string;
+      question: string;
+      exception?: OperatorException;
+      repairable?: boolean;
+      /**
+       * NOT-1081: the report otherwise proceeds, but one or more commands are
+       * sandbox-unavailable. The hold opens an `operator_verification` action
+       * (NOT-314 verified/waive/repair semantics), never a generic escalation.
+       */
+      unavailable?: { commands: OperatorUnavailableCommand[]; headSha: string };
+    };
 
 const OPERATOR_DISPOSITIONS: ReadonlySet<string> = new Set(["fixed", "follow_up", "rejected"]);
 
@@ -463,12 +489,31 @@ export function evaluateOperatorHandoff(input: {
   // the same report also has a duplicate or unknown fingerprint.
   const validation = report.validation;
   const failed = validation?.commands.filter((c) => c.result === "fail") ?? [];
-  if (!validation || validation.commands.length === 0 || !validation.passed || failed.length > 0) {
+  // NOT-1081: an `expected_fail` is a before-fix reproduction, never a failure of the
+  // published head — but only when the exact same command also passed at the final
+  // head. Without that passing pair the reproduction proves nothing and holds.
+  const passingCommands = new Set(
+    (validation?.commands ?? []).filter((c) => c.result === "pass").map((c) => c.command)
+  );
+  const unpairedExpectedFails = (validation?.commands ?? []).filter(
+    (c) => c.result === "expected_fail" && !passingCommands.has(c.command)
+  );
+  if (
+    !validation ||
+    validation.commands.length === 0 ||
+    !validation.passed ||
+    failed.length > 0 ||
+    unpairedExpectedFails.length > 0
+  ) {
     const detail = !validation || validation.commands.length === 0
       ? "no local validation was recorded"
       : failed.length > 0
         ? `local validation failed (${failed.map((c) => c.command).join("; ")})`
-        : "local validation did not pass";
+        : unpairedExpectedFails.length > 0
+          ? `expected-fail reproduction(s) have no passing run of the same command at the final head (${unpairedExpectedFails
+              .map((c) => c.command)
+              .join("; ")})`
+          : "local validation did not pass";
     const reason = `Operator round held: ${detail}.`;
     return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };
   }
@@ -562,6 +607,27 @@ export function evaluateOperatorHandoff(input: {
   if (missing.length > 0) {
     return hold(`${missing.length} finding(s) have no disposition (${missing.map((f) => f.fingerprint).join(", ")})`);
   }
+  // NOT-1081: every finding check passed, but a command the sandbox cannot run
+  // (no network, Postgres, browser or listening sockets) still needs evidence only
+  // an operator can collect. Hold for `operator_verification` (NOT-314 semantics)
+  // naming each command and the verified head — never the generic resume/close hold.
+  const unavailableCommands = (validation?.commands ?? [])
+    .filter((c) => c.result === "unavailable")
+    .map((c) => ({ command: c.command, summary: c.summary ?? "" }));
+  if (unavailableCommands.length > 0) {
+    const headSha = input.verifiedHeadSha;
+    const list = unavailableCommands.map((c) => `${c.command} (${c.summary})`).join("; ");
+    const reason =
+      `Operator round held: the sandbox cannot run local validation command(s) ${list} at head ${headSha}.`;
+    return {
+      kind: "hold",
+      reason,
+      question:
+        `${reason} Run each command at head ${headSha} outside the sandbox and paste the output ` +
+        `to verify, waive it with a reason, or request another repair round.`,
+      unavailable: { commands: unavailableCommands, headSha },
+    };
+  }
   const carried = new Map(input.findings.map((f) => [f.fingerprint, f]));
   return {
     kind: "proceed",
@@ -591,19 +657,49 @@ export function holdOperatorRoundTx(input: {
   question: string;
   exception?: OperatorException;
   stage: "handoff" | "ci" | "filing" | "session" | "merge";
+  /**
+   * NOT-1081: sandbox-unavailable validation commands. Present only on the
+   * otherwise-proceeding report that needs operator evidence — the hold then
+   * opens an `operator_verification` action (NOT-314 semantics), never the
+   * generic resume/close `policy_escalation`.
+   */
+  unavailable?: { commands: OperatorUnavailableCommand[]; headSha: string };
 }): { humanActionId: string | null } {
   const round = getOperatorRoundForIssue(input.issue.id);
   if (round?.outcome === "needs_human") return { humanActionId: null };
   const current = getIssue(input.issue.id)!;
   const reason = redactSensitive(input.reason);
   const question = redactSensitive(input.question);
+  const unavailable = input.unavailable
+    ? {
+        headSha: redactSensitive(input.unavailable.headSha),
+        commands: input.unavailable.commands.map((c) => ({
+          command: redactSensitive(c.command),
+          summary: redactSensitive(c.summary),
+        })),
+      }
+    : undefined;
   if (current.status !== "needs_human") {
     transitionIssue(input.issue.id, "needs_human", { currentOwner: "human", currentIntent: reason });
+  }
+  // NOT-314: a verified/waive resolution parks for merge through the existing
+  // finalize, which requires a recorded approval for the exact head — record
+  // the operator round's approval now so the resolution can merge (a `repair`
+  // resolution queues a fresh developer round and never reaches the merge).
+  if (unavailable) {
+    recordMergeApproval({
+      issueId: input.issue.id,
+      workflowInstanceId: input.workflowInstanceId,
+      headSha: unavailable.headSha,
+      source: "operator",
+      stage: "final_review",
+      round: current.currentRound,
+    });
   }
   const action = createHumanAction({
     issueId: input.issue.id,
     workflowInstanceId: input.workflowInstanceId,
-    actionType: "policy_escalation",
+    actionType: unavailable ? "operator_verification" : "policy_escalation",
     reason,
     question,
     evidence: {
@@ -611,9 +707,31 @@ export function holdOperatorRoundTx(input: {
         reason,
         stage: input.stage,
         ...(input.exception ? { exception: input.exception } : {}),
+        ...(unavailable ? { unavailable } : {}),
       },
+      // NOT-1081 + NOT-314: the resolve path reads the gated criteria off this
+      // evidence and records the result against exactly them (each unavailable
+      // command as its own item, head-pinned) — a result for these commands
+      // never releases frozen `[operator]` criteria it does not list.
+      ...(unavailable
+        ? {
+            operatorVerification: {
+              criteria: unavailable.commands.map((c) => ({
+                text: c.command,
+                commands: [c.summary ? `${c.command} (${c.summary})` : c.command],
+              })),
+              headSha: unavailable.headSha,
+              unavailable: unavailable.commands,
+            },
+          }
+        : {}),
     },
-    responseOptions: input.exception ? [...EXCEPTION_RESPONSE_OPTIONS] : [...HOLD_RESPONSE_OPTIONS],
+    responseOptions: unavailable
+      ? [...OPERATOR_VERIFICATION_RESPONSE_OPTIONS]
+      : input.exception
+        ? [...EXCEPTION_RESPONSE_OPTIONS]
+        : [...HOLD_RESPONSE_OPTIONS],
+    ...(unavailable ? { requestId: operatorVerificationRequestId(unavailable.headSha) } : {}),
   });
   if (round) updateOperatorRound(input.issue.id, { outcome: "needs_human", holdReason: reason });
   const emit = (type: "operator_round.held" | "human_action.requested", payload: unknown) =>
@@ -631,23 +749,57 @@ export function holdOperatorRoundTx(input: {
     reason,
     stage: input.stage,
     ...(input.exception ? { question, exceptionKind: input.exception.kind } : {}),
+    ...(unavailable ? { unavailable, headSha: unavailable.headSha } : {}),
     actionId: action.id,
   });
-  emit("human_action.requested", { actionType: "policy_escalation", actionId: action.id, operatorRound: true });
+  emit("human_action.requested", {
+    actionType: unavailable ? "operator_verification" : "policy_escalation",
+    actionId: action.id,
+    operatorRound: true,
+    ...(unavailable ? { headSha: unavailable.headSha } : {}),
+  });
   return { humanActionId: action.id };
 }
 
 /** Parses an action's operator-round evidence (null for every other action). */
 export function parseOperatorHoldEvidence(
   evidenceJson: string | null
-): { reason: string; stage: string; exception?: OperatorException } | null {
+): {
+  reason: string;
+  stage: string;
+  exception?: OperatorException;
+  unavailable?: { commands: OperatorUnavailableCommand[]; headSha: string };
+} | null {
   if (!evidenceJson) return null;
   try {
     const e = (JSON.parse(evidenceJson) as Record<string, unknown>)[OPERATOR_ROUND_EVIDENCE_KEY] as
-      | { reason?: unknown; stage?: unknown; exception?: OperatorException }
+      | {
+          reason?: unknown;
+          stage?: unknown;
+          exception?: OperatorException;
+          unavailable?: { commands?: unknown; headSha?: unknown };
+        }
       | undefined;
     if (!e || typeof e.reason !== "string") return null;
-    return { reason: e.reason, stage: String(e.stage ?? ""), ...(e.exception ? { exception: e.exception } : {}) };
+    const unavailable =
+      e.unavailable && Array.isArray(e.unavailable.commands) && typeof e.unavailable.headSha === "string"
+        ? {
+            commands: e.unavailable.commands.filter(
+              (c): c is OperatorUnavailableCommand =>
+                !!c &&
+                typeof c === "object" &&
+                typeof (c as { command?: unknown }).command === "string" &&
+                typeof (c as { summary?: unknown }).summary === "string"
+            ),
+            headSha: e.unavailable.headSha,
+          }
+        : undefined;
+    return {
+      reason: e.reason,
+      stage: String(e.stage ?? ""),
+      ...(e.exception ? { exception: e.exception } : {}),
+      ...(unavailable ? { unavailable } : {}),
+    };
   } catch {
     return null;
   }
@@ -716,7 +868,13 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
     // Filing re-evaluates the stored report against the pinned head itself.
     pinnedHeadSha: round.validatedHeadSha,
   });
-  if (decision.kind !== "proceed") {
+  // NOT-1081: an unavailable-commands hold is an otherwise-proceeding report, so
+  // its follow-ups are still filed exactly once before the operator-verification
+  // hold opens — verifying or waiving the commands merges the head without
+  // silently dropping the filed follow-ups. Every other non-proceed holds now.
+  const unavailableHold =
+    decision.kind === "hold" && decision.unavailable ? decision.unavailable : undefined;
+  if (decision.kind !== "proceed" && !unavailableHold) {
     // A stored report that no longer evaluates cleanly (should not happen) still holds safely.
     // Filing never spawns a re-ask session, so a reask decision here holds on its reason.
     const reason = decision.reason;
@@ -733,10 +891,19 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
       return { ...snapshot(issueId), humanActionId: held.humanActionId };
     })();
   }
+  const followUpsToFile: Array<OperatorFindingResult & { finding: OperatorCarriedFinding | null }> =
+    decision.kind === "proceed"
+      ? decision.followUps
+      : (round.report?.findings ?? [])
+          .filter((f) => f.disposition === "follow_up")
+          .map((f) => ({
+            ...f,
+            finding: round.findings.find((carried) => carried.fingerprint === f.fingerprint) ?? null,
+          }));
 
   const intake = operatorIntake();
   let failure: string | null = null;
-  for (const f of decision.followUps) {
+  for (const f of followUpsToFile) {
     if (getOperatorFollowUp(issueId, f.fingerprint)) continue; // persisted earlier — reuse
     // evaluateOperatorHandoff holds a follow_up finding with no proposal, so a
     // proceed decision always carries one. Guard anyway: never synthesize a
@@ -786,6 +953,23 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         reason,
         question: `${reason} Resume development, or close the issue?`,
         stage: "filing",
+      });
+      return { ...snapshot(issueId), humanActionId: held.humanActionId };
+    })();
+  }
+
+  // NOT-1081: follow-ups are filed — now hold for operator verification of the
+  // sandbox-unavailable commands instead of parking for merge.
+  if (unavailableHold && decision.kind === "hold") {
+    const holdDecision = decision;
+    return getDb().transaction(() => {
+      const held = holdOperatorRoundTx({
+        issue: parent,
+        workflowInstanceId: instance.id,
+        reason: holdDecision.reason,
+        question: holdDecision.question,
+        unavailable: unavailableHold,
+        stage: "handoff",
       });
       return { ...snapshot(issueId), humanActionId: held.humanActionId };
     })();
