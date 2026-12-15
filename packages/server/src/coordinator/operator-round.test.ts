@@ -725,6 +725,48 @@ test("NOT-1024: unrelated fences never win and the last report fence beats an ea
   assert.equal(kept.report?.finalSha, HEAD);
 });
 
+test("NOT-1024 repair: a later malformed json fence supersedes an earlier valid operator-round fence and spends the one re-ask", () => {
+  const brokenJson = `{"findings":[],"validation":{"commands":[],"passed":true},"finalSha":"${HEAD}",}`;
+  const wrapped =
+    transcript(fixedReport(FIXED_OMITTED)) + `${TICK3}json\n${brokenJson}\n${TICK3}\n`;
+  const extracted = extractOperatorReport(wrapped);
+  assert.equal(extracted.report, null, "the later malformed attempt wins over the stale earlier valid report");
+  assert.equal(extracted.error, "the operator-round report is not valid JSON");
+
+  const first = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+  assert.equal(first.kind, "reask");
+  if (first.kind === "reask") assert.equal(first.error, extracted.error);
+
+  const second = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 1 });
+  assert.equal(second.kind, "hold");
+  if (second.kind === "hold") {
+    assert.match(second.reason, /the operator-round report is not valid JSON/);
+    assert.match(second.reason, /re-ask for a corrected operator-round report was already tried once/);
+  }
+
+  // Reverse order still holds: a valid fence after a broken one proceeds.
+  const reversed =
+    `${TICK3}json\n${brokenJson}\n${TICK3}\n` + transcript(fixedReport(FIXED_OMITTED));
+  const revExtracted = extractOperatorReport(reversed);
+  assert.equal(revExtracted.report !== null, true, revExtracted.error);
+  assert.equal(revExtracted.report?.finalSha, HEAD);
+  assert.equal(evaluate(revExtracted.report).kind, "proceed");
+
+  // Same supersession for a broken report in a four-backtick pr-description
+  // fence, while a Markdown pr-description after a valid report is ignored.
+  const brokenPrDesc =
+    transcript(fixedReport(FIXED_OMITTED)) + `${FENCE}pr-description\n${brokenJson}\n${FENCE}\n`;
+  const brokenPrExtracted = extractOperatorReport(brokenPrDesc);
+  assert.equal(brokenPrExtracted.report, null);
+  assert.equal(brokenPrExtracted.error, "the operator-round report is not valid JSON");
+
+  const markdownPrDesc =
+    transcript(fixedReport(FIXED_OMITTED)) + `${FENCE}pr-description\n## Summary\nFixed it.\n${FENCE}\n`;
+  const markdownPrExtracted = extractOperatorReport(markdownPrDesc);
+  assert.equal(markdownPrExtracted.report !== null, true, markdownPrExtracted.error);
+  assert.equal(markdownPrExtracted.report?.finalSha, HEAD);
+});
+
 test("NOT-1024: prose around a bare top-level object extracts the canonical report (NOT-991 normalization included); nested-only reports do not count", () => {
   const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
   assert.equal(canonical.report !== null, true, canonical.error);

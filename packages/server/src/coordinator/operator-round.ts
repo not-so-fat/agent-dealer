@@ -101,12 +101,13 @@ function formatOperatorReportIssue(issue: z.ZodIssue): string {
 // the report in prose, Markdown summaries and extra fences often enough that
 // the strict four-backtick ````operator-round block alone lost finished PRs
 // (NOT-1016/NOT-1017 held for a human over a valid report in the wrong fence).
-// Selection, in order: the last fenced report — an ````operator-round fence
-// (canonical), or any other fence whose content is a report-shaped JSON
-// object (a ````pr-description fence carrying the report JSON counts; one
-// carrying Markdown does not); failing that, a fence that looks like a broken
-// report attempt; failing that, the last top-level JSON object in the unfenced
-// text. Earlier candidates, unrelated fences and nested objects never win.
+// Selection: the last report candidate fence in document order — an
+// ````operator-round fence (canonical), any other fence whose content is a
+// report-shaped JSON object (a ````pr-description fence carrying the report
+// JSON counts; one carrying Markdown does not), or a fence that looks like a
+// broken report attempt — regardless of whether it parses; failing that, the
+// last top-level JSON object in the unfenced text. Earlier candidates,
+// unrelated fences and nested objects never win.
 // Diagnostics stay payload-free (field paths and error class only).
 
 const REPORT_OBJECT_KEYS = ["findings", "validation", "finalSha", "exception"] as const;
@@ -240,16 +241,21 @@ function lastReportLikeObject(text: string): ReportObjectText | null {
  * Strong: an ````operator-round fence (canonical, content judged as-is), or a
  * fence whose content parses to a report-shaped object — including a
  * ````pr-description fence the operator filled with the report JSON instead of
- * prose. Weak: an unlabeled/```json fence whose content does not parse but
- * still reads as a broken report attempt. Everything else (bash/text fences,
- * Markdown PR descriptions, unrelated JSON) is not a report fence.
+ * prose. Weak: a fence whose content does not parse but still reads as a
+ * broken report attempt (unlabeled/```json, or report JSON in a
+ * ````pr-description fence). Strong and weak are both candidates; document
+ * order picks the winner. Everything else (bash/text fences, Markdown PR
+ * descriptions, unrelated JSON) is not a report fence.
  */
 function classifyOperatorFence(fence: OperatorFence): "strong" | "weak" | null {
   const info = fence.info.split(/\s+/)[0]?.toLowerCase() ?? "";
   if (info === "operator-round") return "strong";
   if (info === "pr-description") {
     const parsed = tryParseJson(fence.content);
-    return parsed.ok && isReportLikeObject(parsed.value) ? "strong" : null;
+    if (parsed.ok) return isReportLikeObject(parsed.value) ? "strong" : null;
+    // A pr-description fence filled with broken report JSON is a report
+    // attempt; Markdown prose (anything not starting a JSON object) is not.
+    return fence.content.trim().startsWith("{") && hasReportKeyText(fence.content) ? "weak" : null;
   }
   if (info === "" || info === "json") {
     const parsed = tryParseJson(fence.content);
@@ -285,15 +291,15 @@ export function extractOperatorReport(transcript: string): { report: OperatorRou
 
   const lines = transcript.split(/\r?\n/);
   const { fences, inFence } = scanOperatorFences(lines);
-  let strong: OperatorFence | null = null;
-  let weak: OperatorFence | null = null;
+  // Document order decides, regardless of parse success: the last report
+  // candidate (strong or weak) is the operator's final attempt. A later
+  // malformed fence must supersede an earlier valid one so the failure
+  // spends the one re-ask instead of proceeding on the stale report.
+  let lastCandidate: OperatorFence | null = null;
   for (const fence of fences) {
-    const kind = classifyOperatorFence(fence);
-    if (kind === "strong") strong = fence;
-    else if (kind === "weak") weak = fence;
+    if (classifyOperatorFence(fence) !== null) lastCandidate = fence;
   }
-  if (strong) return fromFenceContent(strong.content);
-  if (weak) return fromFenceContent(weak.content);
+  if (lastCandidate) return fromFenceContent(lastCandidate.content);
 
   const prose = lines.filter((_, index) => !inFence[index]).join("\n");
   const bare = lastReportLikeObject(prose);
