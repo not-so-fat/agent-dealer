@@ -6,7 +6,7 @@
 // running" for the two most common ways this app is actually launched. This spawns that
 // real entrypoint (not a fake), the same way `npm run dev` does, and drives
 // migrate-to-issues.ts's isServiceRunning() against it end to end.
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -220,6 +220,8 @@ async function stopServer(child: ChildProcess, home: string): Promise<StopResult
 }
 
 async function waitForHealth(port: number, timeoutMs: number): Promise<boolean> {
+  // Tighter than waitUntil's generic 150ms step: server boot latency is the
+  // wait here, so poll health at 50ms instead of rounding up to the step.
   return waitUntil(async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`);
@@ -227,8 +229,56 @@ async function waitForHealth(port: number, timeoutMs: number): Promise<boolean> 
     } catch {
       return false;
     }
-  }, timeoutMs);
+  }, timeoutMs, 50);
 }
+
+/**
+ * NOT-1117: one shared server A for the two multi-server liveness cases (the
+ * port race and the different-port refusal). Booting via tsx dominates those
+ * cases' cost, and both only need *an* A that is healthy and owns the marker
+ * in a shared home — so A is booted once (lazily; re-booted only if a case
+ * stopped it) instead of once per case. Each case still spawns its own B and
+ * runs every assertion against the real marker, health endpoint, and process
+ * group. The file-level after() stops A and asserts the recorded pid,
+ * preserving the port-race case's former finally-teardown assertion; the
+ * shared home is tracked on liveCleanup and removed there even after a
+ * failure, and the SIGINT path still reaps it via reapAllLiveCleanup.
+ */
+let sharedHome: string | undefined;
+let sharedPort: number | undefined;
+let sharedChild: ChildProcess | undefined;
+let sharedActualPid: number | undefined;
+
+async function ensureSharedServer(): Promise<{ home: string; port: number; child: ChildProcess; actualPid: number }> {
+  if (sharedChild && !hasExited(sharedChild)) {
+    return { home: sharedHome!, port: sharedPort!, child: sharedChild, actualPid: sharedActualPid! };
+  }
+  if (!sharedHome) {
+    sharedHome = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-direct-start-shared-"));
+    liveCleanup.trackHome(sharedHome);
+  }
+  if (sharedPort === undefined) sharedPort = await getEphemeralPort();
+  sharedChild = spawnServer(sharedHome, sharedPort);
+  const healthy = await waitForHealth(sharedPort, 20000);
+  assert.ok(healthy, "the shared server should become healthy within 20s");
+  const marker = JSON.parse(fs.readFileSync(path.join(sharedHome, "server.pid"), "utf8")) as { pid?: unknown };
+  assert.ok(typeof marker.pid === "number" && Number.isFinite(marker.pid), "the shared server should record its pid in server.pid");
+  sharedActualPid = marker.pid as number;
+  return { home: sharedHome, port: sharedPort, child: sharedChild, actualPid: sharedActualPid };
+}
+
+after(async () => {
+  if (sharedChild && sharedHome) {
+    const { recordedPid } = await stopServer(sharedChild, sharedHome);
+    if (recordedPid !== undefined && sharedActualPid !== undefined) {
+      assert.equal(recordedPid, sharedActualPid, "teardown must have signalled server A's own recorded pid, not the launcher's");
+    }
+  }
+  if (sharedHome) {
+    liveCleanup.untrackHome(sharedHome);
+    fs.rmSync(sharedHome, { recursive: true, force: true });
+  }
+});
 
 test(
   "a directly-launched server (npm run dev's exact entrypoint) is detected as running, and stops being detected once it exits",
@@ -262,18 +312,16 @@ test(
 test(
   "a second server losing the port race does not corrupt or delete the first server's liveness marker",
   { timeout: 45000 },
-  async (t) => {
+  async () => {
     // Reproduces the reviewer's exact second-round finding: two real index.ts launches
     // sharing one AGENT_DEALER_HOME and port. Before the ownership-aware fix, B's write
     // clobbered A's marker with B's own (dead-after-exit) pid, and B's unconditional exit
     // cleanup then deleted it — leaving a healthy A with no liveness marker at all.
-    const home = makeHome(t, "dealer-direct-start-race-");
+    // Server A is the shared fixture (ensureSharedServer): booted once per file
+    // when the multi-server cases run, instead of once per case.
+    const { home, port, child: serverA, actualPid: serverAActualPid } = await ensureSharedServer();
     const dbPath = path.join(home, "dealer.db");
-    const port = await getEphemeralPort();
-
-    const serverA = spawnServer(home, port);
     let serverB: ReturnType<typeof spawnServer> | undefined;
-    let serverAActualPid: number | undefined;
 
     try {
       const aHealthy = await waitForHealth(port, 20000);
@@ -282,11 +330,9 @@ test(
       // The marker's own recorded pid is the real process.pid inside index.ts, which is
       // *not* necessarily serverA.pid: the tsx bin wrapper spawn() returns forks a child
       // to actually run the TypeScript, so serverA.pid is the launcher, not the server.
-      // Compare against this recorded value, not serverA.pid, for that reason — and, just
-      // as importantly, signal that value too (stopServer()), not serverA.pid.
-      const stateBeforeB = JSON.parse(fs.readFileSync(path.join(home, "server.pid"), "utf8"));
-      serverAActualPid = stateBeforeB.pid;
-      assert.ok(Number.isFinite(serverAActualPid));
+      // Compare against this recorded value (ensureSharedServer read it from the
+      // marker after boot), not serverA.pid, for that reason — and, just as
+      // importantly, signal that value too (stopServer()), not serverA.pid.
 
       // Same home, same port — B can only ever lose the app.listen() race.
       serverB = spawnServer(home, port);
@@ -308,13 +354,10 @@ test(
       assert.equal(stateAfterB.pid, serverAActualPid, "the marker must still name server A, not server B");
     } finally {
       if (serverB) await stopServer(serverB, home);
-      // A is healthy and unsignalled at this point, so this teardown is the *only* thing
-      // between it and outliving the test run: it must reach the real server, not the
-      // launcher (see stopServer()).
-      const { recordedPid } = await stopServer(serverA, home);
-      if (serverAActualPid !== undefined) {
-        assert.equal(recordedPid, serverAActualPid, "teardown must have signalled server A's own recorded pid, not the launcher's");
-      }
+      // Shared server A is deliberately left running for the next multi-server
+      // case; the file-level after() stops it and asserts the recorded pid
+      // (the assertion this teardown used to make here), so A cannot outlive
+      // the test run even when this case fails.
     }
   }
 );
@@ -322,18 +365,16 @@ test(
 test(
   "a second server on a different port is refused at startup rather than running unmonitored",
   { timeout: 45000 },
-  async (t) => {
+  async () => {
     // Reproduces the reviewer's exact third-round finding: with a *different* port, B is
     // no longer stopped by app.listen()'s EADDRINUSE. Before treating a failed claim as
     // fatal, B ran to completion fully healthy but untracked (A owns server.pid), so once
     // A stopped — correctly removing its own marker — B kept running with no liveness
     // marker at all, and isServiceRunning() returned false despite B being very much alive.
-    const home = makeHome(t, "dealer-direct-start-diffport-");
+    // Server A is the shared fixture (ensureSharedServer), as in the port-race case.
+    const { home, port: portA, child: serverA } = await ensureSharedServer();
     const dbPath = path.join(home, "dealer.db");
-    const portA = await getEphemeralPort();
     const portB = await getEphemeralPort();
-
-    const serverA = spawnServer(home, portA);
     let serverB: ReturnType<typeof spawnServer> | undefined;
 
     try {
