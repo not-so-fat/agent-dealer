@@ -139,8 +139,35 @@ try {
   if (exitCode === 0) {
     await startProductionPortSentinel();
 
+    // NOT-1085: same concurrency policy as run-test-suite.mjs — pin file
+    // concurrency (AGENT_DEALER_TEST_CONCURRENCY overrides). No
+    // --test-force-exit: it drops tests mid-file (see run-test-suite.mjs).
+    const rawConcurrency = process.env.AGENT_DEALER_TEST_CONCURRENCY?.trim();
+    const parsedConcurrency = rawConcurrency ? Number(rawConcurrency) : NaN;
+    const concurrency = `--test-concurrency=${
+      Number.isInteger(parsedConcurrency) && parsedConcurrency > 0
+        ? parsedConcurrency
+        : os.availableParallelism()
+    }`;
+
+    // NOT-1085: same per-file timing reporter as run-test-suite.mjs, so the
+    // web workspace profile is in the CI log too. Opt out locally with
+    // AGENT_DEALER_TEST_NO_FILE_TIMING=1.
+    const reporterArgs = process.env.AGENT_DEALER_TEST_NO_FILE_TIMING
+      ? []
+      : [
+          "--test-reporter",
+          join(repoRoot, "test", "per-file-timing-reporter.mjs"),
+          "--test-reporter-destination",
+          "stdout",
+          "--test-reporter",
+          "spec",
+          "--test-reporter-destination",
+          "stdout",
+        ];
+
     const result = await runNodeTestChild(
-      ["--import", preload, "--import", "tsx", "--test", ...files],
+      ["--import", preload, "--import", "tsx", "--test", concurrency, ...reporterArgs, ...files],
       { cwd, env: process.env, signal: controller.signal },
     );
 

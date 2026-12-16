@@ -10,6 +10,7 @@ import {
   startProductionPortSentinel,
   stopProductionPortSentinel,
 } from "./test/production-port-sentinel.mjs";
+import { supportsNativeTransformTypes } from "./test/native-ts-support.mjs";
 import { runNodeTestChild } from "./test/run-node-test-child.mjs";
 import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
 import {
@@ -67,12 +68,68 @@ let exitCode = 0;
 try {
   await startProductionPortSentinel();
 
+  // NOT-1085: pin file concurrency explicitly (default: availableParallelism;
+  // AGENT_DEALER_TEST_CONCURRENCY overrides for local tuning). Deliberately
+  // NOT --test-force-exit: measured on routing.test.ts it exits files
+  // mid-suite at random points (67 -> 40-55 tests), silently dropping tests.
+  // The post-test process hang it was meant to cure is fixed at the source:
+  // uncleared deadline timers in outbound-delivery.ts/reflect-authority.ts
+  // kept processes alive for their full timeout after tests had finished.
+  const rawConcurrency = process.env.AGENT_DEALER_TEST_CONCURRENCY?.trim();
+  const parsedConcurrency = rawConcurrency ? Number(rawConcurrency) : NaN;
+  const concurrency = `--test-concurrency=${
+    Number.isInteger(parsedConcurrency) && parsedConcurrency > 0
+      ? parsedConcurrency
+      : os.availableParallelism()
+  }`;
+
+  // NOT-1085: alongside the default spec reporter, print per-file durations
+  // (slowest first) from node's per-file summary events, so the CI Unit
+  // tests log is itself the after-profile. Opt out locally with
+  // AGENT_DEALER_TEST_NO_FILE_TIMING=1.
+  const reporterArgs = process.env.AGENT_DEALER_TEST_NO_FILE_TIMING
+    ? []
+    : [
+        "--test-reporter",
+        path.join(repoRoot, "scripts", "test", "per-file-timing-reporter.mjs"),
+        "--test-reporter-destination",
+        "stdout",
+        "--test-reporter",
+        "spec",
+        "--test-reporter-destination",
+        "stdout",
+      ];
+
+  // NOT-1085: load TypeScript with Node's native transform-types plus the
+  // .js→.ts resolve hook (scripts/test/ts-native-*.mjs) instead of tsx.
+  // Measured locally on packages/shared small files: 1.93s → 1.35s for an
+  // 8-file bunch at concurrency 4 (tsx loader startup per file child is
+  // pure overhead here; this suite has no .tsx/JSX imports — the web
+  // workspace runner keeps tsx for its .tsx tests). Transform-types (not
+  // strip-only) covers parameter properties/enums in server sources.
+  // The flag exists only on Node 22.6+; this repo supports Node >=20
+  // (package `engines`), where it is a fatal "bad option". Auto-detect by
+  // probing the running node (scripts/test/native-ts-support.mjs) and fall
+  // back to tsx when unsupported — no manual opt-out needed on Node 20/21.
+  // AGENT_DEALER_TEST_NO_NATIVE_TS=1 forces the tsx fallback on any Node.
+  const useNativeTs =
+    !process.env.AGENT_DEALER_TEST_NO_NATIVE_TS && supportsNativeTransformTypes();
+  const tsLoaderArgs = !useNativeTs
+    ? ["--import", "tsx"]
+    : [
+        "--experimental-transform-types",
+        "--disable-warning=ExperimentalWarning",
+        "--import",
+        path.join(repoRoot, "scripts", "test", "ts-native-register.mjs"),
+      ];
+
   const nodeArgs = [
     "--import",
     preload,
-    "--import",
-    "tsx",
+    ...tsLoaderArgs,
     "--test",
+    concurrency,
+    ...reporterArgs,
     ...(suiteOnlyOverride() ?? process.argv.slice(2)),
   ];
 
