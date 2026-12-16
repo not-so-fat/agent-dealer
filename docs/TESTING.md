@@ -73,16 +73,24 @@ PR body, not discovered by the next dozen PRs.
 
 ## Where heavy checks live
 
-- **`verify` (every non-docs PR + every main push)**: unit/integration
-  suite plus the boot gate (server starts, `/health` answers). This is
-  the only gate that runs everywhere, so it stays on a short budget.
+- **`verify` (every non-docs PR + every main push)**: version
+  consistency (`npm run release:check`, cheap JSON-only), unit/
+  integration suite, plus the boot gate (server starts, `/health`
+  answers). This is the only gate that runs everywhere, so it stays
+  on a short budget.
 - **Visual (UI-touching PRs and main pushes touching its paths only)**:
   Playwright screenshots against head and base. The `paths` filter in
   `.github/workflows/visual.yml` is load-bearing — do not broaden it.
   A PR that touches none of `apps/web/**`, `packages/shared/**`,
   `ui-screenshots.json`, `scripts/ci-visual/**`, or the workflow itself
   must not pay for a browser.
-- **Release checks** (`npm run release:check`, install smoke): only on
+- **Release checks, split by cost**: the cheap version-consistency
+  half of `npm run release:check` (manifest/internal-pin/lockfile
+  version agreement only — `scripts/release.mjs check` reads JSON, no
+  build, no network) runs in `verify` (`.github/workflows/ci.yml`
+  "Version consistency" step) and again on the release path
+  (`.github/workflows/release.yml`). The heavy half — `build:release`,
+  install smoke, publish guard, staging/publishing — lives only on
   the release path, never in `verify`.
 
 ## Fixture reuse rules

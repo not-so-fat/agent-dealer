@@ -23,8 +23,10 @@ reuse, and the per-ticket test budget. The load-bearing rules:
   processes alive 30–60s after passing (NOT-1085). Never use
   `--test-force-exit`: it drops tests mid-file at random.
 - Heavy checks live where they belong: unit/integration + boot gate in
-  `verify`, Visual only on UI paths (its `paths` filter is
-  load-bearing — do not broaden), release checks on the release path.
+  `verify` (which also runs the cheap `release:check` version-consistency
+  step), Visual only on UI paths (its `paths` filter is load-bearing —
+  do not broaden), heavy release checks (`build:release`, install
+  smoke, publish) only on the release path.
 
 ## Isolation
 
