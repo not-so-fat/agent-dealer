@@ -108,7 +108,24 @@ jobs:
         # without it still build first).
         env:
           AGENT_DEALER_SKIP_SHARED_BUILD: "1"
-        run: npm run test:unit
+        # NOT-1085: enforce the Unit step budget (docs/TESTING.md: ≤90s,
+        # baseline median 183.5s on 2026-12-15). The runners print per-file
+        # durations and the spec reporter prints tests/pass/fail counts, so
+        # this log is the timing/count evidence; a green-but-over-budget
+        # run fails here instead of passing silently. Test-failure exit
+        # codes pass through unchanged (baseline-failure step below keys
+        # off steps.unit.outcome).
+        run: |
+          start=$(date +%s)
+          status=0
+          npm run test:unit || status=$?
+          elapsed=$(( $(date +%s) - start ))
+          echo "Unit tests step duration: ${elapsed}s (budget 90s)"
+          if [ "$status" -eq 0 ] && [ "$elapsed" -gt 90 ]; then
+            echo "::error::Unit tests exceeded the 90s budget (${elapsed}s). See docs/TESTING.md."
+            exit 1
+          fi
+          exit "$status"
 
       # NOT-274: verify "pre-existing failure" claims against the merge-base.
       # Gated on the Unit tests outcome: skipped (zero cost/noise) on green.
