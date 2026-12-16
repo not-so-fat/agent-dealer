@@ -1108,6 +1108,136 @@ test("workflowRunsOnReadyForReview reads the on: block only", () => {
   assert.equal(workflowRunsOnReadyForReview("jobs: {}\n"), false);
 });
 
+// NOT-1059: a column-one comment inside the `on:` block is still inside the
+// block — YAML comments carry no indentation. Ending the scan at the comment
+// hid the pull_request trigger below it and dropped the workflow entirely.
+test("NOT-1059: column-one comments inside the on: block do not hide pull_request", () => {
+  const commented =
+    "name: CI\non:\n  push:\n    branches: [main]\n# Run full verification when ready\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs: {}\n";
+  assert.equal(workflowRunsOnReadyForReview(commented), true);
+  assert.equal(workflowPullRequestPathFiltered(commented), false);
+  // Indented comment-only lines inside the block are skipped the same way.
+  const indentedComment =
+    "on:\n  push:\n    branches: [main]\n  # run on ready too\n  pull_request:\n    types: [ready_for_review]\njobs: {}\n";
+  assert.equal(workflowRunsOnReadyForReview(indentedComment), true);
+  // A comment mentioning ready_for_review does not count as the trigger (and
+  // must not end the scan early either).
+  const commentOnlyMention =
+    "on:\n# ready_for_review happens below\n  pull_request:\n    branches: [main]\njobs: {}\n";
+  assert.equal(workflowRunsOnReadyForReview(commentOnlyMention), false);
+  // A commented-out paths filter under pull_request is not a filter.
+  const commentedPaths =
+    "on:\n  pull_request:\n    types: [ready_for_review]\n# paths: [docs/**]\njobs: {}\n";
+  assert.equal(workflowPullRequestPathFiltered(commentedPaths), false);
+  assert.equal(workflowRunsOnReadyForReview(commentedPaths), true);
+  // Repair: a recognizable ready trigger must not bypass malformed-YAML
+  // detection. Returning "ready" on sight of ready_for_review let an
+  // unparseable remainder (here an unterminated flow sequence under jobs)
+  // join the required list, where a green run could authorize merging.
+  // Every malformation below scans as unknown, hence false here.
+  const malformedAfterReady =
+    "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Broken\n        run: [unterminated, flow\n";
+  assert.equal(workflowRunsOnReadyForReview(malformedAfterReady), false);
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify: {runs-on: ubuntu-latest\n"
+    ),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]]\njobs: {}\n"),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n\tverify: {}\n"),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    run: \"echo hi\n"),
+    false
+  );
+  // A bare word where a mapping key belongs is not a workflow shape the
+  // gate can trust either — fail closed, never ready.
+  assert.equal(
+    workflowRunsOnReadyForReview("on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify\n"),
+    false
+  );
+  // A flow sequence legitimately spanning lines is still parseable.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [opened,\n      ready_for_review]\njobs: {}\n"
+    ),
+    true
+  );
+  // Repair 3: balanced brackets and well-shaped lines are not enough —
+  // flow-collection grammar and block indentation are real YAML validity.
+  // `[ready_for_review,, opened]` (empty flow entry) and a `steps:` key
+  // outdented to a column between its parent job's levels both passed the
+  // shape validator, joined the required list, and let a green run on the
+  // approved head authorize the merge. The whole document now also goes
+  // through the real `yaml` parser; every malformation scans unknown.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review,, opened]\njobs: {}\n"
+    ),
+    false
+  );
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [, ready_for_review]\njobs: {}\n"
+    ),
+    false
+  );
+  // A trailing comma is valid flow grammar and stays ready.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review, ]\njobs: {}\n"
+    ),
+    true
+  );
+  // `steps:` at column 3 dedents to no ancestor level (0 / 2 / 4).
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n   steps:\n      - name: x\n        run: y\n"
+    ),
+    false
+  );
+  // A sequence-item key outdented between the dash column and the item's
+  // mapping column is likewise unparseable, never ready.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    steps:\n      - name: x\n       run: y\n"
+    ),
+    false
+  );
+});
+
+// Repair (round 4): valid shell scalars must not scan as unparseable. The
+// handwritten balance lexer only recognized a quote after a small delimiter
+// set, so `run: FLAG="[" ./script` pushed `[` from inside the quotes and
+// never popped it — every such workflow scanned unknown and Dealer held
+// every finalize with ci_unavailable. Validation is the real YAML parser
+// plus parsed shape now; shell contents are never lexed.
+test("NOT-1059: shell scalars with unmatched brackets inside quotes stay parseable", () => {
+  const withStep = (run: string) =>
+    "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    steps:\n      - run: " + run + "\n";
+  // The reviewer's case: the quote follows `=`, the bracket unmatched inside it.
+  assert.equal(workflowRunsOnReadyForReview(withStep('FLAG="[" ./script')), true);
+  assert.equal(workflowRunsOnReadyForReview(withStep("FLAG='{' ./script")), true);
+  assert.equal(workflowRunsOnReadyForReview(withStep('./script --flag="["')), true);
+  // An unmatched bracket in a plain (unquoted) block scalar is literal YAML.
+  assert.equal(workflowRunsOnReadyForReview(withStep("echo [")), true);
+  // An apostrophe mid-scalar is literal, not a quote opener.
+  assert.equal(workflowRunsOnReadyForReview(withStep("echo don't panic")), true);
+  // Block-scalar script bodies are content, not structure.
+  assert.equal(
+    workflowRunsOnReadyForReview(
+      "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  verify:\n    steps:\n      - run: |\n          FLAG=\"[\"\n          echo \"}\"\n"
+    ),
+    true
+  );
+});
+
 test("workflowName and workflowPullRequestPathFiltered read the trigger shape", () => {
   assert.equal(workflowName("# c\nname: \"My CI\" # x\non: push\n"), "My CI");
   assert.equal(workflowName("on: push\njobs:\n  a:\n    name: job\n"), null);
@@ -1136,7 +1266,12 @@ test("this repo's own ci.yml and visual.yml are draft-gated", () => {
   }
 });
 
-function baseCiFixture(t: import("node:test").TestContext, narrow = false) {
+function baseCiFixture(
+  t: import("node:test").TestContext,
+  narrow = false,
+  // NOT-1059: rewrite the copied ci.yml before commit B (base tip) is made.
+  mutateCi?: (content: string) => string
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-base-ci-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");
@@ -1151,6 +1286,10 @@ function baseCiFixture(t: import("node:test").TestContext, narrow = false) {
   fs.mkdirSync(path.join(source, ".github/workflows"), { recursive: true });
   fs.copyFileSync(new URL("../../../../.github/workflows/ci.yml", import.meta.url),
     path.join(source, ".github/workflows/ci.yml"));
+  if (mutateCi) {
+    const ciPath = path.join(source, ".github/workflows/ci.yml");
+    fs.writeFileSync(ciPath, mutateCi(fs.readFileSync(ciPath, "utf8")));
+  }
   git(source, "add", ".");
   git(source, "commit", "-m", "B");
   const b = git(source, "rev-parse", "HEAD");
@@ -1231,6 +1370,139 @@ esac
     merges: calls.filter(line => line.startsWith("pr merge ")).length,
   }, { reads: 1, status: "needs_human", merges: 0 });
   assert.match(getIssue(issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+// NOT-1059: run finalize (production gate + merge adapter, fake `gh` only)
+// against a base whose single workflow is ci.yml rewritten by `mutateCi`.
+// B (the base tip) is contained in H; the stub offers one completed
+// pull_request CI run for H with the given conclusion (failing by default).
+// The PR view reports the approved target (main) so NOT-1060's live-target
+// identity check passes and the gate reaches workflow discovery.
+async function finalizeAgainstBaseCi(
+  t: import("node:test").TestContext,
+  mutateCi?: (content: string) => string,
+  conclusion = "failure"
+) {
+  const { root, cwd, head } = baseCiFixture(t, false, mutateCi);
+  fs.writeFileSync(path.join(root, "gh"), `#!/bin/sh
+echo "$*" >> "$(dirname "$0")/calls"
+case "$1 $2" in
+  "pr view") echo '{"isDraft":false,"headRefOid":"${head}","state":"OPEN","baseRefName":"main"}' ;;
+  "run list") echo '[{"databaseId":2,"status":"completed","conclusion":"${conclusion}","event":"pull_request","workflowName":"CI"}]' ;;
+  "pr merge") exit 0 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const oldPath = process.env.PATH!;
+  process.env.PATH = root + path.delimiter + oldPath;
+  t.after(() => { process.env.PATH = oldPath; });
+  setMergePrForTests(null);
+  const issueId = await approveIssue(cwd, head);
+  const callsPath = path.join(root, "calls");
+  const calls = fs.existsSync(callsPath) ? fs.readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean) : [];
+  return {
+    issueId,
+    reads: calls.filter((line) => line.startsWith(`run list --commit ${head} `)).length,
+    merges: calls.filter((line) => line.startsWith("pr merge ")).length,
+  };
+}
+
+function assertFinalizeHeld(issueId: string, actual: { reads: number; merges: number }, expectedReads: number, kind: string) {
+  assert.equal(actual.reads, expectedReads);
+  assert.equal(actual.merges, 0, "a held head is never merged");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, kind);
+}
+
+test("NOT-1059: unchanged single required workflow reads failing CI through finalize and holds", async (t) => {
+  const actual = await finalizeAgainstBaseCi(t);
+  assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1059: column-one comment before pull_request keeps required CI visible through finalize", async (t) => {
+  const actual = await finalizeAgainstBaseCi(t, (content) => {
+    const commented = content.replace(
+      "\n  pull_request:",
+      "\n# Run full verification when ready\n  pull_request:"
+    );
+    assert.notEqual(commented, content, "fixture must insert the comment before pull_request");
+    return commented;
+  });
+  assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+// Repair (round 4): the reviewer's shell scalar in the single required
+// workflow. Before the fix this scanned unknown, so finalize held with
+// ci_unavailable and never read the failing CI. Now the workflow stays
+// visible: one failing-CI read, needs_human, zero merges — exactly like
+// the unchanged-workflow control above.
+test("NOT-1059: quoted shell brackets keep required CI visible through finalize", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - run: FLAG=\"[\" ./script\n"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 1, "ci_failed");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /CI failed/);
+});
+
+test("NOT-1059: malformed workflow holds at needs_human through finalize without reading or merging", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non\n  pull_request:\n    types: [opened, ready_for_review\njobs:\n  verify:\n    runs-on: ubuntu-latest\n"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
+});
+
+// Repair regression: the malformation sits under `jobs:`, after a fully
+// recognizable ready trigger. The old scan returned "ready" on sight of
+// ready_for_review, so this workflow joined the required list and the
+// stub's green run for H authorized the merge. Unparseable must stay
+// unknown: hold at needs_human, no run read, no merge — even with green CI.
+test("NOT-1059: malformed workflow with ready trigger holds through finalize even with green CI", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Broken\n        run: [unterminated, flow\n",
+    "success"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
+});
+
+// Repair 3 regression: the malformation is in the trigger itself — an
+// empty flow entry in `types`. Brackets balance, so the shape validator
+// alone saw a ready workflow; the stub's green run for H then authorized
+// the merge. Unparseable must stay unknown: hold at needs_human with
+// ci_unavailable, no run read, no merge — even with green CI.
+test("NOT-1059: ready trigger with malformed flow types holds through finalize even with green CI", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize,, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n",
+    "success"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
+});
+
+// Repair 3 regression, indentation form: `steps:` outdented between its
+// parent job's levels (column 3 against 0 / 2 / 4) is rejected by a real
+// YAML parser but passed the shape validator. Same required hold even
+// though the ready trigger is intact and the stub's run for H is green.
+test("NOT-1059: outdented steps under a ready trigger holds through finalize even with green CI", async (t) => {
+  const actual = await finalizeAgainstBaseCi(
+    t,
+    () =>
+      "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n   steps:\n      - name: Verify\n        run: echo hi\n",
+    "success"
+  );
+  assertFinalizeHeld(actual.issueId, actual, 0, "ci_unavailable");
+  assert.match(getIssue(actual.issueId)!.currentIntent ?? "", /Cannot read the main workflows/);
 });
 
 test("NOT-1050: a local main cannot authorize finalize without an origin", async (t) => {

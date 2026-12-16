@@ -86,6 +86,7 @@
 // now-non-draft PR as already verified.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { parseAllDocuments } from "yaml";
 import { fetchRemoteBase } from "../adapters/git-worktree.js";
 import { appendWorkflowEvent, listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 
@@ -232,21 +233,93 @@ function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** NOT-1059: YAML comment-only lines carry no indentation and never end a block. */
+function isCommentOnlyLine(line: string): boolean {
+  return line.trimStart().startsWith("#");
+}
+
 /**
- * Does any workflow in `content` list `ready_for_review` among its
- * `pull_request` activity types? Text scan of the `on:` block, same style as
- * `workflowHasPullRequestTrigger`; leans toward true (waiting) on ambiguity.
+ * NOT-1059: whole-document validation runs the real YAML parser — syntax,
+ * duplicate keys, unresolved aliases (via `toJS`), exactly one document.
+ * Shell scalar contents are never lexed: a valid step such as
+ * `run: FLAG="[" ./script` carries unmatched brackets inside quotes and
+ * is judged by its parsed structure, not character balance. The shape
+ * check below rejects documents YAML allows but the text scan cannot
+ * cover (a bare scalar where the `jobs:` mapping belongs). Anything the
+ * parser rejects scans as "unknown" (fail closed), never ready.
  */
-export function workflowRunsOnReadyForReview(content: string): boolean {
+function parseWorkflow(content: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    const docs = parseAllDocuments(content);
+    if (docs.length !== 1) return { ok: false };
+    const doc = docs[0];
+    if (!doc || doc.errors.length > 0) return { ok: false };
+    return { ok: true, value: doc.toJS() };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function isMappingValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasInvalidWorkflowShape(value: unknown): boolean {
+  if (!isMappingValue(value)) return true;
+  const jobs = value.jobs;
+  if (jobs === undefined) return false;
+  if (!isMappingValue(jobs)) return true;
+  return Object.values(jobs).some((job) => !isMappingValue(job));
+}
+
+type ReadyTriggerScan = "ready" | "not-ready" | "unknown";
+
+/**
+ * Scan the `on:` block for `ready_for_review`. Text scan, same style as
+ * `workflowHasPullRequestTrigger` elsewhere; leans toward ready (waiting) on
+ * ambiguity inside the block.
+ *
+ * NOT-1059: blank and comment-only lines are skipped before any indentation
+ * check. A column-one comment between `push:` and `pull_request:` previously
+ * ended the scan, dropped the workflow from discovery, and let finalize
+ * merge without ever reading its CI. A block that cannot be scanned
+ * confidently — no `on:` key, tab indentation, or a document marker inside
+ * the block — is "unknown" so discovery fails closed instead of dropping
+ * the workflow.
+ *
+ * NOT-1059 (repair): the whole document is validated first (see
+ * `parseWorkflow` above). Returning "ready" on sight of
+ * `ready_for_review` without checking the remainder let an unparseable
+ * workflow join the required list, where a green run could authorize the
+ * merge. Unparseable documents are always "unknown"; the early returns
+ * below are safe only because validation already passed.
+ */
+function scanReadyTrigger(content: string): ReadyTriggerScan {
+  const parsed = parseWorkflow(content);
+  if (!parsed.ok || hasInvalidWorkflowShape(parsed.value)) return "unknown";
   const lines = content.split("\n");
   const onIdx = lines.findIndex((l) => /^\s*["']?on["']?\s*:/.test(l));
-  if (onIdx < 0) return false;
-  for (let i = onIdx; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (i > onIdx && /^\S/.test(line)) break;
-    if (/\bready_for_review\b/.test(line.replace(/#.*$/, ""))) return true;
+  if (onIdx < 0) return "unknown";
+  // Flow-style triggers can carry the type on the `on:` line itself.
+  if (/\bready_for_review\b/.test(lines[onIdx]!.replace(/#.*$/, ""))) return "ready";
+  for (let i = onIdx + 1; i < lines.length; i++) {
+    const raw = lines[i]!;
+    if (!raw.trim() || isCommentOnlyLine(raw)) continue;
+    if (/^(---|\.\.\.)(\s|$)/.test(raw)) return "unknown";
+    if (/^[ \t]*\t/.test(raw)) return "unknown";
+    if (/^\S/.test(raw)) break;
+    if (/\bready_for_review\b/.test(raw.replace(/#.*$/, ""))) return "ready";
   }
-  return false;
+  return "not-ready";
+}
+
+/**
+ * Does any workflow in `content` list `ready_for_review` among its
+ * `pull_request` activity types? Unparseable blocks read as false here;
+ * `baseRefReadyWorkflows` uses the tri-state scan and fails closed on them.
+ */
+export function workflowRunsOnReadyForReview(content: string): boolean {
+  return scanReadyTrigger(content) === "ready";
 }
 
 /** Top-level `name:` of a workflow file (what Actions reports as `workflowName`), else null. */
@@ -267,7 +340,11 @@ export function workflowPullRequestPathFiltered(content: string): boolean {
   if (onIdx < 0) return false;
   let prIndent = -1;
   for (let i = onIdx + 1; i < lines.length; i++) {
-    const line = lines[i]!.replace(/#.*$/, "");
+    const raw = lines[i]!;
+    // NOT-1059: comment-only lines never end the block or reset the
+    // pull_request indent, whatever column they start at.
+    if (isCommentOnlyLine(raw)) continue;
+    const line = raw.replace(/#.*$/, "");
     if (!line.trim()) continue;
     if (/^\S/.test(line)) break;
     const indent = line.length - line.trimStart().length;
@@ -306,7 +383,12 @@ async function baseRefReadyWorkflows(cwd: string, baseSha: string): Promise<Read
     } catch {
       return null;
     }
-    if (!workflowRunsOnReadyForReview(content)) continue;
+    // NOT-1059: an unparseable workflow (no scannable `on:` block) makes the
+    // whole discovery unknown — fail closed rather than dropping the file
+    // and possibly proceeding with an empty workflow list.
+    const scan = scanReadyTrigger(content);
+    if (scan === "unknown") return null;
+    if (scan === "not-ready") continue;
     out.push({ name: workflowName(content) ?? file, pathFiltered: workflowPullRequestPathFiltered(content) });
   }
   return out;
