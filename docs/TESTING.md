@@ -56,22 +56,30 @@ runs without it still build first.
 - **Ready end-to-end ≤ 4 minutes**: from a PR becoming ready to all
   required checks reporting. This is the budget the merge path waits on,
   so suite growth is visible there immediately.
-- **Unit tests step target ≤ 90s** in the `verify` job (server +
+- **Unit tests step target ≤ 150s** in the `verify` job (server +
   ci-visual + web), enforced by the step itself: it prints the elapsed
-  seconds and fails a green run that exceeds 90s. Baseline when this
-  budget was set (2026-12-15): median 183.5s across the last 12 green
-  PR runs; after NOT-1085's timer-leak fixes the local full-suite wall
-  fell 262.5s → 153.7s, and after its native-loader change 183.4s →
-  93.9s on the same local harness (identical test inventory; see the
-  NOT-1085 PR body for the per-file profile).
-- **Whole `verify` job ≤ 150s** (install + version check + build + unit
+  seconds and fails a green run that exceeds 150s. Baseline when the
+  budget work started (2026-12-15): median 183.5s across the last 12
+  green PR runs. NOT-1085 (timer-leak fixes, native TS loader, one more
+  concurrent file) brought it to 144s on CI (run 49759399903), and the
+  budget was set to that measured reality plus a few seconds of
+  headroom; the original 90s target did not hold on the 4-vCPU runner,
+  which is now CPU-bound (summed per-file wall ÷ 4 ≈ step wall).
+  Further cuts are separate work (shared fixtures in the heaviest
+  files); lower this budget when they land.
+- **Whole `verify` job ≤ 190s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
-  `Verify job duration: <seconds>s (budget 150s)` measured from its
+  `Verify job duration: <seconds>s (budget 190s)` measured from its
   first step and fails a green run over budget. Baseline median was
-  233s. There is no separate Type check step in CI: every workspace
-  build already runs `tsc` over the same program (and fails on type
+  233s; after NOT-1085 the job is about 177s (32s before the Unit step
+  + 144s Unit + ~1s boot gate), so 190s is the Unit budget plus that
+  fixed overhead and a little slack. There is no separate Type check
+  step in CI: every workspace build already runs `tsc` over the same program (and fails on type
   errors), so a second typecheck pass was pure re-checking (~12s on CI;
   `npm run typecheck` remains the local entry point).
+- A budget- or count-only failure of the Unit step does **not** run
+  "Verify baseline failures" (that step re-runs failing tests against
+  the merge-base, which is meaningless when every test passed).
 
 A change that pushes a budget over target needs its cost named in the
 PR body, not discovered by the next dozen PRs.
