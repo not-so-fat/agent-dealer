@@ -34,6 +34,7 @@ const { getWorkItem, listWorkItemsForIssue, claimWorkItem, bindWorkItemSession }
   "../repository/work-items.js"
 );
 const { startWorkflow } = await import("./commands.js");
+const { enqueueIssue, getQueuedEntryForIssue } = await import("../repository/queue-entries.js");
 const { recoverCoordinator } = await import("./recovery.js");
 const {
   COORDINATOR_PROCESS_OWNER,
@@ -580,8 +581,12 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   const otherHostChild = spawnLiveChild();
   recordSessionProcess(unknown.sessionId, otherHostChild.pid, OTHER_HOST, otherHostChild.startTime);
 
-  // queued: created, never started.
-  const queued = newIssue();
+  // not_queued: created, never enqueued, never started — a draft the admitter never sees.
+  const notQueued = newIssue();
+
+  // queued: created and enqueued, not yet admitted.
+  const enqueued = newIssue();
+  enqueueIssue(enqueued);
 
   // reviewing: a reviewer queued at the current head of an open PR.
   const reviewing = issueAt("reviewing", 101);
@@ -627,7 +632,9 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   assert.equal(getWorkItem(unknown.itemId)!.status, "dead");
   assert.equal(await exitedWithin(otherHostChild, 200), "still-running", "do not signal an unknown process");
 
-  assert.equal(verdictFor(first, queued), "queued");
+  assert.equal(verdictFor(first, notQueued), "not_queued");
+  assert.equal(getQueuedEntryForIssue(notQueued), null, "recovery stays read-only: no queue row created");
+  assert.equal(verdictFor(first, enqueued), "queued");
   assert.equal(verdictFor(first, reviewing), "pending_next_step");
   assert.equal(getWorkItem(reviewerItem.id)!.status, "pending", "the required review on this head stands");
   assert.equal(verdictFor(first, ciWait), "pending_next_step");

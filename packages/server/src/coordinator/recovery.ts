@@ -36,6 +36,7 @@ import {
   transitionIssue,
 } from "../repository/issues.js";
 import { listHumanActionsForIssue } from "../repository/human-actions.js";
+import { getQueuedEntryForIssue } from "../repository/queue-entries.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
@@ -740,8 +741,10 @@ export type ReconcileVerdict =
   | "human_wait"
   /** final_review parked for the auto-merge finalizer (recoverStrandedAutoMerges owns it). */
   | "auto_merge_wait"
-  /** Admission queue wait: a `ready` issue with no workflow started. */
+  /** Admission queue wait: a `ready` issue with no workflow and a live queue row. */
   | "queued"
+  /** A `ready` issue with no workflow and no queue row — filed, never admitted. */
+  | "not_queued"
   /** Escalated to needs_human by this pass, with a concrete reason. */
   | "escalated"
   /** The issue's PR merged while Dealer was down — completed as done. */
@@ -919,9 +922,17 @@ async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
   const instance = getActiveWorkflowInstance(snapshot.id);
   const base = { issueId: snapshot.id, status: snapshot.status };
   if (!instance) {
-    // A `ready` issue waits in the admission queue; anything else without an instance has
-    // no workflow to resume and is not this pass's to invent.
-    return snapshot.status === "ready" ? { ...base, verdict: "queued" } : null;
+    // `ready` only means filed: `enqueue:false` creates a draft the admitter never
+    // sees. Report `queued` only with a live queue row; anything else without an
+    // instance has no workflow to resume and is not this pass's to invent.
+    if (snapshot.status !== "ready") return null;
+    return getQueuedEntryForIssue(snapshot.id)
+      ? { ...base, verdict: "queued" }
+      : {
+          ...base,
+          verdict: "not_queued",
+          detail: "ready but not in the admission queue; POST /api/queue to admit",
+        };
   }
 
   // 1. A leased item belongs to lease recovery. Classify the worker; never touch GitHub
