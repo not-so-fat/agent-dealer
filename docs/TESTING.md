@@ -84,14 +84,17 @@ PR body, not discovered by the next dozen PRs.
   A PR that touches none of `apps/web/**`, `packages/shared/**`,
   `ui-screenshots.json`, `scripts/ci-visual/**`, or the workflow itself
   must not pay for a browser.
-- **Release checks, split by cost**: the cheap version-consistency
-  half of `npm run release:check` (manifest/internal-pin/lockfile
-  version agreement only — `scripts/release.mjs check` reads JSON, no
-  build, no network) runs in `verify` (`.github/workflows/ci.yml`
-  "Version consistency" step) and again on the release path
-  (`.github/workflows/release.yml`). The heavy half — `build:release`,
-  install smoke, publish guard, staging/publishing — lives only on
-  the release path, never in `verify`.
+- **Release checks, split by cost**: `npm run release:check` itself
+  (`node scripts/release.mjs check` — `versionProblems()` only:
+  manifest/internal-pin/lockfile version agreement, reads JSON, no
+  build, no network, no `build:release`) runs in `verify`
+  (`.github/workflows/ci.yml` "Version consistency" step) and again
+  in the `release.yml` publish job. Despite the name it is not
+  release-path-only. The heavy release work is separate commands
+  that `check` never runs — `npm run build:release`, install smoke,
+  the pre-publish guard, staging and publishing — and those live
+  only on the release path (`release.yml`, `release:prepare`),
+  never in `verify`.
 
 ## Fixture reuse rules
 
