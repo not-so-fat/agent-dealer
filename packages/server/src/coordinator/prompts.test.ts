@@ -1190,6 +1190,11 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     "apps/admin/src/routes.ts",
     "electron/main.ts",
     "main.ts",
+    // Operator round: hyphen-delimited front-end tokens inside a longer
+    // segment count even when the file stem is neutral (`store.ts`).
+    "packages/web-client/src/store.ts",
+    "packages/frontend/src/store.ts",
+    "apps/web-client/src/store.ts",
   ]) {
     assert.equal(isVisualReviewChangedPath(path), true, path);
   }
@@ -1214,6 +1219,12 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     "src/routes/home.test.ts",
     "lib/users.ts",
     "packages/shared/src/types.ts",
+    // Operator round: a bare `apps` segment is not a front-end signal — a
+    // conventionally back-end app tree with neutral stems stays exempt,
+    // and a generic entry stem alone does not rescue it either.
+    "apps/payments/src/processor.ts",
+    "apps/billing/src/handler.ts",
+    "apps/payments/src/index.ts",
   ]) {
     assert.equal(isVisualReviewChangedPath(path), false, path);
   }

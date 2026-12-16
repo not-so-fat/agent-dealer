@@ -917,11 +917,16 @@ export function operatorAttestationsSection(
  * A path triggers visual review when it is a template, a stylesheet, or
  * front-end JS/TSX — JSX/TSX anywhere (they render UI), templates and styles
  * anywhere, and plain script extensions at a front-end location: a known
- * front-end directory segment (`web`, `app`, `apps`, `dashboard`, `routes`,
- * `assets/js`, `renderer`, …), a `.client.`/`.browser.`/`.web.` filename
- * marker, a conventional entry file under `src/` or at the repo root, so
- * common front-end trees (`apps/dashboard/src/main.ts`, `app/routes/…`,
- * `src/routes/…`) are covered. Clearly backend locations veto first — a
+ * front-end directory segment (`web`, `dashboard`, `routes`, `assets/js`,
+ * `renderer`, …) or a hyphen-delimited front-end token inside a longer
+ * segment (`web-client` in `packages/web-client/src/store.ts`), a
+ * `.client.`/`.browser.`/`.web.` filename marker, a conventional entry file
+ * under `src/` or at the repo root, so common front-end trees
+ * (`apps/dashboard/src/main.ts`, `app/routes/…`, `src/routes/…`) are covered.
+ * A bare `app`/`apps` segment is NOT such a signal — `apps/payments/…` is a
+ * conventional back-end application tree — so under `apps/<name>/…` a
+ * front-end segment, token, or route/page/layout stem downstream must carry
+ * the classification. Clearly backend locations veto first — a
  * `server`/`backend` segment, a top-level `api`/`scripts`/`tools`/`cli`/
  * `services`/`worker` directory, a `.server.`/`.node.` marker or a `server`
  * entry stem, and plain-script test files — so a backend-only `.ts` change
@@ -943,8 +948,12 @@ const FRONT_END_PATH_SEGMENTS = new Set([
   "js", "javascript", "renderer", "assets", "browser",
   // NOT-1087 repair round 3: conventional app trees that hold plain
   // front-end scripts (`apps/dashboard/src/main.ts`, `app/routes/index.ts`,
-  // `src/routes/home.ts`) — the earlier list missed every one of them.
-  "app", "apps", "dashboard", "routes", "route", "router", "routing",
+  // `src/routes/home.ts`) — the earlier list missed every one of them. The
+  // bare `app`/`apps` segments deliberately stay OUT of this set (operator
+  // round): `apps/payments/src/processor.ts` is a back-end application, so
+  // an `apps/<name>` tree needs a downstream front-end signal (below)
+  // instead of the generic segment rescuing every app.
+  "dashboard", "routes", "route", "router", "routing",
   "screens", "screen", "layouts", "layout", "hooks", "hook",
   "spa", "site", "webapp", "web-app", "electron",
 ]);
@@ -962,6 +971,25 @@ const BACK_END_TOP_LEVEL_SEGMENTS = new Set([
 const BACK_END_APP_SEGMENTS = new Set(["server", "backend", "back-end", "api", "apis", "worker", "workers", "cli"]);
 /** Conventional front-end entry stems. */
 const ENTRY_STEMS = new Set(["main", "index", "app", "client", "frontend", "web", "home", "root"]);
+/** Hyphen/underscore-delimited front-end tokens inside a longer segment or
+ * stem (`web-client`). Exact token match only, so `webhooks` never reads as
+ * `web`. */
+const FRONT_END_TOKENS = new Set([
+  "web", "frontend", "client", "ui", "browser", "renderer", "spa", "webapp", "electron",
+]);
+/** Front-end file stems (route/page/layout definitions) — a stronger signal
+ * than a generic entry stem (`index`/`main`) under a neutral tree. */
+const FRONT_END_STEMS = new Set([
+  "routes", "route", "router", "routing", "page", "pages", "layout", "layouts",
+  "screen", "screens", "component", "components", "view", "views",
+  "template", "templates", "hook", "hooks",
+]);
+
+function hasFrontEndToken(value: string): boolean {
+  const normalized = value.replace(/_/g, "-");
+  if (FRONT_END_PATH_SEGMENTS.has(normalized)) return true;
+  return normalized.split("-").some((part) => FRONT_END_TOKENS.has(part));
+}
 
 export function isVisualReviewChangedPath(file: string): boolean {
   const normalized = file.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
@@ -988,11 +1016,20 @@ export function isVisualReviewChangedPath(file: string): boolean {
     if (segments.some((s) => s === "server" || s === "backend" || s === "back-end")) return false;
     if (segments[0] && BACK_END_TOP_LEVEL_SEGMENTS.has(segments[0])) return false;
     if (segments[0] === "apps" && segments[1] && BACK_END_APP_SEGMENTS.has(segments[1])) return false;
-    if (segments.some((s) => FRONT_END_PATH_SEGMENTS.has(s))) return true;
+    if (segments.some((s) => hasFrontEndToken(s))) return true;
+    const inAppsTree = segments[0] === "apps" && segments.length > 1;
+    const inAppTree = segments[0] === "app";
+    const inSourceTree = segments.includes("src") || inAppTree || inAppsTree;
+    if (inSourceTree && hasFrontEndToken(stem)) return true;
+    // Front-end stems count in app/src trees (`apps/admin/src/routes.ts`,
+    // `src/routes.ts`); a generic entry stem alone does not rescue a neutral
+    // `apps/<name>` tree (`apps/payments/src/index.ts`) — the app name says
+    // nothing about front-end vs back-end, so downstream evidence must.
+    if (inSourceTree && FRONT_END_STEMS.has(stem)) return true;
     // Conventional entries: a root-level entry file, or an entry stem
     // anywhere under a `src/` tree (`src/main.ts`, `src/App.ts`).
     if (segments.length === 1 && ENTRY_STEMS.has(stem)) return true;
-    if (segments.includes("src") && ENTRY_STEMS.has(stem)) return true;
+    if (segments.includes("src") && ENTRY_STEMS.has(stem) && !inAppsTree && !inAppTree) return true;
     return false;
   }
   return false;
