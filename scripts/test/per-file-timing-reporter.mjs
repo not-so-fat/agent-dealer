@@ -2,12 +2,12 @@
 //
 // Node emits, per test file, a file-level `test:complete` event whose
 // duration_ms is the child process wall time (spawn → exit, including
-// loader/startup cost and any post-test hang from leaked handles) and a
-// `test:summary` event whose duration_ms covers only the tests
+// loader/startup cost and any post-test hang from leaked handles) and, on newer
+// Node versions, a `test:summary` event whose duration_ms covers only the tests
 // themselves. Measured on agent-health.test.ts: 1808ms wall vs 722ms of
 // tests — the difference is per-file setup, which is what this profile
 // exists to expose. So the reported duration is the complete-event one,
-// with test/pass/fail counts taken from the summary; the summary
+// with counts from the summary or individual results on Node 20. Summary
 // duration is the fallback for a file with no complete event. This
 // reporter collects both and, at the end of the run, prints them
 // slowest-first to its destination. Both test runners wire it alongside
@@ -26,6 +26,7 @@ function displayName(file) {
 
 export default async function* perFileTimingReporter(source) {
   const files = new Map();
+  const results = new Map();
   const record = (file, entry) => {
     if (!file) return;
     // Summary events carry an absolute data.file while file-level complete
@@ -39,16 +40,28 @@ export default async function* perFileTimingReporter(source) {
   for await (const event of source) {
     const data = event?.data;
     if (!data) continue;
-    if (event.type === "test:summary" && data.file) {
+    if (event.type === "test:pass" || event.type === "test:fail") {
+      // Node 20 emits suite results too. Skips and TODOs count as tests
+      // but contribute to neither passed nor failed in node:test totals.
+      if (!data.file || data.details?.type === "suite") continue;
+      const key = path.resolve(data.file);
+      const counts = results.get(key) ?? { tests: 0, pass: 0, fail: 0 };
+      counts.tests++;
+      if (!data.skip && !data.todo) {
+        if (event.type === "test:pass") counts.pass++;
+        else counts.fail++;
+      }
+      results.set(key, counts);
+    } else if (event.type === "test:summary" && data.file) {
       const prev = files.get(path.resolve(data.file));
       record(data.file, {
         // Provisional: replaced by the file-level complete duration below
         // when that event arrives (it carries loader + exit wall time).
         durationMs: prev?.fromComplete ? prev.durationMs : (data.duration_ms ?? 0),
         testMs: data.duration_ms ?? 0,
-        tests: data.counts?.tests ?? 0,
-        pass: data.counts?.passed ?? 0,
-        fail: data.counts?.failed ?? 0,
+        tests: data.counts?.tests,
+        pass: data.counts?.passed,
+        fail: data.counts?.failed,
         fromComplete: prev?.fromComplete ?? false,
       });
     } else if (
@@ -62,6 +75,15 @@ export default async function* perFileTimingReporter(source) {
         fromComplete: true,
       });
     }
+  }
+
+  // Prefer file summaries regardless of event order. Only attach results
+  // to timed files so imported helpers don't create extra profile rows.
+  for (const [file, entry] of files) {
+    const counts = results.get(file);
+    entry.tests ??= counts?.tests ?? 0;
+    entry.pass ??= counts?.pass ?? 0;
+    entry.fail ??= counts?.fail ?? 0;
   }
 
   const sorted = [...files.entries()].sort((a, b) => b[1].durationMs - a[1].durationMs);
