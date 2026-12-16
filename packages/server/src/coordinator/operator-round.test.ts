@@ -3,8 +3,11 @@
 // null) must evaluate exactly as the omitted-field report — proceed, no follow-ups
 // filed — while missing/null/malformed follow_up proposals, missing validation and a
 // mismatched SHA still hold, with diagnostics naming the field and no payload echo.
-import { test } from "node:test";
+import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   evaluateOperatorHandoff,
   extractOperatorReport,
@@ -1024,6 +1027,125 @@ test("secret-looking 40+ char tokens are still redacted", () => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// NOT-1081: before-fix reproductions (`expected_fail`) and sandbox-unavailable
+// commands must not false-hold the round as `local validation failed`.
+
+test("NOT-1081: an expected_fail reproduction paired with a passing run of the same command at the final head proceeds", () => {
+  const cmd = "python -m pytest tests/test_qm_prune.py -k InstructionPrune";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: cmd, result: "expected_fail", summary: "failed before the fix, as reproduced" },
+            { command: cmd, result: "pass", summary: "passes after the fix" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "proceed");
+  if (decision.kind === "proceed") assert.deepEqual(decision.followUps, []);
+});
+
+test("NOT-1081: an expected_fail with no passing pair holds, naming the command", () => {
+  const cmd = "python /tmp/probe_boundary.py";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [{ command: cmd, result: "expected_fail", summary: "reproduced before the fix" }],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.match(decision.reason, /expected-fail reproduction\(s\) have no passing run/);
+    assert.ok(decision.reason.includes(cmd), "hold names the unpaired command");
+    assert.equal(decision.unavailable, undefined);
+    assert.match(decision.question, /Resume development, or close the issue\?/);
+  }
+});
+
+test("NOT-1081: an unavailable command holds for operator_verification naming the command and the head SHA", () => {
+  const cmd = "npm run probe:postgres -- --pg-url disposable-instance";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: "npm test -- operator", result: "pass", summary: "ok" },
+            { command: cmd, result: "unavailable", summary: "no Postgres or psycopg in the sandbox" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.deepEqual(decision.unavailable, {
+      commands: [{ command: cmd, summary: "no Postgres or psycopg in the sandbox" }],
+      headSha: HEAD,
+    });
+    assert.ok(decision.question.includes(cmd), "question names the unavailable command");
+    assert.ok(decision.question.includes(HEAD), "question names the head SHA");
+    assert.match(decision.question, /paste the output/i);
+    assert.match(decision.question, /waive/i);
+    assert.doesNotMatch(decision.question, /Resume development, or close the issue\?/);
+  }
+});
+
+test("NOT-1081: a real fail still holds as local validation failed, even alongside a paired expected_fail", () => {
+  const cmd = "python -m pytest tests/test_qm_prune.py";
+  const decision = evaluate({
+    findings: FIXED_OMITTED,
+    validation: {
+      commands: [
+        { command: cmd, result: "expected_fail", summary: "before fix" },
+        { command: cmd, result: "pass", summary: "after fix" },
+        { command: "npm test", result: "fail", summary: "1 failing" },
+      ],
+      passed: false,
+    },
+    finalSha: HEAD,
+    exception: null,
+  });
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.match(decision.reason, /^Operator round held: local validation failed \(npm test\)\.$/);
+    assert.equal(decision.unavailable, undefined);
+  }
+});
+
+test("NOT-1081: an unavailable command without a summary fails the contract at validation.commands[].summary", () => {
+  for (const command of [
+    { command: "npm run probe:postgres", result: "unavailable" },
+    { command: "npm run probe:postgres", result: "unavailable", summary: "   " },
+  ]) {
+    const extracted = extractOperatorReport(
+      transcript(fixedReport(FIXED_OMITTED, { validation: { commands: [command], passed: true } }))
+    );
+    assert.equal(extracted.report, null);
+    assert.match(
+      extracted.error ?? "",
+      /validation\.commands\[0\]\.summary: unavailable commands require a summary/
+    );
+    // A contract failure is the repairable shape error — it spends the one re-ask.
+    assert.equal(evaluate(null, { reportError: extracted.error }).kind, "reask");
+  }
+});
+
 // NOT-1080: the NOT-1068 shape — the validation object is left unclosed, so
 // finalSha and exception nest inside it and the fence no longer parses. The
 // nested validation object parses on its own and is report-like, but it is
@@ -1113,5 +1235,196 @@ test("NOT-1080 repair: an unmatched prose quote before a valid top-level report 
     assert.equal(extracted.report !== null, true, `${label}: ${extracted.error}`);
     assert.deepEqual(extracted.report, canonical.report, label);
     assert.equal(evaluate(extracted.report).kind, "proceed", `${label}: a recovered valid report needs no re-ask`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1081 lifecycle: finalizeOperatorRound must actually open the stored
+// operator_verification action (type, response options, head-pinned evidence),
+// and verified/waive must land where an otherwise successful operator round
+// lands — auto-merge park when autoMerge is on, human final review when off.
+// DB-backed (same harness shape as operator-verification.integration.test.ts).
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1081-"));
+const { migrate, getDb } = await import("../db/index.js");
+const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
+const { createIssue, getIssue, transitionIssue } = await import("../repository/issues.js");
+const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
+const { listArtifactsForIssueByKind } = await import("../repository/artifacts-for-issue.js");
+const { listWorkflowEventsForIssue, getActiveWorkflowInstance } = await import(
+  "../repository/workflow-events.js"
+);
+const { createOperatorRound, updateOperatorRound, getOperatorRoundForIssue } = await import(
+  "../repository/operator-rounds.js"
+);
+const { startWorkflow, resolveHumanActionAndAdvance } = await import("./commands.js");
+const { finalizeOperatorRound } = await import("./operator-round.js");
+const { AUTO_MERGE_INTENT } = await import("./auto-merge.js");
+const { stubManagedCloneForTests } = await import("../adapters/managed-repo.js");
+
+before(() => {
+  migrate();
+  stubManagedCloneForTests("acme/app");
+});
+beforeEach(() => {
+  getDb().exec(`
+    DELETE FROM operator_follow_ups;
+    DELETE FROM operator_rounds;
+    DELETE FROM work_items;
+    DELETE FROM human_actions;
+    DELETE FROM workflow_events;
+    DELETE FROM findings;
+    DELETE FROM review_publications;
+    DELETE FROM worker_sessions;
+    DELETE FROM artifacts;
+    DELETE FROM usage_events;
+    DELETE FROM workflow_instances;
+    DELETE FROM issues;
+  `);
+});
+
+const UNAVAILABLE_CMD = "npm run probe:postgres -- --pg-url disposable-instance";
+
+/** Files an otherwise-proceeding report with one unavailable command through finalize. */
+async function holdUnavailable(autoMerge: boolean) {
+  const cmd = UNAVAILABLE_CMD;
+  const issueId = createIssue({
+    title: "Unavailable command hold",
+    description: "d",
+    acceptanceCriteria: "- [ ] Probe passes",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+    autoMerge,
+  }).id;
+  const started = startWorkflow(issueId);
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const instance = getActiveWorkflowInstance(issueId);
+  assert.ok(instance, "expected an active workflow instance");
+  transitionIssue(issueId, getIssue(issueId)!.status, { headSha: HEAD });
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: "npm test -- operator", result: "pass", summary: "ok" },
+            { command: cmd, result: "unavailable", summary: "no Postgres or psycopg in the sandbox" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  createOperatorRound({
+    issueId,
+    workflowInstanceId: instance.id,
+    trigger: "changes_requested",
+    findings: CARRIED,
+    startHeadSha: START,
+  });
+  updateOperatorRound(issueId, {
+    outcome: "filing",
+    validatedHeadSha: HEAD,
+    report: extracted.report,
+  });
+  const result = await finalizeOperatorRound(issueId);
+  return { issueId, cmd, result };
+}
+
+function openAction(issueId: string, actionType: string) {
+  const action = listHumanActionsForIssue(issueId).find(
+    (a) => a.actionType === actionType && a.status === "open"
+  );
+  assert.ok(action, `expected an open ${actionType} action`);
+  return action!;
+}
+
+test("NOT-1081 lifecycle: finalize opens a stored operator_verification action naming the command and head", async () => {
+  const { issueId, cmd, result } = await holdUnavailable(true);
+  assert.equal(result.issueStatus, "needs_human");
+  assert.ok(result.humanActionId, "finalize returns the hold action id");
+  const action = openAction(issueId, "operator_verification");
+  assert.equal(action.id, result.humanActionId);
+  assert.deepEqual(
+    (JSON.parse(action.responseOptionsJson ?? "[]") as Array<{ choice: string }>).map((o) => o.choice),
+    ["verified", "waive", "repair"]
+  );
+  assert.ok(action.question.includes(cmd), "question names the unavailable command");
+  assert.ok(action.question.includes(HEAD), "question names the head SHA");
+  const evidence = JSON.parse(action.evidenceJson!) as {
+    operatorRound: { unavailable: { commands: unknown[]; headSha: string } };
+    operatorVerification: {
+      headSha: string;
+      criteria: Array<{ text: string; commands: string[] }>;
+      unavailable: unknown[];
+    };
+  };
+  assert.equal(evidence.operatorVerification.headSha, HEAD);
+  assert.equal(evidence.operatorVerification.criteria[0]!.text, cmd);
+  assert.deepEqual(evidence.operatorVerification.unavailable, [
+    { command: cmd, summary: "no Postgres or psycopg in the sandbox" },
+  ]);
+  assert.equal(evidence.operatorRound.unavailable.headSha, HEAD);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(getOperatorRoundForIssue(issueId)!.outcome, "needs_human");
+});
+
+test("NOT-1081 lifecycle: verified lands on human final review when autoMerge is off, merge park when on", async () => {
+  for (const autoMerge of [false, true]) {
+    const { issueId } = await holdUnavailable(autoMerge);
+    const action = openAction(issueId, "operator_verification");
+    const resolved = resolveHumanActionAndAdvance(action.id, "operator@example.com", "verified", {
+      note: "ran the probe against a disposable instance: ok",
+    });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved));
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.status, "final_review", `autoMerge=${autoMerge}`);
+    const stored = listArtifactsForIssueByKind(issueId, "operator_verification");
+    assert.equal(stored.length, 1, `verified result recorded (autoMerge=${autoMerge})`);
+    if (!autoMerge) {
+      assert.equal(resolved.ok && resolved.pendingMerge, undefined, "no merge park when autoMerge is off");
+      assert.equal(issue.currentOwner, "human");
+      assert.notEqual(issue.currentIntent, AUTO_MERGE_INTENT);
+      assert.match(issue.currentIntent ?? "", /Awaiting final human review/);
+      openAction(issueId, "final_review");
+      assert.equal(getOperatorRoundForIssue(issueId)!.outcome, "final_review");
+    } else {
+      assert.equal(resolved.ok && resolved.pendingMerge, true, "verified still parks for merge when autoMerge is on");
+      assert.equal(issue.currentOwner, "system");
+      assert.equal(issue.currentIntent, AUTO_MERGE_INTENT);
+      assert.equal(
+        listHumanActionsForIssue(issueId).some((a) => a.actionType === "final_review" && a.status === "open"),
+        false,
+        "no human final-review action when autoMerge is on"
+      );
+    }
+  }
+});
+
+test("NOT-1081 lifecycle: waive lands on human final review when autoMerge is off, merge park when on", async () => {
+  for (const autoMerge of [false, true]) {
+    const { issueId } = await holdUnavailable(autoMerge);
+    const action = openAction(issueId, "operator_verification");
+    const resolved = resolveHumanActionAndAdvance(action.id, "operator@example.com", "waive", {
+      note: "accepted risk: disposable instance unavailable this week",
+    });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved));
+    assert.equal(getIssue(issueId)!.status, "final_review", `autoMerge=${autoMerge}`);
+    assert.ok(
+      listWorkflowEventsForIssue(issueId).some((e) => e.type === "operator_verification.waived"),
+      `waiver recorded (autoMerge=${autoMerge})`
+    );
+    if (!autoMerge) {
+      assert.equal(resolved.ok && resolved.pendingMerge, undefined, "no merge park when autoMerge is off");
+      assert.equal(getIssue(issueId)!.currentOwner, "human");
+      openAction(issueId, "final_review");
+    } else {
+      assert.equal(resolved.ok && resolved.pendingMerge, true, "waive still parks for merge when autoMerge is on");
+      assert.equal(getIssue(issueId)!.currentIntent, AUTO_MERGE_INTENT);
+    }
   }
 });

@@ -89,11 +89,25 @@ export const OperatorFindingResult = z.preprocess(
 );
 export type OperatorFindingResult = z.infer<typeof OperatorFindingResult>;
 
-export const OperatorValidationCommand = z.object({
-  command: z.string().min(1),
-  result: z.enum(["pass", "fail"]),
-  summary: z.string().optional(),
-});
+export const OperatorValidationCommand = z
+  .object({
+    command: z.string().min(1),
+    // NOT-1081: `pass`/`fail` are commands run at the final head. `expected_fail` is a
+    // before-fix reproduction that must be paired with a passing run of the same
+    // command at the final head; `unavailable` is a command the sandbox cannot run
+    // (no network, Postgres, browser or listening sockets) and requires a summary.
+    result: z.enum(["pass", "fail", "expected_fail", "unavailable"]),
+    summary: z.string().optional(),
+  })
+  .superRefine((command, ctx) => {
+    if (command.result === "unavailable" && !(command.summary && command.summary.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["summary"],
+        message: "unavailable commands require a summary saying why the sandbox cannot run them",
+      });
+    }
+  });
 export type OperatorValidationCommand = z.infer<typeof OperatorValidationCommand>;
 
 /** Exceptions that stop the round before any unsafe edit. */
