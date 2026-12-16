@@ -682,12 +682,31 @@ export function readLatestVisualQa(issueId: string): VisualQaRecord | null {
 }
 
 /**
+ * NOT-1087: read-only staged copies of a head-bound verified receipt's
+ * archived screenshots, inside the reviewer worktree. When present the
+ * reviewer opens and judges those images; the receipt text alone is never
+ * presented as the reviewer's own visual judgment either way.
+ */
+export interface StagedVisualQaScreenshots {
+  stagedDir: string;
+  files: string[];
+}
+
+/**
  * Reviewer-prompt section for the validated visual receipt, SHA-checked against
  * the pinned head. A receipt bound to another head is stale evidence, never
  * verification of this head; an unavailable receipt is a routing state, never
  * a pass. Null renders nothing so receipt-free reviews stay byte-for-byte.
+ *
+ * NOT-1087: `staged` names read-only copies of the verified screenshots staged
+ * inside the reviewer checkout — the reviewer judges those images directly.
+ * Absent/stale receipts keep the cannot-view wording unchanged.
  */
-export function visualQaReviewerSection(record: VisualQaRecord | null, pinnedHeadSha: string): string[] {
+export function visualQaReviewerSection(
+  record: VisualQaRecord | null,
+  pinnedHeadSha: string,
+  staged?: StagedVisualQaScreenshots | null
+): string[] {
   if (!record) return [];
   const pinned = pinnedHeadSha.trim().toLowerCase();
   if (record.kind === "rejected") {
@@ -718,7 +737,9 @@ export function visualQaReviewerSection(record: VisualQaRecord | null, pinnedHea
     }
     const lines = [
       `## Visual QA (developer receipt — SHA-bound to this head)`,
-      `The developer's coordinator-validated receipt names this exact head. Treat it as evidence for the UI-visible criteria — not as your own verification: you still review the code. The screenshots are archived as Dealer blobs (you cannot view them); judge the binding, the real-app declaration, and whether the scenario covers the UI-visible acceptance criteria.`,
+      staged && staged.files.length > 0
+        ? `The developer's coordinator-validated receipt names this exact head. Treat it as evidence for the UI-visible criteria — not as your own verification: you still review the code. The coordinator staged read-only copies of the archived screenshots inside your checkout at \`${staged.stagedDir}/\` (${staged.files.map((f) => `\`${f}\``).join(", ")}); open and judge those images yourself — the receipt alone is not your judgment. Where no staged copy is named for a shot, judge the binding, the real-app declaration, and whether the scenario covers the UI-visible acceptance criteria.`
+        : `The developer's coordinator-validated receipt names this exact head. Treat it as evidence for the UI-visible criteria — not as your own verification: you still review the code. The screenshots are archived as Dealer blobs (you cannot view them); judge the binding, the real-app declaration, and whether the scenario covers the UI-visible acceptance criteria.`,
       ``,
       `- status: verified at \`${c.headSha}\``,
       `- app: ${c.realApp ?? "(undeclared)"}`,

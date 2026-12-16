@@ -33,6 +33,7 @@ import { buildReviewerPrompt, formatDiffForPrompt, TOTAL_DIFF_LIMIT } from "./pr
 import {
   cleanupStagedVisualArtifacts,
   resolveReviewerVisualEvidence,
+  stageDeveloperVisualQaScreenshots,
   toReviewerVisualEvidenceInput,
   type VisualEvidenceFetcher,
 } from "./reviewer-visual-evidence.js";
@@ -444,6 +445,17 @@ export async function runReviewerEffect(
     // NOT-381: the latest coordinator-validated visual receipt (or loud
     // rejection), SHA-checked against the pinned head inside the prompt section.
     const visualQaRecord = readLatestVisualQa(issue.id);
+    // NOT-1087: stage read-only copies of the verified head-bound developer
+    // screenshots inside this worktree (existing `.agent-dealer-visual`
+    // staging, after CI staging above) so the reviewer can open the actual
+    // images — Dealer blobs and PR-body links are unreachable in the sandbox.
+    // Best-effort: staging nothing (stale/unavailable receipt, unreadable
+    // blobs) never fails the review; the prompt's missing-evidence path applies.
+    const developerVisualScreenshots = stageDeveloperVisualQaScreenshots({
+      worktreePath,
+      record: visualQaRecord,
+      pinnedHeadSha: headSha,
+    });
     // NOT-575: the PR's live body and recorded operator attestations — best
     // effort, never failing the review. A lookup failure (or an adapter
     // without the read) yields no section, and the reviewer judges without
@@ -464,6 +476,8 @@ export async function runReviewerEffect(
       guidance: guidance.length ? guidance : undefined,
       operatorCriteria: operatorCriteria.length > 0 ? operatorCriteria : undefined,
       visualEvidence,
+      changedFiles: changedFiles ?? undefined,
+      developerVisualScreenshots,
       visualQa: visualQaRecord ? { record: visualQaRecord, pinnedHeadSha: headSha } : undefined,
       prBody: prBody ?? undefined,
       operatorAttestations: operatorAttestations.length > 0 ? operatorAttestations : undefined,

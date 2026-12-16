@@ -24,6 +24,7 @@ import {
   capableDeveloperVisualQaPromptSection,
   developerVisualQaPolicy,
   visualQaReviewerSection,
+  type StagedVisualQaScreenshots,
   type VisualQaRecord,
 } from "./visual-qa.js";
 import {
@@ -660,12 +661,21 @@ export interface ReviewerPromptInput {
   /** NOT-575: recorded operator attestations (verified results and waivers)
    * for the issue, oldest first. Empty/absent renders nothing. */
   operatorAttestations?: OperatorAttestation[];
+  /** NOT-1087: the head's changed files when the coordinator computed them
+   * (reviewer-effect does). The visual-review trigger unions these with the
+   * paths parsed from `diff`, so callers that only supply a diff still get
+   * the obligation. Absent derives solely from the diff headers. */
+  changedFiles?: readonly string[] | null;
+  /** NOT-1087: read-only staged copies of the head-bound developer visual-QA
+   * screenshots inside the reviewer worktree. Absent renders no staged
+   * developer screenshots (the visual-review obligation still applies). */
+  developerVisualScreenshots?: StagedVisualQaScreenshots | null;
 }
 
 const REVIEWER_RESULT_SHAPE =
   '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0}],"risks":["..."],"productScopeQuestion":"..."}';
 
-function reviewerContractSection(baseSha: string, headSha: string): string[] {
+function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false): string[] {
   // Verdict table matches docs/PRD_ISSUE_COORDINATION.md §6.4 / design NOT-150 — do not drift.
   return [
     `## Required final JSON block`,
@@ -683,6 +693,15 @@ function reviewerContractSection(baseSha: string, headSha: string): string[] {
     `- "approved": AC met for this tip and no finding is "blocking" (non_blocking nits allowed).`,
     `- "changes_requested": any "blocking" finding a coding pass can address. Do not add a finding solely because the coordinator omitted files from an oversized diff; the coordinator routes an otherwise incomplete truncated review to the operator.`,
     `- "escalated": only when acceptance criteria / product scope are ambiguous, contradictory, or need a human product call — not ordinary code defects, not "diff too large". You MUST set non-empty "productScopeQuestion"; omit the field otherwise.`,
+    // NOT-1087: the UI visual-review gate rides with the verdict rules. Only
+    // rendered for UI-affecting reviews (see `reviewerVisualReviewRequirement`)
+    // so backend-only prompts keep exactly the rules above.
+    ...(visualReviewRequired
+      ? [
+          `- Visual-review gate: "approved" additionally requires the visual review above — the actual current-head screenshots for each changed screen opened and judged at BOTH desktop width (1440px or wider) and exactly 375px, recorded in "evidenceAssessment" (image, width, observations per screen/width), with no visual blocking finding. Passing functional criteria alone never approves a UI-affecting change.`,
+          `- Visual defects: a fixable defect at either width is a "blocking" finding (use "changes_requested" even when every functional requirement passes); a defect the ticket/acceptance criteria literally mandate is a blocking conflict — "escalated" with a specific "productScopeQuestion" naming the mandated defect; a missing, stale, or unreadable required viewport withholds approval with NO blocking finding solely for unavailable evidence — "escalated" with a specific "productScopeQuestion" naming the operator evidence gap, so no coding round starts solely for unavailable evidence.`,
+        ]
+      : []),
     // NOT-303: a missing screenshot is never a pass. Some runtimes (Muse Code: the
     // Chrome.app headless abort) cannot do visual QA in-session and say so in the
     // conclusion — echo that as "visual QA not run" in "evidenceAssessment".
@@ -881,6 +900,160 @@ export function operatorAttestationsSection(
   return lines;
 }
 
+/**
+ * NOT-1087: changed-path classification for the reviewer visual-review gate.
+ * A path triggers visual review when it is a template, a stylesheet, or
+ * front-end JS/TSX — JSX/TSX anywhere (they render UI), templates and styles
+ * anywhere, and plain script extensions only under a front-end path segment
+ * (so a backend-only `.ts` change does not trigger it). Pure.
+ */
+const VISUAL_TEMPLATE_EXTENSIONS = new Set([
+  ".html", ".htm", ".hbs", ".handlebars", ".ejs", ".erb", ".jinja", ".jinja2",
+  ".j2", ".njk", ".liquid", ".mustache", ".twig", ".astro", ".vue", ".svelte",
+  ".razor", ".cshtml", ".mdx",
+]);
+const VISUAL_STYLE_EXTENSIONS = new Set([".css", ".scss", ".sass", ".less", ".styl"]);
+const VISUAL_JSX_EXTENSIONS = new Set([".jsx", ".tsx"]);
+const VISUAL_SCRIPT_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]);
+const FRONT_END_PATH_SEGMENTS = new Set([
+  "web", "frontend", "front-end", "client", "ui", "public", "static",
+  "component", "components", "page", "pages", "view", "views",
+  "template", "templates", "style", "styles",
+]);
+
+export function isVisualReviewChangedPath(file: string): boolean {
+  const normalized = file.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  if (!normalized) return false;
+  const base = normalized.split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot) : "";
+  if (VISUAL_TEMPLATE_EXTENSIONS.has(ext) || VISUAL_STYLE_EXTENSIONS.has(ext) || VISUAL_JSX_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  if (VISUAL_SCRIPT_EXTENSIONS.has(ext)) {
+    return normalized.split("/").some((segment) => FRONT_END_PATH_SEGMENTS.has(segment));
+  }
+  return false;
+}
+
+/** Changed paths parsed from `diff --git a/... b/...` headers, in order. */
+export function changedPathsFromDiff(diff: string): string[] {
+  const paths: string[] = [];
+  for (const line of (diff ?? "").split("\n")) {
+    if (!line.startsWith("diff --git ")) continue;
+    const parsed = pathFromDiffGitHeader(line);
+    if (parsed) paths.push(parsed);
+  }
+  return paths;
+}
+
+/** Case-insensitive "screenshots" mention in acceptance-criteria text. */
+export function acceptanceCriteriaMentionScreenshots(acceptanceCriteria: string): boolean {
+  return /screenshot/i.test(acceptanceCriteria ?? "");
+}
+
+export interface ReviewerVisualReviewRequirement {
+  required: boolean;
+  visualChangedPaths: string[];
+  screenshotMention: boolean;
+}
+
+/**
+ * NOT-1087: visual review is required when ANY changed path is a template,
+ * stylesheet, or front-end JS/TSX-equivalent, OR the acceptance criteria
+ * mention screenshots (case-insensitively). The two triggers are independent:
+ * criteria alone (even with no CI visual evidence) and paths alone (even
+ * when no criterion mentions screenshots) each require it. A backend-only
+ * change whose criteria never mention screenshots has no new obligation.
+ */
+export function reviewerVisualReviewRequirement(opts: {
+  acceptanceCriteria: string;
+  changedFiles?: readonly string[] | null;
+  diff?: string | null;
+}): ReviewerVisualReviewRequirement {
+  const candidates = [...(opts.changedFiles ?? []), ...changedPathsFromDiff(opts.diff ?? "")];
+  const visualChangedPaths = [
+    ...new Set(
+      candidates.map((p) => p.trim()).filter((p) => p.length > 0 && isVisualReviewChangedPath(p))
+    ),
+  ];
+  const screenshotMention = acceptanceCriteriaMentionScreenshots(opts.acceptanceCriteria);
+  return {
+    required: visualChangedPaths.length > 0 || screenshotMention,
+    visualChangedPaths,
+    screenshotMention,
+  };
+}
+
+/**
+ * NOT-1087: the UI visual-review obligation, rendered in the common reviewer
+ * path (every round, alongside the verdict rules) whenever
+ * `reviewerVisualReviewRequirement` fires — independent of optional CI visual
+ * evidence, visual-QA receipts, PR-body evidence, and Deck availability. The
+ * pb_ui_principle rubric is restated self-containedly (the reviewer sandbox
+ * cannot fetch the playbook); images come only from read-only staged copies
+ * named in the prompt. Not required renders nothing, so backend-only prompts
+ * keep exactly their existing rules.
+ */
+function visualReviewRequiredSection(
+  requirement: ReviewerVisualReviewRequirement,
+  input: Pick<ReviewerPromptInput, "visualEvidence" | "developerVisualScreenshots">
+): string[] {
+  if (!requirement.required) return [];
+  const triggers: string[] = [];
+  if (requirement.visualChangedPaths.length > 0) {
+    const shown = requirement.visualChangedPaths.slice(0, 20);
+    const extra =
+      requirement.visualChangedPaths.length > shown.length
+        ? ` (+${requirement.visualChangedPaths.length - shown.length} more)`
+        : "";
+    triggers.push(
+      `changed template/CSS/front-end paths (${shown.map((p) => `\`${p}\``).join(", ")}${extra})`
+    );
+  }
+  if (requirement.screenshotMention) {
+    triggers.push("the acceptance criteria mention screenshots");
+  }
+  const lines = [
+    `## Visual review required — judge desktop (1440px+) and 375px screenshots against pb_ui_principle`,
+    `This is a UI-affecting review (${triggers.join("; ")}). Before any approval, open and inspect the PR's actual current-head screenshots for EACH changed screen at desktop width (1440px or wider) AND at exactly 375px width, using the read-only staged image copies named in this prompt. In "evidenceAssessment", record per screen and width: the image you opened, its width, and your observations. Judging one width, or only some changed screens, is incomplete and cannot support approval.`,
+    ``,
+  ];
+  let namedStagedCopies = false;
+  if (input.visualEvidence?.state === "available" && input.visualEvidence.staged) {
+    lines.push(
+      `- CI screenshots (read-only staged copies): \`${input.visualEvidence.staged.screenshotsDir}/\``
+    );
+    namedStagedCopies = true;
+  }
+  if (input.developerVisualScreenshots && input.developerVisualScreenshots.files.length > 0) {
+    lines.push(
+      `- Developer screenshots (read-only staged copies): \`${input.developerVisualScreenshots.stagedDir}/\` — ${input.developerVisualScreenshots.files.map((f) => `\`${f}\``).join(", ")}`
+    );
+    namedStagedCopies = true;
+  }
+  if (namedStagedCopies) lines.push(``);
+  lines.push(
+    `Links in the PR body (your sandbox cannot open them), visual-QA or CI receipts, DOM text or DOM captures, and the existing 390px CI shot cannot substitute for opening the images — the 390px shot never counts as the 375px judgment. Receipts may identify shots and viewports; they are not your judgment.`,
+    ``,
+    `Apply the pb_ui_principle Gotchas and Checklist at BOTH widths (each width judged on its own; a defect at either width is a violation even when every functional requirement passes):`,
+    `- Size content and spacing by complexity and importance — hierarchy and space proportional to what each element does; oversized treatment of minor controls is a defect.`,
+    `- Eliminate wasted space — dead gaps, bloated containers, and padding that serves no content.`,
+    `- Do not repeat headings — no duplicated or redundant heading/label restating the same title.`,
+    `- Keep small-cell controls compact and unwrapped — badges, pills, chips, tags, and buttons inside dense cells sized to their content on a single line; oversized or wrapping pills are defects.`,
+    `- Align controls and links consistently — one alignment, spacing, and grouping pattern; scattered links or controls are defects.`,
+    `- Show configuration first, details on demand — primary configuration visible immediately, with secondary detail behind disclosure/expansion instead of competing up front.`,
+    ``,
+    `Verdicts for this visual review (these override softer missing-evidence handling elsewhere in this prompt for UI-affecting reviews):`,
+    `- Clean desktop + 375px pair with every other gate met: "approved" is allowed only after both widths are judged and recorded above, with no visual blocking finding.`,
+    `- Fixable visual defect at either width: record a "blocking" finding (stable fingerprint, e.g. "visual-ui-principle-<slug>") and use "changes_requested" — even when all functional requirements pass.`,
+    `- The ticket/acceptance criteria literally mandate the defect: record the blocking conflict and use "escalated" with a specific non-empty "productScopeQuestion" naming the mandated defect and the product call needed.`,
+    `- Missing, stale (another commit's shot), wrong-width, or unreadable required viewport: withhold approval — never "approved". Name the exact gap in "evidenceAssessment" (screen, width needed, what was available or stale), add NO blocking finding solely for unavailable evidence, and use "escalated" with a specific "productScopeQuestion" naming the missing operator evidence (screen, width, head) so Dealer routes it to a human operator without a coding round solely for unavailable evidence.`,
+    ``
+  );
+  return lines;
+}
+
 export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   const parts = [
     input.round === 1
@@ -922,7 +1095,9 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   parts.push(...visualEvidenceSection(input.visualEvidence));
   // NOT-381: the coordinator-validated visual receipt (or loud rejection),
   // SHA-bound to the pinned head — the raw conclusion line above is unverified.
-  parts.push(...visualQaReviewerSection(input.visualQa?.record ?? null, input.visualQa?.pinnedHeadSha ?? input.headSha));
+  // NOT-1087: staged read-only developer screenshot copies (when the
+  // coordinator staged them) let the reviewer judge the images directly.
+  parts.push(...visualQaReviewerSection(input.visualQa?.record ?? null, input.visualQa?.pinnedHeadSha ?? input.headSha, input.developerVisualScreenshots ?? null));
   // NOT-575: the live PR body and recorded operator attestations — evidence
   // the sandbox cannot fetch itself. Absent renders nothing.
   parts.push(...prBodyEvidenceSection(input.prBody));
@@ -941,9 +1116,18 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   // NOT-964: reviewer-only Deck section — self-contained reviews skip
   // bootstrap when the MCP tools are absent; developers keep the hard gate.
   parts.push(...agentDeckReviewerSection(input.worktreePath, input.deckId));
+  // NOT-1087: the UI visual-review obligation in the common path, rendered
+  // every round alongside the verdict rules and independent of optional CI
+  // evidence, receipts, PR-body evidence, and Deck availability.
+  const visualReview = reviewerVisualReviewRequirement({
+    acceptanceCriteria: input.taskSnapshot.acceptanceCriteria,
+    changedFiles: input.changedFiles,
+    diff: input.diff,
+  });
+  parts.push(...visualReviewRequiredSection(visualReview, input));
   // NOT-728: same session scratch root as the developer lane.
   parts.push(SESSION_SCRATCH_PROMPT_LINE);
-  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha));
+  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required));
 
   return parts.join("\n");
 }

@@ -38,6 +38,7 @@ import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
 import type { GithubAdapter, WorkflowRunInfo } from "../adapters/github.js";
 import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
+import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
 
 /**
  * The path set that makes a head UI-affecting — the same list as the `paths`
@@ -357,6 +358,64 @@ export function stageVisualArtifacts(opts: { worktreePath: string; storeDir: str
  * worktree removal so no residue survives the attempt even if that fails. */
 export function cleanupStagedVisualArtifacts(worktreePath: string): void {
   fs.rmSync(reviewerVisualStagingDir(worktreePath), { recursive: true, force: true });
+}
+
+/** NOT-1087: subdir of the reviewer staging tree holding developer screenshots. */
+export const DEVELOPER_SCREENSHOTS_STAGING_SUBDIR = "developer-screenshots";
+
+/**
+ * NOT-1087: stages read-only copies of a verified, head-bound developer
+ * visual-QA receipt's archived screenshots inside the reviewer worktree, so
+ * the reviewer can open the actual images (the Dealer blobs and any PR-body
+ * links are unreachable from the sandbox). Only `verified` receipts whose
+ * SHA equals the pinned head stage anything — stale, rejected, unavailable,
+ * and not-required records stage nothing. Copies land under the existing
+ * `.agent-dealer-visual/` staging tree (ignored by `isWorktreeClean`, removed
+ * by `cleanupStagedVisualArtifacts`) with destinations built from sanitized
+ * basenames, symlinks never followed, files chmodded 0444; the prompt names
+ * only the staged in-worktree paths, never Dealer storage paths. Best-effort:
+ * unreadable blobs are skipped individually and any failure degrades to null
+ * (partial copies already staged still count) — never throws.
+ */
+export function stageDeveloperVisualQaScreenshots(opts: {
+  worktreePath: string;
+  record: VisualQaRecord | null;
+  pinnedHeadSha: string;
+}): StagedVisualQaScreenshots | null {
+  try {
+    const record = opts.record;
+    if (!record || record.kind !== "receipt" || record.content.status !== "verified") return null;
+    const bound = record.content.headSha?.trim().toLowerCase();
+    if (!bound || bound !== opts.pinnedHeadSha.trim().toLowerCase()) return null;
+    if (record.content.screenshots.length === 0) return null;
+    const stagedDir = path.join(reviewerVisualStagingDir(opts.worktreePath), DEVELOPER_SCREENSHOTS_STAGING_SUBDIR);
+    fs.rmSync(stagedDir, { recursive: true, force: true });
+    fs.mkdirSync(stagedDir, { recursive: true, mode: 0o755 });
+    const files: string[] = [];
+    const used = new Set<string>();
+    record.content.screenshots.forEach((ref, i) => {
+      try {
+        if (!ref.blobPath) return;
+        const stat = fs.lstatSync(ref.blobPath);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return;
+        const rawName = path.posix.basename((ref.fileName || ref.blobPath).replace(/\\/g, "/"));
+        let name = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120);
+        if (!name || name === "." || name === "..") name = `screenshot-${i}.png`;
+        if (used.has(name)) name = `${i}-${name}`;
+        const dest = path.join(stagedDir, name);
+        fs.copyFileSync(ref.blobPath, dest);
+        fs.chmodSync(dest, 0o444);
+        used.add(name);
+        files.push(name);
+      } catch {
+        // Skip this blob; the remaining copies (if any) still stage.
+      }
+    });
+    if (files.length === 0) return null;
+    return { stagedDir, files };
+  } catch {
+    return null;
+  }
 }
 
 /** Bounded `SUMMARY.md` text, or null when the file is absent/unreadable. */
