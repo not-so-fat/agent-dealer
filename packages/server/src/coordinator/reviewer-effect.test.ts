@@ -1116,3 +1116,69 @@ test("NOT-1087: approved required review with only 1440+390 captures persists an
   assert.ok(hold, "gate reader must hold the 390-only approved head");
   assert.ok(hold!.missingArtifacts.includes("375px-screenshots"));
 });
+
+// NOT-1087 operator round: the winner's unjudged-evidence hold must survive
+// a slower losing attempt. The winner approves with only 1440+390 captures
+// (hold persisted); the loser then resolves a pair-complete record (its own
+// fetcher sees 375px) and returns the winner's published result. The loser
+// path must re-persist the winner's authoritative hold record — without it
+// the loser's pair-complete resolution record is latest and the merge gate
+// would release an approval that never judged both widths.
+test("NOT-1087 operator round: a losing attempt cannot overwrite the winner's unjudged-evidence hold", async () => {
+  const { readVisualEvidenceHold } = await import("./reviewer-visual-evidence.js");
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  const uiSpawn: SpawnFn = async (input) => {
+    fs.mkdirSync(path.join(input.cwd, "apps", "web", "src"), { recursive: true });
+    fs.writeFileSync(path.join(input.cwd, "apps", "web", "src", "app.tsx"), "export const App = () => null;\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "ui change");
+    return { exitCode: 0, transcript: "Implementation conclusion: changed the web app.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: uiSpawn, github }));
+  startWorkflow(issueId);
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: UI change did not reach reviewing");
+  const headSha = getIssue(issueId)!.headSha!;
+
+  const makeFetcher = (with375: boolean) => ({
+    async findRunForHead({ headSha: runHeadSha }: { cwd: string; headSha: string }) {
+      return { databaseId: 4242, headSha: runHeadSha, conclusion: "success", status: "completed" };
+    },
+    async downloadArtifact({ name, destDir }: { cwd: string; runId: number; name: string; destDir: string }) {
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(path.join(destDir, "issues-home-1440x900.png"), `png-${name}`);
+      fs.writeFileSync(path.join(destDir, "issues-home-390x800.png"), `png-${name}`);
+      if (with375) fs.writeFileSync(path.join(destDir, "issues-home-375x812.png"), `png-${name}`);
+      if (name === "ui-diff") fs.writeFileSync(path.join(destDir, "SUMMARY.md"), "## UI diff\n\nhead: `h`\n");
+    },
+  });
+
+  const workItem = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxWithLease = reviewerCtxFactory(issueId);
+
+  setWorkItemLease(workItem.id, "token-1");
+  const first = await runReviewerEffect(ctxWithLease("token-1"), {
+    deckCallTool: okDeckCallTool,
+    spawn: verdictSpawn({ verdict: "approved" }),
+    github,
+    visualEvidenceFetcher: makeFetcher(false),
+  });
+  assert.equal(first.kind, "verdict");
+  assert.ok(readVisualEvidenceHold(issueId, headSha), "winner approval without 375px must hold");
+
+  setWorkItemLease(workItem.id, "token-2");
+  const second = await runReviewerEffect(ctxWithLease("token-2"), {
+    deckCallTool: okDeckCallTool,
+    spawn: verdictSpawn({ verdict: "approved" }),
+    github,
+    visualEvidenceFetcher: makeFetcher(true),
+  });
+  assert.equal(second.kind, "verdict");
+  if (second.kind === "verdict") assert.equal(second.result.verdict, "approved", "loser must report the winner's verdict");
+  assert.equal(github.publishCallCount(), 1, "GitHub must only actually be mutated once");
+  assert.ok(
+    readVisualEvidenceHold(issueId, headSha),
+    "loser pair-complete resolution record must not overwrite the winner's hold"
+  );
+});

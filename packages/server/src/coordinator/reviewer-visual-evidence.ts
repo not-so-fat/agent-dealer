@@ -38,6 +38,7 @@ import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
 import type { GithubAdapter, WorkflowRunInfo } from "../adapters/github.js";
 import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
+import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
 import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
 import { acceptanceCriteriaMentionScreenshots, isVisualReviewChangedPath } from "./prompts.js";
 
@@ -905,6 +906,7 @@ export interface VisualEvidenceHold {
 
 interface StoredVisualEvidenceRecord {
   headSha?: unknown;
+  baseSha?: unknown;
   uiAffecting?: unknown;
   state?: unknown;
   reason?: unknown;
@@ -926,6 +928,48 @@ interface StoredVisualEvidenceRecord {
  * waives the missing screenshots. Best-effort like every record write here:
  * a failed write is logged, never thrown into the review outcome.
  */
+function writeVisualReviewVerdictRecord(opts: {
+  issueId: string;
+  workerSessionId?: string | null;
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactNames: readonly string[];
+  hasDesktopScreenshot: boolean;
+  has375Screenshot: boolean;
+  judged: boolean;
+  state: VisualEvidenceState;
+  reason: string | null;
+}): void {
+  try {
+    const content: VisualEvidenceRecord = {
+      headSha: opts.headSha,
+      baseSha: opts.baseSha,
+      uiAffecting: true,
+      state: opts.state,
+      runId: opts.runId,
+      artifactNames: [...opts.artifactNames],
+      stagedDir: null,
+      summaryChars: null,
+      reason: opts.reason,
+      visualReviewRequired: true,
+      hasDesktopScreenshot: opts.hasDesktopScreenshot,
+      has375Screenshot: opts.has375Screenshot,
+      visualReviewJudged: opts.judged,
+    };
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.workerSessionId ?? null,
+      kind: VISUAL_EVIDENCE_ARTIFACT_KIND,
+      content,
+      blobPath: null,
+      author: "system",
+    });
+  } catch (err) {
+    console.error("[coordinator] visual review verdict record failed", { issueId: opts.issueId, err });
+  }
+}
+
 export function persistVisualReviewHold(opts: {
   issueId: string;
   workerSessionId?: string | null;
@@ -937,33 +981,78 @@ export function persistVisualReviewHold(opts: {
   has375Screenshot: boolean;
   reason: string;
 }): void {
+  writeVisualReviewVerdictRecord({ ...opts, judged: false, state: "missing" });
+}
+
+/**
+ * Operator round: the clean counterpart of `persistVisualReviewHold` — the
+ * authoritative publisher approved a required review whose desktop/375 pair
+ * was available and judged, so this record (latest `visual_evidence` row,
+ * `visualReviewJudged: true`) is what `readVisualEvidenceHold` releases on.
+ * Written alongside the hold so a losing attempt's own resolution record can
+ * never be the latest word on either outcome.
+ */
+export function persistVisualReviewJudged(opts: {
+  issueId: string;
+  workerSessionId?: string | null;
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactNames: readonly string[];
+  hasDesktopScreenshot: boolean;
+  has375Screenshot: boolean;
+}): void {
+  writeVisualReviewVerdictRecord({ ...opts, judged: true, state: "available", reason: null });
+}
+
+/**
+ * Operator round: re-persist the newest post-verdict record
+ * (`visualReviewJudged` defined) for `headSha` so it becomes the latest
+ * `visual_evidence` row again. A losing concurrent attempt returns the
+ * winner's published result, but its own pre-spawn resolution record may
+ * already have overwritten the winner's hold/judged record as latest —
+ * `readVisualEvidenceHold` reads only the latest row, so without this the
+ * authoritative approval could merge unjudged. Returns false when no
+ * post-verdict record exists (legacy winner published before these records;
+ * its resolution record stands). Best-effort like every record write here.
+ */
+export function republishAuthoritativeVisualReviewRecord(opts: {
+  issueId: string;
+  headSha: string;
+  workerSessionId?: string | null;
+}): boolean {
   try {
-    const content: VisualEvidenceRecord = {
-      headSha: opts.headSha,
-      baseSha: opts.baseSha,
-      uiAffecting: true,
-      state: "missing",
-      runId: opts.runId,
-      artifactNames: [...opts.artifactNames],
-      stagedDir: null,
-      summaryChars: null,
-      reason: opts.reason,
-      visualReviewRequired: true,
-      hasDesktopScreenshot: opts.hasDesktopScreenshot,
-      has375Screenshot: opts.has375Screenshot,
-      visualReviewJudged: false,
-    };
-    createIssueArtifact({
-      issueId: opts.issueId,
-      workerSessionId: opts.workerSessionId ?? null,
-      kind: VISUAL_EVIDENCE_ARTIFACT_KIND,
-      content,
-      blobPath: null,
-      author: "system",
-    });
+    for (const artifact of listArtifactsForIssueByKind(opts.issueId, VISUAL_EVIDENCE_ARTIFACT_KIND)) {
+      if (!artifact.contentJson) continue;
+      let stored: StoredVisualEvidenceRecord;
+      try {
+        stored = JSON.parse(artifact.contentJson) as StoredVisualEvidenceRecord;
+      } catch {
+        continue;
+      }
+      if (stored.headSha !== opts.headSha) continue;
+      if (typeof stored.visualReviewJudged !== "boolean") continue;
+      writeVisualReviewVerdictRecord({
+        issueId: opts.issueId,
+        workerSessionId: opts.workerSessionId ?? artifact.workerSessionId ?? null,
+        headSha: opts.headSha,
+        baseSha: typeof stored.baseSha === "string" ? stored.baseSha : "",
+        runId: typeof stored.runId === "number" ? stored.runId : null,
+        artifactNames: Array.isArray(stored.artifactNames)
+          ? stored.artifactNames.filter((n): n is string => typeof n === "string")
+          : [],
+        hasDesktopScreenshot: stored.hasDesktopScreenshot === true,
+        has375Screenshot: stored.has375Screenshot === true,
+        judged: stored.visualReviewJudged,
+        state: stored.visualReviewJudged ? "available" : "missing",
+        reason: typeof stored.reason === "string" ? stored.reason : null,
+      });
+      return true;
+    }
   } catch (err) {
-    console.error("[coordinator] visual review hold record failed", { issueId: opts.issueId, err });
+    console.error("[coordinator] visual review authoritative record republish failed", { issueId: opts.issueId, err });
   }
+  return false;
 }
 
 /**

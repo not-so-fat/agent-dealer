@@ -29,14 +29,17 @@ import type { EffectContext } from "./effect-registry.js";
 import type { ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, formatDiffForPrompt, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT } from "./prompts.js";
+import { buildReviewerPrompt, formatDiffForPrompt, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
   persistVisualReviewHold,
+  persistVisualReviewJudged,
+  republishAuthoritativeVisualReviewRecord,
   resolveReviewerVisualEvidence,
   stageDeveloperVisualQaScreenshots,
   toReviewerVisualEvidenceInput,
   visualPairFromNames,
+  type ResolvedReviewerVisualEvidence,
   type VisualEvidenceFetcher,
 } from "./reviewer-visual-evidence.js";
 import { readLatestVisualQa } from "./visual-qa.js";
@@ -344,6 +347,51 @@ export async function runReviewerEffect(
   let workerAuthority: { mcpConfigPath: string; mcpEnv?: Record<string, string> } | null = null;
   let repoPath: string;
   let baseBranch: string;
+  // NOT-1087 operator round: this attempt's evidence resolution, lifted out
+  // of the try below so the post-publication hold reconciliation (which runs
+  // only after publication ownership is resolved) can read the pair this
+  // attempt actually staged.
+  let baseSha = "";
+  let resolvedVisualEvidence: ResolvedReviewerVisualEvidence | undefined;
+  let developerVisualScreenshots: ReturnType<typeof stageDeveloperVisualQaScreenshots> | undefined;
+  let visualReview: ReviewerVisualReviewRequirement | undefined;
+  // NOT-1087 repair round 3 + operator round: an approved required review
+  // must have BOTH the desktop/375 pair actually available at this head AND
+  // a recorded judgment of it. The prompt forbids a visual pass without
+  // both; this persists the operator hold when either half is missing, and
+  // the judged counterpart when both hold — but ONLY for the authoritative
+  // published result (called from the claim-owning path after publish, never
+  // from a losing attempt, whose own evidence must not overwrite the
+  // winner's record as latest; see the loser branch below).
+  const reconcileVisualReviewForPublished = (published: ReviewerResult): void => {
+    if (!visualReview?.required || published.verdict !== "approved" || !resolvedVisualEvidence) return;
+    const pair = visualPairFromNames([
+      ...(resolvedVisualEvidence.files?.["ui-screenshots"]?.files ?? []),
+      ...(developerVisualScreenshots?.files ?? []),
+    ]);
+    const pairComplete = pair.hasDesktop && pair.has375;
+    const explicitlyNotRun = /visual qa:\s*not run/i.test(published.evidenceAssessment);
+    const base = {
+      issueId: issue.id,
+      workerSessionId: sessionId,
+      headSha,
+      baseSha,
+      runId: resolvedVisualEvidence.runId,
+      artifactNames: resolvedVisualEvidence.artifactNames,
+      hasDesktopScreenshot: pair.hasDesktop,
+      has375Screenshot: pair.has375,
+    };
+    if (!pairComplete || explicitlyNotRun) {
+      persistVisualReviewHold({
+        ...base,
+        reason: explicitlyNotRun
+          ? "reviewer approved but recorded `visual QA: not run` for the required desktop/375 review — the pair was not judged"
+          : `required desktop/375 pair was not actually available at this head (available widths: ${pair.widths.join(", ") || "none"} — the 390px CI shot never counts as 375px)`,
+      });
+    } else {
+      persistVisualReviewJudged(base);
+    }
+  };
   try {
    try {
     const checkout = await ensureIssueRepoCheckout(issue.repo);
@@ -415,7 +463,7 @@ export async function runReviewerEffect(
     // round only re-patches `headSha` (commands.ts's applyReviewer), so the issue's stored
     // baseSha could describe a different head than the one this session is pinned to.
     await fetchRef(worktreePath, baseBranch);
-    const baseSha = await mergeBase({ repo: worktreePath, base: `origin/${baseBranch}`, head: headSha });
+    baseSha = await mergeBase({ repo: worktreePath, base: `origin/${baseBranch}`, head: headSha });
     const diff = await diffShas({ worktreePath, baseSha, headSha });
     const { truncated: diffTruncated, omittedPaths } = formatDiffForPrompt(diff);
     // NOT-384: SHA-bound CI visual evidence for this head (never throws —
@@ -430,7 +478,7 @@ export async function runReviewerEffect(
     // The verified developer receipt's shot names/viewports count toward the
     // pair alongside CI captures (its copies are staged after CI staging).
     const visualQaRecordEarly = readLatestVisualQa(issue.id);
-    const visualReview = reviewerVisualReviewRequirement({
+    visualReview = reviewerVisualReviewRequirement({
       acceptanceCriteria: taskSnapshot.acceptanceCriteria,
       changedFiles: changedFiles ?? undefined,
       diff,
@@ -444,7 +492,7 @@ export async function runReviewerEffect(
             ...visualQaRecordEarly.content.viewports,
           ]
         : [];
-    const resolvedVisualEvidence = await resolveReviewerVisualEvidence({
+    resolvedVisualEvidence = await resolveReviewerVisualEvidence({
       issueId: issue.id,
       workerSessionId: sessionId,
       worktreePath,
@@ -476,7 +524,7 @@ export async function runReviewerEffect(
     // images — Dealer blobs and PR-body links are unreachable in the sandbox.
     // Best-effort: staging nothing (stale/unavailable receipt, unreadable
     // blobs) never fails the review; the prompt's missing-evidence path applies.
-    const developerVisualScreenshots = stageDeveloperVisualQaScreenshots({
+    developerVisualScreenshots = stageDeveloperVisualQaScreenshots({
       worktreePath,
       record: visualQaRecord,
       pinnedHeadSha: headSha,
@@ -730,39 +778,14 @@ export async function runReviewerEffect(
       });
     }
 
-    // NOT-1087 repair round 3: an approved required review must have BOTH
-    // the desktop/375 pair actually available at this head AND a recorded
-    // judgment of it. The prompt already forbids a visual pass without both;
-    // this persists the operator hold the prompt promises when either half
-    // is missing — pair widths recomputed from the captures that were
-    // actually staged (CI shots + staged developer copies), and an explicit
-    // `visual QA: not run` in the evidence assessment counts as unjudged
-    // even when files exist (unreadable/stale shots). The hold record is the
-    // latest `visual_evidence` row, so `readVisualEvidenceHold` parks the
-    // merge at `operator_verification` — no coding round starts for it.
-    if (visualReview.required && result.verdict === "approved") {
-      const pair = visualPairFromNames([
-        ...(resolvedVisualEvidence.files?.["ui-screenshots"]?.files ?? []),
-        ...(developerVisualScreenshots?.files ?? []),
-      ]);
-      const pairComplete = pair.hasDesktop && pair.has375;
-      const explicitlyNotRun = /visual qa:\s*not run/i.test(result.evidenceAssessment);
-      if (!pairComplete || explicitlyNotRun) {
-        persistVisualReviewHold({
-          issueId: issue.id,
-          workerSessionId: sessionId,
-          headSha,
-          baseSha,
-          runId: resolvedVisualEvidence.runId,
-          artifactNames: resolvedVisualEvidence.artifactNames,
-          hasDesktopScreenshot: pair.hasDesktop,
-          has375Screenshot: pair.has375,
-          reason: explicitlyNotRun
-            ? "reviewer approved but recorded `visual QA: not run` for the required desktop/375 review — the pair was not judged"
-            : `required desktop/375 pair was not actually available at this head (available widths: ${pair.widths.join(", ") || "none"} — the 390px CI shot never counts as 375px)`,
-        });
-      }
-    }
+    // NOT-1087 operator round: the post-verdict hold/judged record used to
+    // persist here, BEFORE publication ownership was resolved — a losing
+    // concurrent attempt could then overwrite the winner's hold as the
+    // latest `visual_evidence` row and return the winner's result without
+    // restoring it. It now persists only for the authoritative published
+    // result: `reconcileVisualReviewForPublished` on the claim-owning path
+    // after publish, and `republishAuthoritativeVisualReviewRecord` on the
+    // loser path below.
    } catch (err) {
     // NOT-225: this catch covers worktree setup, diff/prompt build, and deps.spawn —
     // a synchronous spawn throw (e.g. a NUL byte in argv pre-sanitize) used to be
@@ -818,6 +841,14 @@ export async function runReviewerEffect(
         const winnerPolicy: { result: ReviewerResult; finalReviewReason?: string } = truncationOmittedPaths
           ? applyTruncationVerdictPolicy(winnerParsed, truncationOmittedPaths)
           : { result: normalizeReviewerResult(winnerParsed) };
+        // NOT-1087 operator round: this attempt's own pre-spawn resolution
+        // record may be the latest `visual_evidence` row now, sitting on top
+        // of the winner's post-verdict hold/judged record. Re-persist the
+        // winner's authoritative record so the merge gate reads the
+        // published approval's evidence state, never this loser's.
+        if (visualReview?.required && winnerPolicy.result.verdict === "approved") {
+          republishAuthoritativeVisualReviewRecord({ issueId: issue.id, headSha });
+        }
         return {
           kind: "verdict",
           result: winnerPolicy.result,
@@ -849,6 +880,11 @@ export async function runReviewerEffect(
       event: published.event,
       usedCommentFallback: published.usedCommentFallback,
     });
+    // NOT-1087 operator round: this attempt won the publication claim and
+    // its result is now the authoritative published review — persist the
+    // hold/judged record from THIS result (and this attempt's staged pair)
+    // as the latest `visual_evidence` row, after ownership, never before.
+    reconcileVisualReviewForPublished(result);
     createIssueArtifact({
       issueId: issue.id,
       workerSessionId: sessionId,
