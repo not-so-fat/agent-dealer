@@ -1176,6 +1176,20 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     "resources/views/layout.blade.php",
     "templates/form.haml",
     "src/foo.client.ts",
+    // NOT-1087 repair round 3: plain front-end scripts outside the old fixed
+    // directory allowlist — conventional app trees and entry files.
+    "apps/dashboard/src/main.ts",
+    "app/routes/index.ts",
+    "src/routes/home.ts",
+    "src/main.ts",
+    "src/App.ts",
+    "src/pages/Home.ts",
+    "src/hooks/useAuth.ts",
+    "src/screens/Home.ts",
+    "src/layouts/MainLayout.ts",
+    "apps/admin/src/routes.ts",
+    "electron/main.ts",
+    "main.ts",
   ]) {
     assert.equal(isVisualReviewChangedPath(path), true, path);
   }
@@ -1187,6 +1201,19 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     "README.md",
     "server/main.ts",
     "api/index.js",
+    // NOT-1087 repair round 3: clearly backend / neutral locations stay
+    // exempt — backend segments and top-level backend trees veto first,
+    // and a neutral `src/` tree without a front-end segment or entry stem
+    // is not front-end code.
+    "backend/src/main.ts",
+    "apps/api/src/index.ts",
+    "apps/worker/src/index.ts",
+    "services/users/src/handler.ts",
+    "src/handlers/users.ts",
+    "src/server.ts",
+    "src/routes/home.test.ts",
+    "lib/users.ts",
+    "packages/shared/src/types.ts",
   ]) {
     assert.equal(isVisualReviewChangedPath(path), false, path);
   }
@@ -1214,6 +1241,10 @@ test("NOT-1087: path-triggered prompts require desktop + 375px judgment in round
     { label: "front-end ts", input: { diff: diffFor("apps/web/src/lib/format.ts") } },
     { label: "tsx", input: { diff: diffFor("apps/web/src/App.tsx") } },
     { label: "plain js under assets/js", input: { diff: diffFor("assets/js/app.js") } },
+    // NOT-1087 repair round 3: plain front-end TS outside the old allowlist.
+    { label: "plain ts under apps/dashboard/src", input: { diff: diffFor("apps/dashboard/src/main.ts") } },
+    { label: "plain ts under app/routes", input: { diff: diffFor("app/routes/index.ts") } },
+    { label: "plain ts under src/routes", input: { diff: diffFor("src/routes/home.ts") } },
     { label: "blade template", input: { diff: diffFor("resources/views/layout.blade.php") } },
     { label: "changedFiles only", input: { changedFiles: ["src/components/Widget.jsx"] } },
   ];

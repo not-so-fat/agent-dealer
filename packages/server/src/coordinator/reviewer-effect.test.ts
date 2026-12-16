@@ -1022,6 +1022,8 @@ test("NOT-384: available visual evidence stages CI artifacts under the reviewer 
       fs.mkdirSync(destDir, { recursive: true });
       fs.writeFileSync(path.join(destDir, "issues-home-1440x900.png"), `png-${name}`);
       fs.writeFileSync(path.join(destDir, "issues-home-390x800.png"), `png-${name}`);
+      // NOT-1087 repair round 3: a required review's pair needs exactly-375px.
+      fs.writeFileSync(path.join(destDir, "issues-home-375x812.png"), `png-${name}`);
       if (name === "ui-diff") fs.writeFileSync(path.join(destDir, "SUMMARY.md"), "## UI diff\n\nhead: `h`\n");
     },
   };
@@ -1050,4 +1052,67 @@ test("NOT-384: available visual evidence stages CI artifacts under the reviewer 
   assert.equal(JSON.parse(visual!.contentJson!).state, "available");
   assert.equal(fs.existsSync(stagingDir), false, "the staging directory is gone after the attempt");
   assert.equal(fs.existsSync(seenCwd), false, "the reviewer worktree is removed after the attempt");
+});
+
+// NOT-1087 repair round 3: an approved required review whose only current-head
+// captures are the legacy 1440px+390px CI set (no exactly-375px shot) must
+// persist an operator hold — the latest visual_evidence record is the
+// unjudged-pair hold and the merge-gate reader returns it, so auto-merge
+// cannot proceed on the code-only approval.
+test("NOT-1087: approved required review with only 1440+390 captures persists an operator hold", async () => {
+  const { readVisualEvidenceHold } = await import("./reviewer-visual-evidence.js");
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  const uiSpawn: SpawnFn = async (input) => {
+    fs.mkdirSync(path.join(input.cwd, "apps", "web", "src"), { recursive: true });
+    fs.writeFileSync(path.join(input.cwd, "apps", "web", "src", "app.tsx"), "export const App = () => null;\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "ui change");
+    return { exitCode: 0, transcript: "Implementation conclusion: changed the web app.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: uiSpawn, github }));
+  startWorkflow(issueId);
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: UI change did not reach reviewing");
+  const headSha = getIssue(issueId)!.headSha!;
+
+  let seenPrompt = "";
+  const fetcher = {
+    async findRunForHead({ headSha: runHeadSha }: { cwd: string; headSha: string }) {
+      return { databaseId: 4242, headSha: runHeadSha, conclusion: "success", status: "completed" };
+    },
+    async downloadArtifact({ name, destDir }: { cwd: string; runId: number; name: string; destDir: string }) {
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(path.join(destDir, "issues-home-1440x900.png"), `png-${name}`);
+      fs.writeFileSync(path.join(destDir, "issues-home-390x800.png"), `png-${name}`);
+      if (name === "ui-diff") fs.writeFileSync(path.join(destDir, "SUMMARY.md"), "## UI diff\n\nhead: `h`\n");
+    },
+  };
+  const capturingSpawn: ReviewerSpawnFn = async (input) => {
+    seenPrompt = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+  );
+  await pump(1);
+
+  // The prompt still requires desktop+375 judgment and names the partial shots.
+  assert.match(seenPrompt, /## Visual review required/);
+  assert.match(seenPrompt, /390px shot never counts as the 375px judgment/);
+  assert.match(seenPrompt, /Partial staged captures exist/);
+  // Code-only approval stands (final_review park; manual merge gate decides),
+  // but the persisted hold blocks auto-merge at operator_verification.
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  const visualRecords = listArtifactsForIssue(issueId).filter((a) => a.kind === "visual_evidence");
+  assert.ok(visualRecords.length >= 2, "expected the resolution record plus the post-verdict hold");
+  const latest = JSON.parse(visualRecords[0]!.contentJson!);
+  assert.equal(latest.state, "missing");
+  assert.equal(latest.visualReviewRequired, true);
+  assert.equal(latest.visualReviewJudged, false);
+  assert.equal(latest.hasDesktopScreenshot, true);
+  assert.equal(latest.has375Screenshot, false);
+  const hold = readVisualEvidenceHold(issueId, headSha);
+  assert.ok(hold, "gate reader must hold the 390-only approved head");
+  assert.ok(hold!.missingArtifacts.includes("375px-screenshots"));
 });
