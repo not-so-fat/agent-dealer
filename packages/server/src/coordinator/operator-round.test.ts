@@ -1027,6 +1027,34 @@ test("secret-looking 40+ char tokens are still redacted", () => {
   }
 });
 
+// NOT-1107: a slug segment starting with a secret prefix ("skips-policy", "ghost-…")
+// was cut by the prefix rule — \b matches after a hyphen and no separator was
+// required after the prefix — so the carried fingerprint never matched.
+test("NOT-1107: fingerprints whose segment starts with a secret prefix survive redaction and match the carried findings", () => {
+  const skips = "explicit-pick-same-revision-skips-policy";
+  const ghost = "adds-ghost-retry-on-failure";
+  assert.equal(redactSensitive(skips), skips);
+  assert.equal(redactSensitive(ghost), ghost);
+  const carried: OperatorCarriedFinding[] = [
+    { fingerprint: skips, severity: "blocking", title: "A", rationale: "a" },
+    { fingerprint: ghost, severity: "blocking", title: "B", rationale: "b" },
+  ];
+  const report = fixedReport([
+    { fingerprint: skips, disposition: "fixed", blocking: true, rationale: "fixed" },
+    { fingerprint: ghost, disposition: "fixed", blocking: true, rationale: "fixed" },
+  ]);
+  const extracted = extractOperatorReport(transcript(report));
+  assert.equal(extracted.report !== null, true, extracted.error);
+  assert.equal(evaluate(extracted.report, { findings: carried }).kind, "proceed");
+
+  const mixed = redactSensitive(
+    "fp explicit-pick-same-revision-skips-policy key sk-ant-api03-abcdefghijklmnop and ghp_abcdefghijklmnopqrstuvwxyz123456"
+  );
+  assert.equal(mixed, "fp explicit-pick-same-revision-skips-policy key [REDACTED] and [REDACTED]");
+  assert.equal(mixed.includes("sk-ant-api03-abcdefghijklmnop"), false, mixed);
+  assert.equal(mixed.includes("ghp_abcdefghijklmnopqrstuvwxyz123456"), false, mixed);
+});
+
 // ---------------------------------------------------------------------------
 // NOT-1081: before-fix reproductions (`expected_fail`) and sandbox-unavailable
 // commands must not false-hold the round as `local validation failed`.
