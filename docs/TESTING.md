@@ -56,9 +56,9 @@ runs without it still build first.
 - **Ready end-to-end ≤ 4 minutes**: from a PR becoming ready to all
   required checks reporting. This is the budget the merge path waits on,
   so suite growth is visible there immediately.
-- **Unit tests step target ≤ 140s** in the `verify` job (server +
+- **Unit tests step target ≤ 149s** in the `verify` job (server +
   ci-visual + web), enforced by the step itself: it prints the elapsed
-  seconds and fails a green run that exceeds 140s. Baseline when the
+  seconds and fails a green run that exceeds 149s. Baseline when the
   budget work started (2026-12-15): median 183.5s across the last 12
   green PR runs. NOT-1085 (timer-leak fixes, native TS loader, one more
   concurrent file) brought it to 144s on CI (run 49759399903), and the
@@ -66,18 +66,20 @@ runs without it still build first.
   headroom; the original 90s target did not hold on the 4-vCPU runner,
   which is now CPU-bound (summed per-file wall ÷ 4 ≈ step wall).
   NOT-1117 (shared fixtures in the five heaviest files, rule 3 below)
-  lowered it to 140s. The headroom comes from the measured runner
-  variance in the NOT-1117 timing table below, not from the fixture
-  saving alone. The step fails loudly (and still prints the per-file
+  lowered it to 149s. A first cut to 140s failed on a slow runner
+  (main run 49902495378: 141s, all tests green). The measured runner
+  variance in the NOT-1117 timing table below sets the headroom, not
+  the fixture saving. The step fails loudly (and still prints the per-file
   profile) when a slow runner exceeds it. Raise the budget only with
   a new measurement.
-- **Whole `verify` job ≤ 175s** (install + version check + build + unit
+- **Whole `verify` job ≤ 189s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
-  `Verify job duration: <seconds>s (budget 175s)` measured from its
+  `Verify job duration: <seconds>s (budget 189s)` measured from its
   first step and fails a green run over budget. Baseline median was
   233s; after NOT-1085 the job is about 177s (32s before the Unit step
-  + 144s Unit + ~1s boot gate), so 175s is the 140s Unit budget plus
-  that fixed (~35s) overhead (NOT-1117 timing table below).
+  + 144s Unit + ~1s boot gate), so 189s is the 149s Unit budget plus
+  that fixed (~35s) overhead, capped below the former 190s (NOT-1117
+  timing table below).
   There is no separate Type check
   step in CI: every workspace build already runs `tsc` over the same
   program (and fails on type errors), so a second typecheck pass was
@@ -161,13 +163,24 @@ SQLite migrate, git fixture repos). Rules, in order:
    | [49875943722](https://github.com/not-so-fat/agent-dealer/actions/runs/49875943722) | PR | 90s | 121s | 31.6s | 15.7s | 14.0s | 11.9s | 15.4s |
    | [49876501985](https://github.com/not-so-fat/agent-dealer/actions/runs/49876501985) | main | 103s | 128s | 48.1s | 26.8s | 21.2s | 18.9s | 14.2s |
 
-   Typical runners take 90–103s Unit and 121–128s Verify. The 144s/178s
-   run is a slow-runner outlier: its summed server time was 521s
-   versus 325–378s on the others, and every file was slower, not
-   only these five. The 140s/175s budgets leave at least 37s/47s of
-   headroom over typical runners. They are below the slow outlier,
-   so the fixture saving has to absorb that outlier. The
-   after-change CI run for this change is linked in PR #311.
+   After-change CI on the same runner class ("Five files" is the
+   summed wall time of the five files):
+
+   | Run | Event | Unit | Verify | Five files | Server summed |
+   | --- | --- | --- | --- | --- | --- |
+   | [49901893703](https://github.com/not-so-fat/agent-dealer/actions/runs/49901893703) | PR #311 head | 90s | 124s | 85.7s | 325.3s |
+   | [49902495378](https://github.com/not-so-fat/agent-dealer/actions/runs/49902495378) | main after #311 | 141s | 174s | 154.2s | 508.7s |
+
+   Typical runners take 90–103s Unit and 121–128s Verify both before
+   and after. Slow runners take 141–144s Unit and 174–178s Verify:
+   every file is slower, including the untouched web suite, and
+   summed server time reaches 509–521s against 325–378s on typical
+   runners. On CI the fixture saving is small: the five files went
+   from 88.6–89.6s summed to 85.7s on quiet runners, and from 163.5s
+   to 154.2s on slow ones. The variance between runners is far larger than that saving. The 149s/189s
+   budgets are the highest values the ticket allows (below
+   150s/190s), and they keep 5s/11s of headroom over the slowest runner observed.
+   140s/175s was tried first and failed on the 141s run.
 
    Local full `npm run test:unit`, base `main` 35649db vs head (main
    merged in). Both were built first as in CI and ran back to back
