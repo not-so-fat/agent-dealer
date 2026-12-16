@@ -1142,3 +1142,95 @@ test("NOT-1081: an unavailable command without a summary fails the contract at v
     assert.equal(evaluate(null, { reportError: extracted.error }).kind, "reask");
   }
 });
+
+// NOT-1080: the NOT-1068 shape — the validation object is left unclosed, so
+// finalSha and exception nest inside it and the fence no longer parses. The
+// nested validation object parses on its own and is report-like, but it is
+// not a top-level object: recovery must refuse it and surface the repairable
+// not-valid-JSON error so the one corrected-report re-ask fires, instead of
+// accepting it as a sparse report and holding genuinely on missing validation.
+test("NOT-1080: a fence with validation left unclosed (finalSha/exception nested) yields no report and re-asks once", () => {
+  const malformed = `{
+  "findings": [
+    {"fingerprint":"regression-a","disposition":"fixed","blocking":true,"rationale":"Reproduced; fixed."},
+    {"fingerprint":"regression-b","disposition":"fixed","blocking":true,"rationale":"Reproduced; fixed."}
+  ],
+  "validation": {"commands":[{"command":"npm test -- operator","result":"pass","summary":"ok"}],"passed":true,
+  "finalSha":"${HEAD}",
+  "exception":null
+}`;
+  const extracted = extractOperatorReport(
+    `operator session prose\n${FENCE}operator-round\n${malformed}\n${FENCE}\n`
+  );
+  assert.equal(extracted.report, null, "a report built from the nested validation object must never win");
+  assert.equal(extracted.error, "the operator-round report is not valid JSON");
+
+  const decision = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+  assert.equal(decision.kind, "reask");
+  if (decision.kind === "reask") {
+    assert.equal(decision.error, "the operator-round report is not valid JSON");
+  }
+});
+
+// NOT-1080 repair: the same malformed-fence rule for arrays — a balanced valid
+// report object nested inside an unclosed `[` is at JSON depth 1, not a
+// top-level object. Recovery must refuse it and surface the repairable
+// not-valid-JSON error so the one corrected-report re-ask fires.
+test("NOT-1080 repair: a valid report nested in an unclosed array yields no report and re-asks once", () => {
+  const arrayNested = `[${JSON.stringify(fixedReport(FIXED_OMITTED))}`;
+  const extracted = extractOperatorReport(
+    `operator session prose\n${FENCE}operator-round\n${arrayNested}\n${FENCE}\n`
+  );
+  assert.equal(extracted.report, null, "a report built from the array-nested object must never win");
+  assert.equal(extracted.error, "the operator-round report is not valid JSON");
+
+  const decision = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+  assert.equal(decision.kind, "reask");
+  if (decision.kind === "reask") {
+    assert.equal(decision.error, "the operator-round report is not valid JSON");
+  }
+});
+
+// NOT-1080 repair round 3: a mismatched closer must never return the scan to
+// top-level. Counting both closer kinds let `[}` or `{]` "close" the wrong
+// opener, so the balanced valid report after it was recovered as top-level.
+// The delimiter stack ignores mismatched closers, so the report stays nested
+// (or inside the malformed outer span) and recovery surfaces the repairable
+// not-valid-JSON error so the one corrected-report re-ask fires.
+test("NOT-1080 repair: a mismatched closer cannot expose a nested report as top-level", () => {
+  const valid = JSON.stringify(fixedReport(FIXED_OMITTED));
+  const malformedForms = [`[}${valid}`, `{]${valid}`, `[}${valid}]`, `{]${valid}}`];
+  for (const [index, content] of malformedForms.entries()) {
+    const extracted = extractOperatorReport(
+      `operator session prose\n${FENCE}operator-round\n${content}\n${FENCE}\n`
+    );
+    assert.equal(extracted.report, null, `mismatched-closer form ${index} must yield no report built from a nested object`);
+    assert.equal(extracted.error, "the operator-round report is not valid JSON", `form ${index}`);
+
+    const decision = evaluate(null, { reportError: extracted.error, reportReaskAttempts: 0 });
+    assert.equal(decision.kind, "reask", `form ${index}`);
+    if (decision.kind === "reask") {
+      assert.equal(decision.error, "the operator-round report is not valid JSON", `form ${index}`);
+    }
+  }
+});
+
+// NOT-1080 repair round 4: an unmatched prose quote before a valid top-level
+// report must not hide it. String mode begins only inside a tracked JSON
+// delimiter, so a `"` at depth 0 (prose punctuation) cannot suppress the
+// report's opening `{`; the valid object is still recovered (NOT-1004/1008).
+test("NOT-1080 repair: an unmatched prose quote before a valid top-level report does not hide it", () => {
+  const canonical = extractOperatorReport(transcript(fixedReport(FIXED_OMITTED)));
+  assert.equal(canonical.report !== null, true, canonical.error);
+  const valid = JSON.stringify(fixedReport(FIXED_OMITTED));
+  const forms: Array<[string, string]> = [
+    ["operator-round fence", `prose\n${FENCE}operator-round\nIntro "note\n${valid}\n${FENCE}\n`],
+    ["bare prose", `Intro "note\n${valid}`],
+  ];
+  for (const [label, wrapped] of forms) {
+    const extracted = extractOperatorReport(wrapped);
+    assert.equal(extracted.report !== null, true, `${label}: ${extracted.error}`);
+    assert.deepEqual(extracted.report, canonical.report, label);
+    assert.equal(evaluate(extracted.report).kind, "proceed", `${label}: a recovered valid report needs no re-ask`);
+  }
+});
