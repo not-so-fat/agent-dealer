@@ -23,7 +23,13 @@ reporter (`scripts/test/per-file-timing-reporter.mjs`, alongside the
 default spec reporter on stdout; opt out locally with
 `AGENT_DEALER_TEST_NO_FILE_TIMING=1`), so every CI Unit tests log ends
 with `[agent-dealer] per-file <wall>s <file> tests=… pass=… fail=…
-testTime=<tests-only>s` lines, slowest first.
+testTime=<tests-only>s` lines, slowest first, followed by one
+`[agent-dealer] suite-summary files=… tests=… pass=… fail=… summed=…s`
+line per suite. The CI Unit tests step echoes both suite-summary lines
+and fails a green run under the count floors (server suite ≥ 2918
+tests, web suite ≥ 347 tests; the 2026-12-15 main counts), so silently
+dropped tests cannot pass as a speedup. Update the floors only when a
+test removal was approved under the per-ticket budget below.
 
 The server-suite runner loads TypeScript with Node's native
 `--experimental-transform-types` plus a `.js`→`.ts` resolve hook
@@ -53,8 +59,14 @@ runs without it still build first.
   fell 262.5s → 153.7s, and after its native-loader change 183.4s →
   93.9s on the same local harness (identical test inventory; see the
   NOT-1085 PR body for the per-file profile).
-- **Whole `verify` job ≤ 150s** (install + version check + build +
-  typecheck + unit + boot gate). Baseline median was 233s.
+- **Whole `verify` job ≤ 150s** (install + version check + build + unit
+  + boot gate), enforced by the job's final step: it prints
+  `Verify job duration: <seconds>s (budget 150s)` measured from its
+  first step and fails a green run over budget. Baseline median was
+  233s. There is no separate Type check step in CI: every workspace
+  build already runs `tsc` over the same program (and fails on type
+  errors), so a second typecheck pass was pure re-checking (~12s on CI;
+  `npm run typecheck` remains the local entry point).
 
 A change that pushes a budget over target needs its cost named in the
 PR body, not discovered by the next dozen PRs.
@@ -175,4 +187,9 @@ max(longest file, summed ÷ *n*), and heavyweight per-child loaders
 — prefer the lightest loader that loads the suite. The CI log's
 per-file lines for a head are the authoritative after-profile for
 that head; local runs are for finding the lever, not for quoting
-against CI.
+against CI. To extract a head's profile from its verify run:
+`gh run view <run-id> --log | grep '\[agent-dealer\] per-file'`
+(the first 15 lines are the 15 slowest files; the two
+`suite-summary` lines and the `Unit tests step duration` /
+`Verify job duration` echoes are the count and budget evidence, all
+enforced in-step so a green check already proves them).

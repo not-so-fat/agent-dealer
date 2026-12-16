@@ -80,6 +80,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # NOT-1085 r3: first step records the job start so the final step can
+      # enforce (and print) the whole-job 150s budget from docs/TESTING.md.
+      # A green verify therefore proves job <= 150s without anyone having
+      # to transcribe `gh run view` durations into the PR body.
+      - name: Record job start
+        run: date +%s > "$RUNNER_TEMP/verify-job-start.txt"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -95,11 +102,14 @@ jobs:
       - name: Version consistency
         run: npm run release:check
 
+      # NOT-1085 r3: no separate Type check step. Every workspace build runs
+      # tsc over the same program a typecheck would (shared and server emit
+      # via tsc, web via tsc -b), and tsc exits non-zero on any type error,
+      # so the former step re-checked identical programs for ~12s of CI
+      # time (19s measured locally). `npm run typecheck` still exists for
+      # local use; CI coverage is unchanged because the build fails first.
       - name: Build workspaces
         run: npm run build
-
-      - name: Type check
-        run: npm run typecheck
 
       - name: Unit tests
         id: unit
@@ -116,14 +126,44 @@ jobs:
         # codes pass through unchanged (baseline-failure step below keys
         # off steps.unit.outcome).
         run: |
+          unit_log="$RUNNER_TEMP/unit-tests.log"
           start=$(date +%s)
-          status=0
-          npm run test:unit || status=$?
+          set +e
+          npm run test:unit 2>&1 | tee "$unit_log"
+          status=${PIPESTATUS[0]}
+          set -e
           elapsed=$(( $(date +%s) - start ))
           echo "Unit tests step duration: ${elapsed}s (budget 90s)"
-          if [ "$status" -eq 0 ] && [ "$elapsed" -gt 90 ]; then
-            echo "::error::Unit tests exceeded the 90s budget (${elapsed}s). See docs/TESTING.md."
-            exit 1
+          # NOT-1085 r3: the per-file reporter ends each suite with a
+          # [agent-dealer] suite-summary line (server suite first, web
+          # second). Echo both lines as the count evidence and fail a
+          # green run below the floors, so dropped tests cannot pass as
+          # a speedup. Floors are the 2026-12-15 main counts; update them
+          # only when a removed test was approved (docs/TESTING.md).
+          server_line=$(grep '^\[agent-dealer\] suite-summary' "$unit_log" | sed -n '1p' || true)
+          web_line=$(grep '^\[agent-dealer\] suite-summary' "$unit_log" | sed -n '2p' || true)
+          echo "Server suite summary: ${server_line:-MISSING}"
+          echo "Web suite summary: ${web_line:-MISSING}"
+          server_tests=$(printf '%s' "$server_line" | sed -E 's/.* tests=([0-9]+).*/\1/')
+          web_tests=$(printf '%s' "$web_line" | sed -E 's/.* tests=([0-9]+).*/\1/')
+          counts_ok=1
+          case "$server_tests" in
+            ''|*[!0-9]*) counts_ok=0 ;;
+            *) if [ "$server_tests" -lt 2918 ]; then counts_ok=0; fi ;;
+          esac
+          case "$web_tests" in
+            ''|*[!0-9]*) counts_ok=0 ;;
+            *) if [ "$web_tests" -lt 347 ]; then counts_ok=0; fi ;;
+          esac
+          if [ "$status" -eq 0 ]; then
+            if [ "$elapsed" -gt 90 ]; then
+              echo "::error::Unit tests exceeded the 90s budget (${elapsed}s). See docs/TESTING.md."
+              status=1
+            fi
+            if [ "$counts_ok" -ne 1 ]; then
+              echo "::error::Unit test counts below floors (server tests=${server_tests} floor 2918; web tests=${web_tests} floor 347). See docs/TESTING.md."
+              status=1
+            fi
           fi
           exit "$status"
 
@@ -167,4 +207,23 @@ jobs:
           fi
           if [ -f server.log ]; then
             tail -n 50 server.log || true
+          fi
+
+      # NOT-1085 r3: enforce and print the whole-job budget (docs/TESTING.md:
+      # verify <= 150s, baseline median 233s). Measured from the Record job
+      # start step to here; the echoed line is the duration evidence in the
+      # log, and a green verify proves the budget held.
+      - name: Verify job duration budget
+        if: always()
+        run: |
+          start_file="$RUNNER_TEMP/verify-job-start.txt"
+          if [ ! -f "$start_file" ]; then
+            echo "::error::Verify job start timestamp missing; cannot prove the 150s job budget."
+            exit 1
+          fi
+          elapsed=$(( $(date +%s) - $(cat "$start_file") ))
+          echo "Verify job duration: ${elapsed}s (budget 150s)"
+          if [ "$elapsed" -gt 150 ]; then
+            echo "::error::Verify job exceeded the 150s budget (${elapsed}s). See docs/TESTING.md."
+            exit 1
           fi

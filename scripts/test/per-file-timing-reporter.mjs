@@ -73,10 +73,25 @@ export default async function* perFileTimingReporter(source) {
   ];
   for (const [file, f] of sorted) {
     lines.push(
-      `[agent-dealer] per-file ${(f.durationMs / 1000).toFixed(3)}s ${displayName(file)} tests=${f.tests} pass=${f.pass} fail=${f.fail}${
+      `[agent-dealer] per-file ${(f.durationMs / 1000).toFixed(3)}s ${displayName(file)} tests=${f.tests ?? 0} pass=${f.pass ?? 0} fail=${f.fail ?? 0}${
         f.testMs ? ` testTime=${(f.testMs / 1000).toFixed(3)}s` : ""
       }`,
     );
   }
+  // NOT-1085 r3: one machine-readable aggregate per suite run. The CI Unit
+  // tests step greps these lines and fails a green run whose counts fall
+  // below the floors (server >=2918, web >=347), so silently dropped tests
+  // cannot pass as a speedup. Keep the format stable: key=value pairs.
+  const totals = sorted.reduce(
+    (acc, [, f]) => ({
+      tests: acc.tests + (f.tests ?? 0),
+      pass: acc.pass + (f.pass ?? 0),
+      fail: acc.fail + (f.fail ?? 0),
+    }),
+    { tests: 0, pass: 0, fail: 0 },
+  );
+  lines.push(
+    `[agent-dealer] suite-summary files=${sorted.length} tests=${totals.tests} pass=${totals.pass} fail=${totals.fail} summed=${(totalMs / 1000).toFixed(1)}s`,
+  );
   yield `${lines.join("\n")}\n`;
 }
