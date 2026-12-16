@@ -1,7 +1,13 @@
 // packages/server/src/coordinator/prompts.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildDeveloperPrompt, buildReviewerPrompt, CI_BUDGET_PROMPT_LINES } from "./prompts.js";
+import {
+  buildDeveloperPrompt,
+  buildReviewerPrompt,
+  CI_BUDGET_PROMPT_LINES,
+  isVisualReviewChangedPath,
+  reviewerVisualReviewRequirement,
+} from "./prompts.js";
 
 const taskSnapshot = {
   title: "Add widget",
@@ -1147,4 +1153,276 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
   );
   assert.match(reask, /Record only commands run at the final head/);
   assert.match(reask, /never record either as `"fail"`/);
+});
+
+// NOT-1087: changed-path classification — templates, stylesheets, and
+// front-end JS/TSX-equivalents trigger visual review; a backend-only script
+// path does not. The screenshots-mention trigger is case-insensitive and
+// independent of any changed path.
+test("NOT-1087: visual-review path classification and screenshot-mention trigger", () => {
+  for (const path of [
+    "apps/web/src/pages/issues.html",
+    "src/templates/card.erb",
+    "apps/web/src/styles/app.css",
+    "apps/web/src/styles/theme.scss",
+    "apps/web/src/App.tsx",
+    "src/components/Widget.jsx",
+    "apps/web/src/lib/format.ts",
+    "client/main.js",
+    "assets/js/app.js",
+    "app/javascript/application.js",
+    "renderer/main.ts",
+    "views/page.pug",
+    "resources/views/layout.blade.php",
+    "templates/form.haml",
+    "src/foo.client.ts",
+    // NOT-1087 repair round 3: plain front-end scripts outside the old fixed
+    // directory allowlist — conventional app trees and entry files.
+    "apps/dashboard/src/main.ts",
+    "app/routes/index.ts",
+    "src/routes/home.ts",
+    "src/main.ts",
+    "src/App.ts",
+    "src/pages/Home.ts",
+    "src/hooks/useAuth.ts",
+    "src/screens/Home.ts",
+    "src/layouts/MainLayout.ts",
+    "apps/admin/src/routes.ts",
+    "electron/main.ts",
+    "main.ts",
+    // Operator round: hyphen-delimited front-end tokens inside a longer
+    // segment count even when the file stem is neutral (`store.ts`).
+    "packages/web-client/src/store.ts",
+    "packages/frontend/src/store.ts",
+    "apps/web-client/src/store.ts",
+  ]) {
+    assert.equal(isVisualReviewChangedPath(path), true, path);
+  }
+  for (const path of [
+    "packages/server/src/coordinator/prompts.ts",
+    "packages/server/src/coordinator/reviewer-effect.ts",
+    "apps/server/api.ts",
+    "scripts/ci-visual/plan.ts",
+    "README.md",
+    "server/main.ts",
+    "api/index.js",
+    // NOT-1087 repair round 3: clearly backend / neutral locations stay
+    // exempt — backend segments and top-level backend trees veto first,
+    // and a neutral `src/` tree without a front-end segment or entry stem
+    // is not front-end code.
+    "backend/src/main.ts",
+    "apps/api/src/index.ts",
+    "apps/worker/src/index.ts",
+    "services/users/src/handler.ts",
+    "src/handlers/users.ts",
+    "src/server.ts",
+    "src/routes/home.test.ts",
+    "lib/users.ts",
+    "packages/shared/src/types.ts",
+    // Operator round: a bare `apps` segment is not a front-end signal — a
+    // conventionally back-end app tree with neutral stems stays exempt,
+    // and a generic entry stem alone does not rescue it either.
+    "apps/payments/src/processor.ts",
+    "apps/billing/src/handler.ts",
+    "apps/payments/src/index.ts",
+  ]) {
+    assert.equal(isVisualReviewChangedPath(path), false, path);
+  }
+  assert.deepEqual(
+    reviewerVisualReviewRequirement({ acceptanceCriteria: "Attach SCREENSHOTS of the new page." }),
+    { required: true, visualChangedPaths: [], screenshotMention: true }
+  );
+  assert.deepEqual(
+    reviewerVisualReviewRequirement({
+      acceptanceCriteria: "Widget renders.",
+      diff: "diff --git a/x b/x\n+added\n",
+    }),
+    { required: false, visualChangedPaths: [], screenshotMention: false }
+  );
+});
+
+// NOT-1087: each independent changed-path trigger renders the visual-review
+// obligation in round 1 AND repair prompts, with the self-contained
+// pb_ui_principle rubric, the non-substitutes, and the verdict mapping.
+test("NOT-1087: path-triggered prompts require desktop + 375px judgment in round 1 and repair", () => {
+  const diffFor = (path: string) => `diff --git a/${path} b/${path}\n+changed\n`;
+  const cases: Array<{ label: string; input: object }> = [
+    { label: "template", input: { diff: diffFor("apps/web/src/pages/issues.html") } },
+    { label: "css", input: { diff: diffFor("apps/web/src/styles/app.css") } },
+    { label: "front-end ts", input: { diff: diffFor("apps/web/src/lib/format.ts") } },
+    { label: "tsx", input: { diff: diffFor("apps/web/src/App.tsx") } },
+    { label: "plain js under assets/js", input: { diff: diffFor("assets/js/app.js") } },
+    // NOT-1087 repair round 3: plain front-end TS outside the old allowlist.
+    { label: "plain ts under apps/dashboard/src", input: { diff: diffFor("apps/dashboard/src/main.ts") } },
+    { label: "plain ts under app/routes", input: { diff: diffFor("app/routes/index.ts") } },
+    { label: "plain ts under src/routes", input: { diff: diffFor("src/routes/home.ts") } },
+    { label: "blade template", input: { diff: diffFor("resources/views/layout.blade.php") } },
+    { label: "changedFiles only", input: { changedFiles: ["src/components/Widget.jsx"] } },
+  ];
+  for (const { label, input } of cases) {
+    for (const round of [1, 2]) {
+      const prompt = buildReviewerPrompt({ ...reviewerBase, ...input, round });
+      assert.match(prompt, /## Visual review required — judge desktop \(1440px\+\) and 375px screenshots against pb_ui_principle/, `${label} round ${round}`);
+      assert.match(prompt, /actual current-head screenshots for EACH changed screen/, label);
+      assert.match(prompt, /1440px or wider/, label);
+      assert.match(prompt, /exactly 375px/, label);
+      assert.match(prompt, /record per screen and width: the image you opened, its width, and your observations/, label);
+      assert.match(prompt, /Links in the PR body \(your sandbox cannot open them\), visual-QA or CI receipts, DOM text or DOM captures, and the existing 390px CI shot cannot substitute/, label);
+      assert.match(prompt, /390px shot never counts as the 375px judgment/, label);
+      assert.match(prompt, /Size content and spacing by complexity/, label);
+      assert.match(prompt, /Eliminate wasted space/, label);
+      assert.match(prompt, /Do not repeat headings/, label);
+      assert.match(prompt, /Keep small-cell controls compact and unwrapped/, label);
+      assert.match(prompt, /oversized or wrapping pills are defects/, label);
+      assert.match(prompt, /Align controls and links consistently/, label);
+      assert.match(prompt, /scattered links or controls are defects/, label);
+      assert.match(prompt, /Show configuration first, details on demand/, label);
+      assert.match(prompt, /pb_ui_principle Gotchas and Checklist at BOTH widths/, label);
+      assert.match(prompt, /Fixable visual defect at either width: record a "blocking" finding/, label);
+      assert.match(prompt, /use "changes_requested" — even when all functional requirements pass/, label);
+      assert.match(prompt, /literally mandate the defect: record the blocking conflict/, label);
+      assert.match(prompt, /specific non-empty "productScopeQuestion" naming the mandated defect/, label);
+      assert.match(prompt, /Clean desktop \+ 375px pair with every other gate met: "approved" is allowed only after both widths are judged/, label);
+      assert.match(prompt, /Visual-review gate: "approved" additionally requires the visual review above/, label);
+    }
+  }
+});
+
+// NOT-1087: the acceptance-criteria trigger alone (no UI path, no CI visual
+// evidence, no Deck) still requires visual review; a backend-only change
+// without the mention keeps exactly the existing rules (no new section).
+test("NOT-1087: criteria-alone screenshot mention triggers without Visual CI; backend-only does not", () => {
+  const backendDiff = "diff --git a/packages/server/src/api.ts b/packages/server/src/api.ts\n+changed\n";
+  const criteriaOnly = buildReviewerPrompt({
+    ...reviewerBase,
+    diff: backendDiff,
+    taskSnapshot: { ...taskSnapshot, acceptanceCriteria: "Attach ScreenShots at desktop and mobile widths." },
+  });
+  assert.match(criteriaOnly, /## Visual review required/);
+  assert.match(criteriaOnly, /the acceptance criteria mention screenshots/);
+  assert.doesNotMatch(criteriaOnly, /## Visual evidence/);
+
+  const backendOnly = buildReviewerPrompt({ ...reviewerBase, diff: backendDiff });
+  assert.doesNotMatch(backendOnly, /## Visual review required/);
+  assert.doesNotMatch(backendOnly, /pb_ui_principle/);
+  assert.doesNotMatch(backendOnly, /Visual-review gate/);
+  assert.equal(
+    buildReviewerPrompt({ ...reviewerBase, diff: backendDiff, changedFiles: ["packages/server/src/api.ts"] }),
+    backendOnly
+  );
+});
+
+// NOT-1087: a missing/stale/unreadable required viewport names the exact gap
+// as "visual QA: not run" and follows the existing operator evidence handling:
+// no blocking finding, no escalation and no productScopeQuestion (missing
+// evidence is not product scope — routeVerdict would park that as a
+// product_scope_decision), verdict on the code alone, and Dealer's
+// operator_verification gate holds the merge (supply/verify/waive) with no
+// coding round solely for unavailable evidence.
+test("NOT-1087: missing required viewport uses operator evidence handling, no blocking finding or product-scope escalation for missing evidence", () => {
+  const prompt = buildReviewerPrompt({
+    ...reviewerBase,
+    diff: "diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n+changed\n",
+    visualEvidence: {
+      state: "missing",
+      headSha: "b".repeat(40),
+      baseSha: "a".repeat(40),
+      runId: null,
+      staged: null,
+      summary: null,
+      files: null,
+      reason: "no Visual workflow run found for head bbbbbbbb",
+    },
+  });
+  assert.match(prompt, /## Visual review required/);
+  assert.match(prompt, /Missing, stale \(another commit's shot\), wrong-width, or unreadable required viewport: never record a visual pass/);
+  assert.match(prompt, /Name the exact gap in "evidenceAssessment" as `visual QA: not run \(/);
+  assert.match(prompt, /add NO blocking finding solely for unavailable evidence/);
+  assert.match(prompt, /missing evidence is operator evidence, not product scope/);
+  assert.match(prompt, /never use "escalated" or set "productScopeQuestion" for it/);
+  assert.match(prompt, /operator_verification gate then holds the merge until a human operator supplies, verifies, or waives the missing screenshots/);
+  assert.match(prompt, /no coding round starts solely for unavailable evidence/);
+  assert.match(prompt, /Missing evidence is operator evidence, not product scope and not a defect/);
+  assert.doesNotMatch(prompt, /productScopeQuestion" naming the missing operator evidence/);
+  assert.doesNotMatch(prompt, /override softer missing-evidence handling/);
+});
+
+// NOT-1087: available CI evidence (1440px + 390px staged shots) names the
+// staged copies for the desktop judgment but never satisfies 375px.
+test("NOT-1087: staged CI shots support desktop judgment but 390px never counts as 375px", () => {
+  const prompt = buildReviewerPrompt({
+    ...reviewerBase,
+    diff: "diff --git a/apps/web/src/styles/app.css b/apps/web/src/styles/app.css\n+changed\n",
+    visualEvidence: {
+      state: "available",
+      headSha: "b".repeat(40),
+      baseSha: "a".repeat(40),
+      runId: 42,
+      staged: {
+        stagedDir: "/wt/.agent-dealer-visual",
+        screenshotsDir: "/wt/.agent-dealer-visual/ui-screenshots",
+        baselineDir: "/wt/.agent-dealer-visual/ui-baseline",
+        diffDir: "/wt/.agent-dealer-visual/ui-diff",
+        summaryPath: "/wt/.agent-dealer-visual/ui-diff/SUMMARY.md",
+      },
+      summary: "## UI diff (base vs head, report-only)",
+      files: {
+        "ui-screenshots": { files: ["issues-home-1440x900.png", "issues-home-390x800.png"], total: 2 },
+        "ui-baseline": { files: ["issues-home-1440x900.png"], total: 1 },
+        "ui-diff": { files: ["SUMMARY.md"], total: 1 },
+      },
+      reason: null,
+    },
+  });
+  assert.match(prompt, /CI screenshots \(read-only staged copies\): `\/wt\/\.agent-dealer-visual\/ui-screenshots\//);
+  assert.match(prompt, /the existing 390px CI shot cannot substitute for opening the images — the 390px shot never counts as the 375px judgment/);
+  assert.match(prompt, /at exactly 375px width/);
+});
+
+// NOT-1087: staged developer screenshots are named as openable read-only
+// copies; the receipt section then directs the reviewer to judge the images
+// instead of saying they cannot be viewed. Without staging, the existing
+// cannot-view wording is unchanged.
+test("NOT-1087: staged developer screenshots are openable; unstaged receipt keeps cannot-view wording", () => {
+  const headSha = "b".repeat(40);
+  const visualQa = {
+    pinnedHeadSha: headSha,
+    record: {
+      kind: "receipt" as const,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      content: {
+        status: "verified" as const,
+        headSha,
+        realApp: "real (no mocks)",
+        scenario: "/widgets/new — fill the form and submit",
+        viewports: ["1440x900", "375x812"],
+        commands: "npm run dev; capture",
+        screenshots: [
+          { fileName: "0-desktop-1440x900.png", blobPath: "/blobs/0-desktop-1440x900.png", sizeBytes: 10, sha256: "ab".repeat(32) },
+          { fileName: "1-mobile-375x812.png", blobPath: "/blobs/1-mobile-375x812.png", sizeBytes: 10, sha256: "cd".repeat(32) },
+        ],
+        capability: null,
+        note: null,
+        recordedAt: "2026-12-15T00:00:00.000Z",
+      },
+    },
+  };
+  const staged = buildReviewerPrompt({
+    ...reviewerBase,
+    diff: "diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n+changed\n",
+    visualQa,
+    developerVisualScreenshots: {
+      stagedDir: "/wt/.agent-dealer-visual/developer-screenshots",
+      files: ["0-desktop-1440x900.png", "1-mobile-375x812.png"],
+    },
+  });
+  assert.match(staged, /Developer screenshots \(read-only staged copies\): `\/wt\/\.agent-dealer-visual\/developer-screenshots\//);
+  assert.match(staged, /`0-desktop-1440x900\.png`/);
+  assert.match(staged, /`1-mobile-375x812\.png`/);
+  assert.match(staged, /open and judge those images yourself/);
+  assert.doesNotMatch(staged, /you cannot view them/);
+  assert.doesNotMatch(staged, /\/blobs\//);
+
+  const unstaged = buildReviewerPrompt({ ...reviewerBase, visualQa });
+  assert.match(unstaged, /archived as Dealer blobs \(you cannot view them\)/);
 });

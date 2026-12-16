@@ -38,6 +38,9 @@ import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
 import type { GithubAdapter, WorkflowRunInfo } from "../adapters/github.js";
 import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
+import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
+import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
+import { acceptanceCriteriaMentionScreenshots, isVisualReviewChangedPath } from "./prompts.js";
 
 /**
  * The path set that makes a head UI-affecting — the same list as the `paths`
@@ -92,6 +95,33 @@ function visualPathMatches(pattern: string, file: string): boolean {
  * True when any changed file falls under `VISUAL_WORKFLOW_PATHS` — i.e. the
  * head is one the CI `Visual` workflow would capture. Pure.
  */
+/**
+ * NOT-1087 repair round 3: the desktop/375 pair a required visual review
+ * must actually have. Widths are read from capture file names
+ * (`issues-home-1440x900.png`, `1-mobile-375x812.png`) and viewport labels
+ * (`1440x900`, `375px`) — the 390px CI shot parses as width 390 and therefore
+ * never satisfies the exactly-375px half. Pure.
+ */
+export interface VisualViewportPair {
+  hasDesktop: boolean;
+  has375: boolean;
+  widths: number[];
+}
+
+export function visualPairFromNames(names: readonly string[]): VisualViewportPair {
+  const widths = new Set<number>();
+  for (const name of names) {
+    for (const m of name.matchAll(/(\d{3,4})x(\d{3,4})/g)) widths.add(Number(m[1]));
+    for (const m of name.matchAll(/(\d{3,4})px/g)) widths.add(Number(m[1]));
+  }
+  const sorted = [...widths].sort((a, b) => a - b);
+  return {
+    hasDesktop: sorted.some((w) => w >= 1440),
+    has375: widths.has(375),
+    widths: sorted,
+  };
+}
+
 export function isUiAffectingChange(changedFiles: readonly string[]): boolean {
   for (const raw of changedFiles) {
     const file = normalizeChangedPath(raw);
@@ -359,6 +389,64 @@ export function cleanupStagedVisualArtifacts(worktreePath: string): void {
   fs.rmSync(reviewerVisualStagingDir(worktreePath), { recursive: true, force: true });
 }
 
+/** NOT-1087: subdir of the reviewer staging tree holding developer screenshots. */
+export const DEVELOPER_SCREENSHOTS_STAGING_SUBDIR = "developer-screenshots";
+
+/**
+ * NOT-1087: stages read-only copies of a verified, head-bound developer
+ * visual-QA receipt's archived screenshots inside the reviewer worktree, so
+ * the reviewer can open the actual images (the Dealer blobs and any PR-body
+ * links are unreachable from the sandbox). Only `verified` receipts whose
+ * SHA equals the pinned head stage anything — stale, rejected, unavailable,
+ * and not-required records stage nothing. Copies land under the existing
+ * `.agent-dealer-visual/` staging tree (ignored by `isWorktreeClean`, removed
+ * by `cleanupStagedVisualArtifacts`) with destinations built from sanitized
+ * basenames, symlinks never followed, files chmodded 0444; the prompt names
+ * only the staged in-worktree paths, never Dealer storage paths. Best-effort:
+ * unreadable blobs are skipped individually and any failure degrades to null
+ * (partial copies already staged still count) — never throws.
+ */
+export function stageDeveloperVisualQaScreenshots(opts: {
+  worktreePath: string;
+  record: VisualQaRecord | null;
+  pinnedHeadSha: string;
+}): StagedVisualQaScreenshots | null {
+  try {
+    const record = opts.record;
+    if (!record || record.kind !== "receipt" || record.content.status !== "verified") return null;
+    const bound = record.content.headSha?.trim().toLowerCase();
+    if (!bound || bound !== opts.pinnedHeadSha.trim().toLowerCase()) return null;
+    if (record.content.screenshots.length === 0) return null;
+    const stagedDir = path.join(reviewerVisualStagingDir(opts.worktreePath), DEVELOPER_SCREENSHOTS_STAGING_SUBDIR);
+    fs.rmSync(stagedDir, { recursive: true, force: true });
+    fs.mkdirSync(stagedDir, { recursive: true, mode: 0o755 });
+    const files: string[] = [];
+    const used = new Set<string>();
+    record.content.screenshots.forEach((ref, i) => {
+      try {
+        if (!ref.blobPath) return;
+        const stat = fs.lstatSync(ref.blobPath);
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return;
+        const rawName = path.posix.basename((ref.fileName || ref.blobPath).replace(/\\/g, "/"));
+        let name = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120);
+        if (!name || name === "." || name === "..") name = `screenshot-${i}.png`;
+        if (used.has(name)) name = `${i}-${name}`;
+        const dest = path.join(stagedDir, name);
+        fs.copyFileSync(ref.blobPath, dest);
+        fs.chmodSync(dest, 0o444);
+        used.add(name);
+        files.push(name);
+      } catch {
+        // Skip this blob; the remaining copies (if any) still stage.
+      }
+    });
+    if (files.length === 0) return null;
+    return { stagedDir, files };
+  } catch {
+    return null;
+  }
+}
+
 /** Bounded `SUMMARY.md` text, or null when the file is absent/unreadable. */
 export function readVisualDiffSummary(
   stagedDiffDir: string,
@@ -387,6 +475,21 @@ export interface VisualEvidenceRecord {
   stagedDir: string | null;
   summaryChars: number | null;
   reason: string | null;
+  /** NOT-1087 repair round 3: this review required desktop+375px judgment
+   * (template/CSS/front-end script path, or a screenshots mention in the
+   * acceptance criteria). Absent on records written before the pair gate —
+   * the merge-gate reader treats absent as not required (legacy behavior). */
+  visualReviewRequired?: boolean;
+  /** Whether a current-head capture at desktop width (1440px or wider) was
+   * actually available (CI staged shots and/or verified developer shots). */
+  hasDesktopScreenshot?: boolean;
+  /** Whether a current-head capture at exactly 375px was actually available.
+   * The existing 390px CI shot never sets this. */
+  has375Screenshot?: boolean;
+  /** False only on the post-verdict hold record: the reviewer approved
+   * without a recorded judgment of the pair (pair unavailable, or the
+   * evidence assessment explicitly records `visual QA: not run`). */
+  visualReviewJudged?: boolean;
 }
 
 export interface ResolvedReviewerVisualEvidence extends VisualEvidenceRecord {
@@ -463,10 +566,45 @@ export async function resolveReviewerVisualEvidence(opts: {
   github: GithubAdapter;
   /** Test seam — defaults to the `GithubAdapter`-backed fetcher. */
   fetcher?: VisualEvidenceFetcher | null;
+  /** NOT-1087 repair round 3: whether this review requires desktop+375px
+   * judgment. When omitted, computed from `changedFiles` (the prompts.ts
+   * front-end classifier) and `acceptanceCriteria` (screenshots mention) —
+   * the two independent NOT-1087 triggers. The reviewer effect passes its
+   * own computed requirement (it also unions the diff paths). */
+  visualReviewRequired?: boolean;
+  /** Acceptance-criteria text for the screenshots-mention trigger when
+   * `visualReviewRequired` is omitted. */
+  acceptanceCriteria?: string;
+  /** NOT-1087 repair round 3: extra current-head screenshot names/viewports
+   * (the verified developer receipt's file names and declared viewports)
+   * whose widths count toward the desktop/375 pair alongside CI captures. */
+  additionalScreenshotNames?: readonly string[];
 }): Promise<ResolvedReviewerVisualEvidence> {
   const base = { headSha: opts.headSha, baseSha: opts.baseSha };
+  const extraNames = opts.additionalScreenshotNames ?? [];
+  const required =
+    opts.visualReviewRequired ??
+    ((opts.changedFiles?.some((f) => isVisualReviewChangedPath(f)) ?? false) ||
+      acceptanceCriteriaMentionScreenshots(opts.acceptanceCriteria ?? ""));
   const record = (content: VisualEvidenceRecord, blobPath: string | null): void => {
     try {
+      // NOT-1087 repair round 3: every record this resolution writes carries
+      // the pair fields, so the merge-gate reader can hold a required review
+      // whose desktop/375 pair was not actually available — including when
+      // the legacy CI state is `available` (1440px+390px) or `not_applicable`
+      // (criteria-only / non-workflow-path triggers).
+      const mutable = content as VisualEvidenceRecord & {
+        files?: Record<VisualArtifactName, { files: string[]; total: number }> | null;
+      };
+      mutable.visualReviewRequired ??= required;
+      if (mutable.hasDesktopScreenshot === undefined || mutable.has375Screenshot === undefined) {
+        const pair = visualPairFromNames([
+          ...(mutable.files?.["ui-screenshots"]?.files ?? []),
+          ...extraNames,
+        ]);
+        mutable.hasDesktopScreenshot ??= pair.hasDesktop;
+        mutable.has375Screenshot ??= pair.has375;
+      }
       createIssueArtifact({
         issueId: opts.issueId,
         workerSessionId: opts.workerSessionId ?? null,
@@ -480,8 +618,13 @@ export async function resolveReviewerVisualEvidence(opts: {
     }
   };
   try {
-    const uiAffecting =
+    const legacyUiAffecting =
       opts.changedFiles === null ? true : isUiAffectingChange(opts.changedFiles);
+    // A NOT-1087-required review is held like a legacy UI-affecting head even
+    // when no changed path matches the Visual workflow paths (criteria-only
+    // screenshots trigger, `assets/js/…`): the pair lookup below then finds
+    // no run and records `missing` instead of `not_applicable`.
+    const uiAffecting = legacyUiAffecting || required;
     if (!uiAffecting) {
       const resolved: ResolvedReviewerVisualEvidence = {
         ...base,
@@ -524,15 +667,23 @@ export async function resolveReviewerVisualEvidence(opts: {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (isVisualWorkflowNotFoundError(message)) {
+        // NOT-538: no Visual workflow means nothing for CI to capture, so a
+        // legacy-only head records `not_applicable`. NOT-1087 repair round 3:
+        // a required review still needs its desktop/375 pair judged — with no
+        // workflow there are no current-head screenshots, so record `missing`
+        // (operator supplies/verifies/waives) unless verified developer shots
+        // already complete the pair (the reader releases on the pair fields).
         const resolved: ResolvedReviewerVisualEvidence = {
           ...base,
           uiAffecting: true,
-          state: "not_applicable",
+          state: required ? "missing" : "not_applicable",
           runId: null,
           artifactNames: [],
           stagedDir: null,
           summaryChars: null,
-          reason: VISUAL_WORKFLOW_ABSENT_REASON,
+          reason: required
+            ? `${VISUAL_WORKFLOW_ABSENT_REASON}; required desktop/375 pair unavailable — no current-head screenshots to judge`
+            : VISUAL_WORKFLOW_ABSENT_REASON,
           staged: null,
           summary: null,
           files: null,
@@ -653,6 +804,38 @@ export async function resolveReviewerVisualEvidence(opts: {
       "ui-baseline": listTopLevelFiles(staged.baselineDir, VISUAL_FILE_LISTING_MAX_PER_ARTIFACT),
       "ui-diff": listTopLevelFiles(staged.diffDir, VISUAL_FILE_LISTING_MAX_PER_ARTIFACT),
     };
+    // NOT-1087 repair round 3: legacy `available` means the 1440px+390px CI
+    // captures downloaded — it does NOT mean the required desktop/375 pair
+    // exists. When this review requires the pair and the staged widths (CI
+    // shots plus any verified developer shots) lack desktop or exactly-375,
+    // downgrade to `missing` so the merge gate holds for the operator. The
+    // staged partial captures stay staged and named in the prompt.
+    const pair = visualPairFromNames([...files["ui-screenshots"].files, ...extraNames]);
+    if (required && !(pair.hasDesktop && pair.has375)) {
+      const missing: string[] = [];
+      if (!pair.hasDesktop) missing.push("desktop (1440px or wider)");
+      if (!pair.has375) missing.push("exactly-375px");
+      const resolved: ResolvedReviewerVisualEvidence = {
+        ...base,
+        uiAffecting: true,
+        state: "missing",
+        runId: run.databaseId,
+        artifactNames: downloaded,
+        stagedDir: staged.stagedDir,
+        summaryChars: summary?.length ?? null,
+        reason:
+          `Visual run ${run.databaseId} for this head lacks the required ${missing.join(" and ")} ` +
+          `screenshot(s) (available widths: ${pair.widths.join(", ") || "none"} — the 390px shot never counts as 375px)`,
+        visualReviewRequired: true,
+        hasDesktopScreenshot: pair.hasDesktop,
+        has375Screenshot: pair.has375,
+        staged,
+        summary,
+        files,
+      };
+      record(resolved, storeDir);
+      return resolved;
+    }
     const resolved: ResolvedReviewerVisualEvidence = {
       ...base,
       uiAffecting: true,
@@ -662,6 +845,9 @@ export async function resolveReviewerVisualEvidence(opts: {
       stagedDir: staged.stagedDir,
       summaryChars: summary?.length ?? null,
       reason: null,
+      visualReviewRequired: required,
+      hasDesktopScreenshot: pair.hasDesktop,
+      has375Screenshot: pair.has375,
       staged,
       summary,
       files,
@@ -720,11 +906,153 @@ export interface VisualEvidenceHold {
 
 interface StoredVisualEvidenceRecord {
   headSha?: unknown;
+  baseSha?: unknown;
   uiAffecting?: unknown;
   state?: unknown;
   reason?: unknown;
   runId?: unknown;
   artifactNames?: unknown;
+  visualReviewRequired?: unknown;
+  hasDesktopScreenshot?: unknown;
+  has375Screenshot?: unknown;
+  visualReviewJudged?: unknown;
+}
+
+/**
+ * NOT-1087 repair round 3: persists the post-verdict operator hold for a
+ * required review that approved without its desktop/375 pair being both
+ * available and judged. Written as the latest `visual_evidence` record
+ * (`state: "missing"`, `visualReviewJudged: false`) so
+ * `readVisualEvidenceHold` — and through it the `operator_verification`
+ * merge gate — holds the head until a human operator supplies, verifies, or
+ * waives the missing screenshots. Best-effort like every record write here:
+ * a failed write is logged, never thrown into the review outcome.
+ */
+function writeVisualReviewVerdictRecord(opts: {
+  issueId: string;
+  workerSessionId?: string | null;
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactNames: readonly string[];
+  hasDesktopScreenshot: boolean;
+  has375Screenshot: boolean;
+  judged: boolean;
+  state: VisualEvidenceState;
+  reason: string | null;
+}): void {
+  try {
+    const content: VisualEvidenceRecord = {
+      headSha: opts.headSha,
+      baseSha: opts.baseSha,
+      uiAffecting: true,
+      state: opts.state,
+      runId: opts.runId,
+      artifactNames: [...opts.artifactNames],
+      stagedDir: null,
+      summaryChars: null,
+      reason: opts.reason,
+      visualReviewRequired: true,
+      hasDesktopScreenshot: opts.hasDesktopScreenshot,
+      has375Screenshot: opts.has375Screenshot,
+      visualReviewJudged: opts.judged,
+    };
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.workerSessionId ?? null,
+      kind: VISUAL_EVIDENCE_ARTIFACT_KIND,
+      content,
+      blobPath: null,
+      author: "system",
+    });
+  } catch (err) {
+    console.error("[coordinator] visual review verdict record failed", { issueId: opts.issueId, err });
+  }
+}
+
+export function persistVisualReviewHold(opts: {
+  issueId: string;
+  workerSessionId?: string | null;
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactNames: readonly string[];
+  hasDesktopScreenshot: boolean;
+  has375Screenshot: boolean;
+  reason: string;
+}): void {
+  writeVisualReviewVerdictRecord({ ...opts, judged: false, state: "missing" });
+}
+
+/**
+ * Operator round: the clean counterpart of `persistVisualReviewHold` — the
+ * authoritative publisher approved a required review whose desktop/375 pair
+ * was available and judged, so this record (latest `visual_evidence` row,
+ * `visualReviewJudged: true`) is what `readVisualEvidenceHold` releases on.
+ * Written alongside the hold so a losing attempt's own resolution record can
+ * never be the latest word on either outcome.
+ */
+export function persistVisualReviewJudged(opts: {
+  issueId: string;
+  workerSessionId?: string | null;
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactNames: readonly string[];
+  hasDesktopScreenshot: boolean;
+  has375Screenshot: boolean;
+}): void {
+  writeVisualReviewVerdictRecord({ ...opts, judged: true, state: "available", reason: null });
+}
+
+/**
+ * Operator round: re-persist the newest post-verdict record
+ * (`visualReviewJudged` defined) for `headSha` so it becomes the latest
+ * `visual_evidence` row again. A losing concurrent attempt returns the
+ * winner's published result, but its own pre-spawn resolution record may
+ * already have overwritten the winner's hold/judged record as latest —
+ * `readVisualEvidenceHold` reads only the latest row, so without this the
+ * authoritative approval could merge unjudged. Returns false when no
+ * post-verdict record exists (legacy winner published before these records;
+ * its resolution record stands). Best-effort like every record write here.
+ */
+export function republishAuthoritativeVisualReviewRecord(opts: {
+  issueId: string;
+  headSha: string;
+  workerSessionId?: string | null;
+}): boolean {
+  try {
+    for (const artifact of listArtifactsForIssueByKind(opts.issueId, VISUAL_EVIDENCE_ARTIFACT_KIND)) {
+      if (!artifact.contentJson) continue;
+      let stored: StoredVisualEvidenceRecord;
+      try {
+        stored = JSON.parse(artifact.contentJson) as StoredVisualEvidenceRecord;
+      } catch {
+        continue;
+      }
+      if (stored.headSha !== opts.headSha) continue;
+      if (typeof stored.visualReviewJudged !== "boolean") continue;
+      writeVisualReviewVerdictRecord({
+        issueId: opts.issueId,
+        workerSessionId: opts.workerSessionId ?? artifact.workerSessionId ?? null,
+        headSha: opts.headSha,
+        baseSha: typeof stored.baseSha === "string" ? stored.baseSha : "",
+        runId: typeof stored.runId === "number" ? stored.runId : null,
+        artifactNames: Array.isArray(stored.artifactNames)
+          ? stored.artifactNames.filter((n): n is string => typeof n === "string")
+          : [],
+        hasDesktopScreenshot: stored.hasDesktopScreenshot === true,
+        has375Screenshot: stored.has375Screenshot === true,
+        judged: stored.visualReviewJudged,
+        state: stored.visualReviewJudged ? "available" : "missing",
+        reason: typeof stored.reason === "string" ? stored.reason : null,
+      });
+      return true;
+    }
+  } catch (err) {
+    console.error("[coordinator] visual review authoritative record republish failed", { issueId: opts.issueId, err });
+  }
+  return false;
 }
 
 /**
@@ -733,6 +1061,15 @@ interface StoredVisualEvidenceRecord {
  * record for any other head, an unreadable record, or no record at all means
  * no hold (reviewer sessions always record before a verdict can approve, so a
  * missing record means no review ran — not missing evidence).
+ *
+ * NOT-1087 repair round 3: a record marked `visualReviewRequired` also holds
+ * when its desktop/375 pair was not actually available (`has375Screenshot`
+ * false — the 390px CI shot never counts) or was not judged
+ * (`visualReviewJudged: false`, the post-verdict hold), even when the legacy
+ * state reads `available`/`not_applicable`. Conversely a required record
+ * whose pair WAS available (CI and/or verified developer shots) releases a
+ * legacy `missing` CI state. Records written before the pair fields carry
+ * none of them and keep exactly the legacy behavior above.
  */
 export function readVisualEvidenceHold(issueId: string, headSha: string): VisualEvidenceHold | null {
   if (!headSha) return null;
@@ -745,8 +1082,44 @@ export function readVisualEvidenceHold(issueId: string, headSha: string): Visual
     return null;
   }
   if (stored.headSha !== headSha) return null;
-  if (stored.uiAffecting !== true) return null;
+  const required = stored.visualReviewRequired === true;
+  const hasDesktop = stored.hasDesktopScreenshot === true;
+  const has375 = stored.has375Screenshot === true;
+  const pairComplete = hasDesktop && has375;
+  const judged = stored.visualReviewJudged;
+  const storedReason =
+    typeof stored.reason === "string" && stored.reason ? stored.reason : null;
+  const runId = typeof stored.runId === "number" ? stored.runId : null;
+  // Unjudged required review: hold regardless of which widths existed.
+  if (required && judged === false) {
+    return {
+      state: "missing",
+      headSha,
+      reason:
+        storedReason ??
+        "required desktop/375 visual review was approved without a recorded judgment of both widths",
+      runId,
+      missingArtifacts: pairMissingArtifacts(hasDesktop, has375),
+    };
+  }
+  // Required review whose pair was not actually available: hold even when
+  // the legacy state is `available` (1440px+390px) or `not_applicable`.
+  if (required && !pairComplete) {
+    return {
+      state: stored.state === "failed" ? "failed" : "missing",
+      headSha,
+      reason:
+        storedReason ??
+        "required desktop (1440px+) and exactly-375px current-head screenshots are unavailable",
+      runId,
+      missingArtifacts: pairMissingArtifacts(hasDesktop, has375),
+    };
+  }
+  if (stored.uiAffecting !== true && !required) return null;
   if (stored.state !== "missing" && stored.state !== "failed") return null;
+  // Pair actually available (e.g. verified developer shots) releases a
+  // legacy CI `missing` — the reviewer judged the staged developer images.
+  if (required && pairComplete) return null;
   const present = new Set(Array.isArray(stored.artifactNames) ? stored.artifactNames.filter((n): n is string => typeof n === "string") : []);
   const missingArtifacts =
     stored.state === "failed"
@@ -755,8 +1128,15 @@ export function readVisualEvidenceHold(issueId: string, headSha: string): Visual
   return {
     state: stored.state,
     headSha,
-    reason: typeof stored.reason === "string" && stored.reason ? stored.reason : "no usable CI visual captures",
-    runId: typeof stored.runId === "number" ? stored.runId : null,
+    reason: storedReason ?? "no usable CI visual captures",
+    runId,
     missingArtifacts: missingArtifacts.length > 0 ? missingArtifacts : [...VISUAL_ARTIFACT_NAMES],
   };
+}
+
+function pairMissingArtifacts(hasDesktop: boolean, has375: boolean): string[] {
+  const missing: string[] = [];
+  if (!hasDesktop) missing.push("desktop-1440px-screenshots");
+  if (!has375) missing.push("375px-screenshots");
+  return missing.length > 0 ? missing : [...VISUAL_ARTIFACT_NAMES];
 }

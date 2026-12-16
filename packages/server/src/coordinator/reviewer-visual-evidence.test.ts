@@ -37,6 +37,8 @@ const {
   reviewerVisualStagingDir,
   toReviewerVisualEvidenceInput,
   readVisualEvidenceHold,
+  visualPairFromNames,
+  persistVisualReviewHold,
 } = await import("./reviewer-visual-evidence.js");
 
 before(() => migrate());
@@ -419,6 +421,9 @@ function fixtureFetcher(opts: {
       fs.mkdirSync(destDir, { recursive: true });
       fs.writeFileSync(path.join(destDir, "issues-home-1440x900.png"), `fake-png-${name}`);
       fs.writeFileSync(path.join(destDir, "issues-home-390x800.png"), `fake-png-${name}`);
+      // NOT-1087 repair round 3: required reviews need the exactly-375px
+      // shot too — the legacy 1440+390 pair alone now downgrades to missing.
+      fs.writeFileSync(path.join(destDir, "issues-home-375x812.png"), `fake-png-${name}`);
       if (name === "ui-diff") fs.writeFileSync(path.join(destDir, "SUMMARY.md"), SUMMARY);
     },
   };
@@ -470,7 +475,7 @@ test("NOT-384: resolve stages available evidence and records the run", async () 
     assert.ok(resolved.staged);
     assert.ok(resolved.staged!.stagedDir.startsWith(worktree + path.sep));
     assert.equal(resolved.summary, SUMMARY.trim());
-    assert.equal(resolved.files!["ui-diff"].total, 3);
+    assert.equal(resolved.files!["ui-diff"].total, 4);
     assert.equal(await isWorktreeClean(worktree), true);
     const input = toReviewerVisualEvidenceInput(resolved)!;
     assert.equal(input.state, "available");
@@ -770,4 +775,180 @@ test("NOT-538: gate reader releases workflow-absent not_applicable, holds missin
     author: "system",
   });
   assert.equal(readVisualEvidenceHold(failedIssue, HEAD)!.state, "failed");
+});
+
+// NOT-1087 repair round 3: a required review whose trigger is only the
+// acceptance-criteria screenshots mention (backend changed files, no Visual
+// workflow path) must record `missing` with a hold — never legacy
+// `not_applicable`, which produced no hold and let auto-merge proceed.
+test("NOT-1087: criteria-only screenshots trigger records missing and holds, never not_applicable", async () => {
+  const issueId = makeIssue();
+  const worktree = initRepo();
+  try {
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["packages/server/src/api.ts"],
+      acceptanceCriteria: "Attach SCREENSHOTS of the result at desktop and mobile widths.",
+      github: {} as never,
+      fetcher: fixtureFetcher({ run: null }),
+    });
+    assert.equal(resolved.state, "missing");
+    assert.equal(resolved.visualReviewRequired, true);
+    assert.equal(resolved.has375Screenshot, false);
+    const hold = readVisualEvidenceHold(issueId, HEAD);
+    assert.ok(hold, "criteria-only required review must hold for the operator");
+    assert.equal(hold!.state, "missing");
+    assert.ok(hold!.missingArtifacts.includes("375px-screenshots"));
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// NOT-1087 repair round 3: a front-end script path outside the Visual
+// workflow paths (`assets/js/…`) is likewise required and holds.
+test("NOT-1087: assets/js change records missing and holds when no pair is available", async () => {
+  const issueId = makeIssue();
+  const worktree = initRepo();
+  try {
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["assets/js/app.js"],
+      github: {} as never,
+      fetcher: fixtureFetcher({ run: null }),
+    });
+    assert.equal(resolved.state, "missing");
+    assert.equal(resolved.visualReviewRequired, true);
+    assert.ok(readVisualEvidenceHold(issueId, HEAD));
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+function legacy390OnlyFetcher(): VisualEvidenceFetcher {
+  return {
+    async findRunForHead() {
+      return { databaseId: 42, headSha: HEAD, conclusion: "success", status: "completed" };
+    },
+    async downloadArtifact({ name, destDir }) {
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(path.join(destDir, "issues-home-1440x900.png"), `fake-png-${name}`);
+      fs.writeFileSync(path.join(destDir, "issues-home-390x800.png"), `fake-png-${name}`);
+      if (name === "ui-diff") fs.writeFileSync(path.join(destDir, "SUMMARY.md"), SUMMARY);
+    },
+  };
+}
+
+// NOT-1087 repair round 3: the existing apps/web 1440px+390px CI capture set
+// is legacy `available` but is NOT the desktop/375 pair — for a required
+// review it downgrades to `missing` (partial shots stay staged) and holds.
+test("NOT-1087: 1440+390 CI captures downgrade to missing for a required review (390 never counts as 375)", async () => {
+  const issueId = makeIssue();
+  const worktree = initRepo();
+  try {
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["apps/web/src/app.tsx"],
+      github: {} as never,
+      fetcher: legacy390OnlyFetcher(),
+    });
+    assert.equal(resolved.state, "missing");
+    assert.equal(resolved.hasDesktopScreenshot, true);
+    assert.equal(resolved.has375Screenshot, false);
+    assert.ok(resolved.staged, "partial captures stay staged for the widths that exist");
+    assert.match(resolved.reason!, /375/);
+    assert.match(resolved.reason!, /390px shot never counts as 375px/);
+    const hold = readVisualEvidenceHold(issueId, HEAD);
+    assert.ok(hold, "390-only evidence must hold for the operator");
+    assert.deepEqual(hold!.missingArtifacts, ["375px-screenshots"]);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// NOT-1087 repair round 3: verified developer shots completing the pair
+// release the hold even when CI only produced 1440+390.
+test("NOT-1087: developer 375px shot completing the pair releases the hold", async () => {
+  const issueId = makeIssue();
+  const worktree = initRepo();
+  try {
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["apps/web/src/app.tsx"],
+      github: {} as never,
+      fetcher: legacy390OnlyFetcher(),
+      additionalScreenshotNames: ["1-mobile-375x812.png"],
+    });
+    assert.equal(resolved.state, "available");
+    assert.equal(resolved.hasDesktopScreenshot, true);
+    assert.equal(resolved.has375Screenshot, true);
+    assert.equal(readVisualEvidenceHold(issueId, HEAD), null);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// NOT-1087 repair round 3: width parsing plus the gate reader's pair rules —
+// an `available` record without an actual 375px shot still holds, a complete
+// pair releases a legacy CI missing, and the post-verdict unjudged hold
+// (`visualReviewJudged: false`) holds even with both widths present.
+test("NOT-1087: pair parsing and gate reader hold/release rules", () => {
+  assert.deepEqual(visualPairFromNames(["a-1440x900.png", "a-390x800.png"]), {
+    hasDesktop: true,
+    has375: false,
+    widths: [390, 1440],
+  });
+  assert.equal(visualPairFromNames(["0-desktop-1440x900.png", "375x812"]).has375, true);
+
+  const availableNo375 = makeIssue();
+  createIssueArtifact({
+    issueId: availableNo375,
+    kind: VISUAL_EVIDENCE_ARTIFACT_KIND,
+    content: {
+      headSha: HEAD, uiAffecting: true, state: "available", runId: 1,
+      artifactNames: [...VISUAL_ARTIFACT_NAMES], reason: null,
+      visualReviewRequired: true, hasDesktopScreenshot: true, has375Screenshot: false,
+    },
+    author: "system",
+  });
+  assert.ok(readVisualEvidenceHold(availableNo375, HEAD), "available without 375px must hold");
+
+  const pairReleases = makeIssue();
+  createIssueArtifact({
+    issueId: pairReleases,
+    kind: VISUAL_EVIDENCE_ARTIFACT_KIND,
+    content: {
+      headSha: HEAD, uiAffecting: true, state: "missing", runId: null,
+      artifactNames: [], reason: "no Visual run",
+      visualReviewRequired: true, hasDesktopScreenshot: true, has375Screenshot: true,
+    },
+    author: "system",
+  });
+  assert.equal(readVisualEvidenceHold(pairReleases, HEAD), null, "complete pair releases legacy missing");
+
+  const unjudged = makeIssue();
+  persistVisualReviewHold({
+    issueId: unjudged,
+    headSha: HEAD,
+    baseSha: "c".repeat(40),
+    runId: null,
+    artifactNames: [],
+    hasDesktopScreenshot: true,
+    has375Screenshot: true,
+    reason: "approved without recorded judgment",
+  });
+  const hold = readVisualEvidenceHold(unjudged, HEAD);
+  assert.ok(hold, "unjudged pair must hold even when both widths exist");
+  assert.equal(hold!.state, "missing");
 });

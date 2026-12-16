@@ -57,6 +57,7 @@ import {
   hasOperatorVerificationForHead,
   missingOperatorCriteriaForHead,
   operatorVerificationRequestId,
+  snapshotAcceptanceCriteria,
 } from "./operator-criteria.js";
 import {
   VISUAL_EVIDENCE_ARTIFACT_KIND,
@@ -506,6 +507,11 @@ async function refreshVisualEvidenceForMerge(opts: {
   if (changedFiles === null) {
     changedFiles = ["apps/web/__visual_refresh__"];
   }
+  // NOT-1087 repair round 3: refresh with the same requirement the reviewer
+  // used (changed paths + screenshots mention in the frozen criteria), so a
+  // 1440px+390px refresh cannot overwrite a pair hold with legacy
+  // `available` and bypass the operator gate.
+  const refreshIssue = getIssue(opts.issueId);
   return resolveReviewerVisualEvidence({
     issueId: opts.issueId,
     workerSessionId: null,
@@ -515,6 +521,7 @@ async function refreshVisualEvidenceForMerge(opts: {
     changedFiles,
     github: realGithubAdapter,
     fetcher: visualFetcherOverride ?? undefined,
+    acceptanceCriteria: refreshIssue ? snapshotAcceptanceCriteria(refreshIssue) : "",
   });
 }
 
