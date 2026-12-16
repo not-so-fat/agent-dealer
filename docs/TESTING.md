@@ -65,39 +65,19 @@ runs without it still build first.
   budget was set to that measured reality plus a few seconds of
   headroom; the original 90s target did not hold on the 4-vCPU runner,
   which is now CPU-bound (summed per-file wall ÷ 4 ≈ step wall).
-  NOT-1117 (shared fixtures in the five heaviest files, below) lowered
-  it to 140s: pre-change CI measured 144s Unit on [PR run
-  49791789124](https://github.com/not-so-fat/agent-dealer/actions/runs/49791789124)
-  but 90s on [main run
-  49792712368](https://github.com/not-so-fat/agent-dealer/actions/runs/49792712368),
-  so like-for-like runner variance — not the fixture saving alone —
-  sets the headroom. The enforcing step fails loudly (and still prints
-  the per-file profile) if a slow runner exceeds it; raise the budget
-  only with a new measurement. Head evidence for this budget is the
-  pushed head's own CI log (see the NOT-1117 measurement note under
-  rule 3 below): a green run under 140s/175s proves the head held
-  them within those bounds only — it is not a substitute for the
-  actual durations, suite counts, or per-file profile, which must be
-  extracted from that run's log and linked in the PR body after the
-  push (a commit cannot link its own CI run). No actual head
-  durations are transcribed here: retrieval was attempted again in
-  repair round 3 from this sandbox and remains blocked (no network
-  or DNS; `gh` reports not logged into any GitHub host), so the
-  exact-head run URL and its extracted durations, suite counts, and
-  per-file profile must be linked in the PR body after the
-  coordinator pushes this head, using the extraction command in the
-  measurement note below.
+  NOT-1117 (shared fixtures in the five heaviest files, rule 3 below)
+  lowered it to 140s. The headroom comes from the measured runner
+  variance in the NOT-1117 timing table below, not from the fixture
+  saving alone. The step fails loudly (and still prints the per-file
+  profile) when a slow runner exceeds it. Raise the budget only with
+  a new measurement.
 - **Whole `verify` job ≤ 175s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
   `Verify job duration: <seconds>s (budget 175s)` measured from its
   first step and fails a green run over budget. Baseline median was
   233s; after NOT-1085 the job is about 177s (32s before the Unit step
   + 144s Unit + ~1s boot gate), so 175s is the 140s Unit budget plus
-  that fixed (~35s) overhead. The same NOT-1117 variance note applies:
-  pre-change CI measured 178s Verify on [PR run
-  49791789124](https://github.com/not-so-fat/agent-dealer/actions/runs/49791789124)
-  versus 121s on [main run
-  49792712368](https://github.com/not-so-fat/agent-dealer/actions/runs/49792712368).
+  that fixed (~35s) overhead (NOT-1117 timing table below).
   There is no separate Type check
   step in CI: every workspace build already runs `tsc` over the same
   program (and fails on type errors), so a second typecheck pass was
@@ -165,86 +145,53 @@ SQLite migrate, git fixture repos). Rules, in order:
    test still runs its subject git/worktree/lifecycle operations for
    real on its own copy, cleaned up by the test's existing
    `try/finally`/`t.after` (or scratch teardown) even on failure.
-   Local sequential direct-run walls (tsx loader, this is a
-   before/after of the same machine, not CI): git-worktree 24.8s →
-   19.1s, reviewer-effect 17.6s → 15.2s, auto-merge 13.1s → 11.0s,
-   developer-effect 32.2s → 33.6s (neutral uncontended — its setup
-   spawns are ~3% of the file wall; the saving is ~45 fewer spawns
-   under CI parallel contention). Test counts unchanged
-   (87/34/53/75/5); the four runnable files also pass together twice
-   and as single filtered tests (no order dependence — main-clone
-   copies fetch+reset to current `origin/main`).
-   NOT-1117 measurement note (repair round 3, base `eba700c` vs
-   head; 4-core sandbox host under heavy shared load — load
-   average 8.5→17.8 during the head runs and 17.5→27.6 during the
-   base runs, so absolute walls run roughly 2× the quieter
-   repair-round-2 host below; supported direct command with the
-   skip-health envs `test:unit` sets, `./scripts/test/preload.mjs`
-   + tsx loader, per-file reporter, `--test-concurrency=4` =
-   `availableParallelism`). Independently, per-file reporter
-   walls base → head with identical counts: developer-effect
-   64.1s → 62.9s (87 pass), reviewer-effect 26.2s → 29.8s (34),
-   git-worktree 30.3s → 26.2s (53), auto-merge 32.0s → 20.9s (75),
-   direct-start-liveness 2.1s → 1.5s (5 tests, 0 pass — see
-   blocker below). Together, all five files twice each at
-   concurrency 4: base summed per-file walls 295.9s/292.4s (wall
-   105s/108s), head 238.9s/199.3s (wall 84s/85s), 254 tests /
-   249 pass / 5 fail on every run — the 5 failures are
-   direct-start-liveness `listen EPERM` at its fixture listener,
-   identical at base, so a pre-existing sandbox blocker, not a
-   regression. No test processes remained after any run
-   (`pgrep -x node` empty), no suite scratch roots remained under
-   TMPDIR (0 before and after), and `git status` was clean after
-   restoring the head files (identical counts independently and
-   in both together runs, so no order dependence). Round 2 on a
-   quieter host measured independently developer-effect
-   36.6s → 30.5s, reviewer-effect 13.3s → 15.0s, git-worktree
-   13.1s → 13.4s, auto-merge 11.6s → 13.9s, direct-start-liveness
-   0.8s → 0.9s; four runnable files together twice at base summed
-   206.7s/148.9s (wall 71s/50s) vs head 125.4s/171.4s (wall
-   44s/62s), 249/249 both sides; all five together once at base
-   summed 111.7s (wall 42s) vs head 214.4s (wall 82s),
-   254/249/5 both sides. The earliest repair round measured the
-   same four-file together runs at base 84.2s/102.3s vs head
-   82.3s/95.8s summed (wall 33s/38s vs 33s/37s), also 249/249.
-   Successive same-tree together runs swing by tens of percent
-   with host load (round-3 head summed 238.9s → 199.3s
-   back-to-back; round 2 head swung 125.4s → 171.4s → 214.4s as
-   load rose), and base ran under higher load than head in round
-   3, so no local base→head delta is claimed from round-3 walls
-   alone. The CI full-suite profile (4-vCPU contention across
-   ~3000 server tests) remains the authoritative after-profile,
-   and the pre-change CI pair above (144s/178s slow runner vs
-   90s/121s main) is the variance the 140s/175s budgets must
-   survive.
-   Two local blockers bound what this sandbox can prove, both
-   reproduced identically on base and head in round 3:
-   `npm run test:unit` exits 1 before any test at the Deck
-   sentinel bind (head: exit 1 in 10s; base: exit 1 in 7s; both
-   `Production Deck port sentinel could not bind
-   [127.0.0.1]:1111 (api): EPERM`), and `direct-start-liveness`
-   fails the same way at its own listener — so full-suite
-   server/web counts (floors 2963/347, enforced in-step) and the
-   direct-start file's green/red are evidenced by the pushed
-   head's CI run, not locally. Exact-head CI retrieval was
-   attempted again in round 3 and is blocked (no network or DNS;
-   `gh` reports not logged into any GitHub host), so no
-   exact-head run URL or actual durations/counts are claimed
-   here, and treating a green status as timing evidence would
-   only prove Unit ≤140s and Verify ≤175s. A commit cannot link
-   its own CI run (this round's head does not exist until the
-   coordinator pushes it): after push, link the head's verify
-   run in the PR body and extract its evidence with
-   `gh run view <run-id> --log | grep '\[agent-dealer\]'`
-   (per-file lines, both suite-summary lines,
-   `Unit tests step duration`, `Verify job duration`), plus
-   `gh run view <run-id>` for the job durations. The
-   shared-server teardown repair (recorded-pid assertion at the
-   actual first stop, via `stopSharedServer()`) was covered in
-   earlier repair rounds by server typecheck plus a
-   double-stop/missing-marker probe; its in-file execution proof
-   is the head CI run above, and server typecheck is re-run on
-   this round's exact tree before handoff.
+   Test counts are unchanged (87/34/53/75/5) and every case and
+   assertion is kept. The shared direct-start server's recorded-pid
+   check runs at its actual first stop (`stopSharedServer()`).
+
+   **NOT-1117 timing table** (measured 2026-12-16).
+
+   Pre-change CI, same 4-vCPU `ubuntu-latest` runner class. The five
+   file times are per-file wall times:
+
+   | Run | Event | Unit | Verify | dev-effect | rev-effect | git-worktree | auto-merge | direct-start |
+   | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+   | [49791789124](https://github.com/not-so-fat/agent-dealer/actions/runs/49791789124) | PR | 144s | 178s | 60.0s | 31.3s | 26.6s | 23.3s | 22.3s |
+   | [49792712368](https://github.com/not-so-fat/agent-dealer/actions/runs/49792712368) | main | 90s | 121s | 31.7s | 15.7s | 14.0s | 12.2s | 16.0s |
+   | [49875943722](https://github.com/not-so-fat/agent-dealer/actions/runs/49875943722) | PR | 90s | 121s | 31.6s | 15.7s | 14.0s | 11.9s | 15.4s |
+   | [49876501985](https://github.com/not-so-fat/agent-dealer/actions/runs/49876501985) | main | 103s | 128s | 48.1s | 26.8s | 21.2s | 18.9s | 14.2s |
+
+   Typical runners take 90–103s Unit and 121–128s Verify. The 144s/178s
+   run is a slow-runner outlier: its summed server time was 521s
+   versus 325–378s on the others, and every file was slower, not
+   only these five. The 140s/175s budgets leave at least 37s/47s of
+   headroom over typical runners. They are below the slow outlier,
+   so the fixture saving has to absorb that outlier. The
+   after-change CI run for this change is linked in PR #311.
+
+   Local full `npm run test:unit`, base `main` 35649db vs head (main
+   merged in). Both were built first as in CI and ran back to back
+   on the same 4-core host at load average about 27–30, inside a
+   private network namespace because the host's Deck holds port
+   1111:
+
+   | Side | Server tests / pass | Web tests / pass | Server summed | Five files summed |
+   | --- | --- | --- | --- | --- |
+   | base | 2967 / 2966 | 347 / 347 | 2174.7s | 746.5s |
+   | head | 2967 / 2965 | 347 / 347 | 1799.4s | 602.3s |
+
+   The local failures are environment-bound and are not in the five
+   files. `deck-guard-acceptance` R1 needs npm network access and
+   fails on both sides. The `session-progress` NOT-172 sampler test
+   is load-sensitive: it failed on base in an earlier run on the same
+   host and on head here.
+
+   Five files on head, same host: each file passes alone (87, 34,
+   53, 75 and 5 tests), and all five together twice give 254/254 at
+   72s and 80s wall (198.4s and 234.4s summed). No test processes
+   or scratch directories were left behind, and the tree was clean
+   afterwards.
+
 4. **Poll the real condition; never sleep a fixed duration** to wait
    for async work. Poll every ~10ms with a generous, loud deadline
    (NOT-172 sampler tests in `developer-checkpoint.test.ts`). A fixed
