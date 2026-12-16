@@ -814,13 +814,25 @@ function visualEvidenceSection(evidence: ReviewerVisualEvidenceInput | undefined
     return lines;
   }
   const reason = evidence.reason ?? "no usable CI visual captures";
-  return [
+  const lines = [
     `## Visual evidence: ${evidence.state} — no usable CI captures for this head`,
     `The \`Visual\` CI workflow produced no usable screenshots for this exact head (\`${evidence.headSha}\`, base \`${evidence.baseSha}\`): ${reason}.`,
     ``,
+  ];
+  // NOT-1087 repair round 3: a downgraded capture set (desktop present, the
+  // exactly-375px shot missing) still stages the shots that do exist — name
+  // them as partial evidence without letting them satisfy the missing width.
+  if (evidence.staged) {
+    lines.push(
+      `Partial staged captures exist at \`${evidence.staged.screenshotsDir}/\` — judge only the widths actually present there; a present shot never substitutes for a missing required width.`,
+      ``
+    );
+  }
+  lines.push(
     `Do NOT report a visual pass: write \`visual QA: not run (${evidence.state})\` in \`evidenceAssessment\`. Do not raise a blocking finding about the missing evidence itself — Dealer holds this head for a human operator automatically, and a repair round must never start solely for missing visual evidence. Judge only the code in the diff.`,
     ``,
-  ];
+  );
+  return lines;
 }
 
 /** NOT-575: cap for the live PR body embedded as reviewer evidence — a body
@@ -904,10 +916,16 @@ export function operatorAttestationsSection(
  * NOT-1087: changed-path classification for the reviewer visual-review gate.
  * A path triggers visual review when it is a template, a stylesheet, or
  * front-end JS/TSX — JSX/TSX anywhere (they render UI), templates and styles
- * anywhere, and plain script extensions only at a front-end location: a
- * known front-end directory segment (`web`, `assets/js`, `javascript`,
- * `renderer`, …) or a `.client.`/`.browser.`/`.web.` filename marker, so a
- * backend-only `.ts` change does not trigger it. Pure.
+ * anywhere, and plain script extensions at a front-end location: a known
+ * front-end directory segment (`web`, `app`, `apps`, `dashboard`, `routes`,
+ * `assets/js`, `renderer`, …), a `.client.`/`.browser.`/`.web.` filename
+ * marker, a conventional entry file under `src/` or at the repo root, so
+ * common front-end trees (`apps/dashboard/src/main.ts`, `app/routes/…`,
+ * `src/routes/…`) are covered. Clearly backend locations veto first — a
+ * `server`/`backend` segment, a top-level `api`/`scripts`/`tools`/`cli`/
+ * `services`/`worker` directory, a `.server.`/`.node.` marker or a `server`
+ * entry stem, and plain-script test files — so a backend-only `.ts` change
+ * still does not trigger it. Pure.
  */
 const VISUAL_TEMPLATE_EXTENSIONS = new Set([
   ".html", ".htm", ".hbs", ".handlebars", ".ejs", ".erb", ".jinja", ".jinja2",
@@ -923,14 +941,36 @@ const FRONT_END_PATH_SEGMENTS = new Set([
   "component", "components", "page", "pages", "view", "views",
   "template", "templates", "style", "styles",
   "js", "javascript", "renderer", "assets", "browser",
+  // NOT-1087 repair round 3: conventional app trees that hold plain
+  // front-end scripts (`apps/dashboard/src/main.ts`, `app/routes/index.ts`,
+  // `src/routes/home.ts`) — the earlier list missed every one of them.
+  "app", "apps", "dashboard", "routes", "route", "router", "routing",
+  "screens", "screen", "layouts", "layout", "hooks", "hook",
+  "spa", "site", "webapp", "web-app", "electron",
 ]);
+/** Top-level directories that are backend/tooling trees, never a front-end
+ * entry tree — a plain script under one is not visual-reviewable UI code.
+ * (`api`/`services` count only at the top level: `src/api/…` and
+ * `src/services/…` inside a front-end tree stay front-end via the segment
+ * or entry rules below.) */
+const BACK_END_TOP_LEVEL_SEGMENTS = new Set([
+  "server", "backend", "back-end", "api", "apis", "services", "service",
+  "scripts", "script", "tools", "tooling", "cli", "worker", "workers",
+]);
+/** Backend application names under `apps/<name>/…` (`apps/api/…`,
+ * `apps/worker/…`) — the front-end `apps` segment must not rescue them. */
+const BACK_END_APP_SEGMENTS = new Set(["server", "backend", "back-end", "api", "apis", "worker", "workers", "cli"]);
+/** Conventional front-end entry stems. */
+const ENTRY_STEMS = new Set(["main", "index", "app", "client", "frontend", "web", "home", "root"]);
 
 export function isVisualReviewChangedPath(file: string): boolean {
   const normalized = file.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
   if (!normalized) return false;
-  const base = normalized.split("/").pop() ?? "";
+  const segments = normalized.split("/").filter((s) => s.length > 0 && s !== ".");
+  const base = segments[segments.length - 1] ?? "";
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? base.slice(dot) : "";
+  const stem = dot > 0 ? base.slice(0, dot) : base;
   // Compound template names (`layout.blade.php`) end in a script extension,
   // so check the full basename before falling through to script handling.
   if (/\.(blade|html)\.php$/.test(base)) return true;
@@ -939,7 +979,21 @@ export function isVisualReviewChangedPath(file: string): boolean {
   }
   if (VISUAL_SCRIPT_EXTENSIONS.has(ext)) {
     if (/\.(client|browser|web)\./.test(base)) return true;
-    return normalized.split("/").some((segment) => FRONT_END_PATH_SEGMENTS.has(segment));
+    // Clearly server-side or non-UI code: filename markers, a `server`
+    // entry stem (`src/server.ts`), and plain-script test files.
+    if (/\.(server|backend|node)\./.test(base) || stem === "server" || stem === "backend") return false;
+    if (/\.(test|spec)\.(js|mjs|cjs|ts|mts|cts)$/.test(base)) return false;
+    // Backend application trees veto before any front-end segment can
+    // rescue them (`packages/server/src/…`, `apps/api/src/…`, `server/…`).
+    if (segments.some((s) => s === "server" || s === "backend" || s === "back-end")) return false;
+    if (segments[0] && BACK_END_TOP_LEVEL_SEGMENTS.has(segments[0])) return false;
+    if (segments[0] === "apps" && segments[1] && BACK_END_APP_SEGMENTS.has(segments[1])) return false;
+    if (segments.some((s) => FRONT_END_PATH_SEGMENTS.has(s))) return true;
+    // Conventional entries: a root-level entry file, or an entry stem
+    // anywhere under a `src/` tree (`src/main.ts`, `src/App.ts`).
+    if (segments.length === 1 && ENTRY_STEMS.has(stem)) return true;
+    if (segments.includes("src") && ENTRY_STEMS.has(stem)) return true;
+    return false;
   }
   return false;
 }
@@ -1028,7 +1082,10 @@ function visualReviewRequiredSection(
     ``,
   ];
   let namedStagedCopies = false;
-  if (input.visualEvidence?.state === "available" && input.visualEvidence.staged) {
+  // NOT-1087 repair round 3: partial captures (state downgraded to missing
+  // for a missing width) still stage the widths that exist — name them so
+  // the reviewer can judge those widths while recording the gap for the rest.
+  if (input.visualEvidence?.staged) {
     lines.push(
       `- CI screenshots (read-only staged copies): \`${input.visualEvidence.staged.screenshotsDir}/\``
     );

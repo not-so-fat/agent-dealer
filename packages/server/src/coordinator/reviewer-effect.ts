@@ -29,12 +29,14 @@ import type { EffectContext } from "./effect-registry.js";
 import type { ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, formatDiffForPrompt, TOTAL_DIFF_LIMIT } from "./prompts.js";
+import { buildReviewerPrompt, formatDiffForPrompt, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
+  persistVisualReviewHold,
   resolveReviewerVisualEvidence,
   stageDeveloperVisualQaScreenshots,
   toReviewerVisualEvidenceInput,
+  visualPairFromNames,
   type VisualEvidenceFetcher,
 } from "./reviewer-visual-evidence.js";
 import { readLatestVisualQa } from "./visual-qa.js";
@@ -420,18 +422,41 @@ export async function runReviewerEffect(
     // every failure mode resolves to `missing` with a reason, and a missing
     // or failed capture never counts as a visual pass).
     const changedFiles = await listChangedFiles({ worktreePath, baseSha, headSha }).catch(() => null);
-    const visualEvidence = toReviewerVisualEvidenceInput(
-      await resolveReviewerVisualEvidence({
-        issueId: issue.id,
-        workerSessionId: sessionId,
-        worktreePath,
-        baseSha,
-        headSha,
-        changedFiles,
-        github: deps.github,
-        fetcher: deps.visualEvidenceFetcher ?? null,
-      })
-    );
+    // NOT-1087 repair round 3: the visual-review requirement is computed here
+    // (changed files ∪ diff paths, plus the screenshots-mention trigger) and
+    // handed to evidence resolution, so a criteria-only or non-workflow-path
+    // UI change records a pair hold instead of legacy `not_applicable`, and
+    // a 1440px+390px CI capture set cannot read as the desktop/375 pair.
+    // The verified developer receipt's shot names/viewports count toward the
+    // pair alongside CI captures (its copies are staged after CI staging).
+    const visualQaRecordEarly = readLatestVisualQa(issue.id);
+    const visualReview = reviewerVisualReviewRequirement({
+      acceptanceCriteria: taskSnapshot.acceptanceCriteria,
+      changedFiles: changedFiles ?? undefined,
+      diff,
+    });
+    const developerScreenshotNames =
+      visualQaRecordEarly?.kind === "receipt" &&
+      visualQaRecordEarly.content.status === "verified" &&
+      visualQaRecordEarly.content.headSha?.trim().toLowerCase() === headSha.trim().toLowerCase()
+        ? [
+            ...visualQaRecordEarly.content.screenshots.map((s) => s.fileName),
+            ...visualQaRecordEarly.content.viewports,
+          ]
+        : [];
+    const resolvedVisualEvidence = await resolveReviewerVisualEvidence({
+      issueId: issue.id,
+      workerSessionId: sessionId,
+      worktreePath,
+      baseSha,
+      headSha,
+      changedFiles,
+      github: deps.github,
+      fetcher: deps.visualEvidenceFetcher ?? null,
+      visualReviewRequired: visualReview.required,
+      additionalScreenshotNames: developerScreenshotNames,
+    });
+    const visualEvidence = toReviewerVisualEvidenceInput(resolvedVisualEvidence);
 
     const openFindings = listFindingsForIssue(issue.id).filter(
       (f) => f.status === "open" || f.status === "recurring"
@@ -703,6 +728,40 @@ export async function runReviewerEffect(
           omittedPaths,
         },
       });
+    }
+
+    // NOT-1087 repair round 3: an approved required review must have BOTH
+    // the desktop/375 pair actually available at this head AND a recorded
+    // judgment of it. The prompt already forbids a visual pass without both;
+    // this persists the operator hold the prompt promises when either half
+    // is missing — pair widths recomputed from the captures that were
+    // actually staged (CI shots + staged developer copies), and an explicit
+    // `visual QA: not run` in the evidence assessment counts as unjudged
+    // even when files exist (unreadable/stale shots). The hold record is the
+    // latest `visual_evidence` row, so `readVisualEvidenceHold` parks the
+    // merge at `operator_verification` — no coding round starts for it.
+    if (visualReview.required && result.verdict === "approved") {
+      const pair = visualPairFromNames([
+        ...(resolvedVisualEvidence.files?.["ui-screenshots"]?.files ?? []),
+        ...(developerVisualScreenshots?.files ?? []),
+      ]);
+      const pairComplete = pair.hasDesktop && pair.has375;
+      const explicitlyNotRun = /visual qa:\s*not run/i.test(result.evidenceAssessment);
+      if (!pairComplete || explicitlyNotRun) {
+        persistVisualReviewHold({
+          issueId: issue.id,
+          workerSessionId: sessionId,
+          headSha,
+          baseSha,
+          runId: resolvedVisualEvidence.runId,
+          artifactNames: resolvedVisualEvidence.artifactNames,
+          hasDesktopScreenshot: pair.hasDesktop,
+          has375Screenshot: pair.has375,
+          reason: explicitlyNotRun
+            ? "reviewer approved but recorded `visual QA: not run` for the required desktop/375 review — the pair was not judged"
+            : `required desktop/375 pair was not actually available at this head (available widths: ${pair.widths.join(", ") || "none"} — the 390px CI shot never counts as 375px)`,
+        });
+      }
     }
    } catch (err) {
     // NOT-225: this catch covers worktree setup, diff/prompt build, and deps.spawn —
