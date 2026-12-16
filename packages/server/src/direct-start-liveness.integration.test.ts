@@ -239,15 +239,18 @@ async function waitForHealth(port: number, timeoutMs: number): Promise<boolean> 
  * in a shared home — so A is booted once (lazily; re-booted only if a case
  * stopped it) instead of once per case. Each case still spawns its own B and
  * runs every assertion against the real marker, health endpoint, and process
- * group. The file-level after() stops A and asserts the recorded pid,
- * preserving the port-race case's former finally-teardown assertion; the
- * shared home is tracked on liveCleanup and removed there even after a
- * failure, and the SIGINT path still reaps it via reapAllLiveCleanup.
+ * group. The shared home is tracked on liveCleanup and removed by the
+ * file-level after() even after a failure, and the SIGINT path still reaps
+ * it via reapAllLiveCleanup.
  */
 let sharedHome: string | undefined;
 let sharedPort: number | undefined;
 let sharedChild: ChildProcess | undefined;
 let sharedActualPid: number | undefined;
+/** First recorded pid captured by stopSharedServer(), retained across double-stops. */
+let sharedRecordedPid: number | undefined;
+/** Whether the preserved port-race teardown assertion has run for this boot. */
+let sharedTeardownAsserted = false;
 
 async function ensureSharedServer(): Promise<{ home: string; port: number; child: ChildProcess; actualPid: number }> {
   if (sharedChild && !hasExited(sharedChild)) {
@@ -258,6 +261,8 @@ async function ensureSharedServer(): Promise<{ home: string; port: number; child
     liveCleanup.trackHome(sharedHome);
   }
   if (sharedPort === undefined) sharedPort = await getEphemeralPort();
+  sharedRecordedPid = undefined;
+  sharedTeardownAsserted = false;
   sharedChild = spawnServer(sharedHome, sharedPort);
   const healthy = await waitForHealth(sharedPort, 20000);
   assert.ok(healthy, "the shared server should become healthy within 20s");
@@ -267,12 +272,48 @@ async function ensureSharedServer(): Promise<{ home: string; port: number; child
   return { home: sharedHome, port: sharedPort, child: sharedChild, actualPid: sharedActualPid };
 }
 
+/**
+ * Stops the shared server A (once) and, at that actual first stop, runs the
+ * port-race case's former finally-teardown assertion: the pid this teardown
+ * signalled must be A's own recorded pid, not the tsx launcher's.
+ *
+ * This cannot live only in the file-level after(): the different-port case
+ * stops A in its own body (and again in its finally), and that first stop
+ * removes server.pid — so a second stopServer() in after() reads no marker,
+ * returns recordedPid undefined, and the assertion would be skipped in a
+ * full-file run and in a different-port-only run alike. Capturing and
+ * asserting here, at whichever call stops A first (test body, finally, or
+ * after()), preserves the assertion on every path; the retained
+ * sharedRecordedPid makes later double-stops idempotent no-ops, and clearing
+ * sharedChild lets ensureSharedServer() re-boot A into the same home if a
+ * later case needs it.
+ */
+async function stopSharedServer(): Promise<StopResult> {
+  if (!sharedChild || !sharedHome) {
+    return { exitedOnTerm: true, recordedPid: sharedRecordedPid };
+  }
+  const child = sharedChild;
+  const home = sharedHome;
+  const expectedPid = sharedActualPid;
+  const result = await stopServer(child, home);
+  if (result.recordedPid !== undefined && sharedRecordedPid === undefined) {
+    sharedRecordedPid = result.recordedPid;
+  }
+  if (!sharedTeardownAsserted && expectedPid !== undefined) {
+    assert.equal(
+      sharedRecordedPid,
+      expectedPid,
+      "teardown must have signalled server A's own recorded pid, not the launcher's"
+    );
+    sharedTeardownAsserted = true;
+  }
+  sharedChild = undefined;
+  return { exitedOnTerm: result.exitedOnTerm, recordedPid: sharedRecordedPid };
+}
+
 after(async () => {
   if (sharedChild && sharedHome) {
-    const { recordedPid } = await stopServer(sharedChild, sharedHome);
-    if (recordedPid !== undefined && sharedActualPid !== undefined) {
-      assert.equal(recordedPid, sharedActualPid, "teardown must have signalled server A's own recorded pid, not the launcher's");
-    }
+    await stopSharedServer();
   }
   if (sharedHome) {
     liveCleanup.untrackHome(sharedHome);
@@ -355,9 +396,10 @@ test(
     } finally {
       if (serverB) await stopServer(serverB, home);
       // Shared server A is deliberately left running for the next multi-server
-      // case; the file-level after() stops it and asserts the recorded pid
-      // (the assertion this teardown used to make here), so A cannot outlive
-      // the test run even when this case fails.
+      // case; stopSharedServer() stops it at the first later stop (next case
+      // or the file-level after()) and asserts the recorded pid there (the
+      // assertion this teardown used to make here), so A cannot outlive the
+      // test run even when this case fails.
     }
   }
 );
@@ -372,7 +414,7 @@ test(
     // A stopped — correctly removing its own marker — B kept running with no liveness
     // marker at all, and isServiceRunning() returned false despite B being very much alive.
     // Server A is the shared fixture (ensureSharedServer), as in the port-race case.
-    const { home, port: portA, child: serverA } = await ensureSharedServer();
+    const { home, port: portA } = await ensureSharedServer();
     const dbPath = path.join(home, "dealer.db");
     const portB = await getEphemeralPort();
     let serverB: ReturnType<typeof spawnServer> | undefined;
@@ -413,12 +455,14 @@ test(
       // And once A stops (removing its own marker as intended), isServiceRunning correctly
       // reports nothing running — B never having claimed the marker means there is no
       // now-invisible second server left behind for this check to miss.
-      const { exitedOnTerm } = await stopServer(serverA, home);
+      // stopSharedServer(), not stopServer(): this is the first stop of the
+      // shared A, so the preserved recorded-pid assertion runs here.
+      const { exitedOnTerm } = await stopSharedServer();
       assert.ok(exitedOnTerm, "server A should exit within 10s of SIGTERM");
       assert.equal(isServiceRunning(dbPath).running, false, "nothing should be left running or tracked after A stops");
     } finally {
       if (serverB) await stopServer(serverB, home);
-      await stopServer(serverA, home);
+      await stopSharedServer();
     }
   }
 );
