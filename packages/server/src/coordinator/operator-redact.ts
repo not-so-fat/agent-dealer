@@ -25,8 +25,10 @@ function isWordSlug(m: string): boolean {
  * forbids including them; this is defense in depth for the persisted/visible text.
  */
 export function redactSensitive(text: string): string {
+  // Vendor prefixes require their real separator (ghp_, sk-, xoxb-, …) so a slug
+  // segment starting with a prefix-like word ("skips-policy", "ghost-…") survives.
   return text
-    .replace(/\b(?:gh[pousr]|github_pat|sk|sk-ant|lin_api|xox[abprs]|AKIA)[-_A-Za-z0-9]{8,}\b/g, "[REDACTED]")
+    .replace(/\b(?:(?:gh[pousr]_|github_pat_|sk-|lin_api_|xox[abprs]-)[-_A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]")
     .replace(
       /\b((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|database_url)\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi,
       "$1[REDACTED]"
