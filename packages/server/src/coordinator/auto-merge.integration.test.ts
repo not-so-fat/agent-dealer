@@ -1,6 +1,6 @@
 // NOT-102 acceptance: auto-merge on/off, merge failure escalation, recent repos.
 // NOT-151: portable github.com/… issue.repo must resolve to managed clone cwd, not the identity.
-import { test, before, beforeEach, afterEach } from "node:test";
+import { test, before, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -35,6 +35,14 @@ const {
 
 /** Real local checkout so resolveAutoMergeCwd accepts the default legacy repo. */
 let fixtureRepo = "";
+
+/** NOT-1117: immutable origin/local templates for initNot310Repos and
+ * initSiblingRepos, built once in before() and copied per call (plus one
+ * set-url) instead of init/config/commit/clone sequences in every test. */
+let not310OriginTemplate = "";
+let not310LocalTemplate = "";
+let siblingOriginTemplate = "";
+let siblingLocalTemplate = "";
 
 /**
  * NOT-1050 (repair round 2): a real commit in fixtureRepo descending from
@@ -79,6 +87,38 @@ before(() => {
   execFileSync("git", ["remote", "add", "origin", fixtureRepo], { cwd: fixtureRepo });
   SHA_A = realFixtureHead("NOT-747 approved head A");
   SHA_B = realFixtureHead("NOT-747 moved head B", SHA_A);
+
+  const buildTemplatePair = (originPrefix: string, localPrefix: string, files: Record<string, string>) => {
+    const originT = fs.mkdtempSync(path.join(os.tmpdir(), originPrefix));
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: originT });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: originT });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: originT });
+    for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(originT, name), content);
+    execFileSync("git", ["add", "."], { cwd: originT });
+    execFileSync("git", ["commit", "-q", "-m", "A base"], { cwd: originT });
+    const localT = fs.mkdtempSync(path.join(os.tmpdir(), localPrefix));
+    fs.rmSync(localT, { recursive: true, force: true });
+    execFileSync("git", ["clone", "-q", originT, localT]);
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: localT });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: localT });
+    return { originT, localT };
+  };
+  ({ originT: not310OriginTemplate, localT: not310LocalTemplate } = buildTemplatePair(
+    "dealer-not310-origin-template-",
+    "dealer-not310-local-template-",
+    { "base.txt": "v1\n", "shared.txt": "line1\nline2\n" },
+  ));
+  ({ originT: siblingOriginTemplate, localT: siblingLocalTemplate } = buildTemplatePair(
+    "dealer-not356-origin-template-",
+    "dealer-not356-local-template-",
+    { "shared.txt": "line1\nline2\n" },
+  ));
+});
+
+after(() => {
+  for (const dir of [not310OriginTemplate, not310LocalTemplate, siblingOriginTemplate, siblingLocalTemplate]) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 beforeEach(() => {
   getDb().exec(`
@@ -523,13 +563,7 @@ function initNot310Repos(opts: { conflict: boolean; upToDate?: boolean }): {
     "upToDate fixtures cannot also conflict"
   );
   const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not310-origin-"));
-  execFileSync("git", ["init", "-b", "main"], { cwd: origin });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: origin });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: origin });
-  fs.writeFileSync(path.join(origin, "base.txt"), "v1\n");
-  fs.writeFileSync(path.join(origin, "shared.txt"), "line1\nline2\n");
-  execFileSync("git", ["add", "."], { cwd: origin });
-  execFileSync("git", ["commit", "-m", "A base"], { cwd: origin });
+  fs.cpSync(not310OriginTemplate, origin, { recursive: true });
 
   const commitC = () => {
     if (opts.conflict) {
@@ -543,10 +577,14 @@ function initNot310Repos(opts: { conflict: boolean; upToDate?: boolean }): {
   if (opts.upToDate) commitC();
 
   const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not310-local-"));
-  fs.rmSync(local, { recursive: true, force: true });
-  execFileSync("git", ["clone", origin, local]);
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: local });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: local });
+  fs.cpSync(not310LocalTemplate, local, { recursive: true });
+  execFileSync("git", ["remote", "set-url", "origin", origin], { cwd: local });
+  if (opts.upToDate) {
+    // The template clone rests on A; a fresh clone after commitC would rest
+    // on C — fetch + reset lands on the same tip.
+    execFileSync("git", ["fetch", "-q", "origin", "main"], { cwd: local });
+    execFileSync("git", ["reset", "--hard", "-q", "origin/main"], { cwd: local });
+  }
   execFileSync("git", ["checkout", "-b", "issue-1"], { cwd: local });
   fs.writeFileSync(path.join(local, "shared.txt"), "line1\nfeature change\n");
   execFileSync("git", ["add", "."], { cwd: local });
@@ -957,18 +995,11 @@ function initSiblingRepos(siblings: Array<{ branch: string; conflict: boolean }>
 } {
   const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not356-origin-"));
-  g(origin, "init", "-q", "-b", "main");
-  g(origin, "config", "user.email", "test@example.com");
-  g(origin, "config", "user.name", "Test");
-  fs.writeFileSync(path.join(origin, "shared.txt"), "line1\nline2\n");
-  g(origin, "add", ".");
-  g(origin, "commit", "-q", "-m", "A base");
+  fs.cpSync(siblingOriginTemplate, origin, { recursive: true });
 
   const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not356-local-"));
-  fs.rmSync(local, { recursive: true, force: true });
-  execFileSync("git", ["clone", "-q", origin, local]);
-  g(local, "config", "user.email", "test@example.com");
-  g(local, "config", "user.name", "Test");
+  fs.cpSync(siblingLocalTemplate, local, { recursive: true });
+  g(local, "remote", "set-url", "origin", origin);
   const heads: Record<string, string> = {};
   for (const s of siblings) {
     g(local, "checkout", "-q", "-b", s.branch, "main");
