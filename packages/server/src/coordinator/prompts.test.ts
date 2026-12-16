@@ -1169,6 +1169,13 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     "src/components/Widget.jsx",
     "apps/web/src/lib/format.ts",
     "client/main.js",
+    "assets/js/app.js",
+    "app/javascript/application.js",
+    "renderer/main.ts",
+    "views/page.pug",
+    "resources/views/layout.blade.php",
+    "templates/form.haml",
+    "src/foo.client.ts",
   ]) {
     assert.equal(isVisualReviewChangedPath(path), true, path);
   }
@@ -1178,6 +1185,8 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     "apps/server/api.ts",
     "scripts/ci-visual/plan.ts",
     "README.md",
+    "server/main.ts",
+    "api/index.js",
   ]) {
     assert.equal(isVisualReviewChangedPath(path), false, path);
   }
@@ -1204,6 +1213,8 @@ test("NOT-1087: path-triggered prompts require desktop + 375px judgment in round
     { label: "css", input: { diff: diffFor("apps/web/src/styles/app.css") } },
     { label: "front-end ts", input: { diff: diffFor("apps/web/src/lib/format.ts") } },
     { label: "tsx", input: { diff: diffFor("apps/web/src/App.tsx") } },
+    { label: "plain js under assets/js", input: { diff: diffFor("assets/js/app.js") } },
+    { label: "blade template", input: { diff: diffFor("resources/views/layout.blade.php") } },
     { label: "changedFiles only", input: { changedFiles: ["src/components/Widget.jsx"] } },
   ];
   for (const { label, input } of cases) {
@@ -1259,11 +1270,14 @@ test("NOT-1087: criteria-alone screenshot mention triggers without Visual CI; ba
   );
 });
 
-// NOT-1087: a missing/stale/unreadable required viewport withholds approval,
-// names the exact gap, and routes to the operator without a blocking finding
-// (hence no coding round) solely for unavailable evidence — even when the CI
-// evidence section also renders its softer missing-state handling.
-test("NOT-1087: missing required viewport withholds approval via operator routing, no blocking finding for missing evidence", () => {
+// NOT-1087: a missing/stale/unreadable required viewport names the exact gap
+// as "visual QA: not run" and follows the existing operator evidence handling:
+// no blocking finding, no escalation and no productScopeQuestion (missing
+// evidence is not product scope — routeVerdict would park that as a
+// product_scope_decision), verdict on the code alone, and Dealer's
+// operator_verification gate holds the merge (supply/verify/waive) with no
+// coding round solely for unavailable evidence.
+test("NOT-1087: missing required viewport uses operator evidence handling, no blocking finding or product-scope escalation for missing evidence", () => {
   const prompt = buildReviewerPrompt({
     ...reviewerBase,
     diff: "diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n+changed\n",
@@ -1279,12 +1293,16 @@ test("NOT-1087: missing required viewport withholds approval via operator routin
     },
   });
   assert.match(prompt, /## Visual review required/);
-  assert.match(prompt, /Missing, stale \(another commit's shot\), wrong-width, or unreadable required viewport: withhold approval — never "approved"/);
-  assert.match(prompt, /Name the exact gap in "evidenceAssessment" \(screen, width needed, what was available or stale\)/);
+  assert.match(prompt, /Missing, stale \(another commit's shot\), wrong-width, or unreadable required viewport: never record a visual pass/);
+  assert.match(prompt, /Name the exact gap in "evidenceAssessment" as `visual QA: not run \(/);
   assert.match(prompt, /add NO blocking finding solely for unavailable evidence/);
-  assert.match(prompt, /specific "productScopeQuestion" naming the missing operator evidence \(screen, width, head\)/);
-  assert.match(prompt, /without a coding round solely for unavailable evidence/);
-  assert.match(prompt, /override softer missing-evidence handling elsewhere in this prompt/);
+  assert.match(prompt, /missing evidence is operator evidence, not product scope/);
+  assert.match(prompt, /never use "escalated" or set "productScopeQuestion" for it/);
+  assert.match(prompt, /operator_verification gate then holds the merge until a human operator supplies, verifies, or waives the missing screenshots/);
+  assert.match(prompt, /no coding round starts solely for unavailable evidence/);
+  assert.match(prompt, /Missing evidence is operator evidence, not product scope and not a defect/);
+  assert.doesNotMatch(prompt, /productScopeQuestion" naming the missing operator evidence/);
+  assert.doesNotMatch(prompt, /override softer missing-evidence handling/);
 });
 
 // NOT-1087: available CI evidence (1440px + 390px staged shots) names the

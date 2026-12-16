@@ -698,8 +698,8 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     // so backend-only prompts keep exactly the rules above.
     ...(visualReviewRequired
       ? [
-          `- Visual-review gate: "approved" additionally requires the visual review above — the actual current-head screenshots for each changed screen opened and judged at BOTH desktop width (1440px or wider) and exactly 375px, recorded in "evidenceAssessment" (image, width, observations per screen/width), with no visual blocking finding. Passing functional criteria alone never approves a UI-affecting change.`,
-          `- Visual defects: a fixable defect at either width is a "blocking" finding (use "changes_requested" even when every functional requirement passes); a defect the ticket/acceptance criteria literally mandate is a blocking conflict — "escalated" with a specific "productScopeQuestion" naming the mandated defect; a missing, stale, or unreadable required viewport withholds approval with NO blocking finding solely for unavailable evidence — "escalated" with a specific "productScopeQuestion" naming the operator evidence gap, so no coding round starts solely for unavailable evidence.`,
+          `- Visual-review gate: "approved" additionally requires the visual review above — the actual current-head screenshots for each changed screen opened and judged at BOTH desktop width (1440px or wider) and exactly 375px, recorded in "evidenceAssessment" (image, width, observations per screen/width), with no visual blocking finding — or, when a required image is unavailable, the exact gap recorded as \`visual QA: not run (<screen>, <width needed>, <what was available or stale>)\` with no visual pass claimed. Passing functional criteria alone never records a visual pass for a UI-affecting change.`,
+          `- Visual defects and missing evidence: a fixable defect at either width is a "blocking" finding (use "changes_requested" even when every functional requirement passes); a defect the ticket/acceptance criteria literally mandate is a blocking conflict — "escalated" with a specific "productScopeQuestion" naming the mandated defect. Missing evidence is operator evidence, not product scope and not a defect: never escalate it or set "productScopeQuestion" for it, add NO blocking finding solely for unavailable evidence, and judge the code alone — Dealer's operator_verification gate holds the merge until a human operator supplies, verifies, or waives the missing screenshots, so no coding round starts solely for unavailable evidence.`,
         ]
       : []),
     // NOT-303: a missing screenshot is never a pass. Some runtimes (Muse Code: the
@@ -904,21 +904,25 @@ export function operatorAttestationsSection(
  * NOT-1087: changed-path classification for the reviewer visual-review gate.
  * A path triggers visual review when it is a template, a stylesheet, or
  * front-end JS/TSX — JSX/TSX anywhere (they render UI), templates and styles
- * anywhere, and plain script extensions only under a front-end path segment
- * (so a backend-only `.ts` change does not trigger it). Pure.
+ * anywhere, and plain script extensions only at a front-end location: a
+ * known front-end directory segment (`web`, `assets/js`, `javascript`,
+ * `renderer`, …) or a `.client.`/`.browser.`/`.web.` filename marker, so a
+ * backend-only `.ts` change does not trigger it. Pure.
  */
 const VISUAL_TEMPLATE_EXTENSIONS = new Set([
   ".html", ".htm", ".hbs", ".handlebars", ".ejs", ".erb", ".jinja", ".jinja2",
   ".j2", ".njk", ".liquid", ".mustache", ".twig", ".astro", ".vue", ".svelte",
-  ".razor", ".cshtml", ".mdx",
+  ".razor", ".cshtml", ".mdx", ".pug", ".haml", ".slim", ".jsp", ".gsp",
+  ".asp", ".aspx", ".ascx", ".tpl", ".ftl", ".volt", ".latte",
 ]);
-const VISUAL_STYLE_EXTENSIONS = new Set([".css", ".scss", ".sass", ".less", ".styl"]);
+const VISUAL_STYLE_EXTENSIONS = new Set([".css", ".scss", ".sass", ".less", ".styl", ".stylus"]);
 const VISUAL_JSX_EXTENSIONS = new Set([".jsx", ".tsx"]);
 const VISUAL_SCRIPT_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]);
 const FRONT_END_PATH_SEGMENTS = new Set([
   "web", "frontend", "front-end", "client", "ui", "public", "static",
   "component", "components", "page", "pages", "view", "views",
   "template", "templates", "style", "styles",
+  "js", "javascript", "renderer", "assets", "browser",
 ]);
 
 export function isVisualReviewChangedPath(file: string): boolean {
@@ -927,10 +931,14 @@ export function isVisualReviewChangedPath(file: string): boolean {
   const base = normalized.split("/").pop() ?? "";
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? base.slice(dot) : "";
+  // Compound template names (`layout.blade.php`) end in a script extension,
+  // so check the full basename before falling through to script handling.
+  if (/\.(blade|html)\.php$/.test(base)) return true;
   if (VISUAL_TEMPLATE_EXTENSIONS.has(ext) || VISUAL_STYLE_EXTENSIONS.has(ext) || VISUAL_JSX_EXTENSIONS.has(ext)) {
     return true;
   }
   if (VISUAL_SCRIPT_EXTENSIONS.has(ext)) {
+    if (/\.(client|browser|web)\./.test(base)) return true;
     return normalized.split("/").some((segment) => FRONT_END_PATH_SEGMENTS.has(segment));
   }
   return false;
@@ -1044,11 +1052,11 @@ function visualReviewRequiredSection(
     `- Align controls and links consistently — one alignment, spacing, and grouping pattern; scattered links or controls are defects.`,
     `- Show configuration first, details on demand — primary configuration visible immediately, with secondary detail behind disclosure/expansion instead of competing up front.`,
     ``,
-    `Verdicts for this visual review (these override softer missing-evidence handling elsewhere in this prompt for UI-affecting reviews):`,
+    `Verdicts for this visual review:`,
     `- Clean desktop + 375px pair with every other gate met: "approved" is allowed only after both widths are judged and recorded above, with no visual blocking finding.`,
     `- Fixable visual defect at either width: record a "blocking" finding (stable fingerprint, e.g. "visual-ui-principle-<slug>") and use "changes_requested" — even when all functional requirements pass.`,
     `- The ticket/acceptance criteria literally mandate the defect: record the blocking conflict and use "escalated" with a specific non-empty "productScopeQuestion" naming the mandated defect and the product call needed.`,
-    `- Missing, stale (another commit's shot), wrong-width, or unreadable required viewport: withhold approval — never "approved". Name the exact gap in "evidenceAssessment" (screen, width needed, what was available or stale), add NO blocking finding solely for unavailable evidence, and use "escalated" with a specific "productScopeQuestion" naming the missing operator evidence (screen, width, head) so Dealer routes it to a human operator without a coding round solely for unavailable evidence.`,
+    `- Missing, stale (another commit's shot), wrong-width, or unreadable required viewport: never record a visual pass and never count the evidence you do have as the missing width's judgment. Name the exact gap in "evidenceAssessment" as \`visual QA: not run (<screen>, <width needed>, <what was available or stale>)\`, add NO blocking finding solely for unavailable evidence, and do not escalate it: missing evidence is operator evidence, not product scope, so never use "escalated" or set "productScopeQuestion" for it. Judge the code on the diff alone and let the verdict follow the code findings ("approved" when no code finding blocks, "changes_requested" only for genuine code defects); Dealer's existing operator_verification gate then holds the merge until a human operator supplies, verifies, or waives the missing screenshots — no coding round starts solely for unavailable evidence, and the merge never proceeds on missing evidence.`,
     ``
   );
   return lines;
