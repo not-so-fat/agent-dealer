@@ -10,6 +10,7 @@ import {
   startProductionPortSentinel,
   stopProductionPortSentinel,
 } from "./test/production-port-sentinel.mjs";
+import { supportsNativeTransformTypes } from "./test/native-ts-support.mjs";
 import { runNodeTestChild } from "./test/run-node-test-child.mjs";
 import { applyDealerTestIsolation } from "./test/test-isolation.mjs";
 import {
@@ -106,8 +107,14 @@ try {
   // pure overhead here; this suite has no .tsx/JSX imports — the web
   // workspace runner keeps tsx for its .tsx tests). Transform-types (not
   // strip-only) covers parameter properties/enums in server sources.
-  // AGENT_DEALER_TEST_NO_NATIVE_TS=1 falls back to tsx (older Node).
-  const tsLoaderArgs = process.env.AGENT_DEALER_TEST_NO_NATIVE_TS
+  // The flag exists only on Node 22.6+; this repo supports Node >=20
+  // (package `engines`), where it is a fatal "bad option". Auto-detect by
+  // probing the running node (scripts/test/native-ts-support.mjs) and fall
+  // back to tsx when unsupported — no manual opt-out needed on Node 20/21.
+  // AGENT_DEALER_TEST_NO_NATIVE_TS=1 forces the tsx fallback on any Node.
+  const useNativeTs =
+    !process.env.AGENT_DEALER_TEST_NO_NATIVE_TS && supportsNativeTransformTypes();
+  const tsLoaderArgs = !useNativeTs
     ? ["--import", "tsx"]
     : [
         "--experimental-transform-types",

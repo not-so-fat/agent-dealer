@@ -38,9 +38,12 @@ The server-suite runner loads TypeScript with Node's native
 measured under parallel contention tsx children roughly double file
 walls (NOT-1085 local A/B, identical tree and counts: full-suite wall
 183.4s → 93.9s, summed per-file walls 732.1s → 375.1s). The web
-workspace runner keeps tsx for its `.tsx` tests. Set
-`AGENT_DEALER_TEST_NO_NATIVE_TS=1` to fall back to tsx in the
-server-suite runner (older Node).
+workspace runner keeps tsx for its `.tsx` tests. The runner probes the
+running node for `--experimental-transform-types` support
+(`scripts/test/native-ts-support.mjs`) and falls back to tsx
+automatically when it is absent (Node 20/21, which this repo still
+supports via `engines`); `AGENT_DEALER_TEST_NO_NATIVE_TS=1` forces the
+tsx fallback on any Node.
 
 `AGENT_DEALER_SKIP_SHARED_BUILD=1 npm run test:unit` skips the shared
 rebuild. CI sets it because the Build step already built shared; local
