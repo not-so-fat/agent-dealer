@@ -150,8 +150,24 @@ try {
         : os.availableParallelism()
     }`;
 
+    // NOT-1085: same per-file timing reporter as run-test-suite.mjs, so the
+    // web workspace profile is in the CI log too. Opt out locally with
+    // AGENT_DEALER_TEST_NO_FILE_TIMING=1.
+    const reporterArgs = process.env.AGENT_DEALER_TEST_NO_FILE_TIMING
+      ? []
+      : [
+          "--test-reporter",
+          join(repoRoot, "test", "per-file-timing-reporter.mjs"),
+          "--test-reporter-destination",
+          "stdout",
+          "--test-reporter",
+          "spec",
+          "--test-reporter-destination",
+          "stdout",
+        ];
+
     const result = await runNodeTestChild(
-      ["--import", preload, "--import", "tsx", "--test", concurrency, ...files],
+      ["--import", preload, "--import", "tsx", "--test", concurrency, ...reporterArgs, ...files],
       { cwd, env: process.env, signal: controller.signal },
     );
 

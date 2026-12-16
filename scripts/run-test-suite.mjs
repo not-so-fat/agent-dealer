@@ -82,13 +82,47 @@ try {
       : os.availableParallelism()
   }`;
 
+  // NOT-1085: alongside the default spec reporter, print per-file durations
+  // (slowest first) from node's per-file summary events, so the CI Unit
+  // tests log is itself the after-profile. Opt out locally with
+  // AGENT_DEALER_TEST_NO_FILE_TIMING=1.
+  const reporterArgs = process.env.AGENT_DEALER_TEST_NO_FILE_TIMING
+    ? []
+    : [
+        "--test-reporter",
+        path.join(repoRoot, "scripts", "test", "per-file-timing-reporter.mjs"),
+        "--test-reporter-destination",
+        "stdout",
+        "--test-reporter",
+        "spec",
+        "--test-reporter-destination",
+        "stdout",
+      ];
+
+  // NOT-1085: load TypeScript with Node's native transform-types plus the
+  // .js→.ts resolve hook (scripts/test/ts-native-*.mjs) instead of tsx.
+  // Measured locally on packages/shared small files: 1.93s → 1.35s for an
+  // 8-file bunch at concurrency 4 (tsx loader startup per file child is
+  // pure overhead here; this suite has no .tsx/JSX imports — the web
+  // workspace runner keeps tsx for its .tsx tests). Transform-types (not
+  // strip-only) covers parameter properties/enums in server sources.
+  // AGENT_DEALER_TEST_NO_NATIVE_TS=1 falls back to tsx (older Node).
+  const tsLoaderArgs = process.env.AGENT_DEALER_TEST_NO_NATIVE_TS
+    ? ["--import", "tsx"]
+    : [
+        "--experimental-transform-types",
+        "--disable-warning=ExperimentalWarning",
+        "--import",
+        path.join(repoRoot, "scripts", "test", "ts-native-register.mjs"),
+      ];
+
   const nodeArgs = [
     "--import",
     preload,
-    "--import",
-    "tsx",
+    ...tsLoaderArgs,
     "--test",
     concurrency,
+    ...reporterArgs,
     ...(suiteOnlyOverride() ?? process.argv.slice(2)),
   ];
 
