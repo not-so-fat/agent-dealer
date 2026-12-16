@@ -74,9 +74,10 @@ runs without it still build first.
   233s; after NOT-1085 the job is about 177s (32s before the Unit step
   + 144s Unit + ~1s boot gate), so 190s is the Unit budget plus that
   fixed overhead and a little slack. There is no separate Type check
-  step in CI: every workspace build already runs `tsc` over the same program (and fails on type
-  errors), so a second typecheck pass was pure re-checking (~12s on CI;
-  `npm run typecheck` remains the local entry point).
+  step in CI: every workspace build already runs `tsc` over the same
+  program (and fails on type errors), so a second typecheck pass was
+  pure re-checking (~12s on CI; `npm run typecheck` remains the local
+  entry point).
 - A budget- or count-only failure of the Unit step does **not** run
   "Verify baseline failures" (that step re-runs failing tests against
   the merge-base, which is meaningless when every test passed).
