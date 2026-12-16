@@ -12,7 +12,7 @@ This file owns budgets and authoring rules.
 | --- | --- |
 | `npm run test:unit` | Builds `@agent-dealer/shared` (skippable, below), then every `*.test.ts` under `packages/` + `scripts/ci-visual/` via `scripts/run-test-suite.mjs`, then the web workspace tests via `scripts/run-workspace-tests.mjs`. |
 | `npm test -w @agent-dealer/server -- <token>` | Matching server test files only, same isolation. |
-| `node --import scripts/test/preload.mjs --import tsx --test <file>` | One file, supported direct command. Anything without the preload is not a supported entry point (the fail-closed guard in `deck-isolation.ts` still applies). |
+| `node --import ./scripts/test/preload.mjs --import tsx --test <file>` | One file, supported direct command. Anything without the preload is not a supported entry point (the fail-closed guard in `deck-isolation.ts` still applies). |
 
 Both runners spawn `node --test` with an explicit
 `--test-concurrency` (default: `os.availableParallelism()`; override with
@@ -80,9 +80,13 @@ runs without it still build first.
   actual durations, suite counts, or per-file profile, which must be
   extracted from that run's log and linked in the PR body after the
   push (a commit cannot link its own CI run). No actual head
-  durations are transcribed here for the prior pushed head
-  (`6ebe317`): this sandbox has no network or GitHub credentials to
-  retrieve its run (DNS resolution fails; `gh` is unauthenticated).
+  durations are transcribed here: retrieval was attempted again in
+  repair round 3 from this sandbox and remains blocked (no network
+  or DNS; `gh` reports not logged into any GitHub host), so the
+  exact-head run URL and its extracted durations, suite counts, and
+  per-file profile must be linked in the PR body after the
+  coordinator pushes this head, using the extraction command in the
+  measurement note below.
 - **Whole `verify` job ≤ 175s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
   `Verify job duration: <seconds>s (budget 175s)` measured from its
@@ -170,60 +174,77 @@ SQLite migrate, git fixture repos). Rules, in order:
    (87/34/53/75/5); the four runnable files also pass together twice
    and as single filtered tests (no order dependence — main-clone
    copies fetch+reset to current `origin/main`).
-   NOT-1117 measurement note (repair rounds, base `eba700c` vs head;
-   this round re-measured on a loaded 4-core sandbox host, load
-   average 7–10, supported direct command with the skip-health envs
-   `test:unit` sets, tsx loader, per-file reporter, concurrency 4 =
-   `availableParallelism`). Independently, per-file walls base →
-   head with identical counts: developer-effect 36.6s → 30.5s
-   (87 pass), reviewer-effect 13.3s → 15.0s (34), git-worktree
-   13.1s → 13.4s (53; first head run 28.6s was an outlier on the
-   same tree), auto-merge 11.6s → 13.9s (75), direct-start-liveness
-   0.8s → 0.9s (5 tests, 0 pass — see blocker below). Together, the
-   four runnable files twice each: base summed per-file walls
-   206.7s/148.9s (wall 71s/50s), head 125.4s/171.4s (wall 44s/62s),
-   249/249 passing on both sides. All five together once each:
-   base summed 111.7s (wall 42s), head summed 214.4s (wall 82s),
-   254 tests / 249 pass / 5 fail on both sides — the 5 failures are
+   NOT-1117 measurement note (repair round 3, base `eba700c` vs
+   head; 4-core sandbox host under heavy shared load — load
+   average 8.5→17.8 during the head runs and 17.5→27.6 during the
+   base runs, so absolute walls run roughly 2× the quieter
+   repair-round-2 host below; supported direct command with the
+   skip-health envs `test:unit` sets, `./scripts/test/preload.mjs`
+   + tsx loader, per-file reporter, `--test-concurrency=4` =
+   `availableParallelism`). Independently, per-file reporter
+   walls base → head with identical counts: developer-effect
+   64.1s → 62.9s (87 pass), reviewer-effect 26.2s → 29.8s (34),
+   git-worktree 30.3s → 26.2s (53), auto-merge 32.0s → 20.9s (75),
+   direct-start-liveness 2.1s → 1.5s (5 tests, 0 pass — see
+   blocker below). Together, all five files twice each at
+   concurrency 4: base summed per-file walls 295.9s/292.4s (wall
+   105s/108s), head 238.9s/199.3s (wall 84s/85s), 254 tests /
+   249 pass / 5 fail on every run — the 5 failures are
    direct-start-liveness `listen EPERM` at its fixture listener,
    identical at base, so a pre-existing sandbox blocker, not a
-   regression. The earlier repair round on a quieter host measured
-   the same four-file together runs at base 84.2s/102.3s vs head
+   regression. No test processes remained after any run
+   (`pgrep -x node` empty), no suite scratch roots remained under
+   TMPDIR (0 before and after), and `git status` was clean after
+   restoring the head files (identical counts independently and
+   in both together runs, so no order dependence). Round 2 on a
+   quieter host measured independently developer-effect
+   36.6s → 30.5s, reviewer-effect 13.3s → 15.0s, git-worktree
+   13.1s → 13.4s, auto-merge 11.6s → 13.9s, direct-start-liveness
+   0.8s → 0.9s; four runnable files together twice at base summed
+   206.7s/148.9s (wall 71s/50s) vs head 125.4s/171.4s (wall
+   44s/62s), 249/249 both sides; all five together once at base
+   summed 111.7s (wall 42s) vs head 214.4s (wall 82s),
+   254/249/5 both sides. The earliest repair round measured the
+   same four-file together runs at base 84.2s/102.3s vs head
    82.3s/95.8s summed (wall 33s/38s vs 33s/37s), also 249/249.
    Successive same-tree together runs swing by tens of percent
-   with host load (this round's head summed 125.4s → 171.4s →
-   214.4s as load rose; base fell 206.7s → 111.7s as it fell), so
-   no local base→head delta is claimed from these runs; counts are
-   identical independently and together (no order dependence) and
-   no test processes remained after the runs. The CI full-suite
-   profile (4-vCPU contention across ~3000 server tests) remains
-   the authoritative after-profile, and the pre-change CI pair
-   above (144s/178s slow runner vs 90s/121s main) is the variance
-   the 140s/175s budgets must survive.
+   with host load (round-3 head summed 238.9s → 199.3s
+   back-to-back; round 2 head swung 125.4s → 171.4s → 214.4s as
+   load rose), and base ran under higher load than head in round
+   3, so no local base→head delta is claimed from round-3 walls
+   alone. The CI full-suite profile (4-vCPU contention across
+   ~3000 server tests) remains the authoritative after-profile,
+   and the pre-change CI pair above (144s/178s slow runner vs
+   90s/121s main) is the variance the 140s/175s budgets must
+   survive.
    Two local blockers bound what this sandbox can prove, both
-   reproduced identically on base and head this round:
-   `npm run test:unit` exits 1 before any test at the Deck sentinel
-   bind (`Production Deck port sentinel could not bind
+   reproduced identically on base and head in round 3:
+   `npm run test:unit` exits 1 before any test at the Deck
+   sentinel bind (head: exit 1 in 10s; base: exit 1 in 7s; both
+   `Production Deck port sentinel could not bind
    [127.0.0.1]:1111 (api): EPERM`), and `direct-start-liveness`
    fails the same way at its own listener — so full-suite
    server/web counts (floors 2963/347, enforced in-step) and the
    direct-start file's green/red are evidenced by the pushed
    head's CI run, not locally. Exact-head CI retrieval was
-   attempted from this sandbox and is blocked (no network: DNS
-   resolution fails; `gh` unauthenticated), so no run URL or
-   actual durations/counts for the prior pushed head (`6ebe317`)
-   are claimed here, and treating its green status as timing
-   evidence would only prove Unit ≤140s and Verify ≤175s. This
-   round's head cannot link its own run either (it does not exist
-   until the coordinator pushes it): after push, link the head's
-   verify run in the PR body and extract its evidence with
+   attempted again in round 3 and is blocked (no network or DNS;
+   `gh` reports not logged into any GitHub host), so no
+   exact-head run URL or actual durations/counts are claimed
+   here, and treating a green status as timing evidence would
+   only prove Unit ≤140s and Verify ≤175s. A commit cannot link
+   its own CI run (this round's head does not exist until the
+   coordinator pushes it): after push, link the head's verify
+   run in the PR body and extract its evidence with
    `gh run view <run-id> --log | grep '\[agent-dealer\]'`
    (per-file lines, both suite-summary lines,
-   `Unit tests step duration`, `Verify job duration`). The
+   `Unit tests step duration`, `Verify job duration`), plus
+   `gh run view <run-id>` for the job durations. The
    shared-server teardown repair (recorded-pid assertion at the
-   actual first stop, via `stopSharedServer()`) is covered locally
-   by server typecheck plus a double-stop/missing-marker probe; its
-   in-file execution proof is the head CI run above.
+   actual first stop, via `stopSharedServer()`) was covered in
+   earlier repair rounds by server typecheck plus a
+   double-stop/missing-marker probe; its in-file execution proof
+   is the head CI run above, and server typecheck is re-run on
+   this round's exact tree before handoff.
 4. **Poll the real condition; never sleep a fixed duration** to wait
    for async work. Poll every ~10ms with a generous, loud deadline
    (NOT-172 sampler tests in `developer-checkpoint.test.ts`). A fixed
