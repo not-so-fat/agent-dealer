@@ -66,11 +66,18 @@ runs without it still build first.
   headroom; the original 90s target did not hold on the 4-vCPU runner,
   which is now CPU-bound (summed per-file wall ÷ 4 ≈ step wall).
   NOT-1117 (shared fixtures in the five heaviest files, below) lowered
-  it to 140s: pre-change CI measured 144s Unit on PR run 49791789124
-  but 90s on main run 49792712368, so like-for-like runner variance —
-  not the fixture saving alone — sets the headroom. The enforcing step
-  fails loudly (and still prints the per-file profile) if a slow
-  runner exceeds it; raise the budget only with a new measurement.
+  it to 140s: pre-change CI measured 144s Unit on [PR run
+  49791789124](https://github.com/not-so-fat/agent-dealer/actions/runs/49791789124)
+  but 90s on [main run
+  49792712368](https://github.com/not-so-fat/agent-dealer/actions/runs/49792712368),
+  so like-for-like runner variance — not the fixture saving alone —
+  sets the headroom. The enforcing step fails loudly (and still prints
+  the per-file profile) if a slow runner exceeds it; raise the budget
+  only with a new measurement. Head evidence for this budget is the
+  pushed head's own CI log (see the NOT-1117 measurement note under
+  rule 3 below): a green run under 140s/175s proves the head held
+  them, and the PR body must link that run — no head link is claimed
+  here until that run exists.
 - **Whole `verify` job ≤ 175s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
   `Verify job duration: <seconds>s (budget 175s)` measured from its
@@ -78,8 +85,11 @@ runs without it still build first.
   233s; after NOT-1085 the job is about 177s (32s before the Unit step
   + 144s Unit + ~1s boot gate), so 175s is the 140s Unit budget plus
   that fixed (~35s) overhead. The same NOT-1117 variance note applies:
-  pre-change CI measured 178s Verify on PR run 49791789124 versus
-  121s on main run 49792712368. There is no separate Type check
+  pre-change CI measured 178s Verify on [PR run
+  49791789124](https://github.com/not-so-fat/agent-dealer/actions/runs/49791789124)
+  versus 121s on [main run
+  49792712368](https://github.com/not-so-fat/agent-dealer/actions/runs/49792712368).
+  There is no separate Type check
   step in CI: every workspace build already runs `tsc` over the same
   program (and fails on type errors), so a second typecheck pass was
   pure re-checking (~12s on CI; `npm run typecheck` remains the local
@@ -155,6 +165,35 @@ SQLite migrate, git fixture repos). Rules, in order:
    (87/34/53/75/5); the four runnable files also pass together twice
    and as single filtered tests (no order dependence — main-clone
    copies fetch+reset to current `origin/main`).
+   NOT-1117 measurement note (repair round, base `eba700c` vs head):
+   the four runnable files together at concurrency 4 (supported
+   direct command, tsx loader, per-file reporter), two runs each —
+   base summed per-file walls 84.2s/102.3s (wall 33s/38s), head
+   82.3s/95.8s (wall 33s/37s), 249/249 tests passing on both sides
+   (developer-effect 87, reviewer-effect 34, git-worktree 53,
+   auto-merge 75). Local together-runs are therefore within
+   run-to-run variance; the CI full-suite profile (4-vCPU contention
+   across ~3000 server tests) remains the authoritative after-profile,
+   and the pre-change CI pair above (144s/178s slow runner vs
+   90s/121s main) is the variance the 140s/175s budgets must survive.
+   Two local blockers bound what this sandbox can prove:
+   `npm run test:unit` exits at the Deck sentinel bind (`listen
+   EPERM` on 127.0.0.1:1111), and `direct-start-liveness` cannot boot
+   a server here for the same reason — so full-suite server/web
+   counts (floors 2963/347, enforced in-step) and the direct-start
+   file's green/red are evidenced by the pushed head's CI run, not
+   locally. The round-1 head (`8aaae18`) reported one green PR CI
+   under 140s/175s without a linked run id; that unspecified result
+   is superseded by this repair head. **Head CI link outstanding:**
+   this head's run does not exist until it is pushed, so no run URL
+   is claimed here; after push, link the head's verify run in the PR
+   body and extract its evidence with `gh run view <run-id> --log |
+   grep '\[agent-dealer\]'` (per-file lines, both suite-summary
+   lines, `Unit tests step duration`, `Verify job duration`). The
+   shared-server teardown repair (recorded-pid assertion at the
+   actual first stop, via `stopSharedServer()`) is covered locally
+   by server typecheck plus a double-stop/missing-marker probe; its
+   in-file execution proof is the head CI run above.
 4. **Poll the real condition; never sleep a fixed duration** to wait
    for async work. Poll every ~10ms with a generous, loud deadline
    (NOT-172 sampler tests in `developer-checkpoint.test.ts`). A fixed
