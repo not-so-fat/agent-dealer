@@ -18,7 +18,23 @@ Both runners spawn `node --test` with an explicit
 `--test-concurrency` (default: `os.availableParallelism()`; override with
 `AGENT_DEALER_TEST_CONCURRENCY`). Files run in parallel child processes;
 tests inside one file run sequentially against that file's single
-database and fixtures.
+database and fixtures. Both runners also attach the per-file timing
+reporter (`scripts/test/per-file-timing-reporter.mjs`, alongside the
+default spec reporter on stdout; opt out locally with
+`AGENT_DEALER_TEST_NO_FILE_TIMING=1`), so every CI Unit tests log ends
+with `[agent-dealer] per-file <wall>s <file> tests=… pass=… fail=…
+testTime=<tests-only>s` lines, slowest first.
+
+The server-suite runner loads TypeScript with Node's native
+`--experimental-transform-types` plus a `.js`→`.ts` resolve hook
+(`scripts/test/ts-native-*.mjs`) instead of tsx: this suite has no
+`.tsx`/JSX imports, tsx child startup is per-file summed work, and
+measured under parallel contention tsx children roughly double file
+walls (NOT-1085 local A/B, identical tree and counts: full-suite wall
+183.4s → 93.9s, summed per-file walls 732.1s → 375.1s). The web
+workspace runner keeps tsx for its `.tsx` tests. Set
+`AGENT_DEALER_TEST_NO_NATIVE_TS=1` to fall back to tsx in the
+server-suite runner (older Node).
 
 `AGENT_DEALER_SKIP_SHARED_BUILD=1 npm run test:unit` skips the shared
 rebuild. CI sets it because the Build step already built shared; local
@@ -30,11 +46,13 @@ runs without it still build first.
   required checks reporting. This is the budget the merge path waits on,
   so suite growth is visible there immediately.
 - **Unit tests step target ≤ 90s** in the `verify` job (server +
-  ci-visual + web). Baseline when this budget was set (2026-12-15):
-  median 183.5s across the last 12 green PR runs; after NOT-1085's
-  timer-leak fixes the local full-suite wall fell 262.5s → 153.7s with
-  an identical test inventory (see the NOT-1085 PR body for the
-  per-file profile).
+  ci-visual + web), enforced by the step itself: it prints the elapsed
+  seconds and fails a green run that exceeds 90s. Baseline when this
+  budget was set (2026-12-15): median 183.5s across the last 12 green
+  PR runs; after NOT-1085's timer-leak fixes the local full-suite wall
+  fell 262.5s → 153.7s, and after its native-loader change 183.4s →
+  93.9s on the same local harness (identical test inventory; see the
+  NOT-1085 PR body for the per-file profile).
 - **Whole `verify` job ≤ 150s** (install + version check + build +
   typecheck + unit + boot gate). Baseline median was 233s.
 
@@ -87,6 +105,11 @@ SQLite migrate, git fixture repos). Rules, in order:
    at random points (routing.test.ts: 67 tests → 40–55), silently
    dropping tests while reporting green. Fix leaked handles at the
    source instead.
+7. **Per-child startup is setup cost too.** Every test file pays its
+   loader + import graph at spawn; the per-file reporter's wall vs
+   `testTime` gap is that cost. Use the lightest loader that loads the
+   suite (native transform-types for `.ts`-only suites; tsx only where
+   JSX or tsx-specific resolution is needed).
 
 ## No wall-clock or ordering dependence
 
@@ -134,10 +157,22 @@ SQLite migrate, git fixture repos). Rules, in order:
 
 ## Profiling before optimizing
 
-When the suite slows down, profile per file before changing anything:
-run the supported direct command per file with a timer, and compare
-each file's wall time against the sum of its test durations
-(`--test-reporter=tap`). Wall ≫ sum means leaked handles or fixed
-waits (rules 4–6 above); wall ≈ sum means real work — usually git or
-process spawns inside the code under test, which fixture reuse (rules
-1–3) is the only safe lever for.
+When the suite slows down, profile per file before changing anything.
+Every runner-attached run already prints the profile: the
+`[agent-dealer] per-file` lines give each file's wall duration (child
+spawn → exit, including loader startup and any post-test hang) next to
+`testTime` (tests only), so wall ≫ testTime means startup, leaked
+handles, or fixed waits (rules 4–6 above) and wall ≈ testTime means
+real work — usually git or process spawns inside the code under test,
+which fixture reuse (rules 1–3) is the only safe lever for. For one
+file, run the supported direct command with
+`--test-reporter=$PWD/scripts/test/per-file-timing-reporter.mjs
+--test-reporter-destination=stdout` added, or compare against
+`--test-reporter=tap` durations. Note the summed per-file walls are the
+suite's total work: at concurrency *n* the step wall is roughly
+max(longest file, summed ÷ *n*), and heavyweight per-child loaders
+(tsx in a `.ts`-only suite) inflate every file's wall under contention
+— prefer the lightest loader that loads the suite. The CI log's
+per-file lines for a head are the authoritative after-profile for
+that head; local runs are for finding the lever, not for quoting
+against CI.
