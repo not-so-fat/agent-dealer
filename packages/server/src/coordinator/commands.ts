@@ -171,6 +171,7 @@ import {
   holdOperatorRoundTx,
   isOperatorRoundPayload,
   OPERATOR_FILING_INTENT,
+  OPERATOR_ROUND_EVIDENCE_KEY,
   OPERATOR_ROUND_PAYLOAD_KEY,
   parseOperatorHoldEvidence,
   redactOperatorReport,
@@ -2760,29 +2761,28 @@ export function resolveHumanActionAndAdvance(
   if (!issue) return { ok: false, code: 404, error: "Issue not found" };
   const instance = getActiveWorkflowInstance(action.issueId);
 
-  // NOT-102 / NOT-150: human Merge (or legacy "complete") must undraft+merge.
-  // Park like auto-merge, then the async wrapper runs finalizeAutoMerge outside this txn.
-  // NOT-194: a merge-failure retry_merge parks the same way — the old action is resolved
-  // first, so a second failure escalates exactly one fresh action with the new reason.
-  // NOT-314: an operator_verification verified/waive parks the same way — the recorded
-  // result satisfies the gate, so finalizeAutoMerge merges on the very next pass.
-  // (repair takes the generic repair-round path below, never this park.)
-  const parksForMerge =
-    (resolution.actionType === "final_review" &&
-      (resolution.choice === "merge" || resolution.choice === "complete")) ||
-    (resolution.actionType === "policy_escalation" && resolution.choice === "retry_merge") ||
-    (resolution.actionType === "operator_verification" &&
-      (resolution.choice === "verified" || resolution.choice === "waive"));
-  if (instance && parksForMerge) {
-    return getDb().transaction((): ResolveResult => {
-      resolveHumanAction(actionId, resolvedBy, storedResolution);
-      // NOT-314: durably record what the merge is authorized by, in the same txn as
-      // the park — `verified` stores the result as an issue artifact (kind
-      // operator_verification, author human) pinned to this head; `waive`
-      // appends an operator_verification.waived workflow event. A later finalize
-      // re-checks the record against the then-current head, so new commits
-      // re-block the gate.
-      if (resolution.actionType === "operator_verification" && operatorNote) {
+  // NOT-1081: an operator-round unavailable-command hold is an otherwise-proceeding
+  // report. Verified/waive releases it to exactly where an otherwise successful
+  // operator round lands (operator-round.ts finalize): the auto-merge park when
+  // autoMerge is on, human final review when it is off. The NOT-314 gate actions
+  // from auto-merge.ts carry no operator-round unavailable evidence, so they keep
+  // parking for merge below regardless.
+  const operatorRoundUnavailable =
+    resolution.actionType === "operator_verification"
+      ? parseOperatorHoldEvidence(action.evidenceJson)?.unavailable
+      : undefined;
+  const unavailableToHumanFinalReview =
+    !!operatorRoundUnavailable &&
+    !issue.autoMerge &&
+    (resolution.choice === "verified" || resolution.choice === "waive");
+
+  // NOT-314: durably record what a verified/waive resolution is authorized by —
+  // `verified` stores the result as an issue artifact (kind
+  // operator_verification, author human) pinned to this head; `waive` appends an
+  // operator_verification.waived workflow event. A later finalize re-checks the
+  // record against the then-current head, so new commits re-block the gate.
+  const recordOperatorVerificationResult = (activeInstance: WorkflowInstance) => {
+    if (resolution.actionType === "operator_verification" && operatorNote) {
         // NOT-575: the result covers exactly the criteria the gated action
         // listed (read off the action's own stored evidence — never
         // re-derived, so the coverage is provably the gated set). A result
@@ -2808,7 +2808,7 @@ export function resolveHumanActionAndAdvance(
         } else {
           appendWorkflowEvent({
             issueId: issue.id,
-            workflowInstanceId: instance.id,
+            workflowInstanceId: activeInstance.id,
             type: "operator_verification.waived",
             actorType: "human",
             actorRef: resolvedBy,
@@ -2824,7 +2824,101 @@ export function resolveHumanActionAndAdvance(
             },
           });
         }
+    }
+  };
+
+  // NOT-1081: verified/waive on an operator-round unavailable-command hold with
+  // auto-merge off continues to human final review — the same landing an
+  // otherwise successful operator round gets. The recorded result above still
+  // satisfies the gate; only the merge park is skipped, so the async wrapper
+  // never calls finalizeAutoMerge for this resolution.
+  if (instance && unavailableToHumanFinalReview) {
+    return getDb().transaction((): ResolveResult => {
+      resolveHumanAction(actionId, resolvedBy, storedResolution);
+      recordOperatorVerificationResult(instance);
+      appendWorkflowEvent({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        type: "human_action.resolved",
+        actorType: "human",
+        actorRef: resolvedBy,
+        stage: issue.status,
+        round: issue.currentRound,
+        payload: {
+          actionType: action.actionType,
+          choice: resolution.choice,
+          pendingMerge: false,
+          ...(operatorNote ? { note: operatorNote } : {}),
+        },
+      });
+      transitionIssue(issue.id, "final_review", {
+        currentOwner: "human",
+        currentIntent: "Awaiting final human review of the operator-validated head",
+      });
+      if (getOperatorRoundForIssue(issue.id)) {
+        updateOperatorRound(issue.id, { outcome: "final_review" });
       }
+      const finalReviewAction = createHumanAction({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        actionType: "final_review",
+        reason: "Operator verified the sandbox-unavailable commands; auto-merge is off.",
+        question: "Merge this work, send it back for another repair round, or close it?",
+        evidence: {
+          [OPERATOR_ROUND_EVIDENCE_KEY]: { validatedHeadSha: operatorRoundUnavailable!.headSha },
+        },
+        responseOptions: [
+          { choice: "merge", label: "Merge" },
+          { choice: "repair", label: "Request repair" },
+          { choice: "close", label: "Close" },
+        ],
+      });
+      appendWorkflowEvent({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        type: "final_review.requested",
+        actorType: "system",
+        stage: "final_review",
+        round: issue.currentRound,
+      });
+      appendWorkflowEvent({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        type: "human_action.requested",
+        actorType: "system",
+        stage: "final_review",
+        round: issue.currentRound,
+        payload: { actionType: "final_review", actionId: finalReviewAction.id },
+      });
+      return {
+        ok: true,
+        issueStatus: "final_review",
+        nextWorkItemId: null,
+        instanceCompleted: false,
+        restarted: false,
+        triggerReflect: false,
+      };
+    })();
+  }
+
+  // NOT-102 / NOT-150: human Merge (or legacy "complete") must undraft+merge.
+  // Park like auto-merge, then the async wrapper runs finalizeAutoMerge outside this txn.
+  // NOT-194: a merge-failure retry_merge parks the same way — the old action is resolved
+  // first, so a second failure escalates exactly one fresh action with the new reason.
+  // NOT-314: an operator_verification verified/waive parks the same way — the recorded
+  // result satisfies the gate, so finalizeAutoMerge merges on the very next pass.
+  // (repair takes the generic repair-round path below, never this park.)
+  const parksForMerge =
+    (resolution.actionType === "final_review" &&
+      (resolution.choice === "merge" || resolution.choice === "complete")) ||
+    (resolution.actionType === "policy_escalation" && resolution.choice === "retry_merge") ||
+    (resolution.actionType === "operator_verification" &&
+      (resolution.choice === "verified" || resolution.choice === "waive")) &&
+    !unavailableToHumanFinalReview;
+  if (instance && parksForMerge) {
+    return getDb().transaction((): ResolveResult => {
+      resolveHumanAction(actionId, resolvedBy, storedResolution);
+      recordOperatorVerificationResult(instance);
       appendWorkflowEvent({
         issueId: issue.id,
         workflowInstanceId: instance.id,
