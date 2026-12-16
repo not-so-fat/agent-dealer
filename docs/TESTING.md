@@ -12,7 +12,7 @@ This file owns budgets and authoring rules.
 | --- | --- |
 | `npm run test:unit` | Builds `@agent-dealer/shared` (skippable, below), then every `*.test.ts` under `packages/` + `scripts/ci-visual/` via `scripts/run-test-suite.mjs`, then the web workspace tests via `scripts/run-workspace-tests.mjs`. |
 | `npm test -w @agent-dealer/server -- <token>` | Matching server test files only, same isolation. |
-| `node --import scripts/test/preload.mjs --import tsx --test <file>` | One file, supported direct command. Anything without the preload is not a supported entry point (the fail-closed guard in `deck-isolation.ts` still applies). |
+| `node --import ./scripts/test/preload.mjs --import tsx --test <file>` | One file, supported direct command. Anything without the preload is not a supported entry point (the fail-closed guard in `deck-isolation.ts` still applies). |
 
 Both runners spawn `node --test` with an explicit
 `--test-concurrency` (default: `os.availableParallelism()`; override with
@@ -56,24 +56,29 @@ runs without it still build first.
 - **Ready end-to-end ≤ 4 minutes**: from a PR becoming ready to all
   required checks reporting. This is the budget the merge path waits on,
   so suite growth is visible there immediately.
-- **Unit tests step target ≤ 150s** in the `verify` job (server +
+- **Unit tests step target ≤ 140s** in the `verify` job (server +
   ci-visual + web), enforced by the step itself: it prints the elapsed
-  seconds and fails a green run that exceeds 150s. Baseline when the
+  seconds and fails a green run that exceeds 140s. Baseline when the
   budget work started (2026-12-15): median 183.5s across the last 12
   green PR runs. NOT-1085 (timer-leak fixes, native TS loader, one more
   concurrent file) brought it to 144s on CI (run 49759399903), and the
   budget was set to that measured reality plus a few seconds of
   headroom; the original 90s target did not hold on the 4-vCPU runner,
   which is now CPU-bound (summed per-file wall ÷ 4 ≈ step wall).
-  Further cuts are separate work (shared fixtures in the heaviest
-  files); lower this budget when they land.
-- **Whole `verify` job ≤ 190s** (install + version check + build + unit
+  NOT-1117 (shared fixtures in the five heaviest files, rule 3 below)
+  lowered it to 140s. The headroom comes from the measured runner
+  variance in the NOT-1117 timing table below, not from the fixture
+  saving alone. The step fails loudly (and still prints the per-file
+  profile) when a slow runner exceeds it. Raise the budget only with
+  a new measurement.
+- **Whole `verify` job ≤ 175s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
-  `Verify job duration: <seconds>s (budget 190s)` measured from its
+  `Verify job duration: <seconds>s (budget 175s)` measured from its
   first step and fails a green run over budget. Baseline median was
   233s; after NOT-1085 the job is about 177s (32s before the Unit step
-  + 144s Unit + ~1s boot gate), so 190s is the Unit budget plus that
-  fixed overhead and a little slack. There is no separate Type check
+  + 144s Unit + ~1s boot gate), so 175s is the 140s Unit budget plus
+  that fixed (~35s) overhead (NOT-1117 timing table below).
+  There is no separate Type check
   step in CI: every workspace build already runs `tsc` over the same
   program (and fails on type errors), so a second typecheck pass was
   pure re-checking (~12s on CI; `npm run typecheck` remains the local
@@ -127,6 +132,66 @@ SQLite migrate, git fixture repos). Rules, in order:
 3. **Reuse the file's git repo/remote.** The slow coordinator files
    already build one repo + bare origin per file; keep it that way.
    Per-test clones only where the test's subject is the clone itself.
+   NOT-1117 applied rules 1–3 to the five heaviest files by building
+   immutable repo/remote/clone templates once per file and copying
+   them per test (`fs.cpSync` + one `remote set-url`/`fetch` spawn,
+   replacing clone+config or init/commit/bare/push sequences):
+   `developer-effect.test.ts` (iso pairs + main clones),
+   `reviewer-effect.test.ts` (race clone + shared agent pair),
+   `git-worktree.test.ts` (iso pairs + lease `other` clones),
+   `auto-merge.integration.test.ts` (NOT-310 and sibling
+   origin/local pairs), and `direct-start-liveness.integration.test.ts`
+   (one shared `tsx` server A for the two multi-server cases). Every
+   test still runs its subject git/worktree/lifecycle operations for
+   real on its own copy, cleaned up by the test's existing
+   `try/finally`/`t.after` (or scratch teardown) even on failure.
+   Test counts are unchanged (87/34/53/75/5) and every case and
+   assertion is kept. The shared direct-start server's recorded-pid
+   check runs at its actual first stop (`stopSharedServer()`).
+
+   **NOT-1117 timing table** (measured 2026-12-16).
+
+   Pre-change CI, same 4-vCPU `ubuntu-latest` runner class. The five
+   file times are per-file wall times:
+
+   | Run | Event | Unit | Verify | dev-effect | rev-effect | git-worktree | auto-merge | direct-start |
+   | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+   | [49791789124](https://github.com/not-so-fat/agent-dealer/actions/runs/49791789124) | PR | 144s | 178s | 60.0s | 31.3s | 26.6s | 23.3s | 22.3s |
+   | [49792712368](https://github.com/not-so-fat/agent-dealer/actions/runs/49792712368) | main | 90s | 121s | 31.7s | 15.7s | 14.0s | 12.2s | 16.0s |
+   | [49875943722](https://github.com/not-so-fat/agent-dealer/actions/runs/49875943722) | PR | 90s | 121s | 31.6s | 15.7s | 14.0s | 11.9s | 15.4s |
+   | [49876501985](https://github.com/not-so-fat/agent-dealer/actions/runs/49876501985) | main | 103s | 128s | 48.1s | 26.8s | 21.2s | 18.9s | 14.2s |
+
+   Typical runners take 90–103s Unit and 121–128s Verify. The 144s/178s
+   run is a slow-runner outlier: its summed server time was 521s
+   versus 325–378s on the others, and every file was slower, not
+   only these five. The 140s/175s budgets leave at least 37s/47s of
+   headroom over typical runners. They are below the slow outlier,
+   so the fixture saving has to absorb that outlier. The
+   after-change CI run for this change is linked in PR #311.
+
+   Local full `npm run test:unit`, base `main` 35649db vs head (main
+   merged in). Both were built first as in CI and ran back to back
+   on the same 4-core host at load average about 27–30, inside a
+   private network namespace because the host's Deck holds port
+   1111:
+
+   | Side | Server tests / pass | Web tests / pass | Server summed | Five files summed |
+   | --- | --- | --- | --- | --- |
+   | base | 2967 / 2966 | 347 / 347 | 2174.7s | 746.5s |
+   | head | 2967 / 2965 | 347 / 347 | 1799.4s | 602.3s |
+
+   The local failures are environment-bound and are not in the five
+   files. `deck-guard-acceptance` R1 needs npm network access and
+   fails on both sides. The `session-progress` NOT-172 sampler test
+   is load-sensitive: it failed on base in an earlier run on the same
+   host and on head here.
+
+   Five files on head, same host: each file passes alone (87, 34,
+   53, 75 and 5 tests), and all five together twice give 254/254 at
+   72s and 80s wall (198.4s and 234.4s summed). No test processes
+   or scratch directories were left behind, and the tree was clean
+   afterwards.
+
 4. **Poll the real condition; never sleep a fixed duration** to wait
    for async work. Poll every ~10ms with a generous, loud deadline
    (NOT-172 sampler tests in `developer-checkpoint.test.ts`). A fixed

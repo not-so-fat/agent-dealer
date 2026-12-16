@@ -81,8 +81,8 @@ jobs:
 
     steps:
       # NOT-1085 r3: first step records the job start so the final step can
-      # enforce (and print) the whole-job 190s budget from docs/TESTING.md.
-      # A green verify therefore proves job <= 190s without anyone having
+      # enforce (and print) the whole-job 175s budget from docs/TESTING.md.
+      # A green verify therefore proves job <= 175s without anyone having
       # to transcribe `gh run view` durations into the PR body.
       - name: Record job start
         run: date +%s > "$RUNNER_TEMP/verify-job-start.txt"
@@ -118,9 +118,13 @@ jobs:
         # without it still build first).
         env:
           AGENT_DEALER_SKIP_SHARED_BUILD: "1"
-        # NOT-1085: enforce the Unit step budget (docs/TESTING.md: ≤150s;
+        # NOT-1085: enforce the Unit step budget (docs/TESTING.md: ≤140s;
         # baseline median 183.5s on 2026-12-15, 144s measured on CI run
-        # 49759399903 after NOT-1085). The runners print per-file
+        # 49759399903 after NOT-1085). NOT-1117 lowered it 150s -> 140s
+        # after sharing fixtures in the five heaviest files: PR CI run
+        # 49791789124 measured 144s Unit / 178s Verify pre-change while
+        # main run 49792712368 measured 90s/121s, so like-for-like runner
+        # variance sets the headroom (docs/TESTING.md). The runners print per-file
         # durations and the spec reporter prints tests/pass/fail counts, so
         # this log is the timing/count evidence; a green-but-over-budget
         # run fails here instead of passing silently. Test-failure exit
@@ -136,7 +140,7 @@ jobs:
           status=${PIPESTATUS[0]}
           set -e
           elapsed=$(( $(date +%s) - start ))
-          echo "Unit tests step duration: ${elapsed}s (budget 150s)"
+          echo "Unit tests step duration: ${elapsed}s (budget 140s)"
           if [ "$status" -ne 0 ]; then
             echo "tests_failed=true" >> "$GITHUB_OUTPUT"
           fi
@@ -165,8 +169,8 @@ jobs:
             *) if [ "$web_tests" -lt 347 ]; then counts_ok=0; fi ;;
           esac
           if [ "$status" -eq 0 ]; then
-            if [ "$elapsed" -gt 150 ]; then
-              echo "::error::Unit tests exceeded the 150s budget (${elapsed}s). See docs/TESTING.md."
+            if [ "$elapsed" -gt 140 ]; then
+              echo "::error::Unit tests exceeded the 140s budget (${elapsed}s). See docs/TESTING.md."
               status=1
             fi
             if [ "$counts_ok" -ne 1 ]; then
@@ -221,9 +225,10 @@ jobs:
           fi
 
       # NOT-1085 r3: enforce and print the whole-job budget (docs/TESTING.md:
-      # verify <= 190s, baseline median 233s; 177s expected from CI run
+      # verify <= 175s, baseline median 233s; 177s expected from CI run
       # 49759399903 = 32s before Unit + 144s Unit + ~1s boot gate, so the
-      # budget is the 150s Unit budget + ~33s fixed overhead + slack).
+      # budget is the 140s Unit budget + ~35s fixed overhead + slack).
+      # NOT-1117 lowered it 190s -> 175s together with the Unit budget.
       # Measured from the Record job start step to here; the echoed line
       # is the duration evidence in the log, and a green verify proves the
       # budget held.
@@ -232,12 +237,12 @@ jobs:
         run: |
           start_file="$RUNNER_TEMP/verify-job-start.txt"
           if [ ! -f "$start_file" ]; then
-            echo "::error::Verify job start timestamp missing; cannot prove the 190s job budget."
+            echo "::error::Verify job start timestamp missing; cannot prove the 175s job budget."
             exit 1
           fi
           elapsed=$(( $(date +%s) - $(cat "$start_file") ))
-          echo "Verify job duration: ${elapsed}s (budget 190s)"
-          if [ "$elapsed" -gt 190 ]; then
-            echo "::error::Verify job exceeded the 190s budget (${elapsed}s). See docs/TESTING.md."
+          echo "Verify job duration: ${elapsed}s (budget 175s)"
+          if [ "$elapsed" -gt 175 ]; then
+            echo "::error::Verify job exceeded the 175s budget (${elapsed}s). See docs/TESTING.md."
             exit 1
           fi

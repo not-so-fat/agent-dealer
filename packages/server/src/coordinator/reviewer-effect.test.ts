@@ -80,6 +80,9 @@ after(() => {
 
 let repo: string;
 let remote: string;
+/** NOT-1117: clone template built once in before() and copied per test
+ * (freshOtherClone) instead of a fresh clone+config per race setup. */
+let otherTemplate: string;
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -98,12 +101,27 @@ before(() => {
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "-q", "origin", "main");
+
+  otherTemplate = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-reveff-other-template-"));
+  execFileSync("git", ["clone", "-q", remote, otherTemplate]);
+  git(otherTemplate, "config", "user.email", "test@example.com");
+  git(otherTemplate, "config", "user.name", "Test");
 });
 
 after(() => {
   fs.rmSync(repo, { recursive: true, force: true });
   fs.rmSync(remote, { recursive: true, force: true });
+  fs.rmSync(otherTemplate, { recursive: true, force: true });
 });
+
+/** NOT-1117: a fresh copy of the once-built clone template (origin = the
+ * shared bare remote, test user config already set). Callers fetch the
+ * branch they need (pushed during the test) before checkout. */
+function freshOtherClone(prefix: string): string {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.cpSync(otherTemplate, other, { recursive: true });
+  return other;
+}
 
 function issueBranchName(issueId: string): string {
   return `issue-${issueId}`;
@@ -122,21 +140,41 @@ const okDeckCallTool = async (name: string, _args: Record<string, unknown>) => (
   ],
 });
 
+/** NOT-1117: one shared dev/reviewer agent pair for the plain makeIssue path
+ * (created once, reused by every test — agents are read-only during a run).
+ * The reviewerDeck variant below still creates fresh agents because it pins
+ * a custom deckId/playbooks on the reviewer row. */
+let sharedDevId: string | undefined;
+let sharedRevId: string | undefined;
+function sharedAgentPair(): { devId: string; revId: string } {
+  sharedDevId ??= createAgent({ name: "dev-reveff-shared", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099" }).id;
+  sharedRevId ??= createAgent({ name: "rev-reveff-shared", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099" }).id;
+  return { devId: sharedDevId, revId: sharedRevId };
+}
+
 async function makeIssue(opts: {
   maxInfraAttempts?: number;
   reviewerDeck?: { deckId: string; playbookIds?: string[] };
   autoMerge?: boolean;
 } = {}): Promise<string> {
-  const dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099" });
-  const rev = createAgent({
-    name: `rev-${Math.random()}`,
-    runtime: "claude_code",
-    deckId: opts.reviewerDeck?.deckId ?? "00000000-0000-4000-a000-000000000099",
-  });
-  if (opts.reviewerDeck?.playbookIds?.length) {
-    getDb()
-      .prepare("UPDATE agents SET playbook_ids_json = ? WHERE id = ?")
-      .run(JSON.stringify(opts.reviewerDeck.playbookIds), rev.id);
+  let dev: { id: string };
+  let rev: { id: string };
+  if (opts.reviewerDeck) {
+    dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099" });
+    rev = createAgent({
+      name: `rev-${Math.random()}`,
+      runtime: "claude_code",
+      deckId: opts.reviewerDeck.deckId,
+    });
+    if (opts.reviewerDeck.playbookIds?.length) {
+      getDb()
+        .prepare("UPDATE agents SET playbook_ids_json = ? WHERE id = ?")
+        .run(JSON.stringify(opts.reviewerDeck.playbookIds), rev.id);
+    }
+  } else {
+    const pair = sharedAgentPair();
+    dev = { id: pair.devId };
+    rev = { id: pair.revId };
   }
   return createIssue({
     title: "Add widget",
@@ -805,11 +843,9 @@ test("stale: a head that moved since the reviewer was queued is re-reviewed at t
 
   // Simulate a race: another push lands on the branch after this reviewer item was
   // enqueued (pinned to the old head) but before its session runs.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-reveff-race-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-reveff-race-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", "-q", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "race.txt"), "x");
   git(other, "add", ".");
   git(other, "-c", "user.email=race@test", "-c", "user.name=Race", "commit", "-q", "-m", "concurrent push");

@@ -75,6 +75,12 @@ after(() => {
 
 let repo: string;
 let remote: string;
+/** NOT-1117: immutable per-file templates, built once in before() and copied
+ * per test (freshIsoPair / freshOtherClone / freshMainClone) instead of
+ * re-cloning or re-initializing repo+remote pairs in every test. */
+let isoTemplateRepo: string;
+let isoTemplateRemote: string;
+let otherTemplate: string;
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -93,12 +99,66 @@ before(() => {
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "-q", "origin", "main");
+
+  // NOT-1117: immutable templates, built once and copied per test. No worktree
+  // is ever added to a template itself, so copies carry no stale worktree
+  // registrations (absolute paths) from earlier tests.
+  isoTemplateRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-iso-template-repo-"));
+  git(isoTemplateRepo, "init", "-q", "-b", "main");
+  git(isoTemplateRepo, "config", "user.email", "test@example.com");
+  git(isoTemplateRepo, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(isoTemplateRepo, "README.md"), "hello\n");
+  git(isoTemplateRepo, "add", ".");
+  git(isoTemplateRepo, "commit", "-q", "-m", "init");
+  isoTemplateRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-iso-template-remote-"));
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoTemplateRemote]);
+  git(isoTemplateRepo, "remote", "add", "origin", isoTemplateRemote);
+  git(isoTemplateRepo, "push", "-q", "origin", "main");
+
+  otherTemplate = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-other-template-"));
+  execFileSync("git", ["clone", "-q", remote, otherTemplate]);
+  git(otherTemplate, "config", "user.email", "test@example.com");
+  git(otherTemplate, "config", "user.name", "Test");
 });
 
 after(() => {
   fs.rmSync(repo, { recursive: true, force: true });
   fs.rmSync(remote, { recursive: true, force: true });
+  fs.rmSync(isoTemplateRepo, { recursive: true, force: true });
+  fs.rmSync(isoTemplateRemote, { recursive: true, force: true });
+  fs.rmSync(otherTemplate, { recursive: true, force: true });
 });
+
+/** NOT-1117: an isolated repo+remote pair copied from the once-built templates
+ * (one set-url spawn) instead of a fresh init/commit/bare/push per test. */
+function freshIsoPair(prefix: string): { isoRepo: string; isoRemote: string } {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-repo-`));
+  const isoRemote = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-remote-`));
+  fs.cpSync(isoTemplateRepo, isoRepo, { recursive: true });
+  fs.cpSync(isoTemplateRemote, isoRemote, { recursive: true });
+  git(isoRepo, "remote", "set-url", "origin", isoRemote);
+  return { isoRepo, isoRemote };
+}
+
+/** Copy of the iso template repo re-pointed at one test's own bare remote. */
+function freshIsoOther(isoRemote: string, prefix: string): string {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.cpSync(isoTemplateRepo, other, { recursive: true });
+  git(other, "remote", "set-url", "origin", isoRemote);
+  return other;
+}
+
+/** Copy of the other-clone template fast-forwarded to the shared remote's
+ * current main — the same starting point a fresh clone would give, without
+ * the clone's object copy or config spawns. Order-independent: earlier tests
+ * may have advanced (and restored) main since the template was built. */
+function freshMainClone(prefix: string): string {
+  const clone = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.cpSync(otherTemplate, clone, { recursive: true });
+  git(clone, "fetch", "-q", "origin", "main");
+  git(clone, "reset", "--hard", "-q", "origin/main");
+  return clone;
+}
 
 function issueBranchName(issueId: string): string {
   return `issue-${issueId}`;
@@ -1121,10 +1181,7 @@ test("NOT-976: a base advance deferred for an active session syncs before any CI
       const result = await commitingSpawn(input);
       // A sibling PR merges while this developer session is running: main gains
       // a new test file (a textually clean merge against the feature branch).
-      clone = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not976-clone-"));
-      git(clone, "clone", "-q", remote, ".");
-      git(clone, "config", "user.email", "test@example.com");
-      git(clone, "config", "user.name", "Test");
+      clone = freshMainClone("dealer-not976-clone-");
       fs.mkdirSync(path.join(clone, "tests"), { recursive: true });
       fs.writeFileSync(path.join(clone, "tests", "test_team_rename.py"), "def test_renamed():\n    pass\n");
       git(clone, "add", ".");
@@ -1214,10 +1271,7 @@ test("NOT-976: a deferred clean sync still spends neither counter when earlier e
     const advancingSpawn: SpawnFn = async (input) => {
       spawns++;
       const result = await commitingSpawn(input);
-      clone = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not976b-clone-"));
-      git(clone, "clone", "-q", remote, ".");
-      git(clone, "config", "user.email", "test@example.com");
-      git(clone, "config", "user.name", "Test");
+      clone = freshMainClone("dealer-not976b-clone-");
       fs.mkdirSync(path.join(clone, "tests"), { recursive: true });
       fs.writeFileSync(path.join(clone, "tests", "test_team_rename.py"), "def test_renamed():\n    pass\n");
       git(clone, "add", ".");
@@ -1658,11 +1712,9 @@ test("adapter_failure: the PR head changing while checks were being polled is re
   github.checksSnapshot = async (opts) => {
     if (!racedYet) {
       racedYet = true;
-      const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-race-"));
-      execFileSync("git", ["clone", "-q", remote, other]);
+      const other = freshMainClone("dealer-deveff-race-");
+      git(other, "fetch", "-q", "origin", branch);
       git(other, "checkout", "-q", branch);
-      git(other, "config", "user.email", "test@example.com");
-      git(other, "config", "user.name", "Test");
       fs.writeFileSync(path.join(other, "race.txt"), "x");
       git(other, "add", ".");
       git(other, "-c", "user.email=race@test", "-c", "user.name=Race", "commit", "-q", "-m", "concurrent push");
@@ -1733,11 +1785,8 @@ test("unpushed_commit: the coordinator's own push is rejected by a diverged remo
 
   // Pre-create the branch on the remote with a commit our worktree will never have,
   // so the coordinator's push (fast-forward only) is rejected once it tries to push.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-other-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshMainClone("dealer-deveff-other-");
   git(other, "checkout", "-q", "-b", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "elsewhere.txt"), "y");
   git(other, "add", ".");
   git(other, "commit", "-q", "-m", "elsewhere");
@@ -1888,11 +1937,8 @@ test("NOT-88: a leftover clean worktree from a resolved unpushed_commit escalati
   // push is rejected. This leaves a CLEAN worktree behind (the push happens after the
   // clean-check) at a path keyed by round 1's session id — exactly the leftover a plain
   // `git worktree add` for round 2's NEW session id would collide with (the reported bug).
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-reuse-other-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshMainClone("dealer-deveff-reuse-other-");
   git(other, "checkout", "-q", "-b", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "elsewhere.txt"), "y");
   git(other, "add", ".");
   git(other, "commit", "-q", "-m", "elsewhere");
@@ -2088,11 +2134,8 @@ test("NOT-987: an unpublished divergent retry merges the advanced base and launc
   };
   // A divergent retry branch on origin: its own commit off the base, touching a file
   // the advancing base never touches. The base then advances independently.
-  const setup = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-987-"));
+  const setup = freshMainClone("dealer-deveff-987-");
   try {
-    execFileSync("git", ["clone", "-q", remote, setup]);
-    git(setup, "config", "user.email", "test@example.com");
-    git(setup, "config", "user.name", "Test");
     git(setup, "checkout", "-q", "-b", branch);
     fs.writeFileSync(path.join(setup, "retry-work.txt"), "mine\n");
     git(setup, "add", ".");
@@ -2301,25 +2344,12 @@ test("baseSha is resolved against the fetched base ref, not a stale local branch
   // stale ancestor rather than the actual current base, and the reviewer would build the
   // wrong diff. Uses its own isolated repo/remote so advancing "main" here can't affect
   // any other test in this file that shares the module-level repo/remote fixture.
-  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-iso-repo-"));
-  const isoRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-iso-remote-"));
+  const { isoRepo, isoRemote } = freshIsoPair("dealer-deveff-iso");
   try {
-    git(isoRepo, "init", "-q", "-b", "main");
-    git(isoRepo, "config", "user.email", "test@example.com");
-    git(isoRepo, "config", "user.name", "Test");
-    fs.writeFileSync(path.join(isoRepo, "README.md"), "hello\n");
-    git(isoRepo, "add", ".");
-    git(isoRepo, "commit", "-q", "-m", "init");
-    execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoRemote]);
-    git(isoRepo, "remote", "add", "origin", isoRemote);
-    git(isoRepo, "push", "-q", "origin", "main");
 
     // Advance origin/main from a separate clone — isoRepo's own local "main" is never
     // updated, so it stays stale relative to the remote exactly like the scenario found.
-    const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-iso-other-"));
-    execFileSync("git", ["clone", "-q", isoRemote, other]);
-    git(other, "config", "user.email", "test@example.com");
-    git(other, "config", "user.name", "Test");
+    const other = freshIsoOther(isoRemote, "dealer-deveff-iso-other-");
     fs.writeFileSync(path.join(other, "upstream-change.txt"), "z");
     git(other, "add", ".");
     git(other, "commit", "-q", "-m", "upstream change");
@@ -2406,24 +2436,11 @@ test("NOT-197: with a lagging local main, a new developer branch starts at the o
   // The NOT-197 incident: the cached clone's local main lagged origin/main, so branches
   // cut from it conflicted with already-merged work. Unlike the test above, the fake
   // agent does NOT merge origin/main itself — the branch must already start there.
-  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-197-repo-"));
-  const isoRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-197-remote-"));
+  const { isoRepo, isoRemote } = freshIsoPair("dealer-deveff-197");
   try {
-    git(isoRepo, "init", "-q", "-b", "main");
-    git(isoRepo, "config", "user.email", "test@example.com");
-    git(isoRepo, "config", "user.name", "Test");
-    fs.writeFileSync(path.join(isoRepo, "README.md"), "hello\n");
-    git(isoRepo, "add", ".");
-    git(isoRepo, "commit", "-q", "-m", "init");
-    execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoRemote]);
-    git(isoRepo, "remote", "add", "origin", isoRemote);
-    git(isoRepo, "push", "-q", "origin", "main");
     const staleLocalMain = git(isoRepo, "rev-parse", "main");
 
-    const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-197-other-"));
-    execFileSync("git", ["clone", "-q", isoRemote, other]);
-    git(other, "config", "user.email", "test@example.com");
-    git(other, "config", "user.name", "Test");
+    const other = freshIsoOther(isoRemote, "dealer-deveff-197-other-");
     fs.writeFileSync(path.join(other, "upstream-change.txt"), "z");
     git(other, "add", ".");
     git(other, "commit", "-q", "-m", "upstream change");
@@ -2489,18 +2506,8 @@ test("NOT-197: with a lagging local main, a new developer branch starts at the o
 test("NOT-197: a failed pre-branch fetch defers the start without a branch, a spawn, or an attempt", async () => {
   // origin points at nothing fetchable: the effect must defer (worker.deferred, item
   // pending, budgets untouched) instead of cutting the branch from the stale local base.
-  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-197fail-repo-"));
-  const isoRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-197fail-remote-"));
+  const { isoRepo, isoRemote } = freshIsoPair("dealer-deveff-197fail");
   try {
-    git(isoRepo, "init", "-q", "-b", "main");
-    git(isoRepo, "config", "user.email", "test@example.com");
-    git(isoRepo, "config", "user.name", "Test");
-    fs.writeFileSync(path.join(isoRepo, "README.md"), "hello\n");
-    git(isoRepo, "add", ".");
-    git(isoRepo, "commit", "-q", "-m", "init");
-    execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoRemote]);
-    git(isoRepo, "remote", "add", "origin", isoRemote);
-    git(isoRepo, "push", "-q", "origin", "main");
     git(isoRepo, "remote", "set-url", "origin", path.join(isoRemote, "does-not-exist.git"));
 
     const dev = createAgent({ name: `dev-197f-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
@@ -3037,18 +3044,8 @@ test("NOT-219: a repair round whose origin/<branch> fetch fails defers without s
   // Like NOT-197's pre-branch deferral, but on the reuse path: the branch already exists
   // locally (round 1 pushed it), then the network breaks — the repair start must defer
   // as base_fetch_failed instead of starting from the stale local ref.
-  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-219fail-repo-"));
-  const isoRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-deveff-219fail-remote-"));
+  const { isoRepo, isoRemote } = freshIsoPair("dealer-deveff-219fail");
   try {
-    git(isoRepo, "init", "-q", "-b", "main");
-    git(isoRepo, "config", "user.email", "test@example.com");
-    git(isoRepo, "config", "user.name", "Test");
-    fs.writeFileSync(path.join(isoRepo, "README.md"), "hello\n");
-    git(isoRepo, "add", ".");
-    git(isoRepo, "commit", "-q", "-m", "init");
-    execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoRemote]);
-    git(isoRepo, "remote", "add", "origin", isoRemote);
-    git(isoRepo, "push", "-q", "origin", "main");
 
     const dev = createAgent({ name: `dev-219f-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
     const rev = createAgent({ name: `rev-219f-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});

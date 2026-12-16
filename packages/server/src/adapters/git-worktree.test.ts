@@ -33,6 +33,12 @@ const {
 
 let repo: string;
 let remote: string;
+/** NOT-1117: immutable per-file templates, built once in before() and copied
+ * per test (freshOtherClone / makeIsoRepoPair) instead of re-cloning or
+ * re-initializing a repo+remote pair in every test. */
+let otherTemplate: string;
+let isoTemplateRepo: string;
+let isoTemplateRemote: string;
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -65,6 +71,27 @@ function commitFileAs(
   return git(cwd, "rev-parse", "HEAD");
 }
 
+/**
+ * NOT-1117: a fresh copy of the once-built clone template (origin = the shared
+ * bare remote, test user config already set) — a filesystem copy instead of a
+ * per-test `git clone` plus two config spawns. A branch pushed to the remote
+ * during the test is not in the copy yet, so callers fetch it before checkout;
+ * every subject operation (checkout, commit, push) still runs for real.
+ */
+function freshOtherClone(prefix: string): string {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.cpSync(otherTemplate, other, { recursive: true });
+  return other;
+}
+
+/** Copy of the iso template repo re-pointed at one test's own bare remote. */
+function freshIsoOther(isoRemote: string, prefix: string): string {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.cpSync(isoTemplateRepo, other, { recursive: true });
+  git(other, "remote", "set-url", "origin", isoRemote);
+  return other;
+}
+
 before(() => {
   repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-repo-"));
   git(repo, "init", "-b", "main");
@@ -81,12 +108,35 @@ before(() => {
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
   git(repo, "remote", "add", "origin", remote);
   git(repo, "push", "-q", "origin", "main", "issue-1");
+
+  // NOT-1117: immutable templates, built once and copied per test. No worktree
+  // is ever added to a template itself, so copies carry no stale worktree
+  // registrations (absolute paths) from earlier tests.
+  otherTemplate = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-other-template-"));
+  execFileSync("git", ["clone", "-q", remote, otherTemplate]);
+  git(otherTemplate, "config", "user.email", "test@example.com");
+  git(otherTemplate, "config", "user.name", "Test");
+
+  isoTemplateRepo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-iso-template-repo-"));
+  git(isoTemplateRepo, "init", "-b", "main");
+  git(isoTemplateRepo, "config", "user.email", "test@example.com");
+  git(isoTemplateRepo, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(isoTemplateRepo, "README.md"), "hello\n");
+  git(isoTemplateRepo, "add", ".");
+  git(isoTemplateRepo, "commit", "-m", "init");
+  isoTemplateRemote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-iso-template-remote-"));
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoTemplateRemote]);
+  git(isoTemplateRepo, "remote", "add", "origin", isoTemplateRemote);
+  git(isoTemplateRepo, "push", "-q", "origin", "main");
 });
 
 after(() => {
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(repo, { recursive: true, force: true });
   fs.rmSync(remote, { recursive: true, force: true });
+  fs.rmSync(otherTemplate, { recursive: true, force: true });
+  fs.rmSync(isoTemplateRepo, { recursive: true, force: true });
+  fs.rmSync(isoTemplateRemote, { recursive: true, force: true });
 });
 
 test("createRoleWorktree gives the developer a branch checkout and the reviewer a detached one", async () => {
@@ -257,11 +307,9 @@ test("pushBranch pushes a clean commit and reports a real rejection distinctly f
   assert.equal(git(repo, "ls-remote", "origin", "refs/heads/issue-push").length > 0, true);
 
   // Diverge the remote branch, then try to push again — a real rejection, not a crash.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-other-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-other-");
+  git(other, "fetch", "-q", "origin", "issue-push");
   git(other, "checkout", "issue-push");
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "elsewhere.txt"), "y");
   git(other, "add", ".");
   git(other, "commit", "-m", "elsewhere");
@@ -316,11 +364,9 @@ test("NOT-137: pushBranch rejection when local is strictly behind reports behind
   assert.deepEqual(await pushBranch({ worktreePath: dev.path, branch }), { ok: true });
   const pushedSha = git(dev.path, "rev-parse", "HEAD");
 
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-behind-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-behind-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "remote-only.txt"), "r");
   git(other, "add", ".");
   git(other, "commit", "-m", "remote-only");
@@ -373,11 +419,9 @@ test("NOT-220: diverged push with remote tip == last known head and patch-equiva
   assert.deepEqual(await pushBranch({ worktreePath: dev.path, branch }), { ok: true });
 
   // The reviewed remote head: two commits Dealer recorded as its last known head.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-lease-other-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-lease-other-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   // Past dates: the local cherry-picks below (made "now") can never collide with
   // these SHAs, however fast the test runs.
   const r1 = commitFileAs(other, "r1.txt", "r1\n", "remote1", PAST_DATES);
@@ -428,11 +472,9 @@ test("NOT-220: remote tip past the last known head keeps today's escalation — 
   const base = git(dev.path, "rev-parse", "HEAD");
   assert.deepEqual(await pushBranch({ worktreePath: dev.path, branch }), { ok: true });
 
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-lease-moved-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-lease-moved-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "r1.txt"), "r1\n");
   git(other, "add", ".");
   git(other, "commit", "-m", "remote1");
@@ -487,11 +529,9 @@ test("NOT-220: a remote-only commit with different content escalates — no forc
   const base = git(dev.path, "rev-parse", "HEAD");
   assert.deepEqual(await pushBranch({ worktreePath: dev.path, branch }), { ok: true });
 
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-lease-content-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-lease-content-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   fs.writeFileSync(path.join(other, "remote.txt"), "remote work\n");
   git(other, "add", ".");
   git(other, "commit", "-m", "remote-only");
@@ -540,11 +580,9 @@ test("NOT-220: a lease pin for a SHA origin has left behind fails instead of ove
   const base = git(dev.path, "rev-parse", "HEAD");
   assert.deepEqual(await pushBranch({ worktreePath: dev.path, branch }), { ok: true });
 
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-lease-race-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-lease-race-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   commitFileAs(other, "r1.txt", "r1\n", "remote1", PAST_DATES);
   git(other, "push", "origin", branch);
   const knownHead = git(other, "rev-parse", "HEAD");
@@ -622,11 +660,9 @@ test("NOT-220: a remote-only merge commit is never lease-pushed even when cherry
   git(dev.path, "commit", "-m", "patch app");
 
   // Remote carries the identical patch on a side branch, merged with --no-ff.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-lease-merge-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-lease-merge-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   git(other, "checkout", "-b", "side");
   fs.writeFileSync(path.join(other, "app.txt"), "v1\npatched\n");
   git(other, "add", ".");
@@ -680,11 +716,9 @@ test("NOT-220: a remote-only range of pure merges (empty cherry output) proves n
   git(repo, "commit", "-m", "upstream");
   git(repo, "push", "-q", "origin", "main");
 
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-lease-merges-"));
-  execFileSync("git", ["clone", "-q", remote, other]);
+  const other = freshOtherClone("dealer-wt-lease-merges-");
+  git(other, "fetch", "-q", "origin", branch);
   git(other, "checkout", branch);
-  git(other, "config", "user.email", "test@example.com");
-  git(other, "config", "user.name", "Test");
   git(other, "fetch", "origin", "main");
   // Past dates: the local merge below (made "now") must get a different merge SHA.
   gitEnv(other, PAST_DATES, "merge", "--no-ff", "-m", "merge main", "origin/main");
@@ -1280,29 +1314,22 @@ test("NOT-280: a failed index rollback after a rejected salvage commit is report
 // ---------------------------------------------------------------- NOT-197: fresh base
 
 /** An isolated repo + file remote pair, so tests can move or break origin without
- * touching the module-level fixture every other test shares. */
+ * touching the module-level fixture every other test shares. NOT-1117: both
+ * halves are copies of the once-built templates (one set-url spawn) instead of
+ * a fresh init/commit/bare/push sequence per call. */
 function makeIsoRepoPair(tag: string): { isoRepo: string; isoRemote: string } {
   const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), `dealer-wt197-repo-${tag}-`));
-  git(isoRepo, "init", "-b", "main");
-  git(isoRepo, "config", "user.email", "test@example.com");
-  git(isoRepo, "config", "user.name", "Test");
-  fs.writeFileSync(path.join(isoRepo, "README.md"), "hello\n");
-  git(isoRepo, "add", ".");
-  git(isoRepo, "commit", "-m", "init");
+  fs.cpSync(isoTemplateRepo, isoRepo, { recursive: true });
   const isoRemote = fs.mkdtempSync(path.join(os.tmpdir(), `dealer-wt197-remote-${tag}-`));
-  execFileSync("git", ["init", "-q", "--bare", "-b", "main", isoRemote]);
-  git(isoRepo, "remote", "add", "origin", isoRemote);
-  git(isoRepo, "push", "-q", "origin", "main");
+  fs.cpSync(isoTemplateRemote, isoRemote, { recursive: true });
+  git(isoRepo, "remote", "set-url", "origin", isoRemote);
   return { isoRepo, isoRemote };
 }
 
 /** Advance origin/main from a separate clone so the repo's own local main stays stale. */
 function advanceOriginMain(isoRemote: string, file: string): string {
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt197-other-"));
+  const other = freshIsoOther(isoRemote, "dealer-wt197-other-");
   try {
-    execFileSync("git", ["clone", "-q", isoRemote, other]);
-    git(other, "config", "user.email", "test@example.com");
-    git(other, "config", "user.name", "Test");
     fs.writeFileSync(path.join(other, file), "upstream\n");
     git(other, "add", ".");
     git(other, "commit", "-q", "-m", "upstream change");
@@ -1469,11 +1496,9 @@ test("NOT-197: fetchFreshBase bounds a hanging fetch with a timeout instead of h
  * local branch ref stale — the NOT-219 round-1 shape (Dealer pushed HEAD to
  * origin/<branch> while the clone's local ref stayed at its creation point). */
 function advanceOriginBranch(isoRemote: string, branch: string, files: string[]): string {
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt219-other-"));
+  const other = freshIsoOther(isoRemote, "dealer-wt219-other-");
   try {
-    execFileSync("git", ["clone", "-q", isoRemote, other]);
-    git(other, "config", "user.email", "test@example.com");
-    git(other, "config", "user.name", "Test");
+    git(other, "fetch", "-q", "origin", branch);
     git(other, "checkout", "-q", branch);
     for (const file of files) {
       fs.writeFileSync(path.join(other, file), "remote work\n");
@@ -1545,12 +1570,9 @@ test("NOT-219: a repair round cuts the local branch at the pushed tip when the c
   const { isoRepo, isoRemote } = makeIsoRepoPair("219nolocal");
   try {
     const base = git(isoRepo, "rev-parse", "main");
-    const seeder = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt219-seed-"));
+    const seeder = freshIsoOther(isoRemote, "dealer-wt219-seed-");
     let pushedTip: string;
     try {
-      execFileSync("git", ["clone", "-q", isoRemote, seeder]);
-      git(seeder, "config", "user.email", "test@example.com");
-      git(seeder, "config", "user.name", "Test");
       git(seeder, "checkout", "-q", "-b", "issue-219-nolocal", base);
       fs.writeFileSync(path.join(seeder, "round1.txt"), "round-1 work\n");
       git(seeder, "add", ".");
