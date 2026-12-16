@@ -225,7 +225,12 @@ function readChecksSummary(issueId: string): string | null {
   try {
     const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string };
     if (!data.snapshot) return null;
-    return `${data.snapshot}${data.headSha ? ` (at ${data.headSha.slice(0, 8)})` : ""}`;
+    const label = `${data.snapshot}${data.headSha ? ` (at ${data.headSha.slice(0, 8)})` : ""}`;
+    // NOT-1106: a skipped-on-draft head never ran CI — say so plainly so the
+    // reviewer does not read it as green; the ready gate runs CI at merge time.
+    if (data.snapshot === "skipped")
+      return `${label} — CI did not run on this draft head; the merge-time ready gate runs it`;
+    return label;
   } catch {
     return null;
   }

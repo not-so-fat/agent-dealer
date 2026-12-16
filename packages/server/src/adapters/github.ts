@@ -68,7 +68,7 @@ export interface RawCheck {
   createdAt?: string;
 }
 
-export type ChecksSnapshot = "success" | "failure" | "pending" | "none";
+export type ChecksSnapshot = "success" | "failure" | "pending" | "none" | "skipped";
 
 /**
  * NOT-670: fine-grained PATs have no "Checks" permission, so check-run data on
@@ -210,7 +210,12 @@ export function summarizeChecks(rollup: RawCheck[]): ChecksSnapshot {
   const states = currentChecks.map((c) => (c.conclusion || c.state || c.status || "").toLowerCase());
   if (states.some((s) => FAILURE_STATES.has(s))) return "failure";
   if (states.some((s) => PENDING_STATES.has(s))) return "pending";
-  if (states.every((s) => SUCCESS_STATES.has(s))) return "success";
+  if (states.every((s) => SUCCESS_STATES.has(s))) {
+    // NOT-1106: an all-skipped/neutral rollup (for example a draft PR whose CI
+    // skips drafts) never ran, so it must not read as success. Only an actual
+    // `success` conclusion earns the label; the rest is honestly `skipped`.
+    return states.some((s) => s === "success") ? "success" : "skipped";
+  }
   // An unrecognized terminal conclusion is never treated as success — fail closed rather
   // than silently waving a handoff through on a vocabulary this code doesn't know yet.
   return "failure";
@@ -1243,7 +1248,7 @@ async function runReview(
   }
 }
 
-export type PollChecksResult = "success" | "failure" | "timeout" | "none";
+export type PollChecksResult = "success" | "failure" | "timeout" | "none" | "skipped";
 
 /**
  * NOT-311: what a bounded poll actually observed, beyond the collapsed result. The
@@ -1265,9 +1270,9 @@ const NONE_STREAK_REQUIRED = 2;
 
 /**
  * Bounded poll for CI checks to resolve — the confirmed scope call for NOT-61 (vs a
- * one-shot read): "pending" keeps polling, "success"/"failure" return immediately once
- * seen, and the poll gives up as "timeout" if nothing resolves in time or the lease is
- * lost (`signal` aborts) mid-poll.
+ * one-shot read): "pending" keeps polling, "success"/"failure"/"skipped" return
+ * immediately once seen, and the poll gives up as "timeout" if nothing resolves in
+ * time or the lease is lost (`signal` aborts) mid-poll.
  *
  * "none" is NOT returned on the first read: GitHub can briefly report an empty
  * statusCheckRollup before Actions has created its check runs, so a one-shot "empty
@@ -1302,7 +1307,8 @@ export async function pollPrChecksDetailed(
     if (opts.signal?.aborted) return { result: "timeout", lastSnapshot, aborted: true };
     const snapshot = await adapter.checksSnapshot({ cwd: opts.cwd, number: opts.number, branch: opts.branch });
     lastSnapshot = snapshot;
-    if (snapshot === "failure" || snapshot === "success") return { result: snapshot, lastSnapshot, aborted: false };
+    if (snapshot === "failure" || snapshot === "success" || snapshot === "skipped")
+      return { result: snapshot, lastSnapshot, aborted: false };
     if (snapshot === "none") {
       noneStreak++;
       if (noneStreak >= NONE_STREAK_REQUIRED) return { result: "none", lastSnapshot, aborted: false };

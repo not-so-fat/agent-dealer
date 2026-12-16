@@ -59,8 +59,17 @@ test("summarizeChecks: empty rollup is none, any failure wins over pending, pend
   assert.equal(summarizeChecks([{ conclusion: "cancelled" }]), "failure");
 });
 
-test("summarizeChecks accepts neutral/skipped as success but fails closed on an unrecognized conclusion", () => {
-  assert.equal(summarizeChecks([{ conclusion: "neutral" }, { conclusion: "skipped" }]), "success");
+test("NOT-1106: summarizeChecks never calls an all-skipped/neutral rollup success, and fails closed on an unrecognized conclusion", () => {
+  // Draft PRs whose CI skips drafts report every check as skipped — nothing ran.
+  assert.equal(summarizeChecks([{ conclusion: "skipped" }, { conclusion: "skipped" }]), "skipped");
+  assert.equal(summarizeChecks([{ conclusion: "neutral" }, { conclusion: "skipped" }]), "skipped");
+  assert.equal(summarizeChecks([{ conclusion: "neutral" }]), "skipped");
+  // One real success among skipped/neutral checks is still a success.
+  assert.equal(summarizeChecks([{ conclusion: "success" }, { conclusion: "skipped" }]), "success");
+  assert.equal(summarizeChecks([{ conclusion: "success" }, { conclusion: "neutral" }]), "success");
+  // Failure still wins and pending still beats the terminal labels.
+  assert.equal(summarizeChecks([{ conclusion: "skipped" }, { conclusion: "failure" }]), "failure");
+  assert.equal(summarizeChecks([{ conclusion: "skipped" }, { status: "in_progress" }]), "pending");
   assert.equal(summarizeChecks([{ conclusion: "some_new_gh_conclusion_this_code_does_not_know" }]), "failure");
 });
 
@@ -308,6 +317,25 @@ function fakeAdapter(sequence: ChecksSnapshot[]): GithubAdapter {
 test("pollPrChecks returns immediately on success/failure without polling again", async () => {
   assert.equal(await pollPrChecks(fakeAdapter(["success"]), { cwd: "/x", timeoutMs: 1000, intervalMs: 5 }), "success");
   assert.equal(await pollPrChecks(fakeAdapter(["failure"]), { cwd: "/x", timeoutMs: 1000, intervalMs: 5 }), "failure");
+  assert.equal(await pollPrChecks(fakeAdapter(["skipped"]), { cwd: "/x", timeoutMs: 1000, intervalMs: 5 }), "skipped");
+});
+
+test("NOT-1106: pollPrChecksDetailed returns skipped terminally on the first all-skipped read", async () => {
+  let reads = 0;
+  const adapter: GithubAdapter = {
+    viewPr: async () => null,
+    createDraftPr: async () => ({ ok: false, reason: "unused", noCommits: false }),
+    checksSnapshot: async () => {
+      reads++;
+      return "skipped";
+    },
+    publishReview: async () => ({ ok: false, reason: "unused" }),
+  };
+  // A long interval: a second read would have to sleep first, so reads === 1 also
+  // proves the poll returned without sleeping instead of spinning to the timeout.
+  const detail = await pollPrChecksDetailed(adapter, { cwd: "/x", timeoutMs: 1000, intervalMs: 5000 });
+  assert.deepEqual(detail, { result: "skipped", lastSnapshot: "skipped", aborted: false });
+  assert.equal(reads, 1);
 });
 
 test("pollPrChecks requires none to be read twice in a row before concluding no checks are configured", async () => {

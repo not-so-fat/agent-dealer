@@ -232,7 +232,7 @@ const crashingReviewerSpawn: ReviewerSpawnFn = async () => ({ exitCode: 1, trans
 const timedOutReviewerSpawn: ReviewerSpawnFn = async () => ({ exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true });
 
 interface FakeGithubOpts {
-  checks?: "success" | "failure" | "pending";
+  checks?: "success" | "failure" | "pending" | "skipped";
   publishFails?: boolean;
   rejectSelfReview?: boolean;
 }
@@ -394,6 +394,40 @@ test("NOT-575: the reviewer prompt carries recorded operator attestations as evi
   assert.match(captured, /SSO login OK — dashboard shown/);
   assert.match(captured, /never escalate for evidence an attestation below already provides/);
   assert.match(captured, /this head/);
+  assert.equal(getIssue(issueId)!.status, "final_review");
+});
+
+test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub({ checks: "skipped" });
+  // advanceToReviewing asserts the developer stage reached "reviewing": a skipped
+  // poll hands the PR to review exactly as success did (no wait, no repair round).
+  await advanceToReviewing(issueId, github);
+
+  const evidence = listArtifactsForIssue(issueId).find((a) => a.kind === "checks_evidence");
+  assert.ok(evidence, "the skipped poll still persists checks_evidence");
+  assert.equal(JSON.parse(evidence!.contentJson!).snapshot, "skipped");
+
+  const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+  const completed = listWorkflowEventsForIssue(issueId).find((e) => e.type === "checks.completed");
+  assert.ok(completed, "the skipped poll still records the checks.completed milestone");
+  assert.equal(JSON.parse(completed!.payloadJson ?? "{}").snapshot, "skipped");
+
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+
+  const headSha = getIssue(issueId)!.headSha!;
+  assert.match(
+    captured,
+    new RegExp(
+      `skipped \\(at ${headSha.slice(0, 8)}\\) — CI did not run on this draft head; the merge-time ready gate runs it`
+    )
+  );
   assert.equal(getIssue(issueId)!.status, "final_review");
 });
 
