@@ -139,8 +139,19 @@ try {
   if (exitCode === 0) {
     await startProductionPortSentinel();
 
+    // NOT-1085: same concurrency policy as run-test-suite.mjs — pin file
+    // concurrency (AGENT_DEALER_TEST_CONCURRENCY overrides). No
+    // --test-force-exit: it drops tests mid-file (see run-test-suite.mjs).
+    const rawConcurrency = process.env.AGENT_DEALER_TEST_CONCURRENCY?.trim();
+    const parsedConcurrency = rawConcurrency ? Number(rawConcurrency) : NaN;
+    const concurrency = `--test-concurrency=${
+      Number.isInteger(parsedConcurrency) && parsedConcurrency > 0
+        ? parsedConcurrency
+        : os.availableParallelism()
+    }`;
+
     const result = await runNodeTestChild(
-      ["--import", preload, "--import", "tsx", "--test", ...files],
+      ["--import", preload, "--import", "tsx", "--test", concurrency, ...files],
       { cwd, env: process.env, signal: controller.signal },
     );
 

@@ -27,13 +27,22 @@ export async function withDeckClient<T>(
   const client = new Client({ name: "agent-dealer-reflect", version: "0.0.1" });
   await client.connect(transport);
   try {
-    const callTool: DeckToolCaller = (name, args) =>
-      Promise.race([
-        client.callTool({ name, arguments: args }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`${name} timed out after ${timeoutMs}ms`)), timeoutMs)
-        ),
-      ]);
+    const callTool: DeckToolCaller = async (name, args) => {
+      // NOT-1085: clear the deadline timer when the race settles (same leak
+      // as outbound-delivery.ts) so a fast failure cannot pin the process
+      // alive for the full timeout.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          client.callTool({ name, arguments: args }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${name} timed out after ${timeoutMs}ms`)), timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
     return await fn(callTool);
   } finally {
     // NOT-960: close() only aborts locally — DELETE the server session so Deck frees it.

@@ -67,12 +67,28 @@ let exitCode = 0;
 try {
   await startProductionPortSentinel();
 
+  // NOT-1085: pin file concurrency explicitly (default: availableParallelism;
+  // AGENT_DEALER_TEST_CONCURRENCY overrides for local tuning). Deliberately
+  // NOT --test-force-exit: measured on routing.test.ts it exits files
+  // mid-suite at random points (67 -> 40-55 tests), silently dropping tests.
+  // The post-test process hang it was meant to cure is fixed at the source:
+  // uncleared deadline timers in outbound-delivery.ts/reflect-authority.ts
+  // kept processes alive for their full timeout after tests had finished.
+  const rawConcurrency = process.env.AGENT_DEALER_TEST_CONCURRENCY?.trim();
+  const parsedConcurrency = rawConcurrency ? Number(rawConcurrency) : NaN;
+  const concurrency = `--test-concurrency=${
+    Number.isInteger(parsedConcurrency) && parsedConcurrency > 0
+      ? parsedConcurrency
+      : os.availableParallelism()
+  }`;
+
   const nodeArgs = [
     "--import",
     preload,
     "--import",
     "tsx",
     "--test",
+    concurrency,
     ...(suiteOnlyOverride() ?? process.argv.slice(2)),
   ];
 

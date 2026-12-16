@@ -59,15 +59,24 @@ export async function callServiceToolOnDeck(opts: {
       await client.close().catch(() => {});
     }
   };
-  return await Promise.race([
-    connectAndCall(),
-    new Promise<never>((_, reject) =>
-      setTimeout(
-        () => reject(new OutboundDeliveryTransportError(`Outbound deliver timed out after ${opts.timeoutMs}ms`, true)),
-        opts.timeoutMs
-      )
-    ),
-  ]);
+  // NOT-1085: clear the deadline timer once the race settles — an uncleared
+  // ref'd timer kept test processes alive for the full timeout (measured
+  // 60s/file) after the call had already failed fast. Same pattern as
+  // agent-deck-bind.ts withinPreflightDeadline.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      connectAndCall(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new OutboundDeliveryTransportError(`Outbound deliver timed out after ${opts.timeoutMs}ms`, true)),
+          opts.timeoutMs
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**

@@ -177,6 +177,19 @@ function commitFile(cwd: string, file: string, message = "implement"): void {
   git(cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", message);
 }
 
+/** NOT-1085: hold a fake session open until the sampler's mid-session commit
+ * checkpoint lands (poll every 10ms), instead of a fixed 3.5s sleep that
+ * approximated "open past the sampler's first 2s tick" (session-progress.ts).
+ * Fails loudly if the sampler never observes — same condition, no wall wait. */
+async function waitForSamplerCommit(issueId: string): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (checkpointPayloads(issueId, "commit").some((c) => c.origin === "sampler")) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("sampler did not observe the commit mid-session within 30s");
+}
+
 function checkpointPayloads(issueId: string, kind: string): Record<string, unknown>[] {
   return listWorkflowEventsForIssue(issueId)
     .filter((e) => e.type === "checkpoint.observed")
@@ -288,8 +301,8 @@ test("NOT-172: salvage after an observed commit keeps both commit evidences", as
   const issueId = await makeIssue();
   const commitThenCrashDirtySpawn: SpawnFn = async (input) => {
     commitFile(input.cwd, "feature.txt");
-    // Let the sampler observe the commit mid-session before the crash.
-    await new Promise((r) => setTimeout(r, 3500));
+    // Hold the session open until the sampler observes the commit mid-session.
+    await waitForSamplerCommit(issueId);
     fs.writeFileSync(path.join(input.cwd, "half-done.txt"), "oops\n");
     return { exitCode: 1, transcript: "boom", logPath: "/dev/null", timedOut: false };
   };
@@ -357,9 +370,9 @@ test("NOT-172: sampler observes the first commit mid-session with sampling preci
   const mainTip = git(repo, "rev-parse", "main");
   const slowSpawn: SpawnFn = async (input) => {
     commitFile(input.cwd, "feature.txt");
-    // Hold the session open past the sampler's first tick (2s) so the
-    // coordinator-observed checkpoint lands mid-session, not at session end.
-    await new Promise((r) => setTimeout(r, 3500));
+    // Hold the session open until the sampler's first tick observes the commit
+    // mid-session (polls the real checkpoint), not at session end.
+    await waitForSamplerCommit(issueId);
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>

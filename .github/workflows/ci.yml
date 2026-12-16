@@ -103,6 +103,11 @@ jobs:
 
       - name: Unit tests
         id: unit
+        # NOT-1085: the Build step above already built @agent-dealer/shared;
+        # test:unit skips its redundant rebuild when this is set (local runs
+        # without it still build first).
+        env:
+          AGENT_DEALER_SKIP_SHARED_BUILD: "1"
         run: npm run test:unit
 
       # NOT-274: verify "pre-existing failure" claims against the merge-base.

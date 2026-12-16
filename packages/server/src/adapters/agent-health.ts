@@ -197,6 +197,14 @@ function defaultRunCommand(
     };
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
+      // NOT-1085: the caller has its timeout verdict; release the stdio pipes
+      // and the child handle so a wedged probe (or a grandchild holding the
+      // inherited stdout fd, e.g. `sh -c 'sleep 30'` ignoring TERM until the
+      // sleep ends) cannot pin the event loop for the child's full lifetime.
+      // Measured: this held test processes ~30s after every test had passed.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
       finish({ ok: false, output: output || "timeout", timedOut: true });
     }, timeoutMs);
 
