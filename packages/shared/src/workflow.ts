@@ -105,8 +105,9 @@ export const WorkflowEventType = z.enum([
   "auto_merge.visual_refresh_review",
   /** NOT-779: startup recovery's verdict for one in-flight issue (payload: `verdict`
    * — held_worker | awaiting_lease_reclaim | unknown_worker | pending_next_step |
-   * requeued | human_wait | auto_merge_wait | escalated | completed_merged |
-   * remote_unknown — plus the PR/branch/work item it reasoned from). Idempotent per
+   * requeued | human_wait | auto_merge_wait | queued | not_queued | escalated |
+   * completed_merged | remote_unknown — plus the PR/branch/work item it reasoned
+   * from). Idempotent per
    * startup and verdict; audit only, never re-read by routing. */
   "recovery.reconciled",
   /** NOT-355: pre-publish base-conflict probe before a developer branch's first
