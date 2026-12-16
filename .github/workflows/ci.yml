@@ -138,8 +138,11 @@ jobs:
           # [agent-dealer] suite-summary line (server suite first, web
           # second). Echo both lines as the count evidence and fail a
           # green run below the floors, so dropped tests cannot pass as
-          # a speedup. Floors are the 2026-12-15 main counts; update them
-          # only when a removed test was approved (docs/TESTING.md).
+          # a speedup. Floors are the current main inventory (server
+          # 2963 at a21b3ab, which includes NOT-1059/NOT-1081/NOT-1087;
+          # web 347); update them only when a removed test was approved
+          # (docs/TESTING.md). A stale branch therefore cannot pass
+          # green while missing tests that landed on main.
           server_line=$(grep '^\[agent-dealer\] suite-summary' "$unit_log" | sed -n '1p' || true)
           web_line=$(grep '^\[agent-dealer\] suite-summary' "$unit_log" | sed -n '2p' || true)
           echo "Server suite summary: ${server_line:-MISSING}"
@@ -149,7 +152,7 @@ jobs:
           counts_ok=1
           case "$server_tests" in
             ''|*[!0-9]*) counts_ok=0 ;;
-            *) if [ "$server_tests" -lt 2918 ]; then counts_ok=0; fi ;;
+            *) if [ "$server_tests" -lt 2963 ]; then counts_ok=0; fi ;;
           esac
           case "$web_tests" in
             ''|*[!0-9]*) counts_ok=0 ;;
@@ -161,7 +164,7 @@ jobs:
               status=1
             fi
             if [ "$counts_ok" -ne 1 ]; then
-              echo "::error::Unit test counts below floors (server tests=${server_tests} floor 2918; web tests=${web_tests} floor 347). See docs/TESTING.md."
+              echo "::error::Unit test counts below floors (server tests=${server_tests} floor 2963; web tests=${web_tests} floor 347). See docs/TESTING.md."
               status=1
             fi
           fi

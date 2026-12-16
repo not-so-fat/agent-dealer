@@ -26,10 +26,12 @@ with `[agent-dealer] per-file <wall>s <file> tests=… pass=… fail=…
 testTime=<tests-only>s` lines, slowest first, followed by one
 `[agent-dealer] suite-summary files=… tests=… pass=… fail=… summed=…s`
 line per suite. The CI Unit tests step echoes both suite-summary lines
-and fails a green run under the count floors (server suite ≥ 2918
-tests, web suite ≥ 347 tests; the 2026-12-15 main counts), so silently
-dropped tests cannot pass as a speedup. Update the floors only when a
-test removal was approved under the per-ticket budget below.
+and fails a green run under the count floors (server suite ≥ 2963
+tests, web suite ≥ 347 tests; the main inventory at a21b3ab, including
+NOT-1059/NOT-1081/NOT-1087), so silently dropped tests — including
+tests a stale branch never picked up from main — cannot pass as a
+speedup. Update the floors only when a test removal was approved
+under the per-ticket budget below.
 
 The server-suite runner loads TypeScript with Node's native
 `--experimental-transform-types` plus a `.js`→`.ts` resolve hook
