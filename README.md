@@ -185,6 +185,10 @@ Override with `AGENT_DEALER_HOME` in the env file for that mode.
 | `npm run install:smoke` | Fresh npm pack install test |
 | `npm run build` | Build all packages |
 
+Testing budgets, fixture-reuse rules, and the per-ticket test budget:
+[`docs/TESTING.md`](docs/TESTING.md). Isolation mechanics:
+[`docs/TEST_ISOLATION.md`](docs/TEST_ISOLATION.md).
+
 ### Environment
 
 - **Dev:** [`scripts/templates/dev.env.example`](scripts/templates/dev.env.example) → `~/.agent-dealer-dev/.env`
