@@ -1,6 +1,6 @@
 // NOT-102 acceptance: auto-merge on/off, merge failure escalation, recent repos.
 // NOT-151: portable github.com/… issue.repo must resolve to managed clone cwd, not the identity.
-import { test, before, beforeEach, afterEach, after } from "node:test";
+import { test, before, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,7 +38,13 @@ let fixtureRepo = "";
 
 /** NOT-1117: immutable origin/local templates for initNot310Repos and
  * initSiblingRepos, built once in before() and copied per call (plus one
- * set-url) instead of init/config/commit/clone sequences in every test. */
+ * set-url) instead of init/config/commit/clone sequences in every test.
+ * No after() cleanup on purpose: templates sit directly under the suite
+ * scratch root (os.tmpdir() is redirected there by the preload/runners,
+ * like fixtureRepo above) and scratch teardown removes the whole tree —
+ * and a file-level after() here runs *before* filtered tests under
+ * --test-name-pattern in this file (mid-file top-level awaits), which
+ * would delete the templates out from under them. */
 let not310OriginTemplate = "";
 let not310LocalTemplate = "";
 let siblingOriginTemplate = "";
@@ -113,12 +119,6 @@ before(() => {
     "dealer-not356-local-template-",
     { "shared.txt": "line1\nline2\n" },
   ));
-});
-
-after(() => {
-  for (const dir of [not310OriginTemplate, not310LocalTemplate, siblingOriginTemplate, siblingLocalTemplate]) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 });
 beforeEach(() => {
   getDb().exec(`
