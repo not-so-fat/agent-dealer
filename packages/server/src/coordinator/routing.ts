@@ -709,12 +709,18 @@ export function routeReviewerOutcome(
  * verdict whose `productScopeQuestion` is really "bind/get_bound_deck hung,
  * should I proceed without the deck?". Routing that text to
  * `product_scope_decision` asks the operator a product question nobody asked
- * (the 2026-12-16 stalls). This narrow classifier recognises a reported
- * Agent Deck bootstrap / tool-connection failure — a deck tool name (or
- * Agent Deck / MCP tool connection) within a short span of a failure word —
- * across the verdict's text fields, and returns the offending snippet as the
- * failure reason. A genuine product question carries no deck-tool failure
- * and never matches.
+ * (the 2026-12-16 stalls).
+ *
+ * Repair round 2: deck-failure wording inside a *completed* review's
+ * findings/risks is a review finding about deck-tool error handling, not a
+ * session bootstrap failure. This classifier therefore never scans
+ * `findings`/`risks`, and a top-level deck-failure match only counts with a
+ * not-reviewed signal (explicit "not reviewed / could not review / stopped
+ * before the review" in an assessment or the product question, or the
+ * inferred shape of a findings-free escalated verdict asking to proceed
+ * without the deck). A completed escalated review with a genuine product
+ * question, and a completed changes_requested review about deck-tool error
+ * handling, fall through to their normal routes.
  */
 const DECK_FAILURE_WORDS =
   "fail(?:ed|ure)?|error|timed?\\s*out|timeout|never returned|no response|hung|stall(?:ed)?|unreachable|unavailable|absent|missing|could not connect|disconnect";
@@ -739,25 +745,67 @@ const DECK_BOOTSTRAP_FAILURE_PATTERNS: RegExp[] = [
 ];
 const DECK_CONTEXT_RE = /agent deck|bind_workspace|get_bound_deck|get_playbook|tool[- ]connection|\bmcp\b/i;
 
+/**
+ * Explicit not-reviewed signals in a top-level verdict field: the reviewer
+ * states it never got to review. Bare "bootstrap failure" is weaker (a
+ * completed review can discuss the app's bootstrap handling), so it only
+ * counts on the inferred path below, never over completed findings.
+ */
+const STRONG_NOT_REVIEWED_PATTERNS: RegExp[] = [
+  /\bnot reviewed\b/i,
+  /\bdid not (?:complete )?(?:the )?review\b/i,
+  /\bcould not (?:complete )?(?:the )?review\b/i,
+  /\bunable to (?:complete )?(?:the )?review\b/i,
+  /\bno review (?:was |had been )?(?:performed|completed|started|done)\b/i,
+  /\bno review evidence\b/i,
+  /\breview (?:was |has |had been )?(?:not|never) (?:performed|completed|started|begun)\b/i,
+  /\bbefore (?:the )?review(?:ing)?\b[^.\n]{0,40}\b(?:stalled|stopped|halted|hung|timed?\s*out|never returned|failed|error)\b|\b(?:stalled|stopped|halted|hung)\b[^.\n]{0,40}\bbefore (?:the )?review(?:ing)?\b/i,
+  /\bstopped (?:at|before|during)\b[^.\n]{0,60}\bbootstrap\b/i,
+];
+/** A findings-free escalated verdict asking to proceed without the deck. */
+const SESSION_WITHOUT_DECK_RE =
+  /\bshould i\b|\bproceed without\b|\breview without\b|without (?:the )?(?:agent deck|deck)\b|\bi could not\b|\bunable to\b/i;
+
 function reviewerDeckBootstrapFailure(result: ReviewerResult): string | null {
+  // Top-level verdict text only — findings/risks describe the reviewed diff
+  // (a completed review about deck-tool error handling is not a bootstrap
+  // failure), so they are deliberately not scanned.
   const fields: Array<string | undefined> = [
     result.productScopeQuestion,
     result.acceptanceCriteriaAssessment,
     result.evidenceAssessment,
     result.exitPredicateAssessment,
-    ...result.findings.flatMap((f) => [f.title, f.rationale]),
-    ...result.risks,
   ];
+  let deckFailureField: string | null = null;
+  let genericBootstrap = false;
   for (const field of fields) {
     if (!field?.trim()) continue;
     const hit = DECK_BOOTSTRAP_FAILURE_PATTERNS.some((pattern) => pattern.test(field));
-    // The ticket's own phrasing for this gate is "bootstrap failure" (the
-    // reviewer prompt tells the reviewer to report exactly that, naming the
-    // failed call) — count it only with deck context in the same field, so a
+    // The prompt tells the reviewer to report "bootstrap failure" naming the
+    // failed call — count it only with deck context in the same field, so a
     // product question about the app's own bootstrap failure is preserved.
-    const genericBootstrap =
-      /\bbootstrap failure\b/i.test(field) && DECK_CONTEXT_RE.test(field);
-    if (hit || genericBootstrap) return field.trim();
+    const generic = /\bbootstrap failure\b/i.test(field) && DECK_CONTEXT_RE.test(field);
+    if ((hit || generic) && deckFailureField === null) deckFailureField = field.trim();
+    if (generic) genericBootstrap = true;
+  }
+  if (deckFailureField === null) return null;
+
+  const strongNotReviewed = fields.some(
+    (field) => field?.trim() && STRONG_NOT_REVIEWED_PATTERNS.some((pattern) => pattern.test(field))
+  );
+  if (strongNotReviewed) return deckFailureField;
+
+  // Inferred path: no completed findings, and the failure is reported as the
+  // "bootstrap failure" phrase or as an escalated question about proceeding
+  // without the deck (the 2026-12-16 stall shape). A completed review always
+  // carries findings, so this cannot swallow one.
+  const product = result.productScopeQuestion?.trim() || null;
+  if (
+    result.findings.length === 0 &&
+    (genericBootstrap ||
+      (deckFailureField === product && product !== null && SESSION_WITHOUT_DECK_RE.test(product)))
+  ) {
+    return deckFailureField;
   }
   return null;
 }

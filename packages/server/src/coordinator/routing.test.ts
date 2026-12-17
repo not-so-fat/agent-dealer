@@ -1059,6 +1059,57 @@ test("reviewer deck bootstrap failure retries the same round once, then escalate
   );
   assert.equal((genuine as { actionType: string }).actionType, "product_scope_decision");
 
+  // Repair round 2: a *completed* review whose findings discuss deck-tool
+  // error handling is not a bootstrap failure — the genuine product question
+  // and the developer findings keep their normal routes. Only an explicit
+  // not-reviewed bootstrap signal (above) retries/escalates as infrastructure.
+  const deckFinding = {
+    fingerprint: "deck-errors",
+    severity: "blocking" as const,
+    title: "get_playbook errors are swallowed",
+    rationale: "get_bound_deck failures in the diff are caught and ignored instead of surfacing",
+  };
+  const completedEscalated = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "escalated",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "reviewed; criteria assessed against the diff",
+        evidenceAssessment: "review evidence collected from the diff",
+        findings: [deckFinding],
+        risks: [],
+        productScopeQuestion: "Should get_playbook errors be swallowed or surfaced to users?",
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.equal(
+    (completedEscalated as { actionType: string }).actionType,
+    "product_scope_decision",
+    "completed escalated review keeps its genuine product question"
+  );
+
+  const completedChanges = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "changes_requested",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "reviewed",
+        evidenceAssessment: "review evidence collected from the diff",
+        findings: [deckFinding],
+        risks: ["get_playbook timeout handling is untested"],
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.deepStrictEqual(completedChanges, { next: "retry_developer_with_findings" });
+
   const succeeded = routeReviewerOutcome(
     {
       kind: "verdict",
