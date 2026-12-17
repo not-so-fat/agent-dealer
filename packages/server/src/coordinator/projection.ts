@@ -33,6 +33,8 @@ export type NextEffect =
       branch?: string;
       /** NOT-368: this enqueue spent the one transient high-confidence auth retry. */
       authTransientRetry?: true;
+      /** NOT-1145: this enqueue spent the one same-round reviewer deck-bootstrap retry. */
+      reviewerDeckBootstrapRetry?: true;
       /** NOT-961: this developer item is the issue's one automatic operator round. */
       operatorRound?: true;
     }
@@ -258,6 +260,9 @@ export function projectReviewerRoute(
           retryReason: route.reason,
           // NOT-368: mark the work item so a second high-confidence auth failure parks.
           ...(route.authTransientRetry ? { authTransientRetry: true as const } : {}),
+          // NOT-1145: mark the work item so a second consecutive deck bootstrap
+          // failure in this round escalates as infrastructure instead of retrying.
+          ...(route.reviewerDeckBootstrapRetry ? { reviewerDeckBootstrapRetry: true as const } : {}),
         },
         advance: "infra",
         hasVerdict,

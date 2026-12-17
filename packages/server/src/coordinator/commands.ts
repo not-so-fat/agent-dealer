@@ -84,6 +84,7 @@ import { workerSessionPayload } from "./session-progress.js";
 import { reasonForWorkerFailedEvent, readSpawnLogFailureText } from "./failure-reason.js";
 import { classifyAttemptFailure, recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
+  REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY,
   routeDeveloperOutcome,
   routeReviewerOutcome,
   type DeveloperOutcome,
@@ -1985,6 +1986,11 @@ function applyReviewer(
       autoMerge: issue.autoMerge,
       // NOT-961: the owner's rule applies once per issue.
       operatorRoundAvailable: getOperatorRoundForIssue(issue.id) == null,
+      // NOT-1145: this attempt was itself the one deck-bootstrap retry when its
+      // work-item payload carries the marker — a repeat failure then escalates
+      // as infrastructure instead of retrying a second time in this round.
+      reviewerDeckBootstrapRetrySpent:
+        parseWorkItemPayload(item.payloadJson)[REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY] === true,
       ...(authFailure ? { authFailure } : {}),
     },
     issue.headSha!
@@ -2229,6 +2235,10 @@ function applyEffect(
         ...(effect.branch ? { branch: effect.branch } : {}),
         // NOT-368: persist that this infra retry spent the one transient auth retry.
         ...(effect.authTransientRetry ? { [AUTH_TRANSIENT_RETRY_PAYLOAD_KEY]: true } : {}),
+        // NOT-1145: persist that this reviewer retry spent the one deck-bootstrap retry.
+        ...(effect.reviewerDeckBootstrapRetry
+          ? { [REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY]: true }
+          : {}),
         ...(operatorItem ? { [OPERATOR_ROUND_PAYLOAD_KEY]: true } : {}),
         profileSnapshot: queuedProfileSnapshot(issue, kind),
       },
@@ -2262,7 +2272,11 @@ function applyEffect(
     const resumeAsReviewer =
       actionType === "policy_escalation" &&
       reviewerOutcome !== undefined &&
-      reviewerOutcome.kind !== "verdict";
+      (reviewerOutcome.kind !== "verdict" ||
+        // NOT-1145: a repeated deck bootstrap failure escalated from a verdict
+        // is infrastructure too — resume re-queues a fresh reviewer, not a
+        // developer round for code nobody found defective.
+        ("reviewerDeckBootstrapFailure" in route && route.reviewerDeckBootstrapFailure === true));
     // NOT-221: a rejected push carries its divergence facts on the effect — stored as
     // action evidence so push_with_lease can later push the exact recorded SHAs.
     const pushDivergence =

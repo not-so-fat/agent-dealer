@@ -212,7 +212,19 @@ export interface RouteLimits {
    * `attempts_exhausted`. Absent/false keeps the pre-NOT-961 park — the round is spent.
    */
   operatorRoundAvailable?: boolean;
+  /**
+   * NOT-1145: true when the reviewer attempt being routed was itself the one
+   * automatic retry of this review round after an Agent Deck bootstrap /
+   * tool-connection failure (its work-item payload carries
+   * {@link REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY}, set by commands.ts from
+   * the retry enqueue). A second consecutive bootstrap failure then escalates
+   * as infrastructure instead of retrying again — exactly two attempts.
+   */
+  reviewerDeckBootstrapRetrySpent?: boolean;
 }
+
+/** NOT-1145: work-item payload key marking a reviewer retry that spent the one deck-bootstrap retry. */
+export const REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY = "reviewerDeckBootstrapRetry";
 
 function roundsRemain(limits: RouteLimits): boolean {
   return limits.currentRound < limits.maxReviewRounds;
@@ -603,14 +615,25 @@ export type ReviewerRouteResult =
   | { next: "retry_reviewer_at_new_head"; headSha: string }
   /** Bounded infra retry — a fresh reviewer session at the SAME already-verified head.
    * NOT-368: `authTransientRetry` marks the one allowed infra retry after a high-confidence
-   * auth failure whose live probe passed (same contract as developer retry_developer). */
-  | { next: "retry_reviewer"; headSha: string; reason: string; authTransientRetry?: true }
+   * auth failure whose live probe passed (same contract as developer retry_developer).
+   * NOT-1145: `reviewerDeckBootstrapRetry` marks the one allowed same-round retry after
+   * a reviewer-reported Agent Deck bootstrap / tool-connection failure. */
+  | {
+      next: "retry_reviewer";
+      headSha: string;
+      reason: string;
+      authTransientRetry?: true;
+      reviewerDeckBootstrapRetry?: true;
+    }
   | {
       next: "human_action";
       actionType: "attempts_exhausted" | "policy_escalation" | "product_scope_decision";
       reason: string;
       /** NOT-368: confirmed runtime login park — same evidence shape as the developer path. */
       runtimeAuthPark?: RuntimeAuthParkEvidence;
+      /** NOT-1145: infrastructure escalation of a repeated reviewer-reported deck
+       * bootstrap failure — commands.ts resumes it as a fresh reviewer attempt. */
+      reviewerDeckBootstrapFailure?: true;
     }
   /** See DeveloperRouteResult's defer_work — `until` is absent for an unreachable deck. */
   | { next: "defer_work"; reason: string; until?: string };
@@ -676,13 +699,102 @@ export function routeReviewerOutcome(
       if (outcome.finalReviewReason) {
         return { next: "final_review", reason: outcome.finalReviewReason };
       }
-      return routeVerdict(outcome.result, limits);
+      return routeVerdict(outcome.result, limits, pinnedHeadSha);
   }
 }
 
-function routeVerdict(result: ReviewerResult, limits: RouteLimits & { autoMerge?: boolean }): ReviewerRouteResult {
+/**
+ * NOT-1145: a reviewer that stopped at the deck bootstrap gate reports the
+ * failure in its verdict text instead of a review — often as an escalated
+ * verdict whose `productScopeQuestion` is really "bind/get_bound_deck hung,
+ * should I proceed without the deck?". Routing that text to
+ * `product_scope_decision` asks the operator a product question nobody asked
+ * (the 2026-12-16 stalls). This narrow classifier recognises a reported
+ * Agent Deck bootstrap / tool-connection failure — a deck tool name (or
+ * Agent Deck / MCP tool connection) within a short span of a failure word —
+ * across the verdict's text fields, and returns the offending snippet as the
+ * failure reason. A genuine product question carries no deck-tool failure
+ * and never matches.
+ */
+const DECK_FAILURE_WORDS =
+  "fail(?:ed|ure)?|error|timed?\\s*out|timeout|never returned|no response|hung|stall(?:ed)?|unreachable|unavailable|absent|missing|could not connect|disconnect";
+const DECK_TOOL_ALTERNATION = "bind_workspace|get_bound_deck|get_playbook";
+const DECK_BOOTSTRAP_FAILURE_PATTERNS: RegExp[] = [
+  new RegExp(`(?:${DECK_TOOL_ALTERNATION})[^.\\n]{0,80}(?:${DECK_FAILURE_WORDS})`, "i"),
+  new RegExp(`(?:${DECK_FAILURE_WORDS})[^.\\n]{0,80}(?:${DECK_TOOL_ALTERNATION})`, "i"),
+  new RegExp(
+    `(?:get_bound_deck|bind_workspace)[^.\\n]{0,80}(?:different deck|wrong deck|does not match|did not match|mismatch)`,
+    "i"
+  ),
+  new RegExp(
+    `agent deck[^.\\n]{0,80}(?:bootstrap|tool[- ]connection|connection|mcp)[^.\\n]{0,80}(?:${DECK_FAILURE_WORDS})`,
+    "i"
+  ),
+  new RegExp(
+    `(?:${DECK_FAILURE_WORDS})[^.\\n]{0,80}agent deck[^.\\n]{0,40}(?:bootstrap|tool[- ]connection|connection|mcp)`,
+    "i"
+  ),
+  new RegExp(`(?:deck|mcp) tools?[^.\\n]{0,60}(?:${DECK_FAILURE_WORDS})`, "i"),
+  new RegExp(`tool[- ]connection[^.\\n]{0,60}(?:${DECK_FAILURE_WORDS})`, "i"),
+];
+const DECK_CONTEXT_RE = /agent deck|bind_workspace|get_bound_deck|get_playbook|tool[- ]connection|\bmcp\b/i;
+
+function reviewerDeckBootstrapFailure(result: ReviewerResult): string | null {
+  const fields: Array<string | undefined> = [
+    result.productScopeQuestion,
+    result.acceptanceCriteriaAssessment,
+    result.evidenceAssessment,
+    result.exitPredicateAssessment,
+    ...result.findings.flatMap((f) => [f.title, f.rationale]),
+    ...result.risks,
+  ];
+  for (const field of fields) {
+    if (!field?.trim()) continue;
+    const hit = DECK_BOOTSTRAP_FAILURE_PATTERNS.some((pattern) => pattern.test(field));
+    // The ticket's own phrasing for this gate is "bootstrap failure" (the
+    // reviewer prompt tells the reviewer to report exactly that, naming the
+    // failed call) — count it only with deck context in the same field, so a
+    // product question about the app's own bootstrap failure is preserved.
+    const genericBootstrap =
+      /\bbootstrap failure\b/i.test(field) && DECK_CONTEXT_RE.test(field);
+    if (hit || genericBootstrap) return field.trim();
+  }
+  return null;
+}
+
+function routeVerdict(
+  result: ReviewerResult,
+  limits: RouteLimits & { autoMerge?: boolean },
+  pinnedHeadSha: string
+): ReviewerRouteResult {
   // Defense in depth: same invariants as parseReviewerResult / PRD §6.4 (NOT-150).
   const normalized = normalizeReviewerResult(result);
+  // NOT-1145: a non-approving verdict that reports an Agent Deck bootstrap /
+  // tool-connection failure never reviewed the diff — route it as
+  // infrastructure, not as the finding/product question it is phrased as.
+  // The same review round retries exactly once (the retry enqueue carries
+  // `reviewerDeckBootstrapRetrySpent` for the next attempt); a repeat
+  // escalates as infrastructure with the failure reason. An approved verdict
+  // completed a review, so a passing mention in passing text stays normal.
+  if (normalized.verdict !== "approved") {
+    const bootstrapFailure = reviewerDeckBootstrapFailure(result);
+    if (bootstrapFailure !== null) {
+      if (limits.reviewerDeckBootstrapRetrySpent) {
+        return {
+          next: "human_action",
+          actionType: "policy_escalation",
+          reason: `Agent Deck bootstrap failed after one retry: ${bootstrapFailure}`,
+          reviewerDeckBootstrapFailure: true,
+        };
+      }
+      return {
+        next: "retry_reviewer",
+        headSha: pinnedHeadSha,
+        reason: `Agent Deck bootstrap failed: ${bootstrapFailure}`,
+        reviewerDeckBootstrapRetry: true,
+      };
+    }
+  }
   switch (normalized.verdict) {
     case "approved":
       return limits.autoMerge ? { next: "auto_merge" } : { next: "final_review" };

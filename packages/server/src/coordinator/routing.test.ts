@@ -974,3 +974,106 @@ test("NOT-961: scope, approval and infra routes are unchanged when the operator 
     "final_review"
   );
 });
+
+// NOT-1145 case 4 (bootstrap failure → one retry → infrastructure escalation):
+// two consecutive reviewer-reported deck bootstrap failures, the second phrased
+// as an escalated product question. The first retries the SAME review round
+// once at the pinned head; the repeat escalates as infrastructure with the
+// failure reason. Neither opens product_scope_decision, and no second retry
+// is offered even with infra budget and review rounds remaining.
+test("reviewer deck bootstrap failure retries the same round once, then escalates as infrastructure with no product action", () => {
+  const firstFailure: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "escalated",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed: Agent Deck bootstrap stalled before the review",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+      productScopeQuestion: "get_bound_deck never returned — should I review without the Agent Deck?",
+    },
+  };
+  const first = routeReviewerOutcome(firstFailure, REVIEW_ROUNDS_LEFT, PINNED_HEAD);
+  assert.deepStrictEqual(first, {
+    next: "retry_reviewer",
+    headSha: PINNED_HEAD,
+    reason:
+      "Agent Deck bootstrap failed: get_bound_deck never returned — should I review without the Agent Deck?",
+    reviewerDeckBootstrapRetry: true,
+  });
+
+  // The retry attempt (its work item carries the spent marker, as commands.ts
+  // sets `reviewerDeckBootstrapRetrySpent` from the payload) fails the same way.
+  const secondFailure: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "escalated",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed",
+      evidenceAssessment: "Agent Deck bootstrap failure: get_playbook returned an error: deck unreachable",
+      findings: [],
+      risks: [],
+      productScopeQuestion: "get_bound_deck timed out again — should I proceed without the deck?",
+    },
+  };
+  const second = routeReviewerOutcome(
+    secondFailure,
+    { ...REVIEW_ROUNDS_LEFT, reviewerDeckBootstrapRetrySpent: true },
+    PINNED_HEAD
+  );
+  assert.equal(second.next, "human_action");
+  assert.notEqual(second.next, "retry_reviewer", "no further retry after the one same-round retry");
+  assert.equal((second as { actionType: string }).actionType, "policy_escalation");
+  assert.notEqual(
+    (second as { actionType: string }).actionType,
+    "product_scope_decision",
+    "a bootstrap failure phrased as a question is infrastructure, never product scope"
+  );
+  assert.equal((second as { reviewerDeckBootstrapFailure?: true }).reviewerDeckBootstrapFailure, true);
+  const reason = (second as { reason: string }).reason;
+  assert.match(reason, /Agent Deck bootstrap failed after one retry/);
+  assert.match(reason, /get_bound_deck timed out again/);
+
+  // Preserved behaviour inside the same case: a genuine product question still
+  // opens product_scope_decision, and a successful retry review (approved)
+  // uses the normal review result.
+  const genuine = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "escalated",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "unclear",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+        productScopeQuestion: "Should deleted users retain their sessions?",
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.equal((genuine as { actionType: string }).actionType, "product_scope_decision");
+
+  const succeeded = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "approved",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "met",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+      },
+    },
+    { ...REVIEW_ROUNDS_LEFT, reviewerDeckBootstrapRetrySpent: true },
+    PINNED_HEAD
+  );
+  assert.deepStrictEqual(succeeded, { next: "final_review" });
+});
