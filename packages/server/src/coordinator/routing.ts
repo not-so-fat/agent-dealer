@@ -728,12 +728,13 @@ export function routeReviewerOutcome(
  * Repair round 2: deck-failure wording inside a *completed* review's
  * findings/risks is a review finding about deck-tool error handling, not a
  * session bootstrap failure. This classifier therefore never scans
- * `findings`/`risks`, and a top-level deck-failure match only counts with a
- * not-reviewed signal (explicit "not reviewed / could not review / stopped
- * before the review" in an assessment or the product question, or the
- * inferred shape of a findings-free escalated verdict asking to proceed
- * without the deck). A completed escalated review with a genuine product
- * question, and a completed changes_requested review about deck-tool error
+ * `findings`/`risks`, and a top-level deck-failure match only counts on a
+ * findings-free verdict with a not-reviewed signal (explicit "not reviewed
+ * / could not review / stopped before the review" in an assessment or the
+ * product question, or the inferred shape of a findings-free escalated
+ * verdict asking to proceed without the deck). A completed escalated
+ * review with a genuine product question, and a completed
+ * changes_requested review about deck-tool error
  * handling, fall through to their normal routes.
  */
 const DECK_FAILURE_WORDS =
@@ -763,7 +764,13 @@ const DECK_CONTEXT_RE = /agent deck|bind_workspace|get_bound_deck|get_playbook|t
  * Explicit not-reviewed signals in a top-level verdict field: the reviewer
  * states it never got to review. Bare "bootstrap failure" is weaker (a
  * completed review can discuss the app's bootstrap handling), so it only
- * counts on the inferred path below, never over completed findings.
+ * counts on the inferred path below, never over completed findings. The
+ * ambiguous bare phrase "no review evidence" is deliberately absent: a
+ * completed review can say "No review evidence covers retry behavior after
+ * get_bound_deck failure" about one gap while still delivering findings.
+ * Every signal here only counts on a findings-free verdict (see below) —
+ * the prescribed bootstrap shape carries no findings, so a verdict with
+ * findings is always treated as a completed review.
  */
 const STRONG_NOT_REVIEWED_PATTERNS: RegExp[] = [
   /\bnot reviewed\b/i,
@@ -771,7 +778,6 @@ const STRONG_NOT_REVIEWED_PATTERNS: RegExp[] = [
   /\bcould not (?:complete )?(?:the )?review\b/i,
   /\bunable to (?:complete )?(?:the )?review\b/i,
   /\bno review (?:was |had been )?(?:performed|completed|started|done)\b/i,
-  /\bno review evidence\b/i,
   /\breview (?:was |has |had been )?(?:not|never) (?:performed|completed|started|begun)\b/i,
   /\bbefore (?:the )?review(?:ing)?\b[^.\n]{0,40}\b(?:stalled|stopped|halted|hung|timed?\s*out|never returned|failed|error)\b|\b(?:stalled|stopped|halted|hung)\b[^.\n]{0,40}\bbefore (?:the )?review(?:ing)?\b/i,
   /\bstopped (?:at|before|during)\b[^.\n]{0,60}\bbootstrap\b/i,
@@ -804,9 +810,19 @@ function reviewerDeckBootstrapFailure(result: ReviewerResult): string | null {
   }
   if (deckFailureField === null) return null;
 
-  const strongNotReviewed = fields.some(
-    (field) => field?.trim() && STRONG_NOT_REVIEWED_PATTERNS.some((pattern) => pattern.test(field))
-  );
+  // Findings gate: the prompt prescribes a findings-free bootstrap report
+  // ("not reviewed: bootstrap failure — …", with no findings), so any
+  // findings-bearing verdict is a completed review whose deck-failure
+  // wording is a finding about the diff, never a session bootstrap failure.
+  // Without this gate a completed changes_requested verdict whose
+  // assessment merely mentions a coverage gap (e.g. "No review evidence
+  // covers retry behavior after get_bound_deck failure") was retried as
+  // infrastructure and its findings dropped.
+  const strongNotReviewed =
+    result.findings.length === 0 &&
+    fields.some(
+      (field) => field?.trim() && STRONG_NOT_REVIEWED_PATTERNS.some((pattern) => pattern.test(field))
+    );
   if (strongNotReviewed) return deckFailureField;
 
   // Inferred path: no completed findings, and the failure is reported as the

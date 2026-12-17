@@ -1110,6 +1110,60 @@ test("reviewer deck bootstrap failure retries the same round once, then escalate
   );
   assert.deepStrictEqual(completedChanges, { next: "retry_developer_with_findings" });
 
+  // A completed changes_requested verdict whose assessment merely notes a
+  // coverage gap ("No review evidence covers … after get_bound_deck
+  // failure") is still a completed review: the ambiguous phrase must not
+  // retry it as infrastructure and drop its blocking findings.
+  const coverageGap = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "changes_requested",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment:
+          "No review evidence covers retry behavior after get_bound_deck failure",
+        evidenceAssessment: "review evidence collected from the diff and tests",
+        findings: [deckFinding],
+        risks: [],
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.deepStrictEqual(
+    coverageGap,
+    { next: "retry_developer_with_findings" },
+    "findings-bearing verdict keeps its findings route despite deck-failure wording"
+  );
+
+  // The same ambiguous phrase on a findings-free escalated verdict with a
+  // genuine product question still preserves the product question: "no
+  // review evidence" about one gap is not a global not-reviewed signal.
+  const coverageGapEscalated = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "escalated",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment:
+          "No review evidence covers retry behavior after get_bound_deck failure",
+        evidenceAssessment: "review evidence collected from the diff",
+        findings: [],
+        risks: [],
+        productScopeQuestion: "Should a stale deck session keep read-only access?",
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.equal(
+    (coverageGapEscalated as { actionType: string }).actionType,
+    "product_scope_decision",
+    "ambiguous coverage-gap wording preserves the genuine product question"
+  );
+
   const succeeded = routeReviewerOutcome(
     {
       kind: "verdict",
