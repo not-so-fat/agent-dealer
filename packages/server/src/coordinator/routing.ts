@@ -638,6 +638,11 @@ export type ReviewerRouteResult =
   /** See DeveloperRouteResult's defer_work — `until` is absent for an unreachable deck. */
   | { next: "defer_work"; reason: string; until?: string };
 
+/** Rendered-UI intake/review developer switching lives in
+ * `rendered-ui-routing.ts`; re-exported here so outcome routing and
+ * developer routing share one import surface. */
+export { needsRenderedUiEvidence } from "./rendered-ui-routing.js";
+
 /**
  * NOT-1145 repair: true when this route came from a reviewer-reported Agent
  * Deck bootstrap failure (the one same-round retry, or the infrastructure

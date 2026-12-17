@@ -1,0 +1,467 @@
+// packages/server/src/coordinator/rendered-ui-routing.test.ts
+//
+// Rendered-UI developer routing: intake classifier + reassignment (with
+// opt-out) and the evidence-only review switch (once per issue, never on a
+// code blocker, reviewer never changed — never to Codex Dev).
+import { test, before, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-rendered-ui-"));
+
+const { migrate, getDb } = await import("../db/index.js");
+const {
+  BUILTIN_AGENT_CLAUDE_ID,
+  BUILTIN_AGENT_CODEX_ID,
+  BUILTIN_AGENT_CURSOR_ID,
+  parseProfileSnapshot,
+} = await import("@agent-dealer/shared");
+const { createAgent } = await import("../repository/agents.js");
+const { createIssueArtifact } = await import("../repository/artifacts.js");
+const { createIssue, getIssue, setIssueDeveloperAgentId } = await import("../repository/issues.js");
+const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+const { claimWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
+const { stubManagedCloneForTests } = await import("../adapters/managed-repo.js");
+const { startWorkflow, applyCompletion } = await import("./commands.js");
+const { ReviewerResult } = await import("./reviewer-result.js");
+const { VISUAL_QA_RECEIPT_KIND } = await import("./visual-qa.js");
+const {
+  assessEvidenceOnlyReview,
+  findingIsVisualEvidenceBlocker,
+  intakeDeveloperRouting,
+  needsRenderedUiEvidence,
+} = await import("./rendered-ui-routing.js");
+
+const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
+
+before(() => migrate());
+beforeEach(() => {
+  getDb().exec("DELETE FROM work_items");
+  stubManagedCloneForTests("acme/app");
+});
+
+let museAgentId: string | null = null;
+function museDev(): string {
+  if (!museAgentId) {
+    museAgentId = createAgent({
+      name: `muse-dev-${Math.random()}`,
+      runtime: "muse_code",
+      deckId: TEST_DECK_ID,
+    }).id;
+  }
+  return museAgentId;
+}
+
+function newIssue(opts: {
+  title?: string;
+  acceptanceCriteria?: string;
+  reviewerAgentId?: string;
+  developerAgentId?: string;
+  keepDeveloper?: boolean;
+  maxReviewRounds?: number;
+} = {}): string {
+  return createIssue({
+    title: opts.title ?? "Coordinate me",
+    description: "d",
+    acceptanceCriteria: opts.acceptanceCriteria ?? "It works",
+    repo: "acme/app",
+    developerAgentId: opts.developerAgentId ?? museDev(),
+    reviewerAgentId: opts.reviewerAgentId ?? BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: opts.maxReviewRounds ?? 5,
+    maxInfraAttempts: 3,
+    autoMerge: false,
+    source: "manual",
+    ...(opts.keepDeveloper ? { keepDeveloper: true } : {}),
+  }).id;
+}
+
+function switchEvents(issueId: string) {
+  return listWorkflowEventsForIssue(issueId)
+    .filter((e) => e.type === "issue.reassigned" && e.payloadJson)
+    .map((e) => ({ event: e, payload: JSON.parse(e.payloadJson!) as Record<string, unknown> }))
+    .filter((x) => typeof x.payload.developerSwitch === "string");
+}
+
+function claim(issueId: string) {
+  const item = claimWorkItem(`test-${issueId}`, { leaseMs: 60_000 });
+  assert.ok(item && item.issueId === issueId, "expected to lease this issue's work item");
+  return item!;
+}
+
+async function complete(issueId: string, outcome: Parameters<typeof applyCompletion>[2]) {
+  const item = claim(issueId);
+  return { item, result: await applyCompletion(item.id, item.leaseToken!, outcome) };
+}
+
+const CLEAN_HANDOFF = {
+  kind: "clean_handoff",
+  branch: "issue-1",
+  headSha: "abc123",
+  baseSha: "base1",
+  prNumber: 42,
+  prUrl: "https://gh/pr/42",
+} as const;
+
+function changesRequested(opts: {
+  findings: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
+  evidenceAssessment?: string;
+}) {
+  return ReviewerResult.parse({
+    verdict: "changes_requested",
+    baseSha: "base1",
+    headSha: "abc123",
+    acceptanceCriteriaAssessment: "criteria judged",
+    evidenceAssessment: opts.evidenceAssessment ?? "evidence ok",
+    findings: opts.findings,
+    risks: [],
+  });
+}
+
+function pendingDeveloperSnapshotRuntime(issueId: string): string | null {
+  const pending = listWorkItemsForIssue(issueId).filter(
+    (i) => i.kind === "developer" && i.status === "pending"
+  );
+  assert.equal(pending.length, 1, "exactly one pending developer attempt");
+  const payload = JSON.parse(pending[0]!.payloadJson ?? "{}") as { profileSnapshot?: string };
+  return parseProfileSnapshot(payload.profileSnapshot)?.runtime ?? null;
+}
+
+// ── Classifier ─────────────────────────────────────────────────────────────
+
+test("needsRenderedUiEvidence: running-app screenshot/viewport/browser demands match", () => {
+  const positives: Array<{ title?: string; description?: string; acceptanceCriteria?: string }> = [
+    { acceptanceCriteria: "Screenshots of the running app at 375px and desktop viewports are attached" },
+    { acceptanceCriteria: "Capture browser screenshots at a 390px viewport (desktop + mobile)" },
+    { acceptanceCriteria: "Visual QA: verify the rendered page in a headless browser against the running app" },
+    { acceptanceCriteria: "Verify at 1440x900 and 390x800 viewports in a browser" },
+    { title: "Rendered UI overflows on mobile", acceptanceCriteria: "It works" },
+    { description: "Users see a broken layout; attach desktop and mobile screenshots from the dev server" },
+    { acceptanceCriteria: "The rendered page must show the banner at desktop width" },
+  ];
+  for (const issue of positives) {
+    assert.equal(needsRenderedUiEvidence(issue), true, JSON.stringify(issue));
+  }
+});
+
+test("needsRenderedUiEvidence: non-UI and static/unit-only text do not match", () => {
+  const negatives: Array<{ title?: string; description?: string; acceptanceCriteria?: string }> = [
+    { acceptanceCriteria: "Fix the token refresh race; unit tests pass" },
+    { title: "Update help text label", acceptanceCriteria: "Static copy change covered by unit tests" },
+    { acceptanceCriteria: "Add a unit test for the 375px breakpoint styles" },
+    { acceptanceCriteria: "No screenshots required; unit tests only" },
+    { acceptanceCriteria: "Screenshots are not required for this change" },
+    { description: "The component renders the empty-state label (unit test)" },
+    { acceptanceCriteria: "Screenshot the static file:// build for the record" },
+    { acceptanceCriteria: "Visual QA: not_required" },
+    { title: "Rename internal helper", acceptanceCriteria: "Existing suites pass" },
+  ];
+  for (const issue of negatives) {
+    assert.equal(needsRenderedUiEvidence(issue), false, JSON.stringify(issue));
+  }
+});
+
+// ── Intake decision (pure) ─────────────────────────────────────────────────
+
+const RENDERED_AC = "Screenshots of the running app at 375px and desktop viewports are attached";
+const USABLE_MUSE = { usable: true, binary: "/opt/shell", args: [], reason: "pre-installed headless shell" };
+const UNUSABLE_MUSE = { usable: false, binary: null, args: [], reason: "no headless shell installed" };
+
+test("intakeDeveloperRouting: Muse + rendered evidence switches even with a usable static shell", () => {
+  // A usable shell renders static file:// builds only; running-app evidence
+  // is a different kind and Muse still cannot produce it (loopback EPERM).
+  const usable = intakeDeveloperRouting({
+    issue: { title: "T", description: null, acceptanceCriteria: RENDERED_AC },
+    developerRuntime: "muse_code",
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    museVisualQa: USABLE_MUSE,
+  });
+  assert.equal(usable.switchToClaude, true);
+  assert.match(usable.reason ?? "", /running app/);
+  assert.match(usable.reason ?? "", /Claude Dev/);
+
+  const unusable = intakeDeveloperRouting({
+    issue: { title: "T", description: null, acceptanceCriteria: RENDERED_AC },
+    developerRuntime: "muse_code",
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    museVisualQa: UNUSABLE_MUSE,
+  });
+  assert.equal(unusable.switchToClaude, true);
+});
+
+test("intakeDeveloperRouting: opt-out, capable runtimes, and non-rendered issues never switch", () => {
+  const matched = { title: "T", description: null, acceptanceCriteria: RENDERED_AC };
+  assert.equal(
+    intakeDeveloperRouting({
+      issue: matched,
+      developerRuntime: "muse_code",
+      keepDeveloper: true,
+      museVisualQa: UNUSABLE_MUSE,
+    }).switchToClaude,
+    false,
+    "keepDeveloper opts out"
+  );
+  for (const runtime of ["claude_code", "cursor_local", "codex_local"]) {
+    assert.equal(
+      intakeDeveloperRouting({ issue: matched, developerRuntime: runtime }).switchToClaude,
+      false,
+      `${runtime} can produce rendered evidence`
+    );
+  }
+  assert.equal(
+    intakeDeveloperRouting({
+      issue: { title: "Backend fix", description: null, acceptanceCriteria: "unit tests pass" },
+      developerRuntime: "muse_code",
+      museVisualQa: UNUSABLE_MUSE,
+    }).switchToClaude,
+    false
+  );
+});
+
+test("intakeDeveloperRouting: reviewer == Claude collision is noted, never substituted with Codex", () => {
+  const decision = intakeDeveloperRouting({
+    issue: { title: "T", description: null, acceptanceCriteria: RENDERED_AC },
+    developerRuntime: "muse_code",
+    reviewerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    museVisualQa: UNUSABLE_MUSE,
+  });
+  assert.equal(decision.switchToClaude, true);
+  assert.equal(decision.developerEqualsReviewer, true);
+  assert.match(decision.reason ?? "", /reviewer was kept unchanged/);
+  assert.match(decision.reason ?? "", /Codex Dev was not substituted/);
+});
+
+// ── Intake at create (stored row + event) ──────────────────────────────────
+
+test("createIssue: rendered-evidence Muse assignment is stored as Claude Dev with an event; reviewer unchanged", () => {
+  const issueId = newIssue({ acceptanceCriteria: RENDERED_AC });
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, BUILTIN_AGENT_CLAUDE_ID);
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.notEqual(issue.reviewerAgentId, BUILTIN_AGENT_CODEX_ID);
+
+  const events = switchEvents(issueId);
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.payload.developerSwitch, "intake-rendered-ui");
+  assert.equal(events[0]!.payload.fromDeveloperAgentId, museDev());
+  assert.equal(events[0]!.payload.toDeveloperAgentId, BUILTIN_AGENT_CLAUDE_ID);
+  assert.match(String(events[0]!.payload.reason), /rendered|running app/i);
+});
+
+test("createIssue: keepDeveloper opt-out and non-rendered issues keep the requested Muse developer", () => {
+  const optedOut = getIssue(newIssue({ acceptanceCriteria: RENDERED_AC, keepDeveloper: true }))!;
+  assert.equal(optedOut.developerAgentId, museDev());
+  assert.equal(switchEvents(optedOut.id).length, 0);
+
+  const backend = getIssue(newIssue({ acceptanceCriteria: "Fix the race; unit tests pass" }))!;
+  assert.equal(backend.developerAgentId, museDev());
+  assert.equal(switchEvents(backend.id).length, 0);
+});
+
+test("createIssue: Claude reviewer collision keeps the reviewer and notes it in the event", () => {
+  const issue = getIssue(
+    newIssue({ acceptanceCriteria: RENDERED_AC, reviewerAgentId: BUILTIN_AGENT_CLAUDE_ID })
+  )!;
+  assert.equal(issue.developerAgentId, BUILTIN_AGENT_CLAUDE_ID);
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CLAUDE_ID, "reviewer kept, never replaced");
+  assert.notEqual(issue.reviewerAgentId, BUILTIN_AGENT_CODEX_ID);
+  const events = switchEvents(issue.id);
+  assert.equal(events[0]!.payload.developerEqualsReviewer, true);
+});
+
+// ── Evidence-only assessment (pure) ────────────────────────────────────────
+
+const visualFinding = {
+  fingerprint: "missing-375px-screenshots",
+  severity: "blocking" as const,
+  title: "Missing 375px screenshots of the running app",
+  rationale: "No current-head screenshot evidence was provided.",
+};
+const codeFinding = {
+  fingerprint: "missing-null-check",
+  severity: "blocking" as const,
+  title: "Missing null check in checkout totals",
+  rationale: "args.total may be undefined and crashes the handler.",
+};
+
+test("assessEvidenceOnlyReview: visual-only blockers are evidence-only; any code blocker is not", () => {
+  const base = { baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "ok", risks: [] };
+  const visualOnly = assessEvidenceOnlyReview({
+    result: ReviewerResult.parse({ ...base, verdict: "changes_requested", evidenceAssessment: "ok", findings: [visualFinding] }),
+    coordinatorMissingOrInvalid: false,
+    assessmentRecordsNotRun: false,
+  });
+  assert.equal(visualOnly.evidenceOnly, true);
+  assert.deepEqual(visualOnly.codeBlockingFingerprints, []);
+
+  const withCode = assessEvidenceOnlyReview({
+    result: ReviewerResult.parse({
+      ...base,
+      verdict: "changes_requested",
+      evidenceAssessment: "ok",
+      findings: [visualFinding, codeFinding],
+    }),
+    coordinatorMissingOrInvalid: true,
+    assessmentRecordsNotRun: true,
+  });
+  assert.equal(withCode.evidenceOnly, false, "one code blocker disables the switch");
+  assert.deepEqual(withCode.codeBlockingFingerprints, ["missing-null-check"]);
+
+  const noSignal = assessEvidenceOnlyReview({
+    result: ReviewerResult.parse({ ...base, verdict: "changes_requested", evidenceAssessment: "ok", findings: [] }),
+    coordinatorMissingOrInvalid: false,
+    assessmentRecordsNotRun: false,
+  });
+  assert.equal(noSignal.evidenceOnly, false, "no findings and no visual signal is not evidence-only");
+
+  const coordinatorOnly = assessEvidenceOnlyReview({
+    result: ReviewerResult.parse({ ...base, verdict: "changes_requested", evidenceAssessment: "ok", findings: [] }),
+    coordinatorMissingOrInvalid: true,
+    assessmentRecordsNotRun: false,
+  });
+  assert.equal(coordinatorOnly.evidenceOnly, true, "zero findings + coordinator missing evidence");
+});
+
+test("findingIsVisualEvidenceBlocker: evidence-absence findings match, rendered defects do not", () => {
+  assert.equal(findingIsVisualEvidenceBlocker(visualFinding), true);
+  assert.equal(
+    findingIsVisualEvidenceBlocker({
+      fingerprint: "invalid-visual-qa-receipt",
+      severity: "blocking",
+      title: "Invalid Visual QA receipt",
+      rationale: "Receipt is bound to a stale head.",
+    }),
+    true
+  );
+  assert.equal(
+    findingIsVisualEvidenceBlocker({
+      fingerprint: "button-overlap-375px",
+      severity: "blocking",
+      title: "Button overlaps text at 375px",
+      rationale: "Rendered layout defect in the dashboard header.",
+    }),
+    false,
+    "a rendered defect is a code blocker, not missing evidence"
+  );
+  assert.equal(findingIsVisualEvidenceBlocker(codeFinding), false);
+});
+
+// ── Evidence-only switch through applyCompletion ───────────────────────────
+
+test("evidence-only review switches the next developer attempt to Claude Dev (same branch/PR, reviewer unchanged)", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+  assert.equal(getIssue(issueId)!.developerAgentId, museDev(), "starts on Muse");
+
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [visualFinding],
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+    }),
+  });
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, BUILTIN_AGENT_CLAUDE_ID);
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID, "reviewer never changed");
+  assert.notEqual(issue.reviewerAgentId, BUILTIN_AGENT_CODEX_ID);
+  assert.equal(issue.branch, "issue-1", "same branch");
+  assert.equal(issue.prNumber, 42, "same PR");
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "claude_code", "next attempt dispatches to Claude");
+
+  const events = switchEvents(issueId);
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.payload.developerSwitch, "evidence-only-review");
+  assert.equal(events[0]!.payload.fromDeveloperAgentId, museDev());
+  assert.equal(events[0]!.payload.reviewRound, 1);
+  assert.match(String(events[0]!.payload.reason), /round 1/);
+  assert.match(String(events[0]!.payload.reason), /visual evidence/i);
+});
+
+test("a review with a code blocker retries the current Muse developer (no switch)", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [codeFinding],
+      evidenceAssessment: "visual QA: not run (screenshots missing) but code also blocks",
+    }),
+  });
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, museDev(), "code blocker keeps the current developer");
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "muse_code");
+  assert.equal(switchEvents(issueId).length, 0);
+});
+
+test("zero findings + coordinator unavailable receipt switches (evidence-only via visual-qa classification)", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+  createIssueArtifact({
+    issueId,
+    kind: VISUAL_QA_RECEIPT_KIND,
+    author: "system",
+    content: {
+      status: "unavailable",
+      headSha: null,
+      realApp: null,
+      scenario: null,
+      viewports: [],
+      commands: null,
+      screenshots: [],
+      capability: "loopback listen unavailable (EPERM)",
+      note: null,
+      recordedAt: new Date().toISOString(),
+    },
+  });
+
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [],
+      evidenceAssessment: "visual QA: not run (desktop screenshots missing)",
+    }),
+  });
+
+  assert.equal(getIssue(issueId)!.developerAgentId, BUILTIN_AGENT_CLAUDE_ID);
+  assert.equal(getIssue(issueId)!.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "claude_code");
+  assert.equal(switchEvents(issueId).length, 1);
+});
+
+test("the evidence-only switch happens at most once per issue, even after a manual swap back to Muse", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [visualFinding],
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+    }),
+  });
+  assert.equal(getIssue(issueId)!.developerAgentId, BUILTIN_AGENT_CLAUDE_ID, "first switch lands");
+
+  await complete(issueId, CLEAN_HANDOFF);
+  setIssueDeveloperAgentId(issueId, museDev());
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [visualFinding],
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+    }),
+  });
+
+  assert.equal(getIssue(issueId)!.developerAgentId, museDev(), "no second switch");
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "muse_code");
+  assert.equal(switchEvents(issueId).length, 1, "exactly one switch event");
+  assert.equal(getIssue(issueId)!.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+});

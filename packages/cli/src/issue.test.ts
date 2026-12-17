@@ -134,6 +134,20 @@ test("NOT-489: issue create sends autoMerge:true by default and autoMerge:false 
   }
 });
 
+test("rendered-UI routing: create --keep-developer forwards keepDeveloper:true; default omits it", async () => {
+  const args = ["create", "--title", "T", "--repo", "owner/repo", "--developer-agent", "a1", "--reviewer-agent", "a2"];
+  assert.equal((parseIssueArgs([...args, "--keep-developer"]) as { keepDeveloper?: boolean }).keepDeveloper, true);
+  assert.equal((parseIssueArgs(args) as { keepDeveloper?: boolean }).keepDeveloper, undefined);
+
+  const kept = stubFetch("/api/issues", "POST", { id: "i1", status: "ready", created: true, queue: "enqueued", priorPasses: 0 });
+  try {
+    assert.equal(await runIssueCommand([...args, "--keep-developer"]), 0);
+    assert.equal((kept.assertCalled() as { keepDeveloper?: boolean }).keepDeveloper, true);
+  } finally {
+    kept.restore();
+  }
+});
+
 /** Runs the command with stderr captured — the hints go to stderr, stdout stays JSON. */
 async function captureStderr(args: string[]): Promise<{ code: number; err: string; out: string }> {
   const errs: string[] = [];
