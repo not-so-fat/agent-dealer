@@ -13,6 +13,7 @@ import {
   type Runtime,
 } from "@agent-dealer/shared";
 import {
+  isReviewerDeckBootstrapFailureRoute,
   routeDeveloperOutcome,
   routeReviewerOutcome,
   type DeveloperOutcome,
@@ -20,6 +21,7 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
+import { projectReviewerRoute } from "./projection.js";
 
 const FIXTURE_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -1036,6 +1038,25 @@ test("reviewer deck bootstrap failure retries the same round once, then escalate
   const reason = (second as { reason: string }).reason;
   assert.match(reason, /Agent Deck bootstrap failed after one retry/);
   assert.match(reason, /get_bound_deck timed out again/);
+
+  // Neither failed attempt is a completed review: both project as
+  // worker.failed with no review.submitted (even though they arrive in a
+  // verdict envelope), and commands.ts keys finding reconcile off the same
+  // predicate, so a findings-free bootstrap report resolves nothing.
+  assert.equal(isReviewerDeckBootstrapFailureRoute(first), true);
+  assert.equal(isReviewerDeckBootstrapFailureRoute(second), true);
+  const firstProjected = projectReviewerRoute(first, 1, true);
+  assert.deepStrictEqual(firstProjected.projection.events, ["worker.failed"]);
+  assert.equal(firstProjected.hasVerdict, false, "a failed bootstrap is not a completed review");
+  assert.deepStrictEqual(
+    firstProjected.effect.kind === "enqueue" && [firstProjected.effect.workItem, firstProjected.effect.reviewerDeckBootstrapRetry],
+    ["reviewer", true],
+    "the one same-round retry enqueue carries the spent marker"
+  );
+  const secondProjected = projectReviewerRoute(second, 1, true);
+  assert.deepStrictEqual(secondProjected.projection.events, ["worker.failed"], "no worker.completed / review.submitted");
+  assert.equal(secondProjected.hasVerdict, false);
+  assert.equal(secondProjected.effect.kind === "human_action" && secondProjected.effect.actionType, "policy_escalation");
 
   // Preserved behaviour inside the same case: a genuine product question still
   // opens product_scope_decision, and a successful retry review (approved)

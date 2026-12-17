@@ -104,55 +104,6 @@ test("only a verdict carries review.submitted; a failed session does not", () =>
   assert.ok(ok.projection.events.includes("review.submitted"));
 });
 
-test("reviewer deck bootstrap failure projects as worker.failed with no review.submitted, even with a verdict envelope", () => {
-  const firstFailure = {
-    kind: "verdict" as const,
-    result: {
-      verdict: "escalated" as const,
-      baseSha: "b",
-      headSha: "h",
-      acceptanceCriteriaAssessment: "not reviewed: Agent Deck bootstrap stalled before the review",
-      evidenceAssessment: "no review evidence collected",
-      findings: [],
-      risks: [],
-      productScopeQuestion: "get_bound_deck never returned — should I review without the Agent Deck?",
-    },
-  };
-  const firstRoute = routeReviewerOutcome(firstFailure, REVIEW_ROUNDS_LEFT, PINNED_HEAD);
-  assert.equal(firstRoute.next, "retry_reviewer");
-  const first = projectReviewerRoute(firstRoute, 1, true);
-  assert.deepStrictEqual(first.projection.events, ["worker.failed"]);
-  assert.equal(first.hasVerdict, false, "a failed bootstrap is not a completed review");
-  assert.equal(first.effect.kind, "enqueue");
-
-  const secondRoute = routeReviewerOutcome(
-    {
-      kind: "verdict",
-      result: {
-        verdict: "escalated",
-        baseSha: "b",
-        headSha: "h",
-        acceptanceCriteriaAssessment: "not reviewed",
-        evidenceAssessment: "Agent Deck bootstrap failure: get_playbook returned an error: deck unreachable",
-        findings: [],
-        risks: [],
-        productScopeQuestion: "get_bound_deck timed out again — should I proceed without the deck?",
-      },
-    },
-    { ...REVIEW_ROUNDS_LEFT, reviewerDeckBootstrapRetrySpent: true },
-    PINNED_HEAD
-  );
-  assert.equal(secondRoute.next, "human_action");
-  const second = projectReviewerRoute(secondRoute, 1, true);
-  assert.deepStrictEqual(second.projection.events, ["worker.failed"], "no worker.completed / review.submitted for a failed bootstrap");
-  assert.equal(second.hasVerdict, false);
-  assert.equal(second.effect.kind, "human_action");
-  if (second.effect.kind === "human_action") {
-    assert.equal(second.effect.actionType, "policy_escalation");
-    assert.match(second.effect.reason, /Agent Deck bootstrap failed after one retry/);
-  }
-});
-
 test("spawn_reviewer advances no budget; a genuine repair round spends the review budget", () => {
   const spawn = projectDeveloperRoute(
     routeDeveloperOutcome({ kind: "clean_handoff", branch: "br", headSha: "h", baseSha: "b", prNumber: 1, prUrl: "u" }, REVIEW_ROUNDS_LEFT),

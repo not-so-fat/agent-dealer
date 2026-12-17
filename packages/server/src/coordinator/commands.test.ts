@@ -323,7 +323,10 @@ test("a later completed review resolves findings it no longer reports and keeps 
   assert.equal(listFindingsForIssue(otherId)[0].status, "open", "other issues' findings are untouched");
 });
 
-test("a failed or verdict-less reviewer session resolves no findings", async () => {
+// NOT-1145: a reviewer-reported Agent Deck bootstrap failure arrives in a
+// verdict envelope but is no completed review either — folded here (not a new
+// case) to keep the frozen four-case budget.
+test("a failed, verdict-less, or deck-bootstrap-failed reviewer session resolves no findings and submits no review", async () => {
   const issueId = newIssue({ maxReviewRounds: 4, maxInfraAttempts: 5 });
   startWorkflow(issueId);
   await complete(issueId, cleanHandoff);
@@ -335,16 +338,6 @@ test("a failed or verdict-less reviewer session resolves no findings", async () 
   await complete(issueId, { kind: "stale", currentHeadSha: "head-B" });
 
   assert.deepEqual(listFindingsForIssue(issueId).map((f) => f.status), ["open"]);
-});
-
-test("reviewer deck bootstrap failures resolve no findings and submit no review, then escalate as infrastructure", async () => {
-  const issueId = newIssue({ maxReviewRounds: 4, maxInfraAttempts: 5 });
-  startWorkflow(issueId);
-  await complete(issueId, cleanHandoff);
-  await complete(issueId, {
-    kind: "verdict",
-    result: { ...okReview("changes_requested"), findings: [{ fingerprint: "f1", severity: "blocking", title: "Bug", rationale: "why" }] }});
-  await complete(issueId, cleanHandoff);
 
   const eventTypes = () => listWorkflowEventsForIssue(issueId).map((e) => e.type);
   const submittedBefore = eventTypes().filter((t) => t === "review.submitted").length;
