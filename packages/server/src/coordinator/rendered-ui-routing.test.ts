@@ -32,6 +32,7 @@ const {
   findingIsVisualEvidenceBlocker,
   intakeDeveloperRouting,
   needsRenderedUiEvidence,
+  textIsVisualEvidenceBlockerText,
 } = await import("./rendered-ui-routing.js");
 
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
@@ -141,6 +142,8 @@ test("needsRenderedUiEvidence: running-app screenshot/viewport/browser demands m
     { description: "Users see a broken layout; attach desktop and mobile screenshots from the dev server" },
     { acceptanceCriteria: "The rendered page must show the banner at desktop width" },
     { acceptanceCriteria: "Verify the page renders correctly on mobile browsers" },
+    { acceptanceCriteria: "Attach before and after screenshots of the fix" },
+    { acceptanceCriteria: "Verify the mobile viewport at 390px in a browser" },
   ];
   for (const issue of positives) {
     assert.equal(needsRenderedUiEvidence(issue), true, JSON.stringify(issue));
@@ -159,6 +162,15 @@ test("needsRenderedUiEvidence: non-UI and static/unit-only text do not match", (
     { acceptanceCriteria: "Visual QA: not_required" },
     { title: "Rename internal helper", acceptanceCriteria: "Existing suites pass" },
     { acceptanceCriteria: "Snapshot tests cover the 375px layout" },
+    // Incidental mentions that demand no running-app evidence (repair
+    // round 2): a reporter-attached bug screenshot, an arbitrary px CSS
+    // width, and browser-adjacent backend work must not reroute to Claude.
+    { description: "See attached screenshot of the 500 error from the API" },
+    { acceptanceCriteria: "Set the container max-width to 1200px" },
+    { title: "Fix the flaky browser test in CI", acceptanceCriteria: "Browser tests pass in CI" },
+    { title: "Browser crash on startup", acceptanceCriteria: "App launches without crashing" },
+    { title: "Add the missing viewport meta tag", acceptanceCriteria: "Head includes the viewport meta tag" },
+    { description: "The API on localhost returns 500 for invalid tokens", acceptanceCriteria: "Unit tests pass" },
   ];
   for (const issue of negatives) {
     assert.equal(needsRenderedUiEvidence(issue), false, JSON.stringify(issue));
@@ -262,6 +274,19 @@ test("createIssue: keepDeveloper opt-out and non-rendered issues keep the reques
   assert.equal(switchEvents(backend.id).length, 0);
 });
 
+test("createIssue: incidental screenshot/px/browser mentions keep the requested Muse developer", () => {
+  const issue = getIssue(
+    newIssue({
+      title: "Fix the flaky browser test in CI",
+      acceptanceCriteria:
+        "See attached screenshot of the 500 error; set the container max-width to 1200px; browser tests pass in CI",
+    })
+  )!;
+  assert.equal(issue.developerAgentId, museDev(), "no running-app evidence demand, no reroute");
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.equal(switchEvents(issue.id).length, 0);
+});
+
 test("createIssue: Claude reviewer collision keeps the reviewer and notes it in the event", () => {
   const issue = getIssue(
     newIssue({ acceptanceCriteria: RENDERED_AC, reviewerAgentId: BUILTIN_AGENT_CLAUDE_ID })
@@ -287,6 +312,36 @@ const codeFinding = {
   title: "Missing null check in checkout totals",
   rationale: "args.total may be undefined and crashes the handler.",
 };
+/** Repair round 2: code-defect wordings that mention screenshot/viewport/
+ * browser/visual QA. These are code blockers — they must never count as
+ * missing-evidence blockers or the evidence-only switch would fire on a
+ * review that has a code blocker. */
+const defectFindings = [
+  {
+    fingerprint: "missing-viewport-meta-tag",
+    severity: "blocking" as const,
+    title: "Missing viewport meta tag",
+    rationale: "The head template has no viewport meta tag, so mobile scaling breaks.",
+  },
+  {
+    fingerprint: "nav-overflow-375px",
+    severity: "blocking" as const,
+    title: "375px screenshot shows the nav overflowing",
+    rationale: "The nav overflows the header at 375px.",
+  },
+  {
+    fingerprint: "visual-qa-button-overlaps-header",
+    severity: "blocking" as const,
+    title: "Visual QA: button overlaps header",
+    rationale: "The button overlaps the header text at desktop width.",
+  },
+  {
+    fingerprint: "missing-browser-polyfill",
+    severity: "blocking" as const,
+    title: "Missing browser polyfill",
+    rationale: "The fetch call has no polyfill for older browsers.",
+  },
+];
 
 test("assessEvidenceOnlyReview: visual-only blockers are evidence-only; any code blocker is not", () => {
   const base = { baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "ok", risks: [] };
@@ -348,6 +403,95 @@ test("findingIsVisualEvidenceBlocker: evidence-absence findings match, rendered 
     "a rendered defect is a code blocker, not missing evidence"
   );
   assert.equal(findingIsVisualEvidenceBlocker(codeFinding), false);
+
+  // Repair round 2: defect wordings that merely mention screenshot /
+  // viewport / browser / Visual QA are code blockers, not missing evidence.
+  for (const defect of defectFindings) {
+    assert.equal(
+      findingIsVisualEvidenceBlocker(defect),
+      false,
+      `${defect.fingerprint} is a code defect, not missing evidence`
+    );
+  }
+  // Evidence-absence wordings still match.
+  for (const absence of [
+    {
+      fingerprint: "missing-desktop-screenshots",
+      severity: "blocking" as const,
+      title: "Missing desktop screenshots",
+      rationale: "No desktop screenshots were provided for this head.",
+    },
+    {
+      fingerprint: "visual-qa-not-run",
+      severity: "blocking" as const,
+      title: "Visual QA not run for this head",
+      rationale: "No visual QA was performed.",
+    },
+    {
+      fingerprint: "stale-screenshot-evidence",
+      severity: "blocking" as const,
+      title: "Stale screenshot evidence",
+      rationale: "The screenshot is bound to the previous head.",
+    },
+  ]) {
+    assert.equal(
+      findingIsVisualEvidenceBlocker(absence),
+      true,
+      `${absence.fingerprint} reports missing/invalid evidence`
+    );
+  }
+});
+
+test("textIsVisualEvidenceBlockerText: defect wordings are code blockers, absence wordings are evidence blockers", () => {
+  for (const defect of [
+    "Missing viewport meta tag",
+    "375px screenshot shows the nav overflowing",
+    "Visual QA: button overlaps header",
+    "Missing browser polyfill",
+  ]) {
+    assert.equal(textIsVisualEvidenceBlockerText(defect), false, defect);
+  }
+  for (const absence of [
+    "Missing 375px screenshots of the running app",
+    "Visual QA: not run (desktop screenshots missing)",
+    "Invalid Visual QA receipt bound to a stale head",
+    "No visual evidence was provided",
+    "Viewport evidence unavailable",
+    "Browser evidence missing",
+  ]) {
+    assert.equal(textIsVisualEvidenceBlockerText(absence), true, absence);
+  }
+});
+
+test("assessEvidenceOnlyReview: defect wordings are code blockers even with coordinator/assessment visual signals", () => {
+  const base = { baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "ok", risks: [] };
+  for (const defect of defectFindings) {
+    const assessment = assessEvidenceOnlyReview({
+      result: ReviewerResult.parse({
+        ...base,
+        verdict: "changes_requested",
+        evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+        findings: [defect],
+      }),
+      coordinatorMissingOrInvalid: true,
+      assessmentRecordsNotRun: true,
+    });
+    assert.equal(assessment.evidenceOnly, false, `${defect.fingerprint} must disable the switch`);
+    assert.deepEqual(assessment.codeBlockingFingerprints, [defect.fingerprint]);
+    assert.deepEqual(assessment.visualEvidenceFingerprints, []);
+  }
+  const mixed = assessEvidenceOnlyReview({
+    result: ReviewerResult.parse({
+      ...base,
+      verdict: "changes_requested",
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+      findings: [visualFinding, defectFindings[0]!],
+    }),
+    coordinatorMissingOrInvalid: true,
+    assessmentRecordsNotRun: true,
+  });
+  assert.equal(mixed.evidenceOnly, false, "one defect wording disables the switch");
+  assert.deepEqual(mixed.codeBlockingFingerprints, ["missing-viewport-meta-tag"]);
 });
 
 // ── Evidence-only switch through applyCompletion ───────────────────────────
@@ -398,6 +542,26 @@ test("a review with a code blocker retries the current Muse developer (no switch
 
   const issue = getIssue(issueId)!;
   assert.equal(issue.developerAgentId, museDev(), "code blocker keeps the current developer");
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "muse_code");
+  assert.equal(switchEvents(issueId).length, 0);
+});
+
+test("a review whose only blocker is a rendered defect mentioning screenshots does not switch (repair round 2)", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [defectFindings[1]!],
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+    }),
+  });
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, museDev(), "defect wording is a code blocker: no switch");
   assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
   assert.equal(pendingDeveloperSnapshotRuntime(issueId), "muse_code");
   assert.equal(switchEvents(issueId).length, 0);

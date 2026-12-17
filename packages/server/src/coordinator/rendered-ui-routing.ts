@@ -19,18 +19,24 @@
 //    The missing/invalid evidence state itself comes from the existing
 //    reviewer-visual-evidence / visual-qa classification
 //    (`readVisualEvidenceHold`, `readLatestVisualQa`, and the named
-//    `visual QA: not run` assessment pattern) — callers pass that state in;
-//    this module adds no new evidence regex of its own. Any code blocker
-//    (a blocking finding that is not a visual-evidence blocker) disables
-//    the switch, and the reviewer is never changed — never to Codex Dev
+//    `visual QA: not run` assessment pattern, reused here via
+//    `VISUAL_QA_NOT_RUN_RE`) — callers pass that state in. Per-finding text
+//    classification is absence-gated: a finding counts only when it reports
+//    an evidence noun (screenshots, Visual QA, visual/rendered evidence, …)
+//    as missing/invalid/stale/unavailable, and rendered-defect phrasing
+//    ("button overlaps", "nav overflowing", "missing viewport meta tag")
+//    never counts — a mere screenshot/visual-QA mention is not missing
+//    evidence. Any code blocker (a blocking finding that is not a
+//    visual-evidence blocker) disables the switch, and the reviewer is
+//    never changed — never to Codex Dev
 //    (`BUILTIN_AGENT_CODEX_ID`, usage-capped) either.
 import { BUILTIN_AGENT_CLAUDE_ID } from "@agent-dealer/shared";
 import {
   checkMuseVisualQa,
   type MuseVisualQaStatus,
 } from "../adapters/muse-visual-qa.js";
-import { acceptanceCriteriaMentionScreenshots } from "./prompts.js";
 import { developerVisualQaPolicy } from "./visual-qa.js";
+import { VISUAL_QA_NOT_RUN_RE } from "./reviewer-visual-evidence.js";
 import type { ReviewerFinding, ReviewerResult } from "./reviewer-result.js";
 
 /** Claude Dev — the only developer target either routing rule ever assigns. */
@@ -73,11 +79,26 @@ const SCREENSHOT_RE = /\bscreenshots?\b/;
 const VISUAL_QA_RE = /\bvisual\s+qa\b/;
 const VISUAL_EVIDENCE_RE = /\bvisual\s+(evidence|verification|proof|checks?)\b/;
 const VIEWPORT_WORD_RE = /\bviewports?\b/;
+// The mobile viewport widths the task names (375px/390px) are themselves
+// viewport-evidence markers; an arbitrary px width (a CSS constraint such
+// as `max-width: 1200px`) is not evidence demand on its own and needs
+// evidence context (browser/viewport/running/verify) in the same clause.
+const MOBILE_VIEWPORT_DIM_RE = /\b(375|390)\s?px\b|\b(375|390)x\d{3,4}\b/;
 const PX_DIM_RE = /\b\d{3,4}\s?px\b/;
 const WH_DIM_RE = /\b\d{3,4}\s*x\s*\d{3,4}\b/;
 const BROWSER_WORD_RE = /\b(browsers?|headless|chromium)\b/;
-const BROWSER_EVIDENCE_VERB_RE =
-  /\b(screenshot|capture|evidence|verify|verification|check|test|qa|render\w*|open|run|running|server|localhost|chrome|reproduc\w*|crash)\b/;
+// Evidence-production context for a bare browser/viewport/dimension/running
+// mention: demanding visual proof ("verify in a browser", "capture …",
+// "browser evidence"), never merely naming browser-adjacent work such as a
+// flaky browser test in CI or a browser crash.
+const EVIDENCE_CONTEXT_VERB_RE = /\b(verify|verification|captur\w*|evidence|qa)\b/;
+const VERIFY_VERB_RE = /\b(verify|verification|check|captur\w*|demonstrat\w*|show|shows|showing)\b/;
+// Imperative evidence-supply demands for screenshots. The exact form
+// `attach` counts; `attached` does not — "see attached screenshot of the
+// 500 error" is a reporter-supplied bug attachment, not a demand that the
+// developer produce running-app evidence.
+const SCREENSHOT_DEMAND_VERB_RE =
+  /\b(captur\w*|attach|provid\w*|submit\w*|includ\w*|record\w*|upload\w*|add)\b/;
 const RENDERED_OBJECT_RE =
   /\brendered\s+(ui|page|app|application|screen|view|interface|output|evidence|result|dashboard|chart|table|form|widget|dialog|modal|menu|layout)\b|\brendering\s+of\s+the\s+(ui|page|app|screen|dashboard)\b/;
 const UNIT_MARKER_RE = /\bunit\s+tests?\b|\bunit\s+only\b|\bonly\s+unit\b|\bsnapshots?\s+tests?\b/;
@@ -89,21 +110,33 @@ function clauseNeedsRenderedUiEvidence(rawClause: string): boolean {
 
   const hasRunning = RUNNING_APP_RE.test(c);
   const hasScreenshot = SCREENSHOT_RE.test(c);
-  const hasVisualQa = VISUAL_QA_RE.test(c);
-  const hasVisualEvidence = VISUAL_EVIDENCE_RE.test(c);
-  const hasBrowserEvidence = BROWSER_WORD_RE.test(c) && BROWSER_EVIDENCE_VERB_RE.test(c);
+  const hasVisual =
+    VISUAL_QA_RE.test(c) || VISUAL_EVIDENCE_RE.test(c);
+  const hasBrowser = BROWSER_WORD_RE.test(c);
+  const hasViewport = VIEWPORT_WORD_RE.test(c);
+  const hasMobileDim = MOBILE_VIEWPORT_DIM_RE.test(c);
+  const hasDimension = hasMobileDim || PX_DIM_RE.test(c) || WH_DIM_RE.test(c);
+  const hasDesktopMobile = /\bdesktop\b/.test(c) && /\bmobile\b/.test(c);
+  const hasRenderedObject = RENDERED_OBJECT_RE.test(c);
+  const hasVerify = VERIFY_VERB_RE.test(c);
+  const hasScreenshotDemand = SCREENSHOT_DEMAND_VERB_RE.test(c);
+  // A browser mention counts only with evidence-production context in the
+  // same clause — never for incidental browser work ("flaky browser test
+  // in CI", "browser crash").
+  const hasBrowserEvidence =
+    hasBrowser &&
+    (hasScreenshot ||
+      hasVisual ||
+      hasViewport ||
+      hasDimension ||
+      hasRunning ||
+      EVIDENCE_CONTEXT_VERB_RE.test(c));
 
   // Unit-only clauses name rendered/UI subjects as test fixtures, not as
   // evidence demands ("unit test for the 375px breakpoint") — they never
   // count unless the clause also demands screenshots/visual proof or a
   // running app.
-  if (
-    UNIT_MARKER_RE.test(c) &&
-    !hasScreenshot &&
-    !hasVisualQa &&
-    !hasVisualEvidence &&
-    !hasRunning
-  ) {
+  if (UNIT_MARKER_RE.test(c) && !hasScreenshot && !hasVisual && !hasRunning) {
     return false;
   }
   // Static-only clauses (a static `file://` build or static text) are the
@@ -113,23 +146,59 @@ function clauseNeedsRenderedUiEvidence(rawClause: string): boolean {
     return false;
   }
 
-  if (hasRunning) return true;
-  if (hasScreenshot) return true;
-  if (hasVisualQa) return true;
-  if (hasVisualEvidence) return true;
-  if (VIEWPORT_WORD_RE.test(c) || PX_DIM_RE.test(c) || WH_DIM_RE.test(c)) return true;
+  // Every rule below requires evidence that must come from a running app:
+  // a lone incidental mention (an attached bug-report screenshot, an
+  // arbitrary px CSS width, a browser test/crash, a bare localhost API)
+  // never counts on its own.
+  if (hasVisual) return true;
+  if (
+    hasScreenshot &&
+    (hasRunning ||
+      hasBrowser ||
+      hasViewport ||
+      hasDimension ||
+      hasScreenshotDemand ||
+      hasDesktopMobile)
+  ) {
+    return true;
+  }
+  if (hasMobileDim) return true;
+  if (
+    hasDimension &&
+    (hasBrowser || hasViewport || hasRunning || hasVerify || hasDesktopMobile)
+  ) {
+    return true;
+  }
+  if (hasViewport && (hasBrowser || hasRunning || hasVerify || hasRenderedObject)) {
+    return true;
+  }
   if (hasBrowserEvidence) return true;
-  if (/\bdesktop\b/.test(c) && /\bmobile\b/.test(c)) return true;
-  if (RENDERED_OBJECT_RE.test(c)) return true;
+  if (hasRunning && (hasVerify || hasRenderedObject || hasDesktopMobile)) return true;
+  if (hasDesktopMobile) return true;
+  if (
+    hasRenderedObject &&
+    (hasMobileDim ||
+      hasDimension ||
+      /\b(mobile|desktop)\b/.test(c) ||
+      hasViewport ||
+      hasRunning ||
+      hasBrowser ||
+      hasVerify)
+  ) {
+    return true;
+  }
   return false;
 }
 
 /**
  * Pure intake classifier: true only when the issue's title/description/
  * acceptance criteria demand rendered evidence that must come from a
- * running app (screenshots, viewports, browser verification, Visual QA
- * against the real app) — not for non-UI work and not for static/unit-only
- * UI text whose evidence is unit tests or a static build.
+ * running app (screenshots with running-app/browser/viewport context,
+ * 375px/390px viewports, browser verification, Visual QA against the real
+ * app) — not for non-UI work, not for static/unit-only UI text whose
+ * evidence is unit tests or a static build, and not for incidental
+ * mentions that demand no running-app evidence (an attached bug-report
+ * screenshot, an arbitrary px CSS width, a browser test or crash).
  */
 export function needsRenderedUiEvidence(issue: RenderedUiIssueText | string): boolean {
   const parts =
@@ -219,44 +288,46 @@ export function intakeDeveloperRouting(opts: {
 // Evidence-only review assessment
 // ---------------------------------------------------------------------------
 
-/** Phrase-level visual-evidence-absence check over arbitrary review text
- * (a finding's title/rationale, or assessment prose). Deliberately based
- * on the existing evidence vocabulary (the screenshot mention the
- * reviewer prompts already classify with
- * `acceptanceCriteriaMentionScreenshots`, plus the
- * visual-QA/visual-evidence phrasings the visual-evidence and visual-QA
- * modules themselves use) — a rendered *defect* phrase ("button overlaps
- * at 375px") is a code concern, not missing evidence, and returns false. */
+/** Evidence nouns a blocker finding can report as missing/invalid. Bare
+ * `viewport`/`browser` never count alone: "missing viewport meta tag" and
+ * "missing browser polyfill" are code defects, not evidence absence. */
+const EVIDENCE_BLOCKER_NOUN_RE =
+  /\b(screenshots?|visual\s+qa|visual\s+evidence|rendered\s+evidence|browser\s+evidence|viewport\s+evidence|screenshot\s+evidence|visual\s+verification)\b/;
+
+/** Absence/invalidity markers for evidence. A mere mention of an evidence
+ * noun ("375px screenshot shows …", "Visual QA: button overlaps …") has
+ * none of these and never counts. */
+const EVIDENCE_ABSENCE_RE =
+  /\b(missing|absent|unavailable|invalid|stale|outdated|incomplete|expired|rejected|not\s+run|not\s+provided|not\s+attached|not\s+submitted|not\s+captured|not\s+available|never\s+(captured|provided|run|taken)|failed\s+to\s+(capture|provide|run|take)|no\s+(current\s+|valid\s+|usable\s+)?(screenshots?|visual|evidence|captures?)|without\s+(screenshots?|visual|evidence|browser|captures?))\b/;
+
+/** Bare `evidence` counts only adjacent to an absence/invalidity marker
+ * ("no evidence was provided", "evidence is stale"). */
+const BARE_EVIDENCE_ABSENCE_RE =
+  /\b(missing|no|invalid|stale|unavailable|absent|incomplete|outdated)\s+(\w+\s+){0,2}evidence\b|\bevidence\s+(\w+\s+){0,2}(missing|unavailable|invalid|stale|absent|incomplete)\b/;
+
+/** Rendered/code *defect* phrasing. A finding that describes a defect is a
+ * code blocker even when it mentions screenshots or Visual QA — fail
+ * closed so such a review never triggers the evidence-only switch. */
+const RENDERED_DEFECT_RE =
+  /\b(overlap\w*|overflow\w*|clip(ped|ping)?|truncat\w*|misalign\w*|broken|distort\w*|obscur\w*|unstyled|misplaced|cramped|squeezed|blank\s+(page|screen)|fails?\s+to\s+render|failing\s+to\s+render|does\s+not\s+render|not\s+rendering|hidden\s+behind|not\s+visible|meta\s+tag|polyfill|null\s+check)\b|\bwrong\s+(color|colour|layout|text|font|sizing)\b|\bincorrect\s+(color|colour|layout|text|font)\b|\bcover(s|ed|ing)?\s+the\b/;
+
+/** Evidence-absence check over arbitrary review text (a finding's
+ * title/rationale, or assessment prose). True only when the text reports
+ * rendered visual evidence as missing/invalid/stale/unavailable: the
+ * reused `visual QA: not run` assessment pattern
+ * (`VISUAL_QA_NOT_RUN_RE` from reviewer-visual-evidence), an evidence noun
+ * paired with an absence/invalidity marker, or bare `evidence` adjacent
+ * to such a marker — and never when the text describes a rendered/code
+ * defect. The coordinator's own hold/receipt state
+ * (`readVisualEvidenceHold` / `readLatestVisualQa`, passed in by callers
+ * via `assessEvidenceOnlyReview`) remains the authoritative signal; this
+ * text check only classifies finding/assessment prose, fail-closed. */
 export function textIsVisualEvidenceBlockerText(raw: string): boolean {
   const text = (raw ?? "").toLowerCase().replace(/[-_]/g, " ");
-  if (acceptanceCriteriaMentionScreenshots(text)) return true;
-  const phrases = [
-    "visual qa",
-    "visual evidence",
-    "rendered evidence",
-    "browser evidence",
-    "viewport evidence",
-    "rendered ui evidence",
-  ];
-  if (phrases.some((phrase) => text.includes(phrase))) return true;
-  if (
-    text.includes("viewport") &&
-    (text.includes("missing") ||
-      text.includes("capture") ||
-      text.includes("evidence") ||
-      text.includes("unavailable") ||
-      text.includes("invalid") ||
-      text.includes("stale"))
-  ) {
-    return true;
-  }
-  if (
-    text.includes("browser") &&
-    (text.includes("missing") || text.includes("evidence") || text.includes("unavailable"))
-  ) {
-    return true;
-  }
-  return false;
+  if (RENDERED_DEFECT_RE.test(text)) return false;
+  if (VISUAL_QA_NOT_RUN_RE.test(text)) return true;
+  if (EVIDENCE_BLOCKER_NOUN_RE.test(text) && EVIDENCE_ABSENCE_RE.test(text)) return true;
+  return BARE_EVIDENCE_ABSENCE_RE.test(text);
 }
 
 /** True when one blocking finding is about missing/invalid rendered visual
