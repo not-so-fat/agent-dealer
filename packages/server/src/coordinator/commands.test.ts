@@ -337,6 +337,66 @@ test("a failed or verdict-less reviewer session resolves no findings", async () 
   assert.deepEqual(listFindingsForIssue(issueId).map((f) => f.status), ["open"]);
 });
 
+test("reviewer deck bootstrap failures resolve no findings and submit no review, then escalate as infrastructure", async () => {
+  const issueId = newIssue({ maxReviewRounds: 4, maxInfraAttempts: 5 });
+  startWorkflow(issueId);
+  await complete(issueId, cleanHandoff);
+  await complete(issueId, {
+    kind: "verdict",
+    result: { ...okReview("changes_requested"), findings: [{ fingerprint: "f1", severity: "blocking", title: "Bug", rationale: "why" }] }});
+  await complete(issueId, cleanHandoff);
+
+  const eventTypes = () => listWorkflowEventsForIssue(issueId).map((e) => e.type);
+  const submittedBefore = eventTypes().filter((t) => t === "review.submitted").length;
+  const completedBefore = eventTypes().filter((t) => t === "worker.completed").length;
+  assert.equal(submittedBefore, 1, "setup: exactly the round-1 completed review was submitted");
+
+  const bootstrapFailure = (assessment: string, evidence: string, question: string) => ({
+    kind: "verdict" as const,
+    result: {
+      ...okReview("escalated"),
+      acceptanceCriteriaAssessment: assessment,
+      evidenceAssessment: evidence,
+      findings: [],
+      risks: [],
+      productScopeQuestion: question,
+    },
+  });
+
+  // First failed bootstrap: same-round retry. The findings-free report must
+  // not resolve the still-open round-1 finding, and no review is submitted.
+  await complete(issueId, bootstrapFailure(
+    "not reviewed: Agent Deck bootstrap stalled before the review",
+    "no review evidence collected",
+    "get_bound_deck never returned — should I review without the Agent Deck?"
+  ));
+  assert.deepEqual(listFindingsForIssue(issueId).map((f) => f.status), ["open"], "first bootstrap failure resolves nothing");
+  assert.equal(eventTypes().filter((t) => t === "review.submitted").length, submittedBefore);
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+  assert.deepEqual(
+    listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").map((i) => [i.kind, i.round]),
+    [["reviewer", 2]],
+    "the same review round retries once"
+  );
+
+  // Repeated failure (the retry item carries the spent marker): infrastructure
+  // escalation, never product_scope_decision, still resolving nothing and
+  // submitting no review — the worker failed, it did not complete.
+  await complete(issueId, bootstrapFailure(
+    "not reviewed",
+    "Agent Deck bootstrap failure: get_playbook returned an error: deck unreachable",
+    "get_bound_deck timed out again — should I proceed without the deck?"
+  ));
+  assert.deepEqual(listFindingsForIssue(issueId).map((f) => f.status), ["open"], "repeated bootstrap failure resolves nothing");
+  assert.equal(eventTypes().filter((t) => t === "review.submitted").length, submittedBefore, "no review submitted for either failed attempt");
+  assert.equal(eventTypes().filter((t) => t === "worker.completed").length, completedBefore, "failed bootstrap attempts are worker.failed, not worker.completed");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const actions = listHumanActionsForIssue(issueId);
+  assert.ok(actions.some((a) => a.actionType === "policy_escalation"), "repeated failure escalates as infrastructure");
+  assert.ok(!actions.some((a) => a.actionType === "product_scope_decision"), "no product action opens");
+  assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no further retry");
+});
+
 test("reviewer changes_requested at the round limit → attempts_exhausted", async () => {
   const issueId = newIssue({ maxReviewRounds: 1 });
   startWorkflow(issueId);

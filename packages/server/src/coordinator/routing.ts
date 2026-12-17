@@ -638,6 +638,20 @@ export type ReviewerRouteResult =
   /** See DeveloperRouteResult's defer_work — `until` is absent for an unreachable deck. */
   | { next: "defer_work"; reason: string; until?: string };
 
+/**
+ * NOT-1145 repair: true when this route came from a reviewer-reported Agent
+ * Deck bootstrap failure (the one same-round retry, or the infrastructure
+ * escalation after it). Such an outcome never reviewed the diff, so callers
+ * must not treat its verdict envelope as a completed review — no
+ * `review.submitted`, no finding reconcile/resolve.
+ */
+export function isReviewerDeckBootstrapFailureRoute(route: ReviewerRouteResult): boolean {
+  return (
+    (route.next === "retry_reviewer" && route.reviewerDeckBootstrapRetry === true) ||
+    (route.next === "human_action" && route.reviewerDeckBootstrapFailure === true)
+  );
+}
+
 export function routeReviewerOutcome(
   outcome: ReviewerOutcome,
   limits: RouteLimits & { autoMerge?: boolean },

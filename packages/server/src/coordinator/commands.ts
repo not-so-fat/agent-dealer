@@ -85,6 +85,7 @@ import { reasonForWorkerFailedEvent, readSpawnLogFailureText } from "./failure-r
 import { classifyAttemptFailure, recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
   REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY,
+  isReviewerDeckBootstrapFailureRoute,
   routeDeveloperOutcome,
   routeReviewerOutcome,
   type DeveloperOutcome,
@@ -2008,12 +2009,19 @@ function applyReviewer(
       };
     }
   }
-  const hasVerdict = outcome.kind === "verdict";
+  // NOT-1145 repair: a deck bootstrap failure arrives in a verdict envelope
+  // but no review occurred. It is recorded as an infrastructure failure only:
+  // no review.submitted (projection likewise downgrades the route), and the
+  // findings-free report must never reconcile or resolve open findings.
+  const deckBootstrapFailure =
+    outcome.kind === "verdict" && isReviewerDeckBootstrapFailureRoute(route);
+  const hasVerdict = outcome.kind === "verdict" && !deckBootstrapFailure;
   // Normalize before emit/finding reconcile so remapped blocking findings (NOT-150) persist.
   // A truncated review routed directly to an operator preserves the reviewer's own result;
   // in particular, a bare escalate must not acquire normalizeReviewer's synthetic repair finding.
-  const verdictResult =
-    outcome.kind === "verdict"
+  const verdictResult = deckBootstrapFailure
+    ? null
+    : outcome.kind === "verdict"
       ? outcome.finalReviewReason
         ? outcome.result
         : normalizeReviewerResult(outcome.result)
@@ -2269,14 +2277,15 @@ function applyEffect(
     // just couldn't proceed. Tag the continuation so resolving "resume" can re-queue a
     // fresh REVIEWER at the still-valid pinned head instead of defaulting to a developer
     // round (which would be a wasted, unrelated re-implementation).
+    // NOT-1145: a repeated deck bootstrap failure escalated from a verdict
+    // is infrastructure too — resume re-queues a fresh reviewer, not a
+    // developer round for code nobody found defective.
+    const deckBootstrapFailure =
+      "reviewerDeckBootstrapFailure" in route && route.reviewerDeckBootstrapFailure === true;
     const resumeAsReviewer =
       actionType === "policy_escalation" &&
       reviewerOutcome !== undefined &&
-      (reviewerOutcome.kind !== "verdict" ||
-        // NOT-1145: a repeated deck bootstrap failure escalated from a verdict
-        // is infrastructure too — resume re-queues a fresh reviewer, not a
-        // developer round for code nobody found defective.
-        ("reviewerDeckBootstrapFailure" in route && route.reviewerDeckBootstrapFailure === true));
+      (reviewerOutcome.kind !== "verdict" || deckBootstrapFailure);
     // NOT-221: a rejected push carries its divergence facts on the effect — stored as
     // action evidence so push_with_lease can later push the exact recorded SHAs.
     const pushDivergence =
@@ -2307,8 +2316,12 @@ function applyEffect(
       actionType,
       reason: effect.reason,
       question: questionFor(actionType, effect.reason, resumeAsReviewer, false, pushDivergence),
+      // NOT-1145 repair: a bootstrap failure is not a submitted review, so
+      // its verdict envelope is not stored as review evidence either; the
+      // action reason carries the infrastructure failure (as for a
+      // verdict-less session failure).
       evidence:
-        reviewerOutcome?.kind === "verdict"
+        reviewerOutcome?.kind === "verdict" && !deckBootstrapFailure
           ? { review: reviewerOutcome.result, ...(nonConvergence ? { nonConvergence } : {}) }
           : pushDivergence
             ? { [PUSH_DIVERGENCE_EVIDENCE_KEY]: pushDivergence }
