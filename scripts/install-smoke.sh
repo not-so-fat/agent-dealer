@@ -16,6 +16,10 @@ PACK_DIR="$(mktemp -d)"
 INSTALL_DIR="$(mktemp -d)"
 HOME_DIR="$INSTALL_DIR/home"
 export HOME="$HOME_DIR"
+# A PORT exported by the caller (e.g. an Agent Deck run exports PORT=1111) would stay exported
+# after the assignment below and override the .env port in every agent-dealer child, so the
+# legacy PORT=2221 -> 2222 doctor check fails. Unset first so PORT is a plain shell variable.
+unset PORT
 PORT=49221
 
 cleanup() {
