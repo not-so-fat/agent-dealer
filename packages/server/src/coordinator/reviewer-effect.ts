@@ -32,6 +32,7 @@ import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operato
 import { buildReviewerPrompt, formatDiffForPrompt, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
+  evidenceAssessmentRecordsVisualNotRun,
   persistVisualReviewHold,
   persistVisualReviewJudged,
   republishAuthoritativeVisualReviewRecord,
@@ -375,7 +376,7 @@ export async function runReviewerEffect(
       ...(developerVisualScreenshots?.files ?? []),
     ]);
     const pairComplete = pair.hasDesktop && pair.has375;
-    const explicitlyNotRun = /visual qa:\s*not run/i.test(published.evidenceAssessment);
+    const explicitlyNotRun = evidenceAssessmentRecordsVisualNotRun(published.evidenceAssessment);
     const base = {
       issueId: issue.id,
       workerSessionId: sessionId,
