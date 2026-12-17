@@ -7,7 +7,7 @@
 // commands.ts. Every `issueStatus` returned here is a legal ISSUE_STATUS_TRANSITIONS
 // target from the phase it is reached in — asserted in tests.
 import type { IssueOwner, IssueStatus, WorkflowEventType } from "@agent-dealer/shared";
-import type { DeveloperRouteResult, ReviewerRouteResult } from "./routing.js";
+import { isReviewerDeckBootstrapFailureRoute, type DeveloperRouteResult, type ReviewerRouteResult } from "./routing.js";
 import type { WorkItemKind } from "../repository/work-items.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { RuntimeAuthParkEvidence } from "./runtime-auth-park.js";
@@ -33,6 +33,8 @@ export type NextEffect =
       branch?: string;
       /** NOT-368: this enqueue spent the one transient high-confidence auth retry. */
       authTransientRetry?: true;
+      /** NOT-1145: this enqueue spent the one same-round reviewer deck-bootstrap retry. */
+      reviewerDeckBootstrapRetry?: true;
       /** NOT-961: this developer item is the issue's one automatic operator round. */
       operatorRound?: true;
     }
@@ -167,7 +169,12 @@ export function projectReviewerRoute(
   round: number,
   hasVerdict: boolean
 ): ReviewerProjection {
-  const verdictEvents: WorkflowEventType[] = hasVerdict ? ["review.submitted"] : [];
+  // NOT-1145 repair: a deck bootstrap failure arrives in a verdict envelope
+  // but no review happened, so it projects as a worker failure — never
+  // worker.completed / review.submitted — even if the caller passed
+  // hasVerdict=true for the envelope.
+  const effectiveHasVerdict = hasVerdict && !isReviewerDeckBootstrapFailureRoute(route);
+  const verdictEvents: WorkflowEventType[] = effectiveHasVerdict ? ["review.submitted"] : [];
   switch (route.next) {
     case "final_review":
       return {
@@ -183,7 +190,7 @@ export function projectReviewerRoute(
           reason: route.reason ?? "Reviewer approved the PR",
         },
         advance: "none",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "auto_merge":
       // Park in final_review under system ownership with no human_action — finalizeAutoMerge
@@ -197,7 +204,7 @@ export function projectReviewerRoute(
         },
         effect: { kind: "auto_merge" },
         advance: "none",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "retry_developer_with_findings":
       return {
@@ -209,7 +216,7 @@ export function projectReviewerRoute(
         },
         effect: { kind: "enqueue", workItem: "developer" },
         advance: "review",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "operator_round":
       // NOT-961: the one automatic operator round. Same branch, same round number — it
@@ -224,7 +231,7 @@ export function projectReviewerRoute(
         },
         effect: { kind: "enqueue", workItem: "developer", operatorRound: true },
         advance: "none",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "retry_reviewer_at_new_head":
       // Spends an infra attempt (not a review round): an unbounded chain of these — the
@@ -238,7 +245,7 @@ export function projectReviewerRoute(
         },
         effect: { kind: "enqueue", workItem: "reviewer", atHeadSha: route.headSha },
         advance: "infra",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "retry_reviewer":
       // Bounded infra retry — a fresh reviewer session at the SAME already-verified head
@@ -258,9 +265,12 @@ export function projectReviewerRoute(
           retryReason: route.reason,
           // NOT-368: mark the work item so a second high-confidence auth failure parks.
           ...(route.authTransientRetry ? { authTransientRetry: true as const } : {}),
+          // NOT-1145: mark the work item so a second consecutive deck bootstrap
+          // failure in this round escalates as infrastructure instead of retrying.
+          ...(route.reviewerDeckBootstrapRetry ? { reviewerDeckBootstrapRetry: true as const } : {}),
         },
         advance: "infra",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "human_action":
       return {
@@ -268,7 +278,7 @@ export function projectReviewerRoute(
           issueStatus: "needs_human",
           currentOwner: "human",
           currentIntent: route.reason,
-          events: [hasVerdict ? "worker.completed" : "worker.failed", ...verdictEvents],
+          events: [effectiveHasVerdict ? "worker.completed" : "worker.failed", ...verdictEvents],
         },
         effect: {
           kind: "human_action",
@@ -279,7 +289,7 @@ export function projectReviewerRoute(
             : {}),
         },
         advance: "none",
-        hasVerdict,
+        hasVerdict: effectiveHasVerdict,
       };
     case "defer_work":
       throw new Error("defer_work is applied by the deferral path in commands.ts, not projection");

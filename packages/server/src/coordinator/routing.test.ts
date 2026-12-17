@@ -13,6 +13,7 @@ import {
   type Runtime,
 } from "@agent-dealer/shared";
 import {
+  isReviewerDeckBootstrapFailureRoute,
   routeDeveloperOutcome,
   routeReviewerOutcome,
   type DeveloperOutcome,
@@ -20,6 +21,7 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
+import { projectReviewerRoute } from "./projection.js";
 
 const FIXTURE_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -973,4 +975,231 @@ test("NOT-961: scope, approval and infra routes are unchanged when the operator 
     ).next,
     "final_review"
   );
+});
+
+// NOT-1145 case 4 (bootstrap failure → one retry → infrastructure escalation):
+// two consecutive reviewer-reported deck bootstrap failures, the second phrased
+// as an escalated product question. The first retries the SAME review round
+// once at the pinned head; the repeat escalates as infrastructure with the
+// failure reason. Neither opens product_scope_decision, and no second retry
+// is offered even with infra budget and review rounds remaining.
+test("reviewer deck bootstrap failure retries the same round once, then escalates as infrastructure with no product action", () => {
+  const firstFailure: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "escalated",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed: Agent Deck bootstrap stalled before the review",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+      productScopeQuestion: "get_bound_deck never returned — should I review without the Agent Deck?",
+    },
+  };
+  const first = routeReviewerOutcome(firstFailure, REVIEW_ROUNDS_LEFT, PINNED_HEAD);
+  assert.deepStrictEqual(first, {
+    next: "retry_reviewer",
+    headSha: PINNED_HEAD,
+    reason:
+      "Agent Deck bootstrap failed: get_bound_deck never returned — should I review without the Agent Deck?",
+    reviewerDeckBootstrapRetry: true,
+  });
+
+  // The retry attempt (its work item carries the spent marker, as commands.ts
+  // sets `reviewerDeckBootstrapRetrySpent` from the payload) fails the same way.
+  const secondFailure: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "escalated",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed",
+      evidenceAssessment: "Agent Deck bootstrap failure: get_playbook returned an error: deck unreachable",
+      findings: [],
+      risks: [],
+      productScopeQuestion: "get_bound_deck timed out again — should I proceed without the deck?",
+    },
+  };
+  const second = routeReviewerOutcome(
+    secondFailure,
+    { ...REVIEW_ROUNDS_LEFT, reviewerDeckBootstrapRetrySpent: true },
+    PINNED_HEAD
+  );
+  assert.equal(second.next, "human_action");
+  assert.notEqual(second.next, "retry_reviewer", "no further retry after the one same-round retry");
+  assert.equal((second as { actionType: string }).actionType, "policy_escalation");
+  assert.notEqual(
+    (second as { actionType: string }).actionType,
+    "product_scope_decision",
+    "a bootstrap failure phrased as a question is infrastructure, never product scope"
+  );
+  assert.equal((second as { reviewerDeckBootstrapFailure?: true }).reviewerDeckBootstrapFailure, true);
+  const reason = (second as { reason: string }).reason;
+  assert.match(reason, /Agent Deck bootstrap failed after one retry/);
+  assert.match(reason, /get_bound_deck timed out again/);
+
+  // Neither failed attempt is a completed review: both project as
+  // worker.failed with no review.submitted (even though they arrive in a
+  // verdict envelope), and commands.ts keys finding reconcile off the same
+  // predicate, so a findings-free bootstrap report resolves nothing.
+  assert.equal(isReviewerDeckBootstrapFailureRoute(first), true);
+  assert.equal(isReviewerDeckBootstrapFailureRoute(second), true);
+  const firstProjected = projectReviewerRoute(first, 1, true);
+  assert.deepStrictEqual(firstProjected.projection.events, ["worker.failed"]);
+  assert.equal(firstProjected.hasVerdict, false, "a failed bootstrap is not a completed review");
+  assert.deepStrictEqual(
+    firstProjected.effect.kind === "enqueue" && [firstProjected.effect.workItem, firstProjected.effect.reviewerDeckBootstrapRetry],
+    ["reviewer", true],
+    "the one same-round retry enqueue carries the spent marker"
+  );
+  const secondProjected = projectReviewerRoute(second, 1, true);
+  assert.deepStrictEqual(secondProjected.projection.events, ["worker.failed"], "no worker.completed / review.submitted");
+  assert.equal(secondProjected.hasVerdict, false);
+  assert.equal(secondProjected.effect.kind === "human_action" && secondProjected.effect.actionType, "policy_escalation");
+
+  // Preserved behaviour inside the same case: a genuine product question still
+  // opens product_scope_decision, and a successful retry review (approved)
+  // uses the normal review result.
+  const genuine = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "escalated",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "unclear",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+        productScopeQuestion: "Should deleted users retain their sessions?",
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.equal((genuine as { actionType: string }).actionType, "product_scope_decision");
+
+  // Repair round 2: a *completed* review whose findings discuss deck-tool
+  // error handling is not a bootstrap failure — the genuine product question
+  // and the developer findings keep their normal routes. Only an explicit
+  // not-reviewed bootstrap signal (above) retries/escalates as infrastructure.
+  const deckFinding = {
+    fingerprint: "deck-errors",
+    severity: "blocking" as const,
+    title: "get_playbook errors are swallowed",
+    rationale: "get_bound_deck failures in the diff are caught and ignored instead of surfacing",
+  };
+  const completedEscalated = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "escalated",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "reviewed; criteria assessed against the diff",
+        evidenceAssessment: "review evidence collected from the diff",
+        findings: [deckFinding],
+        risks: [],
+        productScopeQuestion: "Should get_playbook errors be swallowed or surfaced to users?",
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.equal(
+    (completedEscalated as { actionType: string }).actionType,
+    "product_scope_decision",
+    "completed escalated review keeps its genuine product question"
+  );
+
+  const completedChanges = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "changes_requested",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "reviewed",
+        evidenceAssessment: "review evidence collected from the diff",
+        findings: [deckFinding],
+        risks: ["get_playbook timeout handling is untested"],
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.deepStrictEqual(completedChanges, { next: "retry_developer_with_findings" });
+
+  // A completed changes_requested verdict whose assessment merely notes a
+  // coverage gap ("No review evidence covers … after get_bound_deck
+  // failure") is still a completed review: the ambiguous phrase must not
+  // retry it as infrastructure and drop its blocking findings.
+  const coverageGap = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "changes_requested",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment:
+          "No review evidence covers retry behavior after get_bound_deck failure",
+        evidenceAssessment: "review evidence collected from the diff and tests",
+        findings: [deckFinding],
+        risks: [],
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.deepStrictEqual(
+    coverageGap,
+    { next: "retry_developer_with_findings" },
+    "findings-bearing verdict keeps its findings route despite deck-failure wording"
+  );
+
+  // The same ambiguous phrase on a findings-free escalated verdict with a
+  // genuine product question still preserves the product question: "no
+  // review evidence" about one gap is not a global not-reviewed signal.
+  const coverageGapEscalated = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "escalated",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment:
+          "No review evidence covers retry behavior after get_bound_deck failure",
+        evidenceAssessment: "review evidence collected from the diff",
+        findings: [],
+        risks: [],
+        productScopeQuestion: "Should a stale deck session keep read-only access?",
+      },
+    },
+    REVIEW_ROUNDS_LEFT,
+    PINNED_HEAD
+  );
+  assert.equal(
+    (coverageGapEscalated as { actionType: string }).actionType,
+    "product_scope_decision",
+    "ambiguous coverage-gap wording preserves the genuine product question"
+  );
+
+  const succeeded = routeReviewerOutcome(
+    {
+      kind: "verdict",
+      result: {
+        verdict: "approved",
+        baseSha: "b",
+        headSha: "h",
+        acceptanceCriteriaAssessment: "met",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+      },
+    },
+    { ...REVIEW_ROUNDS_LEFT, reviewerDeckBootstrapRetrySpent: true },
+    PINNED_HEAD
+  );
+  assert.deepStrictEqual(succeeded, { next: "final_review" });
 });

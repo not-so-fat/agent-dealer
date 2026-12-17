@@ -403,7 +403,9 @@ function agentDeckSection(
  * and judges the diff and test evidence directly; configured failures,
  * incomplete briefs, and required playbooks keep the hard gate. Developers
  * keep the unconditional `agentDeckSection` above — this exception is scoped
- * to review only.
+ * to review only. NOT-1145: a reviewer launched with a fixed deck+worktree
+ * additionally skips the redundant `bind_workspace` (the launch headers
+ * already fixed both) and verifies the session via `get_bound_deck` first.
  */
 function agentDeckReviewerSection(
   worktreePath: string | undefined,
@@ -411,8 +413,6 @@ function agentDeckReviewerSection(
 ): string[] {
   const exception =
     `If Agent Deck MCP tools are absent in this read-only review and the supplied task and acceptance criteria are complete, skip Deck bootstrap and review the diff and test evidence directly. This exception takes precedence over the bind-first requirement in this section.`;
-  const gateStillApplies =
-    `If the tools are present but bind_workspace, get_bound_deck, or any configured get_playbook call fails, or if the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop and report instead of improvising.`;
   if (!deckId || !worktreePath) {
     // Deckless reviews name no bind tool (the prompt omits the bind
     // instruction entirely) — the gate retained here is the incomplete-brief
@@ -423,7 +423,25 @@ function agentDeckReviewerSection(
       `If the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop and report the missing context instead of improvising.`,
     ];
   }
-  return [...agentDeckSection(worktreePath, deckId), exception, gateStillApplies];
+  // NOT-1145: a reviewer launched with a fixed deck and worktree is already
+  // equipped via the launch headers (`agent-deck-bind.ts` verifies the same
+  // pairing coordinator-side before spawn). The old prompt then demanded a
+  // redundant `bind_workspace` — a second RPC that twice never returned and
+  // stalled the review round. The reviewer now verifies the fixed session
+  // with the approved `get_bound_deck` read instead: first call, ID checked
+  // against the assigned deck, then every required playbook, all before any
+  // review work. Developers keep the unconditional bind-first section.
+  const gateStillApplies =
+    `If the tools are present but get_bound_deck or any required get_playbook call fails, or the returned ID is wrong or missing, or if the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop before reviewing and report the bootstrap failure instead of improvising.`;
+  return [
+    `This read-only review session was already launched with a fixed deck and worktree — deckId "${deckId}", workspace "${worktreePath}" — via the launch headers that fix both. Skip bind_workspace: do not call bind_workspace for this review, and do not bind a different deck or workspace.`,
+    `When Agent Deck MCP tools are present, call the approved get_bound_deck first, before reviewing. Verify the ID it returns equals the assigned deck ID "${deckId}" exactly.`,
+    `Only after that match, fetch every required playbook via get_playbook before review — every required playbook, not only the first one.`,
+    `Then list_service_tools / call_service_tool as needed. Ticket detail (Linear, etc.) is only available through Agent Deck service tools — do not web-fetch Linear URLs. If Task/Acceptance criteria only reference a ticket id, fetch that ticket via Agent Deck before reviewing; otherwise treat the Task/Acceptance criteria above as authoritative and use Linear only to enrich.`,
+    `Stop before reviewing on a wrong or missing ID or on any failed required read, including a failed get_bound_deck lookup or a failed get_playbook read. Do not review, approve, or raise a product-scope question for a bootstrap failure — report the bootstrap failure instead, naming the failed call and why it failed, so the coordinator retries the same review round once as infrastructure. State it explicitly in your verdict assessments, e.g. "not reviewed: bootstrap failure — <failed call> failed because <reason>", with no findings, so the coordinator can tell a failed bootstrap from a completed review.`,
+    exception,
+    gateStillApplies,
+  ];
 }
 
 export function buildDeveloperPrompt(input: DeveloperPromptInput): string {

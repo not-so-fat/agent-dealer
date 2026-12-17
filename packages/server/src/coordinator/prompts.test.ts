@@ -284,15 +284,55 @@ test("reviewer prompt omits optional sections when absent", () => {
   assert.doesNotMatch(prompt, /bind_workspace/);
 });
 
-test("reviewer prompt deck section requires bind_workspace first, matching the developer prompt", () => {
+// NOT-1145 case 1 (matching deck): a reviewer launched with a fixed deck and
+// worktree skips the redundant bind, verifies the bound deck first, then
+// fetches every required playbook — in that order, before any review work.
+test("reviewer deck matching fixed deck: get_bound_deck first, bind skipped, every playbook fetched before review", () => {
   const prompt = buildReviewerPrompt({ ...reviewerBase, worktreePath: "/wt", deckId: "deck-1" });
-  assert.match(prompt, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
-  assert.match(prompt, /First equip this agent/);
-  assert.match(prompt, /bootstrap is a hard gate/i);
-  assert.match(prompt, /do not improvise without the deck/i);
+  assert.match(prompt, /fixed deck and worktree — deckId "deck-1", workspace "\/wt"/);
+  assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
+  assert.doesNotMatch(prompt, /bind_workspace\(\{/);
+  assert.doesNotMatch(prompt, /First equip this agent/);
   assert.match(prompt, /call_service_tool/);
   assert.match(prompt, /do not web-fetch Linear/);
-  assert.doesNotMatch(prompt, /get_playbook\(/);
+  const boundDeckAt = prompt.indexOf("call the approved get_bound_deck first");
+  const verifyAt = prompt.indexOf("Verify the ID it returns equals the assigned deck ID");
+  const playbookAt = prompt.indexOf("fetch every required playbook via get_playbook before review");
+  const contractAt = prompt.indexOf("## Required final JSON block");
+  assert.ok(boundDeckAt >= 0 && verifyAt > boundDeckAt, "get_bound_deck first, then ID verification");
+  assert.ok(playbookAt > verifyAt, "every required playbook fetched only after the ID match");
+  assert.ok(contractAt > playbookAt, "all deck verification precedes the review verdict contract");
+  assert.match(prompt, /every required playbook, not only the first one/);
+  assert.match(prompt, /equals the assigned deck ID "deck-1" exactly/);
+});
+
+// NOT-1145 case 2 (wrong deck): a wrong or missing returned ID closes the
+// review gate — stop, report the bootstrap failure, never review.
+test("reviewer deck wrong or missing ID: review gate stays closed and the bootstrap failure is reported", () => {
+  const prompt = buildReviewerPrompt({ ...reviewerBase, worktreePath: "/wt", deckId: "deck-1" });
+  assert.match(prompt, /Verify the ID it returns equals the assigned deck ID "deck-1" exactly/);
+  assert.match(prompt, /Stop before reviewing on a wrong or missing ID/);
+  assert.match(prompt, /the returned ID is wrong or missing/);
+  assert.match(prompt, /Do not review, approve, or raise a product-scope question for a bootstrap failure/);
+  assert.match(prompt, /report the bootstrap failure instead, naming the failed call and why it failed/);
+});
+
+// NOT-1145 case 3 (failed playbook read): any failed required read — deck
+// lookup included — stops the reviewer before the review, gate closed.
+test("reviewer deck failed playbook read: review gate stays closed on any failed required read", () => {
+  const prompt = buildReviewerPrompt({ ...reviewerBase, worktreePath: "/wt", deckId: "deck-1" });
+  assert.match(prompt, /fetch every required playbook via get_playbook before review/);
+  assert.match(
+    prompt,
+    /Stop before reviewing on a wrong or missing ID or on any failed required read, including a failed get_bound_deck lookup or a failed get_playbook read/
+  );
+  assert.match(prompt, /any required get_playbook call fails/);
+  assert.match(prompt, /stop before reviewing and report the bootstrap failure instead of improvising/);
+  assert.ok(
+    prompt.indexOf("fetch every required playbook via get_playbook before review") <
+      prompt.indexOf("Stop before reviewing on a wrong or missing ID"),
+    "the stop gate follows the required-read instruction it guards"
+  );
 });
 
 // NOT-278: a Muse Code developer gets the standard Agent Deck bootstrap gate plus the
@@ -971,12 +1011,17 @@ test("NOT-964: reviewer prompt lets a self-contained review skip Deck bootstrap 
     const prompt = buildReviewerPrompt({ ...reviewerBase, round, worktreePath: "/wt", deckId: "deck-1" });
     assert.ok(prompt.includes(exception), `round ${round} must carry the Deck-absent exception verbatim`);
     assert.match(prompt, /This exception takes precedence over the bind-first requirement in this section\./);
-    // The bind gate stays for the configured case — the exception qualifies it, not removes it.
-    assert.match(prompt, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
-    assert.match(prompt, /bootstrap is a hard gate/i);
+    // NOT-1145: the configured case no longer binds — the fixed deck+worktree
+    // is verified via get_bound_deck instead, and the exception still
+    // qualifies that verification gate rather than removing it.
+    assert.doesNotMatch(prompt, /bind_workspace\(\{/);
+    assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
+    assert.match(prompt, /call the approved get_bound_deck first/);
+    assert.match(prompt, /Verify the ID it returns equals the assigned deck ID "deck-1" exactly/);
     // Configured failures, incomplete briefs, and required playbooks retain the gate.
     assert.match(prompt, /bootstrap gate still applies/);
-    assert.match(prompt, /If the tools are present but bind_workspace, get_bound_deck, or any configured get_playbook call fails/);
+    assert.match(prompt, /stop before reviewing and report the bootstrap failure instead of improvising/);
+    assert.match(prompt, /If the tools are present but get_bound_deck or any required get_playbook call fails, or the returned ID is wrong or missing/);
     assert.match(prompt, /only reference a ticket id/);
     assert.match(prompt, /require Deck context or playbooks/);
   }
