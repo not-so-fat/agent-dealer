@@ -188,6 +188,7 @@ import {
   hasRenderedUiDeveloperSwitch,
   RENDERED_UI_CLAUDE_DEVELOPER_ID,
   RENDERED_UI_DEVELOPER_SWITCH_KEY,
+  textIsVisualEvidenceBlockerText,
 } from "./rendered-ui-routing.js";
 import { evidenceAssessmentRecordsVisualNotRun, readVisualEvidenceHold } from "./reviewer-visual-evidence.js";
 import { readLatestVisualQa } from "./visual-qa.js";
@@ -2054,6 +2055,9 @@ function switchDeveloperForEvidenceOnlyReview(opts: {
     result: verdictResult,
     coordinatorMissingOrInvalid: coordinator.missing,
     assessmentRecordsNotRun: evidenceAssessmentRecordsVisualNotRun(verdictResult.evidenceAssessment),
+    assessmentIsVisualEvidence: textIsVisualEvidenceBlockerText(
+      `${verdictResult.evidenceAssessment} ${verdictResult.acceptanceCriteriaAssessment}`
+    ),
   });
   if (!assessment.evidenceOnly) return issue;
 
@@ -2084,6 +2088,7 @@ function switchDeveloperForEvidenceOnlyReview(opts: {
       codeBlockingFingerprints: assessment.codeBlockingFingerprints,
       coordinatorMissingOrInvalid: assessment.coordinatorMissingOrInvalid,
       assessmentRecordsNotRun: assessment.assessmentRecordsNotRun,
+      assessmentIsVisualEvidence: assessment.assessmentIsVisualEvidence,
       reason:
         `Evidence-only review switch (round ${issue.currentRound}): the review requested changes ` +
         `with zero code blockers — only missing/invalid rendered visual evidence blocked it (${detail}); ` +
@@ -2249,7 +2254,10 @@ function applyReviewer(
         instance,
         item,
         route,
-        verdictResult,
+        // Assess the reviewer's own result, not the normalized one: a bare
+        // escalate acquires a synthetic coordinator finding during
+        // normalization that is not a reviewer code blocker.
+        verdictResult: outcome.kind === "verdict" ? outcome.result : verdictResult,
         stage: projection.issueStatus,
       })
     : issue;

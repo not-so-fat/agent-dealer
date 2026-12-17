@@ -140,6 +140,7 @@ test("needsRenderedUiEvidence: running-app screenshot/viewport/browser demands m
     { title: "Rendered UI overflows on mobile", acceptanceCriteria: "It works" },
     { description: "Users see a broken layout; attach desktop and mobile screenshots from the dev server" },
     { acceptanceCriteria: "The rendered page must show the banner at desktop width" },
+    { acceptanceCriteria: "Verify the page renders correctly on mobile browsers" },
   ];
   for (const issue of positives) {
     assert.equal(needsRenderedUiEvidence(issue), true, JSON.stringify(issue));
@@ -157,6 +158,7 @@ test("needsRenderedUiEvidence: non-UI and static/unit-only text do not match", (
     { acceptanceCriteria: "Screenshot the static file:// build for the record" },
     { acceptanceCriteria: "Visual QA: not_required" },
     { title: "Rename internal helper", acceptanceCriteria: "Existing suites pass" },
+    { acceptanceCriteria: "Snapshot tests cover the 375px layout" },
   ];
   for (const issue of negatives) {
     assert.equal(needsRenderedUiEvidence(issue), false, JSON.stringify(issue));
@@ -433,6 +435,29 @@ test("zero findings + coordinator unavailable receipt switches (evidence-only vi
 
   assert.equal(getIssue(issueId)!.developerAgentId, BUILTIN_AGENT_CLAUDE_ID);
   assert.equal(getIssue(issueId)!.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "claude_code");
+  assert.equal(switchEvents(issueId).length, 1);
+});
+
+test("a bare escalate over only missing visual evidence also switches (no synthetic code blocker)", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+
+  await complete(issueId, {
+    kind: "verdict",
+    result: ReviewerResult.parse({
+      verdict: "escalated",
+      baseSha: "base1",
+      headSha: "abc123",
+      acceptanceCriteriaAssessment: "criteria judged",
+      evidenceAssessment: "visual QA: not run (desktop screenshots missing)",
+      findings: [visualFinding],
+      risks: [],
+    }),
+  });
+
+  assert.equal(getIssue(issueId)!.developerAgentId, BUILTIN_AGENT_CLAUDE_ID);
   assert.equal(pendingDeveloperSnapshotRuntime(issueId), "claude_code");
   assert.equal(switchEvents(issueId).length, 1);
 });

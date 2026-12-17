@@ -77,10 +77,10 @@ const PX_DIM_RE = /\b\d{3,4}\s?px\b/;
 const WH_DIM_RE = /\b\d{3,4}\s*x\s*\d{3,4}\b/;
 const BROWSER_WORD_RE = /\b(browsers?|headless|chromium)\b/;
 const BROWSER_EVIDENCE_VERB_RE =
-  /\b(screenshot|capture|evidence|verify|verification|check|test|qa|render|open|run|running|server|localhost|chrome|reproduc\w*|crash)\b/;
+  /\b(screenshot|capture|evidence|verify|verification|check|test|qa|render\w*|open|run|running|server|localhost|chrome|reproduc\w*|crash)\b/;
 const RENDERED_OBJECT_RE =
   /\brendered\s+(ui|page|app|application|screen|view|interface|output|evidence|result|dashboard|chart|table|form|widget|dialog|modal|menu|layout)\b|\brendering\s+of\s+the\s+(ui|page|app|screen|dashboard)\b/;
-const UNIT_MARKER_RE = /\bunit\s+tests?\b|\bunit\s+only\b|\bonly\s+unit\b/;
+const UNIT_MARKER_RE = /\bunit\s+tests?\b|\bunit\s+only\b|\bonly\s+unit\b|\bsnapshots?\s+tests?\b/;
 const STATIC_MARKER_RE = /\bstatic\b|file:\/\//;
 
 function clauseNeedsRenderedUiEvidence(rawClause: string): boolean {
@@ -131,8 +131,12 @@ function clauseNeedsRenderedUiEvidence(rawClause: string): boolean {
  * against the real app) — not for non-UI work and not for static/unit-only
  * UI text whose evidence is unit tests or a static build.
  */
-export function needsRenderedUiEvidence(issue: RenderedUiIssueText): boolean {
-  const joined = [issue.title, issue.description, issue.acceptanceCriteria]
+export function needsRenderedUiEvidence(issue: RenderedUiIssueText | string): boolean {
+  const parts =
+    typeof issue === "string"
+      ? [issue]
+      : [issue?.title, issue?.description, issue?.acceptanceCriteria];
+  const joined = parts
     .filter((part): part is string => typeof part === "string" && part.length > 0)
     .join("\n");
   if (!joined.trim()) return false;
@@ -215,19 +219,16 @@ export function intakeDeveloperRouting(opts: {
 // Evidence-only review assessment
 // ---------------------------------------------------------------------------
 
-/**
- * True when one blocking finding is about missing/invalid rendered visual
- * evidence rather than code. Deliberately phrase-based on the existing
- * evidence vocabulary (the screenshot mention the reviewer prompts already
- * classify with `acceptanceCriteriaMentionScreenshots`, plus the
+/** Phrase-level visual-evidence-absence check over arbitrary review text
+ * (a finding's title/rationale, or assessment prose). Deliberately based
+ * on the existing evidence vocabulary (the screenshot mention the
+ * reviewer prompts already classify with
+ * `acceptanceCriteriaMentionScreenshots`, plus the
  * visual-QA/visual-evidence phrasings the visual-evidence and visual-QA
- * modules themselves use) — a rendered *defect* finding ("button overlaps
- * at 375px") is a code blocker and returns false here.
- */
-export function findingIsVisualEvidenceBlocker(finding: ReviewerFinding): boolean {
-  const text = `${finding.fingerprint ?? ""} ${finding.title ?? ""} ${finding.rationale ?? ""}`
-    .toLowerCase()
-    .replace(/[-_]/g, " ");
+ * modules themselves use) — a rendered *defect* phrase ("button overlaps
+ * at 375px") is a code concern, not missing evidence, and returns false. */
+export function textIsVisualEvidenceBlockerText(raw: string): boolean {
+  const text = (raw ?? "").toLowerCase().replace(/[-_]/g, " ");
   if (acceptanceCriteriaMentionScreenshots(text)) return true;
   const phrases = [
     "visual qa",
@@ -258,6 +259,14 @@ export function findingIsVisualEvidenceBlocker(finding: ReviewerFinding): boolea
   return false;
 }
 
+/** True when one blocking finding is about missing/invalid rendered visual
+ * evidence rather than code (see `textIsVisualEvidenceBlockerText`). */
+export function findingIsVisualEvidenceBlocker(finding: ReviewerFinding): boolean {
+  return textIsVisualEvidenceBlockerText(
+    `${finding.fingerprint ?? ""} ${finding.title ?? ""} ${finding.rationale ?? ""}`
+  );
+}
+
 export interface EvidenceOnlyReviewAssessment {
   /** True when zero code blockers exist and every blocker is missing/invalid
    * rendered visual evidence (or there are no findings and the coordinator /
@@ -268,6 +277,7 @@ export interface EvidenceOnlyReviewAssessment {
   codeBlockingFingerprints: string[];
   coordinatorMissingOrInvalid: boolean;
   assessmentRecordsNotRun: boolean;
+  assessmentIsVisualEvidence: boolean;
 }
 
 /**
@@ -282,13 +292,18 @@ export function assessEvidenceOnlyReview(opts: {
   result: ReviewerResult;
   coordinatorMissingOrInvalid: boolean;
   assessmentRecordsNotRun: boolean;
+  assessmentIsVisualEvidence?: boolean;
 }): EvidenceOnlyReviewAssessment {
   const blocking = opts.result.findings.filter((f) => f.severity === "blocking");
   const visual = blocking.filter((f) => findingIsVisualEvidenceBlocker(f));
   const code = blocking.filter((f) => !findingIsVisualEvidenceBlocker(f));
   const everyBlockerVisual = code.length === 0;
+  const assessmentIsVisualEvidence = opts.assessmentIsVisualEvidence === true;
   const hasVisualSignal =
-    visual.length > 0 || opts.coordinatorMissingOrInvalid || opts.assessmentRecordsNotRun;
+    visual.length > 0 ||
+    opts.coordinatorMissingOrInvalid ||
+    opts.assessmentRecordsNotRun ||
+    assessmentIsVisualEvidence;
   return {
     evidenceOnly: everyBlockerVisual && hasVisualSignal,
     blockingFingerprints: blocking.map((f) => f.fingerprint),
@@ -296,6 +311,7 @@ export function assessEvidenceOnlyReview(opts: {
     codeBlockingFingerprints: code.map((f) => f.fingerprint),
     coordinatorMissingOrInvalid: opts.coordinatorMissingOrInvalid,
     assessmentRecordsNotRun: opts.assessmentRecordsNotRun,
+    assessmentIsVisualEvidence,
   };
 }
 
