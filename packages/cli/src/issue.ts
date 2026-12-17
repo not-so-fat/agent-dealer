@@ -30,8 +30,8 @@ function createOutcomeHint(result: CreateIssueResult): string {
 }
 
 export type ParsedIssueArgs =
-  | { subcommand: "create"; title: string; repo: string; developerAgentId: string; reviewerAgentId: string; description?: string; acceptanceCriteria?: string; baseBranch?: string; enqueue: boolean; autoMerge: boolean }
-  | { subcommand: "import"; externalId: string; externalLabel?: string; title: string; repo: string; developerAgentId: string; reviewerAgentId: string }
+  | { subcommand: "create"; title: string; repo: string; developerAgentId: string; reviewerAgentId: string; description?: string; acceptanceCriteria?: string; baseBranch?: string; enqueue: boolean; autoMerge: boolean; keepDeveloper?: boolean }
+  | { subcommand: "import"; externalId: string; externalLabel?: string; title: string; repo: string; developerAgentId: string; reviewerAgentId: string; keepDeveloper?: boolean }
   | { subcommand: "list"; status?: string }
   | { subcommand: "show"; id: string; includeEvidence: boolean }
   | { subcommand: "start"; id: string }
@@ -57,14 +57,17 @@ export function parseIssueArgs(args: string[]): ParsedIssueArgs {
       if (!title || !repo || !developerAgentId || !reviewerAgentId) {
         throw new Error(`${subcommand} requires --title, --repo, --developer-agent, --reviewer-agent`);
       }
+      // Rendered-UI intake routing opt-out: --keep-developer keeps the requested
+      // developer for a running-app-evidence ticket instead of routing to Claude Dev.
+      const keepDeveloper = rest.includes("--keep-developer") ? { keepDeveloper: true } : {};
       if (subcommand === "import") {
         const externalId = flag(rest, "--external-id");
         if (!externalId) throw new Error("import requires --external-id");
-        return { subcommand: "import", externalId, externalLabel: flag(rest, "--external-label"), title, repo, developerAgentId, reviewerAgentId };
+        return { subcommand: "import", externalId, externalLabel: flag(rest, "--external-label"), title, repo, developerAgentId, reviewerAgentId, ...keepDeveloper };
       }
       // NOT-118: create enqueues for admission by default; --no-enqueue leaves a draft out.
       // NOT-489: auto-merge by default; --no-auto-merge opts into final human review.
-      return { subcommand: "create", title, repo, developerAgentId, reviewerAgentId, description: flag(rest, "--description"), acceptanceCriteria: flag(rest, "--acceptance-criteria"), baseBranch: flag(rest, "--base-branch"), enqueue: !rest.includes("--no-enqueue"), autoMerge: !rest.includes("--no-auto-merge") };
+      return { subcommand: "create", title, repo, developerAgentId, reviewerAgentId, description: flag(rest, "--description"), acceptanceCriteria: flag(rest, "--acceptance-criteria"), baseBranch: flag(rest, "--base-branch"), enqueue: !rest.includes("--no-enqueue"), autoMerge: !rest.includes("--no-auto-merge"), ...keepDeveloper };
     }
     case "list": {
       return { subcommand: "list", status: flag(rest, "--status") };
@@ -122,7 +125,7 @@ export async function runIssueCommand(args: string[]): Promise<number> {
   try {
     switch (parsed.subcommand) {
       case "create": {
-        const result = (await apiFetch("/api/issues", { method: "POST", body: { title: parsed.title, repo: parsed.repo, developerAgentId: parsed.developerAgentId, reviewerAgentId: parsed.reviewerAgentId, description: parsed.description, acceptanceCriteria: parsed.acceptanceCriteria, baseBranch: parsed.baseBranch, source: "agent", enqueue: parsed.enqueue, autoMerge: parsed.autoMerge } })) as CreateIssueResult;
+        const result = (await apiFetch("/api/issues", { method: "POST", body: { title: parsed.title, repo: parsed.repo, developerAgentId: parsed.developerAgentId, reviewerAgentId: parsed.reviewerAgentId, description: parsed.description, acceptanceCriteria: parsed.acceptanceCriteria, baseBranch: parsed.baseBranch, source: "agent", enqueue: parsed.enqueue, autoMerge: parsed.autoMerge, ...(parsed.keepDeveloper ? { keepDeveloper: true } : {}) } })) as CreateIssueResult;
         console.log(JSON.stringify(result, null, 2));
         // stdout stays pure JSON for agents that pipe it — the hint goes to stderr.
         console.error(createOutcomeHint(result));
@@ -131,7 +134,7 @@ export async function runIssueCommand(args: string[]): Promise<number> {
       case "import": {
         // A re-import of a ticket already in flight answers 409 (apiFetch throws) — the
         // operator sees the conflicting issue id instead of a 200 they cannot interpret.
-        const result = (await apiFetch("/api/issues", { method: "POST", body: { title: parsed.title, repo: parsed.repo, developerAgentId: parsed.developerAgentId, reviewerAgentId: parsed.reviewerAgentId, source: "linear", externalId: parsed.externalId, externalLabel: parsed.externalLabel } })) as CreateIssueResult;
+        const result = (await apiFetch("/api/issues", { method: "POST", body: { title: parsed.title, repo: parsed.repo, developerAgentId: parsed.developerAgentId, reviewerAgentId: parsed.reviewerAgentId, source: "linear", externalId: parsed.externalId, externalLabel: parsed.externalLabel, ...(parsed.keepDeveloper ? { keepDeveloper: true } : {}) } })) as CreateIssueResult;
         console.log(JSON.stringify(result, null, 2));
         console.error(createOutcomeHint(result));
         return 0;

@@ -74,6 +74,16 @@ export const VISUAL_SUMMARY_MAX_CHARS = 4000;
 /** Max staged file names listed per artifact in the reviewer prompt. */
 export const VISUAL_FILE_LISTING_MAX_PER_ARTIFACT = 20;
 
+/** The `visual QA: not run` evidence-assessment pattern, named once here so
+ * the reviewer effect and the rendered-UI evidence-only switch classify a
+ * reviewer's recorded not-run judgment identically. */
+export const VISUAL_QA_NOT_RUN_RE = /visual qa:\s*not run/i;
+
+/** True when an evidence assessment explicitly records `visual QA: not run`. */
+export function evidenceAssessmentRecordsVisualNotRun(text: string | null | undefined): boolean {
+  return VISUAL_QA_NOT_RUN_RE.test(text ?? "");
+}
+
 function normalizeChangedPath(file: string): string {
   let out = file.trim();
   while (out.startsWith("./")) out = out.slice(2);

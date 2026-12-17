@@ -38,6 +38,7 @@ import {
   grantReviewRetry,
   transitionIssue,
   updateIssue,
+  setIssueDeveloperAgentId,
   type TransitionIssuePatch,
 } from "../repository/issues.js";
 import {
@@ -181,6 +182,16 @@ import {
 } from "./operator-round.js";
 import { getWorkflow } from "./workflows/registry.js";
 import { DEV_REVIEWER_V1_VERSION } from "./workflows/dev-reviewer-v1.js";
+import {
+  assessEvidenceOnlyReview,
+  EVIDENCE_ONLY_REVIEW_SWITCH,
+  hasRenderedUiDeveloperSwitch,
+  RENDERED_UI_CLAUDE_DEVELOPER_ID,
+  RENDERED_UI_DEVELOPER_SWITCH_KEY,
+  textIsVisualEvidenceBlockerText,
+} from "./rendered-ui-routing.js";
+import { evidenceAssessmentRecordsVisualNotRun, readVisualEvidenceHold } from "./reviewer-visual-evidence.js";
+import { readLatestVisualQa } from "./visual-qa.js";
 
 /** Default start template — resolved through the workflow registry (NOT-70). */
 export const WORKFLOW_VERSION = getWorkflow(DEV_REVIEWER_V1_VERSION).version;
@@ -1970,6 +1981,128 @@ function applyOperatorHandoff(
   };
 }
 
+/**
+ * Rendered-UI evidence-only switch support: the coordinator's own
+ * missing/invalid rendered-evidence state for `headSha`, reusing the
+ * reviewer-visual-evidence hold (`readVisualEvidenceHold`) and the
+ * visual-QA receipt classification (`readLatestVisualQa`) — a merged/failed
+ * CI capture set, a rejected or unavailable developer receipt, or a
+ * verified receipt bound to a stale head all read as missing/invalid for
+ * this head. A `not_required` receipt claims no UI surface and is not a
+ * missing-evidence classification.
+ */
+function coordinatorVisualEvidenceMissingOrInvalid(
+  issueId: string,
+  headSha: string
+): { missing: boolean; reason: string | null } {
+  const hold = readVisualEvidenceHold(issueId, headSha);
+  if (hold) return { missing: true, reason: hold.reason };
+  const qa = readLatestVisualQa(issueId);
+  if (!qa) return { missing: false, reason: null };
+  if (qa.kind === "rejected") {
+    const bound = qa.content.expectedHeadSha.trim().toLowerCase() === headSha.trim().toLowerCase();
+    return bound ? { missing: true, reason: qa.content.reason } : { missing: false, reason: null };
+  }
+  const content = qa.content;
+  if (content.status === "unavailable") {
+    return { missing: true, reason: content.capability ?? "developer visual QA unavailable" };
+  }
+  if (content.status === "verified") {
+    const bound = content.headSha?.trim().toLowerCase() ?? null;
+    const pinned = headSha.trim().toLowerCase();
+    return bound !== null && bound === pinned
+      ? { missing: false, reason: null }
+      : {
+          missing: true,
+          reason: "developer visual QA receipt is bound to a different head than the reviewed head",
+        };
+  }
+  return { missing: false, reason: null };
+}
+
+/**
+ * Rendered-UI evidence-only review switch: when a Muse-developed issue's
+ * review routes to another developer attempt (repair round, or the one
+ * operator round at exhaustion) with zero code blockers and only
+ * missing/invalid rendered visual evidence blocking it, the next attempt
+ * runs on Claude Dev instead of retrying Muse — `developer_agent_id`
+ * updated once, same branch/PR, one `issue.reassigned` event naming the
+ * review round and reason. Any code blocker, a non-Muse developer, or a
+ * prior switch (either routing rule, durable in the event log) disables
+ * it. The reviewer is never changed — never to Codex Dev either; when the
+ * switch makes developer == reviewer the event notes it and the reviewer
+ * stays. Returns the issue the enqueue must snapshot profiles from.
+ */
+function switchDeveloperForEvidenceOnlyReview(opts: {
+  issue: Issue;
+  instance: WorkflowInstance;
+  item: WorkItem;
+  route: ReturnType<typeof routeReviewerOutcome>;
+  verdictResult: ReviewerResult;
+  stage: string;
+}): Issue {
+  const { issue, route, verdictResult } = opts;
+  if (route.next !== "retry_developer_with_findings" && route.next !== "operator_round") {
+    return issue;
+  }
+  if (!issue.developerAgentId || !issue.headSha) return issue;
+  const developer = getAgent(issue.developerAgentId);
+  if (!developer || developer.runtime !== "muse_code") return issue;
+  if (hasRenderedUiDeveloperSwitch(listWorkflowEventsForIssue(issue.id))) return issue;
+
+  const coordinator = coordinatorVisualEvidenceMissingOrInvalid(issue.id, issue.headSha);
+  const assessment = assessEvidenceOnlyReview({
+    result: verdictResult,
+    coordinatorMissingOrInvalid: coordinator.missing,
+    assessmentRecordsNotRun: evidenceAssessmentRecordsVisualNotRun(verdictResult.evidenceAssessment),
+    assessmentIsVisualEvidence: textIsVisualEvidenceBlockerText(
+      `${verdictResult.evidenceAssessment} ${verdictResult.acceptanceCriteriaAssessment}`
+    ),
+  });
+  if (!assessment.evidenceOnly) return issue;
+
+  const fromDeveloperAgentId = issue.developerAgentId;
+  const developerEqualsReviewer = issue.reviewerAgentId === RENDERED_UI_CLAUDE_DEVELOPER_ID;
+  setIssueDeveloperAgentId(issue.id, RENDERED_UI_CLAUDE_DEVELOPER_ID);
+  const detail =
+    coordinator.reason ??
+    (assessment.visualEvidenceFingerprints.length > 0
+      ? `visual-evidence blockers: ${assessment.visualEvidenceFingerprints.join(", ")}`
+      : "reviewer recorded visual QA not run");
+  appendWorkflowEvent({
+    issueId: issue.id,
+    workflowInstanceId: opts.instance.id,
+    workerSessionId: opts.item.workerSessionId,
+    type: "issue.reassigned",
+    actorType: "system",
+    stage: opts.stage,
+    round: issue.currentRound,
+    payload: {
+      [RENDERED_UI_DEVELOPER_SWITCH_KEY]: EVIDENCE_ONLY_REVIEW_SWITCH,
+      fromDeveloperAgentId,
+      toDeveloperAgentId: RENDERED_UI_CLAUDE_DEVELOPER_ID,
+      reviewerAgentId: issue.reviewerAgentId,
+      reviewRound: issue.currentRound,
+      headSha: issue.headSha,
+      visualEvidenceFingerprints: assessment.visualEvidenceFingerprints,
+      codeBlockingFingerprints: assessment.codeBlockingFingerprints,
+      coordinatorMissingOrInvalid: assessment.coordinatorMissingOrInvalid,
+      assessmentRecordsNotRun: assessment.assessmentRecordsNotRun,
+      assessmentIsVisualEvidence: assessment.assessmentIsVisualEvidence,
+      reason:
+        `Evidence-only review switch (round ${issue.currentRound}): the review requested changes ` +
+        `with zero code blockers — only missing/invalid rendered visual evidence blocked it (${detail}); ` +
+        `the next developer attempt is routed from Muse Dev to Claude Dev on the same branch/PR. ` +
+        `Reviewer unchanged.` +
+        (developerEqualsReviewer
+          ? ` Developer and reviewer are now both Claude Dev; the reviewer was kept unchanged and Codex Dev was not substituted.`
+          : ""),
+      ...(developerEqualsReviewer ? { developerEqualsReviewer: true } : {}),
+    },
+  });
+  return { ...issue, developerAgentId: RENDERED_UI_CLAUDE_DEVELOPER_ID };
+}
+
 function applyReviewer(
   issue: Issue,
   instance: WorkflowInstance,
@@ -2113,8 +2246,23 @@ function applyReviewer(
   if (advance === "review") incrementIssueRound(issue.id);
   else if (advance === "infra") incrementIssueInfraAttempts(issue.id);
   const issueNow = getIssue(issue.id)!;
+  // Rendered-UI evidence-only switch: resolved before the effect enqueues
+  // the next developer attempt so its profile snapshot carries Claude Dev.
+  const effectiveIssue = verdictResult
+    ? switchDeveloperForEvidenceOnlyReview({
+        issue,
+        instance,
+        item,
+        route,
+        // Assess the reviewer's own result, not the normalized one: a bare
+        // escalate acquires a synthetic coordinator finding during
+        // normalization that is not a reviewer code blocker.
+        verdictResult: outcome.kind === "verdict" ? outcome.result : verdictResult,
+        stage: projection.issueStatus,
+      })
+    : issue;
 
-  return applyEffect(issue, instance, effect, route, issueNow, ev, item.id, outcome, nonConvergence);
+  return applyEffect(effectiveIssue, instance, effect, route, issueNow, ev, item.id, outcome, nonConvergence);
 }
 
 /** Rounds at or before the latest non-convergence escalation are spent — a human already saw them. */

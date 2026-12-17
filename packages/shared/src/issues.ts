@@ -95,6 +95,13 @@ export const CreateIssueInput = z.object({
   baseBranch: z.string().min(1).default("main"),
   developerAgentId: z.string().uuid(),
   reviewerAgentId: z.string().uuid(),
+  /**
+   * Rendered-UI intake routing opt-out: when true, Dealer keeps the requested
+   * developer even for an issue that needs rendered evidence from a running
+   * app (the server otherwise routes Muse Dev assignments for such issues
+   * to Claude Dev at create/import). A create directive, never a stored field.
+   */
+  keepDeveloper: z.boolean().optional(),
   maxReviewRounds: z.number().int().min(1).default(3),
   maxInfraAttempts: z.number().int().min(0).default(3),
   /**

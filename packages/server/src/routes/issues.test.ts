@@ -98,6 +98,42 @@ test("POST /api/issues creates an issue, GET lists it", async () => {
   await app.close();
 });
 
+test("POST /api/issues routes rendered-evidence Muse assignments to Claude Dev with an event; keepDeveloper opts out", async () => {
+  const muse = createAgent({
+    name: `muse-routed-${Math.random()}`,
+    runtime: "muse_code",
+    deckId: "00000000-0000-4000-a000-000000000099",
+  });
+  const app = await buildApp();
+  const payload = {
+    title: "Dashboard screenshots",
+    repo: "acme/app",
+    baseBranch: "main",
+    developerAgentId: muse.id,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    acceptanceCriteria: "Screenshots of the running app at 375px and desktop viewports are attached",
+  };
+  const createRes = await app.inject({ method: "POST", url: "/api/issues", payload });
+  assert.equal(createRes.statusCode, 200);
+  const created = createRes.json() as { id: string; developerAgentId: string; reviewerAgentId: string };
+  assert.equal(created.developerAgentId, BUILTIN_AGENT_CLAUDE_ID, "stored with Claude Dev");
+  assert.equal(created.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID, "reviewer unchanged");
+  assert.notEqual(created.reviewerAgentId, BUILTIN_AGENT_CODEX_ID);
+
+  // The reason rides the timeline `issue show` renders (GET /api/issues/:id).
+  const showRes = await app.inject({ method: "GET", url: `/api/issues/${created.id}` });
+  assert.equal(showRes.statusCode, 200);
+  const timeline = (showRes.json() as { timeline: Array<{ type: string; payloadJson: string | null }> }).timeline;
+  const reassigned = timeline.filter((e) => e.type === "issue.reassigned");
+  assert.equal(reassigned.length, 1);
+  assert.match(reassigned[0]!.payloadJson ?? "", /running app/);
+
+  const keptRes = await app.inject({ method: "POST", url: "/api/issues", payload: { ...payload, keepDeveloper: true } });
+  assert.equal(keptRes.statusCode, 200);
+  assert.equal((keptRes.json() as { developerAgentId: string }).developerAgentId, muse.id, "opt-out keeps Muse");
+  await app.close();
+});
+
 test("POST /api/issues rejects a local filesystem path as repo (NOT-149)", async () => {
   const app = await buildApp();
   const res = await app.inject({

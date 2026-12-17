@@ -14,6 +14,14 @@ import {
 } from "@agent-dealer/shared";
 import { v4 as uuid } from "uuid";
 import { getDb } from "../db/index.js";
+import { getAgent } from "./agents.js";
+import { appendWorkflowEvent } from "./workflow-events.js";
+import {
+  intakeDeveloperRouting,
+  INTAKE_RENDERED_UI_SWITCH,
+  RENDERED_UI_CLAUDE_DEVELOPER_ID,
+  RENDERED_UI_DEVELOPER_SWITCH_KEY,
+} from "../coordinator/rendered-ui-routing.js";
 
 /** Wire body or internal create — `repo` may be a GitHub ref or an existing legacy local path. */
 type CreateIssueRaw = Omit<import("@agent-dealer/shared").CreateIssueInput, "repo"> & { repo: string };
@@ -121,6 +129,26 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
   // A missing explicit acceptanceCriteria is filled from the description; an
   // explicit value always wins and the description is stored untouched.
   const resolved = resolveIssueContractFields(input.description, input.acceptanceCriteria);
+  // Rendered-UI intake routing: a Muse Dev assignment for a ticket whose
+  // evidence must come from a running app is stored as Claude Dev instead
+  // (Muse sessions cannot render it in-session), unless the creator opted
+  // out with `keepDeveloper`. The reviewer assignment is never touched.
+  // Resolved here so every create/import surface (web, API, CLI-via-API,
+  // Linear import, operator follow-ups) shares the one decision; the
+  // `issue.reassigned` audit event below commits with the row.
+  const intakeRouting = intakeDeveloperRouting({
+    issue: {
+      title: input.title,
+      description: input.description ?? null,
+      acceptanceCriteria: resolved.acceptanceCriteria,
+    },
+    developerRuntime: getAgent(input.developerAgentId)?.runtime ?? null,
+    reviewerAgentId: input.reviewerAgentId,
+    keepDeveloper: input.keepDeveloper === true,
+  });
+  const effectiveDeveloperAgentId = intakeRouting.switchToClaude
+    ? RENDERED_UI_CLAUDE_DEVELOPER_ID
+    : input.developerAgentId;
   const db = getDb();
   const now = new Date().toISOString();
   const id = opts?.id ?? uuid();
@@ -138,7 +166,7 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
     status: "ready",
     current_owner: "system",
     current_intent: null,
-    developer_agent_id: input.developerAgentId,
+    developer_agent_id: effectiveDeveloperAgentId,
     reviewer_agent_id: input.reviewerAgentId,
     max_review_rounds: input.maxReviewRounds,
     current_round: 1,
@@ -172,6 +200,24 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
       @branch, @base_sha, @head_sha, @pr_number, @pr_url, @auto_merge, @created_at, @updated_at
     )
   `).run(row);
+  if (intakeRouting.switchToClaude) {
+    appendWorkflowEvent({
+      issueId: id,
+      type: "issue.reassigned",
+      actorType: "system",
+      stage: "ready",
+      round: 1,
+      payload: {
+        [RENDERED_UI_DEVELOPER_SWITCH_KEY]: INTAKE_RENDERED_UI_SWITCH,
+        fromDeveloperAgentId: input.developerAgentId,
+        toDeveloperAgentId: effectiveDeveloperAgentId,
+        reviewerAgentId: input.reviewerAgentId,
+        reason: intakeRouting.reason,
+        needsRenderedUiEvidence: true,
+        ...(intakeRouting.developerEqualsReviewer ? { developerEqualsReviewer: true } : {}),
+      },
+    });
+  }
   return rowToIssue(row);
 }
 
@@ -423,6 +469,24 @@ export function recordIssuePublication(id: string, pub: { branch: string; prNumb
     .run({ id, branch: pub.branch, pr_number: pub.prNumber, pr_url: pub.prUrl ?? null, updated_at: new Date().toISOString() });
   const updated = getIssue(id);
   if (!updated) throw new Error(`Issue not found: ${id}`);
+  return updated;
+}
+
+/**
+ * Rendered-UI evidence-only switch: reassign ONLY the developer profile on
+ * an in-flight issue (same branch/PR/head, reviewer untouched). Bare update
+ * like `recordIssueBaseSha` — `updateIssue` would recompile the contract and
+ * rewrite editable fields a running workflow owns. Caller emits the audit
+ * event in the same transaction.
+ */
+export function setIssueDeveloperAgentId(id: string, developerAgentId: string): Issue {
+  const current = getIssue(id);
+  if (!current) throw new Error(`Issue not found: ${id}`);
+  getDb()
+    .prepare(`UPDATE issues SET developer_agent_id = @developer_agent_id, updated_at = @updated_at WHERE id = @id`)
+    .run({ id, developer_agent_id: developerAgentId, updated_at: new Date().toISOString() });
+  const updated = getIssue(id);
+  if (!updated) throw new Error(`Issue vanished: ${id}`);
   return updated;
 }
 
