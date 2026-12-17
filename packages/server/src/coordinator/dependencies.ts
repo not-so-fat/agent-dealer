@@ -198,8 +198,25 @@ export async function blockersFor(issues: Issue[]): Promise<BlockerSnapshot> {
   return snapshot;
 }
 
-function defaultLinearFetcher(issueIds: string[]): Promise<Map<string, BlockerState[]>> {
-  return fetchLinearBlockers(issueIds, { timeoutMs: fetchTimeoutMs });
+const LINEAR_ISSUE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** True for a Linear issue UUID — the only form Linear's `issues(filter: { id: { in } })` accepts. */
+export function isLinearIssueUuid(id: string): boolean {
+  return LINEAR_ISSUE_UUID.test(id);
+}
+
+/**
+ * Linear validates every value in the batch's `id: { in: $ids }` filter and rejects the *whole*
+ * request ("Argument Validation Error" at `issues`) when one is not a UUID. On 2026-12-17 a single
+ * queued issue with `externalId: "test"` parked every Linear-sourced entry behind it that way.
+ * Malformed ids are never sent: like any id Linear does not return they stay out of the result,
+ * so only their own entry is unknown (fail closed) and the rest of the batch still resolves. With
+ * nothing valid left to ask about, no request is made at all, so a parked bad id costs no traffic.
+ */
+async function defaultLinearFetcher(issueIds: string[]): Promise<Map<string, BlockerState[]>> {
+  const valid = issueIds.filter(isLinearIssueUuid);
+  if (valid.length === 0) return new Map();
+  return fetchLinearBlockers(valid, { timeoutMs: fetchTimeoutMs });
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {

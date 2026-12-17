@@ -34,6 +34,7 @@ const {
   blockersFor,
   blockerVerdict,
   clearBlockerCacheForTests,
+  isLinearIssueUuid,
   resetDependenciesForTests,
   setBlockerCacheTtlForTests,
   setBlockerFailureBackoffForTests,
@@ -871,7 +872,8 @@ test("a later successful fetch clears the rate-limit reason and admits", async (
 });
 
 test("a missing LINEAR_API_KEY parks with its own reason", async () => {
-  const issue = seedIssue({ source: "linear", externalId: "lin-a" });
+  // A real Linear UUID: malformed ids never reach the default fetcher, so they never need a key.
+  const issue = seedIssue({ source: "linear", externalId: "7a2e7533-65f8-4752-a903-d419f47b2093" });
   enqueueIssue(issue.id);
   const originalKey = process.env.LINEAR_API_KEY;
   delete process.env.LINEAR_API_KEY;
@@ -902,4 +904,64 @@ test("a non-rate-limit HTTP error is named by status, not as a rate limit", asyn
     waitReason(issue.id),
     "Linear HTTP 500 — dependency state unavailable, retrying automatically"
   );
+});
+
+// 2026-12-17: a queued Linear-sourced issue with externalId "test" made Linear reject the whole
+// batched blocker query ("Argument Validation Error" at `issues`), so every Linear-sourced entry
+// waited on "Linear fetch failed — dependency state unavailable" instead of its real blocker.
+test("a malformed Linear external id cannot fail the batch: other entries still read their blockers", async () => {
+  const blockerId = "15e60ab5-2684-4275-a0d9-fbff2047891c";
+  const dependentId = "16fbd6c6-dc7c-43dc-a290-b254575804a7";
+  const requests: StubRequest[] = [];
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.LINEAR_API_KEY;
+  process.env.LINEAR_API_KEY = "lin_test";
+  // Like Linear: one non-UUID in the id filter rejects the whole request.
+  globalThis.fetch = (async (_url: unknown, init: { body?: string }) => {
+    const req = JSON.parse(init.body ?? "{}") as StubRequest;
+    requests.push(req);
+    const ids = (req.variables.ids ?? []) as string[];
+    const body = ids.some((id) => !isLinearIssueUuid(id))
+      ? { errors: [{ message: "Argument Validation Error", path: ["issues"], extensions: { code: "INVALID_INPUT" } }] }
+      : {
+          data: {
+            issues: {
+              nodes: ids.map((id) => ({
+                id,
+                inverseRelations: lastPageOf(
+                  id === dependentId
+                    ? [{ type: "blocks", issue: { id: blockerId, identifier: "NOT-1171", state: { name: "Todo", type: "unstarted" } } }]
+                    : []
+                ),
+              })),
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as unknown as typeof globalThis.fetch;
+
+  try {
+    const bad = seedIssue({ source: "linear", externalId: "test" });
+    const upstream = seedIssue({ source: "linear", externalId: blockerId });
+    const dependent = seedIssue({ source: "linear", externalId: dependentId });
+    const snapshot = await blockersFor([bad, upstream, dependent]);
+    assert.ok(requests.length >= 1);
+    for (const req of requests) {
+      assert.ok(!((req.variables.ids ?? []) as string[]).includes("test"), "malformed id is never sent");
+    }
+    assert.equal(snapshot.has("test"), false, "the malformed id stays unknown, not unblocked");
+    assert.deepEqual(snapshot.get(blockerId), []);
+    assert.deepEqual(snapshot.get(dependentId)?.map((b) => b.identifier), ["NOT-1171"]);
+
+    // A batch holding only malformed ids makes no request at all.
+    clearBlockerCacheForTests();
+    requests.length = 0;
+    assert.equal((await blockersFor([bad])).size, 0);
+    assert.equal(requests.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.LINEAR_API_KEY;
+    else process.env.LINEAR_API_KEY = originalKey;
+  }
 });
