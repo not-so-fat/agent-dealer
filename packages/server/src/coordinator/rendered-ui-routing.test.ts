@@ -312,6 +312,31 @@ const codeFinding = {
   title: "Missing null check in checkout totals",
   rationale: "args.total may be undefined and crashes the handler.",
 };
+/** Repair round 3: bare/non-visual "evidence" wordings. Missing test/CLI/
+ * command-output evidence is a code blocker — it must never count as
+ * missing rendered visual evidence or the evidence-only switch would fire
+ * (and burn its once-per-issue allowance) on a review whose only blocker
+ * is a missing test. */
+const nonVisualEvidenceFindings = [
+  {
+    fingerprint: "missing-regression-test",
+    severity: "blocking" as const,
+    title: "Missing regression test",
+    rationale: "No test evidence was provided for the refresh path.",
+  },
+  {
+    fingerprint: "missing-cli-output-evidence",
+    severity: "blocking" as const,
+    title: "Missing CLI output evidence",
+    rationale: "Paste the CLI output evidence for the migration run.",
+  },
+  {
+    fingerprint: "missing-ac2-command-evidence",
+    severity: "blocking" as const,
+    title: "Missing evidence for AC2 command output",
+    rationale: "AC2 needs the command output recorded in the conclusion.",
+  },
+];
 /** Repair round 2: code-defect wordings that mention screenshot/viewport/
  * browser/visual QA. These are code blockers — they must never count as
  * missing-evidence blockers or the evidence-only switch would fire on a
@@ -404,6 +429,16 @@ test("findingIsVisualEvidenceBlocker: evidence-absence findings match, rendered 
   );
   assert.equal(findingIsVisualEvidenceBlocker(codeFinding), false);
 
+  // Repair round 3: bare/non-visual evidence wordings ("no test evidence",
+  // "missing CLI output evidence", …) are code blockers — a finding counts
+  // only with a rendered-visual evidence noun, never bare `evidence`.
+  for (const nonVisual of nonVisualEvidenceFindings) {
+    assert.equal(
+      findingIsVisualEvidenceBlocker(nonVisual),
+      false,
+      `${nonVisual.fingerprint} reports non-visual evidence, not missing rendered evidence`
+    );
+  }
   // Repair round 2: defect wordings that merely mention screenshot /
   // viewport / browser / Visual QA are code blockers, not missing evidence.
   for (const defect of defectFindings) {
@@ -448,6 +483,13 @@ test("textIsVisualEvidenceBlockerText: defect wordings are code blockers, absenc
     "375px screenshot shows the nav overflowing",
     "Visual QA: button overlaps header",
     "Missing browser polyfill",
+    // Repair round 3: bare/non-visual evidence — no rendered-visual noun,
+    // so these never count as missing visual evidence.
+    "No test evidence was provided for the refresh path",
+    "Missing CLI output evidence for the migration run",
+    "Missing evidence for AC2 command output",
+    "No evidence was provided",
+    "Evidence is stale for the API contract",
   ]) {
     assert.equal(textIsVisualEvidenceBlockerText(defect), false, defect);
   }
@@ -492,6 +534,40 @@ test("assessEvidenceOnlyReview: defect wordings are code blockers even with coor
   });
   assert.equal(mixed.evidenceOnly, false, "one defect wording disables the switch");
   assert.deepEqual(mixed.codeBlockingFingerprints, ["missing-viewport-meta-tag"]);
+});
+
+test("assessEvidenceOnlyReview: bare/non-visual evidence wordings are code blockers even with coordinator/assessment visual signals (repair round 3)", () => {
+  const base = { baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "ok", risks: [] };
+  for (const nonVisual of nonVisualEvidenceFindings) {
+    const assessment = assessEvidenceOnlyReview({
+      result: ReviewerResult.parse({
+        ...base,
+        verdict: "changes_requested",
+        evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+        findings: [nonVisual],
+      }),
+      coordinatorMissingOrInvalid: true,
+      assessmentRecordsNotRun: true,
+    });
+    assert.equal(assessment.evidenceOnly, false, `${nonVisual.fingerprint} must disable the switch`);
+    assert.deepEqual(assessment.codeBlockingFingerprints, [nonVisual.fingerprint]);
+    assert.deepEqual(assessment.visualEvidenceFingerprints, []);
+  }
+  // A visual finding paired with a non-visual evidence blocker still has a
+  // code blocker — no switch.
+  const mixed = assessEvidenceOnlyReview({
+    result: ReviewerResult.parse({
+      ...base,
+      verdict: "changes_requested",
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+      findings: [visualFinding, nonVisualEvidenceFindings[0]!],
+    }),
+    coordinatorMissingOrInvalid: true,
+    assessmentRecordsNotRun: true,
+  });
+  assert.equal(mixed.evidenceOnly, false, "one non-visual evidence blocker disables the switch");
+  assert.deepEqual(mixed.codeBlockingFingerprints, ["missing-regression-test"]);
+  assert.deepEqual(mixed.visualEvidenceFingerprints, ["missing-375px-screenshots"]);
 });
 
 // ── Evidence-only switch through applyCompletion ───────────────────────────
@@ -563,6 +639,27 @@ test("a review whose only blocker is a rendered defect mentioning screenshots do
   const issue = getIssue(issueId)!;
   assert.equal(issue.developerAgentId, museDev(), "defect wording is a code blocker: no switch");
   assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.equal(pendingDeveloperSnapshotRuntime(issueId), "muse_code");
+  assert.equal(switchEvents(issueId).length, 0);
+});
+
+test("a review whose only blocker is missing non-visual evidence does not switch (repair round 3)", async () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, CLEAN_HANDOFF);
+
+  await complete(issueId, {
+    kind: "verdict",
+    result: changesRequested({
+      findings: [nonVisualEvidenceFindings[0]!],
+      evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+    }),
+  });
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, museDev(), "non-visual evidence is a code blocker: no switch");
+  assert.equal(issue.reviewerAgentId, BUILTIN_AGENT_CURSOR_ID);
+  assert.notEqual(issue.reviewerAgentId, BUILTIN_AGENT_CODEX_ID);
   assert.equal(pendingDeveloperSnapshotRuntime(issueId), "muse_code");
   assert.equal(switchEvents(issueId).length, 0);
 });

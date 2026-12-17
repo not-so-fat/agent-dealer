@@ -22,11 +22,13 @@
 //    `visual QA: not run` assessment pattern, reused here via
 //    `VISUAL_QA_NOT_RUN_RE`) — callers pass that state in. Per-finding text
 //    classification is absence-gated: a finding counts only when it reports
-//    an evidence noun (screenshots, Visual QA, visual/rendered evidence, …)
-//    as missing/invalid/stale/unavailable, and rendered-defect phrasing
-//    ("button overlaps", "nav overflowing", "missing viewport meta tag")
-//    never counts — a mere screenshot/visual-QA mention is not missing
-//    evidence. Any code blocker (a blocking finding that is not a
+//    a rendered-visual evidence noun (screenshots, Visual QA,
+//    visual/rendered/browser/viewport evidence, …) as
+//    missing/invalid/stale/unavailable. Bare `evidence` with no visual noun
+//    never counts ("no test evidence", "missing CLI output evidence" are
+//    code blockers), and rendered-defect phrasing ("button overlaps",
+//    "nav overflowing", "missing viewport meta tag") never counts — a mere
+//    screenshot/visual-QA mention is not missing evidence. Any code blocker (a blocking finding that is not a
 //    visual-evidence blocker) disables the switch, and the reviewer is
 //    never changed — never to Codex Dev
 //    (`BUILTIN_AGENT_CODEX_ID`, usage-capped) either.
@@ -296,14 +298,12 @@ const EVIDENCE_BLOCKER_NOUN_RE =
 
 /** Absence/invalidity markers for evidence. A mere mention of an evidence
  * noun ("375px screenshot shows …", "Visual QA: button overlaps …") has
- * none of these and never counts. */
+ * none of these and never counts. The `no`/`without` alternatives name a
+ * visual object (screenshots/visual/captures) — never bare `evidence`:
+ * "no test evidence" and "missing CLI output evidence" are code blockers,
+ * not missing rendered visual evidence (repair round 3). */
 const EVIDENCE_ABSENCE_RE =
-  /\b(missing|absent|unavailable|invalid|stale|outdated|incomplete|expired|rejected|not\s+run|not\s+provided|not\s+attached|not\s+submitted|not\s+captured|not\s+available|never\s+(captured|provided|run|taken)|failed\s+to\s+(capture|provide|run|take)|no\s+(current\s+|valid\s+|usable\s+)?(screenshots?|visual|evidence|captures?)|without\s+(screenshots?|visual|evidence|browser|captures?))\b/;
-
-/** Bare `evidence` counts only adjacent to an absence/invalidity marker
- * ("no evidence was provided", "evidence is stale"). */
-const BARE_EVIDENCE_ABSENCE_RE =
-  /\b(missing|no|invalid|stale|unavailable|absent|incomplete|outdated)\s+(\w+\s+){0,2}evidence\b|\bevidence\s+(\w+\s+){0,2}(missing|unavailable|invalid|stale|absent|incomplete)\b/;
+  /\b(missing|absent|unavailable|invalid|stale|outdated|incomplete|expired|rejected|not\s+run|not\s+provided|not\s+attached|not\s+submitted|not\s+captured|not\s+available|never\s+(captured|provided|run|taken)|failed\s+to\s+(capture|provide|run|take)|no\s+(current\s+|valid\s+|usable\s+)?(screenshots?|visual|captures?)|without\s+(screenshots?|visual|browser|captures?))\b/;
 
 /** Rendered/code *defect* phrasing. A finding that describes a defect is a
  * code blocker even when it mentions screenshots or Visual QA — fail
@@ -315,19 +315,23 @@ const RENDERED_DEFECT_RE =
  * title/rationale, or assessment prose). True only when the text reports
  * rendered visual evidence as missing/invalid/stale/unavailable: the
  * reused `visual QA: not run` assessment pattern
- * (`VISUAL_QA_NOT_RUN_RE` from reviewer-visual-evidence), an evidence noun
- * paired with an absence/invalidity marker, or bare `evidence` adjacent
- * to such a marker — and never when the text describes a rendered/code
- * defect. The coordinator's own hold/receipt state
- * (`readVisualEvidenceHold` / `readLatestVisualQa`, passed in by callers
- * via `assessEvidenceOnlyReview`) remains the authoritative signal; this
+ * (`VISUAL_QA_NOT_RUN_RE` from reviewer-visual-evidence), or a
+ * rendered-visual evidence noun (`EVIDENCE_BLOCKER_NOUN_RE`: screenshots,
+ * Visual QA, visual/rendered/browser/viewport evidence, …) paired with an
+ * absence/invalidity marker — and never when the text describes a
+ * rendered/code defect. Bare `evidence` with no visual noun never counts
+ * ("no test evidence", "missing CLI output evidence", "missing evidence
+ * for AC2 command output" are code blockers), so a review whose only
+ * blocker is non-visual evidence cannot trigger the switch. The
+ * coordinator's own hold/receipt state (`readVisualEvidenceHold` /
+ * `readLatestVisualQa`, passed in by callers via
+ * `assessEvidenceOnlyReview`) remains the authoritative signal; this
  * text check only classifies finding/assessment prose, fail-closed. */
 export function textIsVisualEvidenceBlockerText(raw: string): boolean {
   const text = (raw ?? "").toLowerCase().replace(/[-_]/g, " ");
   if (RENDERED_DEFECT_RE.test(text)) return false;
   if (VISUAL_QA_NOT_RUN_RE.test(text)) return true;
-  if (EVIDENCE_BLOCKER_NOUN_RE.test(text) && EVIDENCE_ABSENCE_RE.test(text)) return true;
-  return BARE_EVIDENCE_ABSENCE_RE.test(text);
+  return EVIDENCE_BLOCKER_NOUN_RE.test(text) && EVIDENCE_ABSENCE_RE.test(text);
 }
 
 /** True when one blocking finding is about missing/invalid rendered visual
