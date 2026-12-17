@@ -4,6 +4,31 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.17 — 2026-12-17
+
+Dealer no longer false-holds on finding-slug redaction, keeps PRs draft until exact-head green CI, and ships more merge-safety fixes
+
+### Changes
+
+- Keep install smoke hermetic when the caller exports PORT (#315)
+- NOT-1145: Verify fixed reviewer decks without rebinding and retry Agent Deck failures once (#313)
+- NOT-1146: Enable valid Muse Visual QA receipts for static builds with Playwright shell discovery (#314)
+- NOT-1117: set Unit/Verify budgets to 149s/189s after 140s failed on a slow runner (#312)
+- NOT-1117: Share fixtures in the five heaviest agent-dealer test files and lower Unit and Verify budgets (#311)
+- Count per-file test results when Node 20 omits file summaries (#310)
+- NOT-1085: Speed up agent-dealer unit tests without deleting any, keep Visual path-specific, add docs/TESTING.md (#305)
+- NOT-1107: Keep finding fingerprints intact when a slug segment starts with a secret prefix (#308)
+- NOT-1106: Never summarise skipped-on-draft CI as checks success (#309)
+- NOT-1093: Report recovery's queued verdict only for issues in the admission queue (#307)
+- NOT-1059 Keep required pull_request CI visible across YAML comments in Dealer (#300)
+- NOT-1087: Require Dealer reviewers to judge desktop and 375px screenshots against UI Principle before approval (#306)
+- NOT-1081: Let operator reports record expected-fail reproductions and sandbox-unavailable commands without a false hold (#304)
+- NOT-1080: Re-ask on a malformed operator-round report instead of accepting a nested object as the report (#303)
+- NOT-1060 Hold Dealer merges when the live PR target differs from the approved branch (#301)
+- NOT-1083: Keep long finding-slug fingerprints out of operator-round redaction (#302)
+- NOT-1050: Keep PRs draft through review and require exact-head green CI on the latest base after every push (#299)
+- NOT-1044: Keep polling the same ready-head CI run past the wait window until verdict or stall (#297)
+
 ## 1.4.16 — 2026-12-15
 
 Operator reports are re-asked or extracted instead of failing, and auto-merge waits up to 45 min for running ready-head CI
