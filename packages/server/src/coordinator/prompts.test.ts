@@ -317,22 +317,39 @@ test("NOT-278: a non-Muse developer prompt has the deck bootstrap but no cron pr
 
 // NOT-303: a Muse developer prompt carries the screenshot-path preflight verdict.
 // Default (no headless shell installed): unusable, naming the Chrome.app abort and
-// requiring an explicit `Visual QA: not run` conclusion line — never sandbox
-// widening. Env is scrubbed so the test is hermetic.
+// requiring an explicit `Visual QA: unavailable` + `capability:` receipt — never
+// sandbox widening. Env is scrubbed (including HOME, so NOT-1146 Playwright cache
+// auto-detection cannot leak a host-installed shell) so the test is hermetic.
 test("NOT-303: museDeveloper prompt carries the visual-QA preflight (unusable by default)", () => {
-  const saved = process.env.MUSE_HEADLESS_SHELL_BIN;
+  const saved = {
+    shell: process.env.MUSE_HEADLESS_SHELL_BIN,
+    home: process.env.HOME,
+    browsers: process.env.PLAYWRIGHT_BROWSERS_PATH,
+    xdg: process.env.XDG_CACHE_HOME,
+  };
   delete process.env.MUSE_HEADLESS_SHELL_BIN;
+  delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+  delete process.env.XDG_CACHE_HOME;
+  process.env.HOME = "/nonexistent-dealer-home-not-1146";
   try {
     const prompt = buildDeveloperPrompt({ taskSnapshot, round: 1, deckId: "deck-1", worktreePath: "/wt", museDeveloper: true });
     assert.match(prompt, /## Visual QA/);
     assert.match(prompt, /Google Chrome\.app/);
     assert.match(prompt, /RegisterApplication/);
     assert.match(prompt, /do not spend steps probing/i);
-    assert.match(prompt, /Visual QA: not run/);
+    assert.match(prompt, /Visual QA: unavailable/);
+    assert.match(prompt, /capability: browser launch unavailable/);
     assert.doesNotMatch(prompt, /--disable-sandbox/);
     assert.doesNotMatch(prompt, /--yolo/);
   } finally {
-    if (saved !== undefined) process.env.MUSE_HEADLESS_SHELL_BIN = saved;
+    if (saved.shell !== undefined) process.env.MUSE_HEADLESS_SHELL_BIN = saved.shell;
+    if (saved.home !== undefined) process.env.HOME = saved.home;
+    if (saved.browsers !== undefined) process.env.PLAYWRIGHT_BROWSERS_PATH = saved.browsers;
+    if (saved.xdg !== undefined) process.env.XDG_CACHE_HOME = saved.xdg;
+    if (saved.home === undefined) delete process.env.HOME;
+    if (saved.shell === undefined) delete process.env.MUSE_HEADLESS_SHELL_BIN;
+    if (saved.browsers === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+    if (saved.xdg === undefined) delete process.env.XDG_CACHE_HOME;
   }
 });
 
@@ -351,8 +368,10 @@ test("NOT-303: museDeveloper prompt names the pre-installed headless shell when 
     },
   });
   assert.match(prompt, /\/opt\/headless\/chrome-headless-shell/);
-  assert.match(prompt, /--screenshot=<png>/);
+  assert.match(prompt, /--screenshot=/);
   assert.match(prompt, /Google Chrome\.app/);
+  assert.match(prompt, /file:\/\//);
+  assert.match(prompt, /Visual QA: verified/);
 });
 
 // NOT-381: non-Muse runtimes attempt in-session browser verification instead of
@@ -375,8 +394,16 @@ test("NOT-381: a non-Muse developer prompt carries the capable-runtime visual-QA
 // NOT-381: the policy is runtime-aware — Muse (boolean or runtime id) keeps the
 // NOT-303 preflight, Claude Code / Codex Local / Cursor Local get the attempt.
 test("NOT-381: runtime policy keeps Muse behavior and gives capable runtimes the attempt", () => {
-  const saved = process.env.MUSE_HEADLESS_SHELL_BIN;
+  const saved = {
+    shell: process.env.MUSE_HEADLESS_SHELL_BIN,
+    home: process.env.HOME,
+    browsers: process.env.PLAYWRIGHT_BROWSERS_PATH,
+    xdg: process.env.XDG_CACHE_HOME,
+  };
   delete process.env.MUSE_HEADLESS_SHELL_BIN;
+  delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+  delete process.env.XDG_CACHE_HOME;
+  process.env.HOME = "/nonexistent-dealer-home-not-1146";
   try {
     for (const runtime of ["claude_code", "codex_local", "cursor_local"] as const) {
       const prompt = buildDeveloperPrompt({
@@ -399,7 +426,7 @@ test("NOT-381: runtime policy keeps Muse behavior and gives capable runtimes the
     });
     assert.match(museByRuntime, /## Visual QA \(screenshots\)/);
     assert.match(museByRuntime, /RegisterApplication/);
-    assert.match(museByRuntime, /Visual QA: not run/);
+    assert.match(museByRuntime, /Visual QA: unavailable/);
     const museByFlag = buildDeveloperPrompt({
       taskSnapshot,
       round: 1,
@@ -410,7 +437,14 @@ test("NOT-381: runtime policy keeps Muse behavior and gives capable runtimes the
     });
     assert.match(museByFlag, /RegisterApplication/, "museDeveloper flag keeps the Muse preflight");
   } finally {
-    if (saved !== undefined) process.env.MUSE_HEADLESS_SHELL_BIN = saved;
+    if (saved.shell !== undefined) process.env.MUSE_HEADLESS_SHELL_BIN = saved.shell;
+    if (saved.home !== undefined) process.env.HOME = saved.home;
+    if (saved.browsers !== undefined) process.env.PLAYWRIGHT_BROWSERS_PATH = saved.browsers;
+    if (saved.xdg !== undefined) process.env.XDG_CACHE_HOME = saved.xdg;
+    if (saved.home === undefined) delete process.env.HOME;
+    if (saved.shell === undefined) delete process.env.MUSE_HEADLESS_SHELL_BIN;
+    if (saved.browsers === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+    if (saved.xdg === undefined) delete process.env.XDG_CACHE_HOME;
   }
 });
 
