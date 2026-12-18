@@ -54,6 +54,71 @@ function withEnv(vars: Record<string, string | undefined>, fn: () => void): void
   }
 }
 
+test("NOT-1168: production port sentinel never instructs stopping Agent Deck", () => {
+  const sentinel = fs.readFileSync(path.join(repoRoot, "scripts/test/production-port-sentinel.mjs"), "utf8");
+  assert.doesNotMatch(sentinel, /Stop the developer Deck/i);
+  assert.doesNotMatch(sentinel, /agent-deck stop/i);
+});
+
+test("NOT-1168: EADDRINUSE with live Deck blocks port-isolation proof instead of failing", async (t) => {
+  if (!(await canListen())) {
+    t.skip("loopback listen() is forbidden in this sandbox (EPERM) — CI runs this");
+    return;
+  }
+  if (attachToActiveProductionSentinel()) {
+    t.skip("suite runner already owns a sentinel — blocked-deck case needs a foreign listener");
+    return;
+  }
+  const prior = process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+  delete process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+  t.after(async () => {
+    await stopProductionPortSentinel();
+    if (prior === undefined) delete process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+    else process.env[PRODUCTION_SENTINEL_BLOCKED_ENV] = prior;
+  });
+  await startProductionPortSentinel();
+  assert.equal(isProductionPortIsolationBlocked(), true, "foreign listener → blocked");
+  assert.equal(process.env[PRODUCTION_SENTINEL_BLOCKED_ENV], "1");
+  assert.doesNotThrow(() => assertProductionPortSentinelQuiet(), "blocked runs skip the assertion");
+});
+
+test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listeners", async (t) => {
+  const workerEnv = {
+    AGENT_DEALER_TEST_ISOLATION: "1",
+    [DEALER_WORKER_SANDBOX_ENV]: "1",
+    PATH: `${workerGuardBinDir()}${path.delimiter}${process.env.PATH ?? ""}`,
+  };
+  assert.equal(isDealerWorkerSandbox(workerEnv), true);
+  assert.equal(refuseAgentDeckStopArgv(["status"], workerEnv), null);
+  assert.equal(refuseAgentDeckStopArgv(["stop"], workerEnv), REFUSE_AGENT_DECK_STOP_MESSAGE);
+
+  const stop = spawnSync(path.join(workerGuardBinDir(), "agent-deck"), ["stop"], {
+    env: workerEnv,
+    encoding: "utf8",
+  });
+  assert.notEqual(stop.status, 0, "wrapped agent-deck stop must fail");
+  assert.match(stop.stderr ?? "", /Refusing `agent-deck stop`/);
+
+  let deckPid: number | null = null;
+  const ss = spawnSync("ss", ["-ltnp"], { encoding: "utf8" });
+  if (ss.status === 0 && typeof ss.stdout === "string") {
+    const line = ss.stdout.split("\n").find((l) => l.includes(":1110"));
+    const m = line?.match(/pid=(\d+)/);
+    if (m) deckPid = Number(m[1]);
+  }
+  if (deckPid === null || !pidHoldsProductionDeckPorts(deckPid)) {
+    t.skip("no identifiable production Deck pid on 1110 — live-host proof skipped");
+    return;
+  }
+  assert.equal(refuseKillProductionDeckPid(deckPid, workerEnv), REFUSE_KILL_DECK_LISTENER_MESSAGE);
+  const kill = spawnSync(path.join(workerGuardBinDir(), "kill"), [String(deckPid)], {
+    env: workerEnv,
+    encoding: "utf8",
+  });
+  assert.notEqual(kill.status, 0, "wrapped kill of Deck listener must fail");
+  assert.match(kill.stderr ?? "", /Refusing to signal/);
+});
+
 test("R1: every automated entry point routes through the same guard", () => {
   // Static proof (complemented by the entry-point execution integration test
   // below, which spawns each shape as a child): the baseline verifier, the
@@ -321,10 +386,25 @@ async function canListen(): Promise<boolean> {
 
 const {
   attachToActiveProductionSentinel,
+  PRODUCTION_SENTINEL_BLOCKED_ENV,
   PRODUCTION_SENTINEL_LOG_ENV,
+  assertProductionPortSentinelQuiet,
+  isProductionPortIsolationBlocked,
   startProductionPortSentinel,
   stopProductionPortSentinel,
 } = await import("../../../../scripts/test/production-port-sentinel.mjs");
+
+const guardModule = path.join(repoRoot, "scripts/worker/production-deck-guard.mjs");
+const {
+  DEALER_WORKER_SANDBOX_ENV,
+  REFUSE_AGENT_DECK_STOP_MESSAGE,
+  REFUSE_KILL_DECK_LISTENER_MESSAGE,
+  isDealerWorkerSandbox,
+  pidHoldsProductionDeckPorts,
+  refuseAgentDeckStopArgv,
+  refuseKillProductionDeckPid,
+  workerGuardBinDir,
+} = await import(guardModule);
 
 interface ProductionListeners {
   /** Connections recorded on the synthetic production listeners so far. */
