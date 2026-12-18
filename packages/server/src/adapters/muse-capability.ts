@@ -228,7 +228,7 @@ function saveState(next: PersistedState): void {
  * Precedence: an explicit `model` from the associated profile; else the configured model of
  * the profile named by `agentId` (shared fallback `resolveProfileModel`: role-neutral, then
  * legacy execute/plan); else Spark. Every path goes through `resolveMuseDeveloperModel`
- * (runners/muse-config-core), so unset/unsupported values fall back to Spark exactly like a
+ * (via runners/muse-config), so unset/unsupported values fall back to Spark exactly like a
  * developer launch, and a missing/non-Muse profile falls back to Spark too — never another
  * profile's model. Callers thread their associated agent: admission/health pass the agent
  * being checked, the safety net passes its session's agent model, and the per-agent
