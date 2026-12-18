@@ -33,7 +33,8 @@
 //
 // The probe is a fresh `muse exec` of the on-disk binary (never the long-lived serve host, which can
 // still be the pre-update build). Checks are serialized: a version reported mid-probe is checked
-// once the running probe settles, and a verdict for a version no longer reported is discarded.
+// once the running probe settles, with the model of the caller that observed it (queued, never the
+// finished probe's model), and a verdict for a version no longer reported is discarded.
 // Messages name the exact update — the previously reported version → the current one.
 //
 // Deliberately NOT covered: NOT-177's security-enforcement evidence (`mcp_tool_allowlist_enforcement`,
@@ -121,7 +122,25 @@ const CAPABILITY = "shell/write access";
 
 let state: PersistedState | null = null;
 /** At most one probe at a time (serialized); a newer version is chained after it settles. */
-let inFlight: { version: string; promise: Promise<void> } | null = null;
+let inFlight: { version: string; model: string; promise: Promise<void> } | null = null;
+/**
+ * Repair (NOT-1191 round 3): the caller queued behind `inFlight`. Concurrent health reads
+ * (one per Muse profile) race to `museCapabilityIssues`; without this slot the loser's
+ * associated profile/model was discarded and whichever `muse --version` finished first
+ * launched the paid probe. The first queued source for a version wins its model (a forced
+ * recheck still forces); a queued source for a newer version replaces an older queued one.
+ * Consumed when the running probe settles: it launches only if still due (or forced) for
+ * that exact version/model, so a conclusive first verdict never spends a second probe.
+ */
+let pendingCheck: { version: string; model: string; force: boolean } | null = null;
+
+function queuePendingCheck(version: string, model: string, force: boolean): void {
+  if (pendingCheck?.version === version) {
+    pendingCheck = { version, model: pendingCheck.model, force: pendingCheck.force || force };
+    return;
+  }
+  pendingCheck = { version, model, force };
+}
 /** Bumped whenever a check settles, so callers can tell a result landed mid-read. */
 let settledCount = 0;
 /** Bumped by resets so a probe started before a reset cannot write into the fresh state. */
@@ -206,7 +225,8 @@ function saveState(next: PersistedState): void {
  * developer launch, and a missing/non-Muse profile falls back to Spark too — never another
  * profile's model. Callers thread their associated agent: admission/health pass the agent
  * being checked, the safety net passes its session's agent model, and the per-agent
- * recheck-capacity route passes that agent.
+ * recheck-capacity route passes that agent. Repair round 3: a competing probe in flight
+ * no longer discards this profile — its forced check queues (see `recheckMuseCapability`).
  */
 export function resolveCapabilityProbeModel(source: MuseCapabilityModelSource = {}): string {
   if (source.model !== undefined) return resolveMuseDeveloperModel(source.model);
@@ -369,9 +389,14 @@ function checkDue(s: PersistedState, configuredModel: string = resolveCapability
   if (!checked) return true;
   if (checked.status !== "error" && checked.status !== "model-access") return false;
   // NOT-1191: the operator changed the Muse developer profile's model since this verdict —
-  // the inconclusive result (even an exhausted one) was about the old model, so checking
-  // again is due immediately, with no restart and no backoff wait.
-  if (checked.model !== null && configuredModel !== checked.model) return true;
+  // the inconclusive result was about the old model, so checking again is due immediately,
+  // with no restart and no backoff wait. Repair round 3: only while the retry budget lasts.
+  // Past exhaustion a model change alone must not re-arm: two profiles configured with
+  // different models alternately reading health would otherwise ping-pong paid probes
+  // forever, each stamped with the other's model. The supported recheck
+  // (`recheckMuseCapability`, Agents page → Re-check capacity) is the operator's explicit
+  // way past exhaustion; automatic retries stay bounded at MAX_ERROR_ATTEMPTS per version.
+  if (!isExhausted(checked) && checked.model !== null && configuredModel !== checked.model) return true;
   if (!isExhausted(checked)) {
     return Date.now() - checked.checkedAt >= ERROR_BACKOFF_MS[checked.attempts - 1]!;
   }
@@ -454,12 +479,18 @@ function startCheck(version: string, probedModel: string): void {
     if (gen !== generation) return;
     settledCount += 1;
     const s = loadState();
-    if (!inFlight && s.current && s.current.version !== version && checkDue(s, probedModel)) {
-      startCheck(s.current.version, probedModel);
+    // Repair round 3: chain the QUEUED check — the version/model of the caller that
+    // observed the newer version (or competed with a different profile) while this probe
+    // ran — never this finished probe's model. No queued source means no chain: the next
+    // associated read triggers the check with its own profile's model.
+    const pend = pendingCheck;
+    pendingCheck = null;
+    if (!inFlight && pend && s.current?.version === pend.version && (pend.force || checkDue(s, pend.model))) {
+      startCheck(pend.version, pend.model);
     }
     settledHook();
   });
-  inFlight = { version, promise };
+  inFlight = { version, model: probedModel, promise };
 }
 
 /**
@@ -485,8 +516,14 @@ export function museCapabilityIssues(
   const from = s.current!.from;
   // NOT-1191: resolve the associated profile's model once for this read — the same value
   // decides re-arming (checkDue) and launches any probe started here.
+  // Repair round 3: while another probe is in flight this profile's source is QUEUED, not
+  // discarded — competing concurrent health reads keep their associated model, and a
+  // version observed mid-probe chains with the observing caller's model (see startCheck).
   const probedModel = resolveCapabilityProbeModel(source);
-  if (checkDue(s, probedModel) && !inFlight) startCheck(version, probedModel);
+  if (checkDue(s, probedModel)) {
+    if (!inFlight) startCheck(version, probedModel);
+    else queuePendingCheck(version, probedModel, false);
+  }
   const checked = s.lastChecked;
   // Unchecked (including a retry already running): a baseline means "verify in the
   // background, keep working"; without one the unknown blocks.
@@ -514,8 +551,11 @@ export function museCapabilityIssues(
  * exhaustion, exactly like the safety net's forced probe but operator-triggered (after fixing
  * the associated profile's model selection or model access). No service restart and no state
  * reset: the new verdict replaces the exhausted one in place, confirming the version when the
- * probe passes. Returns true when a probe was started, false when one is already in flight.
- * `source` associates the check with a Muse developer profile (see
+ * probe passes. Repair round 3: when a probe is already in flight for this exact
+ * version+model, that probe IS the recheck (returns true; settling callers still wait for
+ * it); with a different model (or version) the forced check queues behind it with this
+ * caller's model instead of being silently dropped. Returns true when a probe was started
+ * or queued. `source` associates the check with a Muse developer profile (see
  * `resolveCapabilityProbeModel`); the model is resolved once here and passed to the probe.
  */
 export function recheckMuseCapability(
@@ -525,8 +565,13 @@ export function recheckMuseCapability(
 ): boolean {
   settledHook = onSettled;
   observe(version);
-  if (inFlight) return false;
-  startCheck(version, resolveCapabilityProbeModel(source));
+  const model = resolveCapabilityProbeModel(source);
+  if (inFlight) {
+    if (inFlight.version === version && inFlight.model === model) return true;
+    queuePendingCheck(version, model, true);
+    return true;
+  }
+  startCheck(version, model);
   return true;
 }
 
@@ -536,8 +581,9 @@ export function recheckMuseCapability(
  * a fresh capability probe for the currently reported Muse version launched with THIS agent
  * profile's configured model, bypassing backoff/exhaustion, and settles before returning so
  * the health row the route returns already reflects the new verdict. Returns true when a
- * probe ran to completion here, false when no version is reported or a probe was already in
- * flight (its result still lands via the usual settle hook).
+ * probe ran to completion here (started, queued behind a competing probe, or the identical
+ * probe already in flight — all of which settle here), false only when no version is
+ * reported.
  */
 export async function forceMuseCapabilityRecheckForAgent(agent: {
   id: string;
@@ -950,7 +996,12 @@ export function museCapabilitySafetyNetAfterSession(input: {
       return "escalated";
     }
     addMissWatcher(version, input.issueId);
-    if (inFlight) return "watching";
+    // Repair round 3: queue this session's model source behind the running probe instead
+    // of dropping it — it launches next only if still due for that model/version.
+    if (inFlight) {
+      queuePendingCheck(version, resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }), false);
+      return "watching";
+    }
     // The suspicion (dirty + shell-less) outranks the error backoff timer: probe now
     // instead of waiting it out. Exhaustion does not stop this — the session is fresh
     // evidence, and a `missing` verdict escalates while an `error` just stays exhausted.
@@ -989,6 +1040,7 @@ export function setMuseCapabilityProbeForTests(fn: MuseCapabilityProbe | null): 
 export function resetMuseCapabilityStateForTests(): void {
   generation += 1;
   inFlight = null;
+  pendingCheck = null;
   state = null;
   settledHook = () => {};
   missWatchers = [];

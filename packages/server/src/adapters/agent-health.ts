@@ -823,16 +823,36 @@ export async function listAgentsWithHealth(agents: AgentProfile[]): Promise<Agen
     ),
     githubIssues(),
   ]);
-  return Promise.all(
-    agents.map((a) =>
-      healthForAgent(
-        a,
-        agentDeckOnline,
-        a.runtime === "muse_code" ? undefined : runtimeIssuesByRuntime,
-        mcpRegistration,
-        deckAccessResult,
-        githubIssuesList
-      )
-    )
-  );
+  // Repair round 3 (NOT-1191): Muse health reads are also the capability-probe trigger,
+  // associated with THAT profile's model. Running them concurrently let whichever
+  // `muse --version` spawn finished first launch the paid probe with an unrelated
+  // profile's model. Run Muse profiles sequentially in list order (stable: `listAgents`
+  // orders by name) so the first Muse profile deterministically triggers the check;
+  // later profiles queue their source behind it in muse-capability. Other runtimes
+  // stay parallel and result order is preserved.
+  const results = new Array<AgentWithHealth>(agents.length);
+  const healthOf = (index: number, a: AgentProfile) =>
+    healthForAgent(
+      a,
+      agentDeckOnline,
+      a.runtime === "muse_code" ? undefined : runtimeIssuesByRuntime,
+      mcpRegistration,
+      deckAccessResult,
+      githubIssuesList
+    ).then((row) => {
+      results[index] = row;
+    });
+  await Promise.all([
+    (async () => {
+      for (const [index, a] of agents.entries()) {
+        if (a.runtime === "muse_code") await healthOf(index, a);
+      }
+    })(),
+    Promise.all(
+      agents.map(async (a, index) => {
+        if (a.runtime !== "muse_code") await healthOf(index, a);
+      })
+    ),
+  ]);
+  return results;
 }
