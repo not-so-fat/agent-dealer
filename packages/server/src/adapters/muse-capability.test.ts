@@ -7,14 +7,21 @@ import { describe, test, beforeEach, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+// NOT-1191: from dist/, tsc leaves no .mjs fixture next to the compiled test — fall back
+// to the source fixture (the build also copies it into dist; same fake binary either way).
+const FAKE_MUSE_NEAR_TEST = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../coordinator/fixtures/fake-muse.mjs"
+);
+const FAKE_MUSE_PATH = fs.existsSync(FAKE_MUSE_NEAR_TEST)
+  ? FAKE_MUSE_NEAR_TEST
+  : path.join(REPO_ROOT, "server/src/coordinator/fixtures/fake-muse.mjs");
 const MUSE_FIXTURE_ROOT = createMuseFixtureScratchDir(REPO_ROOT, ".dealer-muse-capability-");
 process.env.AGENT_DEALER_HOME = path.join(MUSE_FIXTURE_ROOT, "dealer-home");
 fs.mkdirSync(process.env.AGENT_DEALER_HOME, { recursive: true });
@@ -35,9 +42,14 @@ const {
   museCapabilitySafetyNetAfterSession,
   countMuseShellToolCalls,
   extractHostSandboxError,
+  extractModelAccessError,
   museCapabilityRequestId,
+  recheckMuseCapability,
+  resolveCapabilityProbeModel,
   defaultMuseCapabilityProbe,
 } = await import("./muse-capability.js");
+const { resolveMuseDeveloperModel, allowedMuseModels } = await import("../runners/muse-config.js");
+const { MUSE_CODE_CONTRIBUTOR_MODEL, MUSE_CODE_EMBER_MODEL } = await import("@agent-dealer/shared");
 const { migrate, getDb } = await import("../db/index.js");
 const { listHumanActionsByRequestId, resolveHumanAction } = await import(
   "../repository/human-actions.js"
@@ -47,6 +59,11 @@ type ProbeResult = Awaited<ReturnType<typeof defaultMuseCapabilityProbe>>;
 
 const OLD = "1.3.0-R3401.1";
 const NEW = "1.4.0-R4161.1";
+// NOT-1191: the builds from the incident — 1.4.28 confirmed, 1.5.0 waiting on verification.
+const BUILD_OLD = "1.4.28-R10562.1";
+const BUILD_NEW = "1.5.0-R11039.1";
+const EMBER = MUSE_CODE_EMBER_MODEL;
+const SPARK = MUSE_CODE_CONTRIBUTOR_MODEL;
 const STATE = path.join(process.env.AGENT_DEALER_HOME, "muse-capability.json");
 
 /** Probe stub answering from `results` per version and counting calls per version. */
@@ -110,6 +127,29 @@ function makeIssue(): string {
   return id;
 }
 
+/** A `muse_code` agent row carrying `model` (null = legacy unset); returns its id. */
+function insertMuseAgent(model: string | null): string {
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO agents (id, name, runtime, deck_id, default_model, is_builtin, created_at, updated_at)
+       VALUES (?, ?, 'muse_code', ?, ?, 0, ?, ?)`
+    )
+    .run(id, `probe-model-${id.slice(0, 8)}`, randomUUID(), model, now, now);
+  return id;
+}
+
+function setMuseAgentModel(id: string, model: string | null): void {
+  getDb()
+    .prepare("UPDATE agents SET default_model = ?, updated_at = ? WHERE id = ?")
+    .run(model, new Date().toISOString(), id);
+}
+
+function deleteAgentRow(id: string): void {
+  getDb().prepare("DELETE FROM agents WHERE id = ?").run(id);
+}
+
 /** A session-log file from JSON lines (plain strings pass through verbatim). */
 function writeLog(lines: unknown[]): string {
   const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-muse-log-")), "session.ndjson");
@@ -122,6 +162,8 @@ describe("muse-capability", { concurrency: false }, () => {
     resetMuseCapabilityStateForTests();
     setMuseCapabilityProbeForTests(null);
     getDb().exec("DELETE FROM human_actions");
+    // NOT-1191: probe-model resolution reads real agent rows — never leak one test's profile.
+    getDb().exec("DELETE FROM agents WHERE runtime = 'muse_code'");
   });
 
   test("parseMuseVersion reads the build id from `muse --version`", () => {
@@ -857,26 +899,32 @@ describe("muse-capability", { concurrency: false }, () => {
 
   test("a version reported mid-probe is checked once, after the running probe, and the stale verdict is discarded", async () => {
     const LATER = "1.4.0-R4302.1";
-    const calls: string[] = [];
+    const calls: Array<{ version: string; model: string }> = [];
     const release = new Map<string, () => void>();
     setMuseCapabilityProbeForTests(
-      (version) =>
+      (version, model) =>
         new Promise((resolve) => {
-          calls.push(version);
+          calls.push({ version, model });
           release.set(version, () => resolve(version === NEW ? { status: "capable" } : { status: "missing", detail: "no shell" }));
         })
     );
-    museCapabilityIssues(NEW);
-    assert.deepEqual(calls, [NEW]);
+    // Repair round 3: the mid-probe observer carries a DIFFERENT associated model (Spark)
+    // than the running probe (Ember) — the chained check must launch with the observer's.
+    museCapabilityIssues(NEW, undefined, { model: EMBER });
+    assert.deepEqual(calls, [{ version: NEW, model: EMBER }]);
     // Muse updates again while NEW is still being probed: no second concurrent probe.
-    const during = museCapabilityIssues(LATER);
+    const during = museCapabilityIssues(LATER, undefined, { model: SPARK });
     assert.match(during[0]!.message, new RegExp(`^Muse Code updated ${NEW} → ${LATER}: verifying`));
-    museCapabilityIssues(LATER);
-    assert.deepEqual(calls, [NEW]);
-    // NEW's verdict lands after Muse moved on: discarded, and LATER is probed next (once).
+    museCapabilityIssues(LATER, undefined, { model: SPARK });
+    assert.deepEqual(calls, [{ version: NEW, model: EMBER }]);
+    // NEW's verdict lands after Muse moved on: discarded, and LATER is probed next (once),
+    // launched with the queued observer's Spark — not the finished Ember probe's model.
     release.get(NEW)!();
     await new Promise((r) => setImmediate(r));
-    assert.deepEqual(calls, [NEW, LATER]);
+    assert.deepEqual(calls, [
+      { version: NEW, model: EMBER },
+      { version: LATER, model: SPARK },
+    ]);
     let saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
     assert.equal(saved.confirmedVersion, null);
     assert.equal(saved.lastChecked, null);
@@ -887,7 +935,10 @@ describe("muse-capability", { concurrency: false }, () => {
     assert.match(settled[0]!.message, new RegExp(`^Muse Code updated ${NEW} → ${LATER}: developer sessions no longer get`));
     for (let i = 0; i < 3; i++) museCapabilityIssues(LATER);
     assert.equal(museCapabilityCheckInFlight(), false);
-    assert.deepEqual(calls, [NEW, LATER]);
+    assert.deepEqual(calls, [
+      { version: NEW, model: EMBER },
+      { version: LATER, model: SPARK },
+    ]);
     saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
     assert.equal(saved.lastChecked.version, LATER);
   });
@@ -900,63 +951,158 @@ describe("muse-capability", { concurrency: false }, () => {
     await new Promise((r) => setImmediate(r));
     assert.equal(settled, 1);
   });
+
+  test("access denials without model context do not trigger model selection guidance", () => {
+    assert.equal(extractModelAccessError("you lack access"), null);
+    assert.equal(extractModelAccessError("you lack access to this deck/workspace"), null);
+    const refusal = `you lack access to model ${EMBER}`;
+    assert.equal(extractModelAccessError(refusal), refusal);
+  });
+
+  test("NOT-1191: Ember denial escalates by name and recovers after switching to the fallback", async () => {
+    assert.equal(resolveMuseDeveloperModel(EMBER), EMBER);
+    assert.equal(resolveMuseDeveloperModel(SPARK), SPARK);
+    assert.equal(resolveMuseDeveloperModel(null), SPARK, "unset falls back to Spark");
+    assert.equal(resolveMuseDeveloperModel(undefined), SPARK, "unset falls back to Spark");
+    assert.equal(resolveMuseDeveloperModel("muse-ember-9.9"), SPARK, "unsupported falls back to Spark");
+    assert.deepEqual([...allowedMuseModels("reviewer")], [SPARK], "reviewers stay pinned to Spark");
+    const REFUSAL = `model ${EMBER} does not exist or you lack access`;
+    assert.equal(extractModelAccessError(REFUSAL), REFUSAL);
+    assert.equal(
+      extractModelAccessError(
+        JSON.stringify({ payload: { text: JSON.stringify({ output: "does not exist or you lack access\n" }) } })
+      ),
+      "does not exist or you lack access"
+    );
+    assert.equal(extractModelAccessError(`configured ${EMBER}, server confirmed ${SPARK}`), null);
+    assert.equal(extractModelAccessError("probe session timed out"), null);
+
+    const agentId = insertMuseAgent(EMBER);
+    const launchedModels: string[] = [];
+    let verdictNew: ProbeResult = { status: "model-access", detail: REFUSAL };
+    try {
+      assert.equal(resolveCapabilityProbeModel({ agentId }), EMBER, "associated profile's Ember wins");
+      assert.equal(
+        resolveCapabilityProbeModel({ model: null, agentId }),
+        SPARK,
+        "explicit unset uses the Spark fallback"
+      );
+      assert.equal(resolveCapabilityProbeModel(), SPARK, "no associated profile -> Spark fallback");
+      assert.equal(resolveCapabilityProbeModel({ agentId: randomUUID() }), SPARK, "unknown profile -> Spark");
+
+      setMuseCapabilityProbeForTests(async (version, model) => {
+        launchedModels.push(model);
+        return version === BUILD_OLD ? { status: "capable" } : verdictNew;
+      });
+      const readForAgent = async (version: string) => {
+        museCapabilityIssues(version, undefined, { agentId });
+        await settleMuseCapabilityCheckForTests();
+        return museCapabilityIssues(version, undefined, { agentId });
+      };
+      await readForAgent(BUILD_OLD);
+      assert.equal(launchedModels.at(-1), EMBER, "the baseline probe launched with Ember");
+
+      const settled = await readForAgent(BUILD_NEW);
+      assert.deepEqual(settled, [], "with a baseline, a refused model does not block admission");
+      const refused = JSON.parse(fs.readFileSync(STATE, "utf8"));
+      assert.equal(refused.confirmedVersion, BUILD_OLD, "the prior confirmed build is kept");
+      assert.equal(refused.lastChecked.status, "model-access");
+      assert.equal(refused.lastChecked.model, EMBER, "persisted evidence names Ember");
+      assert.equal(launchedModels.at(-1), EMBER, "…exactly the model that launched (resolved once)");
+
+      const issueId = makeIssue();
+      const action = ensureMuseCapabilityEscalation(issueId);
+      assert.ok(action, "a refused model raises a human action");
+      assert.equal(action.actionType, "muse_capability");
+      assert.equal(action.requestId, museCapabilityRequestId(BUILD_NEW, "model-access"));
+      assert.match(action.reason, new RegExp(EMBER.replace(/\./g, "\\.")));
+      assert.match(action.reason, /does not exist or you lack access/);
+      assert.match(action.reason, /may be unavailable or this account may lack access/);
+      assert.match(action.reason, /check the Muse developer profile's model selection/);
+      assert.match(action.reason, new RegExp(`access to ${EMBER.replace(/\./g, "\\.")}`));
+      assert.match(action.reason, /then re-check that profile \(Agents page → Re-check capacity/);
+      assert.match(action.reason, new RegExp(`continues on the last confirmed baseline ${BUILD_OLD}`));
+      assert.match(action.reason, /previously confirmed build is kept/);
+      assert.match(action.reason, /not a Muse Code version regression/);
+      assert.doesNotMatch(action.reason, /no longer get shell\/write access/);
+      assert.doesNotMatch(action.reason, /lost developer/);
+      assert.match(action.question, new RegExp(`requested model ${EMBER.replace(/\./g, "\\.")}`));
+      assert.match(action.question, /model selection or this account's access/);
+      assert.match(action.question, /Re-check capacity; no restart needed/);
+      assert.deepEqual(JSON.parse(action.responseOptionsJson!), [
+        { choice: "acknowledge", label: "Acknowledge — keep working on baseline" },
+      ]);
+      const evidence = JSON.parse(action.evidenceJson!);
+      assert.equal(evidence.kind, "model-access");
+      assert.equal(evidence.model, EMBER);
+      assert.equal(evidence.version, BUILD_NEW);
+      assert.equal(ensureMuseCapabilityEscalation(issueId)?.id, action.id, "deduped per version and kind");
+
+      // Bounded retries to exhaustion (attempts 2 and 3), then ordinary reads stop probing.
+      const newProbes = () => launchedModels.length - 1; // minus the BUILD_OLD launch
+      ageMuseCapabilityCheckForTests(61_000);
+      await readForAgent(BUILD_NEW);
+      ageMuseCapabilityCheckForTests(122_000);
+      await readForAgent(BUILD_NEW);
+      assert.equal(newProbes(), 3, "bounded retries: three attempts, then exhausted");
+      assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).lastChecked.attempts, 3);
+      museCapabilityIssues(BUILD_NEW, undefined, { agentId });
+      assert.equal(newProbes(), 3, "exhausted: ordinary reads never re-probe");
+
+      // The operator follows the human action: check the profile's model selection.
+      // Unsetting it changes the selected model to the Spark fallback, and the supported
+      // recheck (the same force the per-agent recheck-capacity route runs) forces a fresh
+      // probe past exhaustion, in-process — no restart, no state reset.
+      setMuseAgentModel(agentId, null);
+      assert.equal(resolveCapabilityProbeModel({ agentId }), SPARK, "profile changed to unset -> Spark fallback");
+      verdictNew = { status: "capable" };
+      assert.equal(
+        recheckMuseCapability(BUILD_NEW, undefined, { agentId }),
+        true,
+        "the recheck starts a probe past exhaustion"
+      );
+      await settleMuseCapabilityCheckForTests();
+      assert.deepEqual(
+        launchedModels,
+        [EMBER, EMBER, EMBER, EMBER, SPARK],
+        "actual launches: baseline + 3 refused Ember attempts on the new build, then the recheck with the changed (unset -> Spark) selection"
+      );
+      const recovered = JSON.parse(fs.readFileSync(STATE, "utf8"));
+      assert.equal(recovered.confirmedVersion, BUILD_NEW, "1.5.0-R11039.1 confirmed by the recheck");
+      assert.equal(recovered.lastChecked.status, "capable");
+      assert.equal(recovered.lastChecked.model, SPARK, "persisted evidence names the model that launched");
+      assert.deepEqual(museCapabilityIssues(BUILD_NEW, undefined, { agentId }), []);
+    } finally {
+      deleteAgentRow(agentId);
+    }
+  });
+
 });
 
 // The real probe: one developer-posture session against the fake Muse, always a fresh `muse exec`.
 describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () => {
-  const FAKE_MUSE = path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../coordinator/fixtures/fake-muse.mjs"
-  );
+  const FAKE_MUSE = FAKE_MUSE_PATH;
 
-  // A stub Agent Deck API: only `/health` matters to the probe's cheap pre-spawn gate
-  // (the fake muse never dials the deck). Started once for this block on an ephemeral port.
-  // NOT-802 R1: the stub URL is registered test-owned — the guard requires an
-  // explicit declaration even for loopback fixtures.
-  let deckApiUrl = "";
-  let deckServer: http.Server | null = null;
+  // NOT-1191 (finding: runnable in the sandbox): this block must not listen() — sandboxed
+  // CI/dev shells deny loopback listeners (EPERM), which cancelled every test here. The
+  // probe's cheap pre-spawn deck-health gate is substituted via its `checkDeckHealth` hook
+  // instead (production default unchanged); the fake muse never dials the deck, so no
+  // server is needed. NOT-802 R1: the URLs the probe reads are registered test-owned.
+  const deckApiUrl = "http://127.0.0.1:9";
+  const DEAD_DECK_URL = "http://127.0.0.1:10";
   before(async () => {
     const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
-    await new Promise<void>((resolve) => {
-      deckServer = http
-        .createServer((req, res) => {
-          if (req.url === "/health") {
-            res.writeHead(200, { "content-type": "text/plain" });
-            res.end("ok");
-          } else {
-            res.writeHead(404);
-            res.end();
-          }
-        })
-        .listen(0, "127.0.0.1", () => {
-          deckApiUrl = `http://127.0.0.1:${(deckServer!.address() as net.AddressInfo).port}`;
-          registerTestOwnedDeckUrl(deckApiUrl);
-          // The probe hands the fake muse the derived MCP URL (API port - 1);
-          // it is never dialed, but the R1 guard requires it to be declared.
-          const mcpPort = (deckServer!.address() as net.AddressInfo).port - 1;
-          registerTestOwnedDeckUrl(`http://127.0.0.1:${mcpPort}`);
-          resolve();
-        });
-    });
+    registerTestOwnedDeckUrl(deckApiUrl);
+    registerTestOwnedDeckUrl(DEAD_DECK_URL);
+    // The probe hands the fake muse the derived MCP URL (API port - 1); it is never
+    // dialed, but the R1 guard requires it declared (registration is by origin).
+    const mcpPort = Number(new URL(deckApiUrl).port) - 1;
+    registerTestOwnedDeckUrl(`http://127.0.0.1:${mcpPort}`);
   });
-  // `closeAllConnections` first: fetch keep-alive sockets would otherwise hold the
-  // stub open and the runner would never exit.
-  after(
-    () =>
-      new Promise<void>((resolve) => {
-        if (!deckServer) return resolve();
-        deckServer.closeAllConnections();
-        deckServer.close(() => resolve());
-      })
-  );
 
-  /** A surely-closed loopback port: nothing answers, so the deck reads as unreachable. */
+  /** The unreachable-deck URL: the substituted health gate reads it as down. */
   async function deadDeckApiUrl(): Promise<string> {
-    const srv = net.createServer();
-    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-    const port = (srv.address() as net.AddressInfo).port;
-    await new Promise<void>((r) => srv.close(() => r()));
-    return `http://127.0.0.1:${port}`;
+    return DEAD_DECK_URL;
   }
 
   // The probe binds a real listed deck and preflights it before spawning; there is no
@@ -968,6 +1114,10 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     extraEnv: Record<string, string> = {},
     opts: {
       timeoutMs?: number;
+      version?: string;
+      /** NOT-1191: exact probed model passed through the launch path (undefined = none). */
+      model?: string | null;
+      resolveModel?: () => string | null | Promise<string | null>;
       listDecks?: () => Promise<
         | { ok: true; decks: Array<{ id: string; name: string }> }
         | { ok: false; code: string; message: string }
@@ -981,10 +1131,10 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     const env: Record<string, string> = {
       MUSE_CLI: FAKE_MUSE,
       FAKE_MUSE_SCENARIO: scenario,
-      FAKE_MUSE_VERSION: NEW,
+      FAKE_MUSE_VERSION: opts.version ?? NEW,
       // NOT-278: the probe runs the deck-required exec lane without a database — the endpoint
       // comes from the env override and the credential from a fake API key on stdin. The
-      // stub above answers `/health`, so the cheap pre-spawn gate passes and the fake runs.
+      // substituted health gate below passes for this URL, so the fake runs.
       AGENT_DECK_API_URL: deckApiUrl,
       META_API_KEY: "mk-test-fake-key-0123456789abcdef",
       ...extraEnv,
@@ -996,12 +1146,20 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
     registerTestOwnedDeckUrl(env.AGENT_DECK_API_URL);
     Object.assign(process.env, env);
+    // NOT-1191: no listener — the health gate is substituted: healthy unless this call
+    // pointed the probe at the dead-deck URL.
+    const checkDeckHealth = async () => env.AGENT_DECK_API_URL === deckApiUrl;
     try {
-      return await defaultMuseCapabilityProbe(NEW, {
+      const hooks = {
         timeoutMs: opts.timeoutMs,
+        resolveModel: opts.resolveModel,
+        checkDeckHealth,
         listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
-      });
+      };
+      return opts.model !== undefined
+        ? await defaultMuseCapabilityProbe(opts.version ?? NEW, opts.model, hooks)
+        : await defaultMuseCapabilityProbe(opts.version ?? NEW, hooks);
     } finally {
       for (const k of keys) {
         if (prev[k] === undefined) delete process.env[k];
@@ -1010,8 +1168,47 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     }
   }
 
+  /** The `--model` value in the actual fake-muse launch record (exactly one per launch). */
+  function recordedLaunchModel(recordPath: string): string {
+    const argv = JSON.parse(fs.readFileSync(recordPath, "utf8")).argv as string[];
+    assert.equal(
+      argv.filter((a) => a === "--model" || a.startsWith("--model=")).length,
+      1,
+      "exactly one --model in the actual probe launch"
+    );
+    return argv[argv.indexOf("--model") + 1]!;
+  }
+
+  test("Muse Dev launches a fresh exec with the configured model and falls back when unset", async () => {
+    const agentId = insertMuseAgent(EMBER);
+    const version = "1.5.0-R11039.1";
+    const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-${randomUUID()}.json`);
+    // Forward the scheduler's arguments to the real probe with offline Deck hooks.
+    setMuseCapabilityProbeForTests((version, model) =>
+      probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { version, model })
+    );
+    try {
+      resetMuseCapabilityStateForTests();
+      museCapabilityIssues(version, undefined, { agentId });
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(recordedLaunchModel(record), EMBER);
+      assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).confirmedVersion, version);
+
+      setMuseAgentModel(agentId, null);
+      recheckMuseCapability(version, undefined, { agentId });
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(recordedLaunchModel(record), SPARK);
+    } finally {
+      setMuseCapabilityProbeForTests(null);
+      resetMuseCapabilityStateForTests();
+      deleteAgentRow(agentId);
+    }
+  });
+
   test("a session that runs its shell command is capable", async () => {
-    assert.deepEqual(await probeWith("capability-shell"), { status: "capable" });
+    const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
+    assert.deepEqual(await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }), { status: "capable" });
+    assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
   });
 
   test("a session that completes without a shell call is missing shell/write", async () => {
@@ -1124,6 +1321,7 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     assert.equal(result.status, "error");
     assert.match((result as { detail: string }).detail, /1\.5\.0-R5000\.1 after probing 1\.4\.0-R4161\.1/);
   });
+
 });
 
 // NOT-278: deck-enabled developer turns always run the isolated `muse exec` lane — the shared
@@ -1131,10 +1329,7 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
 // session onto it. The capability gate still admits (or blocks) the on-disk binary; the lane is
 // always exec.
 describe("deck-enabled developer sessions always use the isolated exec lane", { concurrency: false }, () => {
-  const FAKE_MUSE = path.join(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../coordinator/fixtures/fake-muse.mjs"
-  );
+  const FAKE_MUSE = FAKE_MUSE_PATH;
 
   /** One deck-enabled developer session while a serve host exists; returns host spawn attempts. */
   async function sessionBesideServeHost(): Promise<{ exitCode: number; serveSpawns: number }> {

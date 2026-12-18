@@ -29,6 +29,9 @@ const { setRuntimeIssuesUncachedForTests, clearAgentHealthCaches } = await impor
   "../adapters/agent-health.js"
 );
 
+const { setMuseCapabilityProbeForTests, resetMuseCapabilityStateForTests, museCapabilityIssues } =
+  await import("../adapters/muse-capability.js");
+
 before(() => migrate());
 
 beforeEach(() => {
@@ -254,4 +257,56 @@ test("forced recheck never surfaces secrets from the stored cap observation", as
   const entry = getRuntimeCapacitySnapshot().runtimes.find((r) => r.runtime === "codex_local");
   assert.ok(entry?.activeCap, "capacity read still carries the active cap");
   assert.ok(!entry!.activeCap!.reason.includes(before) && !entry!.activeCap!.reason.includes(after));
+});
+
+test("POST recheck-capacity confirms an exhausted Muse build with the agent's configured model", async (t) => {
+  const app = await buildApp();
+  const agent = createAgent({
+    name: "Muse Dev",
+    runtime: "muse_code",
+    deckId: randomUUID(),
+    defaultModel: "muse-ember-1.1",
+  });
+  setAccountIdentityForTests({ muse_code: "operator@example.com" });
+  setLiveProbeForTests(probe("available"));
+  const version = "1.5.0-R11039.1";
+  const from = "1.4.28-R10562.1";
+  const file = path.join(process.env.AGENT_DEALER_HOME!, "muse-capability.json");
+  const cli = path.join(process.env.AGENT_DEALER_HOME!, "muse-version");
+  const previous = process.env.MUSE_CLI;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MUSE_CLI;
+    else process.env.MUSE_CLI = previous;
+    setMuseCapabilityProbeForTests(null);
+    resetMuseCapabilityStateForTests();
+    fs.rmSync(cli, { force: true });
+    await app.close();
+  });
+  fs.writeFileSync(cli, `#!/bin/sh\necho 'Muse Code 1.5.0 (${version})'\n`, { mode: 0o755 });
+  process.env.MUSE_CLI = cli;
+  resetMuseCapabilityStateForTests();
+  fs.writeFileSync(file, JSON.stringify({
+    confirmedVersion: from,
+    current: { version, from },
+    lastChecked: {
+      version, status: "model-access", attempts: 3, checkedAt: 1,
+      model: agent.defaultModel, detail: "model muse-ember-1.1 does not exist or you lack access",
+    },
+  }));
+  const launches: string[][] = [];
+  setMuseCapabilityProbeForTests(async (build, model) => {
+    launches.push([build, model]);
+    return { status: "capable" };
+  });
+  museCapabilityIssues(version, undefined, { agentId: agent.id });
+  assert.equal(launches.length, 0, "automatic retries remain exhausted after backoff");
+
+  const res = await app.inject({ method: "POST", url: `/api/agents/${agent.id}/recheck-capacity` });
+  assert.equal(res.statusCode, 200);
+  RecheckCapacityResult.parse(res.json());
+  assert.deepEqual(launches, [[version, "muse-ember-1.1"]]);
+  const state = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(state.confirmedVersion, version);
+  assert.equal(state.lastChecked.status, "capable");
+  assert.equal(state.lastChecked.attempts, 0);
 });

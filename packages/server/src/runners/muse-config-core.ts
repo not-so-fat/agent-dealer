@@ -45,6 +45,19 @@ export const MUSE_DEVELOPER_MODELS: readonly string[] = Object.freeze([MUSE_MODE
 export function allowedMuseModels(role: MuseRole): readonly string[] {
   return role === "developer" ? MUSE_DEVELOPER_MODELS : [MUSE_MODEL];
 }
+
+/**
+ * NOT-1191: a configured Muse developer model to the model a developer launch (or the
+ * capability probe, which is a developer session) actually runs with. A configured value in
+ * the developer allowlist (Spark or Ember) wins; unset or anything outside the list falls
+ * back to Spark (`MUSE_MODEL`) — the same fallback `buildMuseArgv` already applies when no
+ * model is selected. Reviewer selection is untouched: reviewers stay pinned to Spark.
+ */
+export function resolveMuseDeveloperModel(configured: string | null | undefined): string {
+  return typeof configured === "string" && allowedMuseModels("developer").includes(configured)
+    ? configured
+    : MUSE_MODEL;
+}
 export const AGENT_DECK_SERVER = "agent-deck";
 
 /**

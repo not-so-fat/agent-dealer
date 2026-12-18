@@ -16,7 +16,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc && cp src/db/schema.sql dist/db/schema.sql",
+    "build": "tsc && cp src/db/schema.sql dist/db/schema.sql && mkdir -p dist/coordinator/fixtures && cp src/coordinator/fixtures/fake-muse.mjs dist/coordinator/fixtures/fake-muse.mjs",
     "start": "node dist/index.js",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:migrate-to-issues": "tsx src/db/migrate-to-issues.ts",
