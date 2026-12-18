@@ -4,6 +4,20 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.4.18 — 2026-12-18
+
+Linear dependency-fetch fix (PR 318) so one malformed externalId cannot stall queued issues
+
+### Changes
+
+- Use Muse Dev’s configured model for build checks and identify model access failures (NOT-1191) (#322)
+- NOT-1195: Admit ready issues in startup recovery instead of only logging not_queued (#324)
+- Dealer: policy_escalation repair must sync base on stale-base hold (#323)
+- agent-dealer: port sentinel must not instruct stopping Deck; block worker agent-deck stop (#320)
+- NOT-1185: Clear Dealer’s stale Codex cap when a fresh single window shows capacity (#321)
+- Keep one malformed Linear id from failing the whole dependency fetch (#318)
+- Route rendered-UI issues to Claude Dev and switch Muse to Claude after an evidence-only review (#317)
+
 ## 1.4.17 — 2026-12-17
 
 Dealer no longer false-holds on finding-slug redaction, keeps PRs draft until exact-head green CI, and ships more merge-safety fixes
