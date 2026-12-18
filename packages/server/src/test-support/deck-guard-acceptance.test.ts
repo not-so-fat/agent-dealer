@@ -116,6 +116,9 @@ test("NOT-1168: EADDRINUSE with foreign listener blocks port-isolation proof ins
   assert.equal(isProductionPortIsolationBlocked(), true, "foreign listener → blocked");
   assert.equal(process.env[PRODUCTION_SENTINEL_BLOCKED_ENV], "1");
   assert.doesNotThrow(() => assertProductionPortSentinelQuiet(), "blocked runs skip the assertion");
+  await stopProductionPortSentinel();
+  assert.equal(isProductionPortIsolationBlocked(), false, "stopProductionPortSentinel clears blocked module state");
+  assert.equal(process.env[PRODUCTION_SENTINEL_BLOCKED_ENV], undefined);
 });
 
 test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listeners", async (t) => {

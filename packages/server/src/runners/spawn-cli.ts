@@ -197,7 +197,7 @@ export async function spawnCli(
   if (opts.sessionId !== undefined) {
     try {
       const scratchDir = ensureSessionScratchDir(opts.sessionId);
-      const pathForGuard = opts.exactEnv ? opts.env?.PATH : process.env.PATH;
+      const pathForGuard = opts.env?.PATH ?? process.env.PATH;
       scratchEnv = {
         ...sessionScratchEnvVars(scratchDir),
         ...workerSandboxEnvVars(pathForGuard),

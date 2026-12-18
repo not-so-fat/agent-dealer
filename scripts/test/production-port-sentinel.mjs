@@ -259,11 +259,15 @@ function listenSentinel(host, port, label) {
   });
 }
 
-/** Listeners on the shipped Deck ports; counts stray connections. Fails if either port is in use. */
+/** True when port-isolation proof cannot run (foreign listener on shipped Deck ports). */
 export function isProductionPortIsolationBlocked() {
   return portIsolationBlocked || process.env[PRODUCTION_SENTINEL_BLOCKED_ENV] === "1";
 }
 
+/**
+ * Bind loopback sentinels on the shipped Deck ports, attach to an ancestor runner's sentinel,
+ * or mark port-isolation blocked when a non-test listener (e.g. live production Deck) holds the ports.
+ */
 export async function startProductionPortSentinel() {
   connectionCount = 0;
   servers.length = 0;
@@ -321,6 +325,11 @@ async function closeServers() {
 
 export async function stopProductionPortSentinel() {
   await closeServers();
+  portIsolationBlocked = false;
+  delegated = null;
+  if (process.env[PRODUCTION_SENTINEL_BLOCKED_ENV] === "1") {
+    delete process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+  }
   if (ownedLogFd !== null) {
     try {
       fs.closeSync(ownedLogFd);
