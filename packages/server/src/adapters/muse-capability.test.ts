@@ -952,6 +952,13 @@ describe("muse-capability", { concurrency: false }, () => {
     assert.equal(settled, 1);
   });
 
+  test("access denials without model context do not trigger model selection guidance", () => {
+    assert.equal(extractModelAccessError("you lack access"), null);
+    assert.equal(extractModelAccessError("you lack access to this deck/workspace"), null);
+    const refusal = `you lack access to model ${EMBER}`;
+    assert.equal(extractModelAccessError(refusal), refusal);
+  });
+
   test("NOT-1191: Ember denial escalates by name and recovers after switching to the fallback", async () => {
     assert.equal(resolveMuseDeveloperModel(EMBER), EMBER);
     assert.equal(resolveMuseDeveloperModel(SPARK), SPARK);

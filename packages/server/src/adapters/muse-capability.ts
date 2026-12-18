@@ -422,7 +422,7 @@ function startCheck(version: string, probedModel: string): void {
     // NOT-1191: `probedModel` was resolved once by the caller before this check started;
     // that exact value launches the probe and is stamped on the verdict, so persisted
     // evidence can never name a different model than the one that launched, and a later
-    // profile change can re-arm an exhausted check (see checkDue).
+    // profile change can bypass backoff before exhaustion (see checkDue).
     let result: MuseCapabilityProbeResult;
     try {
       result = await probeImpl(version, probedModel);
@@ -985,7 +985,7 @@ export function extractHostSandboxError(logText: string): string | null {
  */
 export function extractModelAccessError(logText: string): string | null {
   const m =
-    /does not exist or you lack access[^"\n\\]{0,160}|you lack access[^"\n\\]{0,160}|no access to (?:the )?model[^"\n\\]{0,120}|model[^"\n\\]{0,60}does not exist[^"\n\\]{0,120}/i.exec(
+    /does not exist or you lack access[^"\n\\]{0,160}|you lack access to (?:the )?model\b[^"\n\\]{0,120}|no access to (?:the )?model[^"\n\\]{0,120}|model[^"\n\\]{0,60}does not exist[^"\n\\]{0,120}/i.exec(
       logText
     );
   if (!m) return null;
