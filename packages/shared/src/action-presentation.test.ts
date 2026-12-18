@@ -204,6 +204,29 @@ test("legacy actions without evidence render sensibly and lose nothing", () => {
     summary.displayOptions.map((o) => o.choice),
     ["resume", "close"]
   );
+
+  // NOT-1167: a legacy budget-spent stale-base hold (canonical reason, only
+  // mergeFailure evidence, stored repair option) displays no repair and no
+  // Sync base — the context points at the manual sync instead.
+  const legacySpentReason =
+    "Auto-merge failed: mergeable state is false " +
+    "Dealer already used 1 of 1 post-approval base sync(s) for this PR, " +
+    "so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made.";
+  const spent = summarizeHumanAction(
+    baseAction({
+      reason: legacySpentReason,
+      question: `${legacySpentReason} Merge the latest base manually, then retry the merge, or close the issue?`,
+      evidenceJson: JSON.stringify({ mergeFailure: true }),
+      responseOptionsJson: JSON.stringify([
+        { choice: "retry_merge", label: "Retry merge" },
+        { choice: "repair", label: "Another repair round" },
+        { choice: "close", label: "Close" },
+      ]),
+    })
+  );
+  assert.ok(!spent.displayOptions.some((o) => o.choice === "repair"), "legacy budget-spent hold must not display repair");
+  assert.ok(!spent.displayOptions.some((o) => o.choice === "sync_base"), "spent budget: presentation must not offer Sync base");
+  assert.match(spent.context ?? "", /manually/, "presentation points at the manual sync");
 });
 
 test("non-policy actions pass through with their own question and options", () => {
