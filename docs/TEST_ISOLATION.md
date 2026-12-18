@@ -55,7 +55,18 @@ requires the log's recorded owner to be a live ancestor process that itself
 holds all four listeners (socket inodes from `/proc/net/tcp{,6}` against the
 owner's fds on Linux, `lsof` elsewhere; unverifiable means no attach), so an
 inherited or forged value can never make another program's listener count as
-a sentinel; without one the proof skips loudly.
+a sentinel; without one the proof skips loudly. When the ports are held by a
+foreign listener (typically the live production Deck on an operator host),
+`startProductionPortSentinel` sets `AGENT_DEALER_PRODUCTION_PORT_SENTINEL_BLOCKED=1`,
+logs a warning, and the runners skip the end-of-run isolation assertion — they
+never tell workers to stop Agent Deck.
+
+**Worker sandbox (NOT-1168).** `spawnCli` with `sessionId` sets
+`AGENT_DEALER_WORKER_SANDBOX=1`, prepends `packages/server/worker-bin` to
+`PATH`, and sets `BASH_ENV` to `worker-bin/bash-env-guard.sh` so bash builtins
+(`kill`, `pkill`, `fuser`) route through guarded shims before signaling
+production Deck listeners on 1110/1111. Detection also treats
+`TMPDIR`/`TMP` containing `/agent-dealer-session-` as a worker sandbox.
 
 **R2 — HOME isolation.** The suite owns `HOME`, `XDG_*`, `AGENT_DEALER_HOME`,
 `AGENT_DECK_HOME`, `CODEX_HOME`, `CURSOR_INDIVIDUAL_HOME`, and
