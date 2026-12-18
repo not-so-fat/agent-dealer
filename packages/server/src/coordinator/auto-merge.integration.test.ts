@@ -32,6 +32,14 @@ const {
   setConflictSyncGithubForTests,
   setConflictSyncGitExecForTests,
 } = await import("./merge-conflict-sync.js");
+// NOT-1050 gate imported at top, not mid-file: the NOT-1167 tests (registered
+// far above the old NOT-967 import site) call it through makeGate1050, and a
+// name-filtered run starts them during this file's mid-file top-level awaits,
+// before a mid-file const would initialize.
+const {
+  promoteAndAwaitReadyCi: promoteAndAwaitReadyCi967,
+  READY_PROMOTED_EVENT: READY_PROMOTED_EVENT967,
+} = await import("./ready-ci-gate.js");
 
 /** Real local checkout so resolveAutoMergeCwd accepts the default legacy repo. */
 let fixtureRepo = "";
@@ -610,6 +618,87 @@ function branchContains(repo: string, sha: string, branch: string): boolean {
 }
 
 const NOT_MERGEABLE = "Pull request #42 is not mergeable: the merge commit cannot be cleanly created";
+
+// NOT-1050 ready-gate helpers, defined here (before the NOT-1167 tests that
+// use them) and run1050 as a hoisted function declaration: a name-filtered run
+// starts the NOT-1167 test during this file's mid-file top-level awaits, so a
+// later const arrow would still be in its TDZ when the test body runs.
+type Run1050 = { id: number; status: string; conclusion: string | null; event: string | null; name: string | null };
+function run1050(id: number, conclusion: string | null, name = "CI", status = "completed"): Run1050 {
+  return {
+    id,
+    status,
+    conclusion,
+    event: "pull_request",
+    name,
+  };
+}
+
+function makeGate1050(opts: {
+  head: string;
+  draft: boolean;
+  preRunsByHead?: Record<string, Run1050[]>;
+  runsByHead?: Record<string, Run1050[][]>;
+  ancestryByHead?: (head: string) => { tip: string; ancestor: boolean | null };
+  onListRuns?: (headSha: string, callIndex: number, script: { head: string; draft: boolean }) => void;
+}) {
+  const script = { head: opts.head, draft: opts.draft, log: [] as string[] };
+  const idxByHead = new Map<string, number>();
+  const gh: ReadyCiGh967 = {
+    async viewPr() {
+      script.log.push("viewPr");
+      return { isDraft: script.draft, headSha: script.head, state: "OPEN" };
+    },
+    async markReady() {
+      script.log.push("markReady");
+      script.draft = false;
+    },
+    async listRunsForHead({ headSha }) {
+      script.log.push(`listRuns ${headSha}`);
+      if (script.draft) return opts.preRunsByHead?.[headSha] ?? [];
+      const seq = opts.runsByHead?.[headSha] ?? [[]];
+      const i = idxByHead.get(headSha) ?? 0;
+      idxByHead.set(headSha, i + 1);
+      opts.onListRuns?.(headSha, i, script);
+      return seq[Math.min(i, seq.length - 1)]!;
+    },
+    async listJobsForRun() {
+      return [];
+    },
+    async readyWorkflows() {
+      return [
+        { name: "CI", pathFiltered: false },
+        { name: "Visual", pathFiltered: true },
+      ];
+    },
+    async latestBaseTip() {
+      script.log.push("latestBaseTip");
+      return opts.ancestryByHead?.(script.head).tip ?? execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
+    },
+    async isAncestor({ descendant }) {
+      const a = opts.ancestryByHead?.(descendant);
+      script.log.push(`isAncestor ${descendant}=${a?.ancestor ?? true}`);
+      return a?.ancestor ?? true;
+    },
+  };
+  const use = (timeoutMs = 60_000) => {
+    let clock = 0;
+    setReadyCiGateForTests((o) =>
+      promoteAndAwaitReadyCi967({
+        ...o,
+        timeoutMs,
+        intervalMs: 15_000,
+        gh,
+        now: () => clock,
+        sleep: async (ms) => {
+          script.log.push(`sleep ${ms}`);
+          clock += ms;
+        },
+      })
+    );
+  };
+  return { script, use };
+}
 
 test("NOT-310/NOT-747: clean base sync pushes without force, polls checks, then re-reviews the synced head before merging it", async () => {
   const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
@@ -2485,8 +2574,6 @@ test("NOT-747: a PR merged between the gate's head read and the merge call recon
 // operator to replace screenshots CI has yet to capture (#286).
 const { finalizeAutoMerge: finalizeAutoMerge967, VISUAL_REFRESH_REVIEW_EVENT: VISUAL_REFRESH_REVIEW_EVENT967 } =
   await import("./auto-merge.js");
-const { promoteAndAwaitReadyCi: promoteAndAwaitReadyCi967, READY_PROMOTED_EVENT: READY_PROMOTED_EVENT967 } =
-  await import("./ready-ci-gate.js");
 const { createIssueArtifact: createIssueArtifact967 } = await import("../repository/artifacts.js");
 const { createWorkerSession: createWorkerSession967 } = await import("../repository/worker-sessions.js");
 const { listArtifactsForIssueByKind: listArtifactsForIssueByKind967 } = await import(
@@ -3318,80 +3405,8 @@ test("NOT-967: crash after the refresh persisted but before the review was queue
 // gate and prove nothing here.
 // ---------------------------------------------------------------------------
 
-type Run1050 = { id: number; status: string; conclusion: string | null; event: string | null; name: string | null };
-const run1050 = (id: number, conclusion: string | null, name = "CI", status = "completed"): Run1050 => ({
-  id,
-  status,
-  conclusion,
-  event: "pull_request",
-  name,
-});
-
-function makeGate1050(opts: {
-  head: string;
-  draft: boolean;
-  preRunsByHead?: Record<string, Run1050[]>;
-  runsByHead?: Record<string, Run1050[][]>;
-  ancestryByHead?: (head: string) => { tip: string; ancestor: boolean | null };
-  onListRuns?: (headSha: string, callIndex: number, script: { head: string; draft: boolean }) => void;
-}) {
-  const script = { head: opts.head, draft: opts.draft, log: [] as string[] };
-  const idxByHead = new Map<string, number>();
-  const gh: ReadyCiGh967 = {
-    async viewPr() {
-      script.log.push("viewPr");
-      return { isDraft: script.draft, headSha: script.head, state: "OPEN" };
-    },
-    async markReady() {
-      script.log.push("markReady");
-      script.draft = false;
-    },
-    async listRunsForHead({ headSha }) {
-      script.log.push(`listRuns ${headSha}`);
-      if (script.draft) return opts.preRunsByHead?.[headSha] ?? [];
-      const seq = opts.runsByHead?.[headSha] ?? [[]];
-      const i = idxByHead.get(headSha) ?? 0;
-      idxByHead.set(headSha, i + 1);
-      opts.onListRuns?.(headSha, i, script);
-      return seq[Math.min(i, seq.length - 1)]!;
-    },
-    async listJobsForRun() {
-      return [];
-    },
-    async readyWorkflows() {
-      return [
-        { name: "CI", pathFiltered: false },
-        { name: "Visual", pathFiltered: true },
-      ];
-    },
-    async latestBaseTip() {
-      script.log.push("latestBaseTip");
-      return opts.ancestryByHead?.(script.head).tip ?? execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
-    },
-    async isAncestor({ descendant }) {
-      const a = opts.ancestryByHead?.(descendant);
-      script.log.push(`isAncestor ${descendant}=${a?.ancestor ?? true}`);
-      return a?.ancestor ?? true;
-    },
-  };
-  const use = (timeoutMs = 60_000) => {
-    let clock = 0;
-    setReadyCiGateForTests((o) =>
-      promoteAndAwaitReadyCi967({
-        ...o,
-        timeoutMs,
-        intervalMs: 15_000,
-        gh,
-        now: () => clock,
-        sleep: async (ms) => {
-          script.log.push(`sleep ${ms}`);
-          clock += ms;
-        },
-      })
-    );
-  };
-  return { script, use };
-}
+// Run1050/run1050/makeGate1050 live above the NOT-1167 tests (after
+// NOT_MERGEABLE) so name-filtered runs never hit their TDZ; see there.
 
 function handoff1050(headSha: string) {
   return { ...cleanHandoff, headSha };
