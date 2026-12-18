@@ -1137,6 +1137,63 @@ describe("muse-capability", { concurrency: false }, () => {
     }
   });
 
+  // Repair (forced-recheck-preserves-stale-pending-model): an Ember probe in flight
+  // with another Ember source already queued must not swallow a later forced recheck
+  // for a profile since changed to Spark. The chained probe launches (and persists)
+  // the rechecking profile's current model, never the stale queued one — and a later
+  // ordinary (non-forced) read must not downgrade that forced pending entry.
+  test("NOT-1191 repair: forced recheck supersedes a stale same-version pending model", async () => {
+    const agentId = insertMuseAgent(EMBER);
+    const otherAgentId = insertMuseAgent(EMBER);
+    const launchedModels: string[] = [];
+    let releaseFirst!: () => void;
+    let firstCall = true;
+    const refusal = `model ${EMBER} does not exist or you lack access`;
+    try {
+      setMuseCapabilityProbeForTests(async (_version, model) => {
+        launchedModels.push(model);
+        if (firstCall) {
+          firstCall = false;
+          await new Promise<void>((r) => (releaseFirst = r));
+          return { status: "model-access" as const, detail: refusal };
+        }
+        return model === SPARK
+          ? { status: "capable" as const }
+          : { status: "model-access" as const, detail: refusal };
+      });
+      // Ember probe in flight; a second Ember health read queues an Ember pending entry.
+      museCapabilityIssues(BUILD_NEW, undefined, { agentId });
+      museCapabilityIssues(BUILD_NEW, undefined, { agentId: otherAgentId });
+      assert.deepEqual(launchedModels, [EMBER], "second Ember read queues behind the launch");
+      assert.equal(museCapabilityCheckInFlight(), true);
+      // The second profile is changed to Spark and its Re-check capacity action runs
+      // before the Ember probe settles: the forced recheck must supersede the pending Ember.
+      setMuseAgentModel(otherAgentId, SPARK);
+      assert.equal(
+        recheckMuseCapability(BUILD_NEW, undefined, { agentId: otherAgentId }),
+        true,
+        "forced recheck queues behind the in-flight Ember probe"
+      );
+      // A later ordinary Ember read must not downgrade the forced Spark pending entry.
+      museCapabilityIssues(BUILD_NEW, undefined, { agentId });
+      assert.deepEqual(launchedModels, [EMBER], "still serialized behind the first probe");
+      releaseFirst();
+      await settleMuseCapabilityCheckForTests();
+      assert.deepEqual(
+        launchedModels,
+        [EMBER, SPARK],
+        "chained forced probe launches the rechecking profile's Spark, not the stale pending Ember"
+      );
+      const saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
+      assert.equal(saved.lastChecked.model, SPARK, "persisted evidence names Spark");
+      assert.equal(saved.lastChecked.status, "capable");
+      assert.equal(saved.confirmedVersion, BUILD_NEW, "1.5.0-R11039.1 confirmed by the forced Spark probe");
+    } finally {
+      deleteAgentRow(agentId);
+      deleteAgentRow(otherAgentId);
+    }
+  });
+
 });
 
 // The real probe: one developer-posture session against the fake Muse, always a fresh `muse exec`.

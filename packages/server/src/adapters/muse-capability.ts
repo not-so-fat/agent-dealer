@@ -127,8 +127,10 @@ let inFlight: { version: string; model: string; promise: Promise<void> } | null 
  * Repair (NOT-1191 round 3): the caller queued behind `inFlight`. Concurrent health reads
  * (one per Muse profile) race to `museCapabilityIssues`; without this slot the loser's
  * associated profile/model was discarded and whichever `muse --version` finished first
- * launched the paid probe. The first queued source for a version wins its model (a forced
- * recheck still forces); a queued source for a newer version replaces an older queued one.
+ * launched the paid probe. The first queued source for a version wins its model among
+ * ordinary reads; a forced recheck supersedes a stale pending entry with THIS profile's
+ * current model (and a later ordinary read never downgrades it); a queued source for a
+ * newer version replaces an older queued one.
  * Consumed when the running probe settles: it launches only if still due (or forced) for
  * that exact version/model, so a conclusive first verdict never spends a second probe.
  */
@@ -136,7 +138,12 @@ let pendingCheck: { version: string; model: string; force: boolean } | null = nu
 
 function queuePendingCheck(version: string, model: string, force: boolean): void {
   if (pendingCheck?.version === version) {
-    pendingCheck = { version, model: pendingCheck.model, force: pendingCheck.force || force };
+    // A forced recheck is an explicit operator action for THIS profile: its model
+    // supersedes any stale same-version pending source. An ordinary read keeps the
+    // queued model (first source wins) and never clears a queued force.
+    pendingCheck = force
+      ? { version, model, force: true }
+      : { version, model: pendingCheck.model, force: pendingCheck.force };
     return;
   }
   pendingCheck = { version, model, force };
