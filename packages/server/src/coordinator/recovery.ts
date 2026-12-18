@@ -36,7 +36,7 @@ import {
   transitionIssue,
 } from "../repository/issues.js";
 import { listHumanActionsForIssue } from "../repository/human-actions.js";
-import { getQueuedEntryForIssue } from "../repository/queue-entries.js";
+import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/queue-entries.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
@@ -60,7 +60,7 @@ import { activeClockJumpGrace, type ClockJump } from "./clock-jump.js";
 import { COORDINATOR_PROCESS_OWNER, inspectWorkerProcess, terminateWorkerProcess } from "./process-liveness.js";
 import { maxAliveHoldMsFor } from "./session-timeouts.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
-import { abortIssue, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
+import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
 import {
   GH_MERGE_TIMEOUT_MS,
   isAutoMergeInFlight,
@@ -722,8 +722,10 @@ export async function recoverCoordinator(opts?: {
 // writes are: persist a PR it found for the issue's own branch (fill-only), re-enqueue one
 // work item for a stranded issue (keyed, so a repeat is a no-op), complete an issue whose
 // confirmed-MERGED PR landed while Dealer was down (through abortIssue's existing
-// external-merge path), or escalate to needs_human with a concrete reason. A leased item
-// is never touched here — lease recovery owns it, fenced by the lease token.
+// external-merge path), escalate to needs_human with a concrete reason, or admit a
+// `ready`, readiness-passing issue that has no queue row through the existing queue
+// mechanism (NOT-1195 — a row write only; the admitter still owns slot/blocker gates).
+// A leased item is never touched here — lease recovery owns it, fenced by the lease token.
 // ------------------------------------------------------------------------------------
 
 export type ReconcileVerdict =
@@ -741,9 +743,11 @@ export type ReconcileVerdict =
   | "human_wait"
   /** final_review parked for the auto-merge finalizer (recoverStrandedAutoMerges owns it). */
   | "auto_merge_wait"
-  /** Admission queue wait: a `ready` issue with no workflow and a live queue row. */
+  /** Admission queue wait: a `ready` issue with no workflow and a live queue row
+   * (including one this pass just admitted — see the `detail`). */
   | "queued"
-  /** A `ready` issue with no workflow and no queue row — filed, never admitted. */
+  /** A `ready` issue with no workflow and no queue row that this pass did not admit
+   * (readiness failing, or admission refused) — filed, never admitted. */
   | "not_queued"
   /** Escalated to needs_human by this pass, with a concrete reason. */
   | "escalated"
@@ -923,16 +927,49 @@ async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
   const base = { issueId: snapshot.id, status: snapshot.status };
   if (!instance) {
     // `ready` only means filed: `enqueue:false` creates a draft the admitter never
-    // sees. Report `queued` only with a live queue row; anything else without an
-    // instance has no workflow to resume and is not this pass's to invent.
+    // sees. NOT-1195: a ready issue whose readiness passes is admitted here through
+    // the existing queue mechanism — idempotent (the partial unique index keeps a
+    // repeat pass at one row) and a row write only, so the admitter still applies
+    // slot limits and blocked-by dependencies before starting anything. `queued`
+    // is still reported only with a live queue row (NOT-1093): what this pass does
+    // not admit — readiness failing, or admission refused — stays `not_queued`
+    // and gets no row.
     if (snapshot.status !== "ready") return null;
-    return getQueuedEntryForIssue(snapshot.id)
-      ? { ...base, verdict: "queued" }
-      : {
-          ...base,
-          verdict: "not_queued",
-          detail: "ready but not in the admission queue; POST /api/queue to admit",
-        };
+    if (getQueuedEntryForIssue(snapshot.id)) return { ...base, verdict: "queued" };
+    const fresh = getIssue(snapshot.id) ?? snapshot;
+    if (!checkIssueReadiness(fresh).ok) {
+      return {
+        ...base,
+        verdict: "not_queued",
+        detail: "ready but not in the admission queue; POST /api/queue to admit",
+      };
+    }
+    try {
+      const { entry, created } = enqueueIssueWithOutcome(snapshot.id);
+      if (!created) {
+        // A concurrent enqueue won the race between the check above and the insert;
+        // the live row makes `queued` truthful, with no second admission to log.
+        return { ...base, verdict: "queued" };
+      }
+      console.warn("[coordinator] recovery admitted ready issue to the admission queue", {
+        issueId: snapshot.id,
+        queueEntryId: entry.id,
+        position: entry.position,
+      });
+      return {
+        ...base,
+        verdict: "queued",
+        detail: `admitted by startup recovery: ready but was not in the admission queue (queue entry ${entry.id})`,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.error("[coordinator] recovery could not admit ready issue", { issueId: snapshot.id, reason });
+      return {
+        ...base,
+        verdict: "not_queued",
+        detail: `ready but not in the admission queue; recovery admission failed: ${reason}`,
+      };
+    }
   }
 
   // 1. A leased item belongs to lease recovery. Classify the worker; never touch GitHub

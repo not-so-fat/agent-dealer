@@ -581,8 +581,9 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   const otherHostChild = spawnLiveChild();
   recordSessionProcess(unknown.sessionId, otherHostChild.pid, OTHER_HOST, otherHostChild.startTime);
 
-  // not_queued: created, never enqueued, never started — a draft the admitter never sees.
-  const notQueued = newIssue();
+  // admitted: created, never enqueued, never started — a draft the admitter never
+  // sees, so recovery admits it (NOT-1195) instead of only logging not_queued.
+  const admitted = newIssue();
 
   // queued: created and enqueued, not yet admitted.
   const enqueued = newIssue();
@@ -632,8 +633,8 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   assert.equal(getWorkItem(unknown.itemId)!.status, "dead");
   assert.equal(await exitedWithin(otherHostChild, 200), "still-running", "do not signal an unknown process");
 
-  assert.equal(verdictFor(first, notQueued), "not_queued");
-  assert.equal(getQueuedEntryForIssue(notQueued), null, "recovery stays read-only: no queue row created");
+  assert.equal(verdictFor(first, admitted), "queued", "NOT-1195: recovery admits it, so a live row backs queued");
+  assert.ok(getQueuedEntryForIssue(admitted), "recovery created the queue row through the existing mechanism");
   assert.equal(verdictFor(first, enqueued), "queued");
   assert.equal(verdictFor(first, reviewing), "pending_next_step");
   assert.equal(getWorkItem(reviewerItem.id)!.status, "pending", "the required review on this head stands");
@@ -662,6 +663,8 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   }
   assert.equal(activeItems(dead.issueId).length, 1);
   assert.equal(reconciledEvents(reviewing).length, 1, "a repeated pass in the same startup adds no duplicate evidence");
+  assert.equal(reconciledEvents(admitted).length, 1, "the admitted issue is not re-evidenced on a repeat pass");
+  assert.ok(getQueuedEntryForIssue(admitted), "still exactly the one row the first pass admitted");
   assert.ok(gh.lists.includes(`issue-${dead.issueId}`));
   assert.ok(!gh.lists.includes(`issue-${live.issueId}`));
   assert.equal(mergeCalls, 0, "recovery never merges");

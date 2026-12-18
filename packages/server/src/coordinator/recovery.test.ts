@@ -26,7 +26,8 @@ const {
   finishWorkItem,
   refreshHeartbeat} = await import("../repository/work-items.js");
 const { startWorkflow } = await import("./commands.js");
-const { recoverCoordinator } = await import("./recovery.js");
+const { recoverCoordinator, reconcileInFlightIssues, setRecoveryRemoteForTests } = await import("./recovery.js");
+const { enqueueIssue, getQueuedEntryForIssue } = await import("../repository/queue-entries.js");
 const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
   "../capacity/live-probe.js"
 );
@@ -405,5 +406,121 @@ test("NOT-733: an expired lease on a runtime with live capacity reclaims instead
     setAccountIdentityForTests(null);
     resetLiveProbeStateForTests();
     clearAllRuntimeAvailability();
+  }
+});
+
+// ------------------------------------------------- NOT-1195: recovery admits ready issues
+
+/** Park every earlier test's issue so each reconcile case sees only its own. */
+function isolateForReconcile(): void {
+  getDb().exec("UPDATE issues SET status = 'closed' WHERE status NOT IN ('done', 'closed')");
+  getDb().exec("DELETE FROM queue_entries");
+  setRecoveryRemoteForTests({
+    async viewPr() {
+      throw new Error("no PR in the recovery test fake");
+    },
+    async listBranchPrs() {
+      return [];
+    },
+  });
+}
+
+function queuedRowCount(issueId: string): number {
+  const row = getDb()
+    .prepare("SELECT COUNT(*) AS n FROM queue_entries WHERE issue_id = ? AND state = 'queued'")
+    .get(issueId) as { n: number };
+  return row.n;
+}
+
+async function withCapturedWarns<T>(run: () => Promise<T>): Promise<{ result: T; warns: string[] }> {
+  const warns: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warns.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+  };
+  try {
+    return { result: await run(), warns };
+  } finally {
+    console.warn = original;
+  }
+}
+
+test("NOT-1195: startup recovery admits a ready, readiness-ok issue with no queue row exactly once and logs it", async () => {
+  isolateForReconcile();
+  try {
+    const issueId = newIssue();
+    assert.equal(getQueuedEntryForIssue(issueId), null, "starts unqueued — the NOT-1093 not_queued shape");
+
+    const { result, warns } = await withCapturedWarns(() =>
+      reconcileInFlightIssues({ startupId: "not1195-admit" })
+    );
+    const entry = result.find((r) => r.issueId === issueId)!;
+    assert.equal(entry.verdict, "queued", "a live queue row now backs the queued verdict");
+    assert.match(entry.detail ?? "", /admitted by startup recovery/);
+    assert.equal(queuedRowCount(issueId), 1, "exactly one queue row after reconcile");
+    assert.ok(getQueuedEntryForIssue(issueId));
+    assert.ok(
+      warns.some((w) => w.includes(issueId) && /recovery admitted/.test(w)),
+      `admission logged with the issue id (warns: ${warns.join(" | ")})`
+    );
+    // Row write only: admission must not force-start the issue here.
+    assert.equal(getIssue(issueId)!.status, "ready");
+    assert.equal(getActiveWorkflowInstance(issueId), null);
+
+    // A second identical pass — same startup, then a fresh one — admits nothing again.
+    for (const startupId of ["not1195-admit", "not1195-admit-again"]) {
+      const again = await reconcileInFlightIssues({ startupId });
+      assert.equal(again.find((r) => r.issueId === issueId)!.verdict, "queued");
+      assert.equal(queuedRowCount(issueId), 1, `still one queue row after pass ${startupId}`);
+    }
+  } finally {
+    setRecoveryRemoteForTests(null);
+  }
+});
+
+test("NOT-1195: recovery does not double-admit an already queued issue", async () => {
+  isolateForReconcile();
+  try {
+    const issueId = newIssue();
+    enqueueIssue(issueId);
+    assert.equal(queuedRowCount(issueId), 1);
+
+    for (const startupId of ["not1195-queued", "not1195-queued"]) {
+      const { result, warns } = await withCapturedWarns(() =>
+        reconcileInFlightIssues({ startupId })
+      );
+      assert.equal(result.find((r) => r.issueId === issueId)!.verdict, "queued");
+      assert.equal(queuedRowCount(issueId), 1, "the existing row is kept, no second admission");
+      assert.equal(
+        warns.filter((w) => w.includes(issueId) && /recovery admitted/.test(w)).length,
+        0,
+        "no admission logged for an issue that was already queued"
+      );
+    }
+    assert.equal(getIssue(issueId)!.status, "ready", "still waiting on the admitter, not started by recovery");
+  } finally {
+    setRecoveryRemoteForTests(null);
+  }
+});
+
+test("NOT-1195: issues outside scope get no queue row and are never reported queued without one", async () => {
+  isolateForReconcile();
+  try {
+    // Not ready (and no workflow): untouched, no verdict entry at all.
+    const notReadyId = newIssue();
+    getDb().prepare("UPDATE issues SET status = 'needs_human' WHERE id = ?").run(notReadyId);
+
+    // Ready but readiness failing: still not_queued (NOT-1093 truthfulness), no row.
+    const notOkId = newIssue();
+    getDb().prepare("UPDATE issues SET acceptance_criteria = '' WHERE id = ?").run(notOkId);
+
+    const result = await reconcileInFlightIssues({ startupId: "not1195-scope" });
+    assert.equal(result.find((r) => r.issueId === notReadyId), undefined);
+    assert.equal(queuedRowCount(notReadyId), 0);
+    assert.equal(result.find((r) => r.issueId === notOkId)!.verdict, "not_queued");
+    assert.equal(queuedRowCount(notOkId), 0);
+    assert.equal(getQueuedEntryForIssue(notOkId), null);
+  } finally {
+    setRecoveryRemoteForTests(null);
   }
 });
