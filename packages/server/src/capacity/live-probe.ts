@@ -53,6 +53,7 @@ import {
   currentAccountKey,
   displayAccountIdentity,
 } from "./account-identity.js";
+import { DEFAULT_STALE_AFTER_MS } from "./adapter.js";
 import {
   readCodexAppServerCapacity,
   type CodexAppServerReadResult,
@@ -334,11 +335,32 @@ function remainingOf(window: { usedPercent?: number | null; usedFraction?: numbe
 }
 
 /**
- * Codex verdict from one fresh `account/rateLimits/read`. Only the critical
- * 5H/1W pair gates turns: a verified exhausted critical window means capped;
- * a complete pair with headroom means available; anything else — a partial
- * pair, non-critical-only buckets, or no usable windows — is unknown, never
- * available. Non-critical buckets never decide on their own.
+ * Fresh = observed inside the window's stale horizon. A missing or
+ * unparseable stamp counts as fresh — production reads always stamp the
+ * read time, so this only matters for direct mapper callers.
+ */
+function isFreshCodexWindow(
+  window: { observedAt?: string; staleAfterMs?: number | null },
+  nowMs: number
+): boolean {
+  if (!window.observedAt) return true;
+  const observedMs = Date.parse(window.observedAt);
+  if (!Number.isFinite(observedMs)) return true;
+  const staleAfterMs = window.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
+  return nowMs - observedMs <= staleAfterMs;
+}
+
+/**
+ * Codex verdict from one fresh `account/rateLimits/read` (NOT-1185).
+ * Usable evidence is a critical 5H/1W window with a valid scale observed
+ * inside its stale horizon: any usable exhausted window caps (with its
+ * reset); otherwise at least one usable window with headroom is
+ * available. Codex may legitimately report only one of the pair — e.g.
+ * only the weekly window at full remaining after a reset — and requiring
+ * both windows kept answering unknown, which honored a stale stored cap
+ * indefinitely. Anything else — empty, stale-only, invalid-only, failed,
+ * or non-critical-only readings — is unknown, never available.
+ * Non-critical buckets never decide on their own.
  */
 export function mapCodexReadToProbe(
   read: Pick<CodexAppServerReadResult, "windows" | "unavailable">,
@@ -347,8 +369,13 @@ export function mapCodexReadToProbe(
 ): LiveProbeResult {
   const observedAt = new Date(nowMs).toISOString();
   const critical = read.windows.filter((w) => w.criticalRole === "five_hour" || w.criticalRole === "weekly");
-  const withRemaining = critical.map((w) => ({ window: w, remaining: remainingOf(w) }));
-  const exhausted = withRemaining.find((c) => c.remaining !== null && c.remaining <= 0);
+  const usable = critical
+    .map((w) => ({ window: w, remaining: remainingOf(w) }))
+    .filter(
+      (c): c is { window: (typeof critical)[number]; remaining: number } =>
+        c.remaining !== null && isFreshCodexWindow(c.window, nowMs)
+    );
+  const exhausted = usable.find((c) => c.remaining <= 0);
   if (exhausted) {
     const windowLabel = exhausted.window.criticalRole === "weekly" ? "weekly" : "5-hour";
     const resetAt = exhausted.window.resetAt ?? null;
@@ -360,16 +387,11 @@ export function mapCodexReadToProbe(
       observedAt,
     };
   }
-  const roles = new Set(
-    withRemaining
-      .filter((c) => c.remaining !== null && c.remaining > 0)
-      .map((c) => c.window.criticalRole)
-  );
-  if (roles.has("five_hour") && roles.has("weekly")) {
+  if (usable.some((c) => c.remaining > 0)) {
     return { status: "available", accountId, resetAt: null, providerMessage: null, observedAt };
   }
-  if (withRemaining.some((c) => c.remaining !== null && c.remaining > 0)) {
-    return unknownResult(accountId, "codex capacity reading incomplete (5H/1W pair required)", nowMs);
+  if (critical.length > 0) {
+    return unknownResult(accountId, "codex capacity reading has no fresh usable window", nowMs);
   }
   const reason = read.unavailable[0]?.reason ?? "missing";
   const message =

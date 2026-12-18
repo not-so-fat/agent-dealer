@@ -826,6 +826,85 @@ describe("live-probe resolve", { concurrency: false }, () => {
     }
     assert.equal(calls, 0);
   });
+
+  // NOT-1185 stored-cap recheck path: the stubbed live probe is the real
+  // Codex mapper over a single-window read, so these prove the resolve
+  // gate clears (or keeps) the stored row on that exact verdict.
+  function codexSingleWindowProbe(windows: Array<Record<string, unknown>>) {
+    return () =>
+      mapCodexReadToProbe(
+        {
+          windows: windows.map((w) => ({
+            windowKey: "w",
+            providerBucket: "secondary",
+            providerLabel: "secondary",
+            source: "supported_protocol",
+            observedAt: new Date().toISOString(),
+            ...w,
+          })) as never,
+          unavailable: [],
+        },
+        "o***@example.com",
+        Date.now()
+      );
+  }
+
+  test("NOT-1185: stored codex cap clears on a fresh weekly-only recheck", async () => {
+    recordCap("codex_local");
+    setLiveProbeForTests(
+      codexSingleWindowProbe([{ usedPercent: 0, durationMinutes: 10080, criticalRole: "weekly" }])
+    );
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "available");
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("NOT-1185: stored codex cap clears on a fresh five-hour-only recheck", async () => {
+    recordCap("codex_local");
+    setLiveProbeForTests(
+      codexSingleWindowProbe([{ usedPercent: 10, durationMinutes: 300, criticalRole: "five_hour" }])
+    );
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "available");
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+  });
+
+  test("NOT-1185: exhausted single-window recheck keeps the cap with the fresh reset", async () => {
+    const resetAt = new Date(Date.now() + 6 * 24 * 3600_000).toISOString();
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000 });
+    setLiveProbeForTests(
+      codexSingleWindowProbe([{ usedPercent: 100, durationMinutes: 10080, criticalRole: "weekly", resetAt }])
+    );
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.probe?.status, "capped");
+    assert.equal(resolved.until, resetAt);
+    assert.match(resolved.reason!, /codex weekly window exhausted/);
+    assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resetAt);
+  });
+
+  test("NOT-1185: stale-only single-window recheck cannot clear the stored cap", async () => {
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000, reason: "codex_local usage capped — stay" });
+    setLiveProbeForTests(
+      codexSingleWindowProbe([
+        {
+          usedPercent: 0,
+          durationMinutes: 10080,
+          criticalRole: "weekly",
+          observedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+        },
+      ])
+    );
+    const resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.probe?.status, "unknown");
+    assert.equal(resolved.reason, "codex_local usage capped — stay");
+    assert.ok(readRuntimeCapRow("codex_local"), "stale evidence must not clear the row");
+  });
 });
 
 describe("live-probe mappers", { concurrency: false }, () => {
@@ -901,29 +980,49 @@ describe("live-probe mappers", { concurrency: false }, () => {
     assert.equal(out.status, "unknown");
   });
 
-  test("codex round 3: 5H-only reading is unknown (weekly not verified)", () => {
+  // NOT-1185: a fresh single critical window with headroom is usable
+  // evidence on its own — requiring the full 5H/1W pair kept reporting
+  // unknown (and honoring a stale Dec 21 cap) after a Dec 17 reset when
+  // Codex reported only the fresh weekly window.
+  test("codex NOT-1185: five-hour-only reading with headroom is available", () => {
     const out = mapCodexReadToProbe(
       {
-        windows: [codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" })],
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 40,
+            durationMinutes: 300,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
         unavailable: [],
       },
       null,
       NOW
     );
-    assert.equal(out.status, "unknown");
-    assert.match(out.providerMessage!, /incomplete/);
+    assert.equal(out.status, "available");
   });
 
-  test("codex round 3: unparsable weekly alongside healthy 5H is unknown", () => {
+  test("codex NOT-1185: healthy 5H with an unparsable weekly sibling is available", () => {
     const out = mapCodexReadToProbe(
       {
-        windows: [codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" })],
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 40,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
         unavailable: [{ windowKey: "w2", providerBucket: "secondary", providerLabel: "s", reason: "unparsable" }],
       },
       null,
       NOW
     );
-    assert.equal(out.status, "unknown");
+    assert.equal(out.status, "available");
   });
 
   test("codex round 3: non-critical-only buckets are unknown even with headroom", () => {
@@ -964,6 +1063,199 @@ describe("live-probe mappers", { concurrency: false }, () => {
     );
     assert.equal(out.status, "capped");
     assert.equal(out.resetAt, RESET);
+  });
+
+  test("codex NOT-1185: fresh weekly-only window at full remaining is available", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      "o***@example.com",
+      NOW
+    );
+    assert.equal(out.status, "available");
+    assert.equal(out.accountId, "o***@example.com");
+    assert.equal(out.resetAt, null);
+    assert.equal(out.providerMessage, null);
+  });
+
+  test("codex NOT-1185: fresh weekly-only exhausted window caps with its reset", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 100,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "capped");
+    assert.equal(out.resetAt, RESET);
+    assert.equal(out.providerMessage, `codex weekly window exhausted — resets ${RESET}`);
+  });
+
+  test("codex NOT-1185: exhausted weekly alongside healthy 5H still caps", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 10,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 100,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "capped");
+    assert.match(out.providerMessage!, /^codex weekly window exhausted/);
+  });
+
+  test("codex NOT-1185: stale-only healthy weekly is unknown, never available", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW - 2 * 3600_000).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("codex NOT-1185: stale-only exhausted weekly stays unknown (no usable evidence)", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 100,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW - 2 * 3600_000).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("codex NOT-1185: fresh healthy weekly wins over a stale exhausted sibling", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 100,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW - 2 * 3600_000).toISOString(),
+          }),
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "available");
+  });
+
+  test("codex NOT-1185: invalid-only critical window is unknown", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "unknown");
+  });
+
+  test("codex NOT-1185: fresh healthy weekly alongside an invalid sibling is available", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "available");
   });
 
   test("fresh pair: exhausted 5H caps, complete headroom is available, partial is unknown", () => {
@@ -1058,6 +1350,18 @@ describe("live-probe real probers", { concurrency: false }, () => {
       env: { FAKE_CODEX_MODE: "auth-error", FAKE_CODEX_NOW_MS: String(now) },
     });
     assert.equal(auth.status, "unknown");
+  });
+
+  test("codex via fake app-server NOT-1185: weekly-only fresh window is available", async () => {
+    const now = Date.now();
+    const out = await probeCodexLiveCapacity({
+      command: process.execPath,
+      args: [FAKE_CODEX],
+      timeoutMs: 10_000,
+      nowMs: now,
+      env: { FAKE_CODEX_MODE: "weekly-only", FAKE_CODEX_NOW_MS: String(now) },
+    });
+    assert.equal(out.status, "available");
   });
 
   function claudeUsageNdjson(now: number, fiveHourPercent: number, weeklyPercent: number): string {
