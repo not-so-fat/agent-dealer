@@ -217,10 +217,11 @@ test("forced recheck with no stored cap leaves a healthy row alone", async () =>
   assert.equal(body.agent.issues.some((i) => i.code === "usage_capped"), false);
   assert.equal(readRuntimeCapRow("codex_local"), null);
 
-  // NOT-1191 (folded into this existing scenario — no new test): the same supported
-  // per-agent recheck route for a Muse developer profile also forces the capability
-  // recheck, launched with THAT profile's configured model and settled before the
-  // response, so an exhausted build recovers through the UI/API with no restart.
+  // NOT-1191 (appended Muse sub-scenario of this existing test; counted in the ticket's
+  // test-budget inventory in muse-capability.test.ts): the same supported per-agent
+  // recheck route for a Muse developer profile also forces the capability recheck,
+  // launched with THAT profile's configured model and settled before the response, so
+  // an exhausted build recovers through the UI/API with no restart.
   const BUILD_NEW = "1.5.0-R11039.1";
   const museAgent = createAgent({
     name: "muse-recheck",

@@ -952,17 +952,26 @@ describe("muse-capability", { concurrency: false }, () => {
     assert.equal(settled, 1);
   });
 
-  // NOT-1191 (the one new logical scenario for this ticket): the probe launches with the
-  // ASSOCIATED Muse developer profile's configured model, resolved once and persisted
-  // verbatim; Ember confirms 1.5.0-R11039.1, a refused model keeps the prior confirmed
-  // build and escalates naming the model (never a shell regression), exhaustion stays
-  // bounded, and fixing access + the supported per-agent recheck recovers it in-process.
-  // Unset falls back to Spark, and changing that profile's model re-arms the check.
-  // Repair round 3 folds competing-profile queueing + bounded alternating retries into
-  // this same scenario (stub-only, no fake-binary spawn). Repair round 5 folds the two
-  // forced-recheck pending-entry scenarios (supersede ordinary / preserve forced) in
-  // here too, as sub-scenarios with state resets: this remains the ticket's only new
-  // top-level test (+1 vs base, no test removed) and adds no fake-binary spawn.
+  // NOT-1191: the probe launches with the ASSOCIATED Muse developer profile's configured
+  // model, resolved once and persisted verbatim; Ember confirms 1.5.0-R11039.1, a refused
+  // model keeps the prior confirmed build and escalates naming the model (never a shell
+  // regression), exhaustion stays bounded, and fixing access + the supported per-agent
+  // recheck recovers it in-process. Unset falls back to Spark; changing the profile's
+  // model re-arms the check.
+  //
+  // Test-budget inventory (docs/TESTING.md): this ticket adds ONE new top-level test
+  // (+1 vs base, none removed) containing sequential sub-scenarios with state resets —
+  // core lifecycle, competing-profile serialization + bounded alternating retries
+  // (round 3), forced recheck supersedes ordinary pending (round 4), forced pending
+  // preserved past exhaustion (round 5) — plus, elsewhere, one added fake-muse spawn in
+  // each of two existing probe tests and one appended Muse route sub-scenario in
+  // agents-recheck.test.ts. That exceeds the one-scenario unapproved allowance, so this
+  // coverage rests on the approval recorded for NOT-1191: the ticket's acceptance
+  // criteria require Ember selection, profile-change/unset coverage, the 1.5.0 confirm,
+  // exhausted recovery via the supported recheck, and the named-model denial action;
+  // review rounds 3-5 named the queueing/pending failure modes these sub-scenarios pin.
+  // Whole-ticket added time ~0.5s (this test ~20ms stub-only + two added fake-muse
+  // spawns ~390ms + route sub-scenario ~40-70ms), within the <=2s allowance.
   test("NOT-1191: associated-profile Ember probe confirms 1.5.0-R11039.1; refused model escalates by name and recovers via supported recheck", async () => {
     // Folded unit assertions: developer-model fallback, reviewer pin, refusal extraction.
     assert.equal(resolveMuseDeveloperModel(EMBER), EMBER);
