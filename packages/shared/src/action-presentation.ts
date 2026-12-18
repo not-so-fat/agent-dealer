@@ -308,16 +308,28 @@ export function summarizeHumanAction(action: ActionPresentationInput): ActionSum
         primaryChoice: primaryChoiceFor(options),
         details,
       };
-    case "merge-failure":
+    case "merge-failure": {
+      const staleOnly =
+        action.reason.includes("(stale base)") &&
+        !(Array.isArray(parseEvidence(action)["conflictingFiles"]) &&
+          (parseEvidence(action)["conflictingFiles"] as unknown[]).length > 0);
+      const offersRepair = options.some((o) => o.choice === "repair");
       return {
         kind,
-        title: "The merge failed after approval — retry it?",
-        context: "The work is already approved; retrying the merge publishes the same commits without a new developer round.",
+        title:
+          staleOnly && !offersRepair
+            ? "The PR branch is behind the base — sync before merging"
+            : "The merge failed after approval — retry it?",
+        context:
+          staleOnly && !offersRepair
+            ? "A code-only repair round cannot fix ancestry. Merge the latest base into the PR branch (Sync base when budget remains), then retry the merge."
+            : "The work is already approved; retrying the merge publishes the same commits without a new developer round.",
         safeResume: false,
         displayOptions: options,
         primaryChoice: primaryChoiceFor(options),
         details,
       };
+    }
     case "reviewer-retry":
       return {
         kind,
