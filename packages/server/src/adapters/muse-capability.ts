@@ -334,7 +334,7 @@ function issueFor(checked: CheckedVersion, from: string | null, exhausted = fals
           `Muse Code ${checked.version} capability check requested model ${model} but the model could not be used (${checked.detail}) — ` +
           `the model may be unavailable or this account may lack access to it. ` +
           `Check the Muse developer profile's model selection or this account's access to ${model}, then re-check that profile (Agents page → Re-check capacity; no restart needed). ` +
-          `This is a model availability/access problem, not a Muse Code version regression (probed ${checked.version}).`,
+          `This is a model availability or access problem, not a Muse Code version regression (probed ${checked.version}).`,
       },
     ];
   }
@@ -760,7 +760,7 @@ function escalationFor(
         `The model may be unavailable or this account may lack access to it — check the Muse developer ` +
         `profile's model selection and this account's access to ${model}, then re-check that profile ` +
         `(Agents page → Re-check capacity; no restart needed). ${standing} ` +
-        `Developer capability on ${checked.version} was not assessed; this is a model availability/access ` +
+        `Developer capability on ${checked.version} was not assessed; this is a model availability or access ` +
         `problem, not a Muse Code version regression.`,
       question:
         `Muse Code ${checked.version} could not be checked because requested model ${model} is unavailable ` +
