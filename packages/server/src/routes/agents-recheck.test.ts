@@ -28,7 +28,6 @@ const { setAccountIdentityForTests } = await import("../capacity/account-identit
 const { setRuntimeIssuesUncachedForTests, clearAgentHealthCaches } = await import(
   "../adapters/agent-health.js"
 );
-const { setMuseCapabilityProbeForTests } = await import("../adapters/muse-capability.js");
 
 before(() => migrate());
 
@@ -216,51 +215,6 @@ test("forced recheck with no stored cap leaves a healthy row alone", async () =>
   assert.equal(body.probe.status, "available");
   assert.equal(body.agent.issues.some((i) => i.code === "usage_capped"), false);
   assert.equal(readRuntimeCapRow("codex_local"), null);
-
-  // NOT-1191 (appended Muse sub-scenario of this existing test; counted in the ticket's
-  // test-budget inventory in muse-capability.test.ts): the same supported per-agent
-  // recheck route for a Muse developer profile also forces the capability recheck,
-  // launched with THAT profile's configured model and settled before the response, so
-  // an exhausted build recovers through the UI/API with no restart.
-  const BUILD_NEW = "1.5.0-R11039.1";
-  const museAgent = createAgent({
-    name: "muse-recheck",
-    runtime: "muse_code",
-    deckId: randomUUID(),
-    defaultModel: "muse-ember-1.1",
-  });
-  setAccountIdentityForTests({ muse_code: "operator@example.com" });
-  const launchedModels: string[] = [];
-  setMuseCapabilityProbeForTests(async (_version: string, model: string) => {
-    launchedModels.push(model);
-    return { status: "capable" as const };
-  });
-  const stubDir = fs.mkdtempSync(path.join(process.env.AGENT_DEALER_HOME!, "muse-version-stub-"));
-  const versionFile = path.join(stubDir, "version");
-  fs.writeFileSync(versionFile, `Muse Code 1.5.0 (${BUILD_NEW})\n`);
-  const bin = path.join(stubDir, "muse");
-  fs.writeFileSync(bin, `#!/bin/sh\ncat ${JSON.stringify(versionFile)}\n`);
-  fs.chmodSync(bin, 0o755);
-  const prevCli = process.env.MUSE_CLI;
-  process.env.MUSE_CLI = bin;
-  try {
-    const museRes = await app.inject({
-      method: "POST",
-      url: `/api/agents/${museAgent.id}/recheck-capacity`,
-    });
-    assert.equal(museRes.statusCode, 200);
-    RecheckCapacityResult.parse(museRes.json());
-    assert.deepEqual(launchedModels, ["muse-ember-1.1"], "route recheck launched this profile's Ember");
-    const state = JSON.parse(
-      fs.readFileSync(path.join(process.env.AGENT_DEALER_HOME!, "muse-capability.json"), "utf8")
-    );
-    assert.equal(state.confirmedVersion, BUILD_NEW, "the recheck confirmed the build in-process");
-    assert.equal(state.lastChecked.model, "muse-ember-1.1", "persisted evidence matches the launch");
-  } finally {
-    if (prevCli === undefined) delete process.env.MUSE_CLI;
-    else process.env.MUSE_CLI = prevCli;
-    setMuseCapabilityProbeForTests(null);
-  }
 });
 
 // NOT-733 round 4: a cap observed from secret-bearing provider text must not

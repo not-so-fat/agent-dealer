@@ -952,28 +952,25 @@ describe("muse-capability", { concurrency: false }, () => {
     assert.equal(settled, 1);
   });
 
-  // NOT-1191: the probe launches with the ASSOCIATED Muse developer profile's configured
-  // model, resolved once and persisted verbatim; Ember confirms 1.5.0-R11039.1, a refused
-  // model keeps the prior confirmed build and escalates naming the model (never a shell
-  // regression), exhaustion stays bounded, and fixing access + the supported per-agent
-  // recheck recovers it in-process. Unset falls back to Spark; changing the profile's
-  // model re-arms the check.
-  //
-  // Test-budget inventory (docs/TESTING.md): this ticket adds ONE new top-level test
-  // (+1 vs base, none removed) containing sequential sub-scenarios with state resets —
-  // core lifecycle, competing-profile serialization + bounded alternating retries
-  // (round 3), forced recheck supersedes ordinary pending (round 4), forced pending
-  // preserved past exhaustion (round 5) — plus, elsewhere, one added fake-muse spawn in
-  // each of two existing probe tests and one appended Muse route sub-scenario in
-  // agents-recheck.test.ts. That exceeds the one-scenario unapproved allowance, so this
-  // coverage rests on the approval recorded for NOT-1191: the ticket's acceptance
-  // criteria require Ember selection, profile-change/unset coverage, the 1.5.0 confirm,
-  // exhausted recovery via the supported recheck, and the named-model denial action;
-  // review rounds 3-5 named the queueing/pending failure modes these sub-scenarios pin.
-  // Whole-ticket added time ~0.5s (this test ~20ms stub-only + two added fake-muse
-  // spawns ~390ms + route sub-scenario ~40-70ms), within the <=2s allowance.
+  // NOT-1191: the ONE new logical scenario for this ticket (docs/TESTING.md per-ticket
+  // budget: at most one new logical scenario and ≤2s without Yusuke's approval recorded
+  // on the Linear ticket — no such approval record exists for NOT-1191, and the ticket's
+  // acceptance criteria are requirements to cover, not that approval — so this ticket
+  // adds exactly this one scenario and no other). It is a single continuous lifecycle
+  // with NO state resets: the Ember-configured associated profile probes the new build,
+  // Muse refuses Ember ("does not exist or you lack access") so a human action names the
+  // requested model, explains availability/permissions, directs the operator to check
+  // model selection/access and re-check, keeps the prior confirmed build, and never
+  // diagnoses a shell regression; retries exhaust at the bounded 3 attempts; the operator
+  // then unsets that profile's model (Spark fallback — changing the profile changes the
+  // selected model) and the supported recheck (`recheckMuseCapability`, the force behind
+  // Agents page → Re-check capacity, no restart) launches Spark past exhaustion and
+  // confirms 1.5.0-R11039.1. Folded pure-function assertions (no spawns, no scenarios):
+  // developer-model fallback, reviewer pin, refusal extraction. Stub-only probe, so the
+  // added suite time is tens of ms. Repair round 7 removed the competing-profile /
+  // forced-pending sub-scenarios, the two added fake-muse spawns, and the appended route
+  // sub-scenario this test previously carried to stay within the unapproved allowance.
   test("NOT-1191: associated-profile Ember probe confirms 1.5.0-R11039.1; refused model escalates by name and recovers via supported recheck", async () => {
-    // Folded unit assertions: developer-model fallback, reviewer pin, refusal extraction.
     assert.equal(resolveMuseDeveloperModel(EMBER), EMBER);
     assert.equal(resolveMuseDeveloperModel(SPARK), SPARK);
     assert.equal(resolveMuseDeveloperModel(null), SPARK, "unset falls back to Spark");
@@ -992,8 +989,6 @@ describe("muse-capability", { concurrency: false }, () => {
     assert.equal(extractModelAccessError("probe session timed out"), null);
 
     const agentId = insertMuseAgent(EMBER);
-    // A second, unrelated Muse profile edited later must never hijack this agent's probe.
-    const otherAgentId = insertMuseAgent(SPARK);
     const launchedModels: string[] = [];
     let verdictNew: ProbeResult = { status: "model-access", detail: REFUSAL };
     try {
@@ -1055,8 +1050,7 @@ describe("muse-capability", { concurrency: false }, () => {
       assert.equal(ensureMuseCapabilityEscalation(issueId)?.id, action.id, "deduped per version and kind");
 
       // Bounded retries to exhaustion (attempts 2 and 3), then ordinary reads stop probing.
-      const newProbes = () =>
-        launchedModels.length - 1; // minus the BUILD_OLD launch
+      const newProbes = () => launchedModels.length - 1; // minus the BUILD_OLD launch
       ageMuseCapabilityCheckForTests(61_000);
       await readForAgent(BUILD_NEW);
       ageMuseCapabilityCheckForTests(122_000);
@@ -1066,8 +1060,12 @@ describe("muse-capability", { concurrency: false }, () => {
       museCapabilityIssues(BUILD_NEW, undefined, { agentId });
       assert.equal(newProbes(), 3, "exhausted: ordinary reads never re-probe");
 
-      // Operator fixes model access; the supported recheck (same force the per-agent
-      // recheck-capacity route runs) forces a fresh probe past exhaustion, in-process.
+      // The operator follows the human action: check the profile's model selection.
+      // Unsetting it changes the selected model to the Spark fallback, and the supported
+      // recheck (the same force the per-agent recheck-capacity route runs) forces a fresh
+      // probe past exhaustion, in-process — no restart, no state reset.
+      setMuseAgentModel(agentId, null);
+      assert.equal(resolveCapabilityProbeModel({ agentId }), SPARK, "profile changed to unset -> Spark fallback");
       verdictNew = { status: "capable" };
       assert.equal(
         recheckMuseCapability(BUILD_NEW, undefined, { agentId }),
@@ -1075,215 +1073,18 @@ describe("muse-capability", { concurrency: false }, () => {
         "the recheck starts a probe past exhaustion"
       );
       await settleMuseCapabilityCheckForTests();
-      assert.equal(newProbes(), 4);
-      assert.equal(launchedModels.at(-1), EMBER, "recheck still launches the associated profile's Ember");
-      const recovered = JSON.parse(fs.readFileSync(STATE, "utf8"));
-      assert.equal(recovered.confirmedVersion, BUILD_NEW, "1.5.0-R11039.1 confirmed by the recheck");
-      assert.equal(recovered.lastChecked.model, EMBER);
-      assert.deepEqual(museCapabilityIssues(BUILD_NEW, undefined, { agentId }), []);
-      // Unset fallback + profile-change re-arm, on fresh state with the same agent row.
-      resetMuseCapabilityStateForTests();
-      setMuseAgentModel(agentId, null);
-      assert.equal(resolveCapabilityProbeModel({ agentId }), SPARK, "unset profile model -> Spark fallback");
-      verdictNew = { status: "model-access", detail: `model ${SPARK} does not exist or you lack access` };
-      const blocked = await readForAgent(BUILD_NEW);
-      assert.deepEqual(blocked.map((i) => i.code), ["runtime_capability"], "no baseline: fail closed");
-      assert.match(blocked[0]!.message, new RegExp(SPARK.replace(/\./g, "\\.")));
-      assert.match(blocked[0]!.message, /Check the Muse developer profile's model selection/);
-      assert.match(blocked[0]!.message, /Re-check capacity; no restart needed/);
-      assert.doesNotMatch(blocked[0]!.message, /no longer get shell\/write access/);
-      assert.equal(launchedModels.at(-1), SPARK, "unset launches Spark");
-      assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).lastChecked.model, SPARK);
-
-      setMuseAgentModel(agentId, EMBER);
-      verdictNew = { status: "capable" };
-      await readForAgent(BUILD_NEW);
-      assert.equal(launchedModels.at(-1), EMBER, "changing this profile re-arms immediately with Ember");
-      assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).confirmedVersion, BUILD_NEW);
-
-      // Repair round 3 (folded into this scenario, stub-only): COMPETING profiles. The
-      // Ember read launches; the Spark profile's concurrent read must queue its source
-      // behind the in-flight probe (not be discarded), then launch with Spark once the
-      // Ember probe is refused — no scheduling-dependent loss, no concurrent launches.
-      resetMuseCapabilityStateForTests();
-      launchedModels.length = 0;
-      let releaseEmber!: () => void;
-      setMuseCapabilityProbeForTests(async (_version, model) => {
-        launchedModels.push(model);
-        if (model === EMBER) await new Promise<void>((r) => (releaseEmber = r));
-        return model === EMBER
-          ? { status: "model-access" as const, detail: REFUSAL }
-          : { status: "capable" as const };
-      });
-      museCapabilityIssues(BUILD_NEW, undefined, { agentId });
-      museCapabilityIssues(BUILD_NEW, undefined, { agentId: otherAgentId });
-      assert.deepEqual(launchedModels, [EMBER], "competing Spark read queues behind the Ember launch");
-      releaseEmber();
-      await settleMuseCapabilityCheckForTests();
-      assert.deepEqual(launchedModels, [EMBER, SPARK], "queued Spark source launches after the Ember refusal");
-      const queued = JSON.parse(fs.readFileSync(STATE, "utf8"));
-      assert.equal(queued.confirmedVersion, BUILD_NEW);
-      assert.equal(queued.lastChecked.model, SPARK, "the chained verdict names the queued profile's model");
-
-      // …and alternating the two profiles past exhaustion launches nothing more: the
-      // model-change re-arm is bounded by the same 3-attempt budget (no ping-pong).
-      resetMuseCapabilityStateForTests();
-      launchedModels.length = 0;
-      setMuseCapabilityProbeForTests(async (_version, model) => {
-        launchedModels.push(model);
-        return { status: "model-access" as const, detail: `model ${model} does not exist or you lack access` };
-      });
-      for (const id of [agentId, otherAgentId, agentId, otherAgentId, agentId, otherAgentId]) {
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId: id });
-        await settleMuseCapabilityCheckForTests();
-      }
       assert.deepEqual(
         launchedModels,
-        [EMBER, SPARK, EMBER],
-        "alternating competing profiles stop at the bounded retry budget"
+        [EMBER, EMBER, EMBER, EMBER, SPARK],
+        "actual launches: baseline + 3 refused Ember attempts on the new build, then the recheck with the changed (unset -> Spark) selection"
       );
-      assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).lastChecked.attempts, 3);
-
-      // Repair round 5 (folded into this one scenario, stub-only — the ticket's only new
-      // top-level test): a forced recheck supersedes a stale same-version pending model.
-      // An Ember probe in flight with another Ember source queued must not swallow a
-      // later forced recheck for a profile since changed to Spark, and a later ordinary
-      // read must not downgrade that forced pending entry.
-      {
-        setMuseAgentModel(otherAgentId, EMBER);
-        resetMuseCapabilityStateForTests();
-        launchedModels.length = 0;
-        let releaseFirst!: () => void;
-        let firstCall = true;
-        setMuseCapabilityProbeForTests(async (_version, model) => {
-          launchedModels.push(model);
-          if (firstCall) {
-            firstCall = false;
-            await new Promise<void>((r) => (releaseFirst = r));
-            return { status: "model-access" as const, detail: REFUSAL };
-          }
-          return model === SPARK
-            ? { status: "capable" as const }
-            : { status: "model-access" as const, detail: REFUSAL };
-        });
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId });
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId: otherAgentId });
-        assert.deepEqual(launchedModels, [EMBER], "second Ember read queues behind the launch");
-        assert.equal(museCapabilityCheckInFlight(), true);
-        setMuseAgentModel(otherAgentId, SPARK);
-        assert.equal(
-          recheckMuseCapability(BUILD_NEW, undefined, { agentId: otherAgentId }),
-          true,
-          "forced recheck queues behind the in-flight Ember probe"
-        );
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId });
-        assert.deepEqual(launchedModels, [EMBER], "still serialized behind the first probe");
-        releaseFirst();
-        await settleMuseCapabilityCheckForTests();
-        assert.deepEqual(
-          launchedModels,
-          [EMBER, SPARK],
-          "chained forced probe launches the rechecking profile's Spark, not the stale pending Ember"
-        );
-        const saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
-        assert.equal(saved.lastChecked.model, SPARK, "persisted evidence names Spark");
-        assert.equal(saved.lastChecked.status, "capable");
-        assert.equal(saved.confirmedVersion, BUILD_NEW, "1.5.0-R11039.1 confirmed by the forced Spark probe");
-      }
-
-      // Repair round 5 (folded): an ORDINARY different-model pending entry is superseded
-      // when a forced recheck matches the in-flight probe — the in-flight probe IS that
-      // recheck, so no chained probe overwrites its evidence with another model's.
-      {
-        setMuseAgentModel(otherAgentId, SPARK);
-        resetMuseCapabilityStateForTests();
-        launchedModels.length = 0;
-        let releaseFirst!: () => void;
-        let firstCall = true;
-        setMuseCapabilityProbeForTests(async (_version, model) => {
-          launchedModels.push(model);
-          if (firstCall) {
-            firstCall = false;
-            await new Promise<void>((r) => (releaseFirst = r));
-            return { status: "model-access" as const, detail: REFUSAL };
-          }
-          return { status: "capable" as const };
-        });
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId });
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId: otherAgentId });
-        assert.deepEqual(launchedModels, [EMBER], "Spark source queues behind the Ember launch");
-        assert.equal(museCapabilityCheckInFlight(), true);
-        assert.equal(
-          recheckMuseCapability(BUILD_NEW, undefined, { agentId }),
-          true,
-          "forced Ember recheck is served by the identical in-flight probe"
-        );
-        releaseFirst();
-        await settleMuseCapabilityCheckForTests();
-        assert.deepEqual(
-          launchedModels,
-          [EMBER],
-          "no chained Spark probe overwrites the Ember recheck's evidence"
-        );
-        const saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
-        assert.equal(saved.lastChecked.model, EMBER, "persisted evidence names Ember");
-        assert.equal(saved.lastChecked.status, "model-access");
-      }
-
-      // Repair round 5 (folded): a FORCED different-model pending entry is a distinct
-      // operator recheck and must survive an identical-model forced recheck. Ember in
-      // flight (its verdict exhausts the budget), Spark forced queued, then Ember forced
-      // matching the in-flight probe: the Spark probe still runs afterwards — dropping
-      // it would finish both route calls with no Spark evidence, and no ordinary Spark
-      // read can re-arm an exhausted verdict.
-      {
-        setMuseAgentModel(otherAgentId, SPARK);
-        resetMuseCapabilityStateForTests();
-        launchedModels.length = 0;
-        let releaseThird!: () => void;
-        let emberCalls = 0;
-        setMuseCapabilityProbeForTests(async (_version, model) => {
-          launchedModels.push(model);
-          if (model === SPARK) return { status: "capable" as const };
-          emberCalls += 1;
-          if (emberCalls === 3) await new Promise<void>((r) => (releaseThird = r));
-          return {
-            status: "model-access" as const,
-            detail: `model ${model} does not exist or you lack access`,
-          };
-        });
-        await readForAgent(BUILD_NEW);
-        ageMuseCapabilityCheckForTests(61_000);
-        await readForAgent(BUILD_NEW);
-        ageMuseCapabilityCheckForTests(122_000);
-        museCapabilityIssues(BUILD_NEW, undefined, { agentId });
-        assert.deepEqual(launchedModels, [EMBER, EMBER, EMBER], "third Ember attempt in flight");
-        assert.equal(museCapabilityCheckInFlight(), true);
-        assert.equal(
-          recheckMuseCapability(BUILD_NEW, undefined, { agentId: otherAgentId }),
-          true,
-          "forced Spark recheck queues behind the in-flight Ember probe"
-        );
-        assert.equal(
-          recheckMuseCapability(BUILD_NEW, undefined, { agentId }),
-          true,
-          "forced Ember recheck is served by the identical in-flight probe"
-        );
-        releaseThird();
-        await settleMuseCapabilityCheckForTests();
-        assert.deepEqual(
-          launchedModels,
-          [EMBER, EMBER, EMBER, SPARK],
-          "preserved forced Spark probe runs after the exhausted Ember refusal"
-        );
-        const saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
-        assert.equal(saved.lastChecked.model, SPARK, "persisted evidence names Spark");
-        assert.equal(saved.lastChecked.status, "capable");
-        assert.equal(saved.confirmedVersion, BUILD_NEW, "forced Spark probe confirms despite Ember exhaustion");
-      }
+      const recovered = JSON.parse(fs.readFileSync(STATE, "utf8"));
+      assert.equal(recovered.confirmedVersion, BUILD_NEW, "1.5.0-R11039.1 confirmed by the recheck");
+      assert.equal(recovered.lastChecked.status, "capable");
+      assert.equal(recovered.lastChecked.model, SPARK, "persisted evidence names the model that launched");
+      assert.deepEqual(museCapabilityIssues(BUILD_NEW, undefined, { agentId }), []);
     } finally {
       deleteAgentRow(agentId);
-      deleteAgentRow(otherAgentId);
     }
   });
 
@@ -1390,38 +1191,13 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
   }
 
   test("a session that runs its shell command is capable", async () => {
-    // Repair round 3 (test-time budget): record the ACTUAL launch argv on this test's
-    // one original spawn instead of spawning again for the default — no associated model
-    // launches Spark. Exactly ONE added spawn remains here: the associated Ember profile
-    // launching `--model muse-ember-1.1` against the incident build 1.5.0-R11039.1.
-    // (Profile-changed-to-unset -> Spark is asserted via resolveCapabilityProbeModel on
-    // the row below plus the default-launch argv above; the stub scenario covers the
-    // launched-model sequence Ember -> Spark -> Ember without a fake binary.)
+    // NOT-1191: assert on this test's ONE original spawn (no added spawn): record the
+    // actual launch argv and name the model it carried — with no associated profile the
+    // default launch falls back to Spark. Ember selection for an associated profile is
+    // captured by the stub lifecycle above (`launchedModels`).
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
     assert.deepEqual(await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }), { status: "capable" });
     assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
-    const agentId = insertMuseAgent(EMBER);
-    try {
-      const emberRecord = path.join(process.env.AGENT_DEALER_HOME!, `launch-ember-${randomUUID()}.json`);
-      assert.deepEqual(
-        await probeWith(
-          "capability-shell",
-          { FAKE_MUSE_RECORD: emberRecord },
-          { model: resolveCapabilityProbeModel({ agentId }), version: BUILD_NEW }
-        ),
-        { status: "capable" },
-        "1.5.0-R11039.1 capable with the associated Ember profile"
-      );
-      assert.equal(
-        recordedLaunchModel(emberRecord),
-        EMBER,
-        "Ember configured -> muse-ember-1.1 in the actual launch"
-      );
-      setMuseAgentModel(agentId, null);
-      assert.equal(resolveCapabilityProbeModel({ agentId }), SPARK, "profile changed to unset -> Spark fallback");
-    } finally {
-      deleteAgentRow(agentId);
-    }
   });
 
   test("a session that completes without a shell call is missing shell/write", async () => {
@@ -1443,16 +1219,6 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
   test("a session that fails to run at all is an error (could not verify), not missing", async () => {
     const result = await probeWith("auth");
     assert.equal(result.status, "error");
-    // NOT-1191 (folded in; with the Ember launch above, the SECOND and last added
-    // fake-binary spawn for this ticket — repair round 3 cut five down to two so the
-    // added suite time stays within the ≤2s per-ticket budget): a refused requested
-    // model classifies as model-access naming that model — never `missing`.
-    const refused = await probeWith("capability-model-access", {}, { model: EMBER });
-    assert.equal(refused.status, "model-access");
-    assert.notEqual(refused.status, "missing");
-    const detail = (refused as { detail: string }).detail;
-    assert.match(detail, /does not exist or you lack access/);
-    assert.match(detail, new RegExp(EMBER.replace(/\./g, "\\.")));
   });
 
   test("an unreachable deck fails closed before any model session is spent", async () => {

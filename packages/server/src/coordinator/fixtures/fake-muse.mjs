@@ -203,15 +203,6 @@ switch (scenario) {
     completed("DONE");
     break;
   }
-  case "capability-model-access": {
-    // NOT-1191: Muse refuses the requested model ("does not exist or you lack access") —
-    // the run fails before any shell call, no session log names a confirmed model, and the
-    // refusal text lives in the failed terminal's reason. The probe must classify this as
-    // a model availability/access problem, never `missing` (a shell regression).
-    failed(`model ${model} does not exist or you lack access`);
-    process.exit(1);
-    break;
-  }
   case "cron": {
     tool("cron_create", "call-1");
     commitFeature();
