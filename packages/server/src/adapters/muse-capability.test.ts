@@ -1194,6 +1194,56 @@ describe("muse-capability", { concurrency: false }, () => {
     }
   });
 
+  // Repair round 4 (forced-recheck-preserves-stale-pending-model, identical-in-flight
+  // path): an Ember probe in flight with a Spark source already queued must not let the
+  // chained Spark probe overwrite Ember evidence when the Ember profile's own Re-check
+  // capacity action runs — that probe IS the recheck, and a forced request supersedes
+  // the pending source's model even through the identical-probe shortcut.
+  test("NOT-1191 repair: forced recheck matching the in-flight probe supersedes a different-model pending entry", async () => {
+    const emberAgentId = insertMuseAgent(EMBER);
+    const sparkAgentId = insertMuseAgent(SPARK);
+    const launchedModels: string[] = [];
+    let releaseFirst!: () => void;
+    let firstCall = true;
+    const refusal = `model ${EMBER} does not exist or you lack access`;
+    try {
+      setMuseCapabilityProbeForTests(async (_version, model) => {
+        launchedModels.push(model);
+        if (firstCall) {
+          firstCall = false;
+          await new Promise<void>((r) => (releaseFirst = r));
+          return { status: "model-access" as const, detail: refusal };
+        }
+        return { status: "capable" as const };
+      });
+      // Ember probe in flight; a Spark health read queues a Spark pending entry behind it.
+      museCapabilityIssues(BUILD_NEW, undefined, { agentId: emberAgentId });
+      museCapabilityIssues(BUILD_NEW, undefined, { agentId: sparkAgentId });
+      assert.deepEqual(launchedModels, [EMBER], "Spark source queues behind the Ember launch");
+      assert.equal(museCapabilityCheckInFlight(), true);
+      // The Ember profile's Re-check capacity action runs before settlement: the
+      // in-flight Ember probe is the recheck, and the pending Spark entry is superseded.
+      assert.equal(
+        recheckMuseCapability(BUILD_NEW, undefined, { agentId: emberAgentId }),
+        true,
+        "forced Ember recheck is served by the identical in-flight probe"
+      );
+      releaseFirst();
+      await settleMuseCapabilityCheckForTests();
+      assert.deepEqual(
+        launchedModels,
+        [EMBER],
+        "no chained Spark probe overwrites the Ember recheck's evidence"
+      );
+      const saved = JSON.parse(fs.readFileSync(STATE, "utf8"));
+      assert.equal(saved.lastChecked.model, EMBER, "persisted evidence names Ember");
+      assert.equal(saved.lastChecked.status, "model-access");
+    } finally {
+      deleteAgentRow(emberAgentId);
+      deleteAgentRow(sparkAgentId);
+    }
+  });
+
 });
 
 // The real probe: one developer-posture session against the fake Muse, always a fresh `muse exec`.

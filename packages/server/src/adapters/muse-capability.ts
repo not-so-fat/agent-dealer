@@ -561,7 +561,10 @@ export function museCapabilityIssues(
  * probe passes. Repair round 3: when a probe is already in flight for this exact
  * version+model, that probe IS the recheck (returns true; settling callers still wait for
  * it); with a different model (or version) the forced check queues behind it with this
- * caller's model instead of being silently dropped. Returns true when a probe was started
+ * caller's model instead of being silently dropped. Repair round 4: the identical-probe
+ * shortcut also supersedes a queued different-model entry for this version — a forced
+ * request must never let a chained probe with another profile's model overwrite this
+ * profile's evidence. Returns true when a probe was started
  * or queued. `source` associates the check with a Muse developer profile (see
  * `resolveCapabilityProbeModel`); the model is resolved once here and passed to the probe.
  */
@@ -574,7 +577,15 @@ export function recheckMuseCapability(
   observe(version);
   const model = resolveCapabilityProbeModel(source);
   if (inFlight) {
-    if (inFlight.version === version && inFlight.model === model) return true;
+    if (inFlight.version === version && inFlight.model === model) {
+      // Repair round 4: this in-flight probe IS the recheck, so a queued entry for the
+      // same version under a different model is superseded (dropped) — otherwise the
+      // chained probe would launch and persist the other profile's model as this
+      // profile's recheck evidence. The dropped source is not lost permanently: its
+      // next associated read re-evaluates against the settled verdict.
+      if (pendingCheck?.version === version && pendingCheck.model !== model) pendingCheck = null;
+      return true;
+    }
     queuePendingCheck(version, model, true);
     return true;
   }
