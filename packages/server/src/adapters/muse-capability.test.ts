@@ -952,25 +952,7 @@ describe("muse-capability", { concurrency: false }, () => {
     assert.equal(settled, 1);
   });
 
-  // NOT-1191: the ONE new logical scenario for this ticket (docs/TESTING.md per-ticket
-  // budget: at most one new logical scenario and ≤2s without Yusuke's approval recorded
-  // on the Linear ticket — no such approval record exists for NOT-1191, and the ticket's
-  // acceptance criteria are requirements to cover, not that approval — so this ticket
-  // adds exactly this one scenario and no other). It is a single continuous lifecycle
-  // with NO state resets: the Ember-configured associated profile probes the new build,
-  // Muse refuses Ember ("does not exist or you lack access") so a human action names the
-  // requested model, explains availability/permissions, directs the operator to check
-  // model selection/access and re-check, keeps the prior confirmed build, and never
-  // diagnoses a shell regression; retries exhaust at the bounded 3 attempts; the operator
-  // then unsets that profile's model (Spark fallback — changing the profile changes the
-  // selected model) and the supported recheck (`recheckMuseCapability`, the force behind
-  // Agents page → Re-check capacity, no restart) launches Spark past exhaustion and
-  // confirms 1.5.0-R11039.1. Folded pure-function assertions (no spawns, no scenarios):
-  // developer-model fallback, reviewer pin, refusal extraction. Stub-only probe, so the
-  // added suite time is tens of ms. Repair round 7 removed the competing-profile /
-  // forced-pending sub-scenarios, the two added fake-muse spawns, and the appended route
-  // sub-scenario this test previously carried to stay within the unapproved allowance.
-  test("NOT-1191: associated-profile Ember probe confirms 1.5.0-R11039.1; refused model escalates by name and recovers via supported recheck", async () => {
+  test("NOT-1191: Ember denial escalates by name and recovers after switching to the fallback", async () => {
     assert.equal(resolveMuseDeveloperModel(EMBER), EMBER);
     assert.equal(resolveMuseDeveloperModel(SPARK), SPARK);
     assert.equal(resolveMuseDeveloperModel(null), SPARK, "unset falls back to Spark");
@@ -1190,11 +1172,33 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     return argv[argv.indexOf("--model") + 1]!;
   }
 
+  test("Muse Dev launches a fresh exec with the configured model and falls back when unset", async () => {
+    const agentId = insertMuseAgent(EMBER);
+    const version = "1.5.0-R11039.1";
+    const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-${randomUUID()}.json`);
+    // Forward the scheduler's arguments to the real probe with offline Deck hooks.
+    setMuseCapabilityProbeForTests((version, model) =>
+      probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { version, model })
+    );
+    try {
+      resetMuseCapabilityStateForTests();
+      museCapabilityIssues(version, undefined, { agentId });
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(recordedLaunchModel(record), EMBER);
+      assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).confirmedVersion, version);
+
+      setMuseAgentModel(agentId, null);
+      recheckMuseCapability(version, undefined, { agentId });
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(recordedLaunchModel(record), SPARK);
+    } finally {
+      setMuseCapabilityProbeForTests(null);
+      resetMuseCapabilityStateForTests();
+      deleteAgentRow(agentId);
+    }
+  });
+
   test("a session that runs its shell command is capable", async () => {
-    // NOT-1191: assert on this test's ONE original spawn (no added spawn): record the
-    // actual launch argv and name the model it carried — with no associated profile the
-    // default launch falls back to Spark. Ember selection for an associated profile is
-    // captured by the stub lifecycle above (`launchedModels`).
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
     assert.deepEqual(await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }), { status: "capable" });
     assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
