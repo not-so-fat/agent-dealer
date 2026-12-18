@@ -15,6 +15,12 @@
 // fails that route's test and therefore the job — a missing/typo'd route can
 // never silently produce a blank screenshot. After the route's interaction
 // steps run, the page must fit its viewport width (NOT-383 width assertion).
+// Routes may also declare expectText/forbidText (NOT-1167): whitespace-
+// normalized page-text checks that a capture actually shows the seeded state
+// (e.g. the stale-base card offers "Sync base", never "Another repair
+// round"). These run on the head capture only — the baseline capture runs
+// the pre-change build, where the new copy necessarily does not exist yet,
+// so asserting it there would fail every baseline leg for the wrong reason.
 
 import { test, expect } from "@playwright/test";
 import fs from "node:fs";
@@ -77,6 +83,19 @@ for (const shot of plan) {
       }
       console.log(`[steps] ${shot.filename}: ${describeStep(step)}`);
     }
+    // NOT-1167 head-only text checks (see header): normalized textContent so
+    // wrapped lines at 390px cannot split an expected sentence.
+    if (label !== "baseline") {
+      const pageText = (
+        await page.evaluate(() => (document.body && document.body.textContent) || "")
+      ).replace(/\s+/g, " ");
+      for (const expected of shot.expectText ?? []) {
+        expect(pageText, `${shot.filename} must show ${JSON.stringify(expected)}`).toContain(expected);
+      }
+      for (const forbidden of shot.forbidText ?? []) {
+        expect(pageText, `${shot.filename} must not show ${JSON.stringify(forbidden)}`).not.toContain(forbidden);
+      }
+    }
     // NOT-383 width assertion: after the steps run, the page must be no wider
     // than its viewport. Checked before the fullPage screenshot resizes anything.
     const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
@@ -105,11 +124,15 @@ test("summary links every image to its route, viewport, and steps", async () => 
   const lines = [
     heading,
     "",
-    "| image | route | viewport | steps |",
-    "| --- | --- | --- | --- |",
+    "| image | route | viewport | steps | text checks |",
+    "| --- | --- | --- | --- | --- |",
     ...plan.map((shot) => {
       const steps = (shot.steps ?? []).map(describeStep).join("; ") || "—";
-      return `| \`${shot.filename}\` | \`${shot.route}\` | ${shot.viewport} | ${steps} |`;
+      const checks = [
+        ...(shot.expectText ?? []).map((t) => `shows "${t}"`),
+        ...(shot.forbidText ?? []).map((t) => `hides "${t}"`),
+      ].join("; ") || "—";
+      return `| \`${shot.filename}\` | \`${shot.route}\` | ${shot.viewport} | ${steps} | ${checks} |`;
     }),
     "",
   ];

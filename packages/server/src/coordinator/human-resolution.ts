@@ -29,7 +29,7 @@ export type HumanResolution =
   // commits without a new developer round. Behind-only rejections keep resume/close.
   | {
       actionType: "policy_escalation";
-      choice: "resume" | "retry_merge" | "repair" | "close" | "push_with_lease";
+      choice: "resume" | "retry_merge" | "repair" | "close" | "push_with_lease" | "sync_base";
     }
   | { actionType: "product_scope_decision"; choice: "resume"; note?: string }
   | { actionType: "deck_interaction_required"; choice: "resume" | "close" }
@@ -61,6 +61,15 @@ export const MERGE_FAILURE_EVIDENCE_KEY = "mergeFailure";
  * `MERGE_FAILURE_EVIDENCE_KEY` alone.
  */
 export const MERGE_CONFLICT_FILES_EVIDENCE_KEY = "conflictingFiles";
+
+/**
+ * NOT-1167: marks a merge-failure policy_escalation as a pure stale-base hold
+ * (approved head behind the current base; no conflicting files). Evidence-backed
+ * so a replacement escalation raised after a failed operator base sync keeps its
+ * narrowed options even when the new reason text no longer carries the
+ * "(stale base)" marker — classification must not depend on reason wording alone.
+ */
+export const STALE_BASE_EVIDENCE_KEY = "staleBase";
 
 /**
  * NOT-221: divergence facts stored on a diverged `unpushed_commit` policy_escalation's
@@ -159,7 +168,7 @@ const VALID_CHOICES: Record<HumanActionType, readonly string[]> = {
   // commands.ts narrows per-action (merge-failure evidence → retry_merge/repair/close only,
   // diverged-push evidence → push_with_lease/resume/close only,
   // everything else → resume/close only).
-  policy_escalation: ["resume", "retry_merge", "repair", "close", "push_with_lease"],
+  policy_escalation: ["resume", "retry_merge", "repair", "close", "push_with_lease", "sync_base"],
   product_scope_decision: ["resume"],
   deck_interaction_required: ["resume", "close"],
   reflection_interaction_required: ["retry", "dismiss"],
@@ -248,6 +257,8 @@ export function resolveHumanActionOutcome(resolution: HumanResolution): HumanRes
       if (resolution.choice === "close") return { issueStatus: "closed", workflowOutcome: "closed" };
       // retry_merge never reaches here: commands.ts parks it for undraft+merge (same
       // finalize as final_review:merge) before consulting this outcome map.
+      // sync_base never reaches here: the async resolver runs post-approval base sync
+      // before consulting this outcome map (NOT-1167 stale-base holds).
       // push_with_lease never reaches here either: the async resolver runs the lease
       // push first and only then finalizes through commands.ts's dedicated publish-only
       // path (the action must stay open when the lease fails, which this map cannot do).

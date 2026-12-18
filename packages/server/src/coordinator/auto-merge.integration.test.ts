@@ -32,6 +32,14 @@ const {
   setConflictSyncGithubForTests,
   setConflictSyncGitExecForTests,
 } = await import("./merge-conflict-sync.js");
+// NOT-1050 gate imported at top, not mid-file: the NOT-1167 tests (registered
+// far above the old NOT-967 import site) call it through makeGate1050, and a
+// name-filtered run starts them during this file's mid-file top-level awaits,
+// before a mid-file const would initialize.
+const {
+  promoteAndAwaitReadyCi: promoteAndAwaitReadyCi967,
+  READY_PROMOTED_EVENT: READY_PROMOTED_EVENT967,
+} = await import("./ready-ci-gate.js");
 
 /** Real local checkout so resolveAutoMergeCwd accepts the default legacy repo. */
 let fixtureRepo = "";
@@ -611,6 +619,87 @@ function branchContains(repo: string, sha: string, branch: string): boolean {
 
 const NOT_MERGEABLE = "Pull request #42 is not mergeable: the merge commit cannot be cleanly created";
 
+// NOT-1050 ready-gate helpers, defined here (before the NOT-1167 tests that
+// use them) and run1050 as a hoisted function declaration: a name-filtered run
+// starts the NOT-1167 test during this file's mid-file top-level awaits, so a
+// later const arrow would still be in its TDZ when the test body runs.
+type Run1050 = { id: number; status: string; conclusion: string | null; event: string | null; name: string | null };
+function run1050(id: number, conclusion: string | null, name = "CI", status = "completed"): Run1050 {
+  return {
+    id,
+    status,
+    conclusion,
+    event: "pull_request",
+    name,
+  };
+}
+
+function makeGate1050(opts: {
+  head: string;
+  draft: boolean;
+  preRunsByHead?: Record<string, Run1050[]>;
+  runsByHead?: Record<string, Run1050[][]>;
+  ancestryByHead?: (head: string) => { tip: string; ancestor: boolean | null };
+  onListRuns?: (headSha: string, callIndex: number, script: { head: string; draft: boolean }) => void;
+}) {
+  const script = { head: opts.head, draft: opts.draft, log: [] as string[] };
+  const idxByHead = new Map<string, number>();
+  const gh: ReadyCiGh967 = {
+    async viewPr() {
+      script.log.push("viewPr");
+      return { isDraft: script.draft, headSha: script.head, state: "OPEN" };
+    },
+    async markReady() {
+      script.log.push("markReady");
+      script.draft = false;
+    },
+    async listRunsForHead({ headSha }) {
+      script.log.push(`listRuns ${headSha}`);
+      if (script.draft) return opts.preRunsByHead?.[headSha] ?? [];
+      const seq = opts.runsByHead?.[headSha] ?? [[]];
+      const i = idxByHead.get(headSha) ?? 0;
+      idxByHead.set(headSha, i + 1);
+      opts.onListRuns?.(headSha, i, script);
+      return seq[Math.min(i, seq.length - 1)]!;
+    },
+    async listJobsForRun() {
+      return [];
+    },
+    async readyWorkflows() {
+      return [
+        { name: "CI", pathFiltered: false },
+        { name: "Visual", pathFiltered: true },
+      ];
+    },
+    async latestBaseTip() {
+      script.log.push("latestBaseTip");
+      return opts.ancestryByHead?.(script.head).tip ?? execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
+    },
+    async isAncestor({ descendant }) {
+      const a = opts.ancestryByHead?.(descendant);
+      script.log.push(`isAncestor ${descendant}=${a?.ancestor ?? true}`);
+      return a?.ancestor ?? true;
+    },
+  };
+  const use = (timeoutMs = 60_000) => {
+    let clock = 0;
+    setReadyCiGateForTests((o) =>
+      promoteAndAwaitReadyCi967({
+        ...o,
+        timeoutMs,
+        intervalMs: 15_000,
+        gh,
+        now: () => clock,
+        sleep: async (ms) => {
+          script.log.push(`sleep ${ms}`);
+          clock += ms;
+        },
+      })
+    );
+  };
+  return { script, use };
+}
+
 test("NOT-310/NOT-747: clean base sync pushes without force, polls checks, then re-reviews the synced head before merging it", async () => {
   const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
   const gitArgs: string[][] = [];
@@ -866,6 +955,163 @@ test("NOT-310/NOT-747/NOT-1050: base advancing again after the synced head's re-
   assert.equal(open.length, 1);
   assert.equal(open[0]!.actionType, "policy_escalation");
   assert.match(open[0]!.reason, /already used 1 of 1 post-approval base sync/);
+});
+
+// NOT-1167: the one authorized integration scenario (ticket deliverable 2) —
+// an approved head behind the landing main raises a stale-base
+// policy_escalation. With post-approval budget remaining, resolving repair
+// runs the coordinator base sync so the PR branch contains the latest base
+// tip before re-review (never a code-only developer round that cannot fix
+// ancestry). With the budget spent (including legacy holds stored before
+// the staleBase evidence key existed), repair is not offered and resolving
+// it is refused pointing at the manual sync.
+test("NOT-1167: stale-base hold merges latest base when budget remains and refuses repair when spent", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { mergeFailureResponseOptionsFor } = await import("./stale-base-merge-hold.js");
+  const { cancelWorkItem } = await import("../repository/work-items.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { createHumanAction } = await import("../repository/human-actions.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { recordMergeApproval, finalizeAutoMerge } = await import("./auto-merge.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
+
+  // Budget available: the stale-base hold offers Sync base (not repair);
+  // resolving repair routes to the coordinator sync, merging the latest
+  // landing tip into the PR branch before re-review.
+  {
+    const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+    const B = handoff.headSha;
+    setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+    setMergePrForTests(async () => ({ ok: false, reason: NOT_MERGEABLE }));
+    const gh = installStubGh(B);
+    try {
+      const gate = makeGate1050({
+        head: B,
+        draft: true,
+        ancestryByHead: (head) => ({ tip: baseMovedSha, ancestor: head !== B }),
+        runsByHead: { [B]: [[run1050(1, "success")]] },
+      });
+      gate.use();
+
+      const issueId = newIssue({ autoMerge: true, repo: local });
+      startWorkflow(issueId);
+      await complete(issueId, handoff);
+      await parkForAutoMerge(issueId);
+      const instanceId = getActiveWorkflowInstance(issueId)!.id;
+      createOperatorRound({
+        issueId,
+        workflowInstanceId: instanceId,
+        trigger: "changes_requested",
+        findings: [],
+        startHeadSha: B,
+      });
+      updateOperatorRound(issueId, { outcome: "awaiting_merge", validatedHeadSha: B });
+
+      const parked = await finalizeAutoMerge(issueId);
+      assert.equal(parked.issueStatus, "needs_human");
+      const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+      assert.equal(open.length, 1);
+      assert.match(open[0]!.reason, /\(stale base\)/);
+      const storedOptions = JSON.parse(open[0]!.responseOptionsJson!) as Array<{ choice: string }>;
+      assert.ok(storedOptions.some((o) => o.choice === "sync_base"), "budget available: Sync base is offered");
+      assert.ok(!storedOptions.some((o) => o.choice === "repair"), "budget available: repair is not offered");
+      assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+      assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false, "approved head is behind landing main");
+
+      const repaired = await resolveHumanActionAndAdvanceAsync(open[0]!.id, "op", "repair");
+      assert.equal(repaired.ok, true);
+      assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true, "repair path merges the latest base");
+      const syncedSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+      assert.notEqual(syncedSha, B);
+      assert.equal(getIssue(issueId)!.status, "reviewing");
+      const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0]!.kind, "reviewer");
+      assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, syncedSha);
+    } finally {
+      gh.restore();
+    }
+  }
+
+  // Budget spent: a legacy hold (canonical budget-spent reason, only
+  // mergeFailure evidence, stored generic options including repair) gets
+  // no repair offer from the server, and resolving repair is refused
+  // pointing at the manual sync — no developer round, no push.
+  {
+    const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+    const gh = installStubGh(handoff.headSha);
+    try {
+      const issueId = newIssue({ autoMerge: true, repo: local });
+      startWorkflow(issueId);
+      for (const item of listWorkItemsForIssue(issueId)) {
+        if (item.status === "pending" || item.status === "leased") cancelWorkItem(item.id);
+      }
+      const instanceId = getActiveWorkflowInstance(issueId)!.id;
+      recordMergeApproval({
+        issueId,
+        workflowInstanceId: instanceId,
+        headSha: handoff.headSha,
+        source: "reviewer",
+        stage: "final_review",
+        round: 1,
+      });
+      appendWorkflowEvent({
+        issueId,
+        workflowInstanceId: instanceId,
+        workerSessionId: null,
+        type: "auto_merge.conflict_sync",
+        actorType: "system",
+        stage: "final_review",
+        payload: { outcome: "rereview_queued", baseSha: "earlier-tip" },
+      });
+      assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["earlier-tip"] });
+      const legacyReason =
+        `Auto-merge failed: ${NOT_MERGEABLE} ` +
+        `Dealer already used 1 of 1 post-approval base sync(s) for this PR, ` +
+        `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made.`;
+      transitionIssue(issueId, "developing", { currentOwner: "developer", currentIntent: "developing" });
+      transitionIssue(issueId, "needs_human", { currentOwner: "human", currentIntent: legacyReason });
+      const raised = createHumanAction({
+        issueId,
+        workflowInstanceId: instanceId,
+        actionType: "policy_escalation",
+        reason: legacyReason,
+        question: `${legacyReason} Merge the latest base manually, then retry the merge, or close the issue?`,
+        evidence: { mergeFailure: true },
+        responseOptions: [
+          { choice: "retry_merge", label: "Retry merge" },
+          { choice: "repair", label: "Another repair round" },
+          { choice: "close", label: "Close" },
+        ],
+      });
+      assert.deepEqual(
+        mergeFailureResponseOptionsFor(issueId, instanceId, legacyReason, { mergeFailure: true }).map((o) => o.choice),
+        ["retry_merge", "close"],
+        "budget spent: repair (and sync_base) are not offered"
+      );
+      assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false, "approved head is behind landing main");
+
+      const rejected = await resolveHumanActionAndAdvanceAsync(raised.id, "op", "repair");
+      assert.equal(rejected.ok, false);
+      if (!rejected.ok) {
+        assert.equal(rejected.code, 400);
+        assert.match(rejected.error, /merge the latest base manually/, "rejection points at the manual sync");
+      }
+      assert.equal(getIssue(issueId)!.status, "needs_human");
+      assert.equal(
+        listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+        0,
+        "spent budget: repair must not queue a code-only developer round"
+      );
+      assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false, "spent budget: nothing was synced");
+      const stillOpen = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+      assert.equal(stillOpen.length, 1, "the hold stays open for manual sync + retry_merge");
+      assert.equal(stillOpen[0]!.id, raised.id);
+    } finally {
+      gh.restore();
+    }
+  }
 });
 
 test("NOT-310: textual conflict aborts the sync and queues a conflict-repair round, no human action yet", async () => {
@@ -2351,8 +2597,6 @@ test("NOT-747: a PR merged between the gate's head read and the merge call recon
 // operator to replace screenshots CI has yet to capture (#286).
 const { finalizeAutoMerge: finalizeAutoMerge967, VISUAL_REFRESH_REVIEW_EVENT: VISUAL_REFRESH_REVIEW_EVENT967 } =
   await import("./auto-merge.js");
-const { promoteAndAwaitReadyCi: promoteAndAwaitReadyCi967, READY_PROMOTED_EVENT: READY_PROMOTED_EVENT967 } =
-  await import("./ready-ci-gate.js");
 const { createIssueArtifact: createIssueArtifact967 } = await import("../repository/artifacts.js");
 const { createWorkerSession: createWorkerSession967 } = await import("../repository/worker-sessions.js");
 const { listArtifactsForIssueByKind: listArtifactsForIssueByKind967 } = await import(
@@ -3184,80 +3428,8 @@ test("NOT-967: crash after the refresh persisted but before the review was queue
 // gate and prove nothing here.
 // ---------------------------------------------------------------------------
 
-type Run1050 = { id: number; status: string; conclusion: string | null; event: string | null; name: string | null };
-const run1050 = (id: number, conclusion: string | null, name = "CI", status = "completed"): Run1050 => ({
-  id,
-  status,
-  conclusion,
-  event: "pull_request",
-  name,
-});
-
-function makeGate1050(opts: {
-  head: string;
-  draft: boolean;
-  preRunsByHead?: Record<string, Run1050[]>;
-  runsByHead?: Record<string, Run1050[][]>;
-  ancestryByHead?: (head: string) => { tip: string; ancestor: boolean | null };
-  onListRuns?: (headSha: string, callIndex: number, script: { head: string; draft: boolean }) => void;
-}) {
-  const script = { head: opts.head, draft: opts.draft, log: [] as string[] };
-  const idxByHead = new Map<string, number>();
-  const gh: ReadyCiGh967 = {
-    async viewPr() {
-      script.log.push("viewPr");
-      return { isDraft: script.draft, headSha: script.head, state: "OPEN" };
-    },
-    async markReady() {
-      script.log.push("markReady");
-      script.draft = false;
-    },
-    async listRunsForHead({ headSha }) {
-      script.log.push(`listRuns ${headSha}`);
-      if (script.draft) return opts.preRunsByHead?.[headSha] ?? [];
-      const seq = opts.runsByHead?.[headSha] ?? [[]];
-      const i = idxByHead.get(headSha) ?? 0;
-      idxByHead.set(headSha, i + 1);
-      opts.onListRuns?.(headSha, i, script);
-      return seq[Math.min(i, seq.length - 1)]!;
-    },
-    async listJobsForRun() {
-      return [];
-    },
-    async readyWorkflows() {
-      return [
-        { name: "CI", pathFiltered: false },
-        { name: "Visual", pathFiltered: true },
-      ];
-    },
-    async latestBaseTip() {
-      script.log.push("latestBaseTip");
-      return opts.ancestryByHead?.(script.head).tip ?? execFileSync("git", ["rev-parse", "main"], { cwd: fixtureRepo, encoding: "utf8" }).trim();
-    },
-    async isAncestor({ descendant }) {
-      const a = opts.ancestryByHead?.(descendant);
-      script.log.push(`isAncestor ${descendant}=${a?.ancestor ?? true}`);
-      return a?.ancestor ?? true;
-    },
-  };
-  const use = (timeoutMs = 60_000) => {
-    let clock = 0;
-    setReadyCiGateForTests((o) =>
-      promoteAndAwaitReadyCi967({
-        ...o,
-        timeoutMs,
-        intervalMs: 15_000,
-        gh,
-        now: () => clock,
-        sleep: async (ms) => {
-          script.log.push(`sleep ${ms}`);
-          clock += ms;
-        },
-      })
-    );
-  };
-  return { script, use };
-}
+// Run1050/run1050/makeGate1050 live above the NOT-1167 tests (after
+// NOT_MERGEABLE) so name-filtered runs never hit their TDZ; see there.
 
 function handoff1050(headSha: string) {
   return { ...cleanHandoff, headSha };

@@ -85,6 +85,41 @@ function ordinaryAction(): HumanAction {
   return actionFixture({ reason, question: `${reason} Resume development, or close the issue?` });
 }
 
+// NOT-1167: the two production stale-base hold shapes (see
+// staleBaseSyncAvailableFixture / staleBaseBudgetSpentFixture in
+// scripts/ci-visual/fixtures.ts, mirroring mergeFailureResponseOptionsFor).
+function staleBaseSyncAvailableAction(): HumanAction {
+  const reason =
+    "Auto-merge held: the latest main tip 928775a6aaaa is not an ancestor of approved head ed80fc0bbbbb " +
+    "(stale base). The PR stays unmerged and no push was made.";
+  return actionFixture({
+    reason,
+    question: `${reason} Sync the current base into this branch, retry the merge, or close the issue?`,
+    evidenceJson: JSON.stringify({ mergeFailure: true, staleBase: true }),
+    responseOptionsJson: JSON.stringify([
+      { choice: "sync_base", label: "Sync base" },
+      { choice: "retry_merge", label: "Retry merge" },
+      { choice: "close", label: "Close" },
+    ]),
+  });
+}
+
+function staleBaseBudgetSpentAction(): HumanAction {
+  const reason =
+    "Auto-merge held: the latest main tip 928775a6aaaa is not an ancestor of approved head ed80fc0bbbbb " +
+    "(stale base), but Dealer already used 1 of 1 post-approval base sync(s) for this PR, " +
+    "so it will not sync again. The PR stays unmerged and no push was made.";
+  return actionFixture({
+    reason,
+    question: `${reason} Merge the latest base into the PR branch manually, then retry the merge, or close the issue?`,
+    evidenceJson: JSON.stringify({ mergeFailure: true, staleBase: true }),
+    responseOptionsJson: JSON.stringify([
+      { choice: "retry_merge", label: "Retry merge" },
+      { choice: "close", label: "Close" },
+    ]),
+  });
+}
+
 /** renderToStaticMarkup escapes quotes/apostrophes — accept either form. */
 function htmlContains(html: string, text: string): boolean {
   if (html.includes(text)) return true;
@@ -129,6 +164,40 @@ test("diverged push card keeps Push with lease with SHAs pinned under Details", 
   assert.ok(details.includes(LOCAL_SHA), "Details pin the full local SHA");
   assert.ok(details.includes(REMOTE_SHA), "Details pin the full remote SHA");
   assert.ok(details.includes("origin/issue-1"), "Details name the branch");
+});
+
+test("stale-base hold with budget available offers Sync base and never a repair round", () => {
+  const action = staleBaseSyncAvailableAction();
+  const summary = summarizeHumanAction(action);
+  assert.equal(summary.kind, "merge-failure");
+  assert.equal(summary.primaryChoice, "sync_base");
+  const html = renderCard(action);
+  const { head } = collapsedBoundary(html);
+  assert.match(head, /The PR branch is behind the base — sync before merging/);
+  assert.match(head, /code-only repair round cannot fix ancestry/);
+  assert.match(head, /Sync base merges the latest base into the PR branch/);
+  assert.match(html, /Sync base/);
+  assert.match(html, /Retry merge/);
+  assert.ok(!html.includes("Another repair round"), "the misleading repair choice stays hidden");
+  // The detail page (buttons, as in the CI visual capture) agrees.
+  assert.match(renderDetail(action), /Sync base/);
+});
+
+test("stale-base hold with budget spent points at the manual sync and offers neither Sync base nor repair", () => {
+  const action = staleBaseBudgetSpentAction();
+  const summary = summarizeHumanAction(action);
+  assert.equal(summary.kind, "merge-failure");
+  assert.equal(summary.primaryChoice, "retry_merge");
+  assert.ok(!summary.displayOptions.some((o) => o.choice === "sync_base" || o.choice === "repair"));
+  const html = renderCard(action);
+  const { head } = collapsedBoundary(html);
+  assert.match(head, /The PR branch is behind the base — sync before merging/);
+  assert.match(head, /post-approval sync budget is spent/);
+  assert.match(head, /Merge the latest base into the PR branch manually/);
+  assert.match(html, /Retry merge/);
+  assert.ok(!head.includes("Sync base"), "spent budget must not offer Sync base");
+  assert.ok(!html.includes("Another repair round"), "the misleading repair choice stays hidden");
+  assert.match(renderDetail(action), /Merge the latest base into the PR branch manually/);
 });
 
 test("ordinary escalation offers Resume safely with a one-sentence context", () => {
@@ -266,6 +335,8 @@ for (const [name, make] of [
   ["worktree conflict", worktreeConflictAction],
   ["diverged push", divergedAction],
   ["ordinary escalation", ordinaryAction],
+  ["stale-base sync available", staleBaseSyncAvailableAction],
+  ["stale-base budget spent", staleBaseBudgetSpentAction],
 ] as const) {
   test(`home and detail agree on the ${name} action`, () => {
     const action = make();

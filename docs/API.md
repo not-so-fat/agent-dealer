@@ -68,7 +68,9 @@ with the action type named, never a silent mis-resolve.)
 | `final_review` | `merge`, `repair`, `close` (`complete` accepted as a legacy synonym for `merge`) | dropped (not stored, not threaded) | `merge` undrafts and merges the PR, then `done`; `repair` queues a developer round; `close` finishes `closed` |
 | `attempts_exhausted` | `retry`, `close` | dropped | `retry` grants one more review round and queues a developer round; `close` finishes `closed` |
 | `policy_escalation` (default) | `resume`, `close` | dropped | `resume` queues a fresh attempt without spending a review round; `close` finishes `closed` |
-| `policy_escalation` (merge failure, evidence `mergeFailure: true`) | `retry_merge`, `repair`, `close` | dropped | `retry_merge` parks for undraft+merge on the current head; `repair` queues a developer round; `close` finishes `closed` |
+| `policy_escalation` (merge failure, evidence `mergeFailure: true`) | `retry_merge`, `repair`, `close` | dropped | `retry_merge` parks for undraft+merge on the current head; `repair` queues a developer round (except on pure stale-base holds — the two rows below); `close` finishes `closed` |
+| `policy_escalation` (merge failure, pure stale base, budget available: reason carries `(stale base)` or evidence `staleBase: true`, no `conflictingFiles`) | `sync_base`, `retry_merge`, `close` | dropped | `sync_base` runs the coordinator post-approval base sync (merges current `origin/<baseBranch>` into the PR branch under the 1-of-1 budget), then re-review/merge at the synced head (async resolver only; the sync entry point answers `409`); legacy `repair` on such a hold routes to the same sync instead of a developer round; a failed or skipped sync re-escalates as a stale-base hold with these same narrowed options |
+| `policy_escalation` (merge failure, pure stale base, budget spent — including legacy holds stored before the `staleBase` evidence flag existed, whose reason carries `already used 1 of 1 post-approval base sync(s)` with only `mergeFailure: true` evidence) | `retry_merge`, `close` | dropped | No `repair` and no `sync_base` are offered or accepted (`400` if sent): merge the latest base manually, then `retry_merge`; `close` finishes `closed` |
 | `policy_escalation` (diverged push, evidence `pushDivergence`) | `push_with_lease`, `resume`, `close` | dropped | `push_with_lease` publishes the finished commits under the stored lease pin (async resolver only); `resume`/`close` as default |
 | `policy_escalation` (operator round spec/secret exception, evidence `operatorRound.exception`) | `close` | dropped | `close` closes the frozen issue unchanged and proposes the corrected replacement as a linked draft issue (`operatorParentId` on the replacement); never resumed into more work |
 | `policy_escalation` (Linear post-merge notice) | `acknowledge`, `recheck` (legacy `close`/`dismiss` still accepted) | dropped | `acknowledge` closes the notice; `recheck` closes it and re-runs the post-merge verification |
@@ -92,6 +94,21 @@ Notes on the table:
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.
+- `sync_base` (pure stale-base merge-failure holds, NOT-1167) likewise runs
+  git — the coordinator post-approval base sync — through the async resolver
+  only; the sync entry point answers `409`. The sync runs before the action
+  resolves (the `push_with_lease` ordering): only an outcome that superseded
+  the hold (re-review/repair queued, merged, or a replacement stale-base
+  escalation) resolves the original action, so an interrupted or failed sync
+  leaves the request open and retryable. On such a hold `repair` never
+  queues a code-only developer round: with budget remaining it routes to the
+  same base sync, and once the 1-of-1 budget is spent it answers `400`. A
+  `sync_base` attempt that cannot run (occupied or dirty sync checkout, no
+  approval on file) re-opens the hold as stale-base (evidence `staleBase:
+  true`, reason carrying `(stale base)`) with the narrowed options above — or,
+  when no sync could start at all, leaves the original action open with the
+  failure recorded on it — so the operator retries the sync or the merge —
+  not a repair round.
 - A `close` on an issue whose PR is merged on GitHub lands as `done` (the
   code is on the base branch), not `closed`.
 

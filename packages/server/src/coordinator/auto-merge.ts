@@ -47,6 +47,12 @@ import {
 } from "../repository/human-actions.js";
 import { MERGE_FAILURE_EVIDENCE_KEY, MERGE_FAILURE_RESPONSE_OPTIONS } from "./human-resolution.js";
 import { isMergeConflictFailure, postApprovalSyncBudget, runMergeConflictSync } from "./merge-conflict-sync.js";
+import {
+  isStaleBaseClassified,
+  mergeFailureQuestionFor,
+  mergeFailureResponseOptionsFor,
+  staleBaseMergeFailureEscalation,
+} from "./stale-base-merge-hold.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { startBaseAdvancedScan } from "./base-advanced-scan.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
@@ -1717,12 +1723,147 @@ export function routeVisualRefreshToReview(
   })();
 }
 
+/**
+ * NOT-1167 (repair round 2): every failure exit from an operator-requested base
+ * sync re-escalates as a stale-base hold — never as a generic merge failure.
+ * A skipped sync (occupied/dirty sync checkout, missing approval, spent
+ * budget) rewrites the reason text, so without the stamped evidence+marker the
+ * replacement hold would offer the code-only `repair` round again.
+ */
+function escalateStaleBaseSyncFailure(
+  issue: Issue,
+  workflowInstanceId: string,
+  reason: string,
+  evidence?: Record<string, unknown>
+): AutoMergeFinalizeResult {
+  const stamped = staleBaseMergeFailureEscalation(reason, evidence);
+  return escalateMergeFailure(issue, workflowInstanceId, stamped.reason, stamped.evidence);
+}
+
+/**
+ * NOT-1167: operator-initiated post-approval base sync from a stale-base merge-failure
+ * hold (`sync_base`, or `repair` when the only problem is ancestry). Runs coordinator
+ * merge-conflict sync under the same post-approval budget as automatic stale-base handling.
+ */
+export async function runHumanStaleBaseSync(issueId: string): Promise<AutoMergeFinalizeResult> {
+  const issue = getIssue(issueId);
+  if (!issue) throw new Error(`runHumanStaleBaseSync: issue not found ${issueId}`);
+  const instance = getActiveWorkflowInstance(issueId);
+  if (!instance) {
+    return {
+      applied: true,
+      issueStatus: issue.status,
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  }
+  if (issue.prNumber == null || !issue.branch) {
+    return escalateStaleBaseSyncFailure(
+      issue,
+      instance.id,
+      "Cannot sync base: the issue has no PR branch to sync."
+    );
+  }
+  const approval = readMergeApproval(issueId, instance.id);
+  if (!approval) {
+    return escalateStaleBaseSyncFailure(
+      issue,
+      instance.id,
+      "Cannot sync base: no merge approval is recorded for this workflow."
+    );
+  }
+  const budget = postApprovalSyncBudget(issueId, instance.id);
+  if (budget.used >= budget.limit) {
+    return escalateStaleBaseSyncFailure(
+      issue,
+      instance.id,
+      `Auto-merge held: Dealer already used ${budget.used} of ${budget.limit} ` +
+        `post-approval base sync(s) for this PR, so it will not sync again. The PR stays unmerged and no push was made.`
+    );
+  }
+  getDb().transaction(() => {
+    const current = getIssue(issueId)!;
+    if (current.status === "needs_human") {
+      transitionIssue(issueId, "final_review", {
+        currentOwner: "system",
+        currentIntent: AUTO_MERGE_INTENT,
+      });
+    }
+  })();
+  const issueNow = getIssue(issueId)!;
+  const branch = issueNow.branch!;
+  const sync = await runMergeConflictSync({
+    issueId: issueNow.id,
+    instanceId: instance.id,
+    repo: issueNow.repo,
+    branch,
+    baseBranch: issueNow.baseBranch,
+    prNumber: issueNow.prNumber!,
+    mergeReason: "stale-base hold — operator requested base sync",
+    mergePr: checkedSyncRetry(issueNow, instance.id),
+    approvedHeadSha: approval.headSha,
+  });
+  if (sync.outcome === "merged") {
+    return finalizeAutoMerge(issueId);
+  }
+  if (sync.outcome === "head_moved") {
+    if (!sync.headSha) {
+      return escalateStaleBaseSyncFailure(
+        issueNow,
+        instance.id,
+        "Auto-merge held: base sync ran but the new PR head could not be read for re-review."
+      );
+    }
+    if (mergeableOperatorRound(issueNow.id, instance.id)) {
+      return operatorHeadMovedHold(issueNow, instance.id, approval.headSha, sync.headSha);
+    }
+    return routeHeadMovedToReview(issueNow.id, instance.id, approval.headSha, sync.headSha);
+  }
+  if (sync.outcome === "repair_queued") {
+    return {
+      applied: true,
+      issueStatus: "repairing",
+      nextWorkItemId: sync.workItemId,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  }
+  if (sync.outcome === "escalate") {
+    return escalateStaleBaseSyncFailure(issueNow, instance.id, sync.reason, sync.evidence);
+  }
+  if (sync.outcome === "skipped") {
+    return escalateStaleBaseSyncFailure(
+      issueNow,
+      instance.id,
+      `Auto-merge held: base sync could not run: ${sync.reason}. The PR stays unmerged and no push was made.`
+    );
+  }
+  const syncDetail = `unexpected sync outcome ${(sync as { outcome: string }).outcome} for operator base sync`;
+  return escalateStaleBaseSyncFailure(
+    issueNow,
+    instance.id,
+    `Auto-merge held: base sync did not complete (${syncDetail}). The PR stays unmerged and no push was made.`
+  );
+}
+
 function escalateMergeFailure(
   issue: Issue,
   workflowInstanceId: string,
   reason: string,
   evidence: Record<string, unknown> = { [MERGE_FAILURE_EVIDENCE_KEY]: true }
 ): AutoMergeFinalizeResult {
+  // NOT-1167: a stale-base classification carried by either the reason marker
+  // or the evidence flag is stamped onto the stored action's evidence, so a
+  // later replacement escalation (or choice validation) never loses it when
+  // the reason text is rewritten.
+  const stamped = isStaleBaseClassified(reason, evidence)
+    ? staleBaseMergeFailureEscalation(reason, evidence)
+    : { reason, evidence };
+  const holdReason = stamped.reason;
+  const holdEvidence = stamped.evidence;
   return getDb().transaction((): AutoMergeFinalizeResult => {
     const current = getIssue(issue.id)!;
     // Concurrent success already completed — never open a dangling escalation on done.
@@ -1764,10 +1905,10 @@ function escalateMergeFailure(
     const operatorRound = mergeableOperatorRound(issue.id, workflowInstanceId);
     transitionIssue(issue.id, "needs_human", {
       currentOwner: "human",
-      currentIntent: reason,
+      currentIntent: holdReason,
     });
     if (operatorRound) {
-      updateOperatorRound(issue.id, { outcome: "needs_human", holdReason: reason });
+      updateOperatorRound(issue.id, { outcome: "needs_human", holdReason });
       appendWorkflowEvent({
         issueId: issue.id,
         workflowInstanceId,
@@ -1776,7 +1917,7 @@ function escalateMergeFailure(
         actorType: "system",
         stage: "needs_human",
         round: issue.currentRound,
-        payload: { reason, stage: "merge" },
+        payload: { reason: holdReason, stage: "merge" },
       });
     }
     // NOT-194: the work is approved, so "Resume development" is wrong. Offer a merge
@@ -1784,15 +1925,18 @@ function escalateMergeFailure(
     // or close. The reason keeps the underlying failure text verbatim so the operator can
     // pick retry vs repair. Evidence marks this as a merge failure for per-action choice
     // narrowing in resolveHumanActionAndAdvance (pre-NOT-194 open actions have no such
-    // evidence and still resolve through resume).
+    // evidence and still resolve through resume). Pure stale-base holds narrow to
+    // sync_base (budget remaining) or retry_merge/close (budget spent) — see
+    // mergeFailureResponseOptionsFor.
+    const responseOptions = mergeFailureResponseOptionsFor(issue.id, workflowInstanceId, holdReason, holdEvidence);
     const action = createHumanAction({
       issueId: issue.id,
       workflowInstanceId,
       actionType: "policy_escalation",
-      reason,
-      question: `${reason} Retry the merge, queue another repair round, or close the issue?`,
-      evidence,
-      responseOptions: [...MERGE_FAILURE_RESPONSE_OPTIONS],
+      reason: holdReason,
+      question: mergeFailureQuestionFor(holdReason, responseOptions),
+      evidence: holdEvidence,
+      responseOptions,
     });
     appendWorkflowEvent({
       issueId: issue.id,

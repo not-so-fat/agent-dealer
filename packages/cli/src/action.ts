@@ -1,23 +1,18 @@
 import { apiFetch } from "./http.js";
-import type { HumanAction } from "@agent-dealer/shared";
+import { summarizeHumanAction, type HumanAction } from "@agent-dealer/shared";
 
 function flag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
   return idx >= 0 ? args[idx + 1] : undefined;
 }
 
-/** Parses responseOptionsJson so `action list` surfaces the valid choices directly,
- * instead of forcing the caller to decode a JSON-encoded string within the JSON output. */
+/** Surfaces the valid choices directly, instead of forcing the caller to decode a
+ * JSON-encoded string within the JSON output. Choices come from the shared
+ * presentation summary (NOT-288/NOT-1167) so the CLI never offers a choice the
+ * web card hides — e.g. `repair` on a legacy budget-spent stale-base hold,
+ * whose stored options still carry it but which the server rejects. */
 function withChoices(action: HumanAction): HumanAction & { choices: Array<{ choice: string; label: string }> } {
-  let choices: Array<{ choice: string; label: string }> = [];
-  if (action.responseOptionsJson) {
-    try {
-      choices = JSON.parse(action.responseOptionsJson);
-    } catch {
-      choices = [];
-    }
-  }
-  return { ...action, choices };
+  return { ...action, choices: summarizeHumanAction(action).displayOptions };
 }
 
 export async function runActionCommand(args: string[]): Promise<number> {

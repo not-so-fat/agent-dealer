@@ -17,6 +17,33 @@
     },
     { "name": "issue-detail-queued-auto-merge", "path": "/issues/{{queuedIssueId}}", "needsSeededIssue": true },
     { "name": "issue-detail-active-auto-merge", "path": "/issues/{{activeIssueId}}", "needsSeededIssue": true },
+    {
+      "name": "issue-detail-stale-base-sync",
+      "path": "/issues/{{staleBaseSyncIssueId}}",
+      "needsSeededIssue": true,
+      "steps": [
+        { "action": "waitFor", "by": "role", "value": "button", "name": "Sync base" }
+      ],
+      "expectText": [
+        "The PR branch is behind the base — sync before merging",
+        "Sync base merges the latest base into the PR branch"
+      ],
+      "forbidText": ["Another repair round"]
+    },
+    {
+      "name": "issue-detail-stale-base-spent",
+      "path": "/issues/{{staleBaseSpentIssueId}}",
+      "needsSeededIssue": true,
+      "steps": [
+        { "action": "waitFor", "by": "role", "value": "button", "name": "Retry merge" }
+      ],
+      "expectText": [
+        "The PR branch is behind the base — sync before merging",
+        "post-approval sync budget is spent",
+        "Merge the latest base into the PR branch manually"
+      ],
+      "forbidText": ["Another repair round", "Sync base"]
+    },
     { "name": "agents", "path": "/agents" },
     { "name": "execution-report", "path": "/reports/execution" }
   ]

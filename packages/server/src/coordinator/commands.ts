@@ -98,6 +98,7 @@ import {
   MERGE_CONFLICT_FILES_EVIDENCE_KEY,
   MERGE_FAILURE_EVIDENCE_KEY,
   MERGE_FAILURE_RESPONSE_OPTIONS,
+  STALE_BASE_EVIDENCE_KEY,
   PUSH_DIVERGENCE_EVIDENCE_KEY,
   PUSH_DIVERGENCE_RESPONSE_OPTIONS,
   WORKTREE_BLOCKER_EVIDENCE_KEY,
@@ -122,9 +123,14 @@ import {
   OPERATOR_VERIFICATION_INTENT,
   finalizeAutoMerge,
   recordMergeApproval,
+  runHumanStaleBaseSync,
 } from "./auto-merge.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
-import { conflictRepairSpent, queueConflictRepairRound } from "./merge-conflict-sync.js";
+import { conflictRepairSpent, postApprovalSyncBudget, queueConflictRepairRound } from "./merge-conflict-sync.js";
+import {
+  allowedMergeFailureChoicesForHold,
+  isPureStaleBaseMergeFailureHold,
+} from "./stale-base-merge-hold.js";
 import {
   OPERATOR_VERIFICATION_ARTIFACT_KIND,
   OPERATOR_VERIFICATION_RESPONSE_OPTIONS,
@@ -2900,16 +2906,20 @@ export function resolveHumanActionAndAdvance(
   if (resolution.actionType === "policy_escalation") {
     const mergeFailure = isMergeFailureAction(action);
     const divergedPush = !mergeFailure && isPushDivergenceAction(action);
+    const mergeFailureInstance =
+      mergeFailure && action.issueId ? getActiveWorkflowInstance(action.issueId) : null;
     // NOT-961: an operator spec/secret exception resolves only by closing the frozen
     // issue (the corrected replacement is proposed on close) — never by resuming it.
     const operatorException = parseOperatorHoldEvidence(action.evidenceJson)?.exception != null;
     const allowed = operatorException
       ? ["close"]
-      : mergeFailure
-        ? ["retry_merge", "repair", "close"]
-        : divergedPush
-          ? ["push_with_lease", "resume", "close"]
-          : ["resume", "close"];
+      : mergeFailure && action.issueId && mergeFailureInstance
+        ? allowedMergeFailureChoicesForHold(action, action.issueId, mergeFailureInstance.id)
+        : mergeFailure
+          ? ["retry_merge", "repair", "close"]
+          : divergedPush
+            ? ["push_with_lease", "resume", "close"]
+            : ["resume", "close"];
     if (!allowed.includes(resolution.choice)) {
       return {
         ok: false,
@@ -2925,6 +2935,13 @@ export function resolveHumanActionAndAdvance(
         ok: false,
         code: 409,
         error: "push_with_lease requires the async resolver: the lease push runs before the action resolves",
+      };
+    }
+    if (resolution.choice === "sync_base") {
+      return {
+        ok: false,
+        code: 409,
+        error: "sync_base requires the async resolver: the post-approval base sync runs before the action resolves",
       };
     }
   }
@@ -3444,6 +3461,154 @@ export function resolveHumanActionAndAdvance(
 }
 
 /**
+ * NOT-1167: stale-base merge-failure holds must sync current base (when budget remains)
+ * instead of queueing a code-only developer round.
+ */
+async function resolveStaleBaseMergeFailureAsync(
+  actionId: string,
+  resolvedBy: string,
+  choice: "sync_base" | "repair"
+): Promise<ResolveResult> {
+  const action = getHumanAction(actionId);
+  if (!action) return { ok: false, code: 404, error: "Human action not found" };
+  if (action.status !== "open") return { ok: false, code: 409, error: "Human action already resolved" };
+  if (action.actionType !== "policy_escalation") {
+    return { ok: false, code: 400, error: `Invalid choice "${choice}" for ${action.actionType}` };
+  }
+  if (!isPureStaleBaseMergeFailureHold(action)) {
+    return {
+      ok: false,
+      code: 400,
+      error: `Invalid choice "${choice}" for a merge-failure that is not a pure stale-base hold`,
+    };
+  }
+  if (!action.issueId) return { ok: false, code: 500, error: "Human action has no issue" };
+  const issue = getIssue(action.issueId);
+  if (!issue) return { ok: false, code: 404, error: "Issue not found" };
+  const instance = getActiveWorkflowInstance(action.issueId);
+  if (!instance) return { ok: false, code: 409, error: "No active workflow for this action" };
+  const budget = postApprovalSyncBudget(action.issueId, instance.id);
+  if (budget.used >= budget.limit) {
+    return {
+      ok: false,
+      code: 400,
+      error: `Post-approval base sync budget is spent (${budget.used} of ${budget.limit}); merge the latest base manually, then retry the merge`,
+    };
+  }
+  const allowed = allowedMergeFailureChoicesForHold(action, action.issueId, instance.id);
+  // Legacy holds may still list `repair` for a pure stale-base escalation; run the sync path.
+  const choiceAllowed =
+    choice === "repair" || allowed.includes(choice);
+  if (!choiceAllowed) {
+    return { ok: false, code: 400, error: `Invalid choice "${choice}" for this stale-base merge-failure hold` };
+  }
+
+  // NOT-1167 (ordering): the base sync runs BEFORE the action resolves — the
+  // same ordering as push_with_lease. Resolving first would strand a
+  // needs-human issue with no open action if the process exits (or the sync
+  // throws) before the sync records an outcome; keeping the action open
+  // makes the operator request durable and retryable (the sync is idempotent
+  // per charged tip). Only a sync outcome that superseded this hold — a
+  // queued re-review/repair round, a completed merge, or a replacement
+  // stale-base escalation — resolves the original action afterwards.
+  const recordSyncFailure = (detail: string) => {
+    const current = getHumanAction(actionId);
+    if (!current || current.status !== "open") return;
+    let evidence: Record<string, unknown> = {};
+    if (current.evidenceJson) {
+      try {
+        evidence = JSON.parse(current.evidenceJson) as Record<string, unknown>;
+      } catch {
+        evidence = {};
+      }
+    }
+    const cleanDetail = detail.replace(/\s+/g, " ").trim().slice(0, 300);
+    const suffix =
+      ` Base sync did not complete (${cleanDetail}); this action stays open — ` +
+      `retry sync base, retry merge, or close.`;
+    updateOpenHumanAction(actionId, {
+      reason: `${current.reason}${suffix}`,
+      question: `${current.question}${suffix}`,
+      // Rebuild evidence keeps the stale-base classification flags even when
+      // the stored evidence JSON was unreadable.
+      evidence: {
+        ...evidence,
+        [MERGE_FAILURE_EVIDENCE_KEY]: true,
+        [STALE_BASE_EVIDENCE_KEY]: true,
+        staleBaseSyncError: cleanDetail,
+      },
+    });
+  };
+
+  // runHumanStaleBaseSync parks the issue in final_review before syncing. An
+  // attempt that records no outcome must put it back to needs_human so the
+  // still-open action and the issue state agree; a later retry re-parks it.
+  // Any other status (a round already queued before the failure) is left alone.
+  const restoreNeedsHumanPark = () => {
+    const currentIssue = getIssue(action.issueId!);
+    if (currentIssue?.status !== "final_review") return;
+    getDb().transaction(() => {
+      transitionIssue(action.issueId!, "needs_human", {
+        currentOwner: "human",
+        currentIntent: getHumanAction(actionId)?.reason ?? action.reason,
+      });
+    })();
+  };
+
+  let merged: Awaited<ReturnType<typeof runHumanStaleBaseSync>>;
+  try {
+    merged = await runHumanStaleBaseSync(action.issueId);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    recordSyncFailure(detail);
+    restoreNeedsHumanPark();
+    return { ok: false, code: 500, error: `Base sync failed: ${detail}; the action stays open` };
+  }
+
+  const superseded =
+    (merged.humanActionId != null && merged.humanActionId !== actionId) || merged.issueStatus !== "needs_human";
+  if (!superseded) {
+    // The sync could not run at all (e.g. no PR branch or approval on file)
+    // and raised no replacement hold: keep this action open with the failure
+    // recorded on it instead of resolving the operator request into the void.
+    recordSyncFailure("the base sync could not run");
+    restoreNeedsHumanPark();
+    return {
+      ok: false,
+      code: 409,
+      error: "Base sync could not run; the action stays open",
+    };
+  }
+
+  const stillOpen = getHumanAction(actionId);
+  const freshIssue = getIssue(action.issueId);
+  if (stillOpen?.status === "open" && freshIssue) {
+    getDb().transaction(() => {
+      resolveHumanAction(actionId, resolvedBy, { choice });
+      appendWorkflowEvent({
+        issueId: freshIssue.id,
+        workflowInstanceId: instance.id,
+        type: "human_action.resolved",
+        actorType: "human",
+        actorRef: resolvedBy,
+        stage: freshIssue.status,
+        round: freshIssue.currentRound,
+        payload: { actionType: action.actionType, choice, staleBaseSync: true },
+      });
+    })();
+  }
+
+  return {
+    ok: true,
+    issueStatus: merged.issueStatus,
+    nextWorkItemId: merged.nextWorkItemId,
+    instanceCompleted: merged.instanceCompleted,
+    restarted: merged.issueStatus === "reviewing" || merged.issueStatus === "repairing",
+    triggerReflect: merged.triggerReflect,
+  };
+}
+
+/**
  * HTTP/CLI entry: same as `resolveHumanActionAndAdvance`, but when `final_review:complete`
  * parks for merge, awaits undraft+merge (`finalizeAutoMerge`) before returning.
  */
@@ -3457,6 +3622,22 @@ export async function resolveHumanActionAndAdvanceAsync(
   // the action open with the fresh tip, which the sync core below cannot do.
   if (choice === "push_with_lease") {
     return resolvePushWithLeaseAsync(actionId, resolvedBy);
+  }
+  if (choice === "sync_base") {
+    return resolveStaleBaseMergeFailureAsync(actionId, resolvedBy, "sync_base");
+  }
+  if (choice === "repair") {
+    const pendingRepair = getHumanAction(actionId);
+    if (
+      pendingRepair?.status === "open" &&
+      isPureStaleBaseMergeFailureHold(pendingRepair) &&
+      pendingRepair.issueId
+    ) {
+      // Every pure stale-base repair routes through the stale-base resolver:
+      // with budget remaining it runs the base sync; with the budget spent it
+      // answers 400 pointing at the manual sync — never a code-only round.
+      return resolveStaleBaseMergeFailureAsync(actionId, resolvedBy, "repair");
+    }
   }
   // NOT-226: for a reviewer-role resume on an issue with a PR, read the PR's live head
   // BEFORE the resolving transaction (network must never hold the SQLite write lock).

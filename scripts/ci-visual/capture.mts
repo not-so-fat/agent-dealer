@@ -7,6 +7,10 @@
 // for visual.spec.mjs. NOT-490 adds an auto-merge-off issue in an active
 // pre-decision `reviewing` state (`{{activeIssueId}}`, written to the server's
 // SQLite under --home) and a queued auto-merge-off issue (`{{queuedIssueId}}`).
+// NOT-1167 adds two post-approval stale-base `needs_human` holds
+// (`{{staleBaseSyncIssueId}}` with sync budget remaining, offering Sync base;
+// `{{staleBaseSpentIssueId}}` with the budget spent, pointing at the manual
+// sync), each carrying one open policy_escalation human action.
 // The browser capture itself happens in the Playwright spec, which asserts
 // every listed route actually renders (failing the job otherwise).
 //
@@ -21,7 +25,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { activeReviewingFixture } from "./fixtures.js";
+import {
+  activeReviewingFixture,
+  staleBaseBudgetSpentFixture,
+  staleBaseSyncAvailableFixture,
+} from "./fixtures.js";
 import { loadRouteList } from "./route-list.js";
 import { buildScreenshotPlan, resolveSeededPath } from "./plan.js";
 
@@ -180,7 +188,91 @@ async function main(): Promise<void> {
     throw new Error("queued seed issue response is missing an id");
   }
 
-  const seeds: Record<string, string> = { issueId: seed.id, activeIssueId: active.id, queuedIssueId: queued.id };
+  // NOT-1167: two post-approval stale-base holds (approved head behind main).
+  // Neither carries work items, so nothing claims them — the open human
+  // action is the whole point of the capture (Sync base vs manual sync).
+  async function createStaleBaseIssue(title: string, description: string): Promise<string> {
+    const created = (await postJson(`${baseUrl}/api/issues`, {
+      title,
+      description,
+      acceptanceCriteria: "Screenshots render for the configured routes.",
+      repo: "not-so-fat/agent-dealer",
+      developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+      reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+      enqueue: false,
+      source: "manual",
+      autoMerge: true,
+    })) as { id?: unknown };
+    if (typeof created.id !== "string" || created.id === "") {
+      throw new Error(`stale-base seed issue "${title}" response is missing an id`);
+    }
+    return created.id;
+  }
+  const staleSyncId = await createStaleBaseIssue(
+    "CI visual fixture (stale base, budget available)",
+    "Stale-base post-approval hold whose sync budget remains, so it offers Sync base (NOT-1167)."
+  );
+  const staleSpentId = await createStaleBaseIssue(
+    "CI visual fixture (stale base, budget spent)",
+    "Stale-base post-approval hold with the sync budget spent, pointing at the manual sync (NOT-1167)."
+  );
+  const now = new Date().toISOString();
+  const staleDb = new DatabaseSync(path.join(home, "dealer.db"));
+  try {
+    staleDb.exec("PRAGMA busy_timeout = 5000");
+    staleDb.exec("BEGIN IMMEDIATE");
+    for (const { sql, params } of [
+      ...staleBaseSyncAvailableFixture(staleSyncId, randomUUID(), randomUUID(), now),
+      ...staleBaseBudgetSpentFixture(staleSpentId, randomUUID(), randomUUID(), now),
+    ]) {
+      staleDb.prepare(sql).run(...params);
+    }
+    staleDb.exec("COMMIT");
+  } finally {
+    staleDb.close();
+  }
+  // Read back through the public API and fail the job if the holds did not
+  // land with exactly the choices the routes assert on — a capture of some
+  // other state must never pass silently.
+  async function verifyStaleBaseHold(
+    issueId: string,
+    label: string,
+    expectedChoices: string[]
+  ): Promise<void> {
+    const detail = (await readJson(`${baseUrl}/api/issues/${issueId}`)) as {
+      issue?: { status?: unknown };
+      humanActions?: Array<{ status?: unknown; actionType?: unknown; responseOptionsJson?: unknown }>;
+    };
+    if (detail.issue?.status !== "needs_human") {
+      throw new Error(`stale-base seed issue ${issueId} (${label}) did not read back as needs_human`);
+    }
+    const open = (detail.humanActions ?? []).filter((a) => a.status === "open");
+    if (open.length !== 1 || open[0]?.actionType !== "policy_escalation") {
+      throw new Error(`stale-base seed issue ${issueId} (${label}) must carry exactly one open policy_escalation`);
+    }
+    let choices: string[] = [];
+    try {
+      const parsed = JSON.parse(String(open[0]?.responseOptionsJson ?? "")) as Array<{ choice?: unknown }>;
+      choices = parsed.map((o) => String(o?.choice ?? ""));
+    } catch {
+      choices = [];
+    }
+    if (JSON.stringify(choices) !== JSON.stringify(expectedChoices)) {
+      throw new Error(
+        `stale-base seed issue ${issueId} (${label}) offers ${JSON.stringify(choices)}, expected ${JSON.stringify(expectedChoices)}`
+      );
+    }
+  }
+  await verifyStaleBaseHold(staleSyncId, "budget available", ["sync_base", "retry_merge", "close"]);
+  await verifyStaleBaseHold(staleSpentId, "budget spent", ["retry_merge", "close"]);
+
+  const seeds: Record<string, string> = {
+    issueId: seed.id,
+    activeIssueId: active.id,
+    queuedIssueId: queued.id,
+    staleBaseSyncIssueId: staleSyncId,
+    staleBaseSpentIssueId: staleSpentId,
+  };
   const resolvedRoutes = list.routes.map((route) => ({
     ...route,
     path: resolveSeededPath(route.path, seeds),
@@ -196,6 +288,8 @@ async function main(): Promise<void> {
     height: shot.height,
     viewport: shot.viewport,
     steps: shot.steps,
+    expectText: shot.expectText,
+    forbidText: shot.forbidText,
     filename: shot.filename,
   }));
   fs.writeFileSync(path.join(outDir, "plan.json"), `${JSON.stringify(shots, null, 2)}\n`);
