@@ -20,6 +20,14 @@
 // it otherwise, its inconclusive checks keep retrying at the maximum backoff past
 // exhaustion until a version is confirmed.
 //
+// NOT-1191: the probe is a developer session, so it launches with the current Muse developer
+// profile's configured model (NOT-919: Ember when so configured, Spark when unset) instead of
+// forcing Spark — a model the operator may no longer have access to must not exhaust a healthy
+// build's checks. When Muse refuses the requested model ("does not exist or you lack access"),
+// that is a model availability/access problem, never a shell regression: it escalates as such,
+// keeps the last confirmed baseline, and changing the profile model (or the supported recheck)
+// re-probes the version without a service restart.
+//
 // The probe is a fresh `muse exec` of the on-disk binary (never the long-lived serve host, which can
 // still be the pre-update build). Checks are serialized: a version reported mid-probe is checked
 // once the running probe settles, and a verdict for a version no longer reported is discarded.
@@ -32,15 +40,18 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentHealthIssue, HumanAction } from "@agent-dealer/shared";
-import { DEVELOPER_ROLE_CEILING } from "@agent-dealer/shared";
+import { DEVELOPER_ROLE_CEILING, resolveProfileModel } from "@agent-dealer/shared";
 import { MUSE_CLI_ENV, resolveMuseBin } from "../cli-env.js";
 import { getDataDir } from "../db/index.js";
+import { listAgents } from "../repository/agents.js";
 import { createHumanAction, listHumanActionsByRequestId } from "../repository/human-actions.js";
+import { resolveMuseDeveloperModel } from "../runners/muse-config.js";
 
 export type MuseCapabilityProbeResult =
   | { status: "capable" }
   | { status: "missing"; detail: string }
   | { status: "host-sandbox"; detail: string }
+  | { status: "model-access"; detail: string }
   | { status: "error"; detail: string };
 
 export type MuseCapabilityProbe = (version: string) => Promise<MuseCapabilityProbeResult>;
@@ -48,10 +59,16 @@ export type MuseCapabilityProbe = (version: string) => Promise<MuseCapabilityPro
 type CheckedVersion = {
   version: string;
   checkedAt: number;
-  /** Consecutive inconclusive results for this version (meaningful for `error` only). */
+  /** Consecutive inconclusive results for this version (meaningful for `error`/`model-access` only). */
   attempts: number;
   /** Wall-clock time the probe ran, for escalation text (NOT-308). Null when unknown. */
   durationMs: number | null;
+  /**
+   * NOT-1191: the developer model the probe launched with (Spark fallback when unset).
+   * A later profile change to a different model re-arms an inconclusive/exhausted check.
+   * Null on rows persisted before this field existed.
+   */
+  model: string | null;
 } & MuseCapabilityProbeResult;
 
 type PersistedState = {
@@ -105,15 +122,25 @@ function normalizeChecked(raw: unknown, currentVersion: string | null): CheckedV
   if (!raw || typeof raw !== "object") return null;
   const c = raw as Record<string, unknown>;
   if (typeof c.version !== "string" || c.version !== currentVersion) return null;
-  if (c.status !== "capable" && c.status !== "missing" && c.status !== "host-sandbox" && c.status !== "error") return null;
+  if (
+    c.status !== "capable" &&
+    c.status !== "missing" &&
+    c.status !== "host-sandbox" &&
+    c.status !== "model-access" &&
+    c.status !== "error"
+  )
+    return null;
   if (typeof c.checkedAt !== "number") return null;
   const status = c.status as MuseCapabilityProbeResult["status"];
   const base = {
     version: c.version,
     checkedAt: c.checkedAt,
     // Pre-NOT-308 files have no attempts counter: a recorded error counts as its first.
-    attempts: typeof c.attempts === "number" ? c.attempts : status === "error" ? 1 : 0,
+    // NOT-1191: `model-access` is inconclusive too, so it counts the same way.
+    attempts: typeof c.attempts === "number" ? c.attempts : status === "error" || status === "model-access" ? 1 : 0,
     durationMs: typeof c.durationMs === "number" ? c.durationMs : null,
+    // Pre-NOT-1191 files have no model: unknown (the model-change re-arm skips them).
+    model: typeof c.model === "string" ? c.model : null,
   };
   if (status === "capable") return { ...base, status };
   return { ...base, status, detail: typeof c.detail === "string" ? c.detail : "" };
@@ -148,6 +175,34 @@ function saveState(next: PersistedState): void {
   } catch (err) {
     // In-memory state still gates this process; only restart persistence is lost.
     console.warn(`[muse-capability] could not persist ${statePath()}: ${String(err)}`);
+  }
+}
+
+/**
+ * NOT-1191: the model the capability probe launches with — the current Muse developer
+ * profile's configured model. Muse developer profiles are the `muse_code` agent rows; the
+ * most recently updated one is the current configuration (with several profiles there is no
+ * other "current" to read). Its model resolves through the shared profile fallback
+ * (`resolveProfileModel`: role-neutral, then legacy execute/plan) and then
+ * `resolveMuseDeveloperModel` (runners/muse-config-core), so an unset or unsupported stored
+ * value falls back to Spark exactly like a developer launch. No Muse profile at all, or any
+ * failure reading profiles (e.g. before migration), also falls back to Spark — the probe
+ * must never fail to resolve a model.
+ */
+export function resolveConfiguredMuseDeveloperModel(): string {
+  try {
+    const museAgents = listAgents().filter((a) => a.runtime === "muse_code");
+    if (museAgents.length === 0) return resolveMuseDeveloperModel(null);
+    const stamp = (iso: string): number => {
+      const t = Date.parse(iso);
+      return Number.isFinite(t) ? t : 0;
+    };
+    const current = [...museAgents].sort(
+      (a, b) => stamp(b.updatedAt) - stamp(a.updatedAt) || a.name.localeCompare(b.name)
+    )[0]!;
+    return resolveMuseDeveloperModel(resolveProfileModel(current));
+  } catch {
+    return resolveMuseDeveloperModel(null);
   }
 }
 
@@ -220,6 +275,23 @@ function issueFor(checked: CheckedVersion, from: string | null, exhausted = fals
       },
     ];
   }
+  // NOT-1191: Muse refused the requested model ("does not exist or you lack access") — the
+  // model is unavailable to this account, which says nothing about the binary's developer
+  // capability. Names the model and the operator action; never the shell-regression text,
+  // and the last confirmed baseline stays confirmed (the gate handles it like `error`).
+  if (checked.status === "model-access") {
+    const model = checked.model ?? "the configured model";
+    return [
+      {
+        code: "runtime_capability",
+        message:
+          `Muse Code ${checked.version} capability check requested model ${model} but the model could not be used (${checked.detail}) — ` +
+          `the model may be unavailable or this account may lack access to it. ` +
+          `Check the Muse developer profile's model selection or this account's access to ${model}, then re-check. ` +
+          `This is a model availability/access problem, not a Muse Code version regression (probed ${checked.version}).`,
+      },
+    ];
+  }
   const head = transition(from, checked.version);
   if (checked.status === "missing") {
     return [
@@ -261,7 +333,10 @@ function verifyingIssue(version: string, from: string | null): AgentHealthIssue[
 
 /** True once an inconclusive version has spent its whole retry budget. */
 function isExhausted(checked: CheckedVersion): boolean {
-  return checked.status === "error" && checked.attempts >= MAX_ERROR_ATTEMPTS;
+  return (
+    (checked.status === "error" || checked.status === "model-access") &&
+    checked.attempts >= MAX_ERROR_ATTEMPTS
+  );
 }
 
 /**
@@ -271,11 +346,15 @@ function isExhausted(checked: CheckedVersion): boolean {
  * unblock (no session can be admitted, so the safety net can never fire), so retries
  * continue at the maximum backoff until some version is confirmed.
  */
-function checkDue(s: PersistedState): boolean {
+function checkDue(s: PersistedState, configuredModel: string = resolveConfiguredMuseDeveloperModel()): boolean {
   if (!s.current) return false;
   const checked = s.lastChecked;
   if (!checked) return true;
-  if (checked.status !== "error") return false;
+  if (checked.status !== "error" && checked.status !== "model-access") return false;
+  // NOT-1191: the operator changed the Muse developer profile's model since this verdict —
+  // the inconclusive result (even an exhausted one) was about the old model, so checking
+  // again is due immediately, with no restart and no backoff wait.
+  if (checked.model !== null && configuredModel !== checked.model) return true;
   if (!isExhausted(checked)) {
     return Date.now() - checked.checkedAt >= ERROR_BACKOFF_MS[checked.attempts - 1]!;
   }
@@ -289,6 +368,9 @@ function startCheck(version: string): void {
   const gen = generation;
   const startedAt = Date.now();
   const promise = (async () => {
+    // NOT-1191: the model this probe launches with, stamped on the verdict so a later
+    // profile change can re-arm an exhausted check (see checkDue).
+    const probedModel = resolveConfiguredMuseDeveloperModel();
     let result: MuseCapabilityProbeResult;
     try {
       result = await probeImpl(version);
@@ -303,14 +385,16 @@ function startCheck(version: string): void {
     // Only consecutive errors accumulate: a conclusive verdict resets the budget, and a
     // safety-net forced probe past exhaustion just keeps the version exhausted.
     const prevAttempts =
-      prev.lastChecked?.version === version && prev.lastChecked.status === "error"
+      prev.lastChecked?.version === version &&
+      (prev.lastChecked.status === "error" || prev.lastChecked.status === "model-access")
         ? prev.lastChecked.attempts
         : 0;
     const checked: CheckedVersion = {
       version,
       checkedAt: Date.now(),
-      attempts: result.status === "error" ? prevAttempts + 1 : 0,
+      attempts: result.status === "error" || result.status === "model-access" ? prevAttempts + 1 : 0,
       durationMs: Date.now() - startedAt,
+      model: probedModel,
       ...result,
     };
     saveState({
@@ -322,7 +406,7 @@ function startCheck(version: string): void {
     if (result.status === "capable") {
       console.log(`[muse-capability] ${transition(from, version)}: developer ${CAPABILITY} confirmed`);
       dropMissWatchersExcept(null);
-    } else if (result.status === "missing" || result.status === "host-sandbox") {
+    } else if (result.status === "missing" || result.status === "host-sandbox" || result.status === "model-access") {
       console.warn(`[muse-capability] ${issueFor(checked, from)[0]!.message}`);
       escalateWatchedVersion(version);
     } else if (isExhausted(checked)) {
@@ -375,7 +459,7 @@ export function museCapabilityIssues(version: string, onSettled: () => void = ()
   settledHook = onSettled;
   const s = observe(version);
   const from = s.current!.from;
-  if (checkDue(s) && !inFlight) startCheck(version);
+  if (checkDue(s, resolveConfiguredMuseDeveloperModel()) && !inFlight) startCheck(version);
   const checked = s.lastChecked;
   // Unchecked (including a retry already running): a baseline means "verify in the
   // background, keep working"; without one the unknown blocks.
@@ -386,10 +470,32 @@ export function museCapabilityIssues(version: string, onSettled: () => void = ()
   if (checked.status === "missing" || checked.status === "host-sandbox") {
     return s.overriddenVersions.includes(checked.version) ? [] : issueFor(checked, from);
   }
+  // NOT-1191: a refused model says nothing about this binary's capability, so it gates like
+  // an inconclusive result — with a confirmed baseline admission proceeds on it (the prior
+  // confirmed build is kept); without one the unknown still blocks, with the model text.
+  if (checked.status === "model-access") {
+    return s.confirmedVersion ? [] : issueFor(checked, from, false);
+  }
   // Inconclusive: never a block while any baseline exists to work on. With none, the
   // block stands but the check keeps retrying at the maximum backoff (checkDue), so the
   // message always says "retries" — never "no further automatic checks".
   return s.confirmedVersion ? [] : issueFor(checked, from, false);
+}
+
+/**
+ * NOT-1191: the supported recheck for the currently reported version — force one fresh
+ * probe now, bypassing the error backoff and past exhaustion, exactly like the safety net's
+ * forced probe but operator-triggered (after fixing the profile's model selection or model
+ * access). No service restart and no state reset: the new verdict replaces the exhausted
+ * one in place, confirming the version when the probe passes. Returns true when a probe
+ * was started, false when one is already in flight.
+ */
+export function recheckMuseCapability(version: string, onSettled: () => void = () => {}): boolean {
+  settledHook = onSettled;
+  observe(version);
+  if (inFlight) return false;
+  startCheck(version);
+  return true;
 }
 
 /**
@@ -404,7 +510,10 @@ export function museCapabilityIssues(version: string, onSettled: () => void = ()
  * would record an override for a verdict the operator never saw). The unkinded form is
  * only for reading actions written before the key carried a kind.
  */
-export function museCapabilityRequestId(version: string, kind?: "missing" | "unverified" | "host-sandbox"): string {
+export function museCapabilityRequestId(
+  version: string,
+  kind?: "missing" | "unverified" | "host-sandbox" | "model-access"
+): string {
   return kind ? `muse-capability:${kind}:${version}` : `muse-capability:${version}`;
 }
 
@@ -413,18 +522,24 @@ export function museCapabilityRequestId(version: string, kind?: "missing" | "unv
  * conservatively treated as the kind being raised (dedupe, never spam). */
 function actionKindOf(
   action: HumanAction,
-  fallback: "missing" | "unverified" | "host-sandbox"
-): "missing" | "unverified" | "host-sandbox" {
+  fallback: "missing" | "unverified" | "host-sandbox" | "model-access"
+): "missing" | "unverified" | "host-sandbox" | "model-access" {
   try {
     const evidence = action.evidenceJson
       ? (JSON.parse(action.evidenceJson) as Partial<MuseCapabilityEvidence>)
       : null;
-    if (evidence?.kind === "missing" || evidence?.kind === "unverified" || evidence?.kind === "host-sandbox") return evidence.kind;
+    if (
+      evidence?.kind === "missing" ||
+      evidence?.kind === "unverified" ||
+      evidence?.kind === "host-sandbox" ||
+      evidence?.kind === "model-access"
+    )
+      return evidence.kind;
   } catch {
     // Fall through to the request_id prefix below.
   }
-  const prefixed = /^muse-capability:(missing|unverified|host-sandbox):/.exec(action.requestId ?? "");
-  if (prefixed) return prefixed[1] as "missing" | "unverified" | "host-sandbox";
+  const prefixed = /^muse-capability:(missing|unverified|host-sandbox|model-access):/.exec(action.requestId ?? "");
+  if (prefixed) return prefixed[1] as "missing" | "unverified" | "host-sandbox" | "model-access";
   return fallback;
 }
 
@@ -444,18 +559,20 @@ function resolutionChoiceOf(action: HumanAction): string | null {
 }
 
 export interface MuseCapabilityEvidence {
-  kind: "missing" | "unverified" | "host-sandbox";
+  kind: "missing" | "unverified" | "host-sandbox" | "model-access";
   version: string;
   from: string | null;
   detail: string;
   durationMs: number | null;
   capability: string;
+  /** NOT-1191: the model the probe requested; set for `model-access`, null otherwise/unknown. */
+  model?: string | null;
 }
 
 function escalationFor(
   checked: CheckedVersion,
   s: PersistedState
-): { kind: "missing" | "unverified" | "host-sandbox"; reason: string; question: string } | null {
+): { kind: "missing" | "unverified" | "host-sandbox" | "model-access"; reason: string; question: string } | null {
   const from = s.current?.version === checked.version ? s.current.from : s.confirmedVersion;
   const baseline = s.confirmedVersion ?? "none";
   if (checked.status === "missing" && !s.overriddenVersions.includes(checked.version)) {
@@ -489,6 +606,32 @@ function escalationFor(
         `Muse's sandbox cannot start on this host (${checked.detail}). Allow Muse's sandbox on the ` +
         `host (e.g. an AppArmor profile permitting unprivileged user namespaces), then acknowledge ` +
         `to admit developers on ${checked.version} anyway?`,
+    };
+  }
+  // NOT-1191: the requested model does not exist for this account or is not accessible —
+  // raised on the first such verdict (retrying the same unavailable model only burns
+  // probes), naming the model and the fix. The prior confirmed build is kept and, with a
+  // baseline, admission continues on it; capability on this version was simply not assessed.
+  if (checked.status === "model-access") {
+    const model = checked.model ?? "the configured model";
+    const standing = s.confirmedVersion
+      ? `Developer admission continues on the last confirmed baseline ${baseline}; the previously confirmed build is kept.`
+      : `Developer admission is blocked (no confirmed baseline yet); the previously confirmed build is kept (none).`;
+    return {
+      kind: "model-access",
+      reason:
+        `Muse Code ${checked.version} capability check requested model ${model} but the model could not be used ` +
+        `(${checked.detail}). Last probe ran ${formatDuration(checked.durationMs)} ` +
+        `(probe timeout ${formatDuration(PROBE_TIMEOUT_MS)}). ` +
+        `The model may be unavailable or this account may lack access to it — check the Muse developer ` +
+        `profile's model selection and this account's access to ${model}, then re-check. ${standing} ` +
+        `Developer capability on ${checked.version} was not assessed; this is a model availability/access ` +
+        `problem, not a Muse Code version regression.`,
+      question:
+        `Muse Code ${checked.version} could not be checked because requested model ${model} is unavailable ` +
+        `or not accessible to this account. Check the Muse developer profile's model selection or this ` +
+        `account's access to ${model}, fix it, then re-check — or acknowledge to keep working on the ` +
+        `last confirmed baseline?`,
     };
   }
   if (isExhausted(checked) && checked.status === "error") {
@@ -578,8 +721,22 @@ export function ensureMuseCapabilityEscalation(issueId: string): HumanAction | n
       detail,
       durationMs: checked.durationMs,
       capability: CAPABILITY,
+      model: checked.model,
     } satisfies MuseCapabilityEvidence,
-    responseOptions: [{ choice: "acknowledge", label: `Acknowledge — ${escalation.kind === "unverified" ? "keep working on baseline" : `admit on ${checked.version}`}` }],
+    responseOptions: [
+      {
+        choice: "acknowledge",
+        label: `Acknowledge — ${
+          escalation.kind === "model-access"
+            ? s.confirmedVersion
+              ? "keep working on baseline"
+              : "check model selection or access"
+            : escalation.kind === "unverified"
+              ? "keep working on baseline"
+              : `admit on ${checked.version}`
+        }`,
+      },
+    ],
     requestId,
   });
 }
@@ -680,6 +837,26 @@ export function extractHostSandboxError(logText: string): string | null {
   return line === "" ? null : line;
 }
 
+/**
+ * NOT-1191: extract a model availability/access refusal from probe text (the failure
+ * message, the normalized `probe.ndjson`, plus the raw stdout envelopes, whichever holds
+ * it): Muse reports the requested model as one that "does not exist or you lack access"
+ * to. The error itself is matched — stopping at JSON escapes, quotes, or newlines — so
+ * plain stderr and JSON-encoded envelopes both work. Returns the error text, or null.
+ *
+ * Deliberately tied to the access refusal: an unrelated failure that merely mentions a
+ * model (a mismatch, a timeout) never matches and stays a plain inconclusive error.
+ */
+export function extractModelAccessError(logText: string): string | null {
+  const m =
+    /does not exist or you lack access[^"\n\\]{0,160}|you lack access[^"\n\\]{0,160}|no access to (?:the )?model[^"\n\\]{0,120}|model[^"\n\\]{0,60}does not exist[^"\n\\]{0,120}/i.exec(
+      logText
+    );
+  if (!m) return null;
+  const line = m[0].trim();
+  return line === "" ? null : line;
+}
+
 export type MuseSafetyNetResult = "probed" | "watching" | "escalated" | "skipped";
 
 /**
@@ -705,7 +882,11 @@ export function museCapabilitySafetyNetAfterSession(input: {
     const s = observe(version);
     if (s.confirmedVersion === version) return "skipped";
     const checked = s.lastChecked;
-    if (checked && checked.version === version && (checked.status === "missing" || checked.status === "host-sandbox")) {
+    if (
+      checked &&
+      checked.version === version &&
+      (checked.status === "missing" || checked.status === "host-sandbox" || checked.status === "model-access")
+    ) {
       ensureMuseCapabilityEscalation(input.issueId);
       return "escalated";
     }
@@ -812,6 +993,13 @@ export type MuseCapabilityProbeHooks = {
     | { ok: true }
     | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
   >;
+  /**
+   * NOT-1191: Tests: substitute configured-model resolution (defaults to the current Muse
+   * developer profile's model via `resolveConfiguredMuseDeveloperModel`). The returned
+   * value still passes through `resolveMuseDeveloperModel`, so null/unsupported falls
+   * back to Spark.
+   */
+  resolveModel?: () => string | null | Promise<string | null>;
 };
 
 export async function defaultMuseCapabilityProbe(
@@ -829,6 +1017,11 @@ export async function defaultMuseCapabilityProbe(
     opts.verifyDeck ??
     ((args: { deckId: string; worktreePath: string }) =>
       verifyWorkerDeckConnection({ deckId: args.deckId, worktreePath: args.worktreePath, playbookIds: [] }));
+  // NOT-1191: the probe is a developer session, so it launches with the current Muse
+  // developer profile's configured model (Ember when configured, Spark otherwise) — never
+  // a forced model the operator may no longer have access to.
+  const resolveModel = opts.resolveModel ?? (() => resolveConfiguredMuseDeveloperModel());
+  const requestedModel = resolveMuseDeveloperModel(await resolveModel());
   // Decouple the paid capability check from deck reachability: when the deck is down, fail
   // closed here — before any child exists — instead of burning a model session that could
   // only fail on its required deck server. The deck gate (`deck_offline`) already blocks
@@ -882,7 +1075,7 @@ export async function defaultMuseCapabilityProbe(
       sessionId: randomUUID(),
       runtime: "muse_code",
       policy: DEVELOPER_ROLE_CEILING,
-      model: null,
+      model: requestedModel,
       deckId: probeDeckId,
       agentDeckUrl: `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`,
       maxModelSteps: PROBE_MAX_MODEL_STEPS,
@@ -912,25 +1105,38 @@ export async function defaultMuseCapabilityProbe(
     // regression — report it as such whatever the exit/failure said. A bare
     // `Operation not permitted` without sandbox-startup context is a normal denial
     // and never takes this path (see extractHostSandboxError).
-    if (written !== gitBlobSha1(nonce)) {
+    //
+    // NOT-1191: when Muse refused the requested model ("does not exist or you lack
+    // access"), that is a model availability/access problem — report it as such whatever
+    // the exit/failure said, never as a shell regression (`missing`).
+    const failure = run.muse?.failure;
+    const expectedOutput = gitBlobSha1(nonce);
+    if (written !== expectedOutput || failure) {
       const logTexts: string[] = [];
       for (const logFile of [run.logPath, run.muse?.rawLogPath]) {
         if (!logFile) continue;
         try {
           logTexts.push(fs.readFileSync(logFile, "utf8"));
         } catch {
-          // An unreadable log is not a sandbox failure — ignore it.
+          // An unreadable log is not evidence either way — ignore it.
         }
       }
-      const sandboxError = logTexts.length > 0 ? extractHostSandboxError(logTexts.join("\n")) : null;
-      if (sandboxError) return { status: "host-sandbox", detail: sandboxError };
+      if (written !== expectedOutput) {
+        const sandboxError = logTexts.length > 0 ? extractHostSandboxError(logTexts.join("\n")) : null;
+        if (sandboxError) return { status: "host-sandbox", detail: sandboxError };
+      }
+      if (!run.timedOut) {
+        const modelAccessError =
+          extractModelAccessError(failure?.message ?? "") ??
+          (logTexts.length > 0 ? extractModelAccessError(logTexts.join("\n")) : null);
+        if (modelAccessError) return { status: "model-access", detail: modelAccessError };
+      }
     }
     // A session that did not complete cleanly is never a verdict, even if the shell ran first.
     if (run.timedOut) return { status: "error", detail: `probe session on ${version} timed out` };
-    const failure = run.muse?.failure;
     if (failure) return { status: "error", detail: `probe session failed (${failure.kind}: ${failure.message})` };
     if (run.exitCode !== 0) return { status: "error", detail: `probe session exited ${run.exitCode}` };
-    if (written === gitBlobSha1(nonce)) return { status: "capable" };
+    if (written === expectedOutput) return { status: "capable" };
     return {
       status: "missing",
       detail:

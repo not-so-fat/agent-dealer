@@ -21,6 +21,7 @@ export {
   createRedactor,
   defaultOperatorAuthPath,
   prepareMuseAttempt,
+  resolveMuseDeveloperModel,
   unenforceableRestrictions,
 } from "./muse-config-core.js";
 export type {
