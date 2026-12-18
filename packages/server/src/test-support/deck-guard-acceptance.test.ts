@@ -148,15 +148,16 @@ test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listener
     return;
   }
   assert.equal(refuseKillProductionDeckPid(deckPid, workerEnv), REFUSE_KILL_DECK_LISTENER_MESSAGE);
-  const kill = spawnSync(path.join(workerGuardBinDir(), "kill"), [String(deckPid)], {
+  // Use kill -0 only: proves refusal without signaling a live production Deck if the guard regresses.
+  const kill = spawnSync(path.join(workerGuardBinDir(), "kill"), ["-0", String(deckPid)], {
     env: workerEnv,
     encoding: "utf8",
   });
-  assert.notEqual(kill.status, 0, "wrapped kill of Deck listener must fail");
+  assert.notEqual(kill.status, 0, "wrapped kill -0 of Deck listener must be refused");
   assert.match(kill.stderr ?? "", /Refusing to signal/);
 
-  const bashKill = spawnSync("bash", ["-c", `kill ${deckPid}`], { env: workerEnv, encoding: "utf8" });
-  assert.notEqual(bashKill.status, 0, "bash builtin kill must route through the guard");
+  const bashKill = spawnSync("bash", ["-c", `kill -0 ${deckPid}`], { env: workerEnv, encoding: "utf8" });
+  assert.notEqual(bashKill.status, 0, "bash kill -0 must route through the guard and be refused");
   assert.match(`${bashKill.stderr ?? ""}${bashKill.stdout ?? ""}`, /Refusing to signal/);
 });
 
