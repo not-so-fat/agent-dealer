@@ -1007,7 +1007,8 @@ export async function runMergeConflictSync(opts: {
       reason:
         `${lead} ` +
         `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
-        `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made.`,
+        `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made. ` +
+        `The approved head may still be behind the latest ${opts.baseBranch} tip (stale base).`,
       evidence: escalationEvidence,
     };
   }

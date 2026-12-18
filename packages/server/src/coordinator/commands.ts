@@ -3495,7 +3495,10 @@ async function resolveStaleBaseMergeFailureAsync(
     };
   }
   const allowed = allowedMergeFailureChoicesForHold(action, action.issueId, instance.id);
-  if (!allowed.includes(choice)) {
+  // Legacy holds may still list `repair` for a pure stale-base escalation; run the sync path.
+  const choiceAllowed =
+    choice === "repair" || allowed.includes(choice);
+  if (!choiceAllowed) {
     return { ok: false, code: 400, error: `Invalid choice "${choice}" for this stale-base merge-failure hold` };
   }
 

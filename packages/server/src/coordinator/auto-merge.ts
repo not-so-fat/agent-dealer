@@ -1808,7 +1808,19 @@ export async function runHumanStaleBaseSync(issueId: string): Promise<AutoMergeF
   if (sync.outcome === "escalate") {
     return escalateMergeFailure(issueNow, instance.id, sync.reason, sync.evidence);
   }
-  return escalateMergeFailure(issueNow, instance.id, "Auto-merge held: base sync did not complete.");
+  if (sync.outcome === "skipped") {
+    return escalateMergeFailure(
+      issueNow,
+      instance.id,
+      `Auto-merge held: base sync could not run: ${sync.reason}. The PR stays unmerged and no push was made.`
+    );
+  }
+  const syncDetail = `unexpected sync outcome ${(sync as { outcome: string }).outcome} for operator base sync`;
+  return escalateMergeFailure(
+    issueNow,
+    instance.id,
+    `Auto-merge held: base sync did not complete (${syncDetail}). The PR stays unmerged and no push was made.`
+  );
 }
 
 function escalateMergeFailure(

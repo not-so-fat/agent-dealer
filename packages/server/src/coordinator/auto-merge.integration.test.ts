@@ -870,6 +870,18 @@ test("NOT-310/NOT-747/NOT-1050: base advancing again after the synced head's re-
     { choice: "retry_merge", label: "Retry merge" },
     { choice: "close", label: "Close" },
   ]);
+  const latestMain = execFileSync("git", ["rev-parse", "HEAD"], { cwd: origin, encoding: "utf8" }).trim();
+  assert.equal(
+    execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim(),
+    syncedSha,
+    "spent budget: branch tip unchanged after second stale-base hold"
+  );
+  assert.equal(branchContains(origin, syncedSha, "issue-1"), true);
+  assert.equal(
+    branchContains(origin, latestMain, "issue-1"),
+    false,
+    "spent budget: repair cannot fix ancestry without a manual base sync"
+  );
   const repairRejected = await (
     await import("./commands.js")
   ).resolveHumanActionAndAdvanceAsync(open[0]!.id, "op", "repair");
@@ -879,62 +891,64 @@ test("NOT-310/NOT-747/NOT-1050: base advancing again after the synced head's re-
 
 test("NOT-1167: stale-base hold with post-approval budget sync_base merges latest main before re-review", async () => {
   const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
-  const { cancelWorkItem } = await import("../repository/work-items.js");
-  const { createHumanAction } = await import("../repository/human-actions.js");
-  const { transitionIssue } = await import("../repository/issues.js");
-  const { recordMergeApproval, readMergeApproval } = await import("./auto-merge.js");
-  const {
-    mergeFailureQuestionFor,
-    mergeFailureResponseOptionsFor,
-  } = await import("./stale-base-merge-hold.js");
+  const { finalizeAutoMerge, readMergeApproval } = await import("./auto-merge.js");
+  const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
   const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
   const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
   setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
   setMergePrForTests(async () => ({ ok: false, reason: NOT_MERGEABLE }));
+  const gh = installStubGh(B);
+  try {
+    const gate = makeGate1050({
+      head: B,
+      draft: true,
+      ancestryByHead: (head) => ({ tip: baseMovedSha, ancestor: head !== B }),
+      runsByHead: { [B]: [[run1050(1, "success")]] },
+    });
+    gate.use();
 
-  const issueId = newIssue({ autoMerge: true, repo: local });
-  startWorkflow(issueId);
-  await complete(issueId, handoff);
-  for (const item of listWorkItemsForIssue(issueId)) {
-    if (item.status === "pending" || item.status === "leased") cancelWorkItem(item.id);
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await parkForAutoMerge(issueId);
+    const instanceId = getActiveWorkflowInstance(issueId)!.id;
+    createOperatorRound({
+      issueId,
+      workflowInstanceId: instanceId,
+      trigger: "changes_requested",
+      findings: [],
+      startHeadSha: B,
+    });
+    updateOperatorRound(issueId, { outcome: "awaiting_merge", validatedHeadSha: B });
+
+    const parked = await finalizeAutoMerge(issueId);
+    assert.equal(parked.issueStatus, "needs_human");
+    const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+    assert.equal(open.length, 1);
+    assert.match(open[0]!.reason, /\(stale base\)/);
+    assert.match(open[0]!.reason, /Operator round held/);
+    const storedOptions = JSON.parse(open[0]!.responseOptionsJson!) as Array<{ choice: string }>;
+    assert.ok(storedOptions.some((o) => o.choice === "sync_base"));
+    assert.ok(!storedOptions.some((o) => o.choice === "repair"));
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+
+    // `repair` on a pure stale-base hold routes to coordinator base sync (legacy holds
+    // may still label the button "Another repair round").
+    const repaired = await resolveHumanActionAndAdvanceAsync(open[0]!.id, "op", "repair");
+    assert.equal(repaired.ok, true);
+    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
+    const syncedSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    assert.notEqual(syncedSha, B);
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: B });
+    const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "reviewer");
+    assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, syncedSha);
+  } finally {
+    gh.restore();
   }
-  const instanceId = getActiveWorkflowInstance(issueId)!.id;
-  recordMergeApproval({
-    issueId,
-    workflowInstanceId: instanceId,
-    headSha: handoff.headSha,
-    source: "reviewer",
-    stage: "final_review",
-    round: 1,
-  });
-  const short = (sha: string) => sha.slice(0, 12);
-  const reason =
-    `Auto-merge held: latest main tip ${short(baseMovedSha)} is not an ancestor of approved head ${short(handoff.headSha)} ` +
-    `(stale base). The PR stays unmerged and no push was made.`;
-  const responseOptions = mergeFailureResponseOptionsFor(issueId, instanceId, reason, { mergeFailure: true });
-  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
-  transitionIssue(issueId, "needs_human", { currentOwner: "human", currentIntent: reason });
-  const action = createHumanAction({
-    issueId,
-    workflowInstanceId: instanceId,
-    actionType: "policy_escalation",
-    reason,
-    question: mergeFailureQuestionFor(reason, responseOptions),
-    evidence: { mergeFailure: true },
-    responseOptions,
-  });
-
-  const resolved = await resolveHumanActionAndAdvanceAsync(action.id, "op", "sync_base");
-  assert.equal(resolved.ok, true);
-  assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
-  const syncedSha = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
-  assert.notEqual(syncedSha, handoff.headSha);
-  assert.equal(getIssue(issueId)!.status, "reviewing");
-  assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: handoff.headSha });
-  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0]!.kind, "reviewer");
-  assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, syncedSha);
 });
 
 test("NOT-310: textual conflict aborts the sync and queues a conflict-repair round, no human action yet", async () => {
