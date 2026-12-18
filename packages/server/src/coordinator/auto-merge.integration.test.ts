@@ -1059,7 +1059,10 @@ test("NOT-1167: legacy budget-spent stale-base hold (mergeFailure only) rejects 
 
   const rejected = await resolveHumanActionAndAdvanceAsync(raised[0]!.id, "op", "repair");
   assert.equal(rejected.ok, false);
-  if (!rejected.ok) assert.equal(rejected.code, 400);
+  if (!rejected.ok) {
+    assert.equal(rejected.code, 400);
+    assert.match(rejected.error, /merge the latest base manually/, "rejection points at the manual sync");
+  }
   assert.equal(getIssue(issueId)!.status, "needs_human");
   assert.equal(
     listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,

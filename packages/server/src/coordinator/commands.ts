@@ -98,6 +98,7 @@ import {
   MERGE_CONFLICT_FILES_EVIDENCE_KEY,
   MERGE_FAILURE_EVIDENCE_KEY,
   MERGE_FAILURE_RESPONSE_OPTIONS,
+  STALE_BASE_EVIDENCE_KEY,
   PUSH_DIVERGENCE_EVIDENCE_KEY,
   PUSH_DIVERGENCE_RESPONSE_OPTIONS,
   WORKTREE_BLOCKER_EVIDENCE_KEY,
@@ -3523,13 +3524,35 @@ async function resolveStaleBaseMergeFailureAsync(
     }
     const cleanDetail = detail.replace(/\s+/g, " ").trim().slice(0, 300);
     const suffix =
-      ` Base sync failed (${cleanDetail}); nothing was synced and this action stays open — ` +
+      ` Base sync did not complete (${cleanDetail}); this action stays open — ` +
       `retry sync base, retry merge, or close.`;
     updateOpenHumanAction(actionId, {
       reason: `${current.reason}${suffix}`,
       question: `${current.question}${suffix}`,
-      evidence: { ...evidence, staleBaseSyncError: cleanDetail },
+      // Rebuild evidence keeps the stale-base classification flags even when
+      // the stored evidence JSON was unreadable.
+      evidence: {
+        ...evidence,
+        [MERGE_FAILURE_EVIDENCE_KEY]: true,
+        [STALE_BASE_EVIDENCE_KEY]: true,
+        staleBaseSyncError: cleanDetail,
+      },
     });
+  };
+
+  // runHumanStaleBaseSync parks the issue in final_review before syncing. An
+  // attempt that records no outcome must put it back to needs_human so the
+  // still-open action and the issue state agree; a later retry re-parks it.
+  // Any other status (a round already queued before the failure) is left alone.
+  const restoreNeedsHumanPark = () => {
+    const currentIssue = getIssue(action.issueId!);
+    if (currentIssue?.status !== "final_review") return;
+    getDb().transaction(() => {
+      transitionIssue(action.issueId!, "needs_human", {
+        currentOwner: "human",
+        currentIntent: getHumanAction(actionId)?.reason ?? action.reason,
+      });
+    })();
   };
 
   let merged: Awaited<ReturnType<typeof runHumanStaleBaseSync>>;
@@ -3538,6 +3561,7 @@ async function resolveStaleBaseMergeFailureAsync(
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     recordSyncFailure(detail);
+    restoreNeedsHumanPark();
     return { ok: false, code: 500, error: `Base sync failed: ${detail}; the action stays open` };
   }
 
@@ -3548,6 +3572,7 @@ async function resolveStaleBaseMergeFailureAsync(
     // and raised no replacement hold: keep this action open with the failure
     // recorded on it instead of resolving the operator request into the void.
     recordSyncFailure("the base sync could not run");
+    restoreNeedsHumanPark();
     return {
       ok: false,
       code: 409,
@@ -3608,13 +3633,10 @@ export async function resolveHumanActionAndAdvanceAsync(
       isPureStaleBaseMergeFailureHold(pendingRepair) &&
       pendingRepair.issueId
     ) {
-      const repairInstance = getActiveWorkflowInstance(pendingRepair.issueId);
-      if (repairInstance) {
-        const budget = postApprovalSyncBudget(pendingRepair.issueId, repairInstance.id);
-        if (budget.used < budget.limit) {
-          return resolveStaleBaseMergeFailureAsync(actionId, resolvedBy, "repair");
-        }
-      }
+      // Every pure stale-base repair routes through the stale-base resolver:
+      // with budget remaining it runs the base sync; with the budget spent it
+      // answers 400 pointing at the manual sync — never a code-only round.
+      return resolveStaleBaseMergeFailureAsync(actionId, resolvedBy, "repair");
     }
   }
   // NOT-226: for a reviewer-role resume on an issue with a PR, read the PR's live head
