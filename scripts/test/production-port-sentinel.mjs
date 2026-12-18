@@ -18,6 +18,12 @@ import { PRODUCTION_DECK_API_PORT, PRODUCTION_DECK_MCP_PORT } from "./deck-defau
  */
 export const PRODUCTION_SENTINEL_LOG_ENV = "AGENT_DEALER_PRODUCTION_SENTINEL_LOG";
 
+/**
+ * Set to `1` when 1110/1111 are held by a non-test sentinel (e.g. live production
+ * Deck) so runners skip port-isolation proof instead of telling workers to stop Deck.
+ */
+export const PRODUCTION_SENTINEL_BLOCKED_ENV = "AGENT_DEALER_PRODUCTION_PORT_SENTINEL_BLOCKED";
+
 /** @type {net.Server[]} */
 const servers = [];
 let connectionCount = 0;
@@ -27,6 +33,8 @@ let ownedLogFile = null;
 let ownedLogFd = null;
 /** Set when this process delegated to an ancestor runner's sentinel. */
 let delegated = null;
+/** Port-isolation proof cannot run (foreign listener on shipped Deck ports). */
+let portIsolationBlocked = false;
 
 function recordConnection() {
   connectionCount += 1;
@@ -239,8 +247,7 @@ function listenSentinel(host, port, label) {
     });
     server.on("error", (error) => {
       const wrapped = new Error(
-        `Production Deck port sentinel could not bind [${host}]:${port} (${label}): ${error.code ?? error.message}. ` +
-          "Stop the developer Deck on ports 1111/1110 or run tests on a host without it — the suite cannot prove isolation otherwise.",
+        `Production Deck port sentinel could not bind [${host}]:${port} (${label}): ${error.code ?? error.message}.`,
       );
       wrapped.code = error.code;
       reject(wrapped);
@@ -253,10 +260,16 @@ function listenSentinel(host, port, label) {
 }
 
 /** Listeners on the shipped Deck ports; counts stray connections. Fails if either port is in use. */
+export function isProductionPortIsolationBlocked() {
+  return portIsolationBlocked || process.env[PRODUCTION_SENTINEL_BLOCKED_ENV] === "1";
+}
+
 export async function startProductionPortSentinel() {
   connectionCount = 0;
   servers.length = 0;
   delegated = null;
+  portIsolationBlocked = false;
+  delete process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
   try {
     for (const [port, label] of deckPorts) {
       for (const host of loopbackAddresses) {
@@ -270,6 +283,16 @@ export async function startProductionPortSentinel() {
     const attached = error?.code === "EADDRINUSE" ? attachToActiveProductionSentinel() : null;
     if (attached) {
       delegated = attached;
+      return;
+    }
+    if (error?.code === "EADDRINUSE") {
+      portIsolationBlocked = true;
+      process.env[PRODUCTION_SENTINEL_BLOCKED_ENV] = "1";
+      console.error(
+        `[agent-dealer] WARNING: ports ${PRODUCTION_DECK_API_PORT}/${PRODUCTION_DECK_MCP_PORT} are already in use ` +
+          "by a program that is not a verified test-owned sentinel (often the live Agent Deck on this host). " +
+          "Port-isolation proof is blocked for this run; remaining tests continue. Do not stop Agent Deck to run tests.",
+      );
       return;
     }
     throw error;
@@ -320,6 +343,12 @@ export async function stopProductionPortSentinel() {
 }
 
 export function assertProductionPortSentinelQuiet() {
+  if (isProductionPortIsolationBlocked()) {
+    console.error(
+      `[agent-dealer] skipping production port-isolation assertion (${PRODUCTION_SENTINEL_BLOCKED_ENV}=1).`,
+    );
+    return;
+  }
   if (delegated) {
     const count = delegated.connections();
     if (count > 0) {

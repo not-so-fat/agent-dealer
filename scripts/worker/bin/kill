@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+
+import { refuseKillProductionDeckPid } from "../production-deck-guard.mjs";
+
+const args = process.argv.slice(2);
+for (const arg of args) {
+  if (/^\d+$/.test(arg)) {
+    const refusal = refuseKillProductionDeckPid(Number(arg));
+    if (refusal) {
+      console.error(refusal);
+      process.exit(1);
+    }
+  }
+}
+
+const guardDir = path.dirname(new URL(import.meta.url).pathname);
+const pathParts = (process.env.PATH ?? "").split(path.delimiter).filter((p) => p && p !== guardDir);
+const env = { ...process.env, PATH: pathParts.join(path.delimiter) || "/usr/bin:/bin" };
+const realKill = path.join("/usr", "bin", "kill");
+const bin = spawnSync("test", ["-x", realKill], { shell: true }).status === 0 ? realKill : "kill";
+
+const r = spawnSync(bin, args, { stdio: "inherit", env });
+process.exit(r.status ?? 1);

@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+
+import { refuseAgentDeckStopArgv } from "../production-deck-guard.mjs";
+
+const refusal = refuseAgentDeckStopArgv(process.argv.slice(2));
+if (refusal) {
+  console.error(refusal);
+  process.exit(1);
+}
+
+const guardDir = path.dirname(new URL(import.meta.url).pathname);
+const pathParts = (process.env.PATH ?? "").split(path.delimiter).filter((p) => p && p !== guardDir);
+const env = { ...process.env, PATH: pathParts.join(path.delimiter) || "/usr/bin:/bin" };
+
+const real = spawnSync("command", ["-v", "agent-deck"], { encoding: "utf8", env, shell: true });
+const bin = (real.stdout ?? "").trim().split("\n").pop();
+if (!bin) {
+  console.error("agent-deck: not found on PATH");
+  process.exit(127);
+}
+
+const r = spawnSync(bin, process.argv.slice(2), { stdio: "inherit", env });
+process.exit(r.status ?? 1);
