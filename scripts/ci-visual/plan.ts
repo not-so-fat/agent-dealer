@@ -18,6 +18,9 @@ export interface ScreenshotShot {
   viewport: string;
   /** Interaction steps to run before the screenshot (may be empty). */
   steps: VisualStep[];
+  /** Head-only page-text assertions (see VisualRoute.expectText). */
+  expectText: string[];
+  forbidText: string[];
   /** Unique per (route, viewport), e.g. "issues-home-1440x900.png". */
   filename: string;
 }
@@ -69,6 +72,8 @@ export function buildScreenshotPlan(routes: VisualRoute[], viewports: VisualView
         height: viewport.height,
         viewport: label,
         steps: route.steps.map((step) => ({ ...step })),
+        expectText: [...route.expectText],
+        forbidText: [...route.forbidText],
         filename: `${route.name}-${label}.png`,
       };
     })

@@ -27,7 +27,7 @@ test("loads a valid config with viewports and steps passed through", () => {
     { width: 390, height: 800 },
   ]);
   assert.deepEqual(list.routes, [
-    { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [] },
+    { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [], expectText: [], forbidText: [] },
     {
       name: "issue-detail",
       path: "/issues/{{issueId}}",
@@ -36,6 +36,8 @@ test("loads a valid config with viewports and steps passed through", () => {
         { action: "click", by: "testid", value: "more-actions-toggle" },
         { action: "waitFor", by: "role", value: "button", name: "Close issue" },
       ],
+      expectText: [],
+      forbidText: [],
     },
   ]);
 });
@@ -150,6 +152,39 @@ test("duplicate route names fail the load", () => {
       }),
     (err: unknown) =>
       err instanceof VisualConfigError && err.message.includes('duplicate route name "agents"')
+  );
+});
+
+test("expectText/forbidText pass through and default to empty", () => {
+  const list = loadRouteList({
+    routes: [
+      {
+        name: "issue-detail-stale-base-sync",
+        path: "/issues/{{staleBaseSyncIssueId}}",
+        needsSeededIssue: true,
+        expectText: ["Sync base merges the latest base into the PR branch"],
+        forbidText: ["Another repair round"],
+      },
+    ],
+  });
+  assert.deepEqual(list.routes[0]?.expectText, ["Sync base merges the latest base into the PR branch"]);
+  assert.deepEqual(list.routes[0]?.forbidText, ["Another repair round"]);
+});
+
+test("malformed expectText/forbidText fail the load", () => {
+  assert.throws(
+    () => loadRouteList({ routes: [{ name: "agents", path: "/agents", expectText: "Sync base" }] }),
+    (err: unknown) =>
+      err instanceof VisualConfigError && err.message.includes('"expectText" must be an array of strings')
+  );
+  assert.throws(
+    () => loadRouteList({ routes: [{ name: "agents", path: "/agents", forbidText: ["  "] }] }),
+    (err: unknown) =>
+      err instanceof VisualConfigError && err.message.includes('"forbidText" has an empty entry at index 0')
+  );
+  assert.throws(
+    () => loadRouteList({ routes: [{ name: "agents", path: "/agents", expectText: [42] }] }),
+    VisualConfigError
   );
 });
 

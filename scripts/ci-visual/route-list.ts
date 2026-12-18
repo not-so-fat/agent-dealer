@@ -30,6 +30,15 @@ export interface VisualRoute {
   path: string;
   needsSeededIssue: boolean;
   steps: VisualStep[];
+  /**
+   * NOT-1167: whitespace-normalized page-text assertions the head capture must
+   * satisfy after its steps run (e.g. the stale-base HumanActionCard shows
+   * "Sync base" and never "Another repair round"). Head-only: the baseline
+   * capture runs the pre-change build, where the new copy necessarily does
+   * not exist yet, so the spec skips these there (see visual.spec.mjs).
+   */
+  expectText: string[];
+  forbidText: string[];
 }
 
 export interface VisualRouteList {
@@ -118,6 +127,22 @@ function parseSteps(raw: unknown, routeName: string): VisualStep[] {
   });
 }
 
+function parseTextList(raw: unknown, routeName: string, key: "expectText" | "forbidText"): string[] {
+  if (raw === undefined) return [];
+  const where = `route "${routeName}" "${key}"`;
+  if (!Array.isArray(raw)) {
+    throw new VisualConfigError(`${where} must be an array of strings`);
+  }
+  return raw.map((entry, index) => {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new VisualConfigError(
+        `${where} has an empty entry at index ${index}: expected a non-empty string`
+      );
+    }
+    return entry;
+  });
+}
+
 function parseRoute(entry: unknown, index: number): VisualRoute {
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
     throw new VisualConfigError(`route at index ${index} must be an object with "name" and "path"`);
@@ -140,6 +165,8 @@ function parseRoute(entry: unknown, index: number): VisualRoute {
     path: raw.path,
     needsSeededIssue: raw.needsSeededIssue === true,
     steps: parseSteps(raw.steps, raw.name),
+    expectText: parseTextList(raw.expectText, raw.name, "expectText"),
+    forbidText: parseTextList(raw.forbidText, raw.name, "forbidText"),
   };
 }
 

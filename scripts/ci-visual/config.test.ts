@@ -43,6 +43,34 @@ test("the Issues route is captured newest-first and oldest-first", () => {
   }
 });
 
+test("NOT-1167: both stale-base holds are captured at both viewports with Sync base vs manual-sync text checks", () => {
+  const byName = new Map(list.routes.map((r) => [r.name, r]));
+  const sync = byName.get("issue-detail-stale-base-sync");
+  const spent = byName.get("issue-detail-stale-base-spent");
+  assert.equal(sync?.path, "/issues/{{staleBaseSyncIssueId}}");
+  assert.equal(spent?.path, "/issues/{{staleBaseSpentIssueId}}");
+  assert.deepEqual(sync?.steps, [{ action: "waitFor", by: "role", value: "button", name: "Sync base" }]);
+  assert.deepEqual(spent?.steps, [{ action: "waitFor", by: "role", value: "button", name: "Retry merge" }]);
+  assert.ok(sync?.expectText.some((t) => t.includes("Sync base merges")), "budget-available capture asserts Sync base");
+  assert.ok(sync?.forbidText.includes("Another repair round"), "budget-available capture forbids the repair round");
+  assert.ok(
+    spent?.expectText.some((t) => t.includes("manually")),
+    "budget-spent capture asserts the manual sync wording"
+  );
+  assert.ok(spent?.forbidText.includes("Sync base"), "budget-spent capture forbids Sync base");
+  assert.ok(spent?.forbidText.includes("Another repair round"), "budget-spent capture forbids the repair round");
+  const filenames = plan.map((s) => s.filename);
+  for (const name of ["issue-detail-stale-base-sync", "issue-detail-stale-base-spent"]) {
+    for (const viewport of ["1440x900", "390x800"]) {
+      assert.ok(filenames.includes(`${name}-${viewport}.png`), `${name} at ${viewport}`);
+    }
+  }
+  // The text checks ride through the plan into plan.json for the spec.
+  const syncShot = plan.find((s) => s.filename === "issue-detail-stale-base-sync-1440x900.png");
+  assert.deepEqual(syncShot?.expectText, sync?.expectText);
+  assert.deepEqual(syncShot?.forbidText, sync?.forbidText);
+});
+
 test("NOT-490: queued and active pre-decision issue details are captured at both viewports", () => {
   const byName = new Map(list.routes.map((r) => [r.name, r]));
   assert.equal(byName.get("issue-detail-queued-auto-merge")?.path, "/issues/{{queuedIssueId}}");
