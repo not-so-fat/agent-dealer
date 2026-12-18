@@ -130,7 +130,9 @@ let inFlight: { version: string; model: string; promise: Promise<void> } | null 
  * launched the paid probe. The first queued source for a version wins its model among
  * ordinary reads; a forced recheck supersedes a stale pending entry with THIS profile's
  * current model (and a later ordinary read never downgrades it); a queued source for a
- * newer version replaces an older queued one.
+ * newer version replaces an older queued one. The identical-in-flight shortcut in
+ * `recheckMuseCapability` drops only an ordinary pending entry — a forced entry for a
+ * different profile's model is a distinct operator recheck and always survives to chain.
  * Consumed when the running probe settles: it launches only if still due (or forced) for
  * that exact version/model, so a conclusive first verdict never spends a second probe.
  */
@@ -562,9 +564,13 @@ export function museCapabilityIssues(
  * version+model, that probe IS the recheck (returns true; settling callers still wait for
  * it); with a different model (or version) the forced check queues behind it with this
  * caller's model instead of being silently dropped. Repair round 4: the identical-probe
- * shortcut also supersedes a queued different-model entry for this version — a forced
- * request must never let a chained probe with another profile's model overwrite this
- * profile's evidence. Returns true when a probe was started
+ * shortcut also supersedes a queued ORDINARY different-model entry for this version — a
+ * forced request must never let a chained probe with another profile's model overwrite
+ * this profile's evidence. Repair round 5: a queued FORCED entry is a distinct operator
+ * recheck for that profile and is preserved — dropping it would finish both route calls
+ * without ever probing that profile's model, and past exhaustion no ordinary read can
+ * re-arm it; the chained forced probe still runs after this probe settles because the
+ * settle path honours `force` past `checkDue`. Returns true when a probe was started
  * or queued. `source` associates the check with a Muse developer profile (see
  * `resolveCapabilityProbeModel`); the model is resolved once here and passed to the probe.
  */
@@ -578,12 +584,23 @@ export function recheckMuseCapability(
   const model = resolveCapabilityProbeModel(source);
   if (inFlight) {
     if (inFlight.version === version && inFlight.model === model) {
-      // Repair round 4: this in-flight probe IS the recheck, so a queued entry for the
-      // same version under a different model is superseded (dropped) — otherwise the
-      // chained probe would launch and persist the other profile's model as this
-      // profile's recheck evidence. The dropped source is not lost permanently: its
-      // next associated read re-evaluates against the settled verdict.
-      if (pendingCheck?.version === version && pendingCheck.model !== model) pendingCheck = null;
+      // Repair round 4: this in-flight probe IS the recheck, so a queued ORDINARY entry
+      // for the same version under a different model is superseded (dropped) — otherwise
+      // the chained probe would launch and persist the other profile's model as this
+      // profile's recheck evidence. The dropped source is not lost permanently: its next
+      // associated read re-evaluates against the settled verdict (checkDue gates it).
+      // Repair round 5: a queued FORCED entry is NOT dropped — it is a distinct operator
+      // recheck for another profile (e.g. Spark queued behind this Ember probe), and
+      // clearing it would finish both route calls without ever probing that model; past
+      // exhaustion an ordinary read cannot re-arm it either. Preserved here, it chains
+      // on settle via `pend.force`, bypassing checkDue, so each requesting model is
+      // probed and each settling caller waits for the chain (settle loops on inFlight).
+      if (
+        pendingCheck?.version === version &&
+        pendingCheck.model !== model &&
+        !pendingCheck.force
+      )
+        pendingCheck = null;
       return true;
     }
     queuePendingCheck(version, model, true);
