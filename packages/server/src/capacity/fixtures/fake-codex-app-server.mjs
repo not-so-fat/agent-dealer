@@ -5,7 +5,7 @@
 // mode), so adapter tests never touch a live provider.
 //
 // Env:
-//   FAKE_CODEX_MODE: ok | mirror | exhausted | auth-error | malformed | hang | exit-nonzero | crash | no-method
+//   FAKE_CODEX_MODE: ok | mirror | exhausted | weekly-only | auth-error | malformed | hang | exit-nonzero | crash | no-method
 //   FAKE_CODEX_RECORD: path of a file to append one JSON line per received message
 //   FAKE_CODEX_NOW_MS: fixed clock for deterministic resetsAt (default Date.now())
 //
@@ -82,6 +82,20 @@ function mirrorPayload() {
           windowDurationMins: 10080,
           resetsAt: epochSec(2 * 24 * 3600_000),
         },
+      },
+    },
+  };
+}
+
+// NOT-1185 incident shape: the server reports only the fresh weekly
+// window (100% remaining) and no five-hour window at all.
+function weeklyOnlyPayload() {
+  return {
+    rateLimits: {
+      secondary: {
+        usedPercent: 0,
+        windowDurationMins: 10080,
+        resetsAt: epochSec(6 * 24 * 3600_000),
       },
     },
   };
@@ -213,7 +227,13 @@ function handleRequest(msg) {
       jsonrpc: "2.0",
       id: msg.id,
       result:
-        mode === "mirror" ? mirrorPayload() : mode === "exhausted" ? exhaustedPayload() : okPayload(),
+        mode === "mirror"
+          ? mirrorPayload()
+          : mode === "exhausted"
+            ? exhaustedPayload()
+            : mode === "weekly-only"
+              ? weeklyOnlyPayload()
+              : okPayload(),
     });
     return;
   }
