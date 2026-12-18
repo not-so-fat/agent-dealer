@@ -10,6 +10,7 @@ import {
   museModelSelectionError,
 } from "../repository/agents.js";
 import { invalidateRuntimeHealthCache, listAgentsWithHealth } from "../adapters/agent-health.js";
+import { forceMuseCapabilityRecheckForAgent } from "../adapters/muse-capability.js";
 import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
 import { fetchDecks } from "../adapters/agent-deck.js";
 import { testAgentDeckConnection } from "../adapters/agent-deck.js";
@@ -246,6 +247,14 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string };
     const agent = getAgent(id);
     if (!agent) return reply.status(404).send({ error: "Agent not found" });
+    // NOT-1191: for a Muse developer profile this existing per-agent recheck is also the
+    // supported capability recheck — force a fresh build probe launched with THIS profile's
+    // configured model (past backoff/exhaustion, no restart), settled before the health row
+    // below is read. A no-version/already-in-flight probe simply leaves the verdict to land
+    // via the settle hook; capacity resolution proceeds either way.
+    if (agent.runtime === "muse_code") {
+      await forceMuseCapabilityRecheckForAgent(agent).catch(() => false);
+    }
     const resolved = await resolveRuntimeAvailability(agent.runtime, { force: true });
     invalidateRuntimeHealthCache(agent.runtime);
     const [withHealth] = await listAgentsWithHealth([agent]);

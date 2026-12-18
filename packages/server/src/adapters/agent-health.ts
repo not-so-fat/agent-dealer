@@ -5,6 +5,7 @@ import {
   CODEX_AUTH_REMEDIATION,
   MUSE_AUTH_REMEDIATION,
   cursorAuthIssueFromOutput,
+  resolveProfileModel,
   runtimeAuthIssueFromOutput,
 } from "@agent-dealer/shared";
 import {
@@ -130,7 +131,17 @@ type CachedRuntimeIssues = {
   softProbeFailure: boolean;
 };
 
-const runtimeIssueCache = new Map<Runtime, CachedRuntimeIssues>();
+const runtimeIssueCache = new Map<string, CachedRuntimeIssues>();
+
+/**
+ * NOT-1191: Muse capability evidence is per associated developer profile (its configured
+ * model launches the probe), so a Muse health read for a specific agent caches under that
+ * agent, not bare runtime — another Muse profile's read neither reuses nor overwrites it.
+ * Agent-less Muse reads (direct callers/tests) keep the bare-runtime key.
+ */
+function runtimeCacheKey(runtime: Runtime, agent?: AgentProfile): string {
+  return runtime === "muse_code" && agent ? `${runtime}:${agent.id}` : runtime;
+}
 let githubIssueCache: { at: number; issues: AgentHealthIssue[] } | null = null;
 
 /** Cursor soft-fail streak across health ticks (NOT-157). Reset on hard auth or success. */
@@ -234,7 +245,10 @@ export function setRunCommandForTests(fn: RunCommandFn | null): void {
 }
 
 /** Test override for {@link runtimeIssuesUncached} — NOT-368 auth-park probe stubbing. */
-type RuntimeIssuesUncachedFn = (runtime: Runtime) => Promise<AgentHealthIssue[]> | AgentHealthIssue[];
+type RuntimeIssuesUncachedFn = (
+  runtime: Runtime,
+  agent?: AgentProfile
+) => Promise<AgentHealthIssue[]> | AgentHealthIssue[];
 let runtimeIssuesUncachedForTests: RuntimeIssuesUncachedFn | null = null;
 
 /**
@@ -270,7 +284,10 @@ export function invalidateMuseHealthCache(): void {
  * after the 60s TTL.
  */
 export function invalidateRuntimeHealthCache(runtime: Runtime): void {
-  runtimeIssueCache.delete(runtime);
+  // NOT-1191: drop the bare entry and every per-agent Muse entry for this runtime.
+  for (const key of [...runtimeIssueCache.keys()]) {
+    if (key === runtime || key.startsWith(`${runtime}:`)) runtimeIssueCache.delete(key);
+  }
 }
 
 /** Exported for tests — clears the shared github + runtime health caches and soft-fail streak. */
@@ -391,7 +408,7 @@ async function cursorRuntimeIssues(): Promise<AgentHealthIssue[]> {
  * runs in the background and admission proceeds on the last confirmed baseline
  * (fresh installs with no baseline still fail closed).
  */
-async function museRuntimeIssues(): Promise<AgentHealthIssue[]> {
+async function museRuntimeIssues(agent?: AgentProfile): Promise<AgentHealthIssue[]> {
   const bin = resolveMuseBin();
   const ver = await runCommand(bin, ["--version"], probeTimeoutMs(), {
     ...process.env,
@@ -429,13 +446,22 @@ async function museRuntimeIssues(): Promise<AgentHealthIssue[]> {
     ];
   }
   // A settled check drops the cached result so admission sees it on its next health read.
-  return museCapabilityIssues(version, () => runtimeIssueCache.delete("muse_code"));
+  // NOT-1191: associate the check with this health read's agent — its configured model (the
+  // passed profile snapshot first, else a fresh lookup by id) is resolved once in
+  // muse-capability and launches any probe started here. No agent = Spark fallback.
+  return museCapabilityIssues(version, () => invalidateRuntimeHealthCache("muse_code"), {
+    agentId: agent?.id,
+    model: agent ? resolveProfileModel(agent) : undefined,
+  });
 }
 
 /** Exported for direct testing — bypasses the 60s cache in runtimeIssues(). */
-export async function runtimeIssuesUncached(runtime: Runtime): Promise<AgentHealthIssue[]> {
+export async function runtimeIssuesUncached(
+  runtime: Runtime,
+  agent?: AgentProfile
+): Promise<AgentHealthIssue[]> {
   if (runtimeIssuesUncachedForTests) {
-    return await runtimeIssuesUncachedForTests(runtime);
+    return await runtimeIssuesUncachedForTests(runtime, agent);
   }
   const issues: AgentHealthIssue[] = [];
 
@@ -490,7 +516,7 @@ export async function runtimeIssuesUncached(runtime: Runtime): Promise<AgentHeal
     return issues;
   }
 
-  if (runtime === "muse_code") return museRuntimeIssues();
+  if (runtime === "muse_code") return museRuntimeIssues(agent);
 
   // NOT-157: Cursor auth probe distinguishes hard (classified logged-out / keychain) from
   // soft (timeout / unclassified probe flake). Soft path retries with backoff and holds a
@@ -657,19 +683,20 @@ async function githubIssues(): Promise<AgentHealthIssue[]> {
   return issues;
 }
 
-async function runtimeIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
+async function runtimeIssues(runtime: Runtime, agent?: AgentProfile): Promise<AgentHealthIssue[]> {
   const capIssues = await capHealthIssues(runtime);
-  const cached = runtimeIssueCache.get(runtime);
+  const cacheKey = runtimeCacheKey(runtime, agent);
+  const cached = runtimeIssueCache.get(cacheKey);
   const ttl = cached?.softProbeFailure ? SOFT_PROBE_CACHE_MS : RUNTIME_CACHE_MS;
   if (cached && Date.now() - cached.at < ttl) {
     return [...capIssues, ...cached.issues];
   }
   const museSettles = museCapabilitySettleCount();
-  const issues = await runtimeIssuesUncached(runtime);
+  const issues = await runtimeIssuesUncached(runtime, agent);
   const nonCap = issues.filter((i) => i.code !== "usage_capped" && i.code !== "capacity_recheck");
   // NOT-277: a capability check that settled during this read already superseded what it returned.
   if (runtime === "muse_code" && museCapabilitySettleCount() !== museSettles) {
-    return runtimeIssues(runtime);
+    return runtimeIssues(runtime, agent);
   }
   // Soft fail (published or grace-held) uses a short TTL so a wake retry can clear quickly;
   // a sticky 60s cache of "Could not confirm" is what parked the queue after sleep (NOT-157).
@@ -677,7 +704,7 @@ async function runtimeIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
     nonCap.some(isSoftCursorProbeIssue) ||
     (runtime === "cursor_local" && cursorSoftFailStreak > 0) ||
     (runtime === "muse_code" && museCapabilityCheckInFlight());
-  runtimeIssueCache.set(runtime, { at: Date.now(), issues: nonCap, softProbeFailure });
+  runtimeIssueCache.set(cacheKey, { at: Date.now(), issues: nonCap, softProbeFailure });
   return [...capIssues, ...nonCap];
 }
 
@@ -752,7 +779,7 @@ export async function healthForAgent(
   const runtime =
     runtimeIssuesByRuntime !== undefined
       ? (runtimeIssuesByRuntime.get(agent.runtime) ?? [])
-      : await runtimeIssues(agent.runtime);
+      : await runtimeIssues(agent.runtime, agent);
   const mcpRegistration = resolveMcpRegistration(mcpRegistered);
   const github = githubIssuesList ?? (await githubIssues());
   const issues: AgentHealthIssue[] = [
@@ -783,7 +810,10 @@ export async function listAgentsWithHealth(agents: AgentProfile[]): Promise<Agen
   const mcpRegistration = checkAgentDeckMcpRegistration();
   const needsDeckAccess = agents.some((a) => a.deckId);
   const deckAccessResult = agentDeckOnline && needsDeckAccess ? await fetchDecks() : null;
-  const runtimes = [...new Set(agents.map((a) => a.runtime))];
+  // NOT-1191: muse_code is NOT precomputed/shared here — its probe launches with the
+  // associated agent's configured model, so each Muse agent's health read computes its own
+  // runtime issues (healthForAgent with no map) instead of inheriting another profile's.
+  const runtimes = [...new Set(agents.map((a) => a.runtime))].filter((r) => r !== "muse_code");
   const runtimeIssuesByRuntime = new Map<Runtime, AgentHealthIssue[]>();
   const [, githubIssuesList] = await Promise.all([
     Promise.all(
@@ -798,7 +828,7 @@ export async function listAgentsWithHealth(agents: AgentProfile[]): Promise<Agen
       healthForAgent(
         a,
         agentDeckOnline,
-        runtimeIssuesByRuntime,
+        a.runtime === "muse_code" ? undefined : runtimeIssuesByRuntime,
         mcpRegistration,
         deckAccessResult,
         githubIssuesList

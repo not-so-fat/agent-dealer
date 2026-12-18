@@ -1889,6 +1889,9 @@ export async function runDeveloperEffect(
           runtime,
           logPath: spawned.logPath,
           dirty: dirtyAtSessionEnd,
+          // NOT-1191: the ended session's snapshot model associates the forced probe with
+          // this session's Muse developer profile.
+          model: agentModel,
         });
       } catch {
         // Observational only — the session outcome stands on its own.
