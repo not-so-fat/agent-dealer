@@ -46,6 +46,16 @@ import {
   workerSandboxEnvVars,
 } from "../worker/production-deck-guard.js";
 
+const {
+  attachToActiveProductionSentinel,
+  PRODUCTION_SENTINEL_BLOCKED_ENV,
+  PRODUCTION_SENTINEL_LOG_ENV,
+  assertProductionPortSentinelQuiet,
+  isProductionPortIsolationBlocked,
+  startProductionPortSentinel,
+  stopProductionPortSentinel,
+} = await import("../../../../scripts/test/production-port-sentinel.mjs");
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
 function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
@@ -428,16 +438,6 @@ async function canListen(): Promise<boolean> {
     });
   });
 }
-
-const {
-  attachToActiveProductionSentinel,
-  PRODUCTION_SENTINEL_BLOCKED_ENV,
-  PRODUCTION_SENTINEL_LOG_ENV,
-  assertProductionPortSentinelQuiet,
-  isProductionPortIsolationBlocked,
-  startProductionPortSentinel,
-  stopProductionPortSentinel,
-} = await import("../../../../scripts/test/production-port-sentinel.mjs");
 
 interface ProductionListeners {
   /** Connections recorded on the synthetic production listeners so far. */
