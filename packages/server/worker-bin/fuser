@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { refuseFuserDeckPortsArgv } from "../dist/worker/production-deck-guard.js";
+
+const args = process.argv.slice(2);
+const refusal = refuseFuserDeckPortsArgv(args);
+if (refusal) {
+  console.error(refusal);
+  process.exit(1);
+}
+
+const guardDir = path.dirname(fileURLToPath(import.meta.url));
+const pathParts = (process.env.PATH ?? "").split(path.delimiter).filter((p) => p && p !== guardDir);
+const env = { ...process.env, PATH: pathParts.join(path.delimiter) || "/usr/bin:/bin" };
+const realFuser = path.join("/usr", "bin", "fuser");
+const bin = spawnSync("test", ["-x", realFuser], { shell: true }).status === 0 ? realFuser : "fuser";
+
+const r = spawnSync(bin, args, { stdio: "inherit", env });
+process.exit(r.status ?? 1);

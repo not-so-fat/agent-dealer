@@ -118,6 +118,7 @@ jobs:
         # without it still build first).
         env:
           AGENT_DEALER_SKIP_SHARED_BUILD: "1"
+          AGENT_DEALER_SKIP_SERVER_BUILD: "1"
         # NOT-1085: enforce the Unit step budget (docs/TESTING.md: ≤149s;
         # baseline median 183.5s on 2026-12-15, 144s measured on CI run
         # 49759399903 after NOT-1085). NOT-1117 lowered it 150s -> 149s

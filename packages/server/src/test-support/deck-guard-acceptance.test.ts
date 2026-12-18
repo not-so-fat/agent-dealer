@@ -34,6 +34,27 @@ import {
   optInProductionDeckEndpointsForThisProcess,
   registerTestOwnedDeckUrl,
 } from "./deck-isolation.js";
+import {
+  DEALER_WORKER_SANDBOX_ENV,
+  REFUSE_AGENT_DECK_STOP_MESSAGE,
+  REFUSE_KILL_DECK_LISTENER_MESSAGE,
+  isDealerWorkerSandbox,
+  pidHoldsProductionDeckPorts,
+  refuseAgentDeckStopArgv,
+  refuseKillProductionDeckPid,
+  workerGuardBinDir,
+  workerSandboxEnvVars,
+} from "../worker/production-deck-guard.js";
+
+const {
+  attachToActiveProductionSentinel,
+  PRODUCTION_SENTINEL_BLOCKED_ENV,
+  PRODUCTION_SENTINEL_LOG_ENV,
+  assertProductionPortSentinelQuiet,
+  isProductionPortIsolationBlocked,
+  startProductionPortSentinel,
+  stopProductionPortSentinel,
+} = await import("../../../../scripts/test/production-port-sentinel.mjs");
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -53,6 +74,105 @@ function withEnv(vars: Record<string, string | undefined>, fn: () => void): void
     }
   }
 }
+
+test("NOT-1168: production port sentinel never instructs stopping Agent Deck", () => {
+  const sentinel = fs.readFileSync(path.join(repoRoot, "scripts/test/production-port-sentinel.mjs"), "utf8");
+  assert.doesNotMatch(sentinel, /Stop the developer Deck/i);
+  assert.doesNotMatch(sentinel, /agent-deck stop/i);
+});
+
+test("NOT-1168: EADDRINUSE with foreign listener blocks port-isolation proof instead of failing", async (t) => {
+  if (!(await canListen())) {
+    t.skip("loopback listen() is forbidden in this sandbox (EPERM) — CI runs this");
+    return;
+  }
+  if (attachToActiveProductionSentinel()) {
+    t.skip("suite runner already owns a sentinel — blocked-deck case needs a foreign listener");
+    return;
+  }
+  const foreignServers: net.Server[] = [];
+  const tryListen = (host: string, port: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      const server = net.createServer();
+      server.once("error", () => resolve(false));
+      server.listen({ port, host, ipv6Only: host === "::1" }, () => {
+        foreignServers.push(server);
+        resolve(true);
+      });
+    });
+  const closeForeign = async (): Promise<void> => {
+    await Promise.all(foreignServers.splice(0).map((s) => new Promise<void>((r) => s.close(() => r()))));
+  };
+  t.after(closeForeign);
+  const bound: boolean[] = [];
+  for (const port of [1111, 1110]) {
+    for (const host of ["127.0.0.1", "::1"]) {
+      bound.push(await tryListen(host, port));
+    }
+  }
+  if (!bound.every(Boolean)) {
+    await closeForeign();
+    t.skip("could not bind all four deck ports (live Deck may hold them) — blocked path covered by skip semantics elsewhere");
+    return;
+  }
+  const prior = process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+  delete process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+  t.after(async () => {
+    await stopProductionPortSentinel();
+    if (prior === undefined) delete process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
+    else process.env[PRODUCTION_SENTINEL_BLOCKED_ENV] = prior;
+  });
+  await startProductionPortSentinel();
+  assert.equal(isProductionPortIsolationBlocked(), true, "foreign listener → blocked");
+  assert.equal(process.env[PRODUCTION_SENTINEL_BLOCKED_ENV], "1");
+  assert.doesNotThrow(() => assertProductionPortSentinelQuiet(), "blocked runs skip the assertion");
+  await stopProductionPortSentinel();
+  assert.equal(isProductionPortIsolationBlocked(), false, "stopProductionPortSentinel clears blocked module state");
+  assert.equal(process.env[PRODUCTION_SENTINEL_BLOCKED_ENV], undefined);
+});
+
+test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listeners", async (t) => {
+  const workerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    AGENT_DEALER_TEST_ISOLATION: "1",
+    ...workerSandboxEnvVars(process.env.PATH),
+  };
+  assert.equal(isDealerWorkerSandbox(workerEnv), true);
+  assert.equal(refuseAgentDeckStopArgv(["status"], workerEnv), null);
+  assert.equal(refuseAgentDeckStopArgv(["stop"], workerEnv), REFUSE_AGENT_DECK_STOP_MESSAGE);
+  assert.equal(refuseAgentDeckStopArgv(["--json", "stop"], workerEnv), REFUSE_AGENT_DECK_STOP_MESSAGE);
+
+  const stop = spawnSync(path.join(workerGuardBinDir(), "agent-deck"), ["stop"], {
+    env: workerEnv,
+    encoding: "utf8",
+  });
+  assert.notEqual(stop.status, 0, "wrapped agent-deck stop must fail");
+  assert.match(stop.stderr ?? "", /Refusing `agent-deck stop`/);
+
+  let deckPid: number | null = null;
+  const ss = spawnSync("ss", ["-ltnp"], { encoding: "utf8" });
+  if (ss.status === 0 && typeof ss.stdout === "string") {
+    const line = ss.stdout.split("\n").find((l) => /:1110\b/.test(l));
+    const m = line?.match(/pid=(\d+)/);
+    if (m) deckPid = Number(m[1]);
+  }
+  if (deckPid === null || !pidHoldsProductionDeckPorts(deckPid)) {
+    t.skip("no identifiable production Deck pid on 1110 — live-host proof skipped");
+    return;
+  }
+  assert.equal(refuseKillProductionDeckPid(deckPid, workerEnv), REFUSE_KILL_DECK_LISTENER_MESSAGE);
+  // Use kill -0 only: proves refusal without signaling a live production Deck if the guard regresses.
+  const kill = spawnSync(path.join(workerGuardBinDir(), "kill"), ["-0", String(deckPid)], {
+    env: workerEnv,
+    encoding: "utf8",
+  });
+  assert.notEqual(kill.status, 0, "wrapped kill -0 of Deck listener must be refused");
+  assert.match(kill.stderr ?? "", /Refusing to signal/);
+
+  const bashKill = spawnSync("bash", ["-c", `kill -0 ${deckPid}`], { env: workerEnv, encoding: "utf8" });
+  assert.notEqual(bashKill.status, 0, "bash kill -0 must route through the guard and be refused");
+  assert.match(`${bashKill.stderr ?? ""}${bashKill.stdout ?? ""}`, /Refusing to signal/);
+});
 
 test("R1: every automated entry point routes through the same guard", () => {
   // Static proof (complemented by the entry-point execution integration test
@@ -319,13 +439,6 @@ async function canListen(): Promise<boolean> {
   });
 }
 
-const {
-  attachToActiveProductionSentinel,
-  PRODUCTION_SENTINEL_LOG_ENV,
-  startProductionPortSentinel,
-  stopProductionPortSentinel,
-} = await import("../../../../scripts/test/production-port-sentinel.mjs");
-
 interface ProductionListeners {
   /** Connections recorded on the synthetic production listeners so far. */
   connections: () => number;
@@ -393,10 +506,11 @@ test("R1: a nested runner attaches only to the log its verified sentinel owner h
   // file runs under it, else one started here (this process is then the
   // spawned children's ancestor).
   if (!attachToActiveProductionSentinel()) {
-    try {
-      await startProductionPortSentinel();
-    } catch {
-      t.skip("another program holds a shipped Deck port — no sentinel owner to test against");
+    await startProductionPortSentinel();
+    if (isProductionPortIsolationBlocked()) {
+      t.skip(
+        "port-isolation blocked (live Deck or foreign holder on 1110/1111) — nested sentinel attach needs a verified owner",
+      );
       return;
     }
     t.after(() => stopProductionPortSentinel());
@@ -589,6 +703,9 @@ test(
         AGENT_DECK_API_URL: "http://127.0.0.1:1111",
         AGENT_DECK_MCP_URL: "http://127.0.0.1:1110/mcp",
         AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS: "1",
+        // Nested npm entry points run after CI's Build step (or an equivalent local build).
+        AGENT_DEALER_SKIP_SHARED_BUILD: "1",
+        AGENT_DEALER_SKIP_SERVER_BUILD: "1",
         ...extra,
       });
     const skipGates = {

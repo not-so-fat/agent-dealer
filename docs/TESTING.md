@@ -51,6 +51,11 @@ tsx fallback on any Node.
 rebuild. CI sets it because the Build step already built shared; local
 runs without it still build first.
 
+`AGENT_DEALER_SKIP_SERVER_BUILD=1 npm test -w @agent-dealer/server`
+skips the server workspace rebuild when `dist/` is already current (CI
+Build step, or a prior `npm run build -w @agent-dealer/server`).
+Worker-bin shims import `../dist`; without a build they fail fast.
+
 ## Time budgets
 
 - **Ready end-to-end ≤ 4 minutes**: from a PR becoming ready to all

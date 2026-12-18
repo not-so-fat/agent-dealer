@@ -5,7 +5,8 @@
   "main": "dist/index.js",
   "files": [
     "dist",
-    "static-ui"
+    "static-ui",
+    "worker-bin"
   ],
   "engines": {
     "node": ">=20.0.0"
@@ -20,7 +21,7 @@
     "db:migrate": "tsx src/db/migrate.ts",
     "db:migrate-to-issues": "tsx src/db/migrate-to-issues.ts",
     "typecheck": "tsc --noEmit",
-    "test": "AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/shared && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 node ../../scripts/run-workspace-tests.mjs"
+    "test": "{ [ -n \"$AGENT_DEALER_SKIP_SHARED_BUILD\" ] || AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/shared; } && { [ -n \"$AGENT_DEALER_SKIP_SERVER_BUILD\" ] || AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/server; } && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 node ../../scripts/run-workspace-tests.mjs"
   },
   "dependencies": {
     "@agent-dealer/shared": "1.4.17",

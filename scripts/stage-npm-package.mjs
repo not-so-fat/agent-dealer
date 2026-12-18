@@ -57,6 +57,7 @@ cp(path.join(root, "packages/cli/templates"), path.join(stageRoot, "templates"))
 const bundleServer = path.join(stageRoot, "bundle/server");
 cp(path.join(root, "packages/server/dist"), path.join(bundleServer, "dist"));
 cp(path.join(root, "packages/server/static-ui"), path.join(bundleServer, "static-ui"));
+cp(path.join(root, "packages/server/worker-bin"), path.join(bundleServer, "worker-bin"));
 fs.writeFileSync(
   path.join(bundleServer, "package.json"),
   fs.readFileSync(path.join(root, "packages/server/package.json"), "utf8"),
