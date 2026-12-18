@@ -703,6 +703,9 @@ test(
         AGENT_DECK_API_URL: "http://127.0.0.1:1111",
         AGENT_DECK_MCP_URL: "http://127.0.0.1:1110/mcp",
         AGENT_DEALER_ALLOW_PRODUCTION_DECK_ENDPOINTS: "1",
+        // Nested npm entry points run after CI's Build step (or an equivalent local build).
+        AGENT_DEALER_SKIP_SHARED_BUILD: "1",
+        AGENT_DEALER_SKIP_SERVER_BUILD: "1",
         ...extra,
       });
     const skipGates = {
