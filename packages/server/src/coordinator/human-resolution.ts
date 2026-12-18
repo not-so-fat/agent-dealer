@@ -63,6 +63,15 @@ export const MERGE_FAILURE_EVIDENCE_KEY = "mergeFailure";
 export const MERGE_CONFLICT_FILES_EVIDENCE_KEY = "conflictingFiles";
 
 /**
+ * NOT-1167: marks a merge-failure policy_escalation as a pure stale-base hold
+ * (approved head behind the current base; no conflicting files). Evidence-backed
+ * so a replacement escalation raised after a failed operator base sync keeps its
+ * narrowed options even when the new reason text no longer carries the
+ * "(stale base)" marker — classification must not depend on reason wording alone.
+ */
+export const STALE_BASE_EVIDENCE_KEY = "staleBase";
+
+/**
  * NOT-221: divergence facts stored on a diverged `unpushed_commit` policy_escalation's
  * evidence. `remoteSha` is the lease pin a push_with_lease resolution must use — it is
  * never refreshed in place (a refreshed pin would publish over newer remote commits the

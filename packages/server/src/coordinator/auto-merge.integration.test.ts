@@ -924,7 +924,7 @@ test("NOT-1167: stale-base hold with post-approval budget sync_base merges lates
 
     const parked = await finalizeAutoMerge(issueId);
     assert.equal(parked.issueStatus, "needs_human");
-    const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+    let open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
     assert.equal(open.length, 1);
     assert.match(open[0]!.reason, /\(stale base\)/);
     assert.match(open[0]!.reason, /Operator round held/);
@@ -933,8 +933,59 @@ test("NOT-1167: stale-base hold with post-approval budget sync_base merges lates
     assert.ok(!storedOptions.some((o) => o.choice === "repair"));
     assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
 
-    // `repair` on a pure stale-base hold routes to coordinator base sync (legacy holds
-    // may still label the button "Another repair round").
+    // Evidence-backed classification (NOT-1167 repair round 2): a rewritten
+    // reason without the "(stale base)" marker still narrows when the
+    // `staleBase` evidence flag is set; conflicting files always restore the
+    // full merge-failure options (a real conflict needs a repair round).
+    const { mergeFailureResponseOptionsFor } = await import("./stale-base-merge-hold.js");
+    const skippedStyleReason = "Auto-merge held: base sync could not run: branch already checked out.";
+    assert.deepEqual(
+      mergeFailureResponseOptionsFor(issueId, instanceId, skippedStyleReason, {
+        mergeFailure: true,
+        staleBase: true,
+      }).map((o) => o.choice),
+      ["sync_base", "retry_merge", "close"]
+    );
+    assert.ok(
+      mergeFailureResponseOptionsFor(issueId, instanceId, skippedStyleReason, {
+        mergeFailure: true,
+        staleBase: true,
+        conflictingFiles: ["a.txt"],
+      }).some((o) => o.choice === "repair")
+    );
+
+    // Phase 1 (failed sync): occupy the branch checkout so the coordinator sync
+    // is skipped. The replacement hold must keep its stale-base classification
+    // and narrowed options — never resurrect the code-only `repair` round.
+    const occupied = path.join(
+      fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1167-occupied-")),
+      "wt"
+    );
+    execFileSync("git", ["worktree", "add", "-q", occupied, "issue-1"], { cwd: local });
+    try {
+      const skipped = await resolveHumanActionAndAdvanceAsync(open[0]!.id, "op", "sync_base");
+      assert.equal(skipped.ok, true);
+      assert.equal(getIssue(issueId)!.status, "needs_human");
+      assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+      open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+      assert.equal(open.length, 1);
+      assert.match(open[0]!.reason, /base sync could not run/);
+      assert.match(open[0]!.reason, /\(stale base\)/);
+      const reopenedEvidence = JSON.parse(open[0]!.evidenceJson!) as Record<string, unknown>;
+      assert.equal(reopenedEvidence.mergeFailure, true);
+      assert.equal(reopenedEvidence.staleBase, true);
+      assert.deepEqual(JSON.parse(open[0]!.responseOptionsJson!), [
+        { choice: "sync_base", label: "Sync base" },
+        { choice: "retry_merge", label: "Retry merge" },
+        { choice: "close", label: "Close" },
+      ]);
+      assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false, "skipped sync pushed nothing");
+    } finally {
+      execFileSync("git", ["worktree", "remove", "--force", occupied], { cwd: local });
+    }
+
+    // Phase 2: `repair` on a pure stale-base hold routes to coordinator base sync
+    // (legacy holds may still label the button "Another repair round").
     const repaired = await resolveHumanActionAndAdvanceAsync(open[0]!.id, "op", "repair");
     assert.equal(repaired.ok, true);
     assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);

@@ -2,6 +2,7 @@ import {
   MERGE_CONFLICT_FILES_EVIDENCE_KEY,
   MERGE_FAILURE_EVIDENCE_KEY,
   MERGE_FAILURE_RESPONSE_OPTIONS,
+  STALE_BASE_EVIDENCE_KEY,
 } from "./human-resolution.js";
 import { postApprovalSyncBudget } from "./merge-conflict-sync.js";
 
@@ -29,6 +30,51 @@ export function isMergeFailureEvidence(evidence: Record<string, unknown> | null)
   return evidence?.[MERGE_FAILURE_EVIDENCE_KEY] === true;
 }
 
+function hasConflictingFiles(evidence: Record<string, unknown> | null | undefined): boolean {
+  const files = evidence?.[MERGE_CONFLICT_FILES_EVIDENCE_KEY];
+  return Array.isArray(files) && files.length > 0;
+}
+
+/**
+ * Stale-base classification is evidence-backed (`staleBase: true`) with the
+ * reason marker as the legacy fallback for holds raised before the evidence
+ * key existed. Either signal suffices; conflicting files always win (a real
+ * conflict needs a repair round, not just ancestry).
+ */
+export function isStaleBaseClassified(
+  reason: string,
+  evidence: Record<string, unknown> | null | undefined
+): boolean {
+  if (hasConflictingFiles(evidence)) return false;
+  return reason.includes(STALE_BASE_REASON_MARKER) || evidence?.[STALE_BASE_EVIDENCE_KEY] === true;
+}
+
+/**
+ * NOT-1167 (repair round 2): stamp stale-base classification onto a replacement
+ * escalation raised from a stale-base hold — e.g. when an operator-requested
+ * base sync could not run (occupied/dirty sync checkout, no approval on file).
+ * Without this the new reason ("base sync could not run: …") loses the marker
+ * and `mergeFailureResponseOptionsFor` would resurrect the misleading
+ * code-only `repair` option. The marker is appended only for pure stale-base
+ * reasons (no conflicting files); the evidence flag is always set so routing
+ * never depends on the wording surviving a later rewrite.
+ */
+export function staleBaseMergeFailureEscalation(
+  reason: string,
+  evidence: Record<string, unknown> = {}
+): { reason: string; evidence: Record<string, unknown> } {
+  const merged: Record<string, unknown> = {
+    ...evidence,
+    [MERGE_FAILURE_EVIDENCE_KEY]: true,
+    [STALE_BASE_EVIDENCE_KEY]: true,
+  };
+  const stampedReason =
+    !hasConflictingFiles(merged) && !reason.includes(STALE_BASE_REASON_MARKER)
+      ? `${reason} ${STALE_BASE_REASON_MARKER}`
+      : reason;
+  return { reason: stampedReason, evidence: merged };
+}
+
 /** True when the hold is merge-failure whose reason names stale base (not a file conflict repair). */
 export function isPureStaleBaseMergeFailureHold(action: {
   evidenceJson: string | null;
@@ -36,10 +82,7 @@ export function isPureStaleBaseMergeFailureHold(action: {
 }): boolean {
   const evidence = parseEvidence(action.evidenceJson);
   if (!isMergeFailureEvidence(evidence)) return false;
-  if (!action.reason.includes(STALE_BASE_REASON_MARKER)) return false;
-  const files = evidence?.[MERGE_CONFLICT_FILES_EVIDENCE_KEY];
-  if (Array.isArray(files) && files.length > 0) return false;
-  return true;
+  return isStaleBaseClassified(action.reason, evidence);
 }
 
 export function mergeFailureQuestionFor(reason: string, options: Array<{ choice: string }>): string {
@@ -60,9 +103,7 @@ export function mergeFailureResponseOptionsFor(
   reason: string,
   evidence: Record<string, unknown> = { [MERGE_FAILURE_EVIDENCE_KEY]: true }
 ): Array<{ choice: string; label: string }> {
-  if (!reason.includes(STALE_BASE_REASON_MARKER)) return [...MERGE_FAILURE_RESPONSE_OPTIONS];
-  const files = evidence[MERGE_CONFLICT_FILES_EVIDENCE_KEY];
-  if (Array.isArray(files) && files.length > 0) return [...MERGE_FAILURE_RESPONSE_OPTIONS];
+  if (!isStaleBaseClassified(reason, evidence)) return [...MERGE_FAILURE_RESPONSE_OPTIONS];
 
   const budget = postApprovalSyncBudget(issueId, workflowInstanceId);
   if (budget.used >= budget.limit) return [...STALE_BASE_BUDGET_SPENT_MERGE_FAILURE_OPTIONS];

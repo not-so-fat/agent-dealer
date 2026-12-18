@@ -309,10 +309,13 @@ export function summarizeHumanAction(action: ActionPresentationInput): ActionSum
         details,
       };
     case "merge-failure": {
+      // NOT-1167: stale-base classification is evidence-backed (`staleBase: true`)
+      // with the reason marker as legacy fallback; conflicting files win.
+      const evidence = parseEvidence(action);
       const staleOnly =
-        action.reason.includes("(stale base)") &&
-        !(Array.isArray(parseEvidence(action)["conflictingFiles"]) &&
-          (parseEvidence(action)["conflictingFiles"] as unknown[]).length > 0);
+        (action.reason.includes("(stale base)") || evidence["staleBase"] === true) &&
+        !(Array.isArray(evidence["conflictingFiles"]) &&
+          (evidence["conflictingFiles"] as unknown[]).length > 0);
       const offersRepair = options.some((o) => o.choice === "repair");
       return {
         kind,

@@ -14,6 +14,10 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-do
 
 const { responseOptionsFor } = await import("./coordinator/commands.js");
 const { PRODUCT_SCOPE_NOTE_MAX_CHARS } = await import("./coordinator/human-resolution.js");
+const { migrate } = await import("./db/index.js");
+const { mergeFailureResponseOptionsFor, STALE_BASE_BUDGET_SPENT_MERGE_FAILURE_OPTIONS } = await import(
+  "./coordinator/stale-base-merge-hold.js"
+);
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const API_REF = "docs/API.md";
@@ -64,6 +68,34 @@ test("every stored choice per action type appears in the reference", () => {
   ];
   for (const { choice } of stored) {
     assert.ok(doc.includes(`\`${choice}\``), `missing stored choice: ${choice}`);
+  }
+  // NOT-1167: merge-failure options are dynamic — pure stale-base holds store
+  // `sync_base` (budget available) or narrowed retry/close (budget spent) via
+  // mergeFailureResponseOptionsFor, which responseOptionsFor cannot express.
+  // Enumerate the real stored sets so a dynamic choice cannot drift from the
+  // canonical table again.
+  migrate();
+  const dynamicStored = mergeFailureResponseOptionsFor(
+    "docs-guard-issue",
+    "docs-guard-instance",
+    "held (stale base)",
+    { mergeFailure: true, staleBase: true }
+  );
+  assert.ok(
+    dynamicStored.some((o) => o.choice === "sync_base"),
+    "guard must enumerate the dynamic sync_base choice"
+  );
+  assert.ok(
+    !dynamicStored.some((o) => o.choice === "repair"),
+    "pure stale-base holds must not store the repair choice"
+  );
+  for (const { choice } of [...dynamicStored, ...STALE_BASE_BUDGET_SPENT_MERGE_FAILURE_OPTIONS]) {
+    assert.ok(doc.includes(`\`${choice}\``), `missing dynamic stored choice: ${choice}`);
+  }
+  // The stale-base classification signals and the async-only sync_base
+  // behavior are part of the contract too, not just the choice strings.
+  for (const phrase of ["(stale base)", "staleBase", "async resolver"]) {
+    assert.ok(doc.includes(phrase), `missing stale-base contract phrase: ${phrase}`);
   }
   // Accepted but not stored: the final_review legacy synonym (VALID_CHOICES in
   // human-resolution.ts) and the special-resolver sets (reflect-trigger.ts,
