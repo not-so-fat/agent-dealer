@@ -310,26 +310,56 @@ export function summarizeHumanAction(action: ActionPresentationInput): ActionSum
       };
     case "merge-failure": {
       // NOT-1167: stale-base classification is evidence-backed (`staleBase: true`)
-      // with the reason marker as legacy fallback; conflicting files win.
+      // with the reason marker as legacy fallback; conflicting files win. Holds
+      // stored before either signal existed carry only the canonical
+      // budget-spent wording ("already used N of M post-approval base sync(s)")
+      // — mirror the server classifier (stale-base-merge-hold.ts) so those
+      // legacy holds also lose the misleading code-only repair choice instead
+      // of surfacing it and bouncing off a 400 on resolve.
       const evidence = parseEvidence(action);
+      const legacyBudget = action.reason.match(
+        /already used (\d+) of (\d+) post-approval base[- ]sync|post-approval base[- ]sync budget already used (\d+) of (\d+)/
+      );
+      const legacySpent =
+        legacyBudget !== null &&
+        Number(legacyBudget[1] ?? legacyBudget[3]) >= Number(legacyBudget[2] ?? legacyBudget[4]);
+      const hasConflictingFiles =
+        Array.isArray(evidence["conflictingFiles"]) &&
+        (evidence["conflictingFiles"] as unknown[]).length > 0;
       const staleOnly =
-        (action.reason.includes("(stale base)") || evidence["staleBase"] === true) &&
-        !(Array.isArray(evidence["conflictingFiles"]) &&
-          (evidence["conflictingFiles"] as unknown[]).length > 0);
-      const offersRepair = options.some((o) => o.choice === "repair");
+        (action.reason.includes("(stale base)") ||
+          evidence["staleBase"] === true ||
+          legacyBudget !== null) &&
+        !hasConflictingFiles;
+      // A pure stale-base hold is fixed by ancestry, never code edits: never
+      // display `repair`. Stored options that predate `sync_base` keep the
+      // one-click sync by swapping repair for Sync base — unless the legacy
+      // wording proves the post-approval budget is spent, in which case no
+      // sync choice is offered and the operator is pointed at the manual sync.
+      let displayOptions = options;
+      if (staleOnly) {
+        displayOptions = options.filter((o) => o.choice !== "repair");
+        if (!legacySpent && !displayOptions.some((o) => o.choice === "sync_base")) {
+          const syncBaseOption = { choice: "sync_base", label: "Sync base" };
+          displayOptions = options.some((o) => o.choice === "repair")
+            ? options.map((o) => (o.choice === "repair" ? syncBaseOption : o))
+            : [syncBaseOption, ...displayOptions];
+        }
+      }
+      const offersSyncBase = displayOptions.some((o) => o.choice === "sync_base");
       return {
         kind,
-        title:
-          staleOnly && !offersRepair
-            ? "The PR branch is behind the base — sync before merging"
-            : "The merge failed after approval — retry it?",
-        context:
-          staleOnly && !offersRepair
-            ? "A code-only repair round cannot fix ancestry. Merge the latest base into the PR branch (Sync base when budget remains), then retry the merge."
-            : "The work is already approved; retrying the merge publishes the same commits without a new developer round.",
+        title: staleOnly
+          ? "The PR branch is behind the base — sync before merging"
+          : "The merge failed after approval — retry it?",
+        context: staleOnly
+          ? offersSyncBase
+            ? "A code-only repair round cannot fix ancestry. Sync base merges the latest base into the PR branch, then the merge retries."
+            : "A code-only repair round cannot fix ancestry and the post-approval sync budget is spent. Merge the latest base into the PR branch manually, then retry the merge."
+          : "The work is already approved; retrying the merge publishes the same commits without a new developer round.",
         safeResume: false,
-        displayOptions: options,
-        primaryChoice: primaryChoiceFor(options),
+        displayOptions,
+        primaryChoice: primaryChoiceFor(displayOptions),
         details,
       };
     }
