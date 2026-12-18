@@ -1,11 +1,24 @@
-import { test } from "node:test";
+import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import {
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-stale-base-hold-"));
+process.env.AGENT_DEALER_SKIP_GITHUB_HEALTH = "1";
+process.env.AGENT_DEALER_SKIP_AGENT_HEALTH = "1";
+
+const { migrate } = await import("../db/index.js");
+const {
   mergeFailureResponseOptionsFor,
   isPureStaleBaseMergeFailureHold,
   STALE_BASE_BUDGET_SPENT_MERGE_FAILURE_OPTIONS,
   SYNC_BASE_RESPONSE_OPTION,
-} from "./stale-base-merge-hold.js";
+} = await import("./stale-base-merge-hold.js");
+
+before(() => {
+  migrate();
+});
 
 test("pure stale-base merge failure without spent budget offers sync_base, not repair", () => {
   const reason = "Auto-merge held: latest main tip abc (stale base).";
