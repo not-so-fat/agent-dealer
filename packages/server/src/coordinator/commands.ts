@@ -3502,21 +3502,77 @@ async function resolveStaleBaseMergeFailureAsync(
     return { ok: false, code: 400, error: `Invalid choice "${choice}" for this stale-base merge-failure hold` };
   }
 
-  getDb().transaction(() => {
-    resolveHumanAction(actionId, resolvedBy, { choice });
-    appendWorkflowEvent({
-      issueId: issue.id,
-      workflowInstanceId: instance.id,
-      type: "human_action.resolved",
-      actorType: "human",
-      actorRef: resolvedBy,
-      stage: issue.status,
-      round: issue.currentRound,
-      payload: { actionType: action.actionType, choice, staleBaseSync: true },
+  // NOT-1167 (ordering): the base sync runs BEFORE the action resolves — the
+  // same ordering as push_with_lease. Resolving first would strand a
+  // needs-human issue with no open action if the process exits (or the sync
+  // throws) before the sync records an outcome; keeping the action open
+  // makes the operator request durable and retryable (the sync is idempotent
+  // per charged tip). Only a sync outcome that superseded this hold — a
+  // queued re-review/repair round, a completed merge, or a replacement
+  // stale-base escalation — resolves the original action afterwards.
+  const recordSyncFailure = (detail: string) => {
+    const current = getHumanAction(actionId);
+    if (!current || current.status !== "open") return;
+    let evidence: Record<string, unknown> = {};
+    if (current.evidenceJson) {
+      try {
+        evidence = JSON.parse(current.evidenceJson) as Record<string, unknown>;
+      } catch {
+        evidence = {};
+      }
+    }
+    const cleanDetail = detail.replace(/\s+/g, " ").trim().slice(0, 300);
+    const suffix =
+      ` Base sync failed (${cleanDetail}); nothing was synced and this action stays open — ` +
+      `retry sync base, retry merge, or close.`;
+    updateOpenHumanAction(actionId, {
+      reason: `${current.reason}${suffix}`,
+      question: `${current.question}${suffix}`,
+      evidence: { ...evidence, staleBaseSyncError: cleanDetail },
     });
-  })();
+  };
 
-  const merged = await runHumanStaleBaseSync(action.issueId);
+  let merged: Awaited<ReturnType<typeof runHumanStaleBaseSync>>;
+  try {
+    merged = await runHumanStaleBaseSync(action.issueId);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    recordSyncFailure(detail);
+    return { ok: false, code: 500, error: `Base sync failed: ${detail}; the action stays open` };
+  }
+
+  const superseded =
+    (merged.humanActionId != null && merged.humanActionId !== actionId) || merged.issueStatus !== "needs_human";
+  if (!superseded) {
+    // The sync could not run at all (e.g. no PR branch or approval on file)
+    // and raised no replacement hold: keep this action open with the failure
+    // recorded on it instead of resolving the operator request into the void.
+    recordSyncFailure("the base sync could not run");
+    return {
+      ok: false,
+      code: 409,
+      error: "Base sync could not run; the action stays open",
+    };
+  }
+
+  const stillOpen = getHumanAction(actionId);
+  const freshIssue = getIssue(action.issueId);
+  if (stillOpen?.status === "open" && freshIssue) {
+    getDb().transaction(() => {
+      resolveHumanAction(actionId, resolvedBy, { choice });
+      appendWorkflowEvent({
+        issueId: freshIssue.id,
+        workflowInstanceId: instance.id,
+        type: "human_action.resolved",
+        actorType: "human",
+        actorRef: resolvedBy,
+        stage: freshIssue.status,
+        round: freshIssue.currentRound,
+        payload: { actionType: action.actionType, choice, staleBaseSync: true },
+      });
+    })();
+  }
+
   return {
     ok: true,
     issueStatus: merged.issueStatus,

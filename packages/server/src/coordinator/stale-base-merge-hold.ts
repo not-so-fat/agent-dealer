@@ -9,6 +9,22 @@ import { postApprovalSyncBudget } from "./merge-conflict-sync.js";
 /** Substring every stale-base auto-merge hold reason carries (NOT-1050). */
 export const STALE_BASE_REASON_MARKER = "(stale base)";
 
+/**
+ * Legacy budget-spent hold shape stored before the `staleBase` evidence key
+ * existed: the canonical "already used N of M post-approval base sync(s)"
+ * reason with only `mergeFailure: true` evidence and no `(stale base)`
+ * marker (e.g. the push-only budget gate's reason). Recognizing the wording
+ * keeps an already-stored hold classified as stale-base so its stored
+ * "Another repair round" choice is rejected instead of queueing the
+ * code-only developer round that cannot fix ancestry (NOT-1167).
+ */
+export const LEGACY_STALE_BASE_BUDGET_SPENT_REASON =
+  /already used \d+ of \d+ post-approval base[- ]sync|post-approval base[- ]sync budget already used \d+ of \d+/;
+
+export function isLegacyStaleBaseBudgetSpentReason(reason: string): boolean {
+  return LEGACY_STALE_BASE_BUDGET_SPENT_REASON.test(reason);
+}
+
 export const SYNC_BASE_RESPONSE_OPTION = { choice: "sync_base" as const, label: "Sync base" };
 
 /** Merge-failure options when the only fix is merging current base and budget is spent. */
@@ -38,15 +54,22 @@ function hasConflictingFiles(evidence: Record<string, unknown> | null | undefine
 /**
  * Stale-base classification is evidence-backed (`staleBase: true`) with the
  * reason marker as the legacy fallback for holds raised before the evidence
- * key existed. Either signal suffices; conflicting files always win (a real
- * conflict needs a repair round, not just ancestry).
+ * key existed. The legacy budget-spent wording (see
+ * {@link LEGACY_STALE_BASE_BUDGET_SPENT_REASON}) is a third signal for holds
+ * stored with neither marker nor evidence flag. Any signal suffices;
+ * conflicting files always win (a real conflict needs a repair round, not
+ * just ancestry).
  */
 export function isStaleBaseClassified(
   reason: string,
   evidence: Record<string, unknown> | null | undefined
 ): boolean {
   if (hasConflictingFiles(evidence)) return false;
-  return reason.includes(STALE_BASE_REASON_MARKER) || evidence?.[STALE_BASE_EVIDENCE_KEY] === true;
+  return (
+    reason.includes(STALE_BASE_REASON_MARKER) ||
+    evidence?.[STALE_BASE_EVIDENCE_KEY] === true ||
+    isLegacyStaleBaseBudgetSpentReason(reason)
+  );
 }
 
 /**

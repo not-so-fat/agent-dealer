@@ -978,6 +978,150 @@ test("NOT-310/NOT-747/NOT-1050: base advancing again after the synced head's re-
   if (!repairRejected.ok) assert.equal(repairRejected.code, 400);
 });
 
+test("NOT-1167: legacy budget-spent stale-base hold (mergeFailure only) rejects repair without queueing development", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { mergeFailureResponseOptionsFor, isStaleBaseClassified } = await import("./stale-base-merge-hold.js");
+  const { cancelWorkItem } = await import("../repository/work-items.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { createHumanAction } = await import("../repository/human-actions.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { recordMergeApproval } = await import("./auto-merge.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { local, handoff } = initNot310Repos({ conflict: false });
+  const gh = installStubGh(handoff.headSha);
+  try {
+  // Stage the spent-budget hold directly (no leased rounds): the queued
+  // developer round is dropped, the one post-approval sync is charged, and
+  // the stored hold is the pre-NOT-1167 shape — the canonical budget-spent
+  // reason with only `mergeFailure: true` evidence (no `(stale base)` marker,
+  // no `staleBase` flag) and the old generic options including repair.
+  const issueId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(issueId);
+  for (const item of listWorkItemsForIssue(issueId)) {
+    if (item.status === "pending" || item.status === "leased") cancelWorkItem(item.id);
+  }
+  const instanceId = getActiveWorkflowInstance(issueId)!.id;
+  recordMergeApproval({
+    issueId,
+    workflowInstanceId: instanceId,
+    headSha: handoff.headSha,
+    source: "reviewer",
+    stage: "final_review",
+    round: 1,
+  });
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "auto_merge.conflict_sync",
+    actorType: "system",
+    stage: "final_review",
+    payload: { outcome: "rereview_queued", baseSha: "earlier-tip" },
+  });
+  assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: ["earlier-tip"] });
+  const legacyReason =
+    `Auto-merge failed: ${NOT_MERGEABLE} ` +
+    `Dealer already used 1 of 1 post-approval base sync(s) for this PR, ` +
+    `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made.`;
+  assert.ok(!legacyReason.includes("(stale base)"), "legacy shape carries no stale-base marker");
+  transitionIssue(issueId, "developing", { currentOwner: "developer", currentIntent: "developing" });
+  transitionIssue(issueId, "needs_human", { currentOwner: "human", currentIntent: legacyReason });
+  const raised = [
+    createHumanAction({
+      issueId,
+      workflowInstanceId: instanceId,
+      actionType: "policy_escalation",
+      reason: legacyReason,
+      question: `${legacyReason} Merge the latest base manually, then retry the merge, or close the issue?`,
+      evidence: { mergeFailure: true },
+      responseOptions: [
+        { choice: "retry_merge", label: "Retry merge" },
+        { choice: "repair", label: "Another repair round" },
+        { choice: "close", label: "Close" },
+      ],
+    }),
+  ];
+
+  // Classification recognizes the legacy budget-spent shape; a conflicting-
+  // files hold with the same wording still offers repair.
+  assert.equal(isStaleBaseClassified(legacyReason, { mergeFailure: true }), true);
+  assert.deepEqual(
+    mergeFailureResponseOptionsFor(issueId, instanceId, legacyReason, { mergeFailure: true }).map((o) => o.choice),
+    ["retry_merge", "close"]
+  );
+  assert.ok(
+    mergeFailureResponseOptionsFor(issueId, instanceId, legacyReason, {
+      mergeFailure: true,
+      conflictingFiles: ["shared.txt"],
+    }).some((o) => o.choice === "repair"),
+    "conflicting files win over the legacy budget-spent wording"
+  );
+
+  const rejected = await resolveHumanActionAndAdvanceAsync(raised[0]!.id, "op", "repair");
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) assert.equal(rejected.code, 400);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(
+    listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+    0,
+    "legacy repair must not queue a code-only developer round"
+  );
+  const stillOpen = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(stillOpen.length, 1, "the hold stays open for manual sync + retry_merge");
+  assert.equal(stillOpen[0]!.id, raised[0]!.id);
+  } finally {
+    gh.restore();
+  }
+});
+
+test("NOT-1167: sync_base that cannot run leaves the action open instead of resolving it first", async () => {
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { createHumanAction } = await import("../repository/human-actions.js");
+  const { cancelWorkItem } = await import("../repository/work-items.js");
+  const { local, handoff } = initNot310Repos({ conflict: false });
+  const gh = installStubGh(handoff.headSha);
+  try {
+  const issueId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(issueId);
+  for (const item of listWorkItemsForIssue(issueId)) {
+    if (item.status === "pending" || item.status === "leased") cancelWorkItem(item.id);
+  }
+  const reason =
+    "Auto-merge held: the latest main tip is not an ancestor of the approved head (stale base).";
+  transitionIssue(issueId, "developing", { currentOwner: "developer", currentIntent: "developing" });
+  transitionIssue(issueId, "needs_human", { currentOwner: "human", currentIntent: reason });
+  const action = createHumanAction({
+    issueId,
+    workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+    actionType: "policy_escalation",
+    reason,
+    question: `${reason} Sync the current base into this branch, retry the merge, or close the issue?`,
+    evidence: { mergeFailure: true, staleBase: true },
+    responseOptions: [
+      { choice: "sync_base", label: "Sync base" },
+      { choice: "retry_merge", label: "Retry merge" },
+      { choice: "close", label: "Close" },
+    ],
+  });
+
+  // No PR branch / approval is on file, so the coordinator sync cannot run.
+  // The action must stay open (the push-with-lease ordering): resolving first
+  // would strand a needs-human issue with no open action.
+  const result = await resolveHumanActionAndAdvanceAsync(action.id, "op", "sync_base");
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.code, 409);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  const stillOpen = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(stillOpen.length, 1, "unrunnable sync keeps the operator request open");
+  assert.equal(stillOpen[0]!.id, action.id);
+  assert.match(stillOpen[0]!.reason, /stays open/);
+  assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0);
+  } finally {
+    gh.restore();
+  }
+});
+
 test("NOT-1167: stale-base hold with post-approval budget sync_base merges latest main before re-review", async () => {
   const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
   const { finalizeAutoMerge, readMergeApproval } = await import("./auto-merge.js");
