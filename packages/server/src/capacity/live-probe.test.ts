@@ -826,6 +826,89 @@ describe("live-probe resolve", { concurrency: false }, () => {
     }
     assert.equal(calls, 0);
   });
+
+  // NOT-1185 stored-cap recheck path: the stubbed live probe is the real
+  // Codex mapper over a single-window read, so these prove the resolve
+  // gate clears (or keeps) the stored row on that exact verdict.
+  function codexSingleWindowProbe(windows: Array<Record<string, unknown>>) {
+    return () =>
+      mapCodexReadToProbe(
+        {
+          windows: windows.map((w) => ({
+            windowKey: "w",
+            providerBucket: "secondary",
+            providerLabel: "secondary",
+            source: "supported_protocol",
+            observedAt: new Date().toISOString(),
+            ...w,
+          })) as never,
+          unavailable: [],
+        },
+        "o***@example.com",
+        Date.now()
+      );
+  }
+
+  // The one new scenario for NOT-1185: the stored-cap recheck driven by
+  // the real Codex mapper over single-window reads. Probe state is reset
+  // between steps so the resolve throttle cannot reuse a prior verdict.
+  test("NOT-1185: stored codex cap follows fresh single-window recheck evidence", async () => {
+    // Fresh weekly-only at full remaining clears the stored row.
+    recordCap("codex_local");
+    setLiveProbeForTests(
+      codexSingleWindowProbe([{ usedPercent: 0, durationMinutes: 10080, criticalRole: "weekly" }])
+    );
+    let resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "available");
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+
+    // Fresh five-hour-only with headroom likewise clears.
+    resetLiveProbeStateForTests();
+    recordCap("codex_local");
+    setLiveProbeForTests(
+      codexSingleWindowProbe([{ usedPercent: 10, durationMinutes: 300, criticalRole: "five_hour" }])
+    );
+    resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, true);
+    assert.equal(resolved.probed, true);
+    assert.equal(resolved.probe?.status, "available");
+    assert.equal(readRuntimeCapRow("codex_local"), null);
+
+    // Fresh exhausted weekly keeps the cap, moved to the fresh reset.
+    resetLiveProbeStateForTests();
+    const resetAt = new Date(Date.now() + 6 * 24 * 3600_000).toISOString();
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000 });
+    setLiveProbeForTests(
+      codexSingleWindowProbe([{ usedPercent: 100, durationMinutes: 10080, criticalRole: "weekly", resetAt }])
+    );
+    resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.probe?.status, "capped");
+    assert.equal(resolved.until, resetAt);
+    assert.match(resolved.reason!, /codex weekly window exhausted/);
+    assert.equal(readRuntimeCapRow("codex_local")?.unavailableUntil, resetAt);
+
+    // Stale-only healthy evidence is unknown and cannot clear the row.
+    resetLiveProbeStateForTests();
+    recordCap("codex_local", { untilDeltaMs: 30 * 60_000, reason: "codex_local usage capped — stay" });
+    setLiveProbeForTests(
+      codexSingleWindowProbe([
+        {
+          usedPercent: 0,
+          durationMinutes: 10080,
+          criticalRole: "weekly",
+          observedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+        },
+      ])
+    );
+    resolved = await resolveRuntimeAvailability("codex_local");
+    assert.equal(resolved.available, false);
+    assert.equal(resolved.probe?.status, "unknown");
+    assert.equal(resolved.reason, "codex_local usage capped — stay");
+    assert.ok(readRuntimeCapRow("codex_local"), "stale evidence must not clear the row");
+  });
 });
 
 describe("live-probe mappers", { concurrency: false }, () => {
@@ -859,6 +942,34 @@ describe("live-probe mappers", { concurrency: false }, () => {
     assert.equal(out.resetAt, RESET);
     assert.equal(out.providerMessage, `codex 5-hour window exhausted — resets ${RESET}`);
     assert.ok(!out.providerMessage!.includes(opaqueBucket));
+
+    // NOT-1185: an exhausted weekly alongside a healthy 5H still caps.
+    const weeklyOut = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 10,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 100,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(weeklyOut.status, "capped");
+    assert.match(weeklyOut.providerMessage!, /^codex weekly window exhausted/);
   });
 
   test("codex: headroom on every critical window is available", () => {
@@ -892,38 +1003,175 @@ describe("live-probe mappers", { concurrency: false }, () => {
     assert.equal(out.status, "available");
   });
 
-  test("codex: no windows is unknown, never available", () => {
+  // NOT-1185: readings without usable evidence stay unknown — empty,
+  // invalid-only, and stale-only (healthy or exhausted) alike.
+  test("codex: no usable evidence is unknown, never available (empty, invalid-only, stale-only)", () => {
     const out = mapCodexReadToProbe(
       { windows: [], unavailable: [{ windowKey: "s", providerBucket: "a", providerLabel: "a", reason: "missing" }] },
       null,
       NOW
     );
     assert.equal(out.status, "unknown");
-  });
 
-  test("codex round 3: 5H-only reading is unknown (weekly not verified)", () => {
-    const out = mapCodexReadToProbe(
+    const invalidOnly = mapCodexReadToProbe(
       {
-        windows: [codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" })],
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
         unavailable: [],
       },
       null,
       NOW
     );
-    assert.equal(out.status, "unknown");
-    assert.match(out.providerMessage!, /incomplete/);
+    assert.equal(invalidOnly.status, "unknown");
+
+    for (const usedPercent of [0, 100]) {
+      const staleOnly = mapCodexReadToProbe(
+        {
+          windows: [
+            codexWindow({
+              providerBucket: "secondary",
+              usedPercent,
+              durationMinutes: 10080,
+              resetAt: RESET,
+              criticalRole: "weekly",
+              observedAt: new Date(NOW - 2 * 3600_000).toISOString(),
+            }),
+          ],
+          unavailable: [],
+        },
+        null,
+        NOW
+      );
+      assert.equal(staleOnly.status, "unknown");
+    }
   });
 
-  test("codex round 3: unparsable weekly alongside healthy 5H is unknown", () => {
+  // NOT-1185: a fresh single critical window with headroom is usable
+  // evidence on its own — requiring the full 5H/1W pair kept reporting
+  // unknown (and honoring a stale Dec 21 cap) after a Dec 17 reset when
+  // Codex reported only the fresh weekly window.
+  test("codex NOT-1185: a single fresh critical window with headroom is available (either role)", () => {
     const out = mapCodexReadToProbe(
       {
-        windows: [codexWindow({ providerBucket: "primary", usedPercent: 40, resetAt: RESET, criticalRole: "five_hour" })],
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 40,
+            durationMinutes: 300,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(out.status, "available");
+
+    // The incident shape: only the fresh weekly window, at full remaining.
+    const weeklyOnly = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      "o***@example.com",
+      NOW
+    );
+    assert.equal(weeklyOnly.status, "available");
+    assert.equal(weeklyOnly.accountId, "o***@example.com");
+    assert.equal(weeklyOnly.resetAt, null);
+    assert.equal(weeklyOnly.providerMessage, null);
+  });
+
+  test("codex NOT-1185: a fresh usable window decides despite an unusable sibling", () => {
+    const out = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 40,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
         unavailable: [{ windowKey: "w2", providerBucket: "secondary", providerLabel: "s", reason: "unparsable" }],
       },
       null,
       NOW
     );
-    assert.equal(out.status, "unknown");
+    assert.equal(out.status, "available");
+
+    // A stale exhausted sibling is not usable evidence and cannot cap.
+    const staleSibling = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            usedPercent: 100,
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW - 2 * 3600_000).toISOString(),
+          }),
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(staleSibling.status, "available");
+
+    // An invalid sibling likewise cannot override fresh headroom.
+    const invalidSibling = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "primary",
+            resetAt: RESET,
+            criticalRole: "five_hour",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 0,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(invalidSibling.status, "available");
   });
 
   test("codex round 3: non-critical-only buckets are unknown even with headroom", () => {
@@ -964,6 +1212,28 @@ describe("live-probe mappers", { concurrency: false }, () => {
     );
     assert.equal(out.status, "capped");
     assert.equal(out.resetAt, RESET);
+
+    // NOT-1185: the weekly role alone likewise caps with its reset.
+    const weeklyOnly = mapCodexReadToProbe(
+      {
+        windows: [
+          codexWindow({
+            providerBucket: "secondary",
+            usedPercent: 100,
+            durationMinutes: 10080,
+            resetAt: RESET,
+            criticalRole: "weekly",
+            observedAt: new Date(NOW).toISOString(),
+          }),
+        ],
+        unavailable: [],
+      },
+      null,
+      NOW
+    );
+    assert.equal(weeklyOnly.status, "capped");
+    assert.equal(weeklyOnly.resetAt, RESET);
+    assert.equal(weeklyOnly.providerMessage, `codex weekly window exhausted — resets ${RESET}`);
   });
 
   test("fresh pair: exhausted 5H caps, complete headroom is available, partial is unknown", () => {
@@ -1058,6 +1328,12 @@ describe("live-probe real probers", { concurrency: false }, () => {
       env: { FAKE_CODEX_MODE: "auth-error", FAKE_CODEX_NOW_MS: String(now) },
     });
     assert.equal(auth.status, "unknown");
+    // NOT-1185: a weekly-only fresh window (the incident shape) is available.
+    const weeklyOnly = await probeCodexLiveCapacity({
+      ...base,
+      env: { FAKE_CODEX_MODE: "weekly-only", FAKE_CODEX_NOW_MS: String(now) },
+    });
+    assert.equal(weeklyOnly.status, "available");
   });
 
   function claudeUsageNdjson(now: number, fiveHourPercent: number, weeklyPercent: number): string {
