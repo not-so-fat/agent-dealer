@@ -61,6 +61,13 @@ foreign listener (typically the live production Deck on an operator host),
 logs a warning, and the runners skip the end-of-run isolation assertion — they
 never tell workers to stop Agent Deck.
 
+**Worker sandbox (NOT-1168).** `spawnCli` with `sessionId` sets
+`AGENT_DEALER_WORKER_SANDBOX=1`, prepends `packages/server/worker-bin` to
+`PATH`, and sets `BASH_ENV` to `worker-bin/bash-env-guard.sh` so bash builtins
+(`kill`, `pkill`, `fuser`) route through guarded shims before signaling
+production Deck listeners on 1110/1111. Detection also treats
+`TMPDIR`/`TMP` containing `/agent-dealer-session-` as a worker sandbox.
+
 **R2 — HOME isolation.** The suite owns `HOME`, `XDG_*`, `AGENT_DEALER_HOME`,
 `AGENT_DECK_HOME`, `CODEX_HOME`, `CURSOR_INDIVIDUAL_HOME`, and
 `CLAUDE_MCP_CONFIG` (see `scripts/test/test-home.mjs` and

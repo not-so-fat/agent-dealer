@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { refuseAgentDeckStopArgv } from "../production-deck-guard.mjs";
+import { refuseAgentDeckStopArgv } from "../dist/worker/production-deck-guard.js";
 
 const refusal = refuseAgentDeckStopArgv(process.argv.slice(2));
 if (refusal) {
@@ -10,7 +11,7 @@ if (refusal) {
   process.exit(1);
 }
 
-const guardDir = path.dirname(new URL(import.meta.url).pathname);
+const guardDir = path.dirname(fileURLToPath(import.meta.url));
 const pathParts = (process.env.PATH ?? "").split(path.delimiter).filter((p) => p && p !== guardDir);
 const env = { ...process.env, PATH: pathParts.join(path.delimiter) || "/usr/bin:/bin" };
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import type { Run } from "@agent-dealer/shared";
 import { getTemporalLogsDir } from "../paths.js";
 import { ensureSessionScratchDir, sessionScratchEnvVars } from "../session-scratch.js";
-import { workerSandboxEnvVars } from "../../../../scripts/worker/production-deck-guard.mjs";
+import { workerSandboxEnvVars } from "../worker/production-deck-guard.js";
 import {
   acquireSpawnSlot,
   killRunProcess,
@@ -197,9 +197,10 @@ export async function spawnCli(
   if (opts.sessionId !== undefined) {
     try {
       const scratchDir = ensureSessionScratchDir(opts.sessionId);
+      const pathForGuard = opts.exactEnv ? opts.env?.PATH : process.env.PATH;
       scratchEnv = {
         ...sessionScratchEnvVars(scratchDir),
-        ...workerSandboxEnvVars(process.env.PATH),
+        ...workerSandboxEnvVars(pathForGuard),
       };
     } catch (err) {
       throw new Error(`session scratch for ${opts.sessionId} failed: ${(err as Error).message}`, {

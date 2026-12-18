@@ -34,6 +34,17 @@ import {
   optInProductionDeckEndpointsForThisProcess,
   registerTestOwnedDeckUrl,
 } from "./deck-isolation.js";
+import {
+  DEALER_WORKER_SANDBOX_ENV,
+  REFUSE_AGENT_DECK_STOP_MESSAGE,
+  REFUSE_KILL_DECK_LISTENER_MESSAGE,
+  isDealerWorkerSandbox,
+  pidHoldsProductionDeckPorts,
+  refuseAgentDeckStopArgv,
+  refuseKillProductionDeckPid,
+  workerGuardBinDir,
+  workerSandboxEnvVars,
+} from "../worker/production-deck-guard.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -60,13 +71,38 @@ test("NOT-1168: production port sentinel never instructs stopping Agent Deck", (
   assert.doesNotMatch(sentinel, /agent-deck stop/i);
 });
 
-test("NOT-1168: EADDRINUSE with live Deck blocks port-isolation proof instead of failing", async (t) => {
+test("NOT-1168: EADDRINUSE with foreign listener blocks port-isolation proof instead of failing", async (t) => {
   if (!(await canListen())) {
     t.skip("loopback listen() is forbidden in this sandbox (EPERM) — CI runs this");
     return;
   }
   if (attachToActiveProductionSentinel()) {
     t.skip("suite runner already owns a sentinel — blocked-deck case needs a foreign listener");
+    return;
+  }
+  const foreignServers: net.Server[] = [];
+  const tryListen = (host: string, port: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      const server = net.createServer();
+      server.once("error", () => resolve(false));
+      server.listen({ port, host, ipv6Only: host === "::1" }, () => {
+        foreignServers.push(server);
+        resolve(true);
+      });
+    });
+  const closeForeign = async (): Promise<void> => {
+    await Promise.all(foreignServers.splice(0).map((s) => new Promise<void>((r) => s.close(() => r()))));
+  };
+  t.after(closeForeign);
+  const bound: boolean[] = [];
+  for (const port of [1111, 1110]) {
+    for (const host of ["127.0.0.1", "::1"]) {
+      bound.push(await tryListen(host, port));
+    }
+  }
+  if (!bound.every(Boolean)) {
+    await closeForeign();
+    t.skip("could not bind all four deck ports (live Deck may hold them) — blocked path covered by skip semantics elsewhere");
     return;
   }
   const prior = process.env[PRODUCTION_SENTINEL_BLOCKED_ENV];
@@ -83,14 +119,15 @@ test("NOT-1168: EADDRINUSE with live Deck blocks port-isolation proof instead of
 });
 
 test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listeners", async (t) => {
-  const workerEnv = {
+  const workerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
     AGENT_DEALER_TEST_ISOLATION: "1",
-    [DEALER_WORKER_SANDBOX_ENV]: "1",
-    PATH: `${workerGuardBinDir()}${path.delimiter}${process.env.PATH ?? ""}`,
+    ...workerSandboxEnvVars(process.env.PATH),
   };
   assert.equal(isDealerWorkerSandbox(workerEnv), true);
   assert.equal(refuseAgentDeckStopArgv(["status"], workerEnv), null);
   assert.equal(refuseAgentDeckStopArgv(["stop"], workerEnv), REFUSE_AGENT_DECK_STOP_MESSAGE);
+  assert.equal(refuseAgentDeckStopArgv(["--json", "stop"], workerEnv), REFUSE_AGENT_DECK_STOP_MESSAGE);
 
   const stop = spawnSync(path.join(workerGuardBinDir(), "agent-deck"), ["stop"], {
     env: workerEnv,
@@ -102,7 +139,7 @@ test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listener
   let deckPid: number | null = null;
   const ss = spawnSync("ss", ["-ltnp"], { encoding: "utf8" });
   if (ss.status === 0 && typeof ss.stdout === "string") {
-    const line = ss.stdout.split("\n").find((l) => l.includes(":1110"));
+    const line = ss.stdout.split("\n").find((l) => /:1110\b/.test(l));
     const m = line?.match(/pid=(\d+)/);
     if (m) deckPid = Number(m[1]);
   }
@@ -117,6 +154,10 @@ test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listener
   });
   assert.notEqual(kill.status, 0, "wrapped kill of Deck listener must fail");
   assert.match(kill.stderr ?? "", /Refusing to signal/);
+
+  const bashKill = spawnSync("bash", ["-c", `kill ${deckPid}`], { env: workerEnv, encoding: "utf8" });
+  assert.notEqual(bashKill.status, 0, "bash builtin kill must route through the guard");
+  assert.match(`${bashKill.stderr ?? ""}${bashKill.stdout ?? ""}`, /Refusing to signal/);
 });
 
 test("R1: every automated entry point routes through the same guard", () => {
@@ -394,18 +435,6 @@ const {
   stopProductionPortSentinel,
 } = await import("../../../../scripts/test/production-port-sentinel.mjs");
 
-const guardModule = path.join(repoRoot, "scripts/worker/production-deck-guard.mjs");
-const {
-  DEALER_WORKER_SANDBOX_ENV,
-  REFUSE_AGENT_DECK_STOP_MESSAGE,
-  REFUSE_KILL_DECK_LISTENER_MESSAGE,
-  isDealerWorkerSandbox,
-  pidHoldsProductionDeckPorts,
-  refuseAgentDeckStopArgv,
-  refuseKillProductionDeckPid,
-  workerGuardBinDir,
-} = await import(guardModule);
-
 interface ProductionListeners {
   /** Connections recorded on the synthetic production listeners so far. */
   connections: () => number;
@@ -473,10 +502,11 @@ test("R1: a nested runner attaches only to the log its verified sentinel owner h
   // file runs under it, else one started here (this process is then the
   // spawned children's ancestor).
   if (!attachToActiveProductionSentinel()) {
-    try {
-      await startProductionPortSentinel();
-    } catch {
-      t.skip("another program holds a shipped Deck port — no sentinel owner to test against");
+    await startProductionPortSentinel();
+    if (isProductionPortIsolationBlocked()) {
+      t.skip(
+        "port-isolation blocked (live Deck or foreign holder on 1110/1111) — nested sentinel attach needs a verified owner",
+      );
       return;
     }
     t.after(() => stopProductionPortSentinel());
