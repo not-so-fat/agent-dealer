@@ -47,6 +47,7 @@ import {
 } from "../repository/human-actions.js";
 import { MERGE_FAILURE_EVIDENCE_KEY, MERGE_FAILURE_RESPONSE_OPTIONS } from "./human-resolution.js";
 import { isMergeConflictFailure, postApprovalSyncBudget, runMergeConflictSync } from "./merge-conflict-sync.js";
+import { mergeFailureQuestionFor, mergeFailureResponseOptionsFor } from "./stale-base-merge-hold.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { startBaseAdvancedScan } from "./base-advanced-scan.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
@@ -1717,6 +1718,111 @@ export function routeVisualRefreshToReview(
   })();
 }
 
+/**
+ * NOT-1167: operator-initiated post-approval base sync from a stale-base merge-failure
+ * hold (`sync_base`, or `repair` when the only problem is ancestry). Runs coordinator
+ * merge-conflict sync under the same post-approval budget as automatic stale-base handling.
+ */
+export async function runHumanStaleBaseSync(issueId: string): Promise<AutoMergeFinalizeResult> {
+  const issue = getIssue(issueId);
+  if (!issue) throw new Error(`runHumanStaleBaseSync: issue not found ${issueId}`);
+  const instance = getActiveWorkflowInstance(issueId);
+  if (!instance) {
+    return {
+      applied: true,
+      issueStatus: issue.status,
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  }
+  if (issue.prNumber == null || !issue.branch) {
+    return escalateMergeFailure(issue, instance.id, "Cannot sync base: the issue has no PR branch to sync.");
+  }
+  const approval = readMergeApproval(issueId, instance.id);
+  if (!approval) {
+    return escalateMergeFailure(
+      issue,
+      instance.id,
+      "Cannot sync base: no merge approval is recorded for this workflow."
+    );
+  }
+  const budget = postApprovalSyncBudget(issueId, instance.id);
+  if (budget.used >= budget.limit) {
+    return escalateMergeFailure(
+      issue,
+      instance.id,
+      `Auto-merge held: Dealer already used ${budget.used} of ${budget.limit} ` +
+        `post-approval base sync(s) for this PR, so it will not sync again. The PR stays unmerged and no push was made.`
+    );
+  }
+  getDb().transaction(() => {
+    const current = getIssue(issueId)!;
+    if (current.status === "needs_human") {
+      transitionIssue(issueId, "final_review", {
+        currentOwner: "system",
+        currentIntent: AUTO_MERGE_INTENT,
+      });
+    }
+  })();
+  const issueNow = getIssue(issueId)!;
+  const branch = issueNow.branch!;
+  const sync = await runMergeConflictSync({
+    issueId: issueNow.id,
+    instanceId: instance.id,
+    repo: issueNow.repo,
+    branch,
+    baseBranch: issueNow.baseBranch,
+    prNumber: issueNow.prNumber!,
+    mergeReason: "stale-base hold — operator requested base sync",
+    mergePr: checkedSyncRetry(issueNow, instance.id),
+    approvedHeadSha: approval.headSha,
+  });
+  if (sync.outcome === "merged") {
+    return finalizeAutoMerge(issueId);
+  }
+  if (sync.outcome === "head_moved") {
+    if (!sync.headSha) {
+      return escalateMergeFailure(
+        issueNow,
+        instance.id,
+        "Auto-merge held: base sync ran but the new PR head could not be read for re-review."
+      );
+    }
+    if (mergeableOperatorRound(issueNow.id, instance.id)) {
+      return operatorHeadMovedHold(issueNow, instance.id, approval.headSha, sync.headSha);
+    }
+    return routeHeadMovedToReview(issueNow.id, instance.id, approval.headSha, sync.headSha);
+  }
+  if (sync.outcome === "repair_queued") {
+    return {
+      applied: true,
+      issueStatus: "repairing",
+      nextWorkItemId: sync.workItemId,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
+  }
+  if (sync.outcome === "escalate") {
+    return escalateMergeFailure(issueNow, instance.id, sync.reason, sync.evidence);
+  }
+  if (sync.outcome === "skipped") {
+    return escalateMergeFailure(
+      issueNow,
+      instance.id,
+      `Auto-merge held: base sync could not run: ${sync.reason}. The PR stays unmerged and no push was made.`
+    );
+  }
+  const syncDetail = `unexpected sync outcome ${(sync as { outcome: string }).outcome} for operator base sync`;
+  return escalateMergeFailure(
+    issueNow,
+    instance.id,
+    `Auto-merge held: base sync did not complete (${syncDetail}). The PR stays unmerged and no push was made.`
+  );
+}
+
 function escalateMergeFailure(
   issue: Issue,
   workflowInstanceId: string,
@@ -1785,14 +1891,15 @@ function escalateMergeFailure(
     // pick retry vs repair. Evidence marks this as a merge failure for per-action choice
     // narrowing in resolveHumanActionAndAdvance (pre-NOT-194 open actions have no such
     // evidence and still resolve through resume).
+    const responseOptions = mergeFailureResponseOptionsFor(issue.id, workflowInstanceId, reason, evidence);
     const action = createHumanAction({
       issueId: issue.id,
       workflowInstanceId,
       actionType: "policy_escalation",
       reason,
-      question: `${reason} Retry the merge, queue another repair round, or close the issue?`,
+      question: mergeFailureQuestionFor(reason, responseOptions),
       evidence,
-      responseOptions: [...MERGE_FAILURE_RESPONSE_OPTIONS],
+      responseOptions,
     });
     appendWorkflowEvent({
       issueId: issue.id,
