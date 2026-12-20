@@ -269,6 +269,22 @@ async function defaultAgentHealth(
  * before spawn so a later reviewer round parks without burning infra when only the
  * reviewer is unhealthy.
  */
+/**
+ * Health/eligibility for one explicit profile — the same checker the worker loop
+ * gates spawn on. NOT-1257's usage-cap fallback selection runs each candidate
+ * through this before rerouting, so a cap reroute can never land on a profile
+ * the worker loop would immediately defer as agent_unhealthy.
+ */
+export async function checkAgentHealthyForRole(
+  agent: AgentProfile,
+  role: AgentRole,
+  ctx: Pick<EligibilityContext, "deckOnline">
+): Promise<EligibilityResult> {
+  const check =
+    healthChecker ?? ((a: AgentProfile, r: AgentRole) => defaultAgentHealth(a, r, ctx.deckOnline));
+  return check(agent, role);
+}
+
 export async function checkRoleAgentHealthy(
   issue: Issue,
   role: AgentRole,
@@ -278,9 +294,7 @@ export async function checkRoleAgentHealthy(
   if (!agentId) return { ok: false, reason: `missing ${role} agent` };
   const agent = getAgent(agentId);
   if (!agent) return { ok: false, reason: `${role} agent not found` };
-  const check =
-    healthChecker ?? ((a: AgentProfile, r: AgentRole) => defaultAgentHealth(a, r, ctx.deckOnline));
-  const result = await check(agent, role);
+  const result = await checkAgentHealthyForRole(agent, role, ctx);
   // NOT-308: a Muse verdict the gate cannot clear by itself (`missing`, or an exhausted
   // `error`) must reach the operator as a human action on this issue — deduped per
   // version and verdict kind, so repeated polls never pile up. Best-effort: escalation never fails health.

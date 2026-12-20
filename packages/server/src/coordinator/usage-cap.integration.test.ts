@@ -36,9 +36,11 @@ const { recordUsageCapFromLog } = await import("../runners/usage-cap.js");
 const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
   "../capacity/live-probe.js"
 );
+const { setAdmissionHealthCheckerForTests } = await import("./admission.js");
 
 before(() => migrate());
 beforeEach(() => {
+  setAdmissionHealthCheckerForTests(null);
   getDb().exec(`
     DELETE FROM review_publications;
     DELETE FROM work_items;
@@ -63,6 +65,7 @@ beforeEach(() => {
   }));
 });
 after(() => {
+  setAdmissionHealthCheckerForTests(null);
   resetEffectHandlers();
   setLiveProbeForTests(null);
   resetLiveProbeStateForTests();
@@ -89,6 +92,7 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
       return null;
     }
   };
+  const capRetryReason = "usage cap after local commits — continue preserved branch dealer-cap-reroute";
   // Simulated five-hour rejection: a Claude session exits capped; any other
   // runtime completes cleanly so the continuation's routing is observable.
   registerEffectHandler("developer", async ({ workItem }) => {
@@ -98,7 +102,11 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
         unavailableUntil: capUntil,
         reason: capReason,
         evidence: { test: true }});
-      return { kind: "usage_capped", until: capUntil, reason: capReason } satisfies DeveloperOutcome;
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: capReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
     }
     return {
       kind: "clean_handoff",
@@ -109,9 +117,17 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
       prUrl: "https://example.test/pr/7"};
   });
 
-  // Phase A — a healthy fallback profile exists: reroute once, same round.
+  // Phase A — the first fallback candidate in listAgents order is unhealthy
+  // (invalid auth): it must be skipped for the next healthy profile, never
+  // rerouted onto (the worker loop would defer it agent_unhealthy behind an
+  // idle developing status). The healthy fallback reroutes once, same round.
   const devCapped = createAgent({ name: "aaa-dev-capped", runtime: "claude_code", deckId });
-  const devFallback = createAgent({ name: "bbb-dev-fallback", runtime: "codex_local", deckId });
+  const devUnhealthy = createAgent({ name: "aab-dev-unhealthy", runtime: "codex_local", deckId });
+  const devFallback = createAgent({ name: "bbb-dev-fallback", runtime: "cursor_local", deckId });
+  setAdmissionHealthCheckerForTests(async (agent) =>
+    agent.id === devUnhealthy.id
+      ? { ok: false, reason: `developer unhealthy: ${agent.name} — invalid auth (test)` }
+      : { ok: true });
   const rev = createAgent({ name: "ccc-rev", runtime: "claude_code", deckId });
   const repoA = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-"));
   const issueA = createIssue({
@@ -130,13 +146,15 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
 
   const issueAfterA = getIssue(issueA)!;
   assert.equal(issueAfterA.infraAttempts, 0, "the cap exit spends no infra attempt");
-  assert.equal(issueAfterA.developerAgentId, devFallback.id, "same role rerouted to the next healthy profile");
+  assert.equal(issueAfterA.developerAgentId, devFallback.id, "unhealthy first candidate skipped; same role rerouted to the next healthy profile");
   assert.equal(issueAfterA.reviewerAgentId, rev.id, "opposite assignment preserved");
   assert.notEqual(issueAfterA.status, "needs_human");
   const itemsA = listWorkItemsForIssue(issueA);
   const continuation = itemsA.find((i) => i.kind === "developer" && i.id !== itemsA[0]!.id)!;
   assert.equal(continuation.round, 1, "continuation preserves the round");
-  assert.equal(snapshotRuntime(continuation.payloadJson), "codex_local");
+  assert.equal(snapshotRuntime(continuation.payloadJson), "cursor_local");
+  const continuationPayload = JSON.parse(continuation.payloadJson!) as { retryReason?: string };
+  assert.equal(continuationPayload.retryReason, capRetryReason, "the NOT-117 retry framing rides the reroute");
   const eventsA = listWorkflowEventsForIssue(issueA);
   const deferredA = eventsA.find((e) => e.type === "worker.deferred")!;
   assert.ok(deferredA, "cap evidence is on the timeline");
@@ -189,6 +207,17 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   assert.equal(open[0]!.actionType, "policy_escalation");
   assert.match(open[0]!.reason, /usage-capped until/);
   assert.ok(listWorkflowEventsForIssue(issueB).some((e) => e.type === "worker.deferred"));
+  const parkPreview = open[0]!.continuationPreviewJson
+    ? (JSON.parse(open[0]!.continuationPreviewJson) as {
+        resumeRole?: string;
+        developerPayload?: { retryReason?: string } } )
+    : null;
+  assert.equal(parkPreview?.resumeRole, "developer", "the park names the developer continuation");
+  assert.equal(
+    parkPreview?.developerPayload?.retryReason,
+    capRetryReason,
+    "committed-work retry context is persisted on the human action",
+  );
 
   const resumed = resolveHumanActionAndAdvance(open[0]!.id, "op", "resume");
   assert.equal(resumed.ok, true);
@@ -197,9 +226,17 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   const resumedItem = listWorkItemsForIssue(issueB).find((i) => i.status === "pending")!;
   assert.equal(resumedItem.kind, "developer");
   assert.equal(resumedItem.round, 1, "resume preserves the round");
+  const resumedPayload = JSON.parse(resumedItem.payloadJson!) as { retryReason?: string };
+  assert.equal(
+    resumedPayload.retryReason,
+    capRetryReason,
+    "resume restores the retry framing so the next worker continues the preserved branch",
+  );
 
   // Phase C — a reviewer exit parks the same way, pinned head preserved.
-  // Clear the Codex cap so the developer round runs; Claude stays capped.
+  // Clear the Cursor/Codex caps so the developer round runs; Claude stays
+  // capped, and the unhealthy Codex profile must not receive the reroute.
+  clearRuntimeAvailability("cursor_local");
   clearRuntimeAvailability("codex_local");
   clearRuntimeAvailability("claude_code");
   registerEffectHandler("developer", async ({ workItem }) => {
@@ -231,10 +268,15 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
     return { kind: "usage_capped", until: capUntil, reason: capReason } satisfies ReviewerOutcome;
   });
   assert.equal(startWorkflow(issueC).ok, true);
-  for (let i = 0; i < 50 && getIssue(issueC)!.status !== "needs_human"; i++) {
+  const parkDeadline = Date.now() + 10_000;
+  while (getIssue(issueC)!.status !== "needs_human") {
+    assert.ok(
+      Date.now() < parkDeadline,
+      `timed out waiting for the reviewer cap park; last status=${getIssue(issueC)!.status}`,
+    );
     await runCoordinatorTick();
     await drainCoordinator();
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 10));
   }
 
   const issueAfterC = getIssue(issueC)!;

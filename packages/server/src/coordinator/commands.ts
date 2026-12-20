@@ -69,6 +69,8 @@ import { normalizeReviewerResult } from "./reviewer-result.js";
 import { getAgent, listAgents, reviewerAssignmentError } from "../repository/agents.js";
 import { activeRuntimeCap } from "../repository/runtime-availability.js";
 import { githubIssuesSync, invalidateMuseHealthCache, runtimeIssuesUncached } from "../adapters/agent-health.js";
+import { checkAgentDeckHealth } from "../adapters/agent-deck.js";
+import { checkAgentHealthyForRole } from "./admission.js";
 import { recordMuseCapabilityOverride, type MuseCapabilityEvidence } from "../adapters/muse-capability.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { listSourceAttachments } from "../repository/source-attachments.js";
@@ -1156,27 +1158,68 @@ function applyDeferralCompletion(
   })();
 }
 
+/** NOT-1257: the provider that just capped — session runtime, else the queued snapshot's, else the assigned profile's. */
+function usageCapProvider(before: WorkItem, issue: Issue): string {
+  const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
+  if (session?.runtime) return session.runtime;
+  const snap = parseWorkItemPayload(before.payloadJson).profileSnapshot;
+  if (typeof snap === "string" && snap) {
+    try {
+      const runtime = (JSON.parse(snap) as { runtime?: unknown }).runtime;
+      if (typeof runtime === "string" && runtime) return runtime;
+    } catch {
+      // fall through to the assigned profile's runtime
+    }
+  }
+  const role = before.kind === "developer" ? "developer" : "reviewer";
+  const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
+  return (assignedId ? getAgent(assignedId)?.runtime : null) ?? "unknown";
+}
+
 /**
- * NOT-1257: the next healthy, eligible, uncapped profile for `role` in Dealer
- * fallback order (`listAgents` order), or null. The current and opposite
- * assignments are never candidates; a profile needs a Deck (workers are
- * fail-closed without one), must be able to serve the role, and its runtime
- * must neither be the just-capped provider nor carry an active stored cap.
+ * NOT-1257: every eligible, uncapped fallback candidate for `role` in Dealer
+ * fallback order (`listAgents` order). The current and opposite assignments
+ * are never candidates; a profile needs a Deck (workers are fail-closed
+ * without one), must be able to serve the role, and its runtime must neither
+ * be the just-capped provider nor carry an active stored cap.
  */
-function selectUsageCapFallback(
+function listUsageCapFallbackCandidates(
   issue: Issue,
   role: "developer" | "reviewer",
   cappedRuntime: string | null
-): AgentProfile | null {
+): AgentProfile[] {
   const currentId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
   const oppositeId = role === "developer" ? issue.reviewerAgentId : issue.developerAgentId;
-  for (const agent of listAgents()) {
-    if (agent.id === currentId || agent.id === oppositeId) continue;
-    if (!agent.deckId) continue;
-    if (role === "reviewer" && reviewerIneligibilityReason(agent)) continue;
-    if (cappedRuntime && agent.runtime === cappedRuntime) continue;
-    if (activeRuntimeCap(agent.runtime)) continue;
-    return agent;
+  return listAgents().filter((agent) => {
+    if (agent.id === currentId || agent.id === oppositeId) return false;
+    if (!agent.deckId) return false;
+    if (role === "reviewer" && reviewerIneligibilityReason(agent)) return false;
+    if (cappedRuntime && agent.runtime === cappedRuntime) return false;
+    if (activeRuntimeCap(agent.runtime)) return false;
+    return true;
+  });
+}
+
+/**
+ * NOT-1257: the first candidate that also passes the existing role health
+ * check (`checkAgentHealthyForRole` — the path the worker loop gates spawn
+ * on), or null. Rerouting onto a profile with invalid auth, an unavailable
+ * Deck, or an unusable workspace would just defer the new item
+ * agent_unhealthy behind an idle active status — exactly what this route
+ * exists to remove — so unhealthy candidates are skipped, and none healthy
+ * means the caller parks visibly instead.
+ */
+async function selectHealthyUsageCapFallback(
+  issue: Issue,
+  role: "developer" | "reviewer",
+  cappedRuntime: string | null
+): Promise<AgentProfile | null> {
+  const candidates = listUsageCapFallbackCandidates(issue, role, cappedRuntime);
+  if (candidates.length === 0) return null;
+  const deckOnline = await checkAgentDeckHealth();
+  for (const candidate of candidates) {
+    const health = await checkAgentHealthyForRole(candidate, role, { deckOnline });
+    if (health.ok) return candidate;
   }
   return null;
 }
@@ -1190,11 +1233,34 @@ function selectUsageCapFallback(
  * `needs_human` with a resumable action naming the absolute reset time.
  * Pre-spawn deferral (worker loop) and every other deferral keep deferring.
  */
-function applyUsageCapCompletion(
+async function applyUsageCapCompletion(
   workItemId: string,
   leaseToken: string,
   cap: UsageCappedOutcome
-): ApplyResult {
+): Promise<ApplyResult> {
+  // Health probes (CLI/deck) must never hold the SQLite write lock, so the
+  // fallback is selected — through the same role health check the worker loop
+  // gates spawn on — before the routing transaction. The transaction then
+  // re-validates the pick against the live candidate list and parks instead
+  // if it stopped being eligible in between.
+  let fallbackId: string | null = null;
+  const beforeForSelection = getWorkItem(workItemId);
+  const issueForSelection = beforeForSelection ? getIssue(beforeForSelection.issueId) : null;
+  if (
+    beforeForSelection &&
+    issueForSelection &&
+    beforeForSelection.status !== "done" &&
+    beforeForSelection.status !== "dead" &&
+    beforeForSelection.status !== "cancelled"
+  ) {
+    const selectionRole = beforeForSelection.kind === "developer" ? "developer" : "reviewer";
+    const selected = await selectHealthyUsageCapFallback(
+      issueForSelection,
+      selectionRole,
+      usageCapProvider(beforeForSelection, issueForSelection)
+    );
+    fallbackId = selected?.id ?? null;
+  }
   return getDb().transaction((): ApplyResult => {
     const before = getWorkItem(workItemId);
     if (!before) return { applied: false, reason: "not_found" };
@@ -1211,20 +1277,11 @@ function applyUsageCapCompletion(
     const roleLabel = role === "developer" ? "Developer" : "Reviewer";
     const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
     const payload = parseWorkItemPayload(before.payloadJson);
-    const snapshotRuntime = ((): string | null => {
-      const snap = payload.profileSnapshot;
-      if (typeof snap !== "string" || !snap) return null;
-      try {
-        const runtime = (JSON.parse(snap) as { runtime?: unknown }).runtime;
-        return typeof runtime === "string" && runtime ? runtime : null;
-      } catch {
-        return null;
-      }
-    })();
     const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
-    const assigned = assignedId ? getAgent(assignedId) : null;
-    const provider: string = session?.runtime ?? snapshotRuntime ?? assigned?.runtime ?? "unknown";
-    const fallback = selectUsageCapFallback(issue, role, provider);
+    const provider: string = usageCapProvider(before, issue);
+    const fallback = fallbackId
+      ? (listUsageCapFallbackCandidates(issue, role, provider).find((a) => a.id === fallbackId) ?? null)
+      : null;
 
     const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: cap });
     if (!item) return { applied: false, reason: "lease_lost" };
@@ -1301,6 +1358,22 @@ function applyUsageCapCompletion(
           : issue.headSha
         : null;
     const resumeAsReviewer = role === "reviewer" && pinnedHead != null;
+    // NOT-1257: a parked developer resume must restore the capped item's
+    // payload (minus the stale snapshot) — above all the NOT-117
+    // `resume.retryReason`, which tells the next worker to continue the
+    // preserved branch's local commits instead of reimplementing the round.
+    // The generic policy_escalation resume otherwise queues only a fresh
+    // profile snapshot and silently drops that context.
+    const { usageCapDeferredAt: _parkDeferredAt, profileSnapshot: _parkSnapshot, ...parkedPayload } = payload;
+    void _parkDeferredAt;
+    void _parkSnapshot;
+    const developerPayload =
+      role === "developer"
+        ? {
+            ...parkedPayload,
+            ...(cap.resume?.retryReason ? { retryReason: cap.resume.retryReason } : {}),
+          }
+        : undefined;
     const action = createHumanAction({
       issueId: issue.id,
       workflowInstanceId: instance.id,
@@ -1308,7 +1381,11 @@ function applyUsageCapCompletion(
       reason,
       question: questionFor("policy_escalation", reason, resumeAsReviewer),
       evidence: { usageCap: { ...cap, role, provider, resetAt: cap.until } },
-      continuationPreview: resumeAsReviewer ? { resumeRole: "reviewer", resumeHeadSha: pinnedHead } : undefined,
+      continuationPreview: resumeAsReviewer
+        ? { resumeRole: "reviewer", resumeHeadSha: pinnedHead }
+        : developerPayload
+          ? { resumeRole: "developer", developerPayload }
+          : undefined,
       responseOptions: responseOptionsFor("policy_escalation", resumeAsReviewer),
     });
     ev.emit("human_action.requested", { payload: { actionType: "policy_escalation", actionId: action.id } });
@@ -2929,6 +3006,10 @@ interface ResumeContinuation {
   resumeHeadSha?: string | null;
   /** NOT-184: the escalation left the round un-advanced; resuming spends it like a repair round. */
   advanceRound?: boolean;
+  /** NOT-1257: the capped developer item's payload (minus its stale snapshot)
+   * parked on the action — resume restores it so committed-work retry framing
+   * (`retryReason`, NOT-117) survives the park. */
+  developerPayload?: Record<string, unknown>;
 }
 
 function parseContinuationPreview(json: string | null): ResumeContinuation | null {
@@ -3620,6 +3701,14 @@ export function resolveHumanActionAndAdvance(
           kind: "developer",
           round: issueNow.currentRound,
           payload: {
+            // NOT-1257: restore the payload a usage-cap park preserved on the
+            // action (NOT-117 retryReason & friends) under the fresh snapshot,
+            // so a resumed-after-swap worker continues the preserved branch.
+            ...(continuation?.developerPayload &&
+            typeof continuation.developerPayload === "object" &&
+            !Array.isArray(continuation.developerPayload)
+              ? continuation.developerPayload
+              : {}),
             profileSnapshot: queuedProfileSnapshot(issue, "developer"),
             // NOT-272: a product_scope_decision note rides only this next round's
             // payload — later rounds never see it.
