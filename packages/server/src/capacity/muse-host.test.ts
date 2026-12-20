@@ -742,11 +742,11 @@ test("NOT-728: a session-less serve child inherits the temp dirs with no scratch
     assert.equal(seen.length, 1, "exactly one serve spawn");
     const env = seen[0]!.options.env ?? {};
     assert.equal(env.TMPDIR, "/stale-tmpdir", "capacity/probe hosts inherit, exactly as before");
+    // Inherited verbatim (asserted above) — never replaced with session
+    // scratch. No substring check on the values: a sandbox TMPDIR may
+    // itself legitimately contain "agent-dealer-session".
     assert.equal(env.TMP, process.env.TMP);
     assert.equal(env.TEMP, process.env.TEMP);
-    for (const value of [env.TMPDIR, env.TMP, env.TEMP]) {
-      assert.equal(typeof value !== "string" || !value.includes("agent-dealer-session"), true);
-    }
   } finally {
     await host.shutdown();
     clearInterval(keepalive);

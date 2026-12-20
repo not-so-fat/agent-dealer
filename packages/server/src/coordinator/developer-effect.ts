@@ -122,7 +122,7 @@ import {
   shouldCarryVerificationReceipt,
   type VerificationReceipt,
 } from "./verification-receipt.js";
-import { persistRedFirstProof } from "./red-first.js";
+import { persistRedFirstProof, rebindRedFirstProofToPublishedHead } from "./red-first.js";
 
 export { readRedFirstProof } from "./red-first.js";
 
@@ -1078,6 +1078,36 @@ async function runPublishOnlyHandoff(
         publishable: { branch: branchName },
       };
     }
+
+    // NOT-1250: publication is now verified (remoteHead === PR head) — bind
+    // the proof recorded by the original attempt to the published head. This
+    // path has no transcript to re-extract from, so the rebind carries the
+    // stored state/proof forward unchanged. The payload names the
+    // originating attempt's session (`redFirstProofSessionId`, set when the
+    // publish-only item was enqueued); a reclaim whose dead attempt never
+    // recorded a proof carries its session too, finds no row, and binds
+    // nothing — an earlier round's proof must never be re-labelled onto a
+    // head it never exercised. Items enqueued before that field existed
+    // fall back to the latest unbound row inside the rebind helper.
+    let redFirstSourceSession: string | null | undefined;
+    try {
+      const parsedPayload = workItem.payloadJson
+        ? (JSON.parse(workItem.payloadJson) as { redFirstProofSessionId?: unknown })
+        : {};
+      if (typeof parsedPayload.redFirstProofSessionId === "string") {
+        redFirstSourceSession = parsedPayload.redFirstProofSessionId;
+      } else if (parsedPayload.redFirstProofSessionId === null) {
+        redFirstSourceSession = null;
+      }
+    } catch {
+      redFirstSourceSession = undefined;
+    }
+    rebindRedFirstProofToPublishedHead({
+      issueId: issue.id,
+      workerSessionId: sessionId,
+      headSha: remoteHead,
+      sourceWorkerSessionId: redFirstSourceSession,
+    });
 
     milestone("checks.started", `Developer · waiting on checks (publish retry, round ${round})`, {
       prNumber: prView.number,
@@ -2212,13 +2242,17 @@ export async function runDeveloperEffect(
     // NOT-1250: record the round's red-first proof beside the conclusion
     // artifact. Record-only: missing/malformed never fails, retries or
     // escalates the round (the persist helper itself never throws). Bound to
-    // the worktree head now; re-bound to the published head after PR identity
-    // validates below, in case a dirty-worktree salvage moved HEAD meanwhile.
-    const redFirstAtConclusion = persistRedFirstProof({
+    // headSha null here — nothing is published yet (the no_pr check, base
+    // probe, push and PR-identity validation are all still ahead, and a
+    // dirty-worktree salvage may still move HEAD), so claiming the local
+    // worktree SHA would report an unpublished head as published. It is
+    // re-bound to the verified published head once PR identity validates
+    // below; any earlier exit leaves the null binding intact.
+    persistRedFirstProof({
       issueId: issue.id,
       workerSessionId: sessionId,
       transcript: evidenceTranscript,
-      headSha: await revParseHead(worktreePath).catch(() => null),
+      headSha: null,
     });
 
     // NOT-275: a clean exit (exitCode 0, not timed out, no usage cap) that leaves
@@ -2409,17 +2443,15 @@ export async function runDeveloperEffect(
     }
 
     // NOT-1250: the published head is now verified (localHead === PR head).
-    // Re-record the proof against it only when HEAD moved since the
-    // conclusion-time record (salvage commit) or that record failed — the
-    // normal clean path keeps exactly one row, already bound to this head.
-    if (localHead !== redFirstAtConclusion?.headSha) {
-      persistRedFirstProof({
-        issueId: issue.id,
-        workerSessionId: sessionId,
-        transcript: evidenceTranscript,
-        headSha: localHead,
-      });
-    }
+    // Replace the conclusion-time null-bound record with one bound to it, so
+    // the latest artifact claims a head only once publication is verified.
+    // Scoped to this session: only the proof this attempt recorded binds.
+    rebindRedFirstProofToPublishedHead({
+      issueId: issue.id,
+      workerSessionId: sessionId,
+      headSha: localHead,
+      sourceWorkerSessionId: sessionId,
+    });
 
     if (prAlreadyExisted && prDescription) {
       await bestEffortUpdatePrBody({

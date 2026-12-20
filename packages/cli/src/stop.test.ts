@@ -7,6 +7,8 @@ import path from "node:path";
 import { runStart } from "./start.js";
 import { runStop } from "./stop.js";
 
+const { skipIfListenBlocked } = await import("../../../scripts/test/can-listen.mjs");
+
 const HEALTH_SERVER = `
 const http = require("node:http");
 const server = http.createServer((req, res) => {
@@ -63,7 +65,8 @@ function tempHome(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "agent-dealer-stop-"));
 }
 
-test("stop with an explicit AGENT_DEALER_HOME and no run state never kills a listener on the fallback port", async () => {
+test("stop with an explicit AGENT_DEALER_HOME and no run state never kills a listener on the fallback port", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const { child, port } = await startFakeServer();
   const home = tempHome();
   try {
@@ -77,7 +80,8 @@ test("stop with an explicit AGENT_DEALER_HOME and no run state never kills a lis
   }
 });
 
-test("stop with an explicit AGENT_DEALER_HOME still terminates the pids recorded in its run.json", async () => {
+test("stop with an explicit AGENT_DEALER_HOME still terminates the pids recorded in its run.json", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const { child, port } = await startFakeServer();
   const home = tempHome();
   fs.writeFileSync(
@@ -95,7 +99,8 @@ test("stop with an explicit AGENT_DEALER_HOME still terminates the pids recorded
   }
 });
 
-test("stop on the default home keeps sweeping the port when run.json is lost", async () => {
+test("stop on the default home keeps sweeping the port when run.json is lost", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const { child, port } = await startFakeServer();
   const home = tempHome();
   try {
@@ -129,10 +134,12 @@ async function assertForcedStartRefusesUnownedListener(options: { daemon: boolea
   }
 }
 
-test("start --force in the foreground fails when the isolated-home stop leaves a listener up", async () => {
+test("start --force in the foreground fails when the isolated-home stop leaves a listener up", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   await assertForcedStartRefusesUnownedListener({ daemon: false });
 });
 
-test("start --daemon --force fails when the isolated-home stop leaves a listener up", async () => {
+test("start --daemon --force fails when the isolated-home stop leaves a listener up", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   await assertForcedStartRefusesUnownedListener({ daemon: true });
 });

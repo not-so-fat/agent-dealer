@@ -12,7 +12,11 @@ import {
   RedFirstProofSchema,
   type RedFirstProof,
 } from "@agent-dealer/shared";
-import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
+import {
+  createIssueArtifact,
+  latestIssueArtifact,
+  latestIssueArtifactForSession,
+} from "../repository/artifacts.js";
 
 export const RED_FIRST_PROOF_KIND = "red_first_proof";
 
@@ -75,11 +79,36 @@ function parseRedFirstBlock(block: string | null): ParsedRedFirstBlock {
   return { state: "present", proof: parsed.data };
 }
 
+function storeRedFirstProof(opts: {
+  issueId: string;
+  workerSessionId: string;
+  content: RedFirstProofArtifact;
+}): RedFirstProofArtifact | null {
+  try {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.workerSessionId,
+      kind: RED_FIRST_PROOF_KIND,
+      author: "system",
+      content: opts.content,
+    });
+  } catch (err) {
+    console.warn(`[dealer] red-first proof persist failed for ${opts.issueId}: ${String(err)}`);
+    return null;
+  }
+  return opts.content;
+}
+
 /**
  * Extract the round's red-first block and persist it as a `red_first_proof`
  * artifact. Best-effort by contract: returns the stored content, or null when
  * the write itself failed (logged) — never throws, so recording proof can
  * never change the developer outcome.
+ *
+ * `headSha` must be null until the round's publication is verified: the
+ * conclusion-time record is written before the push/PR-identity steps, and
+ * claiming the local worktree SHA there would report a head the round may
+ * never publish. `rebindRedFirstProofToPublishedHead` replaces it afterwards.
  */
 export function persistRedFirstProof(opts: {
   issueId: string;
@@ -94,19 +123,94 @@ export function persistRedFirstProof(opts: {
       : parsed.state === "malformed"
         ? { state: "malformed", headSha: opts.headSha, error: parsed.error }
         : { state: "missing", headSha: opts.headSha };
+  return storeRedFirstProof({ issueId: opts.issueId, workerSessionId: opts.workerSessionId, content });
+}
+
+/**
+ * Re-record the originating attempt's stored proof bound to the head the
+ * round actually published (verified: local head === PR head). Same
+ * state/proof/error as the conclusion-time row — only `headSha` changes —
+ * so the publish-only retry, which has no transcript to re-extract from,
+ * can bind the proof the original attempt recorded.
+ *
+ * Provenance is the whole point: a proof only counts for a head when the
+ * attempt that recorded it produced that head. `sourceWorkerSessionId`
+ * scopes the source row to the originating attempt:
+ * - a session id: only that session's latest row may be rebound;
+ * - `null`: provenance is known absent (e.g. a presumed-dead reclaim whose
+ *   dead attempt never recorded a proof) — refuse, store nothing;
+ * - omitted: legacy paths with no provenance plumbing (push-with-lease,
+ *   usage-cap defer, restart recovery) fall back to the latest issue-wide
+ *   row, still subject to the bound-head refusal below.
+ * A source row already bound to a different head is stale by definition —
+ * it exercised an earlier publication — and is refused in every mode; a
+ * row already bound to this same head needs no second copy. No usable
+ * source row is a no-op: rebinding never invents a proof. Best-effort
+ * like `persistRedFirstProof`; never throws.
+ */
+export function rebindRedFirstProofToPublishedHead(opts: {
+  issueId: string;
+  workerSessionId: string;
+  headSha: string;
+  sourceWorkerSessionId?: string | null;
+}): RedFirstProofArtifact | null {
+  if (opts.sourceWorkerSessionId === null) return null;
+  const art =
+    typeof opts.sourceWorkerSessionId === "string"
+      ? latestIssueArtifactForSession(opts.issueId, RED_FIRST_PROOF_KIND, opts.sourceWorkerSessionId)
+      : latestIssueArtifact(opts.issueId, RED_FIRST_PROOF_KIND);
+  if (!art?.contentJson) return null;
+  let content: RedFirstProofArtifact;
+  let json: unknown;
   try {
-    createIssueArtifact({
-      issueId: opts.issueId,
-      workerSessionId: opts.workerSessionId,
-      kind: RED_FIRST_PROOF_KIND,
-      author: "system",
-      content,
-    });
-  } catch (err) {
-    console.warn(`[dealer] red-first proof persist failed for ${opts.issueId}: ${String(err)}`);
+    json = JSON.parse(art.contentJson);
+  } catch {
+    content = { state: "malformed", headSha: opts.headSha, error: "stored red_first_proof artifact is not valid JSON" };
+    return storeRedFirstProof({ issueId: opts.issueId, workerSessionId: opts.workerSessionId, content });
+  }
+  const parsed = RedFirstProofArtifact.safeParse(json);
+  if (parsed.success) {
+    // Already bound: never move a proof to a head it did not exercise. The
+    // same-head case is already the latest record, so it needs no copy.
+    if (parsed.data.headSha !== null) return null;
+    content = { ...parsed.data, headSha: opts.headSha };
+  } else {
+    const issue = parsed.error.issues[0];
+    const detail = issue ? formatRedFirstIssue(issue) : "invalid";
+    const boundSha =
+      json !== null && typeof json === "object" && typeof (json as { headSha?: unknown }).headSha === "string"
+        ? ((json as { headSha: string }).headSha)
+        : null;
+    if (boundSha !== null && boundSha !== opts.headSha) return null;
+    content = {
+      state: "malformed",
+      headSha: opts.headSha,
+      error: `stored red_first_proof artifact does not match the contract (${detail})`,
+    };
+  }
+  return storeRedFirstProof({ issueId: opts.issueId, workerSessionId: opts.workerSessionId, content });
+}
+
+/**
+ * The worker session whose unbound (headSha-null) proof awaits binding to a
+ * published head, or null when the latest row is already bound (or absent).
+ * A publish-only retry enqueues with this session as its proof source, so a
+ * retry chain keeps pointing at the originating attempt even when an
+ * intermediate publish-only attempt stored nothing.
+ */
+export function latestUnboundRedFirstProofSessionId(issueId: string): string | null {
+  const art = latestIssueArtifact(issueId, RED_FIRST_PROOF_KIND);
+  if (!art?.contentJson || !art.workerSessionId) return null;
+  let json: unknown;
+  try {
+    json = JSON.parse(art.contentJson);
+  } catch {
     return null;
   }
-  return content;
+  if (json !== null && typeof json === "object" && (json as { headSha?: unknown }).headSha === null) {
+    return art.workerSessionId;
+  }
+  return null;
 }
 
 /**

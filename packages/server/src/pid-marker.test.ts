@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { claimPidMarker, releasePidMarker, readPidMarkerOwner } from "./pid-marker.js";
 import { resolveTsxBin } from "./resolve-tsx-bin.js";
 
+const { skipIfListenBlocked } = await import("../../../scripts/test/can-listen.mjs");
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const childScript = path.join(__dirname, "pid-marker-claim-child.ts");
 const holdArbiterScript = path.join(__dirname, "pid-marker-hold-arbiter-child.ts");
@@ -115,7 +117,10 @@ test("readPidMarkerOwner distinguishes absent from stale", () => {
 test(
   "concurrent reclaim of the same stale marker: exactly one real process wins, never a corrupted mix of both",
   { timeout: 20000 },
-  () => {
+  async (t) => {
+    // tsx children bind an IPC pipe through listen() — impossible where the
+    // sandbox forbids it (EPERM); CI runs this race in full.
+    if (await skipIfListenBlocked(t)) return;
     // Real child processes, not an in-process simulation — a fake interleaving inside one
     // JS event loop can't actually exercise the OS-level race between two independent
     // processes both reading "stale", both deciding to reclaim, and both replacing the
@@ -178,7 +183,8 @@ test("the arbiter lock does not linger after a normal claim — a second claim p
 test(
   "a process that crashes while holding the arbiter lock does not wedge it — the OS releases it, no lease timeout needed",
   { timeout: 20000 },
-  async () => {
+  async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     // This is the regression the reviewer asked for: instead of a hand-rolled
     // ".reclaim-lock" file with its own "is it stale" heuristic (which had the exact same
     // check-then-delete race the main marker's reclaim did), the arbiter lock is a real
@@ -221,7 +227,8 @@ test(
   }
 );
 
-test("sanity: the child helper script actually claims when run alone", async () => {
+test("sanity: the child helper script actually claims when run alone", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const filePath = tempMarkerPath();
   const child = spawn(tsxBin, [childScript, filePath], { stdio: ["ignore", "pipe", "inherit"] });
   await new Promise<void>((resolve) => {
