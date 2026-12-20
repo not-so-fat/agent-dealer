@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { CreateAgentInput, UpdateAgentInput, Runtime } from "@agent-dealer/shared";
+import { CreateAgentInput, UpdateAgentInput, Runtime, resolveProfileModel } from "@agent-dealer/shared";
 import {
   createAgent,
   deleteAgent,
@@ -11,7 +11,7 @@ import {
 } from "../repository/agents.js";
 import { invalidateRuntimeHealthCache, listAgentsWithHealth } from "../adapters/agent-health.js";
 import { forceMuseCapabilityRecheckForAgent } from "../adapters/muse-capability.js";
-import { resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import { fetchDecks } from "../adapters/agent-deck.js";
 import { testAgentDeckConnection } from "../adapters/agent-deck.js";
 import {
@@ -255,13 +255,15 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
     if (agent.runtime === "muse_code") {
       await forceMuseCapabilityRecheckForAgent(agent).catch(() => false);
     }
-    const resolved = await resolveRuntimeAvailability(agent.runtime, { force: true });
+    // NOT-1256: Ember Dev resolves against its own (Meta) capacity account — no Anthropic probe.
+    const resolved = await resolveCapacityAvailability(agent.runtime, resolveProfileModel(agent), { force: true });
     invalidateRuntimeHealthCache(agent.runtime);
     const [withHealth] = await listAgentsWithHealth([agent]);
     // A forced resolve always probes (even with no stored cap), so the
     // probe is set — the synthesis below is a defensive fallback only.
+    // Ember Dev has no live probe, so a stored Meta cap reads back as unknown (honored), not available.
     const probe = resolved.probe ?? {
-      status: "available" as const,
+      status: resolved.available ? ("available" as const) : ("unknown" as const),
       accountId: resolved.accountId,
       resetAt: null,
       providerMessage: resolved.providerMessage,

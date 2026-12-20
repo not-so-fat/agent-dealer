@@ -6,6 +6,8 @@
 // uses for the legacy `Run` model (runners/stream-json.ts, runners/codex-jsonl.ts)
 // rather than re-implementing stream-format parsing for the new coordinator.
 import type { Runtime } from "@agent-dealer/shared";
+import { isMetaClaudeCodeSession } from "@agent-dealer/shared";
+import { emberCostUsdFromUsage } from "../runners/ember-claude.js";
 import { extractResultText, parseNdjsonFile } from "../runners/stream-json.js";
 import { normalizeCodexEvents, parseCodexJsonl } from "../runners/codex-jsonl.js";
 import fs from "node:fs";
@@ -62,8 +64,14 @@ export function totalTokensInFromMuseUsage(usage: {
   return parts.reduce<number>((sum, p) => sum + (p ?? 0), 0);
 }
 
-/** Best-effort: a missing/unparseable log never blocks recording the session's duration. */
-export function extractSpawnUsage(logPath: string, runtime: Runtime): SpawnUsage {
+/**
+ * Best-effort: a missing/unparseable log never blocks recording the session's duration.
+ *
+ * NOT-1256: `model` is the session's frozen model. For Claude Code on Meta (Ember Dev) the cost
+ * is computed from the result's token counts at Ember list rates; Claude Code's own
+ * `total_cost_usd` prices at Anthropic rates and is never recorded for such a session.
+ */
+export function extractSpawnUsage(logPath: string, runtime: Runtime, model?: string | null): SpawnUsage {
   if (!fs.existsSync(logPath)) return EMPTY;
   const events =
     runtime === "codex_local"
@@ -76,7 +84,13 @@ export function extractSpawnUsage(logPath: string, runtime: Runtime): SpawnUsage
   return {
     tokensIn: totalTokensInFromUsage(usage, runtime),
     tokensOut: asFiniteNumber(usage.output_tokens ?? usage.outputTokens),
-    costUsd: typeof result?.total_cost_usd === "number" ? result.total_cost_usd : null,
+    costUsd: isMetaClaudeCodeSession(runtime, model)
+      ? result
+        ? emberCostUsdFromUsage(usage)
+        : null
+      : typeof result?.total_cost_usd === "number"
+        ? result.total_cost_usd
+        : null,
   };
 }
 

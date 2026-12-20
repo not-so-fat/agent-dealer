@@ -40,11 +40,8 @@ import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/q
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
-import {
-  availabilityBlocksRouting,
-  resolveRuntimeAvailability,
-  type ResolvedAvailability,
-} from "../capacity/live-probe.js";
+import { availabilityBlocksRouting, type ResolvedAvailability } from "../capacity/live-probe.js";
+import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import {
   deferWorkItem,
   enqueueWorkItem,
@@ -330,7 +327,8 @@ function reclaimPayloadJson(item: WorkItem, reason: string, republish: Publishab
 async function capVerdictForRecovery(item: WorkItem): Promise<ResolvedAvailability | null> {
   const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
   if (!session?.runtime) return null;
-  return resolveRuntimeAvailability(session.runtime);
+  // NOT-1256: per capacity account (Ember Dev's Meta key vs Claude Dev's `claude_code`).
+  return resolveCapacityAvailability(session.runtime, session.model);
 }
 
 /**

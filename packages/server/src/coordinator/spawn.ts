@@ -14,9 +14,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
+import { isMetaClaudeCodeSession } from "@agent-dealer/shared";
 import { getTemporalLogsDir, getWorkerMcpConfigDir } from "../paths.js";
 import { resolveClaudeBin, resolveCodexBin, resolveCursorBin, resolveMuseBin } from "../cli-env.js";
 import { spawnCli } from "../runners/spawn-cli.js";
+import { prepareEmberClaudeAttempt, type EmberClaudeAttempt } from "../runners/ember-claude.js";
 import { buildDeveloperArgs, buildReviewerArgs } from "./args.js";
 import { assertReviewerReadOnly } from "./permissions.js";
 import { assertWorktreeCwd } from "./worktree-cwd-guard.js";
@@ -180,12 +182,19 @@ async function spawnWorker(
   logPath: string
 ): Promise<DeveloperSpawnResult> {
   const { runtime, sessionId, cwd, prompt, timeoutMs, mcpEnv, signal, onSpawn } = input;
+  // NOT-1256: Ember Dev (claude_code + a Meta-served model) — Meta base URL/token, Ember model
+  // aliases and a disposable CLAUDE_CONFIG_DIR, scoped to this one child. Prepared before any
+  // other attempt state so a missing Meta key fails before anything is created or spawned.
+  const ember: EmberClaudeAttempt | undefined = isMetaClaudeCodeSession(runtime, input.model)
+    ? prepareEmberClaudeAttempt({ model: input.model })
+    : undefined;
   // Cursor's headless interface takes a positional instruction. Keep the full
   // prompt in a private attempt directory outside the checkout and retained logs.
-  const attemptDir = runtime === "cursor_local"
-    ? fs.mkdtempSync(path.resolve(getWorkerMcpConfigDir(), "cursor-prompt-"))
-    : undefined;
+  let attemptDir: string | undefined;
   try {
+    attemptDir = runtime === "cursor_local"
+      ? fs.mkdtempSync(path.resolve(getWorkerMcpConfigDir(), "cursor-prompt-"))
+      : undefined;
     if (attemptDir) {
       const promptPath = path.join(attemptDir, "prompt.txt");
       fs.writeFileSync(promptPath, prompt, { mode: 0o600, flag: "wx" });
@@ -197,10 +206,22 @@ async function spawnWorker(
       args,
       cwd,
       // NOT-728: the session scratch root as TMPDIR/TMP/TEMP for every worker CLI.
-      { logPath, timeoutMs, env: mcpEnv, signal, onSpawn, runtime, sessionId, stdin: attemptDir ? undefined : prompt }
+      {
+        logPath,
+        timeoutMs,
+        // The Ember overlay wins over mcpEnv: deck MCP env never carries Anthropic routing.
+        env: ember ? { ...mcpEnv, ...ember.env } : mcpEnv,
+        redact: ember?.redact,
+        signal,
+        onSpawn,
+        runtime,
+        sessionId,
+        stdin: attemptDir ? undefined : prompt,
+      }
     );
     return { exitCode, transcript: extractResultTranscript(logPath, runtime, transcript), logPath, timedOut };
   } finally {
     if (attemptDir) fs.rmSync(attemptDir, { recursive: true, force: true });
+    ember?.cleanup();
   }
 }

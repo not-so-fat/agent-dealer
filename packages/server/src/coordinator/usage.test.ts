@@ -10,6 +10,8 @@ import {
   totalTokensInFromMuseUsage,
   totalTokensInFromUsage,
 } from "./usage.js";
+import { MUSE_CODE_EMBER_MODEL } from "@agent-dealer/shared";
+import { emberCostUsdFromUsage } from "../runners/ember-claude.js";
 
 function writeLog(lines: unknown[]): string {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-usage-")), "session.ndjson");
@@ -47,6 +49,17 @@ test("extractSpawnUsage sums Claude cache read/creation into tokensIn", () => {
   assert.equal(usage.tokensIn, 22 + 55468 + 629415);
   assert.equal(usage.tokensOut, 6522);
   assert.equal(usage.costUsd, 0.700155);
+
+  // NOT-1256: the same NDJSON from an Ember Dev session (claude_code on muse-ember-1.1) is
+  // priced at Ember list rates from the token counts, never the CLI's Anthropic-priced
+  // total_cost_usd: (22 uncached + 55,468 cache-write billed as uncached) × $0.07/M
+  // + 629,415 cached × $0.002/M + 6,522 out × $0.35/M = $0.007426 (micro-dollar rounding).
+  const ember = extractSpawnUsage(logPath, "claude_code", MUSE_CODE_EMBER_MODEL);
+  assert.equal(ember.costUsd, 0.007426);
+  assert.notEqual(ember.costUsd, 0.700155);
+  assert.equal(ember.tokensIn, usage.tokensIn);
+  assert.equal(ember.tokensOut, usage.tokensOut);
+  assert.equal(emberCostUsdFromUsage({}), null, "no usage fields → no Ember cost");
 });
 
 test("extractSpawnUsage sums Cursor camelCase cache fields into tokensIn", () => {

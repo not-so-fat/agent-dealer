@@ -43,7 +43,8 @@ import { recoverCoordinator } from "./recovery.js";
 import { observeClockJump } from "./clock-jump.js";
 import { admitNext, checkRoleAgentHealthy } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
-import { availabilityBlocksRouting, resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { availabilityBlocksRouting } from "../capacity/live-probe.js";
+import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
 import {
   deferLeasedWorkItemForUsageCap,
@@ -222,7 +223,8 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
   if (runtime) {
     // NOT-733: re-check live capacity before re-deferring on a stored cap —
     // a resumed run after an account switch must not return straight to capWait.
-    const avail = await resolveRuntimeAvailability(runtime);
+    // NOT-1256: per capacity account — Ember Dev (Meta) and Claude Dev (Anthropic) are distinct.
+    const avail = await resolveCapacityAvailability(runtime, snapshot?.model ?? null);
     if (availabilityBlocksRouting(avail)) {
       const cap: UsageCappedOutcome = {
         kind: "usage_capped",

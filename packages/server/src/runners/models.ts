@@ -26,6 +26,9 @@ const CLAUDE_FALLBACK: RuntimeModelOption[] = [
   { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
   { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
   { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
+  // NOT-1256: Ember Dev — selecting this routes the Claude Code session to Meta's API
+  // (shared isMetaClaudeCodeSession), not the Anthropic subscription.
+  { id: MUSE_CODE_EMBER_MODEL, label: "Muse Ember 1.1 via Meta API (Ember Dev)" },
 ];
 
 const CODEX_FALLBACK: RuntimeModelOption[] = [

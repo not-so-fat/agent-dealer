@@ -6,7 +6,13 @@
 // NOT-733: observations carry a sanitized account identity + provider message so a
 // live re-check can tell an account switch from a still-capped account.
 
-import type { Runtime, RuntimeAvailability } from "@agent-dealer/shared";
+import type { CapacityAccountKey, RuntimeAvailability } from "@agent-dealer/shared";
+
+// NOT-1256: rows are keyed by capacity account, not strictly by Runtime. Every Runtime is its
+// own key, plus `claude_code_meta` (EMBER_DEV_CAPACITY_KEY) for Claude Code on Meta's API
+// (Ember Dev) — a different provider account from the Anthropic subscription behind
+// `claude_code` (Claude Dev), so a cap on one never blocks the other. The column stays named
+// `runtime` for compatibility.
 import { getDb } from "../db/index.js";
 
 interface RuntimeAvailabilityRow {
@@ -22,7 +28,7 @@ interface RuntimeAvailabilityRow {
 }
 
 export interface RecordRuntimeAvailabilityInput {
-  runtime: Runtime;
+  runtime: CapacityAccountKey;
   unavailableUntil: string;
   reason: string;
   evidence?: unknown;
@@ -100,14 +106,14 @@ function rowToCap(row: RuntimeAvailabilityRow): ActiveRuntimeCap {
  * and clear so an in-flight live probe can fence against a newer observation
  * that landed mid-probe (same-millisecond `observed_at` ties can't fence).
  */
-const runtimeCapVersions = new Map<Runtime, number>();
+const runtimeCapVersions = new Map<CapacityAccountKey, number>();
 
 /** NOT-733: current observation version for fencing (tests may reset via clear). */
-export function runtimeCapVersion(runtime: Runtime): number {
+export function runtimeCapVersion(runtime: CapacityAccountKey): number {
   return runtimeCapVersions.get(runtime) ?? 0;
 }
 
-function bumpRuntimeCapVersion(runtime: Runtime): void {
+function bumpRuntimeCapVersion(runtime: CapacityAccountKey): void {
   runtimeCapVersions.set(runtime, runtimeCapVersion(runtime) + 1);
 }
 
@@ -162,7 +168,7 @@ export function recordRuntimeAvailability(input: RecordRuntimeAvailabilityInput)
  * would imply capacity on the next admission/resume. Only a verified live
  * verdict (or an account switch) clears via clearRuntimeAvailability().
  */
-export function activeRuntimeCap(runtime: Runtime, nowMs = Date.now()): ActiveRuntimeCap | null {
+export function activeRuntimeCap(runtime: CapacityAccountKey, nowMs = Date.now()): ActiveRuntimeCap | null {
   const row = getDb()
     .prepare("SELECT * FROM runtime_availability WHERE runtime = ?")
     .get(runtime) as RuntimeAvailabilityRow | undefined;
@@ -179,7 +185,7 @@ export function activeRuntimeCap(runtime: Runtime, nowMs = Date.now()): ActiveRu
  * distinguish "no row" from "expired row" (expired re-probes; absent admits),
  * which the expiry-hiding read above cannot express.
  */
-export function readRuntimeCapRow(runtime: Runtime): ActiveRuntimeCap | null {
+export function readRuntimeCapRow(runtime: CapacityAccountKey): ActiveRuntimeCap | null {
   const row = getDb()
     .prepare("SELECT * FROM runtime_availability WHERE runtime = ?")
     .get(runtime) as RuntimeAvailabilityRow | undefined;
@@ -188,7 +194,7 @@ export function readRuntimeCapRow(runtime: Runtime): ActiveRuntimeCap | null {
 }
 
 /** NOT-733: drop one runtime's cap row (live probe proved capacity / account changed). */
-export function clearRuntimeAvailability(runtime: Runtime): void {
+export function clearRuntimeAvailability(runtime: CapacityAccountKey): void {
   getDb().prepare("DELETE FROM runtime_availability WHERE runtime = ?").run(runtime);
   bumpRuntimeCapVersion(runtime);
 }
@@ -197,7 +203,7 @@ export function clearRuntimeAvailability(runtime: Runtime): void {
  * Single read function for coordinator deferral and NOT-103 queue admission.
  * Returns `{ available: true }` when no active cap is recorded.
  */
-export function runtimeAvailability(runtime: Runtime, nowMs = Date.now()): RuntimeAvailability {
+export function runtimeAvailability(runtime: CapacityAccountKey, nowMs = Date.now()): RuntimeAvailability {
   const cap = activeRuntimeCap(runtime, nowMs);
   if (!cap) return { available: true };
   return { available: false, until: cap.unavailableUntil, reason: cap.reason };
