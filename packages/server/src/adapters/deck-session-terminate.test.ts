@@ -11,6 +11,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
+const { canListenOnLoopback, skipIfListenBlocked } = await import("../../../../scripts/test/can-listen.mjs");
 const { withDeckClient } = await import("./reflect-authority.js");
 const { verifyWorkerDeckConnection } = await import("./agent-deck-bind.js");
 
@@ -36,6 +37,8 @@ function makeMcpServer(): Server {
 }
 
 before(async () => {
+  // Sandbox without listen(): no stub server — the tests below skip.
+  if (!(await canListenOnLoopback())) return;
   server = http.createServer(async (req, res) => {
     const sid = req.headers["mcp-session-id"];
     if (req.method === "DELETE") deleted.push(`${req.url} ${sid ?? "<none>"}`);
@@ -66,6 +69,7 @@ before(async () => {
 });
 
 after(async () => {
+  if (!server) return;
   if (savedApiUrl === undefined) delete process.env.AGENT_DECK_API_URL;
   else process.env.AGENT_DECK_API_URL = savedApiUrl;
   server.closeAllConnections();
@@ -82,7 +86,8 @@ beforeEach(() => {
   deleted.length = 0;
 });
 
-test("reflect withDeckClient DELETEs its MCP session on success and on error", async () => {
+test("reflect withDeckClient DELETEs its MCP session on success and on error", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const data = await withDeckClient(DECK, 5_000, (callTool) => callTool("get_bound_deck", {}));
   assert.ok(data);
   assert.equal(opened.length, 1);
@@ -99,7 +104,8 @@ test("reflect withDeckClient DELETEs its MCP session on success and on error", a
   assert.deepEqual(deleted, expectedDeletes(), "error path must DELETE /mcp with the session id");
 });
 
-test("worker deck preflight DELETEs its MCP session on success and on error", async () => {
+test("worker deck preflight DELETEs its MCP session on success and on error", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000 });
   assert.deepEqual(ok, { ok: true });
   assert.equal(opened.length, 1);

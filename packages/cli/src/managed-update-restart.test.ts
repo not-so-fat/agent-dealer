@@ -15,6 +15,8 @@ import { runStatus } from "./status.js";
 import { maybeCheckForUpdateOnRun } from "./update-check.js";
 import { getVersion } from "./version.js";
 
+const { skipIfListenBlocked } = await import("../../../scripts/test/can-listen.mjs");
+
 const RUNNING = "1.0.0";
 const PENDING = "1.1.0";
 
@@ -128,7 +130,8 @@ function assertStillPending(managed: ManagedHome): void {
   assert.equal(fs.existsSync(managed.reexecLog), false, "the pending version must not be launched");
 }
 
-test("pending version stays pending while a backend runs; status shows running A and pending B", async () => {
+test("pending version stays pending while a backend runs; status shows running A and pending B", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const { child, port } = await startFakeBackend(RUNNING);
   try {
     await withManagedHome({ PORT: String(port) }, async (managed) => {
@@ -154,7 +157,8 @@ test("pending version stays pending while a backend runs; status shows running A
   }
 });
 
-test("status says running version unknown for a backend without /api/version", async () => {
+test("status says running version unknown for a backend without /api/version", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const { child, port } = await startFakeBackend(null);
   try {
     await withManagedHome({ PORT: String(port) }, async () => {
@@ -169,7 +173,8 @@ test("status says running version unknown for a backend without /api/version", a
   }
 });
 
-test("stopped backend: start activates the pending version before spawning and hands off to it", async () => {
+test("stopped backend: start activates the pending version before spawning and hands off to it", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const port = await freePort();
   await withManagedHome({ PORT: String(port) }, async (managed) => {
     const result = await captureOutput(() => runStart({ port }));
@@ -183,7 +188,8 @@ test("stopped backend: start activates the pending version before spawning and h
   });
 });
 
-test("stopped backend: status reports the pending version for the next start", async () => {
+test("stopped backend: status reports the pending version for the next start", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const port = await freePort();
   await withManagedHome({ PORT: String(port) }, async () => {
     const status = await captureOutput(() => runStatus());
@@ -193,7 +199,8 @@ test("stopped backend: status reports the pending version for the next start", a
   });
 });
 
-test("start refuses to activate while the server's own pid marker is live, even if /health is down", async () => {
+test("start refuses to activate while the server's own pid marker is live, even if /health is down", async (t) => {
+  if (await skipIfListenBlocked(t)) return;
   const port = await freePort();
   await withManagedHome({ PORT: String(port) }, async (managed) => {
     fs.writeFileSync(path.join(managed.home, "server.pid"), JSON.stringify({ pid: process.pid, port }));
@@ -207,7 +214,8 @@ test("start refuses to activate while the server's own pid marker is live, even 
 for (const daemon of [false, true]) {
   const label = daemon ? "start --daemon --force" : "start --force";
 
-  test(`${label}: failed stop leaves the pending version inactive and starts nothing`, async () => {
+  test(`${label}: failed stop leaves the pending version inactive and starts nothing`, async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     const { child, port } = await startFakeBackend(RUNNING);
     try {
       // No run.json in an isolated home = no proof of ownership, so stop leaves the listener up.
@@ -223,7 +231,8 @@ for (const daemon of [false, true]) {
     }
   });
 
-  test(`${label}: successful stop activates and starts the pending version`, async () => {
+  test(`${label}: successful stop activates and starts the pending version`, async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     const { child, port } = await startFakeBackend(RUNNING);
     try {
       await withManagedHome({ PORT: String(port) }, async (managed) => {
