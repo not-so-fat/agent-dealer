@@ -2,9 +2,9 @@
 //
 // NOT-1256: Ember Dev — Claude Code on Meta's muse-ember-1.1. ONE logical scenario (AGENTS.md
 // test budget): the seeded Ember Dev profile, spawned on the real developer path, gets the
-// Meta env overlay with an isolated CLAUDE_CONFIG_DIR and never logs its token. Seed edge
-// cases live in db/ember-dev-seed-migration.test.ts; Ember pricing, capacity-key and Visual QA
-// prompt coverage extend usage.test.ts, usage-cap.test.ts and prompts.test.ts.
+// Meta env overlay with an isolated CLAUDE_CONFIG_DIR and never logs its token. Ember pricing,
+// capacity-key and Visual QA prompt coverage extend usage.test.ts, usage-cap.test.ts and
+// prompts.test.ts.
 // Fake CLI only — nothing here reaches Meta or Anthropic.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -16,8 +16,10 @@ import { before, test } from "node:test";
 const HOME_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ember-dev-"));
 process.env.AGENT_DEALER_HOME = HOME_DIR;
 
-const { BUILTIN_AGENT_EMBER_DEV_ID } = await import("@agent-dealer/shared");
-const { migrate } = await import("../db/index.js");
+const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_EMBER_DEV_ID, MUSE_CODE_EMBER_MODEL } = await import(
+  "@agent-dealer/shared"
+);
+const { migrate, getDb } = await import("../db/index.js");
 const { getAgent } = await import("../repository/agents.js");
 const { buildProfileSnapshot } = await import("./profile-snapshot.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
@@ -43,9 +45,18 @@ function withEnv(t: { after: (fn: () => void) => void }, env: Record<string, str
 }
 
 test("NOT-1256: the Ember Dev profile spawns with the Meta env overlay and an attempt-scoped CLAUDE_CONFIG_DIR, and never logs the token", async (t) => {
-  // The profile migrate() seeded (seed edge cases: db/ember-dev-seed-migration.test.ts).
+  // The profile migrate() seeded: Claude Code on the Ember model with Claude Dev's
+  // permissions, and Muse Dev (not Ember Dev) stays the default developer.
   const ember = getAgent(BUILTIN_AGENT_EMBER_DEV_ID);
   assert.ok(ember);
+  assert.equal(ember.name, "Ember Dev");
+  assert.equal(ember.runtime, "claude_code");
+  assert.equal(ember.defaultModel, MUSE_CODE_EMBER_MODEL);
+  assert.equal(ember.permissionPolicyJson, getAgent(BUILTIN_AGENT_CLAUDE_ID)!.permissionPolicyJson);
+  const defaultAgent = getDb()
+    .prepare("SELECT value_json FROM intake_settings WHERE key = 'linear.defaultAgentId'")
+    .get() as { value_json: string } | undefined;
+  assert.notEqual(defaultAgent && JSON.parse(defaultAgent.value_json), BUILTIN_AGENT_EMBER_DEV_ID);
   const snapshot = buildProfileSnapshot(ember, "developer");
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), ".dealer-ember-spawn-"));
