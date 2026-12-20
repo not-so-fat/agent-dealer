@@ -156,6 +156,7 @@ async function makeIssue(opts: {
   maxInfraAttempts?: number;
   reviewerDeck?: { deckId: string; playbookIds?: string[] };
   autoMerge?: boolean;
+  description?: string;
 } = {}): Promise<string> {
   let dev: { id: string };
   let rev: { id: string };
@@ -178,7 +179,7 @@ async function makeIssue(opts: {
   }
   return createIssue({
     title: "Add widget",
-    description: "Build the widget.",
+    description: opts.description ?? "Build the widget.",
     acceptanceCriteria: "Widget renders.",
     repo,
     baseBranch: "main",
@@ -400,6 +401,65 @@ test("NOT-575: the reviewer prompt carries the PR's live body as evidence", asyn
   assert.match(captured, /## PR body \(live — evidence pasted there counts\)/);
   assert.match(captured, /SSO login OK/);
   assert.match(captured, /never escalate only because it lives here instead of in the diff/);
+  assert.equal(getIssue(issueId)!.status, "final_review");
+});
+
+test("NOT-1251: reviewer-effect passes the latest red_first_proof artifact into the prompt", async () => {
+  const featureDescription = [
+    "Build the widget.",
+    "",
+    "## Builder execution mode",
+    "feature",
+    "",
+    "## Non-goals",
+    "- Changing unrelated areas",
+    "",
+    "## Exit predicate",
+    "The widget renders observably in the app.",
+    "",
+    "## One-PR stopping point",
+    "Stop after the widget renders with its test.",
+    "",
+    "## Acceptance criteria",
+    "- [ ] Widget renders",
+    "",
+  ].join("\n");
+  const issueId = await makeIssue({ description: featureDescription });
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const headSha = getIssue(issueId)!.headSha!;
+  createIssueArtifact({
+    issueId,
+    kind: "red_first_proof",
+    author: "agent",
+    content: {
+      headSha,
+      entries: [
+        {
+          criterion: "Widget renders",
+          test: "widget renders red-first test",
+          command: "npm test -- widget",
+          preFixExcerpt: "AssertionError: widget missing",
+          headResult: "1 passed",
+        },
+      ],
+      exemptions: [],
+    },
+  });
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+
+  assert.match(captured, /## Red-first proof/);
+  assert.ok(captured.includes("widget renders red-first test"));
+  assert.ok(captured.includes("AssertionError: widget missing"));
+  assert.ok(captured.includes(headSha));
+  assert.ok(captured.includes("red-first-proof-missing"));
+  assert.ok(captured.includes("red-first-proof-weak"));
   assert.equal(getIssue(issueId)!.status, "final_review");
 });
 
