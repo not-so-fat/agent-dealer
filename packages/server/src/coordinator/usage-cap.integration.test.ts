@@ -299,6 +299,110 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   const revItem = listWorkItemsForIssue(issueC).find((i) => i.kind === "reviewer" && i.status === "pending")!;
   const revPayload = JSON.parse(revItem.payloadJson!) as { inputSha?: string };
   assert.equal(revPayload.inputSha, "abc123", "resume re-queues the reviewer at the same head");
+
+  // Phase D — slow fallback probing must not outlive the lease. Production
+  // health probes can take seconds each; with the heartbeat stopped at the
+  // effect boundary the lease expires mid-selection, recovery reclaims and
+  // defers the original item behind `developing`, and the late completion
+  // loses its CAS. A recovery tick during the delayed probe must find the
+  // item still leased, and the reroute must still land exactly once.
+  clearRuntimeAvailability("claude_code");
+  clearRuntimeAvailability("codex_local");
+  clearRuntimeAvailability("cursor_local");
+  // Prior phases' resumed items must not claim phase D's ticks (claim order
+  // is oldest-first) — cancel their pending rows like phase B does.
+  for (const prior of [issueB, issueC]) {
+    for (const item of listWorkItemsForIssue(prior)) {
+      if (item.status === "pending") cancelWorkItem(item.id);
+    }
+  }
+  const devSlow = createAgent({ name: "fff-dev-cap-slow", runtime: "claude_code", deckId });
+  const fallbackSlow = createAgent({ name: "ggg-dev-fallback-slow", runtime: "cursor_local", deckId });
+  const revSlow = createAgent({ name: "hhh-rev-slow", runtime: "claude_code", deckId });
+  let signalProbeEntered: () => void = () => {};
+  const probeEntered = new Promise<void>((resolve) => {
+    signalProbeEntered = resolve;
+  });
+  setAdmissionHealthCheckerForTests(async (agent) => {
+    if (agent.id === fallbackSlow.id) {
+      signalProbeEntered();
+      await new Promise((r) => setTimeout(r, 500));
+      return { ok: true };
+    }
+    return agent.id === devSlow.id
+      ? { ok: true }
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — phase D test gate` };
+  });
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code") {
+      recordRuntimeAvailability({
+        runtime: "claude_code",
+        unavailableUntil: capUntil,
+        reason: capReason,
+        evidence: { test: true }});
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: capReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
+    }
+    return {
+      kind: "clean_handoff",
+      branch: "dealer-cap-reroute",
+      headSha: "abc123",
+      baseSha: "base1",
+      prNumber: 7,
+      prUrl: "https://example.test/pr/7"};
+  });
+  const repoD = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-d-"));
+  const issueD = createIssue({
+    title: "Cap reroute slow probe",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoD,
+    baseBranch: "main",
+    developerAgentId: devSlow.id,
+    reviewerAgentId: revSlow.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  process.env.COORDINATOR_LEASE_MS = "150";
+  assert.equal(startWorkflow(issueD).ok, true);
+  const ticking = (async () => {
+    await runCoordinatorTick();
+    await drainCoordinator();
+  })();
+  try {
+    await probeEntered;
+    // Past the 150ms lease: without a heartbeat through completion, recovery
+    // reclaims the item here and defers it behind `developing`.
+    await new Promise((r) => setTimeout(r, 250));
+    await runCoordinatorTick();
+    const midItem = listWorkItemsForIssue(issueD).find((i) => i.kind === "developer")!;
+    assert.equal(midItem.status, "leased", "lease stayed fenced through slow fallback probing");
+    await ticking;
+    await pump(1);
+    for (const item of listWorkItemsForIssue(issueD)) {
+      if (item.status === "pending" && item.kind === "reviewer") cancelWorkItem(item.id);
+    }
+    const issueAfterD = getIssue(issueD)!;
+    assert.equal(issueAfterD.developerAgentId, fallbackSlow.id, "slow-probed fallback still reroutes once");
+    assert.equal(issueAfterD.reviewerAgentId, revSlow.id, "opposite assignment preserved");
+    assert.equal(issueAfterD.infraAttempts, 0, "the cap exit spends no infra attempt");
+    const itemsD = listWorkItemsForIssue(issueD);
+    assert.equal(itemsD[0]!.status, "done", "the capped item finished; recovery did not resurrect it as pending");
+    const continuationD = itemsD.find((i) => i.kind === "developer" && i.id !== itemsD[0]!.id)!;
+    assert.equal(continuationD.round, 1, "continuation preserves the round");
+    assert.equal(snapshotRuntime(continuationD.payloadJson), "cursor_local");
+    assert.ok(
+      listWorkflowEventsForIssue(issueD).some((e) => e.type === "issue.reassigned"),
+      "the reassignment is audited after slow probing",
+    );
+  } finally {
+    delete process.env.COORDINATOR_LEASE_MS;
+    setAdmissionHealthCheckerForTests(null);
+    await ticking.catch(() => {});
+  }
 });
 
 test("pending item on capped runtime is not spawned before until (pre-spawn deferral)", async () => {
