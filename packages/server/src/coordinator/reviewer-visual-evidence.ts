@@ -32,6 +32,7 @@
 //
 // Reviewers gain no browser, shell, or write grant — they judge staged PNGs
 // and the SUMMARY.md with the file tools they already have.
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
@@ -40,7 +41,7 @@ import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
 import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
-import { acceptanceCriteriaMentionScreenshots, isVisualReviewChangedPath } from "./prompts.js";
+import { classifyVisualReviewChangedPath, reviewerVisualReviewRequirement } from "./prompts.js";
 
 /**
  * The path set that makes a head UI-affecting — the same list as the `paths`
@@ -139,6 +140,85 @@ export function isUiAffectingChange(changedFiles: readonly string[]): boolean {
     for (const pattern of VISUAL_WORKFLOW_PATHS) {
       if (visualPathMatches(pattern, file)) return true;
     }
+  }
+  return false;
+}
+
+/** Root-relative front-end build/framework config basenames. These are plain
+ * scripts the path classifier does not treat as front-end on their own, so
+ * they are checked by name. */
+const WEB_SURFACE_CONFIG_BASENAMES = new Set([
+  "angular.json",
+  ...["vite", "next", "nuxt", "svelte", "astro", "webpack", "remix", "electron.vite", "rollup", "parcel"].flatMap(
+    (name) => ["js", "mjs", "cjs", "ts", "mts"].map((ext) => `${name}.config.${ext}`)
+  ),
+]);
+
+/** `package.json` dependencies that mark a front-end/web package. */
+const WEB_SURFACE_DEPENDENCIES = [
+  "react-dom", "react-native-web", "vue", "svelte", "@sveltejs/kit", "@angular/core", "solid-js",
+  "preact", "next", "nuxt", "astro", "vite", "electron", "@remix-run/react", "lit",
+] as const;
+
+/** Upper bound on the repository file listing read by `repositoryHasWebSurface`. */
+const WEB_SURFACE_LISTING_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Whether the checked-out repository at `root` may have a web/visual surface,
+ * so a conventional entry file (`src/index.js`) may be front-end code.
+ *
+ * Exemption requires POSITIVE evidence of a backend-only repository, not mere
+ * absence from an allowlist: the complete repository file listing
+ * (`git ls-files` — tracked plus untracked, non-ignored files) is inspected,
+ * and the repository reads backend-only (false) only when NO file in it is
+ * front-end on its own by the reviewer path classifier
+ * (`classifyVisualReviewChangedPath(...) === "visual"`: any HTML/template,
+ * stylesheet, JSX/TSX, Vue/Svelte/Astro file, or a script under a front-end
+ * tree such as `web/`, `public/`, `client/`, `components/`), no file matches
+ * the Visual workflow paths (`apps/web/**`, `visual.yml`, …), no front-end
+ * build config (`vite.config.ts`, `angular.json`, …) exists, and no
+ * `package.json` declares a front-end dependency. So `public/app.html` or
+ * `web/index.html` beside `src/index.js` keeps the entry-file requirement
+ * regardless of which framework (if any) the repository uses.
+ *
+ * Fails conservative: a missing/unreadable root or a failed/oversized listing
+ * reads true (current behaviour).
+ */
+export function repositoryHasWebSurface(root: string): boolean {
+  try {
+    if (!fs.statSync(root).isDirectory()) return true;
+  } catch {
+    return true;
+  }
+  const listing = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: WEB_SURFACE_LISTING_MAX_BYTES,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (listing.error || listing.status !== 0 || typeof listing.stdout !== "string") return true;
+  const files = listing.stdout.split("\0").filter((f) => f.length > 0);
+  if (isUiAffectingChange(files)) return true;
+  for (const file of files) {
+    if (classifyVisualReviewChangedPath(file) === "visual") return true;
+    const base = path.posix.basename(file).toLowerCase();
+    if (WEB_SURFACE_CONFIG_BASENAMES.has(base)) return true;
+    if (base === "package.json" && packageJsonDeclaresWebDependency(path.join(root, file))) return true;
+  }
+  return false;
+}
+
+function packageJsonDeclaresWebDependency(file: string): boolean {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (typeof pkg.browser === "string" || (pkg.browser && typeof pkg.browser === "object")) return true;
+    for (const field of ["dependencies", "devDependencies", "peerDependencies"]) {
+      const deps = pkg[field];
+      if (deps && typeof deps === "object" && WEB_SURFACE_DEPENDENCIES.some((d) => d in deps)) return true;
+    }
+  } catch {
+    // Unreadable or unparsable package.json (e.g. listed but deleted): no
+    // dependency signal from this file.
   }
   return false;
 }
@@ -585,6 +665,10 @@ export async function resolveReviewerVisualEvidence(opts: {
   /** Acceptance-criteria text for the screenshots-mention trigger when
    * `visualReviewRequired` is omitted. */
   acceptanceCriteria?: string;
+  /** Whether the repository has a web/visual surface, used when
+   * `visualReviewRequired` is omitted. Absent inspects `worktreePath` via
+   * `repositoryHasWebSurface` (conservative true when unreadable). */
+  repoHasWebSurface?: boolean;
   /** NOT-1087 repair round 3: extra current-head screenshot names/viewports
    * (the verified developer receipt's file names and declared viewports)
    * whose widths count toward the desktop/375 pair alongside CI captures. */
@@ -594,8 +678,11 @@ export async function resolveReviewerVisualEvidence(opts: {
   const extraNames = opts.additionalScreenshotNames ?? [];
   const required =
     opts.visualReviewRequired ??
-    ((opts.changedFiles?.some((f) => isVisualReviewChangedPath(f)) ?? false) ||
-      acceptanceCriteriaMentionScreenshots(opts.acceptanceCriteria ?? ""));
+    reviewerVisualReviewRequirement({
+      acceptanceCriteria: opts.acceptanceCriteria ?? "",
+      changedFiles: opts.changedFiles,
+      repoHasWebSurface: opts.repoHasWebSurface ?? repositoryHasWebSurface(opts.worktreePath),
+    }).required;
   const record = (content: VisualEvidenceRecord, blobPath: string | null): void => {
     try {
       // NOT-1087 repair round 3: every record this resolution writes carries

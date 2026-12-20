@@ -39,6 +39,7 @@ const {
   readVisualEvidenceHold,
   visualPairFromNames,
   persistVisualReviewHold,
+  repositoryHasWebSurface,
 } = await import("./reviewer-visual-evidence.js");
 
 before(() => migrate());
@@ -827,6 +828,120 @@ test("NOT-1087: assets/js change records missing and holds when no pair is avail
     assert.ok(readVisualEvidenceHold(issueId, HEAD));
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// Visual false positive (agent-runner PRs 12/14): a change whose only
+// classifier match is a conventional entry file (`src/index.js`) requires the
+// desktop/375 pair only when the repository has a web surface. A backend-only
+// repository — positively inspected: no file in it is front-end on its own,
+// no Visual workflow path, no framework config/dependency — records
+// `not_applicable` and never holds; any web signal (including an unlisted
+// framework's `public/app.html` / `web/index.html`) keeps the hold.
+test("entry-only change: backend-only repo is not_applicable, web repo still holds for desktop/375", async () => {
+  const resolveEntryChange = async (
+    worktree: string,
+    fetcher: VisualEvidenceFetcher,
+    extra: { repoHasWebSurface?: boolean } = {}
+  ) => {
+    const issueId = makeIssue();
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["src/index.js", "src/retry.js", "package.json"],
+      acceptanceCriteria: "Runner retries on 429.",
+      github: {} as never,
+      fetcher,
+      ...extra,
+    });
+    return { issueId, resolved };
+  };
+  const backendOnly = (dir: string) => {
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src", "index.js"), "export {};\n");
+    fs.writeFileSync(path.join(dir, "src", "retry.js"), "export {};\n");
+    fs.writeFileSync(path.join(dir, "test", "retry.test.js"), "\n");
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "runner", dependencies: { commander: "^12.0.0" }, devDependencies: { typescript: "^5" } })
+    );
+    // Ignored build output never counts as a web surface.
+    fs.writeFileSync(path.join(dir, ".gitignore"), "coverage/\n");
+    fs.mkdirSync(path.join(dir, "coverage"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "coverage", "index.html"), "<html></html>\n");
+  };
+
+  // Backend-only repository: both the no-run lookup and the Visual-workflow
+  // 404 lookup resolve not_applicable with no desktop/375 requirement.
+  {
+    const worktree = initRepo();
+    try {
+      backendOnly(worktree);
+      assert.equal(repositoryHasWebSurface(worktree), false);
+      for (const fetcher of [
+        fixtureFetcher({ run: null }),
+        fixtureFetcher({ failLookupError: "gh run list failed: HTTP 404: workflow visual.yml not found on the default branch" }),
+      ]) {
+        const { issueId, resolved } = await resolveEntryChange(worktree, fetcher);
+        assert.equal(resolved.state, "not_applicable");
+        assert.equal(resolved.uiAffecting, false);
+        assert.equal(resolved.visualReviewRequired, false);
+        const content = JSON.parse(listArtifactsForIssueByKind(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND)[0]!.contentJson!);
+        assert.equal(content.visualReviewRequired, false);
+        assert.equal(readVisualEvidenceHold(issueId, HEAD), null);
+      }
+      // An explicit web-surface signal from the caller still wins.
+      const { resolved } = await resolveEntryChange(worktree, fixtureFetcher({ run: null }), { repoHasWebSurface: true });
+      assert.equal(resolved.visualReviewRequired, true);
+      assert.equal(resolved.state, "missing");
+    } finally {
+      fs.rmSync(worktree, { recursive: true, force: true });
+    }
+  }
+
+  // Web repositories (any one signal beside the same backend files): the
+  // entry file still requires the pair, records missing, and holds.
+  const write = (rel: string, body = "\n") => (dir: string) => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), body);
+  };
+  for (const webSignal of [
+    write("apps/web/package.json", "{}"),
+    write(".github/workflows/visual.yml", "name: Visual\n"),
+    write("index.html", "<!doctype html>\n"),
+    write("public/app.html", "<!doctype html>\n"),
+    write("web/index.html", "<!doctype html>\n"),
+    write("src/styles/site.css", "body{}\n"),
+    write("vite.config.ts", "export default {};\n"),
+    write("package.json", JSON.stringify({ dependencies: { "react-dom": "^19" } })),
+  ]) {
+    const worktree = initRepo();
+    try {
+      backendOnly(worktree);
+      webSignal(worktree);
+      assert.equal(repositoryHasWebSurface(worktree), true);
+      const { issueId, resolved } = await resolveEntryChange(worktree, fixtureFetcher({ run: null }));
+      assert.equal(resolved.state, "missing");
+      assert.equal(resolved.visualReviewRequired, true);
+      const hold = readVisualEvidenceHold(issueId, HEAD);
+      assert.ok(hold, "web-repo entry change must hold for the operator");
+      assert.ok(hold!.missingArtifacts.includes("375px-screenshots"));
+    } finally {
+      fs.rmSync(worktree, { recursive: true, force: true });
+    }
+  }
+
+  // Fails conservative: an unreadable root or a non-git directory is never
+  // treated as backend-only.
+  assert.equal(repositoryHasWebSurface(path.join(os.tmpdir(), "dealer-no-such-worktree-xyz")), true);
+  const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not-git-"));
+  try {
+    assert.equal(repositoryHasWebSurface(plainDir), true);
+  } finally {
+    fs.rmSync(plainDir, { recursive: true, force: true });
   }
 });
 

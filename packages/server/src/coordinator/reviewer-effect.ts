@@ -39,6 +39,7 @@ import {
   resolveReviewerVisualEvidence,
   stageDeveloperVisualQaScreenshots,
   toReviewerVisualEvidenceInput,
+  repositoryHasWebSurface,
   visualPairFromNames,
   type ResolvedReviewerVisualEvidence,
   type VisualEvidenceFetcher,
@@ -362,6 +363,7 @@ export async function runReviewerEffect(
   let resolvedVisualEvidence: ResolvedReviewerVisualEvidence | undefined;
   let developerVisualScreenshots: ReturnType<typeof stageDeveloperVisualQaScreenshots> | undefined;
   let visualReview: ReviewerVisualReviewRequirement | undefined;
+  let repoHasWebSurface: boolean | undefined;
   // NOT-1087 repair round 3 + operator round: an approved required review
   // must have BOTH the desktop/375 pair actually available at this head AND
   // a recorded judgment of it. The prompt forbids a visual pass without
@@ -485,10 +487,14 @@ export async function runReviewerEffect(
     // The verified developer receipt's shot names/viewports count toward the
     // pair alongside CI captures (its copies are staged after CI staging).
     const visualQaRecordEarly = readLatestVisualQa(issue.id);
+    // A conventional entry name alone (`src/index.js`) requires visual review
+    // only when the checked-out repository has a web/visual surface.
+    repoHasWebSurface = repositoryHasWebSurface(worktreePath);
     visualReview = reviewerVisualReviewRequirement({
       acceptanceCriteria: taskSnapshot.acceptanceCriteria,
       changedFiles: changedFiles ?? undefined,
       diff,
+      repoHasWebSurface,
     });
     const developerScreenshotNames =
       visualQaRecordEarly?.kind === "receipt" &&
@@ -509,6 +515,7 @@ export async function runReviewerEffect(
       github: deps.github,
       fetcher: deps.visualEvidenceFetcher ?? null,
       visualReviewRequired: visualReview.required,
+      repoHasWebSurface,
       additionalScreenshotNames: developerScreenshotNames,
     });
     const visualEvidence = toReviewerVisualEvidenceInput(resolvedVisualEvidence);
@@ -580,6 +587,7 @@ export async function runReviewerEffect(
       operatorCriteria: operatorCriteria.length > 0 ? operatorCriteria : undefined,
       visualEvidence,
       changedFiles: changedFiles ?? undefined,
+      repoHasWebSurface,
       developerVisualScreenshots,
       visualQa: visualQaRecord ? { record: visualQaRecord, pinnedHeadSha: headSha } : undefined,
       prBody: prBody ?? undefined,

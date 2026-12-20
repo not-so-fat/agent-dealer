@@ -693,6 +693,10 @@ export interface ReviewerPromptInput {
    * paths parsed from `diff`, so callers that only supply a diff still get
    * the obligation. Absent derives solely from the diff headers. */
   changedFiles?: readonly string[] | null;
+  /** Whether the reviewed repository has a web/visual surface; `false` stops
+   * conventional entry names alone (`src/index.js`) from requiring visual
+   * review. Absent keeps the conservative default (`true`). */
+  repoHasWebSurface?: boolean;
   /** NOT-1087: read-only staged copies of the head-bound developer visual-QA
    * screenshots inside the reviewer worktree. Absent renders no staged
    * developer screenshots (the visual-review obligation still applies). */
@@ -1176,9 +1180,24 @@ function hasFrontEndToken(value: string): boolean {
   return normalized.split("-").some((part) => FRONT_END_TOKENS.has(part));
 }
 
+/**
+ * NOT-1323 follow-up (visual false positive): how a changed path triggers
+ * visual review. `"visual"` is a path that is front-end on its own (template,
+ * stylesheet, JSX, front-end segment/stem/marker). `"entry"` is a plain script
+ * matched ONLY by a conventional entry name (`src/index.js`, `main.ts`) —
+ * that name is front-end in a web repo but routine in a backend-only Node
+ * package, so it counts only when the repository has a web surface (see
+ * `reviewerVisualReviewRequirement`). `null` never triggers.
+ */
+export type VisualReviewPathKind = "visual" | "entry" | null;
+
 export function isVisualReviewChangedPath(file: string): boolean {
+  return classifyVisualReviewChangedPath(file) !== null;
+}
+
+export function classifyVisualReviewChangedPath(file: string): VisualReviewPathKind {
   const normalized = file.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-  if (!normalized) return false;
+  if (!normalized) return null;
   const segments = normalized.split("/").filter((s) => s.length > 0 && s !== ".");
   const base = segments[segments.length - 1] ?? "";
   const dot = base.lastIndexOf(".");
@@ -1186,38 +1205,41 @@ export function isVisualReviewChangedPath(file: string): boolean {
   const stem = dot > 0 ? base.slice(0, dot) : base;
   // Compound template names (`layout.blade.php`) end in a script extension,
   // so check the full basename before falling through to script handling.
-  if (/\.(blade|html)\.php$/.test(base)) return true;
+  if (/\.(blade|html)\.php$/.test(base)) return "visual";
   if (VISUAL_TEMPLATE_EXTENSIONS.has(ext) || VISUAL_STYLE_EXTENSIONS.has(ext) || VISUAL_JSX_EXTENSIONS.has(ext)) {
-    return true;
+    return "visual";
   }
   if (VISUAL_SCRIPT_EXTENSIONS.has(ext)) {
-    if (/\.(client|browser|web)\./.test(base)) return true;
+    if (/\.(client|browser|web)\./.test(base)) return "visual";
     // Clearly server-side or non-UI code: filename markers, a `server`
     // entry stem (`src/server.ts`), and plain-script test files.
-    if (/\.(server|backend|node)\./.test(base) || stem === "server" || stem === "backend") return false;
-    if (/\.(test|spec)\.(js|mjs|cjs|ts|mts|cts)$/.test(base)) return false;
+    if (/\.(server|backend|node)\./.test(base) || stem === "server" || stem === "backend") return null;
+    if (/\.(test|spec)\.(js|mjs|cjs|ts|mts|cts)$/.test(base)) return null;
     // Backend application trees veto before any front-end segment can
     // rescue them (`packages/server/src/…`, `apps/api/src/…`, `server/…`).
-    if (segments.some((s) => s === "server" || s === "backend" || s === "back-end")) return false;
-    if (segments[0] && BACK_END_TOP_LEVEL_SEGMENTS.has(segments[0])) return false;
-    if (segments[0] === "apps" && segments[1] && BACK_END_APP_SEGMENTS.has(segments[1])) return false;
-    if (segments.some((s) => hasFrontEndToken(s))) return true;
+    if (segments.some((s) => s === "server" || s === "backend" || s === "back-end")) return null;
+    if (segments[0] && BACK_END_TOP_LEVEL_SEGMENTS.has(segments[0])) return null;
+    if (segments[0] === "apps" && segments[1] && BACK_END_APP_SEGMENTS.has(segments[1])) return null;
+    if (segments.some((s) => hasFrontEndToken(s))) return "visual";
     const inAppsTree = segments[0] === "apps" && segments.length > 1;
     const inAppTree = segments[0] === "app";
     const inSourceTree = segments.includes("src") || inAppTree || inAppsTree;
-    if (inSourceTree && hasFrontEndToken(stem)) return true;
+    if (inSourceTree && hasFrontEndToken(stem)) return "visual";
     // Front-end stems count in app/src trees (`apps/admin/src/routes.ts`,
     // `src/routes.ts`); a generic entry stem alone does not rescue a neutral
     // `apps/<name>` tree (`apps/payments/src/index.ts`) — the app name says
     // nothing about front-end vs back-end, so downstream evidence must.
-    if (inSourceTree && FRONT_END_STEMS.has(stem)) return true;
+    if (inSourceTree && FRONT_END_STEMS.has(stem)) return "visual";
     // Conventional entries: a root-level entry file, or an entry stem
     // anywhere under a `src/` tree (`src/main.ts`, `src/App.ts`).
-    if (segments.length === 1 && ENTRY_STEMS.has(stem)) return true;
-    if (segments.includes("src") && ENTRY_STEMS.has(stem) && !inAppsTree && !inAppTree) return true;
-    return false;
+    // These match on the name alone, so they are `"entry"` — a weaker signal
+    // that requires a repository web surface (a backend-only package's
+    // `src/index.js` is not UI code).
+    if (segments.length === 1 && ENTRY_STEMS.has(stem)) return "entry";
+    if (segments.includes("src") && ENTRY_STEMS.has(stem) && !inAppsTree && !inAppTree) return "entry";
+    return null;
   }
-  return false;
+  return null;
 }
 
 /** Changed paths parsed from `diff --git a/... b/...` headers, in order. */
@@ -1254,13 +1276,21 @@ export function reviewerVisualReviewRequirement(opts: {
   acceptanceCriteria: string;
   changedFiles?: readonly string[] | null;
   diff?: string | null;
+  /** Whether the repository has a web/visual surface (see
+   * `repositoryHasWebSurface`). `false` drops paths matched only by a
+   * conventional entry name (`src/index.js`) unless another changed path is
+   * front-end on its own. Absent keeps the conservative default (`true`). */
+  repoHasWebSurface?: boolean;
 }): ReviewerVisualReviewRequirement {
   const candidates = [...(opts.changedFiles ?? []), ...changedPathsFromDiff(opts.diff ?? "")];
-  const visualChangedPaths = [
-    ...new Set(
-      candidates.map((p) => p.trim()).filter((p) => p.length > 0 && isVisualReviewChangedPath(p))
-    ),
-  ];
+  const classified = [
+    ...new Set(candidates.map((p) => p.trim()).filter((p) => p.length > 0)),
+  ].map((p) => ({ path: p, kind: classifyVisualReviewChangedPath(p) }));
+  const hasStrongVisualPath = classified.some((c) => c.kind === "visual");
+  const countEntries = opts.repoHasWebSurface !== false || hasStrongVisualPath;
+  const visualChangedPaths = classified
+    .filter((c) => c.kind === "visual" || (c.kind === "entry" && countEntries))
+    .map((c) => c.path);
   const screenshotMention = acceptanceCriteriaMentionScreenshots(opts.acceptanceCriteria);
   return {
     required: visualChangedPaths.length > 0 || screenshotMention,
@@ -1415,6 +1445,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     acceptanceCriteria: input.taskSnapshot.acceptanceCriteria,
     changedFiles: input.changedFiles,
     diff: input.diff,
+    repoHasWebSurface: input.repoHasWebSurface,
   });
   parts.push(...visualReviewRequiredSection(visualReview, input));
   // NOT-728: same session scratch root as the developer lane.
