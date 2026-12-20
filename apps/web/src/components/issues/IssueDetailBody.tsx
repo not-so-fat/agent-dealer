@@ -856,15 +856,17 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
                 Wait until {new Date(capWait.until).toLocaleString()}
               </p>
             </div>
-            <button
-              type="button"
-              className="btn-gold px-3 py-1.5 text-xs shrink-0 disabled:opacity-50"
-              disabled={busy}
-              title="Park this issue for a human — cancels the wait without touching the worktree; a resume continues with whichever agents are then set"
-              onClick={doParkForHuman}
-            >
-              Park for human
-            </button>
+            {issue.status !== "needs_human" && (
+              <button
+                type="button"
+                className="btn-gold px-3 py-1.5 text-xs shrink-0 disabled:opacity-50"
+                disabled={busy}
+                title="Park this issue for a human — cancels the wait without touching the worktree; a resume continues with whichever agents are then set"
+                onClick={doParkForHuman}
+              >
+                Park for human
+              </button>
+            )}
           </div>
         )}
 

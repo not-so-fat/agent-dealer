@@ -376,6 +376,25 @@ test("a usage-cap wait shows the wait notice with a Park for human action", () =
   assert.match(html, /Waiting on usage cap/);
   assert.match(html, /five_hour limit rejected/);
   assert.match(html, /Park for human/);
+
+  // NOT-1257: an already-parked (needs_human) issue keeps the wait banner
+  // visible but must not offer a second Park action that can only 409 — the
+  // capped wait is already done; resumption is via the human action.
+  const parked = renderBody(
+    detailFixture({
+      issue: issueFixture({ status: "needs_human", currentOwner: "human" }),
+      humanActions: [],
+      capWait: {
+        kind: "usage_capped",
+        until: "2026-10-04T12:00:00.000Z",
+        reason: "developer usage-capped until 2026-10-04T12:00:00.000Z",
+      },
+    }),
+    agentsFixture()
+  );
+  assert.match(parked, /Waiting on usage cap/);
+  assert.match(parked, /usage-capped until/);
+  assert.doesNotMatch(parked, /Park for human/);
 });
 
 test("a deck-outage wait reads as an Agent Deck wait, and no wait shows no park action", () => {
