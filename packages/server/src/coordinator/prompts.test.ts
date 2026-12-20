@@ -1250,6 +1250,21 @@ test("NOT-1250: developer prompt Required section carries the red-first instruct
     prompt.indexOf("````red-first") > prompt.indexOf("````pr-description"),
     "red-first block follows the pr-description block"
   );
+  // Repair finding: the pr-description line must not also say "end with" —
+  // only the red-first block (which follows it) ends the reply. Otherwise an
+  // agent can satisfy the pr-description sentence by omitting red-first.
+  assert.doesNotMatch(
+    prompt,
+    /end with exactly one block fenced by four backticks whose info string is `pr-description`/
+  );
+  assert.match(
+    prompt,
+    /include exactly one block fenced by four backticks whose info string is `pr-description`/
+  );
+  assert.match(
+    prompt,
+    /After the `pr-description` block, end with exactly one block fenced by four backticks whose info string is `red-first`/
+  );
 });
 
 test("NOT-1250: report-only re-ask prompt does not carry the red-first instruction", () => {
