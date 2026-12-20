@@ -667,6 +667,138 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   assert.equal(continuationG.round, 1, "continuation preserves the round");
   assert.equal(snapshotRuntime(continuationG.payloadJson), "cursor_local");
   cancelPending(issueG);
+
+  // Phase H — the only fallback carries an active capacity_recheck row
+  // (nonblocking: unknown probe past a stored reset, NOT-789). Dealer's
+  // admission/worker-loop policy resolves availability through
+  // resolveCapacityAvailability + availabilityBlocksRouting, under which a
+  // recheck row never blocks routing — so the reroute must still land on
+  // that profile instead of parking a viable continuation. (The old
+  // activeRuntimeCap filter excluded every active row and parked here.)
+  clearRuntimeAvailability("claude_code");
+  clearRuntimeAvailability("claude_code_meta");
+  clearRuntimeAvailability("cursor_local");
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — phase H test" });
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — phase H test" });
+  recordRuntimeAvailability({
+    runtime: "cursor_local",
+    unavailableUntil: capUntil,
+    reason: "cursor_local capacity unknown — re-checking shortly (phase H test)"});
+  const devCappedH = createAgent({ name: "nnn-dev-anthropic-cap-recheck", runtime: "claude_code", deckId });
+  const fallbackH = createAgent({ name: "000-aaa-recheck-fallback", runtime: "cursor_local", deckId });
+  const revH = createAgent({ name: "ooo-rev-h", runtime: "claude_code", deckId });
+  setAdmissionHealthCheckerForTests(async (agent) =>
+    agent.id === devCappedH.id || agent.id === fallbackH.id
+      ? { ok: true }
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — phase H test gate` });
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code" && snapshotModel(workItem.payloadJson) !== emberModel) {
+      recordRuntimeAvailability({
+        runtime: "claude_code",
+        unavailableUntil: capUntil,
+        reason: capReason,
+        evidence: { test: true }});
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: capReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
+    }
+    return cleanHandoff;
+  });
+  const repoH = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-h-"));
+  const issueH = createIssue({
+    title: "Recheck-only fallback still reroutes",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoH,
+    baseBranch: "main",
+    developerAgentId: devCappedH.id,
+    reviewerAgentId: revH.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  assert.equal(startWorkflow(issueH).ok, true);
+  await waitForDeveloperChange(issueH, devCappedH.id, "phase H reroute onto the capacity_recheck fallback");
+
+  const issueAfterH = getIssue(issueH)!;
+  assert.equal(issueAfterH.developerAgentId, fallbackH.id, "a nonblocking capacity_recheck row must not exclude the only viable fallback");
+  assert.equal(issueAfterH.reviewerAgentId, revH.id, "opposite assignment preserved");
+  assert.notEqual(issueAfterH.status, "needs_human", "rerouted — no park while an eligible alternative exists");
+  assert.equal(issueAfterH.infraAttempts, 0, "the cap exit spends no infra attempt");
+  const itemsH = listWorkItemsForIssue(issueH);
+  const continuationH = itemsH.find((i) => i.kind === "developer" && i.id !== itemsH[0]!.id)!;
+  assert.equal(continuationH.round, 1, "continuation preserves the round");
+  assert.equal(snapshotRuntime(continuationH.payloadJson), "cursor_local");
+  const continuationHPayload = JSON.parse(continuationH.payloadJson!) as { retryReason?: string };
+  assert.equal(continuationHPayload.retryReason, capRetryReason, "the NOT-117 retry framing rides the reroute");
+  cancelPending(issueH);
+
+  // Phase I — same shape, but the only healthy fallback's row is a VERIFIED
+  // cap (blocking availability). The resolver policy must still skip it and
+  // park visibly rather than reroute onto a capped profile.
+  clearRuntimeAvailability("claude_code");
+  clearRuntimeAvailability("claude_code_meta");
+  clearRuntimeAvailability("cursor_local");
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — phase I test" });
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — phase I test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — phase I test" });
+  const devCappedI = createAgent({ name: "ppp-dev-anthropic-cap-verified", runtime: "claude_code", deckId });
+  const fallbackI = createAgent({ name: "000-aaa-verified-fallback", runtime: "cursor_local", deckId });
+  const revI = createAgent({ name: "qqq-rev-i", runtime: "claude_code", deckId });
+  setAdmissionHealthCheckerForTests(async (agent) =>
+    agent.id === devCappedI.id || agent.id === fallbackI.id
+      ? { ok: true }
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — phase I test gate` });
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code" && snapshotModel(workItem.payloadJson) !== emberModel) {
+      recordRuntimeAvailability({
+        runtime: "claude_code",
+        unavailableUntil: capUntil,
+        reason: capReason,
+        evidence: { test: true }});
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: capReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
+    }
+    return cleanHandoff;
+  });
+  const repoI = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-i-"));
+  const issueI = createIssue({
+    title: "Verified-cap only fallback parks",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoI,
+    baseBranch: "main",
+    developerAgentId: devCappedI.id,
+    reviewerAgentId: revI.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  assert.equal(startWorkflow(issueI).ok, true);
+  await waitForDeveloperChange(issueI, devCappedI.id, "phase I park behind the verified-capped fallback");
+
+  const issueAfterI = getIssue(issueI)!;
+  assert.equal(issueAfterI.status, "needs_human", "verified-capped fallback is skipped — park visibly, never reroute onto it");
+  assert.equal(issueAfterI.developerAgentId, devCappedI.id, "assignment is unchanged while parked");
+  assert.equal(issueAfterI.reviewerAgentId, revI.id, "opposite assignment preserved");
+  assert.match(issueAfterI.currentIntent ?? "", new RegExp(`^developer usage-capped until ${capUntil.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.equal(issueAfterI.infraAttempts, 0, "the cap exit spends no infra attempt");
+  const itemsI = listWorkItemsForIssue(issueI);
+  assert.ok(!itemsI.some((i) => i.status === "pending" || i.status === "leased"), "exactly one continuation or a park — never a silent pending item");
+  assert.deepEqual(capWaitForIssue(issueI), { kind: "usage_capped", until: capUntil, reason: capReason }, "the API exposes the wait while parked");
+  const openI = listHumanActionsForIssue(issueI).filter((a) => a.status === "open");
+  assert.equal(openI.length, 1);
+  assert.match(openI[0]!.reason, /usage-capped until/);
+  const parkPreviewI = openI[0]!.continuationPreviewJson
+    ? (JSON.parse(openI[0]!.continuationPreviewJson) as {
+        resumeRole?: string;
+        developerPayload?: { retryReason?: string } } )
+    : null;
+  assert.equal(parkPreviewI?.resumeRole, "developer", "the park names the developer continuation");
+  assert.equal(parkPreviewI?.developerPayload?.retryReason, capRetryReason, "committed-work retry context is persisted on the human action");
   setAdmissionHealthCheckerForTests(null);
 });
 
