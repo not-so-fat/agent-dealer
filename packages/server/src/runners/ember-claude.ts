@@ -27,7 +27,7 @@ export const META_API_KEY_ENV = "META_API_KEY";
 
 /**
  * Operator Muse login file — `$XDG_CONFIG_HOME/muse/auth.json` or `~/.config/muse/auth.json`.
- * Same resolution as cli-env.ts `resolveMuseAuthFile` / muse-config-core `defaultOperatorAuthPath`.
+ * Same resolution as cli-env.ts `resolveMuseAuthFile` and the Muse launcher's operator auth path.
  */
 export function metaAuthFilePath(env: NodeJS.ProcessEnv = process.env): string {
   const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(env.HOME ?? os.homedir(), ".config");
