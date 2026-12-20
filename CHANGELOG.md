@@ -4,6 +4,17 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.5.0 — 2026-12-20
+
+Ember Dev developer agent and usage-capped worker reroute
+
+### Changes
+
+- NOT-1257: Reroute usage-capped Dealer workers or park the issue visibly (#329)
+- NOT-1256: Add Ember Dev developer agent (Claude Code on Meta muse-ember-1.1) (#328)
+- NOT-1251: Require red-first proof before the Dealer reviewer approves feature and bug-fix work (#327)
+- NOT-1250: Record red-first proof for each new test in the Dealer developer handoff (#326)
+
 ## 1.4.18 — 2026-12-18
 
 Linear dependency-fetch fix (PR 318) so one malformed externalId cannot stall queued issues
