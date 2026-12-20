@@ -44,6 +44,7 @@ import {
   type VisualEvidenceFetcher,
 } from "./reviewer-visual-evidence.js";
 import { readLatestVisualQa } from "./visual-qa.js";
+import { readRedFirstProof } from "./red-first-proof.js";
 import { guidanceForNextSession } from "./guidance.js";
 import { realReviewerSpawn, reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
 import {
@@ -560,6 +561,10 @@ export async function runReviewerEffect(
       visualQa: visualQaRecord ? { record: visualQaRecord, pinnedHeadSha: headSha } : undefined,
       prBody: prBody ?? undefined,
       operatorAttestations: operatorAttestations.length > 0 ? operatorAttestations : undefined,
+      // NOT-1251: the latest red_first_proof artifact (never throws — an
+      // absent/unusable proof reads as its state, which the prompt renders;
+      // non-feature/bug-fix reviews ignore it byte-for-byte).
+      redFirstProof: readRedFirstProof(issue.id),
     });
 
     // NOT-83 review finding — see developer-effect.ts's identical check for the full

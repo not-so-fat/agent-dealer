@@ -37,6 +37,10 @@ import {
   type OperatorCriterion,
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput } from "./reviewer-visual-evidence.js";
+import type {
+  RedFirstProof as RedFirstProofRecord,
+  RedFirstProofRead,
+} from "./red-first-proof.js";
 
 export interface TaskSnapshot {
   title: string;
@@ -697,12 +701,164 @@ export interface ReviewerPromptInput {
    * screenshots inside the reviewer worktree. Absent renders no staged
    * developer screenshots (the visual-review obligation still applies). */
   developerVisualScreenshots?: StagedVisualQaScreenshots | null;
+  /** NOT-1251: the developer's recorded red-first proof for this issue (the
+   * latest `red_first_proof` artifact, read by the coordinator). Rendered —
+   * and gated on — only for `feature` / `bug fix` execution contracts; every
+   * other review ignores it so its prompt stays byte-for-byte unchanged. */
+  redFirstProof?: RedFirstProofInput | null;
+}
+
+/** NOT-1251: what the reviewer prompt accepts as red-first proof input —
+ * the coordinator's read state (`ok`/`missing`/`malformed`), or a bare proof
+ * record. */
+export type RedFirstProofInput = RedFirstProofRead | RedFirstProofRecord;
+
+/** NOT-1251: the red-first approval gate applies only to feature and
+ * bug-fix contracts. `refactor`, `investigation`, `split child`, and
+ * contract-free reviews never see the proof section or the gate. */
+export function redFirstGateApplies(
+  contract: ExecutionContractV1 | null | undefined
+): boolean {
+  return contract?.executionMode === "feature" || contract?.executionMode === "bug fix";
+}
+
+interface NormalizedRedFirstProof {
+  state: "ok" | "missing" | "malformed";
+  error?: string;
+  headSha?: string;
+  entries: Array<{
+    criterion: string;
+    test: string;
+    command: string;
+    preFixExcerpt: string;
+    headResult: string;
+  }>;
+  exemptions: Array<{ criterion: string; reason: string }>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
+}
+
+function stringField(record: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string") return value;
+  }
+  return "";
+}
+
+/**
+ * NOT-1251: fold the accepted input shapes (read state, nested proof, or a
+ * bare proof record) into one rendering shape. Field aliases cover the
+ * naming variants the artifact writers use; canonical names win.
+ */
+function normalizeRedFirstProof(input: unknown): NormalizedRedFirstProof {
+  const record = asRecord(input);
+  if (!record) {
+    return { state: "missing", error: "no red_first_proof artifact recorded for this issue", entries: [], exemptions: [] };
+  }
+  const state = typeof record.state === "string" ? record.state : null;
+  if (state === "missing" || state === "malformed") {
+    return {
+      state,
+      error: stringField(record, "error") || `red-first proof state: ${state}`,
+      entries: [],
+      exemptions: [],
+    };
+  }
+  const proof = asRecord(record.proof) ?? record;
+  const entriesRaw = Array.isArray(proof.entries) ? proof.entries : [];
+  const exemptionsRaw = Array.isArray(proof.exemptions) ? proof.exemptions : [];
+  return {
+    state: "ok",
+    headSha: stringField(proof, "headSha", "recordedHeadSha", "head") || undefined,
+    entries: entriesRaw.map((raw) => {
+      const entry = asRecord(raw) ?? {};
+      return {
+        criterion: stringField(entry, "criterion"),
+        test: stringField(entry, "test", "testName"),
+        command: stringField(entry, "command"),
+        preFixExcerpt: stringField(entry, "preFixExcerpt", "preFixOutput", "beforeExcerpt", "excerpt"),
+        headResult: stringField(entry, "headResult", "result", "headOutput"),
+      };
+    }),
+    exemptions: exemptionsRaw.map((raw) => {
+      const exemption = asRecord(raw) ?? {};
+      return {
+        criterion: stringField(exemption, "criterion"),
+        reason: stringField(exemption, "reason", "explanation"),
+      };
+    }),
+  };
+}
+
+/**
+ * NOT-1251: the recorded red-first proof — each entry's criterion, test,
+ * command, pre-fix excerpt and head result, each exemption with its reason,
+ * and the recorded head SHA beside the reviewed head SHA. Missing or
+ * malformed state renders with its error so the reviewer can name it.
+ * Rendered only under the feature/bug-fix gate; anything else renders
+ * nothing so those prompts stay byte-for-byte.
+ */
+function redFirstProofSection(
+  contract: ExecutionContractV1 | null | undefined,
+  input: RedFirstProofInput | null | undefined,
+  reviewedHeadSha: string
+): string[] {
+  if (!redFirstGateApplies(contract)) return [];
+  const proof = normalizeRedFirstProof(input);
+  if (proof.state !== "ok") {
+    return [
+      `## Red-first proof`,
+      `Red-first proof state: ${proof.state} — ${proof.error}. No test was recorded as failing on the pre-fix code for this head. Approval requires convincing red-first proof (see the verdict rules below): name this state as a "blocking" finding with fingerprint "red-first-proof-missing" — never "escalated", and never set "productScopeQuestion" for it.`,
+      ``,
+    ];
+  }
+  const lines = [
+    `## Red-first proof`,
+    `Recorded head: \`${proof.headSha ?? "(unknown)"}\` · Reviewed head: \`${reviewedHeadSha}\``,
+  ];
+  if (proof.headSha && proof.headSha.toLowerCase() !== reviewedHeadSha.trim().toLowerCase()) {
+    lines.push(
+      `The recorded head SHA differs from the reviewed head SHA — this proof is stale unless the diff since the recorded head leaves the listed test files unchanged.`
+    );
+  }
+  lines.push(``);
+  if (proof.entries.length === 0) {
+    lines.push(`Entries: (none recorded — no test was recorded as failing on the pre-fix code)`);
+  } else {
+    lines.push(`Entries (each test failed on the pre-fix code and passes at head, as recorded):`);
+    for (const entry of proof.entries) {
+      lines.push(
+        `- Criterion: ${entry.criterion}`,
+        `  Test: ${entry.test}`,
+        `  Command: \`${entry.command}\``,
+        `  Pre-fix failure excerpt:`,
+        "```",
+        entry.preFixExcerpt,
+        "```",
+        `  Head result: ${entry.headResult}`
+      );
+    }
+  }
+  lines.push(``);
+  if (proof.exemptions.length === 0) {
+    lines.push(`Exemptions: (none recorded)`);
+  } else {
+    lines.push(`Exemptions:`);
+    for (const exemption of proof.exemptions) {
+      lines.push(`- Criterion: ${exemption.criterion} — reason: ${exemption.reason}`);
+    }
+  }
+  lines.push(``);
+  return lines;
 }
 
 const REVIEWER_RESULT_SHAPE =
   '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0}],"risks":["..."],"productScopeQuestion":"..."}';
 
-function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false): string[] {
+function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false, redFirstGate = false): string[] {
   // Verdict table matches docs/PRD_ISSUE_COORDINATION.md §6.4 / design NOT-150 — do not drift.
   return [
     `## Required final JSON block`,
@@ -727,6 +883,14 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
       ? [
           `- Visual-review gate: "approved" additionally requires the visual review above — the actual current-head screenshots for each changed screen opened and judged at BOTH desktop width (1440px or wider) and exactly 375px, recorded in "evidenceAssessment" (image, width, observations per screen/width), with no visual blocking finding — or, when a required image is unavailable, the exact gap recorded as \`visual QA: not run (<screen>, <width needed>, <what was available or stale>)\` with no visual pass claimed. Passing functional criteria alone never records a visual pass for a UI-affecting change.`,
           `- Visual defects and missing evidence: a fixable defect at either width is a "blocking" finding (use "changes_requested" even when every functional requirement passes); a defect the ticket/acceptance criteria literally mandate is a blocking conflict — "escalated" with a specific "productScopeQuestion" naming the mandated defect. Missing evidence is operator evidence, not product scope and not a defect: never escalate it or set "productScopeQuestion" for it, add NO blocking finding solely for unavailable evidence, and judge the code alone — Dealer's operator_verification gate holds the merge until a human operator supplies, verifies, or waives the missing screenshots, so no coding round starts solely for unavailable evidence.`,
+        ]
+      : []),
+    // NOT-1251: the red-first gate rides with the verdict rules, only for
+    // feature / bug-fix contracts (see `redFirstGateApplies`) — every other
+    // review keeps exactly the rules above.
+    ...(redFirstGate
+      ? [
+          `- Red-first gate: "approved" additionally requires convincing red-first proof for this feature or bug fix contract (see "## Red-first proof" above). Every acceptance criterion not tagged [ci] or [operator] must either have a red-first entry whose test appears in the diff, or an exemption whose reason you accept. Judge each entry's pre-fix excerpt: it must show the defect the criterion describes, not an unrelated error such as an import failure or a syntax error. The proof's recorded head SHA must equal the reviewed head, or the diff since that SHA must leave the listed test files unchanged. Name the red-first status for each criterion in "evidenceAssessment". A missing, malformed, stale or unconvincing proof is a "blocking" finding with fingerprint "red-first-proof-missing" (absent or unusable proof, or a criterion with neither an entry nor an accepted exemption) or "red-first-proof-weak" (the excerpt shows an unrelated error, the entry's test is not in the diff, or the recorded head is stale). Missing red-first proof is a code-round finding: never "escalated", and never set "productScopeQuestion" for it.`,
         ]
       : []),
     // NOT-303: a missing screenshot is never a pass. Some runtimes (Muse Code: the
@@ -1219,6 +1383,11 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   if (input.checksSummary) {
     parts.push(`## CI checks`, input.checksSummary, ``);
   }
+  // NOT-1251: the recorded red-first proof, right after the implementation
+  // conclusion and CI checks — feature/bug-fix contracts only (the section
+  // itself returns nothing for every other mode, so those prompts stay
+  // byte-for-byte).
+  parts.push(...redFirstProofSection(input.taskSnapshot.executionContract, input.redFirstProof, input.headSha));
   // NOT-384: SHA-bound CI captures for this head (or the missing/failed
   // notice) — rendered only when the coordinator resolved visual evidence.
   parts.push(...visualEvidenceSection(input.visualEvidence));
@@ -1256,7 +1425,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   parts.push(...visualReviewRequiredSection(visualReview, input));
   // NOT-728: same session scratch root as the developer lane.
   parts.push(SESSION_SCRATCH_PROMPT_LINE);
-  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required));
+  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract)));
 
   return parts.join("\n");
 }
