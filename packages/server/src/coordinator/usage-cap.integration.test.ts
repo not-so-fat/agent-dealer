@@ -92,6 +92,15 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
       return null;
     }
   };
+  const snapshotModel = (payloadJson: string | null): string | null => {
+    if (!payloadJson) return null;
+    try {
+      const snap = (JSON.parse(payloadJson) as { profileSnapshot?: string }).profileSnapshot;
+      return snap ? ((JSON.parse(snap) as { model?: string | null }).model ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
   const capRetryReason = "usage cap after local commits — continue preserved branch dealer-cap-reroute";
   // Simulated five-hour rejection: a Claude session exits capped; any other
   // runtime completes cleanly so the continuation's routing is observable.
@@ -236,6 +245,10 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   // Phase C — a reviewer exit parks the same way, pinned head preserved.
   // Clear the Cursor/Codex caps so the developer round runs; Claude stays
   // capped, and the unhealthy Codex profile must not receive the reroute.
+  // Round 4: the opposite (Cursor developer) profile is no longer excluded
+  // from fallback by assignment alone, so gate it reviewer-unhealthy here —
+  // with the Codex profile unhealthy and every Claude profile on the capped
+  // Anthropic account, no eligible alternative remains and the park holds.
   clearRuntimeAvailability("cursor_local");
   clearRuntimeAvailability("codex_local");
   clearRuntimeAvailability("claude_code");
@@ -251,6 +264,12 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
       prNumber: 7,
       prUrl: "https://example.test/pr/7"};
   });
+  setAdmissionHealthCheckerForTests(async (agent, role) =>
+    agent.id === devUnhealthy.id
+      ? { ok: false, reason: `developer unhealthy: ${agent.name} — invalid auth (test)` }
+      : role === "reviewer" && agent.id === devFallback.id
+        ? { ok: false, reason: `reviewer unhealthy: ${agent.name} — cannot review (phase C test gate)` }
+        : { ok: true });
   const repoC = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-c-"));
   const issueC = createIssue({
     title: "Reviewer cap exhausted",
@@ -433,6 +452,216 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
     setAdmissionHealthCheckerForTests(null);
     await ticking.catch(() => {});
   }
+
+  // Round 4 phases E–G: capacity accounts (NOT-1256) and the opposite
+  // assignment. Claude Dev and Ember Dev share runtime `claude_code` but
+  // draw from independent accounts (`claude_code` vs `claude_code_meta`), so
+  // fallback filtering must compare capacity accounts, not runtimes; and a
+  // profile holding the opposite assignment may still take the capped role
+  // (roles run sequentially, opposite field unchanged).
+  const emberModel = "muse-ember-1.1"; // NOT-1256 Ember Dev model (Meta account)
+  const cleanHandoff = {
+    kind: "clean_handoff",
+    branch: "dealer-cap-reroute",
+    headSha: "abc123",
+    baseSha: "base1",
+    prNumber: 7,
+    prUrl: "https://example.test/pr/7"} as const;
+  const cancelPending = (issueId: string): void => {
+    for (const item of listWorkItemsForIssue(issueId)) {
+      if (item.status === "pending") cancelWorkItem(item.id);
+    }
+  };
+  const waitForDeveloperChange = async (
+    issueId: string,
+    fromDeveloperId: string,
+    label: string,
+  ): Promise<void> => {
+    const deadline = Date.now() + 10_000;
+    let current = getIssue(issueId)!;
+    while (current.developerAgentId === fromDeveloperId && current.status !== "needs_human") {
+      assert.ok(
+        Date.now() < deadline,
+        `timed out waiting for ${label}; last status=${current.status} developer=${current.developerAgentId}`,
+      );
+      await runCoordinatorTick();
+      await drainCoordinator();
+      await new Promise((r) => setTimeout(r, 10));
+      current = getIssue(issueId)!;
+    }
+  };
+
+  // Phase E — Anthropic-capped Claude Dev reroutes to Ember Dev (Meta
+  // account uncapped) despite the shared `claude_code` runtime.
+  for (const prior of [issueA, issueB, issueC, issueD]) cancelPending(prior);
+  clearRuntimeAvailability("claude_code");
+  clearRuntimeAvailability("claude_code_meta");
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — phase E test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — phase E test" });
+  setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  const devAnthropicE = createAgent({ name: "iii-dev-anthropic-cap", runtime: "claude_code", deckId });
+  const emberE = createAgent({ name: "000-ember-dev", runtime: "claude_code", deckId, defaultModel: emberModel });
+  const revE = createAgent({ name: "jjj-rev-e", runtime: "codex_local", deckId });
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code" && snapshotModel(workItem.payloadJson) !== emberModel) {
+      recordRuntimeAvailability({
+        runtime: "claude_code",
+        unavailableUntil: capUntil,
+        reason: capReason,
+        evidence: { test: true }});
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: capReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
+    }
+    return cleanHandoff;
+  });
+  const repoE = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-e-"));
+  const issueE = createIssue({
+    title: "Anthropic cap reroutes to Ember Dev",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoE,
+    baseBranch: "main",
+    developerAgentId: devAnthropicE.id,
+    reviewerAgentId: revE.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  assert.equal(startWorkflow(issueE).ok, true);
+  await waitForDeveloperChange(issueE, devAnthropicE.id, "phase E reroute off the capped Anthropic developer");
+
+  const issueAfterE = getIssue(issueE)!;
+  assert.equal(issueAfterE.developerAgentId, emberE.id, "Anthropic cap must not exclude the uncapped Ember (Meta account) fallback");
+  assert.equal(issueAfterE.reviewerAgentId, revE.id, "opposite assignment preserved");
+  assert.equal(issueAfterE.status, "developing", "rerouted — no idle active status, no park");
+  assert.equal(issueAfterE.infraAttempts, 0, "the cap exit spends no infra attempt");
+  const itemsE = listWorkItemsForIssue(issueE);
+  const continuationE = itemsE.find((i) => i.kind === "developer" && i.id !== itemsE[0]!.id)!;
+  assert.equal(continuationE.round, 1, "continuation preserves the round");
+  assert.equal(snapshotRuntime(continuationE.payloadJson), "claude_code");
+  assert.equal(snapshotModel(continuationE.payloadJson), emberModel, "continuation runs on Ember Dev");
+  const continuationEPayload = JSON.parse(continuationE.payloadJson!) as { retryReason?: string };
+  assert.equal(continuationEPayload.retryReason, capRetryReason, "the NOT-117 retry framing rides the reroute");
+  const deferredE = listWorkflowEventsForIssue(issueE).find((e) => e.type === "worker.deferred")!;
+  assert.ok(deferredE, "cap evidence is on the timeline");
+  const deferredEPayload = deferredE.payloadJson ? (JSON.parse(deferredE.payloadJson) as Record<string, unknown>) : {};
+  assert.equal(deferredEPayload.until, capUntil, "absolute reset time recorded");
+  assert.equal(deferredEPayload.reason, capReason);
+  assert.equal(deferredEPayload.provider, "claude_code");
+  cancelPending(issueE);
+
+  // Phase F — Ember-capped developer: Meta-capped Ember candidates are
+  // skipped (their cap lives under `claude_code_meta`, never `claude_code`);
+  // the uncapped Anthropic Claude profile receives the role.
+  clearRuntimeAvailability("claude_code");
+  clearRuntimeAvailability("claude_code_meta");
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — phase F test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — phase F test" });
+  setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  const metaReason = "claude_code_meta usage capped — five_hour limit rejected (phase F test)";
+  const devEmberF = createAgent({ name: "kkk-dev-ember-cap", runtime: "claude_code", deckId, defaultModel: emberModel });
+  const emberCandidateF = createAgent({ name: "000-ember-candidate", runtime: "claude_code", deckId, defaultModel: emberModel });
+  const claudeCandidateF = createAgent({ name: "001-claude-candidate", runtime: "claude_code", deckId });
+  const revF = createAgent({ name: "lll-rev-f", runtime: "codex_local", deckId });
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code" && snapshotModel(workItem.payloadJson) === emberModel) {
+      recordRuntimeAvailability({
+        runtime: "claude_code_meta",
+        unavailableUntil: capUntil,
+        reason: metaReason,
+        evidence: { test: true }});
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: metaReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
+    }
+    return cleanHandoff;
+  });
+  const repoF = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-f-"));
+  const issueF = createIssue({
+    title: "Ember cap reroutes to Claude Dev",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoF,
+    baseBranch: "main",
+    developerAgentId: devEmberF.id,
+    reviewerAgentId: revF.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  assert.equal(startWorkflow(issueF).ok, true);
+  await waitForDeveloperChange(issueF, devEmberF.id, "phase F reroute off the capped Ember developer");
+
+  const issueAfterF = getIssue(issueF)!;
+  assert.equal(issueAfterF.developerAgentId, claudeCandidateF.id, "Meta-capped Ember candidates are skipped; uncapped Claude receives the role");
+  assert.notEqual(issueAfterF.developerAgentId, emberCandidateF.id, "the capped Ember candidate never receives the continuation");
+  assert.equal(issueAfterF.reviewerAgentId, revF.id, "opposite assignment preserved");
+  assert.equal(issueAfterF.status, "developing", "rerouted — no idle active status, no park");
+  assert.equal(issueAfterF.infraAttempts, 0, "the cap exit spends no infra attempt");
+  const itemsF = listWorkItemsForIssue(issueF);
+  const continuationF = itemsF.find((i) => i.kind === "developer" && i.id !== itemsF[0]!.id)!;
+  assert.equal(continuationF.round, 1, "continuation preserves the round");
+  assert.equal(snapshotRuntime(continuationF.payloadJson), "claude_code");
+  assert.notEqual(snapshotModel(continuationF.payloadJson), emberModel, "continuation runs on Claude Dev (Anthropic account), not Ember");
+  cancelPending(issueF);
+
+  // Phase G — the only healthy uncapped alternative is the profile already
+  // assigned to the opposite role. It takes the capped role too; the
+  // opposite assignment is preserved (same profile, both fields).
+  clearRuntimeAvailability("claude_code");
+  clearRuntimeAvailability("claude_code_meta");
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — phase G test" });
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — phase G test" });
+  // cursor_local deliberately uncapped: the dual-use reviewer profile is
+  // the only alternative on an uncapped account (prior Cursor profiles sort
+  // after it by name and must not win).
+  setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  const devAnthropicG = createAgent({ name: "mmm-dev-anthropic-cap", runtime: "claude_code", deckId });
+  const dualUseG = createAgent({ name: "000-dual-use-rev", runtime: "cursor_local", deckId });
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code") {
+      recordRuntimeAvailability({
+        runtime: "claude_code",
+        unavailableUntil: capUntil,
+        reason: capReason,
+        evidence: { test: true }});
+      return {
+        kind: "usage_capped",
+        until: capUntil,
+        reason: capReason,
+        resume: { retryReason: capRetryReason }} satisfies DeveloperOutcome;
+    }
+    return cleanHandoff;
+  });
+  const repoG = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-g-"));
+  const issueG = createIssue({
+    title: "Opposite-assigned only fallback reroutes",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoG,
+    baseBranch: "main",
+    developerAgentId: devAnthropicG.id,
+    reviewerAgentId: dualUseG.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  assert.equal(startWorkflow(issueG).ok, true);
+  await waitForDeveloperChange(issueG, devAnthropicG.id, "phase G reroute onto the opposite-assigned profile");
+
+  const issueAfterG = getIssue(issueG)!;
+  assert.equal(issueAfterG.developerAgentId, dualUseG.id, "opposite-assigned healthy profile reroutes onto the capped role");
+  assert.equal(issueAfterG.reviewerAgentId, dualUseG.id, "opposite assignment preserved — the same profile now holds both");
+  assert.equal(issueAfterG.status, "developing", "rerouted — no idle active status, no park");
+  assert.equal(issueAfterG.infraAttempts, 0, "the cap exit spends no infra attempt");
+  const itemsG = listWorkItemsForIssue(issueG);
+  const continuationG = itemsG.find((i) => i.kind === "developer" && i.id !== itemsG[0]!.id)!;
+  assert.equal(continuationG.round, 1, "continuation preserves the round");
+  assert.equal(snapshotRuntime(continuationG.payloadJson), "cursor_local");
+  cancelPending(issueG);
+  setAdmissionHealthCheckerForTests(null);
 });
 
 test("pending item on capped runtime is not spawned before until (pre-spawn deferral)", async () => {
