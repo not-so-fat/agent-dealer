@@ -670,14 +670,24 @@ async function resumeOperatorCleanSync(
       ),
     };
   }
-  recordMergeApproval({
-    issueId: issue.id,
-    workflowInstanceId,
-    headSha: syncedHeadSha,
-    source: "operator",
-    stage: "final_review",
-    round: issue.currentRound,
-  });
+  // NOT-1323 repair: re-pin the issue record to the synced head in the same
+  // transaction as its approval, so the durable head, the approval, and the
+  // pinned merge agree — a crash in the gap recovers through the audit proof
+  // above instead of leaving `issues.head_sha` at the pre-sync head.
+  getDb().transaction(() => {
+    const current = getIssue(issue.id);
+    if (current?.status === "final_review" && current.headSha !== syncedHeadSha) {
+      transitionIssue(issue.id, "final_review", { headSha: syncedHeadSha });
+    }
+    recordMergeApproval({
+      issueId: issue.id,
+      workflowInstanceId,
+      headSha: syncedHeadSha,
+      source: "operator",
+      stage: "final_review",
+      round: issue.currentRound,
+    });
+  })();
   const merged = await checkedSyncRetry(issue, workflowInstanceId)({
     cwd: cwd.cwd,
     number: issue.prNumber!,
@@ -1438,10 +1448,15 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       }
     }
     // NOT-961: only a confirmed merge marks the operator round merged.
+    // NOT-1323 repair: the completed row reports the head actually merged —
+    // the latest recorded approval, which a clean operator carry-over has
+    // re-pointed at the synced head — never a stale pre-sync head.
     const operatorRound = mergeableOperatorRound(issueId, active.id);
+    const mergedHeadSha = readMergeApproval(issueId, active.id)?.headSha ?? current.headSha;
     transitionIssue(issueId, "done", {
       currentOwner: "system",
       currentIntent: operatorRound ? "Merged operator-validated PR" : "Merged approved PR",
+      headSha: mergedHeadSha,
     });
     if (operatorRound) {
       updateOperatorRound(issueId, { outcome: "merged", holdReason: null });
@@ -1455,7 +1470,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         round: current.currentRound,
         payload: {
           prNumber: current.prNumber,
-          headSha: operatorRound.validatedHeadSha,
+          headSha: mergedHeadSha ?? operatorRound.validatedHeadSha,
           alreadyMerged: merge.ok && merge.alreadyMerged === true,
         },
       });

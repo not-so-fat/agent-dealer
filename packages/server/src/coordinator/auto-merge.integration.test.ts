@@ -446,11 +446,15 @@ async function parkForAutoMerge(issueId: string, opts: { approve?: boolean } = {
   const { transitionIssue } = await import("../repository/issues.js");
   transitionIssue(issueId, "reviewing", { currentOwner: "reviewer", currentIntent: "reviewing" });
   getDb().exec("DELETE FROM work_items");
+  // NOT-1323 repair: preserve the handed-off PR identity (the two-PR
+  // sequence hands the second issue off as PR 43); only issues parked
+  // without a handoff fall back to the shared PR 42 fixture.
+  const existing = getIssue(issueId)!;
   transitionIssue(issueId, "final_review", {
     currentOwner: "system",
     currentIntent: AUTO_MERGE_INTENT,
-    prNumber: 42,
-    prUrl: "https://gh/pr/42",
+    prNumber: existing.prNumber ?? 42,
+    prUrl: existing.prUrl ?? "https://gh/pr/42",
   });
   const issue = getIssue(issueId)!;
   if (opts.approve !== false && issue.headSha) {
@@ -1446,6 +1450,8 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     assert.equal(scanEvents[0]!.action, "clean");
     assert.equal(scanEvents[0]!.mergedIssueId, firstIssueId);
     assert.equal(getIssue(issueId)!.status, "final_review");
+    assert.equal(getIssue(issueId)!.prNumber, 43, "the second PR keeps its distinct identity");
+    assert.equal(getIssue(firstIssueId)!.prNumber, 42, "the first PR is PR 42");
     assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: B });
     assert.equal(getOperatorRoundForIssue(issueId)?.outcome, "awaiting_merge");
     assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
@@ -1487,8 +1493,13 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     );
     assert.deepEqual(mergeCalls, [
       { cwd: local, number: 42, expectedHeadSha: "abc123" },
-      { cwd: local, number: 42, expectedHeadSha: syncedSha },
+      { cwd: local, number: 43, expectedHeadSha: syncedSha },
     ]);
+    assert.equal(
+      getIssue(issueId)!.headSha,
+      syncedSha,
+      "the completed issue reports the synced head Dealer merged, not the pre-sync head"
+    );
     assert.ok(checksPolls >= 1, "expected the checks poll to re-run on the synced head");
     assert.equal(branchContains(origin, landedSha, "pr-two"), true, "synced branch contains the new main tip");
     assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: syncedSha });
@@ -1651,7 +1662,12 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
       0,
       "recovery carries the approval over without a re-review round"
     );
-    assert.deepEqual(mergeCalls, [{ cwd: local, number: 42, expectedHeadSha: syncedSha }]);
+    assert.deepEqual(mergeCalls, [{ cwd: local, number: 43, expectedHeadSha: syncedSha }]);
+    assert.equal(
+      getIssue(issueId)!.headSha,
+      syncedSha,
+      "crash recovery re-pins the completed issue to the synced head it merged"
+    );
     assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: syncedSha });
     assert.equal(getOperatorRoundForIssue(issueId)?.outcome, "merged");
     assert.equal(originTip(origin, "pr-crash"), syncedSha, "recovery pushes no second sync");
