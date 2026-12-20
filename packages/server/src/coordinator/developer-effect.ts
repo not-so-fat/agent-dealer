@@ -1082,11 +1082,31 @@ async function runPublishOnlyHandoff(
     // NOT-1250: publication is now verified (remoteHead === PR head) — bind
     // the proof recorded by the original attempt to the published head. This
     // path has no transcript to re-extract from, so the rebind carries the
-    // stored state/proof forward unchanged.
+    // stored state/proof forward unchanged. The payload names the
+    // originating attempt's session (`redFirstProofSessionId`, set when the
+    // publish-only item was enqueued); a reclaim whose dead attempt never
+    // recorded a proof carries its session too, finds no row, and binds
+    // nothing — an earlier round's proof must never be re-labelled onto a
+    // head it never exercised. Items enqueued before that field existed
+    // fall back to the latest unbound row inside the rebind helper.
+    let redFirstSourceSession: string | null | undefined;
+    try {
+      const parsedPayload = workItem.payloadJson
+        ? (JSON.parse(workItem.payloadJson) as { redFirstProofSessionId?: unknown })
+        : {};
+      if (typeof parsedPayload.redFirstProofSessionId === "string") {
+        redFirstSourceSession = parsedPayload.redFirstProofSessionId;
+      } else if (parsedPayload.redFirstProofSessionId === null) {
+        redFirstSourceSession = null;
+      }
+    } catch {
+      redFirstSourceSession = undefined;
+    }
     rebindRedFirstProofToPublishedHead({
       issueId: issue.id,
       workerSessionId: sessionId,
       headSha: remoteHead,
+      sourceWorkerSessionId: redFirstSourceSession,
     });
 
     milestone("checks.started", `Developer · waiting on checks (publish retry, round ${round})`, {
@@ -2425,10 +2445,12 @@ export async function runDeveloperEffect(
     // NOT-1250: the published head is now verified (localHead === PR head).
     // Replace the conclusion-time null-bound record with one bound to it, so
     // the latest artifact claims a head only once publication is verified.
+    // Scoped to this session: only the proof this attempt recorded binds.
     rebindRedFirstProofToPublishedHead({
       issueId: issue.id,
       workerSessionId: sessionId,
       headSha: localHead,
+      sourceWorkerSessionId: sessionId,
     });
 
     if (prAlreadyExisted && prDescription) {

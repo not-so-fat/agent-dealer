@@ -306,7 +306,19 @@ function reclaimPayloadJson(item: WorkItem, reason: string, republish: Publishab
   return JSON.stringify({
     ...payload,
     retryReason: reason,
-    ...(republish ? { publishOnly: true, branch: republish.branch } : {}),
+    ...(republish
+      ? {
+          publishOnly: true,
+          branch: republish.branch,
+          // NOT-1250: the reclaimed attempt is the only session whose proof
+          // this republish may bind. It died before any conclusion-time
+          // record in the presumed-dead case, so the scoped rebind finds
+          // no row and binds nothing — an earlier round's proof is never
+          // re-labelled onto the recovered head. (Null when the dead item
+          // never had a session: provenance known absent.)
+          redFirstProofSessionId: item.workerSessionId ?? null,
+        }
+      : {}),
   });
 }
 
