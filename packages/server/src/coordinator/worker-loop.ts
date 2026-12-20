@@ -342,11 +342,21 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
     safeCompleteSession(session.id, "failed", { error: String(err) });
     return;
   }
-  clearInterval(heartbeat);
-
+  // NOT-1257 (repair): keep the heartbeat running through applyCompletion. The
+  // usage-capped route probes fallback health (Deck + sequential per-profile
+  // checks, seconds each) before its CAS; clearing the heartbeat at the effect
+  // boundary let the lease expire mid-selection, so recovery reclaimed and
+  // deferred the item behind an active status and the late completion lost
+  // the CAS. Aborting the (already-finished) effect on a lost lease is harmless.
+  //
   // The completion CAS is fenced on leaseToken and is the only path to a terminal state —
   // a duplicate or a reclaimed-then-late completion applies nothing.
-  const result = await applyCompletion(claimed.id, leaseToken, outcome);
+  let result: Awaited<ReturnType<typeof applyCompletion>>;
+  try {
+    result = await applyCompletion(claimed.id, leaseToken, outcome);
+  } finally {
+    clearInterval(heartbeat);
+  }
   if (!result.applied) {
     safeCompleteSession(session.id, "cancelled", { reason: result.reason });
     return;

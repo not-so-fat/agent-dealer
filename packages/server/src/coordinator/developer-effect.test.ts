@@ -2898,6 +2898,9 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   clearAllRuntimeAvailability();
 
   const issueId = await makeIssue();
+  // NOT-1257: a decked non-Claude profile exists, so the capped exit reroutes
+  // onto it immediately instead of deferring the same item.
+  createAgent({ name: "aaa-not117-fallback", runtime: "codex_local", deckId: "00000000-0000-4000-a000-000000000099" });
   const branch = issueBranchName(issueId);
   const capLog = path.join(process.env.AGENT_DEALER_HOME!, `not117-resume-${issueId}.ndjson`);
   const fixture = path.join(
@@ -2928,9 +2931,8 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   startWorkflow(issueId);
   await pump(1);
 
-  const deferred = listWorkItemsForIssue(issueId)[0]!;
-  assert.equal(deferred.status, "pending");
-  assert.ok(Date.parse(deferred.availableAt) > Date.now());
+  const deferred = listWorkItemsForIssue(issueId).find((i) => i.kind === "developer" && i.status === "pending")!;
+  assert.ok(deferred, "the rerouted continuation is queued immediately");
   const payload = JSON.parse(deferred.payloadJson!) as { retryReason?: string };
   assert.match(payload.retryReason ?? "", /usage cap after local commits/i);
   assert.equal(await branchExists(repo, branch), true);

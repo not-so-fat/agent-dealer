@@ -479,6 +479,18 @@ export function recordIssuePublication(id: string, pub: { branch: string; prNumb
  * rewrite editable fields a running workflow owns. Caller emits the audit
  * event in the same transaction.
  */
+/** NOT-1257: reviewer mirror of `setIssueDeveloperAgentId` for a usage-cap reroute. */
+export function setIssueReviewerAgentId(id: string, reviewerAgentId: string): Issue {
+  const current = getIssue(id);
+  if (!current) throw new Error(`Issue not found: ${id}`);
+  getDb()
+    .prepare(`UPDATE issues SET reviewer_agent_id = @reviewer_agent_id, updated_at = @updated_at WHERE id = @id`)
+    .run({ id, reviewer_agent_id: reviewerAgentId, updated_at: new Date().toISOString() });
+  const updated = getIssue(id);
+  if (!updated) throw new Error(`Issue vanished: ${id}`);
+  return updated;
+}
+
 export function setIssueDeveloperAgentId(id: string, developerAgentId: string): Issue {
   const current = getIssue(id);
   if (!current) throw new Error(`Issue not found: ${id}`);
