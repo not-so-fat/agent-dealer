@@ -45,12 +45,19 @@ export function resolveEmberAvailability(nowMs = Date.now()): ResolvedAvailabili
   };
 }
 
-/** Effective availability for a profile/session: its runtime, or the Ember (Meta) account. */
-export async function resolveCapacityAvailability(
+/**
+ * Effective availability for a profile/session: its runtime, or the Ember (Meta) account.
+ *
+ * Deliberately NOT `async`: non-Meta callers get the very promise `resolveRuntimeAvailability`
+ * returns, with no extra microtask hops. The worker loop binds the session right after this
+ * await and callers of `runCoordinatorTick` rely on that bind landing within the same
+ * microtask budget as before (abort.integration.test.ts).
+ */
+export function resolveCapacityAvailability(
   runtime: Runtime,
   model: string | null | undefined,
   opts?: ResolveOptions
 ): Promise<ResolvedAvailability> {
-  if (isMetaClaudeCodeSession(runtime, model)) return resolveEmberAvailability(opts?.nowMs);
+  if (isMetaClaudeCodeSession(runtime, model)) return Promise.resolve(resolveEmberAvailability(opts?.nowMs));
   return resolveRuntimeAvailability(runtime, opts);
 }
