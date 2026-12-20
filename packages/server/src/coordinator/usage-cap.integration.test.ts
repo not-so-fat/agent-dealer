@@ -304,7 +304,7 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   // health probes can take seconds each; with the heartbeat stopped at the
   // effect boundary the lease expires mid-selection, recovery reclaims and
   // defers the original item behind `developing`, and the late completion
-  // loses its CAS. A recovery tick during the delayed probe must find the
+  // loses its CAS. A recovery tick during the held probe must find the
   // item still leased, and the reroute must still land exactly once.
   clearRuntimeAvailability("claude_code");
   clearRuntimeAvailability("codex_local");
@@ -323,10 +323,18 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   const probeEntered = new Promise<void>((resolve) => {
     signalProbeEntered = resolve;
   });
+  // The probe is held on an explicit release, never a fixed timer: recovery
+  // below is driven by the observable lease state (below), so the probe
+  // cannot complete first and race the assertion no matter how the event
+  // loop schedules the callbacks.
+  let releaseProbe: () => void = () => {};
+  const probeRelease = new Promise<void>((resolve) => {
+    releaseProbe = resolve;
+  });
   setAdmissionHealthCheckerForTests(async (agent) => {
     if (agent.id === fallbackSlow.id) {
       signalProbeEntered();
-      await new Promise((r) => setTimeout(r, 500));
+      await probeRelease;
       return { ok: true };
     }
     return agent.id === devSlow.id
@@ -374,12 +382,31 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   })();
   try {
     await probeEntered;
-    // Past the 150ms lease: without a heartbeat through completion, recovery
-    // reclaims the item here and defers it behind `developing`.
-    await new Promise((r) => setTimeout(r, 250));
-    await runCoordinatorTick();
-    const midItem = listWorkItemsForIssue(issueD).find((i) => i.kind === "developer")!;
+    // Deterministic mid-probe recovery (no fixed sleeps — AGENTS.md): poll the
+    // observable lease state until the heartbeat/renewal has pushed the expiry
+    // past the value seen when the probe was entered, proving the lease is
+    // being renewed while the probe is held. Then run recovery at that earlier
+    // expiry + 1ms via its injectable clock: an item whose expiry was never
+    // renewed would be expired at that instant and reclaimed/deferred behind
+    // `developing`; the fenced item must stay leased under the same token.
+    const atProbe = listWorkItemsForIssue(issueD).find((i) => i.kind === "developer")!;
+    const baselineExpiryMs = Date.parse(atProbe.leaseExpiresAt!);
+    const leaseTokenAtProbe = atProbe.leaseToken;
+    let midItem = atProbe;
+    const renewDeadline = Date.now() + 5_000;
+    while (Date.parse(midItem.leaseExpiresAt ?? "") <= baselineExpiryMs + 1) {
+      assert.ok(
+        Date.now() < renewDeadline,
+        `lease expiry never advanced past ${atProbe.leaseExpiresAt} while the fallback probe was held (last=${midItem.leaseExpiresAt}) — no heartbeat/renewal through probing`,
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      midItem = listWorkItemsForIssue(issueD).find((i) => i.kind === "developer")!;
+    }
+    await runCoordinatorTick({ now: baselineExpiryMs + 1 });
+    midItem = listWorkItemsForIssue(issueD).find((i) => i.kind === "developer")!;
     assert.equal(midItem.status, "leased", "lease stayed fenced through slow fallback probing");
+    assert.equal(midItem.leaseToken, leaseTokenAtProbe, "recovery did not reclaim and re-lease the item mid-probe");
+    releaseProbe();
     await ticking;
     await pump(1);
     for (const item of listWorkItemsForIssue(issueD)) {
@@ -399,6 +426,9 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
       "the reassignment is audited after slow probing",
     );
   } finally {
+    // Release first: a failed mid-probe assert must not leave `ticking`
+    // awaiting a probe nobody will release.
+    releaseProbe();
     delete process.env.COORDINATOR_LEASE_MS;
     setAdmissionHealthCheckerForTests(null);
     await ticking.catch(() => {});
