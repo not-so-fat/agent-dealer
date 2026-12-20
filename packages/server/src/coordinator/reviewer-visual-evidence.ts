@@ -32,6 +32,7 @@
 //
 // Reviewers gain no browser, shell, or write grant — they judge staged PNGs
 // and the SUMMARY.md with the file tools they already have.
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
@@ -40,7 +41,7 @@ import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
 import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
-import { reviewerVisualReviewRequirement } from "./prompts.js";
+import { classifyVisualReviewChangedPath, reviewerVisualReviewRequirement } from "./prompts.js";
 
 /**
  * The path set that makes a head UI-affecting — the same list as the `paths`
@@ -143,37 +144,45 @@ export function isUiAffectingChange(changedFiles: readonly string[]): boolean {
   return false;
 }
 
-/** Repo-relative files/dirs whose presence marks a repository as having a
- * web/visual surface: Dealer's own Visual workflow surface, an HTML shell,
- * or a front-end build/framework config. */
-const WEB_SURFACE_MARKERS = [
-  "apps/web",
-  ".github/workflows/visual.yml",
-  "ui-screenshots.json",
-  "index.html",
-  "public/index.html",
-  "src/index.html",
+/** Root-relative front-end build/framework config basenames. These are plain
+ * scripts the path classifier does not treat as front-end on their own, so
+ * they are checked by name. */
+const WEB_SURFACE_CONFIG_BASENAMES = new Set([
   "angular.json",
-  ...["vite", "next", "nuxt", "svelte", "astro", "webpack", "remix", "electron.vite"].flatMap((name) =>
-    ["js", "mjs", "cjs", "ts", "mts"].map((ext) => `${name}.config.${ext}`)
+  ...["vite", "next", "nuxt", "svelte", "astro", "webpack", "remix", "electron.vite", "rollup", "parcel"].flatMap(
+    (name) => ["js", "mjs", "cjs", "ts", "mts"].map((ext) => `${name}.config.${ext}`)
   ),
-] as const;
+]);
 
-/** Root `package.json` dependencies that mark a front-end/web package. */
+/** `package.json` dependencies that mark a front-end/web package. */
 const WEB_SURFACE_DEPENDENCIES = [
   "react-dom", "react-native-web", "vue", "svelte", "@sveltejs/kit", "@angular/core", "solid-js",
   "preact", "next", "nuxt", "astro", "vite", "electron", "@remix-run/react", "lit",
 ] as const;
 
+/** Upper bound on the repository file listing read by `repositoryHasWebSurface`. */
+const WEB_SURFACE_LISTING_MAX_BYTES = 64 * 1024 * 1024;
+
 /**
- * Whether the checked-out repository at `root` has a web/visual surface, so a
- * conventional entry file (`src/index.js`) may be front-end code. A
- * backend-only Node package (no `apps/web`, no `visual.yml`, no HTML shell,
- * framework config, or front-end dependency) reads false, and its entry files
- * alone no longer require desktop/375 visual review.
+ * Whether the checked-out repository at `root` may have a web/visual surface,
+ * so a conventional entry file (`src/index.js`) may be front-end code.
  *
- * Fails conservative: an unreadable or missing root reads true (current
- * behaviour), so only a positively inspected backend-only tree is exempted.
+ * Exemption requires POSITIVE evidence of a backend-only repository, not mere
+ * absence from an allowlist: the complete repository file listing
+ * (`git ls-files` — tracked plus untracked, non-ignored files) is inspected,
+ * and the repository reads backend-only (false) only when NO file in it is
+ * front-end on its own by the reviewer path classifier
+ * (`classifyVisualReviewChangedPath(...) === "visual"`: any HTML/template,
+ * stylesheet, JSX/TSX, Vue/Svelte/Astro file, or a script under a front-end
+ * tree such as `web/`, `public/`, `client/`, `components/`), no file matches
+ * the Visual workflow paths (`apps/web/**`, `visual.yml`, …), no front-end
+ * build config (`vite.config.ts`, `angular.json`, …) exists, and no
+ * `package.json` declares a front-end dependency. So `public/app.html` or
+ * `web/index.html` beside `src/index.js` keeps the entry-file requirement
+ * regardless of which framework (if any) the repository uses.
+ *
+ * Fails conservative: a missing/unreadable root or a failed/oversized listing
+ * reads true (current behaviour).
  */
 export function repositoryHasWebSurface(root: string): boolean {
   try {
@@ -181,17 +190,35 @@ export function repositoryHasWebSurface(root: string): boolean {
   } catch {
     return true;
   }
-  for (const marker of WEB_SURFACE_MARKERS) {
-    if (fs.existsSync(path.join(root, marker))) return true;
+  const listing = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: WEB_SURFACE_LISTING_MAX_BYTES,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (listing.error || listing.status !== 0 || typeof listing.stdout !== "string") return true;
+  const files = listing.stdout.split("\0").filter((f) => f.length > 0);
+  if (isUiAffectingChange(files)) return true;
+  for (const file of files) {
+    if (classifyVisualReviewChangedPath(file) === "visual") return true;
+    const base = path.posix.basename(file).toLowerCase();
+    if (WEB_SURFACE_CONFIG_BASENAMES.has(base)) return true;
+    if (base === "package.json" && packageJsonDeclaresWebDependency(path.join(root, file))) return true;
   }
+  return false;
+}
+
+function packageJsonDeclaresWebDependency(file: string): boolean {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as Record<string, unknown>;
+    const pkg = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    if (typeof pkg.browser === "string" || (pkg.browser && typeof pkg.browser === "object")) return true;
     for (const field of ["dependencies", "devDependencies", "peerDependencies"]) {
       const deps = pkg[field];
       if (deps && typeof deps === "object" && WEB_SURFACE_DEPENDENCIES.some((d) => d in deps)) return true;
     }
   } catch {
-    // No or unparsable package.json: no dependency signal.
+    // Unreadable or unparsable package.json (e.g. listed but deleted): no
+    // dependency signal from this file.
   }
   return false;
 }

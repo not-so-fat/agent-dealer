@@ -1374,13 +1374,11 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     }),
     { required: false, visualChangedPaths: [], screenshotMention: false }
   );
-});
 
-// Visual false positive (agent-runner PRs 12/14): a conventional entry name
-// alone (`src/index.js`) is an `"entry"` match — it requires visual review in
-// a repo with a web surface (unchanged default) but not in a backend-only
-// repo, unless another changed path is front-end on its own.
-test("entry-only paths require visual review only in a repo with a web surface", () => {
+  // Visual false positive (agent-runner PRs 12/14): a conventional entry name
+  // alone (`src/index.js`) is an `"entry"` match — it requires visual review in
+  // a repo with a web surface (unchanged default) but not in a backend-only
+  // repo, unless another changed path is front-end on its own.
   for (const path of ["src/index.js", "src/main.ts", "src/App.ts", "index.js", "main.ts", "packages/core/src/index.ts"]) {
     assert.equal(classifyVisualReviewChangedPath(path), "entry", path);
     assert.equal(isVisualReviewChangedPath(path), true, path);
