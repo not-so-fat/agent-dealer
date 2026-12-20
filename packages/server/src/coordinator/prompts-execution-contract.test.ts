@@ -124,7 +124,10 @@ const OK_PROOF = {
   },
 };
 
-function reviewerPrompt(snapshot: typeof CONTRACT_SNAPSHOT, redFirstProof?: unknown): string {
+function reviewerPrompt(
+  snapshot: Parameters<typeof buildReviewerPrompt>[0]["taskSnapshot"],
+  redFirstProof?: unknown
+): string {
   return buildReviewerPrompt({
     taskSnapshot: snapshot,
     round: 1,
