@@ -29,7 +29,7 @@ import type { EffectContext } from "./effect-registry.js";
 import type { ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, formatDiffForPrompt, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT, type ReviewerVisualReviewRequirement } from "./prompts.js";
+import { buildReviewerPrompt, formatDiffForPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
   evidenceAssessmentRecordsVisualNotRun,
@@ -44,6 +44,7 @@ import {
   type VisualEvidenceFetcher,
 } from "./reviewer-visual-evidence.js";
 import { readLatestVisualQa } from "./visual-qa.js";
+import { readRedFirstProof } from "./red-first.js";
 import { guidanceForNextSession } from "./guidance.js";
 import { realReviewerSpawn, reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
 import {
@@ -541,6 +542,29 @@ export async function runReviewerEffect(
     // it; a missing body is never evidence of anything.
     const prBody = await readPrBodyForReview(deps.github, worktreePath, issue.prNumber);
     const operatorAttestations = listOperatorAttestations(issue.id);
+    // NOT-1251: the latest NOT-1250 `red_first_proof` artifact (canonical
+    // reader; absent/unusable reads as its state). When its recorded head
+    // differs from the reviewed head, compute the recorded..reviewed changed
+    // files here (`listChangedFiles` — both sides of renames/deletions, so a
+    // listed test file renamed away after recording still reads as changed)
+    // — the shell-less reviewer receives only the base-to-head diff and
+    // cannot judge the stale-proof exception itself.
+    // A failed diff (recorded SHA unavailable in this worktree) reads as
+    // null so the prompt renders the proof unverifiable, never acceptable.
+    const redFirstProof = readRedFirstProof(issue.id);
+    let redFirstProofChangedSinceRecorded: string[] | null | undefined;
+    if (
+      redFirstGateApplies(taskSnapshot.executionContract) &&
+      redFirstProof?.state === "present" &&
+      redFirstProof.headSha &&
+      redFirstProof.headSha.trim().toLowerCase() !== headSha.trim().toLowerCase()
+    ) {
+      redFirstProofChangedSinceRecorded = await listChangedFiles({
+        worktreePath,
+        baseSha: redFirstProof.headSha,
+        headSha,
+      }).catch(() => null);
+    }
     const prompt = buildReviewerPrompt({
       taskSnapshot,
       round: workItem.round,
@@ -560,6 +584,13 @@ export async function runReviewerEffect(
       visualQa: visualQaRecord ? { record: visualQaRecord, pinnedHeadSha: headSha } : undefined,
       prBody: prBody ?? undefined,
       operatorAttestations: operatorAttestations.length > 0 ? operatorAttestations : undefined,
+      // NOT-1251: the latest red_first_proof artifact (never throws — an
+      // absent/unusable proof reads as its state, which the prompt renders;
+      // non-feature/bug-fix reviews ignore it byte-for-byte), plus the
+      // coordinator-computed recorded..reviewed changed files for a stale
+      // recorded head (see above).
+      redFirstProof,
+      redFirstProofChangedSinceRecorded,
     });
 
     // NOT-83 review finding — see developer-effect.ts's identical check for the full
