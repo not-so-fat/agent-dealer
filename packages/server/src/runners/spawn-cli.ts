@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { Run } from "@agent-dealer/shared";
 import { getTemporalLogsDir } from "../paths.js";
 import { ensureSessionScratchDir, sessionScratchEnvVars } from "../session-scratch.js";
@@ -185,6 +186,14 @@ export async function spawnCli(
      * running with inherited temp variables and scattering debris in /tmp.
      */
     sessionId?: string;
+    /**
+     * NOT-1256: secret values (e.g. the Ember Dev Meta token carried in `env`) that must never
+     * reach the session log, the resolved transcript, or the stderr trailer — even if the child
+     * echoes its own environment. Each occurrence is replaced with `[REDACTED]`. stdout is
+     * scrubbed per complete line (NDJSON), so a value split across chunks is still caught;
+     * a trailing partial line is scrubbed at close. Empty/absent leaves output byte-identical.
+     */
+    redact?: string[];
   }
 ): Promise<SpawnCliResult> {
   // NOT-225: Node rejects a raw NUL in argv before a process exists.
@@ -337,6 +346,14 @@ export async function spawnCli(
         terminalGraceTimer.unref?.();
       };
 
+      // NOT-1256: secret scrubbing. Values shorter than 4 chars are ignored (they would
+      // shred ordinary output and cannot be meaningful credentials).
+      const redactValues = (opts.redact ?? []).filter((v) => typeof v === "string" && v.length >= 4);
+      const scrub = (text: string): string =>
+        redactValues.reduce((acc, value) => (acc.includes(value) ? acc.split(value).join("[REDACTED]") : acc), text);
+      const redactDecoder = redactValues.length > 0 ? new StringDecoder("utf8") : null;
+      let redactTail = "";
+
       const logStream = fs.createWriteStream(opts.logPath, { flags: "w" });
       // A WriteStream's 'error' event has no default handler — left unguarded, any
       // stream error (a write after end, ENOSPC, a permissions problem) is an uncaught
@@ -441,7 +458,15 @@ export async function spawnCli(
         // ERR_STREAM_WRITE_AFTER_END (this crashed the whole process on any real CLI
         // invocation that produced stderr output; every fixture-based test's fake spawn
         // never wrote stderr, so this path went unexercised until a real session hit it).
-        const stderr = stderrChunks.join("");
+        if (redactDecoder) {
+          const rest = scrub(redactTail + redactDecoder.end());
+          redactTail = "";
+          if (rest) {
+            stdoutChunks.push(rest);
+            if (!logStream.destroyed && !logStream.errored) logStream.write(rest);
+          }
+        }
+        const stderr = scrub(stderrChunks.join(""));
         // write()/end() only queue the I/O — resolving immediately (PR #27 review) races
         // the actual flush, so a caller reading opts.logPath right after this promise
         // settles can see a file missing the stderr trailer (or, on a slow disk, even
@@ -529,9 +554,27 @@ export async function spawnCli(
       }
 
       child.stdout?.on("data", (buf: Buffer) => {
-        const chunk = buf.toString();
-        stdoutChunks.push(chunk);
-        logStream.write(buf);
+        let chunk: string;
+        if (redactDecoder) {
+          // NOT-1256: hold back the partial line so a secret split across chunks is
+          // scrubbed whole; only complete (scrubbed) lines reach the log and transcript.
+          redactTail += redactDecoder.write(buf);
+          const cut = redactTail.lastIndexOf("\n");
+          if (cut < 0) {
+            chunk = "";
+          } else {
+            chunk = scrub(redactTail.slice(0, cut + 1));
+            redactTail = redactTail.slice(cut + 1);
+          }
+          if (chunk) {
+            stdoutChunks.push(chunk);
+            logStream.write(chunk);
+          }
+        } else {
+          chunk = buf.toString();
+          stdoutChunks.push(chunk);
+          logStream.write(buf);
+        }
         // NOT-307: any stdout bytes are progress. (stderr deliberately does not count:
         // the contract defines progress as stdout bytes or the external source.)
         noteActivity();

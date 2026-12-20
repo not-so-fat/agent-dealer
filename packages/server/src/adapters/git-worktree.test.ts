@@ -25,6 +25,7 @@ const {
   pushBranch,
   pushWithLease,
   commitsAhead,
+  listChangedFiles,
   findWorktreeForBranch,
   resolveDeveloperWorktree,
   worktreesRoot,
@@ -2164,5 +2165,50 @@ test("NOT-917: a failed base fetch, materialization or fast-forward stops before
       stop();
       fs.rmSync(fx.root, { recursive: true, force: true });
     }
+  }
+});
+
+/** NOT-1251 repair: `listChangedFiles` feeds the red-first stale-proof check
+ * (reviewer-effect → prompts membership test). With Git rename detection,
+ * `diff --name-only` reports only the destination of a rename, so a proof
+ * entry naming the old path read as "unchanged" after the file was renamed
+ * away. The evidence must include BOTH sides of renames and deletions. */
+test("NOT-1251: listChangedFiles includes both sides of a rename and deletions", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-changed-"));
+  try {
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "config", "user.email", "test@example.com");
+    git(dir, "config", "user.name", "Test");
+    fs.writeFileSync(path.join(dir, "old.test.ts"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(dir, "keep.txt"), "keep\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-q", "-m", "init");
+    const base = git(dir, "rev-parse", "HEAD");
+
+    // Pure rename: BOTH the old and new paths must be reported, or a caller
+    // checking membership of the old path falsely concludes it is unchanged.
+    git(dir, "mv", "old.test.ts", "new.test.ts");
+    git(dir, "commit", "-q", "-m", "rename test file");
+    const renamed = git(dir, "rev-parse", "HEAD");
+    const afterRename = await listChangedFiles({ worktreePath: dir, baseSha: base, headSha: renamed });
+    assert.ok(afterRename.includes("old.test.ts"), `old path of rename must be listed, got: ${afterRename.join(", ")}`);
+    assert.ok(afterRename.includes("new.test.ts"), `new path of rename must be listed, got: ${afterRename.join(", ")}`);
+
+    // Deletion: the deleted path must be listed.
+    git(dir, "rm", "-q", "keep.txt");
+    git(dir, "commit", "-q", "-m", "delete keep");
+    const deleted = git(dir, "rev-parse", "HEAD");
+    const afterDelete = await listChangedFiles({ worktreePath: dir, baseSha: renamed, headSha: deleted });
+    assert.ok(afterDelete.includes("keep.txt"), `deleted path must be listed, got: ${afterDelete.join(", ")}`);
+
+    // Modification and identical SHAs behave as before.
+    fs.writeFileSync(path.join(dir, "new.test.ts"), "export const x = 2;\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-q", "-m", "modify");
+    const modified = git(dir, "rev-parse", "HEAD");
+    assert.deepEqual(await listChangedFiles({ worktreePath: dir, baseSha: deleted, headSha: modified }), ["new.test.ts"]);
+    assert.deepEqual(await listChangedFiles({ worktreePath: dir, baseSha: modified, headSha: modified }), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

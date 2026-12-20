@@ -4,6 +4,7 @@ import type { AgentHealthIssue, AgentProfile, AgentWithHealth, Runtime } from "@
 import {
   CODEX_AUTH_REMEDIATION,
   MUSE_AUTH_REMEDIATION,
+  isMetaClaudeCodeSession,
   cursorAuthIssueFromOutput,
   resolveProfileModel,
   runtimeAuthIssueFromOutput,
@@ -28,7 +29,9 @@ import {
   type AgentDeckMcpRegistration,
   type DeckAccessResult,
 } from "./agent-deck.js";
-import { isCapacityRecheckReason, resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { isCapacityRecheckReason } from "../capacity/live-probe.js";
+import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
+import { EMBER_META_AUTH_REMEDIATION, readMetaApiKey } from "../runners/ember-claude.js";
 import {
   museCapabilityCheckInFlight,
   museCapabilityIssues,
@@ -44,6 +47,9 @@ const RUNTIME_LABEL: Record<Runtime, string> = {
   muse_code: "Muse Code",
 };
 
+/** NOT-1256: health/cap label for Claude Code on Meta (Ember Dev). */
+const EMBER_CAP_LABEL = "Claude Code on Meta (Ember)";
+
 /**
  * NOT-733: the stored cap re-checked live before it is reported. An account
  * switch clears immediately; live capacity clears on probe; unknown honors
@@ -58,8 +64,12 @@ function capDisplayTimezone(): string {
   }
 }
 
-async function capHealthIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
-  const avail = await resolveRuntimeAvailability(runtime);
+async function capHealthIssues(runtime: Runtime, model?: string | null): Promise<AgentHealthIssue[]> {
+  // NOT-1256: Ember Dev (claude_code on Meta) reads its own capacity account, so a Claude Dev
+  // subscription cap never marks it capped (and vice versa).
+  const ember = isMetaClaudeCodeSession(runtime, model);
+  const label = ember ? EMBER_CAP_LABEL : RUNTIME_LABEL[runtime];
+  const avail = await resolveCapacityAvailability(runtime, model);
   if (avail.available) return [];
   const tz = capDisplayTimezone();
   const timeOpts: Intl.DateTimeFormatOptions = {
@@ -87,7 +97,7 @@ async function capHealthIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
     return [
       {
         code: "capacity_recheck",
-        message: `${RUNTIME_LABEL[runtime]} capacity check pending until ${retryLabel}`,
+        message: `${label} capacity check pending until ${retryLabel}`,
         providerMessage: avail.providerMessage,
         ...sharedMeta,
       },
@@ -105,7 +115,7 @@ async function capHealthIssues(runtime: Runtime): Promise<AgentHealthIssue[]> {
   return [
     {
       code: "usage_capped",
-      message: `${RUNTIME_LABEL[runtime]} capped ${untilLabel}`,
+      message: `${label} capped ${untilLabel}`,
       providerMessage: avail.providerMessage,
       ...sharedMeta,
     },
@@ -768,6 +778,29 @@ function agentSpecificIssues(
   return issues;
 }
 
+/**
+ * NOT-1256: runtime health for Ember Dev (claude_code + a Meta-served model). The operator's
+ * Anthropic login (`claude auth status`) is irrelevant — the session authenticates with the
+ * Meta key in an isolated CLAUDE_CONFIG_DIR — so the auth check is "a Meta key is configured",
+ * and caps come from the Ember capacity account, never Claude Dev's.
+ */
+async function emberRuntimeIssues(agent: AgentProfile): Promise<AgentHealthIssue[]> {
+  const capIssues = await capHealthIssues(agent.runtime, resolveProfileModel(agent));
+  if (runtimeIssuesUncachedForTests) {
+    return [...capIssues, ...(await runtimeIssuesUncachedForTests(agent.runtime, agent))];
+  }
+  const issues: AgentHealthIssue[] = [];
+  if (!claudeBinExists()) {
+    const ver = await runCommand(resolveClaudeBin(), ["--version"]);
+    if (!ver.ok) {
+      issues.push({ code: "cli_missing", message: "Claude CLI not found — install Claude Code" });
+    }
+  }
+  // Presence only — the key value never leaves readMetaApiKey's caller here.
+  if (!readMetaApiKey()) issues.push({ code: "runtime_auth", message: EMBER_META_AUTH_REMEDIATION });
+  return [...capIssues, ...issues];
+}
+
 export async function healthForAgent(
   agent: AgentProfile,
   agentDeckOnline: boolean,
@@ -776,8 +809,9 @@ export async function healthForAgent(
   deckAccessResult: DeckAccessResult | null = null,
   githubIssuesList?: AgentHealthIssue[]
 ): Promise<AgentWithHealth> {
-  const runtime =
-    runtimeIssuesByRuntime !== undefined
+  const runtime = isMetaClaudeCodeSession(agent.runtime, resolveProfileModel(agent))
+    ? await emberRuntimeIssues(agent)
+    : runtimeIssuesByRuntime !== undefined
       ? (runtimeIssuesByRuntime.get(agent.runtime) ?? [])
       : await runtimeIssues(agent.runtime, agent);
   const mcpRegistration = resolveMcpRegistration(mcpRegistered);

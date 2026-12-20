@@ -8,7 +8,10 @@ import {
   BUILTIN_AGENT_CLAUDE_ID,
   BUILTIN_AGENT_CURSOR_ID,
   BUILTIN_AGENT_CODEX_ID,
+  BUILTIN_AGENT_EMBER_DEV_ID,
   CURSOR_DEFAULT_MODEL,
+  EMBER_DEV_AGENT_NAME,
+  MUSE_CODE_EMBER_MODEL,
 } from "@agent-dealer/shared";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -628,6 +631,7 @@ export function migrate(): void {
 
   seedBuiltinAgents(db);
   seedIntakeSettings(db);
+  seedEmberDevAgent(db);
   migrateLegacyAgentDeckPort(db);
   migrateLinearInboxUnlock(db);
 
@@ -737,6 +741,72 @@ function seedIntakeSettings(db: Database.Database): void {
   for (const [key, value] of Object.entries(defaults)) {
     insert.run(key, JSON.stringify(value));
   }
+}
+
+/** One-shot flag (intake_settings) so a deleted Ember Dev profile is never resurrected. */
+export const EMBER_DEV_SEED_FLAG = "agents.emberDevSeededV1";
+
+/**
+ * NOT-1256: add the Ember Dev profile once — Claude Code (`claude_code`) on Meta's
+ * `muse-ember-1.1`. It inherits Claude Dev's (the builtin Claude row's) deck, budget and
+ * permission-policy override when that row exists, so its permissions match Claude Dev exactly.
+ * Effort is left unset (runtime default): the pilot ran without `--effort`, and Meta's
+ * Anthropic-compatible endpoint support for it is unverified.
+ * Never touches `linear.defaultAgentId` or any issue assignment: Muse Dev stays the default
+ * developer.
+ *
+ * Only the stable profile (`BUILTIN_AGENT_EMBER_DEV_ID`) satisfies the seed. An operator's own
+ * profile that happens to be named "Ember Dev" or to run Claude Code on the Ember model is left
+ * untouched and does NOT suppress the seed — otherwise a mis-configured custom row (wrong
+ * runtime, permissions or ID) would permanently stand in for the required profile once the
+ * one-shot flag is committed. The flag is written in the same transaction as the insert.
+ */
+function seedEmberDevAgent(db: Database.Database): void {
+  const flag = db.prepare("SELECT 1 FROM intake_settings WHERE key = ?").get(EMBER_DEV_SEED_FLAG);
+  if (flag) return;
+  const markSeeded = () =>
+    db
+      .prepare("INSERT OR IGNORE INTO intake_settings (key, value_json) VALUES (?, ?)")
+      .run(EMBER_DEV_SEED_FLAG, JSON.stringify(true));
+  const existing = db.prepare("SELECT 1 FROM agents WHERE id = ?").get(BUILTIN_AGENT_EMBER_DEV_ID);
+  if (existing) {
+    markSeeded();
+    return;
+  }
+  const claudeDev = db
+    .prepare(
+      `SELECT deck_id, deck_name, default_budget_json, permission_policy_json
+         FROM agents WHERE id = ? AND runtime = 'claude_code'`
+    )
+    .get(BUILTIN_AGENT_CLAUDE_ID) as
+    | {
+        deck_id: string | null;
+        deck_name: string | null;
+        default_budget_json: string | null;
+        permission_policy_json: string | null;
+      }
+    | undefined;
+  const now = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO agents (
+         id, name, runtime, deck_id, deck_name, playbook_id, default_model, default_effort,
+         default_budget_json, purpose, permission_policy_json, is_builtin, created_at, updated_at
+       ) VALUES (?, ?, 'claude_code', ?, ?, NULL, ?, NULL, ?, ?, ?, 0, ?, ?)`
+    ).run(
+      BUILTIN_AGENT_EMBER_DEV_ID,
+      EMBER_DEV_AGENT_NAME,
+      claudeDev?.deck_id ?? null,
+      claudeDev?.deck_name ?? null,
+      MUSE_CODE_EMBER_MODEL,
+      claudeDev?.default_budget_json ?? null,
+      "Claude Code on Meta muse-ember-1.1 (api.meta.ai, Meta key from the Muse login) — full host shell and loopback for UI tickets; not the default developer",
+      claudeDev?.permission_policy_json ?? null,
+      now,
+      now
+    );
+    markSeeded();
+  })();
 }
 
 function seedBuiltinAgents(db: Database.Database): void {

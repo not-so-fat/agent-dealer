@@ -156,6 +156,7 @@ async function makeIssue(opts: {
   maxInfraAttempts?: number;
   reviewerDeck?: { deckId: string; playbookIds?: string[] };
   autoMerge?: boolean;
+  description?: string;
 } = {}): Promise<string> {
   let dev: { id: string };
   let rev: { id: string };
@@ -178,7 +179,7 @@ async function makeIssue(opts: {
   }
   return createIssue({
     title: "Add widget",
-    description: "Build the widget.",
+    description: opts.description ?? "Build the widget.",
     acceptanceCriteria: "Widget renders.",
     repo,
     baseBranch: "main",
@@ -400,6 +401,123 @@ test("NOT-575: the reviewer prompt carries the PR's live body as evidence", asyn
   assert.match(captured, /## PR body \(live — evidence pasted there counts\)/);
   assert.match(captured, /SSO login OK/);
   assert.match(captured, /never escalate only because it lives here instead of in the diff/);
+  assert.equal(getIssue(issueId)!.status, "final_review");
+});
+
+const NOT1251_FEATURE_DESCRIPTION = [
+  "Build the widget.",
+  "",
+  "## Builder execution mode",
+  "feature",
+  "",
+  "## Non-goals",
+  "- Changing unrelated areas",
+  "",
+  "## Exit predicate",
+  "The widget renders observably in the app.",
+  "",
+  "## One-PR stopping point",
+  "Stop after the widget renders with its test.",
+  "",
+  "## Acceptance criteria",
+  "- [ ] Widget renders",
+  "",
+].join("\n");
+
+/** NOT-1251: the latest `red_first_proof` artifact (canonical NOT-1250 shape:
+ * state/headSha at the artifact level, nested preFix/head, `exempt`) reaches
+ * the reviewer prompt through `readRedFirstProof` — never a duplicate schema. */
+test("NOT-1251: reviewer-effect passes the latest red_first_proof artifact into the prompt", async () => {
+  const issueId = await makeIssue({ description: NOT1251_FEATURE_DESCRIPTION });
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const headSha = getIssue(issueId)!.headSha!;
+  createIssueArtifact({
+    issueId,
+    kind: "red_first_proof",
+    author: "system",
+    content: {
+      state: "present",
+      headSha,
+      proof: {
+        entries: [
+          {
+            criterion: "Widget renders",
+            test: "packages/server/src/coordinator/reviewer-effect.test.ts::widget renders red-first test",
+            command: "node scripts/run-test-suite.mjs packages/server/src/coordinator/reviewer-effect.test.ts",
+            preFix: { result: "fail", excerpt: "AssertionError: widget missing" },
+            head: { result: "pass" },
+          },
+        ],
+        exempt: [{ criterion: "Docs updated", reason: "docs-only change" }],
+      },
+    },
+  });
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+
+  assert.match(captured, /## Red-first proof/);
+  assert.ok(captured.includes("widget renders red-first test"));
+  assert.ok(captured.includes("AssertionError: widget missing"));
+  assert.ok(captured.includes("docs-only change"));
+  assert.ok(captured.includes(headSha));
+  assert.ok(captured.includes("red-first-proof-missing"));
+  assert.ok(captured.includes("red-first-proof-weak"));
+  assert.equal(getIssue(issueId)!.status, "final_review");
+});
+
+/** NOT-1251 repair: when the recorded head differs from the reviewed head,
+ * reviewer-effect computes the recorded..reviewed changed files itself
+ * (the shell-less reviewer cannot) and the prompt renders that evidence —
+ * here the entry's listed file changed after the proof was recorded. */
+test("NOT-1251: reviewer-effect renders coordinator-verified changed files for a stale proof", async () => {
+  const issueId = await makeIssue({ description: NOT1251_FEATURE_DESCRIPTION });
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const issue = getIssue(issueId)!;
+  const headSha = issue.headSha!;
+  const recordedSha = issue.baseSha!;
+  assert.ok(recordedSha && recordedSha !== headSha, "test setup: recorded base must differ from head");
+  createIssueArtifact({
+    issueId,
+    kind: "red_first_proof",
+    author: "system",
+    content: {
+      state: "present",
+      headSha: recordedSha,
+      proof: {
+        entries: [
+          {
+            criterion: "Widget renders",
+            test: "feature.txt::widget renders red-first test",
+            command: "node scripts/run-test-suite.mjs packages/server/src/coordinator/reviewer-effect.test.ts",
+            preFix: { result: "fail", excerpt: "AssertionError: widget missing" },
+            head: { result: "pass" },
+          },
+        ],
+        exempt: [],
+      },
+    },
+  });
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+
+  assert.match(captured, /## Red-first proof/);
+  assert.ok(captured.includes(recordedSha), "recorded head SHA must render");
+  assert.ok(captured.includes(headSha), "reviewed head SHA must render");
+  assert.match(captured, /Coordinator-verified/);
+  assert.ok(captured.includes("feature.txt"), "changed file since the recorded head must render");
+  assert.match(captured, /CHANGED since the recorded head/);
   assert.equal(getIssue(issueId)!.status, "final_review");
 });
 

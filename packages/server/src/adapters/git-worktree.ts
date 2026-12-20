@@ -624,17 +624,58 @@ export async function isWorktreeClean(worktreePath: string): Promise<boolean> {
 }
 
 /** Repo-relative paths changed between `baseSha` and `headSha` (NOT-384: the
- * UI-affecting classifier's input). Empty when the SHAs match. */
+ * UI-affecting classifier's input; NOT-1251: the red-first stale-proof
+ * evidence). Empty when the SHAs match.
+ *
+ * NOT-1251 repair: BOTH sides of a rename are listed. `diff --name-only`
+ * with rename detection reports only the destination, so a caller checking
+ * membership of the old path (e.g. "is the proof's listed test file
+ * unchanged since the recorded head?") falsely read a renamed-away file as
+ * unchanged. `--name-status -z` names both paths of an `R` (old, new) and
+ * the deleted path of a `D`, so absence from the result really does mean
+ * the path is identical in both trees. `-z` keeps paths containing spaces
+ * or newlines intact. A copy (`C`) lists only its destination — the source
+ * is unchanged by being copied. `--find-renames` pins rename detection on
+ * regardless of local config, so the `R` shape never silently degrades. */
 export async function listChangedFiles(opts: {
   worktreePath: string;
   baseSha: string;
   headSha: string;
 }): Promise<string[]> {
-  const { stdout } = await git(opts.worktreePath, ["diff", "--name-only", opts.baseSha, opts.headSha]);
-  return stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  const { stdout } = await git(opts.worktreePath, [
+    "diff",
+    "--name-status",
+    "-z",
+    "--find-renames",
+    opts.baseSha,
+    opts.headSha,
+  ]);
+  const tokens = stdout.split("\0");
+  const paths: string[] = [];
+  for (let i = 0; i < tokens.length; ) {
+    const status = tokens[i];
+    if (!status) break;
+    if (status.startsWith("R")) {
+      // Rename: <status>\0<old path>\0<new path> — include BOTH sides.
+      const oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      if (oldPath) paths.push(oldPath);
+      if (newPath) paths.push(newPath);
+      i += 3;
+    } else if (status.startsWith("C")) {
+      // Copy: <status>\0<source path>\0<destination path> — only the
+      // destination changed; the source is identical in both trees.
+      const newPath = tokens[i + 2];
+      if (newPath) paths.push(newPath);
+      i += 3;
+    } else {
+      // A/M/D/T/…: <status>\0<path>
+      const filePath = tokens[i + 1];
+      if (filePath) paths.push(filePath);
+      i += 2;
+    }
+  }
+  return paths;
 }
 
 /** Commit message for a timeout salvage tip (NOT-145). */

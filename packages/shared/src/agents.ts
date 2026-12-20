@@ -36,6 +36,49 @@ export function isMuseCodeDeveloperModel(id: unknown): id is MuseCodeDeveloperMo
   return typeof id === "string" && (MUSE_CODE_DEVELOPER_MODELS as readonly string[]).includes(id);
 }
 
+/**
+ * NOT-1256: Ember Dev — Claude Code (`runtime: claude_code`) driving Meta's `muse-ember-1.1`
+ * through Meta's Anthropic-compatible API instead of the operator's Anthropic subscription.
+ * Stable id so the one-shot seed migration can tell "already seeded" from "operator deleted it".
+ * Never the default developer (Muse Dev stays default).
+ */
+export const BUILTIN_AGENT_EMBER_DEV_ID = "00000000-0000-4000-a000-000000000004";
+export const EMBER_DEV_AGENT_NAME = "Ember Dev";
+
+/**
+ * NOT-1256: Claude Code models that are served by Meta's Anthropic-compatible endpoint, not by
+ * Anthropic. A `claude_code` session whose frozen model is one of these runs with the Meta env
+ * overlay (base URL + Meta token + isolated CLAUDE_CONFIG_DIR), is priced at Meta list rates,
+ * and is capacity-tracked under {@link EMBER_DEV_CAPACITY_KEY}. The model — not the profile
+ * name or id — is the switch, so a copied/renamed profile behaves identically.
+ */
+export const META_CLAUDE_CODE_MODELS = [MUSE_CODE_EMBER_MODEL] as const;
+
+export function isMetaClaudeCodeSession(runtime: Runtime, model: string | null | undefined): boolean {
+  return (
+    runtime === "claude_code" &&
+    typeof model === "string" &&
+    (META_CLAUDE_CODE_MODELS as readonly string[]).includes(model)
+  );
+}
+
+/**
+ * NOT-1256: capacity / usage-cap account key for Claude Code on Meta (Ember Dev). Stored in the
+ * `runtime` column of `runtime_availability` instead of `claude_code`, so an Anthropic
+ * subscription cap observed by Claude Dev never blocks Ember Dev admission, and a Meta 429 seen
+ * by Ember Dev never parks Claude Dev. Not a {@link Runtime}: the CLI, args and stream parsing
+ * stay `claude_code`; only capacity bookkeeping uses this key.
+ */
+export const EMBER_DEV_CAPACITY_KEY = "claude_code_meta" as const;
+
+/** Account a runtime cap row belongs to: a {@link Runtime}, or the Meta-backed Claude Code key. */
+export type CapacityAccountKey = Runtime | typeof EMBER_DEV_CAPACITY_KEY;
+
+/** The capacity account a session/profile draws from (runtime unless Claude Code on Meta). */
+export function capacityAccountKey(runtime: Runtime, model: string | null | undefined): CapacityAccountKey {
+  return isMetaClaudeCodeSession(runtime, model) ? EMBER_DEV_CAPACITY_KEY : runtime;
+}
+
 export const AgentHealthIssue = z.object({
   code: z.enum([
     "cli_missing",
