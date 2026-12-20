@@ -81,6 +81,7 @@ import {
   getWorkItem,
   getWorkItemByIdempotencyKey,
   listWorkItemsForIssue,
+  refreshHeartbeat,
   type WorkItem,
   type WorkItemKind,
 } from "../repository/work-items.js";
@@ -1254,12 +1255,39 @@ async function applyUsageCapCompletion(
     beforeForSelection.status !== "cancelled"
   ) {
     const selectionRole = beforeForSelection.kind === "developer" ? "developer" : "reviewer";
-    const selected = await selectHealthyUsageCapFallback(
-      issueForSelection,
-      selectionRole,
-      usageCapProvider(beforeForSelection, issueForSelection)
-    );
-    fallbackId = selected?.id ?? null;
+    // NOT-1257 (repair): health probing can outlast the lease (Deck + sequential
+    // per-profile checks, seconds each, Cursor may retry). Renew the lease while
+    // selecting so recovery cannot reclaim and defer this item mid-probe — the
+    // CAS in the transaction below is fenced on this token, and a renewed expiry
+    // also fails recovery's `onlyIfExpiredBefore` guard. The worker loop's
+    // heartbeat covers the production path; renewing here keeps direct
+    // applyCompletion callers fenced too. A lost lease stops the renewal and
+    // the CAS then fails as before. Env mirrors coordinatorConfig (worker-loop
+    // imports this module, so it cannot be imported back).
+    const leaseMsRaw = Number(process.env.COORDINATOR_LEASE_MS ?? 60_000);
+    const leaseMs = Number.isFinite(leaseMsRaw) && leaseMsRaw > 0 ? leaseMsRaw : 60_000;
+    const heartbeatMsRaw = Number(process.env.COORDINATOR_HEARTBEAT_MS ?? 15_000);
+    const heartbeatMs = Number.isFinite(heartbeatMsRaw) && heartbeatMsRaw > 0 ? heartbeatMsRaw : 15_000;
+    const renewMs = Math.max(5, Math.min(heartbeatMs, Math.floor(leaseMs / 4) || heartbeatMs));
+    let renewTimer: ReturnType<typeof setInterval> | null = null;
+    const renew = (): void => {
+      if (!refreshHeartbeat(workItemId, leaseToken, { leaseMs }) && renewTimer) {
+        clearInterval(renewTimer);
+        renewTimer = null;
+      }
+    };
+    renew();
+    renewTimer = setInterval(renew, renewMs);
+    try {
+      const selected = await selectHealthyUsageCapFallback(
+        issueForSelection,
+        selectionRole,
+        usageCapProvider(beforeForSelection, issueForSelection)
+      );
+      fallbackId = selected?.id ?? null;
+    } finally {
+      if (renewTimer) clearInterval(renewTimer);
+    }
   }
   return getDb().transaction((): ApplyResult => {
     const before = getWorkItem(workItemId);
