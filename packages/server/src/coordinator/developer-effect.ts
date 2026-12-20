@@ -122,6 +122,9 @@ import {
   shouldCarryVerificationReceipt,
   type VerificationReceipt,
 } from "./verification-receipt.js";
+import { persistRedFirstProof } from "./red-first.js";
+
+export { readRedFirstProof } from "./red-first.js";
 
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
 
@@ -2206,6 +2209,17 @@ export async function runDeveloperEffect(
       author: "system",
       ...(traceBlob ? { blobPath: traceBlob } : { content: { redacted: true, unavailable: true } }),
     });
+    // NOT-1250: record the round's red-first proof beside the conclusion
+    // artifact. Record-only: missing/malformed never fails, retries or
+    // escalates the round (the persist helper itself never throws). Bound to
+    // the worktree head now; re-bound to the published head after PR identity
+    // validates below, in case a dirty-worktree salvage moved HEAD meanwhile.
+    const redFirstAtConclusion = persistRedFirstProof({
+      issueId: issue.id,
+      workerSessionId: sessionId,
+      transcript: evidenceTranscript,
+      headSha: await revParseHead(worktreePath).catch(() => null),
+    });
 
     // NOT-275: a clean exit (exitCode 0, not timed out, no usage cap) that leaves
     // the worktree dirty hit the same escalation as a crash before this — the
@@ -2392,6 +2406,19 @@ export async function runDeveloperEffect(
         reason: `Branch already pushed (${branchName}); ${identity.reason}`,
         publishable: { branch: branchName },
       };
+    }
+
+    // NOT-1250: the published head is now verified (localHead === PR head).
+    // Re-record the proof against it only when HEAD moved since the
+    // conclusion-time record (salvage commit) or that record failed — the
+    // normal clean path keeps exactly one row, already bound to this head.
+    if (localHead !== redFirstAtConclusion?.headSha) {
+      persistRedFirstProof({
+        issueId: issue.id,
+        workerSessionId: sessionId,
+        transcript: evidenceTranscript,
+        headSha: localHead,
+      });
     }
 
     if (prAlreadyExisted && prDescription) {

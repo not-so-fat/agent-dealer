@@ -1,0 +1,140 @@
+// packages/server/src/coordinator/red-first.ts
+//
+// NOT-1250: record-only handling of the developer's ````red-first proof
+// block. Extraction follows the pr-description pattern (last four-backtick
+// block wins); the parsed outcome is stored as a `red_first_proof` issue
+// artifact bound to the head the round published. A missing or malformed
+// block never fails, retries or escalates the round — it is only recorded
+// here for the reviewer follow-up ticket to enforce.
+import { z } from "zod";
+import {
+  RedFirstProofArtifact,
+  RedFirstProofSchema,
+  type RedFirstProof,
+} from "@agent-dealer/shared";
+import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
+
+export const RED_FIRST_PROOF_KIND = "red_first_proof";
+
+/** Raw contents of the last four-backtick `red-first` block, or null when absent. */
+export function extractRedFirstBlock(transcript: string): string | null {
+  const blocks = transcript.matchAll(/^````red-first[ \t]*\r?\n([\s\S]*?)^````[ \t]*(?:\r?\n|$)/gm);
+  let last: string | null = null;
+  for (const block of blocks) last = (block[1] ?? "").replace(/\r?\n$/, "");
+  return last;
+}
+
+/** Payload-free one-line rendering of a schema issue: field path + types only. */
+function formatRedFirstIssue(issue: z.ZodIssue): string {
+  let where = "";
+  for (const seg of issue.path) {
+    where += typeof seg === "number" ? `[${seg}]` : where ? `.${seg}` : `${seg}`;
+  }
+  let detail: string;
+  switch (issue.code) {
+    case "invalid_type":
+      detail = `expected ${issue.expected}, received ${issue.received}`;
+      break;
+    case "invalid_enum_value":
+      detail = `expected one of ${issue.options.join(", ")}`;
+      break;
+    case "invalid_literal":
+      detail = `expected ${String(issue.expected)}`;
+      break;
+    case "too_small":
+      detail = issue.type === "string" ? `shorter than ${issue.minimum} character(s)` : "too small";
+      break;
+    case "too_big":
+      detail = issue.type === "string" ? `longer than ${issue.maximum} character(s)` : "too big";
+      break;
+    default:
+      detail = "invalid value";
+  }
+  return `${where || "(root)"}: ${detail}`;
+}
+
+type ParsedRedFirstBlock =
+  | { state: "missing" }
+  | { state: "present"; proof: RedFirstProof }
+  | { state: "malformed"; error: string };
+
+function parseRedFirstBlock(block: string | null): ParsedRedFirstBlock {
+  if (block === null) return { state: "missing" };
+  let json: unknown;
+  try {
+    json = JSON.parse(block);
+  } catch {
+    return { state: "malformed", error: "the red-first block is not valid JSON" };
+  }
+  const parsed = RedFirstProofSchema.safeParse(json);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const detail = issue ? formatRedFirstIssue(issue) : "invalid";
+    return { state: "malformed", error: `the red-first proof does not match the contract (${detail})` };
+  }
+  return { state: "present", proof: parsed.data };
+}
+
+/**
+ * Extract the round's red-first block and persist it as a `red_first_proof`
+ * artifact. Best-effort by contract: returns the stored content, or null when
+ * the write itself failed (logged) — never throws, so recording proof can
+ * never change the developer outcome.
+ */
+export function persistRedFirstProof(opts: {
+  issueId: string;
+  workerSessionId: string;
+  transcript: string;
+  headSha: string | null;
+}): RedFirstProofArtifact | null {
+  const parsed = parseRedFirstBlock(extractRedFirstBlock(opts.transcript));
+  const content: RedFirstProofArtifact =
+    parsed.state === "present"
+      ? { state: "present", headSha: opts.headSha, proof: parsed.proof }
+      : parsed.state === "malformed"
+        ? { state: "malformed", headSha: opts.headSha, error: parsed.error }
+        : { state: "missing", headSha: opts.headSha };
+  try {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.workerSessionId,
+      kind: RED_FIRST_PROOF_KIND,
+      author: "system",
+      content,
+    });
+  } catch (err) {
+    console.warn(`[dealer] red-first proof persist failed for ${opts.issueId}: ${String(err)}`);
+    return null;
+  }
+  return content;
+}
+
+/**
+ * The latest recorded red-first proof for the issue, or null when no
+ * developer round has recorded one. A stored row that no longer parses
+ * reads back as malformed rather than vanishing, so the reviewer can tell
+ * a corrupt record from a round that never reported proof.
+ */
+export function readRedFirstProof(issueId: string): RedFirstProofArtifact | null {
+  const art = latestIssueArtifact(issueId, RED_FIRST_PROOF_KIND);
+  if (!art?.contentJson) return null;
+  let json: unknown;
+  try {
+    json = JSON.parse(art.contentJson);
+  } catch {
+    return { state: "malformed", headSha: null, error: "stored red_first_proof artifact is not valid JSON" };
+  }
+  const parsed = RedFirstProofArtifact.safeParse(json);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const detail = issue ? formatRedFirstIssue(issue) : "invalid";
+  const headSha =
+    json !== null && typeof json === "object" && typeof (json as { headSha?: unknown }).headSha === "string"
+      ? ((json as { headSha: string }).headSha)
+      : null;
+  return {
+    state: "malformed",
+    headSha,
+    error: `stored red_first_proof artifact does not match the contract (${detail})`,
+  };
+}

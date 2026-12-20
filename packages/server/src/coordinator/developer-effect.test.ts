@@ -53,7 +53,7 @@ function stubUnknownLiveProbe(): void {
     observedAt: new Date().toISOString(),
   }));
 }
-const { runDeveloperEffect, extractPrDescription } = await import("./developer-effect.js");
+const { runDeveloperEffect, extractPrDescription, readRedFirstProof } = await import("./developer-effect.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
 const { realGithubAdapter, ChecksUnreadableError } = await import("../adapters/github.js");
 const { branchExists, roleWorktreePath, withRepoLock, observeGitCommands } = await import("../adapters/git-worktree.js");
@@ -211,6 +211,15 @@ const commitingSpawn: SpawnFn = async (input) => {
   return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
 };
 
+/** NOT-1250: same commiting fake with a caller-supplied transcript, so the
+ * red-first extraction/storage cases vary only the closing blocks. */
+const committingSpawnWithTranscript = (transcript: string): SpawnFn => async (input) => {
+  fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
+  git(input.cwd, "add", ".");
+  git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+  return { exitCode: 0, transcript, logPath: "/dev/null", timedOut: false };
+};
+
 /** Never touches the worktree — nothing to push, the no_pr outcome. */
 const noopSpawn: SpawnFn = async () => ({ exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false });
 
@@ -366,6 +375,94 @@ test("clean handoff: real worktree, real push, fake GitHub — issue moves to re
   const finished = events.find((e) => e.type === "worker.completed");
   assert.ok(finished);
   assert.equal(finished!.actorType, "developer");
+});
+
+// NOT-1250: the last ````red-first block is extracted beside the
+// implementation_conclusion artifact and stored as red_first_proof bound to
+// the published head. Missing or malformed blocks are recorded only — the
+// developer outcome stays the clean handoff.
+const NOT1250_VALID_PROOF = {
+  entries: [
+    {
+      criterion: "Widget renders.",
+      test: "packages/server/src/coordinator/developer-effect.test.ts::NOT-1250 present case",
+      command: "node scripts/run-test-suite.mjs packages/server/src/coordinator/developer-effect.test.ts",
+      preFix: { result: "fail", excerpt: "AssertionError: red_first_proof artifact missing" },
+      head: { result: "pass" },
+    },
+  ],
+  exempt: [{ criterion: "Docs updated.", reason: "docs-only change" }],
+};
+
+function redFirstTranscript(block: string | null): string {
+  const base = "Implementation conclusion: added the widget.\n\n````pr-description\n## Summary\nBuilt it.\n````";
+  return block === null ? base : `${base}\n\n\`\`\`\`red-first\n${block}\n\`\`\`\``;
+}
+
+test("NOT-1250: valid red-first block stores red_first_proof present with the published head", async () => {
+  const issueId = await makeIssue();
+  // An earlier invalid block must lose to the last one (pr-description pattern).
+  const transcript = `${redFirstTranscript("{not json")}\n\n\`\`\`\`red-first\n${JSON.stringify(NOT1250_VALID_PROOF)}\n\`\`\`\``;
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: committingSpawnWithTranscript(transcript), github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "reviewing", "outcome unchanged: clean handoff");
+  const row = listArtifactsForIssue(issueId).find((a) => a.kind === "red_first_proof");
+  assert.ok(row, "expected a red_first_proof artifact row");
+  const content = JSON.parse(row!.contentJson!);
+  assert.equal(content.state, "present");
+  assert.equal(content.headSha, issue.headSha);
+  assert.deepEqual(content.proof, NOT1250_VALID_PROOF);
+  assert.deepEqual(readRedFirstProof(issueId), content);
+});
+
+test("NOT-1250: transcript without a red-first block stores state missing and still hands off cleanly", async () => {
+  const issueId = await makeIssue();
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, {
+      deckCallTool: okDeckCallTool,
+      spawn: committingSpawnWithTranscript(redFirstTranscript(null)),
+      github: fakeGithub(),
+    })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "reviewing", "outcome unchanged: clean handoff");
+  const row = listArtifactsForIssue(issueId).find((a) => a.kind === "red_first_proof");
+  assert.ok(row, "expected a red_first_proof artifact row");
+  const content = JSON.parse(row!.contentJson!);
+  assert.equal(content.state, "missing");
+  assert.equal(content.headSha, issue.headSha);
+  assert.equal(content.proof, undefined);
+});
+
+test("NOT-1250: invalid JSON in the red-first block stores state malformed with an error and still hands off cleanly", async () => {
+  const issueId = await makeIssue();
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, {
+      deckCallTool: okDeckCallTool,
+      spawn: committingSpawnWithTranscript(redFirstTranscript("{not json")),
+      github: fakeGithub(),
+    })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "reviewing", "outcome unchanged: clean handoff");
+  const row = listArtifactsForIssue(issueId).find((a) => a.kind === "red_first_proof");
+  assert.ok(row, "expected a red_first_proof artifact row");
+  const content = JSON.parse(row!.contentJson!);
+  assert.equal(content.state, "malformed");
+  assert.equal(content.headSha, issue.headSha);
+  assert.equal(typeof content.error, "string");
+  assert.ok(content.error.length > 0, "malformed proof records an error");
 });
 
 test("NOT-670: unreadable checks land in needs_human once with the permission message and no infra attempt spent", async () => {
