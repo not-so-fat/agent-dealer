@@ -54,7 +54,7 @@ const { listArtifactsForIssue } = await import("../repository/artifacts-for-issu
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listUsageEventsForIssue } = await import("../repository/usage-events.js");
 const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
-const { runtimeAvailability } = await import("../repository/runtime-availability.js");
+const { runtimeAvailability, recordRuntimeAvailability } = await import("../repository/runtime-availability.js");
 const { startWorkflow } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
@@ -441,19 +441,44 @@ test("auth failure takes the infra-retry path without spending a review round", 
   assert.equal(fs.existsSync(rec.xdgConfigHome), false, "per-attempt config removed after auth failure");
 });
 
-test("a usage cap defers the work item and records Muse availability, spending no attempt", async () => {
+test("a usage cap finishes the capped item and parks visibly with no fallback, spending no attempt", async () => {
   const issueId = makeMuseIssue();
   registerMuseDeveloper();
   process.env.FAKE_MUSE_SCENARIO = "usage-cap";
+  // NOT-1257 exhausted branch: earlier tests in this file accumulate other
+  // profiles, so cap every non-Muse capacity account up front (the Muse
+  // account is capped by the session itself). With no eligible fallback the
+  // capped exit must park visibly rather than reroute — the same controlled
+  // availability as the usage-cap integration test's exhausted phase.
+  const exhaustedUntil = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+  for (const runtime of ["claude_code", "claude_code_meta", "codex_local", "cursor_local"] as const) {
+    recordRuntimeAvailability({
+      runtime,
+      unavailableUntil: exhaustedUntil,
+      reason: `${runtime} usage capped — NOT-1257 exhausted test`,
+    });
+  }
   startWorkflow(issueId);
   await pump();
 
   const issue = getIssue(issueId)!;
   assert.equal(issue.currentRound, 1);
   assert.equal(issue.infraAttempts, 0, "a usage cap defers without spending an attempt");
+  // NOT-1257: with only the capped Muse profile available the capped item
+  // finishes (no silent pending deferral behind an idle active status) and
+  // the issue parks in needs_human with a resumable action instead.
   const item = listWorkItemsForIssue(issueId)[0]!;
-  assert.equal(item.status, "pending");
-  assert.ok(Date.parse(item.availableAt) > Date.now());
+  assert.equal(item.status, "done", "the capped item is finished, not left pending");
+  assert.ok(
+    !listWorkItemsForIssue(issueId).some((w) => w.status === "pending" || w.status === "leased"),
+    "no silent pending continuation behind the park",
+  );
+  assert.equal(issue.status, "needs_human", "the park is supervisor-visible, never idle developing");
+  assert.match(issue.currentIntent ?? "", /^developer usage-capped until \S+/);
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1, "one resumable human action parks the wait");
+  assert.equal(open[0]!.actionType, "policy_escalation");
+  assert.match(open[0]!.reason, /^developer usage-capped until /);
   assert.ok(listWorkflowEventsForIssue(issueId).some((e) => e.type === "worker.deferred"));
   const availability = runtimeAvailability("muse_code");
   assert.equal(availability.available, false, "muse_code is marked unavailable");
