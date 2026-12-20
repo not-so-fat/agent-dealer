@@ -99,10 +99,13 @@ Notes on the table:
   only; the sync entry point answers `409`. (NOT-1323: at merge finalize the
   same sync now runs automatically when the base moved after approval —
   including after an operator round, whose clean synced head merges without a
-  re-review round and whose conflicting sync queues a conflict-repair round —
-  so a stale-base hold is raised only when that automatic sync cannot proceed
-  (budget spent, sync refused) or its repair round already ran; the manual
-  `sync_base` choice remains for resolving such a hold.) The sync runs before the action
+  re-review round and whose conflicting sync queues a conflict-repair round;
+  a restart after that sync's durable push/audit but before its synced-head
+  approval record resumes the carry-over merge from the exact audit instead
+  of holding — so a stale-base hold is raised only when that automatic sync
+  cannot proceed (budget spent, sync refused) or its repair round already
+  ran; the manual `sync_base` choice remains for resolving such a hold.) The
+  sync runs before the action
   resolves (the `push_with_lease` ordering): only an outcome that superseded
   the hold (re-review/repair queued, merged, or a replacement stale-base
   escalation) resolves the original action, so an interrupted or failed sync

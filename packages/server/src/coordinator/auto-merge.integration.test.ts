@@ -1533,6 +1533,81 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false, "budget spent: no sync push was made");
     assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0);
   }
+
+  // Crash after the clean sync push, before the synced-head approval is
+  // recorded: the sync durably pushed the merged head and wrote its
+  // rereview_queued audit (approved -> synced), then the process died in
+  // the gap before handleStaleBase recorded the operator approval for the
+  // synced head. Recovery re-reads the OLD approval, the gate reports
+  // head_moved to the synced head, and finalize must recognize the exact
+  // durable audit, carry the operator approval onto the synced head, and
+  // merge it pinned — not hold needs_human for a head Dealer itself pushed.
+  {
+    const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "pr-crash", conflict: false }]);
+    const B = heads["pr-crash"]!;
+    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+    setMergePrForTests(async (opts) => {
+      mergeCalls.push(opts);
+      return { ok: true };
+    });
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, { ...cleanHandoff, branch: "pr-crash", headSha: B, prNumber: 43, prUrl: "https://gh/pr/43" });
+    const instanceId = await operatorPark(issueId, B);
+    const landedSha = landMergedPr();
+    // The crashed attempt's sync, replayed by hand: merge the landed tip
+    // into the PR branch, push it, and write the sync's durable audit.
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: local, encoding: "utf8" }).trim();
+    g("checkout", "-q", "pr-crash");
+    g("fetch", "-q", "origin", "main");
+    g("merge", "-q", "--no-edit", "origin/main");
+    g("push", "-q", "origin", "pr-crash");
+    g("checkout", "-q", "main");
+    const syncedSha = g("rev-parse", "pr-crash");
+    assert.notEqual(syncedSha, B);
+    appendWorkflowEvent({
+      issueId,
+      workflowInstanceId: instanceId,
+      workerSessionId: null,
+      type: "auto_merge.conflict_sync",
+      actorType: "system",
+      stage: "final_review",
+      payload: { outcome: "rereview_queued", baseSha: landedSha, approvedHeadSha: B, headSha: syncedSha },
+    });
+    assert.deepEqual(
+      readMergeApproval(issueId, instanceId),
+      { headSha: B },
+      "interruption point: recovery still reads the pre-sync approval"
+    );
+    const gate = makeGate1050({
+      head: syncedSha,
+      draft: true,
+      ancestryByHead: (head) => ({ tip: landedSha, ancestor: head !== B }),
+      runsByHead: { [syncedSha]: [[run1050(1, "success")]] },
+    });
+    gate.use();
+
+    const result = await finalizeAutoMerge(issueId);
+
+    assert.equal(result.issueStatus, "done", "recovery resumes the clean sync instead of holding for a human");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(getActiveWorkflowInstance(issueId), null);
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "no operator head-moved hold after restart"
+    );
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((i) => i.status === "pending" || i.status === "leased").length,
+      0,
+      "recovery carries the approval over without a re-review round"
+    );
+    assert.deepEqual(mergeCalls, [{ cwd: local, number: 42, expectedHeadSha: syncedSha }]);
+    assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: syncedSha });
+    assert.equal(getOperatorRoundForIssue(issueId)?.outcome, "merged");
+    assert.equal(originTip(origin, "pr-crash"), syncedSha, "recovery pushes no second sync");
+    assert.equal(branchContains(origin, landedSha, "pr-crash"), true, "synced branch contains the new main tip");
+  }
 });
 
 /** Every git command: the sync's seam plus git-worktree's runner (fetch/probe/worktree). */

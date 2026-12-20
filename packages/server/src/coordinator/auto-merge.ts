@@ -45,7 +45,11 @@ import {
   findOpenHumanActionByRequestId,
   resolveHumanAction,
 } from "../repository/human-actions.js";
-import { MERGE_FAILURE_EVIDENCE_KEY, MERGE_FAILURE_RESPONSE_OPTIONS } from "./human-resolution.js";
+import {
+  MERGE_FAILURE_EVIDENCE_KEY,
+  MERGE_FAILURE_RESPONSE_OPTIONS,
+  STALE_BASE_EVIDENCE_KEY,
+} from "./human-resolution.js";
 import { isMergeConflictFailure, postApprovalSyncBudget, runMergeConflictSync } from "./merge-conflict-sync.js";
 import {
   isStaleBaseClassified,
@@ -623,6 +627,83 @@ function syncPushedCleanHead(
 }
 
 /**
+ * NOT-1323 (repair round 2): carry the operator approval onto a head the
+ * post-approval sync itself pushed cleanly, then run the pinned merge.
+ * Shared by {@link handleStaleBase} (the sync just returned) and crash
+ * recovery: `runMergeConflictSync` durably pushes the synced head and
+ * writes the exact `rereview_queued` audit before returning, but the
+ * approval for the synced head is recorded only after that return — a
+ * process stop in that gap leaves recovery reading the pre-sync approval,
+ * whose ready gate then reports `head_moved` to the synced head. The
+ * exact audit pair ({@link syncPushedCleanHead}) proves the moved head is
+ * Dealer's own clean base merge (its post-push checks already green), so
+ * recovery records the operator approval for the synced head — before the
+ * merge attempt, mirroring every other park, so a second crash there
+ * re-reads the synced approval and merges exactly that head — and merges
+ * it pinned via the checked retry instead of holding for a human. Any
+ * head without that exact proof keeps the NOT-961 operator hold at the
+ * call sites.
+ */
+async function resumeOperatorCleanSync(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvedHeadSha: string,
+  syncedHeadSha: string,
+  staleText?: string
+): Promise<ReadyGateHandling> {
+  const short = (sha: string) => sha.slice(0, 12);
+  const heldPrefix = staleText ? `Operator round held: the ${staleText}; ` : "Operator round held: ";
+  // Recovery calls carry no stale-text clause, so stamp the stale-base
+  // evidence explicitly: the synced head exists because the base moved, and
+  // the hold must narrow to retry_merge/close (budget already spent by the
+  // sync) instead of resurrecting a code-only repair round.
+  const staleEvidence = { [MERGE_FAILURE_EVIDENCE_KEY]: true, [STALE_BASE_EVIDENCE_KEY]: true };
+  const cwd = resolveAutoMergeCwd(issue.repo);
+  if (!cwd.ok) {
+    return {
+      action: "result",
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `${heldPrefix}Dealer synced ${issue.baseBranch} to ${short(syncedHeadSha)} but cannot merge the synced head: ${cwd.reason}. The PR stays unmerged.`,
+        staleEvidence
+      ),
+    };
+  }
+  recordMergeApproval({
+    issueId: issue.id,
+    workflowInstanceId,
+    headSha: syncedHeadSha,
+    source: "operator",
+    stage: "final_review",
+    round: issue.currentRound,
+  });
+  const merged = await checkedSyncRetry(issue, workflowInstanceId)({
+    cwd: cwd.cwd,
+    number: issue.prNumber!,
+    expectedHeadSha: syncedHeadSha,
+  });
+  if (merged.ok) {
+    return { action: "proceed", mergedBySync: true };
+  }
+  if (merged.headMoved) {
+    return {
+      action: "result",
+      result: operatorHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, merged.headMoved.currentHeadSha),
+    };
+  }
+  return {
+    action: "result",
+    result: escalateMergeFailure(
+      issue,
+      workflowInstanceId,
+      `${heldPrefix}Dealer synced ${issue.baseBranch} to ${short(syncedHeadSha)} but the pinned merge of the synced head failed: ${merged.reason}. The PR stays unmerged.`,
+      staleEvidence
+    ),
+  };
+}
+
+/**
  * NOT-1050: the approved head does not contain the latest base tip. Sync it
  * once inside the shared post-approval budget (the same budget NOT-747's
  * mergeSyncRereviewSpent reads): the push invalidates this approval and CI,
@@ -728,47 +809,7 @@ async function handleStaleBase(
         result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, sync.headSha),
       };
     }
-    const cwd = resolveAutoMergeCwd(issue.repo);
-    if (!cwd.ok) {
-      return {
-        action: "result",
-        result: escalateMergeFailure(
-          issue,
-          workflowInstanceId,
-          `Operator round held: the ${staleText}; Dealer synced ${issue.baseBranch} to ${short(sync.headSha)} but cannot merge the synced head: ${cwd.reason}. The PR stays unmerged.`
-        ),
-      };
-    }
-    recordMergeApproval({
-      issueId: issue.id,
-      workflowInstanceId,
-      headSha: sync.headSha,
-      source: "operator",
-      stage: "final_review",
-      round: issue.currentRound,
-    });
-    const merged = await checkedSyncRetry(issue, workflowInstanceId)({
-      cwd: cwd.cwd,
-      number: issue.prNumber!,
-      expectedHeadSha: sync.headSha,
-    });
-    if (merged.ok) {
-      return { action: "proceed", mergedBySync: true };
-    }
-    if (merged.headMoved) {
-      return {
-        action: "result",
-        result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, merged.headMoved.currentHeadSha),
-      };
-    }
-    return {
-      action: "result",
-      result: escalateMergeFailure(
-        issue,
-        workflowInstanceId,
-        `Operator round held: the ${staleText}; Dealer synced ${issue.baseBranch} to ${short(sync.headSha)} but the pinned merge of the synced head failed: ${merged.reason}. The PR stays unmerged.`
-      ),
-    };
+    return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, sync.headSha, staleText);
   }
   if (sync.outcome === "repair_queued") {
     return {
@@ -819,6 +860,13 @@ async function handleReadyOutcome(
   }
   if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approvalHeadSha) {
     if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+      // NOT-1323 repair round 2: a crash between the sync's durable push +
+      // audit and the synced-head approval record re-enters here with the
+      // pre-sync approval — the exact audit proves this head is Dealer's
+      // own clean sync, so resume the carry-over instead of holding.
+      if (syncPushedCleanHead(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha)) {
+        return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
+      }
       return { action: "result", result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
     }
     return { action: "result", result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha) };
@@ -836,6 +884,12 @@ async function handleReadyOutcome(
   // move the approval never covered.
   if (ready.headSha && ready.headSha !== approvalHeadSha) {
     if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+      // NOT-1323 repair round 2: same crash-recovery carry-over as the
+      // `head_moved` branch above, for a gate that proceeds on the synced
+      // head instead of reporting the move.
+      if (syncPushedCleanHead(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha)) {
+        return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
+      }
       return { action: "result", result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
     }
     return { action: "result", result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha) };
@@ -967,11 +1021,22 @@ async function mergeSiteStaleBase(
     };
   }
   if (head.headRefOid !== approvalHeadSha) {
+    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+      // NOT-1323 repair round 2: the last-look re-read can be the first
+      // place recovery sees the sync's pushed head — resume the carry-over
+      // on the exact audit proof instead of holding (see
+      // {@link resumeOperatorCleanSync}).
+      if (syncPushedCleanHead(issue.id, workflowInstanceId, approvalHeadSha, head.headRefOid)) {
+        return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, head.headRefOid);
+      }
+      return {
+        action: "result",
+        result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, head.headRefOid),
+      };
+    }
     return {
       action: "result",
-      result: mergeableOperatorRound(issue.id, workflowInstanceId)
-        ? operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, head.headRefOid)
-        : routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, head.headRefOid),
+      result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, head.headRefOid),
     };
   }
   const fresh = await fetchRemoteBase(cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
@@ -1265,9 +1330,24 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       });
   if (!merge.ok && merge.headMoved) {
     if (mergeableOperatorRound(issue.id, instance.id)) {
-      return operatorHeadMovedHold(issue, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
+      // NOT-1323 repair round 2: the pinned merge confirming the head moved
+      // to Dealer's own cleanly-synced head (exact durable audit from the
+      // pre-sync approval) resumes the carry-over merge instead of holding.
+      if (syncPushedCleanHead(issue.id, instance.id, approval.headSha, merge.headMoved.currentHeadSha)) {
+        const resumed = await resumeOperatorCleanSync(
+          issue,
+          instance.id,
+          approval.headSha,
+          merge.headMoved.currentHeadSha
+        );
+        if (resumed.action === "result") return resumed.result;
+        merge = { ok: true, alreadyMerged: true };
+      } else {
+        return operatorHeadMovedHold(issue, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
+      }
+    } else {
+      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
     }
-    return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
   }
   // NOT-961: after the operator round, a base conflict is held for a human — the
   // sync's conflict-repair round or re-review would be a second loop.
