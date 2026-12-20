@@ -465,6 +465,68 @@ test("NOT-1250: invalid JSON in the red-first block stores state malformed with 
   assert.ok(content.error.length > 0, "malformed proof records an error");
 });
 
+// Repair round 2: the conclusion-time record must not claim the local
+// worktree SHA as the published head before anything was pushed. A
+// no-publication exit (here: no_pr — the session committed nothing) leaves
+// every red_first_proof row with headSha null; the parsed proof itself is
+// still recorded, and the round outcome is the plain no_pr retry.
+test("NOT-1250: no-publication exit stores red_first_proof present with headSha null", async () => {
+  const issueId = await makeIssue();
+  const transcript = redFirstTranscript(JSON.stringify(NOT1250_VALID_PROOF));
+  const noopWithTranscript: SpawnFn = async () => ({ exitCode: 0, transcript, logPath: "/dev/null", timedOut: false });
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: noopWithTranscript, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "developing", "outcome unchanged: no_pr infra retry, as without this change");
+  assert.equal(issue.infraAttempts, 1);
+  const rows = listArtifactsForIssue(issueId).filter((a) => a.kind === "red_first_proof");
+  assert.ok(rows.length >= 1, "expected a red_first_proof artifact row");
+  for (const row of rows) {
+    assert.equal(
+      JSON.parse(row.contentJson!).headSha,
+      null,
+      "an unpublished local head must never be claimed as the published head"
+    );
+  }
+  const proof = readRedFirstProof(issueId);
+  assert.equal(proof?.state, "present");
+  assert.equal(proof?.headSha, null);
+  assert.deepEqual(proof?.proof, NOT1250_VALID_PROOF);
+});
+
+// Repair round 2: when the first attempt fails after the push (gh create
+// fails) the conclusion-time record stays headSha null, and the publish-only
+// retry — which never respawns the agent and has no transcript — binds that
+// stored proof to the verified published head once PR identity validates.
+test("NOT-1250: publish-only retry binds the stored proof to the published head without respawning", async () => {
+  const issueId = await makeIssue();
+  let createAttempt = 0;
+  let spawnCalls = 0;
+  const github = fakeGithub({ createFails: () => ++createAttempt === 1 });
+  const transcript = redFirstTranscript(JSON.stringify(NOT1250_VALID_PROOF));
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return committingSpawnWithTranscript(transcript)(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github })
+  );
+  startWorkflow(issueId);
+  await pump(4);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(spawnCalls, 1, "publish-only retry must not spawn another agent session");
+  assert.equal(issue.status, "reviewing", "outcome unchanged: clean handoff after the publish retry");
+  const proof = readRedFirstProof(issueId);
+  assert.equal(proof?.state, "present");
+  assert.equal(proof?.headSha, issue.headSha);
+  assert.deepEqual(proof?.proof, NOT1250_VALID_PROOF);
+});
+
 test("NOT-670: unreadable checks land in needs_human once with the permission message and no infra attempt spent", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();

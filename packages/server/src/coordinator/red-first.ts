@@ -75,11 +75,36 @@ function parseRedFirstBlock(block: string | null): ParsedRedFirstBlock {
   return { state: "present", proof: parsed.data };
 }
 
+function storeRedFirstProof(opts: {
+  issueId: string;
+  workerSessionId: string;
+  content: RedFirstProofArtifact;
+}): RedFirstProofArtifact | null {
+  try {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.workerSessionId,
+      kind: RED_FIRST_PROOF_KIND,
+      author: "system",
+      content: opts.content,
+    });
+  } catch (err) {
+    console.warn(`[dealer] red-first proof persist failed for ${opts.issueId}: ${String(err)}`);
+    return null;
+  }
+  return opts.content;
+}
+
 /**
  * Extract the round's red-first block and persist it as a `red_first_proof`
  * artifact. Best-effort by contract: returns the stored content, or null when
  * the write itself failed (logged) — never throws, so recording proof can
  * never change the developer outcome.
+ *
+ * `headSha` must be null until the round's publication is verified: the
+ * conclusion-time record is written before the push/PR-identity steps, and
+ * claiming the local worktree SHA there would report a head the round may
+ * never publish. `rebindRedFirstProofToPublishedHead` replaces it afterwards.
  */
 export function persistRedFirstProof(opts: {
   issueId: string;
@@ -94,19 +119,46 @@ export function persistRedFirstProof(opts: {
       : parsed.state === "malformed"
         ? { state: "malformed", headSha: opts.headSha, error: parsed.error }
         : { state: "missing", headSha: opts.headSha };
+  return storeRedFirstProof({ issueId: opts.issueId, workerSessionId: opts.workerSessionId, content });
+}
+
+/**
+ * Re-record the latest stored proof bound to the head the round actually
+ * published (verified: local head === PR head). Same state/proof/error as
+ * the conclusion-time row — only `headSha` changes — so the publish-only
+ * retry, which has no transcript to re-extract from, can bind the proof the
+ * original attempt recorded. No stored row (a round that predates this
+ * record, or a failed conclusion-time write) is a no-op: rebinding never
+ * invents a proof. Best-effort like `persistRedFirstProof`; never throws.
+ */
+export function rebindRedFirstProofToPublishedHead(opts: {
+  issueId: string;
+  workerSessionId: string;
+  headSha: string;
+}): RedFirstProofArtifact | null {
+  const art = latestIssueArtifact(opts.issueId, RED_FIRST_PROOF_KIND);
+  if (!art?.contentJson) return null;
+  let content: RedFirstProofArtifact;
+  let json: unknown;
   try {
-    createIssueArtifact({
-      issueId: opts.issueId,
-      workerSessionId: opts.workerSessionId,
-      kind: RED_FIRST_PROOF_KIND,
-      author: "system",
-      content,
-    });
-  } catch (err) {
-    console.warn(`[dealer] red-first proof persist failed for ${opts.issueId}: ${String(err)}`);
-    return null;
+    json = JSON.parse(art.contentJson);
+  } catch {
+    content = { state: "malformed", headSha: opts.headSha, error: "stored red_first_proof artifact is not valid JSON" };
+    return storeRedFirstProof({ issueId: opts.issueId, workerSessionId: opts.workerSessionId, content });
   }
-  return content;
+  const parsed = RedFirstProofArtifact.safeParse(json);
+  if (parsed.success) {
+    content = { ...parsed.data, headSha: opts.headSha };
+  } else {
+    const issue = parsed.error.issues[0];
+    const detail = issue ? formatRedFirstIssue(issue) : "invalid";
+    content = {
+      state: "malformed",
+      headSha: opts.headSha,
+      error: `stored red_first_proof artifact does not match the contract (${detail})`,
+    };
+  }
+  return storeRedFirstProof({ issueId: opts.issueId, workerSessionId: opts.workerSessionId, content });
 }
 
 /**
