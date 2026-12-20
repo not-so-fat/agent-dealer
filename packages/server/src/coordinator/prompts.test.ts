@@ -5,6 +5,7 @@ import {
   buildDeveloperPrompt,
   buildReviewerPrompt,
   CI_BUDGET_PROMPT_LINES,
+  classifyVisualReviewChangedPath,
   isVisualReviewChangedPath,
   reviewerVisualReviewRequirement,
 } from "./prompts.js";
@@ -1373,6 +1374,62 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     }),
     { required: false, visualChangedPaths: [], screenshotMention: false }
   );
+});
+
+// Visual false positive (agent-runner PRs 12/14): a conventional entry name
+// alone (`src/index.js`) is an `"entry"` match — it requires visual review in
+// a repo with a web surface (unchanged default) but not in a backend-only
+// repo, unless another changed path is front-end on its own.
+test("entry-only paths require visual review only in a repo with a web surface", () => {
+  for (const path of ["src/index.js", "src/main.ts", "src/App.ts", "index.js", "main.ts", "packages/core/src/index.ts"]) {
+    assert.equal(classifyVisualReviewChangedPath(path), "entry", path);
+    assert.equal(isVisualReviewChangedPath(path), true, path);
+  }
+  for (const path of ["apps/web/src/main.ts", "src/routes/home.ts", "src/components/Widget.jsx", "src/client.ts", "client/main.js"]) {
+    assert.equal(classifyVisualReviewChangedPath(path), "visual", path);
+  }
+  assert.equal(classifyVisualReviewChangedPath("src/handlers/users.ts"), null);
+
+  // Backend-only repo: the entry file alone does not require visual review.
+  const backendOnly = { acceptanceCriteria: "Runner retries on 429.", repoHasWebSurface: false };
+  assert.deepEqual(
+    reviewerVisualReviewRequirement({ ...backendOnly, changedFiles: ["src/index.js", "src/retry.js", "package.json"] }),
+    { required: false, visualChangedPaths: [], screenshotMention: false }
+  );
+  assert.deepEqual(
+    reviewerVisualReviewRequirement({ ...backendOnly, diff: "diff --git a/src/index.js b/src/index.js\n+x\n" }),
+    { required: false, visualChangedPaths: [], screenshotMention: false }
+  );
+  // …but a real front-end path in the same change still requires it (and the
+  // entry file is then judged alongside it).
+  assert.deepEqual(
+    reviewerVisualReviewRequirement({ ...backendOnly, changedFiles: ["src/index.js", "src/styles/app.css"] }),
+    { required: true, visualChangedPaths: ["src/index.js", "src/styles/app.css"], screenshotMention: false }
+  );
+  // …and the screenshots-mention trigger is unaffected.
+  assert.equal(
+    reviewerVisualReviewRequirement({ ...backendOnly, acceptanceCriteria: "Attach screenshots.", changedFiles: ["src/index.js"] }).required,
+    true
+  );
+
+  // Web repo (or unknown — the default): entry files still require review.
+  for (const repoHasWebSurface of [true, undefined]) {
+    assert.deepEqual(
+      reviewerVisualReviewRequirement({ acceptanceCriteria: "", changedFiles: ["src/main.ts"], repoHasWebSurface }),
+      { required: true, visualChangedPaths: ["src/main.ts"], screenshotMention: false }
+    );
+  }
+  assert.equal(
+    reviewerVisualReviewRequirement({ acceptanceCriteria: "", changedFiles: ["apps/web/src/main.ts"], repoHasWebSurface: false }).required,
+    true
+  );
+
+  // The rendered reviewer prompt follows the same signal.
+  const entryDiff = "diff --git a/src/index.js b/src/index.js\n+changed\n";
+  const heading = /## Visual review required — judge desktop \(1440px\+\) and 375px screenshots/;
+  assert.doesNotMatch(buildReviewerPrompt({ ...reviewerBase, diff: entryDiff, repoHasWebSurface: false }), heading);
+  assert.match(buildReviewerPrompt({ ...reviewerBase, diff: entryDiff, repoHasWebSurface: true }), heading);
+  assert.match(buildReviewerPrompt({ ...reviewerBase, diff: entryDiff }), heading);
 });
 
 // NOT-1087: each independent changed-path trigger renders the visual-review

@@ -39,6 +39,7 @@ const {
   readVisualEvidenceHold,
   visualPairFromNames,
   persistVisualReviewHold,
+  repositoryHasWebSurface,
 } = await import("./reviewer-visual-evidence.js");
 
 before(() => migrate());
@@ -825,6 +826,106 @@ test("NOT-1087: assets/js change records missing and holds when no pair is avail
     assert.equal(resolved.state, "missing");
     assert.equal(resolved.visualReviewRequired, true);
     assert.ok(readVisualEvidenceHold(issueId, HEAD));
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// Visual false positive (agent-runner PRs 12/14): a backend-only repository
+// (no apps/web, no visual.yml, no HTML shell/framework config/dependency)
+// whose only classifier match is a conventional entry file never requires
+// the desktop/375 pair and never holds for the operator.
+test("backend-only repo: src/index.js alone records not_applicable and never holds", async () => {
+  const worktree = initRepo();
+  fs.writeFileSync(
+    path.join(worktree, "package.json"),
+    JSON.stringify({ name: "runner", dependencies: { commander: "^12.0.0" }, devDependencies: { typescript: "^5" } })
+  );
+  try {
+    assert.equal(repositoryHasWebSurface(worktree), false);
+    // Both the no-lookup path and the Visual-workflow-absent 404 path.
+    for (const fetcher of [
+      fixtureFetcher({ run: null }),
+      fixtureFetcher({ failLookupError: "gh run list failed: HTTP 404: workflow visual.yml not found on the default branch" }),
+    ]) {
+      const issueId = makeIssue();
+      const resolved = await resolveReviewerVisualEvidence({
+        issueId,
+        worktreePath: worktree,
+        baseSha: "c".repeat(40),
+        headSha: HEAD,
+        changedFiles: ["src/index.js", "src/retry.js", "package.json"],
+        acceptanceCriteria: "Runner retries on 429.",
+        github: {} as never,
+        fetcher,
+      });
+      assert.equal(resolved.state, "not_applicable");
+      assert.equal(resolved.uiAffecting, false);
+      assert.equal(resolved.visualReviewRequired, false);
+      const content = JSON.parse(listArtifactsForIssueByKind(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND)[0]!.contentJson!);
+      assert.equal(content.visualReviewRequired, false);
+      assert.equal(readVisualEvidenceHold(issueId, HEAD), null);
+    }
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// The same entry-file change in a web repository still requires the pair:
+// with no Visual run for the head it records `missing` and holds.
+test("web repo: src/index.js still requires the desktop/375 pair and holds without it", async () => {
+  for (const setup of [
+    (dir: string) => fs.mkdirSync(path.join(dir, "apps", "web"), { recursive: true }),
+    (dir: string) => {
+      fs.mkdirSync(path.join(dir, ".github", "workflows"), { recursive: true });
+      fs.writeFileSync(path.join(dir, ".github", "workflows", "visual.yml"), "name: Visual\n");
+    },
+    (dir: string) => fs.writeFileSync(path.join(dir, "index.html"), "<!doctype html>\n"),
+    (dir: string) => fs.writeFileSync(path.join(dir, "vite.config.ts"), "export default {};\n"),
+    (dir: string) => fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { "react-dom": "^19" } })),
+  ]) {
+    const issueId = makeIssue();
+    const worktree = initRepo();
+    try {
+      setup(worktree);
+      assert.equal(repositoryHasWebSurface(worktree), true);
+      const resolved = await resolveReviewerVisualEvidence({
+        issueId,
+        worktreePath: worktree,
+        baseSha: "c".repeat(40),
+        headSha: HEAD,
+        changedFiles: ["src/index.js"],
+        github: {} as never,
+        fetcher: fixtureFetcher({ run: null }),
+      });
+      assert.equal(resolved.state, "missing");
+      assert.equal(resolved.visualReviewRequired, true);
+      const hold = readVisualEvidenceHold(issueId, HEAD);
+      assert.ok(hold, "web-repo entry change must hold for the operator");
+      assert.ok(hold!.missingArtifacts.includes("375px-screenshots"));
+    } finally {
+      fs.rmSync(worktree, { recursive: true, force: true });
+    }
+  }
+});
+
+test("repositoryHasWebSurface fails conservative for an unreadable root, and explicit override wins", async () => {
+  assert.equal(repositoryHasWebSurface(path.join(os.tmpdir(), "dealer-no-such-worktree-xyz")), true);
+  const worktree = initRepo();
+  try {
+    const issueId = makeIssue();
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["src/index.js"],
+      repoHasWebSurface: true,
+      github: {} as never,
+      fetcher: fixtureFetcher({ run: null }),
+    });
+    assert.equal(resolved.visualReviewRequired, true);
+    assert.equal(resolved.state, "missing");
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
   }
