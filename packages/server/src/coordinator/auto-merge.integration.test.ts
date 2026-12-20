@@ -1389,10 +1389,13 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     return instanceId;
   }
 
-  // Clean sync: the second PR was operator-validated on the old tip; the first
-  // PR then merges and advances main. Finalize auto-syncs onto the new tip,
-  // passes the post-sync checks poll, and merges the synced head — done with
-  // no needs_human hold and no reviewer round queued.
+  // Clean sync, the real two-PR sequence: both PRs are approved on the old
+  // tip (the second operator-validated), the FIRST merges through
+  // finalizeAutoMerge (its stubbed merge lands on origin/main, as in the
+  // NOT-356 tests) and the base-advanced scan that merge starts settles on
+  // the second PR before its finalize. Finalize then auto-syncs the second
+  // onto the new tip, passes the post-sync checks poll, and merges the
+  // synced head — done with no needs_human hold and no reviewer round.
   {
     const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "pr-two", conflict: false }]);
     const B = heads["pr-two"]!;
@@ -1404,16 +1407,58 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
       },
     });
     const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+
+    // Second PR first: handed off at B, Dealer's push on record, then parked
+    // and operator-validated on the old tip — before anything merges.
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, { ...cleanHandoff, branch: "pr-two", headSha: B, prNumber: 43, prUrl: "https://gh/pr/43" });
+    await recordDealerPush(issueId, "pr-two", B);
+    const instanceId = await operatorPark(issueId, B);
+
+    // First PR: created and approved (parked for auto-merge) on the same base.
+    const firstIssueId = await parkedMergeIn(local);
+
+    // The first merge runs through Dealer's own finalize path; the stubbed
+    // merge adapter landing on origin/main is the GitHub-merge stand-in the
+    // NOT-356 sibling tests use. No ready-gate override is installed yet: a
+    // faked merge skips the gate, so the first finalize pinned-merges its
+    // approved head and starts the base-advanced scan for open siblings.
+    let landedSha = "";
+    setMergePrForTests(async (opts) => {
+      mergeCalls.push(opts);
+      landedSha = landMergedPr();
+      return { ok: true };
+    });
+    assert.equal((await finalizeAutoMerge(firstIssueId)).issueStatus, "done");
+    await settleBaseAdvancedScansForTests();
+
+    assert.equal(getIssue(firstIssueId)!.status, "done");
+    assert.equal(getActiveWorkflowInstance(firstIssueId), null);
+    assert.deepEqual(mergeCalls, [{ cwd: local, number: 42, expectedHeadSha: "abc123" }]);
+    assert.notEqual(landedSha, "", "the first merge landed a new main tip");
+    assert.equal(originTip(origin, "main"), landedSha);
+    // The scan the first merge started probed the operator-validated second
+    // PR against the new tip and left it exactly as it was: clean probe, no
+    // sync, no budget spent — still parked awaiting its own finalize.
+    const scanEvents = baseAdvancedEvents(issueId);
+    assert.equal(scanEvents.length, 1, "the first merge's scan settled on the second PR");
+    assert.equal(scanEvents[0]!.action, "clean");
+    assert.equal(scanEvents[0]!.mergedIssueId, firstIssueId);
+    assert.equal(getIssue(issueId)!.status, "final_review");
+    assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: B });
+    assert.equal(getOperatorRoundForIssue(issueId)?.outcome, "awaiting_merge");
+    assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 0, limit: 1, tips: [] });
+    assert.deepEqual(syncEvents(issueId), [], "a clean scan syncs nothing");
+    assert.equal(branchContains(origin, landedSha, "pr-two"), false, "second PR is behind the new main tip");
+
+    // Second finalize: still operator-validated on B, with the gate reporting
+    // the stale base against the tip the first merge landed. The automatic
+    // post-approval sync must carry it to done.
     setMergePrForTests(async (opts) => {
       mergeCalls.push(opts);
       return { ok: true };
     });
-
-    const issueId = newIssue({ autoMerge: true, repo: local });
-    startWorkflow(issueId);
-    await complete(issueId, { ...cleanHandoff, branch: "pr-two", headSha: B, prNumber: 43, prUrl: "https://gh/pr/43" });
-    const instanceId = await operatorPark(issueId, B);
-    const landedSha = landMergedPr();
     const gate = makeGate1050({
       head: B,
       draft: true,
@@ -1423,6 +1468,7 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     gate.use();
 
     const result = await finalizeAutoMerge(issueId);
+    await settleBaseAdvancedScansForTests();
 
     const syncedSha = execFileSync("git", ["rev-parse", "pr-two"], { cwd: origin, encoding: "utf8" }).trim();
     assert.notEqual(syncedSha, B);
@@ -1439,7 +1485,10 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
       0,
       "a clean base sync does not force a re-review round"
     );
-    assert.deepEqual(mergeCalls, [{ cwd: local, number: 42, expectedHeadSha: syncedSha }]);
+    assert.deepEqual(mergeCalls, [
+      { cwd: local, number: 42, expectedHeadSha: "abc123" },
+      { cwd: local, number: 42, expectedHeadSha: syncedSha },
+    ]);
     assert.ok(checksPolls >= 1, "expected the checks poll to re-run on the synced head");
     assert.equal(branchContains(origin, landedSha, "pr-two"), true, "synced branch contains the new main tip");
     assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: syncedSha });
