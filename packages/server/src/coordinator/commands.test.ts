@@ -43,6 +43,7 @@ const {
   checkIssueReadiness,
   abortIssue} = await import("./commands.js");
 const { replaceSourceAttachments, listSourceAttachments } = await import("../repository/source-attachments.js");
+const { deferLeasedWorkItemForUsageCap } = await import("./usage-cap-defer.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
 const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
 const { setMergePrForTests, clearFinalizeInflightForTests } = await import("./auto-merge.js");
@@ -83,6 +84,19 @@ function claim(issueId: string) {
   const item = claimWorkItem(`test-${issueId}`, { leaseMs: 60_000 });
   assert.ok(item && item.issueId === issueId, "expected to lease this issue's work item");
   return item!;
+}
+
+/**
+ * NOT-1257: in-flight caps now reroute or park in applyCompletion, so a
+ * parkable cap *wait* (the manual-park surface below) is created through the
+ * unchanged pre-spawn deferral instead.
+ */
+function deferCap(issueId: string, until: string, reason: string): void {
+  const item = claim(issueId);
+  const issue = getIssue(issueId)!;
+  const instance = getActiveWorkflowInstance(issueId)!;
+  const res = deferLeasedWorkItemForUsageCap(item, item.leaseToken!, { kind: "usage_capped", until, reason }, issue, instance);
+  assert.equal(res.deferred, true);
 }
 
 /** Claim + apply the issue's current work item's outcome. */
@@ -1600,7 +1614,7 @@ test("NOT-358: parkCapWait parks a usage-cap wait for a human; swap + resume con
   startWorkflow(issueId);
   const until = new Date(Date.now() + 300_000).toISOString();
   const capReason = "claude_code usage capped — five_hour limit rejected";
-  await complete(issueId, { kind: "usage_capped", until, reason: capReason });
+  deferCap(issueId, until, capReason);
 
   const wait = capWaitForIssue(issueId);
   assert.deepEqual(wait, { kind: "usage_capped", until, reason: capReason });
@@ -1725,11 +1739,14 @@ test("NOT-358: parkCapWait rejects without a wait, with leased work, or with a r
   assert.equal(getWorkItem(leased.id)!.status, "leased");
 
   const until = new Date(Date.now() + 300_000).toISOString();
-  await applyCompletion(leased.id, leased.leaseToken!, {
-    kind: "usage_capped",
-    until,
-    reason: "claude_code usage capped — test",
-  });
+  const deferredRunning = deferLeasedWorkItemForUsageCap(
+    leased,
+    leased.leaseToken!,
+    { kind: "usage_capped", until, reason: "claude_code usage capped — test" },
+    getIssue(plainId)!,
+    getActiveWorkflowInstance(plainId)!
+  );
+  assert.equal(deferredRunning.deferred, true);
   const running = createWorkerSession({
     issueId: plainId,
     role: "developer",

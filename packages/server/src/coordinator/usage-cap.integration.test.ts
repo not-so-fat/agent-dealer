@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DeveloperOutcome } from "./routing.js";
+import type { DeveloperOutcome, ReviewerOutcome } from "./routing.js";
 
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-int-"));
 process.env.MAX_COORDINATOR_CONCURRENCY = "1";
@@ -25,10 +25,11 @@ const fixturePath = path.join(
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
-const { listWorkItemsForIssue } = await import("../repository/work-items.js");
+const { listWorkItemsForIssue, cancelWorkItem } = await import("../repository/work-items.js");
 const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
-const { recordRuntimeAvailability } = await import("../repository/runtime-availability.js");
-const { startWorkflow } = await import("./commands.js");
+const { recordRuntimeAvailability, clearRuntimeAvailability } = await import("../repository/runtime-availability.js");
+const { startWorkflow, resolveHumanActionAndAdvance, capWaitForIssue } = await import("./commands.js");
+const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
 const { recordUsageCapFromLog } = await import("../runners/usage-cap.js");
@@ -75,56 +76,187 @@ async function pump(max = 10): Promise<void> {
   }
 }
 
-test("in-flight cap defers work item without incrementing attempt_count or infra_attempts", async () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-"));
-  const dev = createAgent({ name: "dev-cap", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
-  const rev = createAgent({ name: "rev-cap", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
-  const issueId = createIssue({
-    title: "Cap test",
+test("in-flight cap reroutes once to fallback or parks visibly when exhausted (NOT-1257)", async () => {
+  const deckId = "00000000-0000-4000-a000-000000000099";
+  const capReason = "claude_code usage capped — five_hour limit rejected";
+  const capUntil = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+  const snapshotRuntime = (payloadJson: string | null): string | null => {
+    if (!payloadJson) return null;
+    try {
+      const snap = (JSON.parse(payloadJson) as { profileSnapshot?: string }).profileSnapshot;
+      return snap ? ((JSON.parse(snap) as { runtime?: string }).runtime ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
+  // Simulated five-hour rejection: a Claude session exits capped; any other
+  // runtime completes cleanly so the continuation's routing is observable.
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code") {
+      recordRuntimeAvailability({
+        runtime: "claude_code",
+        unavailableUntil: capUntil,
+        reason: capReason,
+        evidence: { test: true }});
+      return { kind: "usage_capped", until: capUntil, reason: capReason } satisfies DeveloperOutcome;
+    }
+    return {
+      kind: "clean_handoff",
+      branch: "dealer-cap-reroute",
+      headSha: "abc123",
+      baseSha: "base1",
+      prNumber: 7,
+      prUrl: "https://example.test/pr/7"};
+  });
+
+  // Phase A — a healthy fallback profile exists: reroute once, same round.
+  const devCapped = createAgent({ name: "aaa-dev-capped", runtime: "claude_code", deckId });
+  const devFallback = createAgent({ name: "bbb-dev-fallback", runtime: "codex_local", deckId });
+  const rev = createAgent({ name: "ccc-rev", runtime: "claude_code", deckId });
+  const repoA = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-"));
+  const issueA = createIssue({
+    title: "Cap reroute",
     description: "d",
     acceptanceCriteria: "ac",
-    repo,
+    repo: repoA,
     baseBranch: "main",
-    developerAgentId: dev.id,
+    developerAgentId: devCapped.id,
     reviewerAgentId: rev.id,
     maxReviewRounds: 2,
     maxInfraAttempts: 1,
     source: "manual"}).id;
+  assert.equal(startWorkflow(issueA).ok, true);
+  await pump(2);
 
-  registerEffectHandler("developer", async () => {
-    const until = new Date(Date.now() + 120_000).toISOString();
-    recordRuntimeAvailability({
-      runtime: "claude_code",
-      unavailableUntil: until,
-      reason: "claude_code usage capped — five_hour limit rejected",
-      evidence: { test: true }});
+  const issueAfterA = getIssue(issueA)!;
+  assert.equal(issueAfterA.infraAttempts, 0, "the cap exit spends no infra attempt");
+  assert.equal(issueAfterA.developerAgentId, devFallback.id, "same role rerouted to the next healthy profile");
+  assert.equal(issueAfterA.reviewerAgentId, rev.id, "opposite assignment preserved");
+  assert.notEqual(issueAfterA.status, "needs_human");
+  const itemsA = listWorkItemsForIssue(issueA);
+  const continuation = itemsA.find((i) => i.kind === "developer" && i.id !== itemsA[0]!.id)!;
+  assert.equal(continuation.round, 1, "continuation preserves the round");
+  assert.equal(snapshotRuntime(continuation.payloadJson), "codex_local");
+  const eventsA = listWorkflowEventsForIssue(issueA);
+  const deferredA = eventsA.find((e) => e.type === "worker.deferred")!;
+  assert.ok(deferredA, "cap evidence is on the timeline");
+  const deferredPayload = deferredA.payloadJson ? (JSON.parse(deferredA.payloadJson) as Record<string, unknown>) : {};
+  assert.equal(deferredPayload.until, capUntil);
+  assert.equal(deferredPayload.reason, capReason);
+  assert.equal(deferredPayload.provider, "claude_code");
+  assert.ok(
+    eventsA.some((e) => e.type === "issue.reassigned"),
+    "the reassignment is audited and the deferred evidence is retained",
+  );
+
+  // Phase B — every other profile is capped: park immediately, visibly.
+  // Phase A's queued reviewer must not claim phase B's ticks, and its recorded
+  // Claude cap is cleared so phase B's session actually spawns and exits capped.
+  for (const item of listWorkItemsForIssue(issueA)) {
+    if (item.status === "pending") cancelWorkItem(item.id);
+  }
+  clearRuntimeAvailability("claude_code");
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — test" });
+  const dev2 = createAgent({ name: "ddd-dev-capped", runtime: "claude_code", deckId });
+  const rev2 = createAgent({ name: "eee-rev", runtime: "claude_code", deckId });
+  const repoB = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-b-"));
+  const issueB = createIssue({
+    title: "Cap exhausted",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoB,
+    baseBranch: "main",
+    developerAgentId: dev2.id,
+    reviewerAgentId: rev2.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  assert.equal(startWorkflow(issueB).ok, true);
+  await pump(2);
+
+  const issueAfterB = getIssue(issueB)!;
+  assert.equal(issueAfterB.status, "needs_human", "no idle active status behind a cap wait");
+  assert.equal(issueAfterB.currentOwner, "human");
+  assert.match(issueAfterB.currentIntent ?? "", new RegExp(`^developer usage-capped until ${capUntil.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.equal(issueAfterB.infraAttempts, 0);
+  assert.equal(issueAfterB.developerAgentId, dev2.id, "assignment is unchanged while parked");
+  const itemsB = listWorkItemsForIssue(issueB);
+  assert.ok(!itemsB.some((i) => i.status === "pending" || i.status === "leased"), "exactly one continuation or a park — never a silent pending item");
+  assert.deepEqual(capWaitForIssue(issueB), { kind: "usage_capped", until: capUntil, reason: capReason }, "the API exposes the wait while parked");
+  const open = listHumanActionsForIssue(issueB).filter((a) => a.status === "open");
+  assert.equal(open.length, 1);
+  assert.equal(open[0]!.actionType, "policy_escalation");
+  assert.match(open[0]!.reason, /usage-capped until/);
+  assert.ok(listWorkflowEventsForIssue(issueB).some((e) => e.type === "worker.deferred"));
+
+  const resumed = resolveHumanActionAndAdvance(open[0]!.id, "op", "resume");
+  assert.equal(resumed.ok, true);
+  if (resumed.ok !== true) return;
+  assert.equal(resumed.issueStatus, "developing");
+  const resumedItem = listWorkItemsForIssue(issueB).find((i) => i.status === "pending")!;
+  assert.equal(resumedItem.kind, "developer");
+  assert.equal(resumedItem.round, 1, "resume preserves the round");
+
+  // Phase C — a reviewer exit parks the same way, pinned head preserved.
+  // Clear the Codex cap so the developer round runs; Claude stays capped.
+  clearRuntimeAvailability("codex_local");
+  clearRuntimeAvailability("claude_code");
+  registerEffectHandler("developer", async ({ workItem }) => {
+    if (snapshotRuntime(workItem.payloadJson) === "claude_code") {
+      return { kind: "usage_capped", until: capUntil, reason: capReason } satisfies DeveloperOutcome;
+    }
     return {
-      kind: "usage_capped",
-      until,
-      reason: "claude_code usage capped — five_hour limit rejected"} satisfies DeveloperOutcome;
+      kind: "clean_handoff",
+      branch: "dealer-cap-reroute",
+      headSha: "abc123",
+      baseSha: "base1",
+      prNumber: 7,
+      prUrl: "https://example.test/pr/7"};
   });
+  const repoC = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-repo-c-"));
+  const issueC = createIssue({
+    title: "Reviewer cap exhausted",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo: repoC,
+    baseBranch: "main",
+    developerAgentId: devFallback.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 1,
+    source: "manual"}).id;
+  registerEffectHandler("reviewer", async () => {
+    recordRuntimeAvailability({ runtime: "claude_code", unavailableUntil: capUntil, reason: capReason, evidence: { test: true } });
+    return { kind: "usage_capped", until: capUntil, reason: capReason } satisfies ReviewerOutcome;
+  });
+  assert.equal(startWorkflow(issueC).ok, true);
+  for (let i = 0; i < 50 && getIssue(issueC)!.status !== "needs_human"; i++) {
+    await runCoordinatorTick();
+    await drainCoordinator();
+    await new Promise((r) => setTimeout(r, 30));
+  }
 
-  const started = startWorkflow(issueId);
-  assert.equal(started.ok, true);
-  if (started.ok !== true) return;
+  const issueAfterC = getIssue(issueC)!;
+  assert.equal(issueAfterC.status, "needs_human", "reviewer cap parks visibly, never idle reviewing");
+  assert.match(issueAfterC.currentIntent ?? "", new RegExp(`^reviewer usage-capped until ${capUntil.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.equal(issueAfterC.developerAgentId, devFallback.id, "opposite assignment preserved");
+  assert.deepEqual(capWaitForIssue(issueC), { kind: "usage_capped", until: capUntil, reason: capReason });
+  const revOpen = listHumanActionsForIssue(issueC).filter((a) => a.status === "open");
+  assert.equal(revOpen.length, 1);
+  const preview = revOpen[0]!.continuationPreviewJson
+    ? (JSON.parse(revOpen[0]!.continuationPreviewJson) as { resumeRole?: string; resumeHeadSha?: string })
+    : null;
+  assert.equal(preview?.resumeRole, "reviewer");
+  assert.equal(preview?.resumeHeadSha, "abc123", "the reviewed head is pinned for resume");
 
-  const before = listWorkItemsForIssue(issueId)[0]!;
-  assert.equal(before.attemptCount, 0);
-
-  await pump();
-
-  const issue = getIssue(issueId)!;
-  assert.equal(issue.infraAttempts, 0);
-
-  const items = listWorkItemsForIssue(issueId);
-  assert.equal(items.length, 1);
-  const item = items[0]!;
-  assert.equal(item.status, "pending");
-  assert.equal(item.attemptCount, 0);
-  assert.ok(Date.parse(item.availableAt) > Date.now());
-
-  const events = listWorkflowEventsForIssue(issueId);
-  assert.ok(events.some((e) => e.type === "worker.deferred"));
+  const revResumed = resolveHumanActionAndAdvance(revOpen[0]!.id, "op", "resume");
+  assert.equal(revResumed.ok, true);
+  if (revResumed.ok !== true) return;
+  assert.equal(revResumed.issueStatus, "reviewing");
+  const revItem = listWorkItemsForIssue(issueC).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const revPayload = JSON.parse(revItem.payloadJson!) as { inputSha?: string };
+  assert.equal(revPayload.inputSha, "abc123", "resume re-queues the reviewer at the same head");
 });
 
 test("pending item on capped runtime is not spawned before until (pre-spawn deferral)", async () => {
@@ -166,62 +298,54 @@ test("pending item on capped runtime is not spawned before until (pre-spawn defe
   assert.ok(listWorkflowEventsForIssue(issueId).some((e) => e.type === "worker.deferred"));
 });
 
-test("deferral past the ceiling escalates to policy_escalation instead of deferring forever", async () => {
-  const prevCeiling = process.env.USAGE_CAP_DEFERRAL_CEILING_MS;
-  process.env.USAGE_CAP_DEFERRAL_CEILING_MS = "50";
-  try {
-    const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
-    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-ceiling-"));
-    const dev = createAgent({ name: "dev-ceiling", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
-    const rev = createAgent({ name: "rev-ceiling", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
-    const issueId = createIssue({
-      title: "Ceiling test",
-      description: "d",
-      acceptanceCriteria: "ac",
-      repo,
-      baseBranch: "main",
-      developerAgentId: dev.id,
-      reviewerAgentId: rev.id,
-      maxReviewRounds: 2,
-      maxInfraAttempts: 3,
-      source: "manual"}).id;
+test("in-flight cap with no fallback parks immediately instead of deferring to the ceiling (NOT-1257)", async () => {
+  const capUntil = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+  // Exhaust every other runtime so no fallback profile can continue the role.
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — test" });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-ceiling-"));
+  const dev = createAgent({ name: "dev-ceiling", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
+  const rev = createAgent({ name: "rev-ceiling", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
+  const issueId = createIssue({
+    title: "Ceiling test",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo,
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 3,
+    source: "manual"}).id;
 
-    // Every attempt reports the same hard cap — availableAt is a few ms out so the next
-    // pump tick re-attempts quickly, letting the 50ms ceiling elapse across two deferrals.
-    registerEffectHandler("developer", async () => {
-      const until = new Date(Date.now() + 5).toISOString();
-      return {
-        kind: "usage_capped",
-        until,
-        reason: "claude_code usage capped — plan limit rejected"} satisfies DeveloperOutcome;
-    });
+  registerEffectHandler("developer", async () => {
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: capUntil,
+      reason: "claude_code usage capped — five_hour limit rejected"});
+    return {
+      kind: "usage_capped",
+      until: capUntil,
+      reason: "claude_code usage capped — five_hour limit rejected"} satisfies DeveloperOutcome;
+  });
 
-    const started = startWorkflow(issueId);
-    assert.equal(started.ok, true);
+  const started = startWorkflow(issueId);
+  assert.equal(started.ok, true);
 
-    await pump(1); // first cap observation — defers, starts the ceiling clock
-    assert.equal(getIssue(issueId)!.status, "developing");
+  await pump(1); // first cap observation — parks now, no ceiling wait
 
-    await new Promise((r) => setTimeout(r, 60)); // elapse the 50ms deferral ceiling
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "needs_human");
+  assert.equal(issue.infraAttempts, 0);
+  const escalation = listHumanActionsForIssue(issueId).find((a) => a.status === "open");
+  assert.equal(escalation?.actionType, "policy_escalation");
 
-    await pump(); // second cap observation — ceiling exceeded, escalates
+  const items = listWorkItemsForIssue(issueId);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.status, "done", "the park finishes the capped item rather than deferring it");
 
-    const issue = getIssue(issueId)!;
-    assert.equal(issue.status, "needs_human");
-    const escalation = listHumanActionsForIssue(issueId).find((a) => a.status === "open");
-    assert.equal(escalation?.actionType, "policy_escalation");
-
-    const items = listWorkItemsForIssue(issueId);
-    assert.equal(items.length, 1);
-    assert.equal(items[0]!.status, "done", "escalation finishes the work item rather than deferring it again");
-
-    const events = listWorkflowEventsForIssue(issueId);
-    assert.equal(events.filter((e) => e.type === "worker.deferred").length, 1, "exactly one deferral before escalation");
-    assert.ok(events.some((e) => e.type === "worker.failed"));
-  } finally {
-    if (prevCeiling === undefined) delete process.env.USAGE_CAP_DEFERRAL_CEILING_MS;
-    else process.env.USAGE_CAP_DEFERRAL_CEILING_MS = prevCeiling;
-  }
+  const events = listWorkflowEventsForIssue(issueId);
+  assert.equal(events.filter((e) => e.type === "worker.deferred").length, 1, "exactly one deferred record");
 });
 
 test("fixture log records runtime_availability with resetsAt", () => {

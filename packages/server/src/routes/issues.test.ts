@@ -34,7 +34,8 @@ const { listWorkflowInstancesForIssue } = await import("../repository/workflow-e
 const { listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { createWorkerSession, listWorkerSessionsForIssue, startSession } = await import("../repository/worker-sessions.js");
 const { createAgent } = await import("../repository/agents.js");
-const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+const { listWorkflowEventsForIssue, getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+const { deferLeasedWorkItemForUsageCap } = await import("../coordinator/usage-cap-defer.js");
 
 before(() => {
   migrate();
@@ -1763,11 +1764,15 @@ test("NOT-358: PATCH swaps the reviewer alone and both roles together at a polic
   assert.equal((await app.inject({ method: "POST", url: `/api/issues/${created.id}/start` })).statusCode, 200);
   const item = claimWorkItem("route-test", { leaseMs: 60_000 })!;
   const until = new Date(Date.now() + 300_000).toISOString();
-  await applyCompletion(item.id, item.leaseToken!, {
-    kind: "usage_capped",
-    until,
-    reason: "claude_code usage capped — five_hour limit rejected",
-  });
+  // NOT-1257: build the parkable wait through the unchanged pre-spawn deferral.
+  const deferredWait = deferLeasedWorkItemForUsageCap(
+    item,
+    item.leaseToken!,
+    { kind: "usage_capped", until, reason: "claude_code usage capped — five_hour limit rejected" },
+    getIssue(created.id)!,
+    getActiveWorkflowInstance(created.id)!
+  );
+  assert.equal(deferredWait.deferred, true);
 
   // The detail names the wait — the dashboard parks from this notice.
   const waiting = (await app.inject({ method: "GET", url: `/api/issues/${created.id}` })).json() as {

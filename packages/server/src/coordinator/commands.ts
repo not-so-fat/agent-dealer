@@ -8,6 +8,7 @@
 // worker whose structured result comes back into applyCompletion.
 import fs from "node:fs";
 import type {
+  AgentProfile,
   ExecutionContractV1,
   HumanAction,
   HumanActionType,
@@ -24,6 +25,7 @@ import {
   canTransitionIssue,
   ExecutionContractError,
   isCursorKeychainStuckOutput,
+  reviewerIneligibilityReason,
   runtimeAuthClassificationForLog,
   tryCompileContract,
 } from "@agent-dealer/shared";
@@ -39,6 +41,7 @@ import {
   transitionIssue,
   updateIssue,
   setIssueDeveloperAgentId,
+  setIssueReviewerAgentId,
   type TransitionIssuePatch,
 } from "../repository/issues.js";
 import {
@@ -63,7 +66,8 @@ import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
 import { normalizeReviewerResult } from "./reviewer-result.js";
-import { getAgent, reviewerAssignmentError } from "../repository/agents.js";
+import { getAgent, listAgents, reviewerAssignmentError } from "../repository/agents.js";
+import { activeRuntimeCap } from "../repository/runtime-availability.js";
 import { githubIssuesSync, invalidateMuseHealthCache, runtimeIssuesUncached } from "../adapters/agent-health.js";
 import { recordMuseCapabilityOverride, type MuseCapabilityEvidence } from "../adapters/muse-capability.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
@@ -151,7 +155,6 @@ import {
   deferLeasedWorkItemForBaseFetch,
   deferLeasedWorkItemForChecksPending,
   deferLeasedWorkItemForDeckOutage,
-  deferLeasedWorkItemForUsageCap,
   formatCapEscalationReason,
   formatChecksWaitEscalationReason,
   usageCapDeferralStartedAt,
@@ -338,6 +341,21 @@ export function capWaitForIssue(issueId: string): IssueCapWait | null {
   for (const item of listWorkItemsForIssue(issueId)) {
     const wait = parkableWaitFor(item);
     if (wait) return wait;
+  }
+  // NOT-1257: an in-flight cap with no fallback parks immediately — the deferred
+  // item is finished, so the wait survives only on the open park action's evidence.
+  // The detail API reads the same wait either way, with no idle active status.
+  for (const action of listHumanActionsForIssue(issueId)) {
+    if (action.status !== "open" || action.actionType !== "policy_escalation" || !action.evidenceJson) continue;
+    try {
+      const evidence = JSON.parse(action.evidenceJson) as { usageCap?: { until?: unknown; reason?: unknown } };
+      const cap = evidence.usageCap;
+      if (cap && typeof cap.until === "string" && cap.until && typeof cap.reason === "string" && cap.reason) {
+        return { kind: "usage_capped", until: cap.until, reason: cap.reason };
+      }
+    } catch {
+      // unreadable evidence is not a wait
+    }
   }
   return null;
 }
@@ -1138,18 +1156,170 @@ function applyDeferralCompletion(
   })();
 }
 
+/**
+ * NOT-1257: the next healthy, eligible, uncapped profile for `role` in Dealer
+ * fallback order (`listAgents` order), or null. The current and opposite
+ * assignments are never candidates; a profile needs a Deck (workers are
+ * fail-closed without one), must be able to serve the role, and its runtime
+ * must neither be the just-capped provider nor carry an active stored cap.
+ */
+function selectUsageCapFallback(
+  issue: Issue,
+  role: "developer" | "reviewer",
+  cappedRuntime: string | null
+): AgentProfile | null {
+  const currentId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
+  const oppositeId = role === "developer" ? issue.reviewerAgentId : issue.developerAgentId;
+  for (const agent of listAgents()) {
+    if (agent.id === currentId || agent.id === oppositeId) continue;
+    if (!agent.deckId) continue;
+    if (role === "reviewer" && reviewerIneligibilityReason(agent)) continue;
+    if (cappedRuntime && agent.runtime === cappedRuntime) continue;
+    if (activeRuntimeCap(agent.runtime)) continue;
+    return agent;
+  }
+  return null;
+}
+
+/**
+ * NOT-1257: an in-flight usage-capped exit never leaves a silently deferred
+ * item behind an active-looking status. The capped item finishes (no infra
+ * charge), the cap evidence lands on the timeline, and the same role either
+ * continues once on the next eligible profile — opposite assignment, branch,
+ * pinned head and round preserved — or the issue parks immediately in
+ * `needs_human` with a resumable action naming the absolute reset time.
+ * Pre-spawn deferral (worker loop) and every other deferral keep deferring.
+ */
 function applyUsageCapCompletion(
   workItemId: string,
   leaseToken: string,
   cap: UsageCappedOutcome
 ): ApplyResult {
-  return applyDeferralCompletion(
-    workItemId,
-    leaseToken,
-    cap,
-    (item, issue, instance) => deferLeasedWorkItemForUsageCap(item, leaseToken, cap, issue, instance),
-    (issue, instance, item) => routeCapEscalation(issue, instance, item, cap)
-  );
+  return getDb().transaction((): ApplyResult => {
+    const before = getWorkItem(workItemId);
+    if (!before) return { applied: false, reason: "not_found" };
+    if (before.status === "done" || before.status === "dead" || before.status === "cancelled") {
+      return { applied: false, reason: "already_terminal" };
+    }
+    const issue = getIssue(before.issueId);
+    if (!issue) return { applied: false, reason: "not_found" };
+    const instance = getActiveWorkflowInstance(before.issueId);
+    if (!instance || instance.id !== before.workflowInstanceId) {
+      return { applied: false, reason: "no_active_instance" };
+    }
+    const role = before.kind === "developer" ? "developer" : "reviewer";
+    const roleLabel = role === "developer" ? "Developer" : "Reviewer";
+    const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
+    const payload = parseWorkItemPayload(before.payloadJson);
+    const snapshotRuntime = ((): string | null => {
+      const snap = payload.profileSnapshot;
+      if (typeof snap !== "string" || !snap) return null;
+      try {
+        const runtime = (JSON.parse(snap) as { runtime?: unknown }).runtime;
+        return typeof runtime === "string" && runtime ? runtime : null;
+      } catch {
+        return null;
+      }
+    })();
+    const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
+    const assigned = assignedId ? getAgent(assignedId) : null;
+    const provider: string = session?.runtime ?? snapshotRuntime ?? assigned?.runtime ?? "unknown";
+    const fallback = selectUsageCapFallback(issue, role, provider);
+
+    const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: cap });
+    if (!item) return { applied: false, reason: "lease_lost" };
+
+    const ev = eventEmitter(issue, instance, before.workerSessionId, issue.status, before.round);
+    ev.emit("worker.deferred", {
+      actorType: role,
+      payload: {
+        ...workerSessionPayload({
+          runtime: session?.runtime ?? provider,
+          model: session?.model ?? null,
+          sessionId: before.workerSessionId ?? "",
+          worktreePath: session?.worktreePath,
+        }),
+        role,
+        provider,
+        reason: cap.reason,
+        until: cap.until,
+        resetAt: cap.until,
+        outcome: "usage_capped",
+      },
+    });
+
+    if (fallback) {
+      const fromAgentId = assignedId;
+      if (role === "developer") setIssueDeveloperAgentId(issue.id, fallback.id);
+      else setIssueReviewerAgentId(issue.id, fallback.id);
+      ev.emit("issue.reassigned", {
+        actorType: "system",
+        payload: {
+          reason: "usage_capped",
+          provider,
+          until: cap.until,
+          ...(role === "developer"
+            ? { fromDeveloperAgentId: fromAgentId, toDeveloperAgentId: fallback.id }
+            : { fromReviewerAgentId: fromAgentId, toReviewerAgentId: fallback.id }),
+        },
+      });
+      transitionIssue(issue.id, issue.status, {
+        currentOwner: role,
+        currentIntent: `${roleLabel} rerouted — ${provider} usage-capped until ${cap.until} (${cap.reason}); continuing on ${fallback.name}`,
+      });
+      const fresh = getIssue(issue.id)!;
+      const { usageCapDeferredAt: _dropped, profileSnapshot: _oldSnapshot, ...rest } = payload;
+      void _dropped;
+      void _oldSnapshot;
+      const next = enqueueWorkItem({
+        issueId: issue.id,
+        workflowInstanceId: instance.id,
+        kind: before.kind,
+        round: before.round,
+        payload: {
+          ...rest,
+          ...(cap.resume?.retryReason ? { retryReason: cap.resume.retryReason } : {}),
+          profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
+        },
+        idempotencyKey: `${instance.id}:${before.kind}:${before.round}:cap-reroute:${before.id}`,
+      });
+      return {
+        applied: true,
+        issueStatus: fresh.status,
+        nextWorkItemId: next.id,
+        humanActionId: null,
+        instanceCompleted: false,
+      };
+    }
+
+    const reason = `${role} usage-capped until ${cap.until} — ${cap.reason}`;
+    transitionIssue(issue.id, "needs_human", { currentOwner: "human", currentIntent: reason });
+    const pinnedHead =
+      role === "reviewer"
+        ? typeof payload.inputSha === "string" && payload.inputSha
+          ? payload.inputSha
+          : issue.headSha
+        : null;
+    const resumeAsReviewer = role === "reviewer" && pinnedHead != null;
+    const action = createHumanAction({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      actionType: "policy_escalation",
+      reason,
+      question: questionFor("policy_escalation", reason, resumeAsReviewer),
+      evidence: { usageCap: { ...cap, role, provider, resetAt: cap.until } },
+      continuationPreview: resumeAsReviewer ? { resumeRole: "reviewer", resumeHeadSha: pinnedHead } : undefined,
+      responseOptions: responseOptionsFor("policy_escalation", resumeAsReviewer),
+    });
+    ev.emit("human_action.requested", { payload: { actionType: "policy_escalation", actionId: action.id } });
+    return {
+      applied: true,
+      issueStatus: "needs_human",
+      nextWorkItemId: null,
+      humanActionId: action.id,
+      instanceCompleted: false,
+    };
+  })();
 }
 
 /** NOT-136: no escalation arm — the item waits for the deck for as long as it takes. */

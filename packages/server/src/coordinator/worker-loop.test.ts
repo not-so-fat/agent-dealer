@@ -28,6 +28,7 @@ const { listWorkItemsForIssue, claimWorkItem, getWorkItem, bindWorkItemSession }
   "../repository/work-items.js"
 );
 const { startWorkflow, applyCompletion, resolveHumanActionAndAdvanceAsync, capWaitForIssue } = await import("./commands.js");
+const { deferLeasedWorkItemForUsageCap } = await import("./usage-cap-defer.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator, activeAttemptCount, startCoordinatorLoop, stopCoordinatorLoop } =
   await import("./worker-loop.js");
@@ -525,12 +526,17 @@ test("NOT-733: a resumed cap-wait re-defers on unknown and proceeds on available
       accountId: "o***@example.com",
     });
     const claimed = claimWorkItem("seed", { leaseMs: 60_000 })!;
-    await applyCompletion(claimed.id, claimed.leaseToken!, {
-      kind: "usage_capped",
-      until,
-      reason: "claude_code usage capped — five_hour limit rejected",
-    });
-    assert.ok(capWaitForIssue(issueId), "the completion parks the issue in capWait");
+    // NOT-1257: the deferred wait under test is now the pre-spawn shape —
+    // in-flight caps reroute or park in applyCompletion instead of deferring.
+    const deferred = deferLeasedWorkItemForUsageCap(
+      claimed,
+      claimed.leaseToken!,
+      { kind: "usage_capped", until, reason: "claude_code usage capped — five_hour limit rejected" },
+      getIssue(issueId)!,
+      getActiveWorkflowInstance(issueId)!
+    );
+    assert.equal(deferred.deferred, true);
+    assert.ok(capWaitForIssue(issueId), "the deferral parks the issue in capWait");
 
     // Resume comes back claimable (reset passed / operator resumed).
     const makeClaimable = () =>
