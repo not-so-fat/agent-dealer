@@ -1234,6 +1234,57 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
   assert.match(reask, /never record either as `"fail"`/);
 });
 
+// NOT-1250: every ordinary developer round records red-first proof — each new
+// or changed test runs twice (must fail with non-test changes reverted to the
+// issue base, must pass at head) and the reply ends with one ````red-first
+// block after the pr-description block. The report-only re-ask never carries it.
+test("NOT-1250: developer prompt Required section carries the red-first instruction and block shape", () => {
+  const prompt = buildDeveloperPrompt({ taskSnapshot, round: 1 });
+  assert.ok(prompt.includes("````red-first"), "prompt shows the four-backtick red-first opener");
+  assert.match(prompt, /run that exact test command twice/);
+  assert.match(prompt, /must fail/);
+  assert.match(prompt, /final head, must pass/);
+  assert.match(prompt, /"preFix":\{"result":"fail"/);
+  assert.match(prompt, /"head":\{"result":"pass"\}/);
+  assert.ok(
+    prompt.indexOf("````red-first") > prompt.indexOf("````pr-description"),
+    "red-first block follows the pr-description block"
+  );
+  // Repair finding: the pr-description line must not also say "end with" —
+  // only the red-first block (which follows it) ends the reply. Otherwise an
+  // agent can satisfy the pr-description sentence by omitting red-first.
+  assert.doesNotMatch(
+    prompt,
+    /end with exactly one block fenced by four backticks whose info string is `pr-description`/
+  );
+  assert.match(
+    prompt,
+    /include exactly one block fenced by four backticks whose info string is `pr-description`/
+  );
+  assert.match(
+    prompt,
+    /After the `pr-description` block, end with exactly one block fenced by four backticks whose info string is `red-first`/
+  );
+});
+
+test("NOT-1250: report-only re-ask prompt does not carry the red-first instruction", () => {
+  const prompt = buildDeveloperPrompt({
+    taskSnapshot,
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+    operatorRound: {
+      trigger: "changes_requested",
+      findings: [
+        { fingerprint: "regression-a", severity: "blocking", title: "Regression A", rationale: "AC1 broke" },
+      ],
+      reask: { error: "some validation error" },
+    },
+  });
+  assert.doesNotMatch(prompt, /red-first/);
+  assert.doesNotMatch(prompt, /red_first/);
+});
+
 // NOT-1087: changed-path classification — templates, stylesheets, and
 // front-end JS/TSX-equivalents trigger visual review; a backend-only script
 // path does not. The screenshots-mention trigger is case-insensitive and

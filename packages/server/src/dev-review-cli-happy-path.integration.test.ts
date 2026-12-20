@@ -28,6 +28,8 @@ import path from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { resolveTsxBin } from "./resolve-tsx-bin.js";
+
+const { skipIfListenBlocked } = await import("../../../scripts/test/can-listen.mjs");
 import type { GithubAdapter, ReviewEvent } from "./adapters/github.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -259,7 +261,8 @@ function cliJson(result: CliResult): unknown {
 test(
   "agent-operated CLI: discover profiles, create + start a Dev-review issue, watch the real coordinator drive it to a pending action, resolve it, and observe done — with Agent Deck authority evidence",
   { timeout: 60_000 },
-  async () => {
+  async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     // Two fixture-registered agent profiles, each bound to the same test deck — proves
     // "Verify the selected Agent Deck ID reaches the worker profile snapshot and bind
     // evidence" (NOT-79 acceptance criteria), not just that the workflow completes.

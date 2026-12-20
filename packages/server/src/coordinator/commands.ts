@@ -126,6 +126,7 @@ import {
   runHumanStaleBaseSync,
 } from "./auto-merge.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
+import { latestUnboundRedFirstProofSessionId } from "./red-first.js";
 import { conflictRepairSpent, postApprovalSyncBudget, queueConflictRepairRound } from "./merge-conflict-sync.js";
 import {
   allowedMergeFailureChoicesForHold,
@@ -2395,6 +2396,17 @@ function applyEffect(
         ...(effect.retryReason ? { retryReason: effect.retryReason } : {}),
         ...(effect.publishOnly ? { publishOnly: true } : {}),
         ...(effect.branch ? { branch: effect.branch } : {}),
+        // NOT-1250: name the originating attempt whose unbound red-first
+        // proof this publish-only retry may bind to the published head.
+        // The latest unbound row's session is the origin even mid-chain
+        // (an intermediate publish-only attempt stores nothing); the
+        // causative item's session is the fallback when none is pending.
+        ...(effect.publishOnly
+          ? {
+              redFirstProofSessionId:
+                latestUnboundRedFirstProofSessionId(issue.id) ?? causative?.workerSessionId ?? null,
+            }
+          : {}),
         // NOT-368: persist that this infra retry spent the one transient auth retry.
         ...(effect.authTransientRetry ? { [AUTH_TRANSIENT_RETRY_PAYLOAD_KEY]: true } : {}),
         // NOT-1145: persist that this reviewer retry spent the one deck-bootstrap retry.

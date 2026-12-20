@@ -28,6 +28,7 @@ const tsxBin = resolveTsxBin(repoRoot);
 
 const { isServiceRunning, runMigration } = await import("./db/migrate-to-issues.js");
 const Database = (await import("better-sqlite3")).default;
+const { skipIfListenBlocked } = await import("../../../scripts/test/can-listen.mjs");
 
 // One-time sweep of abandoned dealer-direct-start-* homes left by earlier interrupted
 // runs. Live-pid + recent-mtime guards keep this from deleting out from under a run
@@ -325,6 +326,7 @@ test(
   "a directly-launched server (npm run dev's exact entrypoint) is detected as running, and stops being detected once it exits",
   { timeout: 45000 },
   async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     const home = makeHome(t, "dealer-direct-start-");
     const dbPath = path.join(home, "dealer.db");
     const port = await getEphemeralPort();
@@ -353,7 +355,8 @@ test(
 test(
   "a second server losing the port race does not corrupt or delete the first server's liveness marker",
   { timeout: 45000 },
-  async () => {
+  async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     // Reproduces the reviewer's exact second-round finding: two real index.ts launches
     // sharing one AGENT_DEALER_HOME and port. Before the ownership-aware fix, B's write
     // clobbered A's marker with B's own (dead-after-exit) pid, and B's unconditional exit
@@ -407,7 +410,8 @@ test(
 test(
   "a second server on a different port is refused at startup rather than running unmonitored",
   { timeout: 45000 },
-  async () => {
+  async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     // Reproduces the reviewer's exact third-round finding: with a *different* port, B is
     // no longer stopped by app.listen()'s EADDRINUSE. Before treating a failed claim as
     // fatal, B ran to completion fully healthy but untracked (A owns server.pid), so once
@@ -471,6 +475,7 @@ test(
   "a real running server blocks the migration end to end, and the migration succeeds once the server is stopped",
   { timeout: 45000 },
   async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     const home = makeHome(t, "dealer-direct-start-migration-");
     const dbPath = path.join(home, "dealer.db");
     const port = await getEphemeralPort();
@@ -532,7 +537,8 @@ function listOrphanIndexTsPids(): number[] {
 test(
   "SIGINT mid-run leaves zero dealer-direct-start homes from that run and no PPID=1 index.ts orphans",
   { timeout: 60000 },
-  async () => {
+  async (t) => {
+    if (await skipIfListenBlocked(t)) return;
     // Acceptance for NOT-140: the probe mirrors this file's signal handler (reapAll then
     // process.exit(1)). process.exit skips t.after, so only the shared liveCleanup registry
     // can remove the temp home — and it must still reap the detached server group.

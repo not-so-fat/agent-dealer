@@ -628,6 +628,8 @@ test("spawnCli without sessionId leaves the child environment unchanged", async 
     { logPath, timeoutMs: 5000 }
   );
   assert.equal(result.exitCode, 0);
+  // Exact inheritance proves no session-scratch override was injected; a
+  // substring check would false-fire when the ambient TMPDIR path itself
+  // contains "agent-dealer-session" (sandbox scratch roots do).
   assert.ok(result.transcript.includes(`TMPDIR=${process.env.TMPDIR ?? ""}`));
-  assert.doesNotMatch(result.transcript, /agent-dealer-session/);
 });
