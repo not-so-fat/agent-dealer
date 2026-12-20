@@ -753,8 +753,13 @@ export const EMBER_DEV_SEED_FLAG = "agents.emberDevSeededV1";
  * Effort is left unset (runtime default): the pilot ran without `--effort`, and Meta's
  * Anthropic-compatible endpoint support for it is unverified.
  * Never touches `linear.defaultAgentId` or any issue assignment: Muse Dev stays the default
- * developer. Skipped (flag still set) when the operator already has a Claude Code profile on the
- * Ember model or a profile named "Ember Dev".
+ * developer.
+ *
+ * Only the stable profile (`BUILTIN_AGENT_EMBER_DEV_ID`) satisfies the seed. An operator's own
+ * profile that happens to be named "Ember Dev" or to run Claude Code on the Ember model is left
+ * untouched and does NOT suppress the seed — otherwise a mis-configured custom row (wrong
+ * runtime, permissions or ID) would permanently stand in for the required profile once the
+ * one-shot flag is committed. The flag is written in the same transaction as the insert.
  */
 function seedEmberDevAgent(db: Database.Database): void {
   const flag = db.prepare("SELECT 1 FROM intake_settings WHERE key = ?").get(EMBER_DEV_SEED_FLAG);
@@ -763,13 +768,7 @@ function seedEmberDevAgent(db: Database.Database): void {
     db
       .prepare("INSERT OR IGNORE INTO intake_settings (key, value_json) VALUES (?, ?)")
       .run(EMBER_DEV_SEED_FLAG, JSON.stringify(true));
-  const existing = db
-    .prepare(
-      `SELECT 1 FROM agents
-        WHERE id = ? OR name = ? OR (runtime = 'claude_code' AND default_model = ?)
-        LIMIT 1`
-    )
-    .get(BUILTIN_AGENT_EMBER_DEV_ID, EMBER_DEV_AGENT_NAME, MUSE_CODE_EMBER_MODEL);
+  const existing = db.prepare("SELECT 1 FROM agents WHERE id = ?").get(BUILTIN_AGENT_EMBER_DEV_ID);
   if (existing) {
     markSeeded();
     return;

@@ -8,6 +8,7 @@ import {
   isVisualReviewChangedPath,
   reviewerVisualReviewRequirement,
 } from "./prompts.js";
+import { capableDeveloperVisualQaPromptSection } from "./visual-qa.js";
 
 const taskSnapshot = {
   title: "Add widget",
@@ -456,6 +457,9 @@ test("NOT-381: runtime policy keeps Muse behavior and gives capable runtimes the
       assert.match(prompt, /## Visual QA \(in-session browser verification\)/, runtime);
       assert.match(prompt, /ONE bounded capability probe/, runtime);
       assert.doesNotMatch(prompt, /RegisterApplication/);
+      // NOT-1256: Ember Dev is claude_code (on Meta's muse-ember-1.1), so it gets the full
+      // capable-runtime section from visual-qa.ts verbatim — not the Muse preflight.
+      for (const line of capableDeveloperVisualQaPromptSection()) assert.ok(prompt.includes(line), line);
     }
     const museByRuntime = buildDeveloperPrompt({
       taskSnapshot,

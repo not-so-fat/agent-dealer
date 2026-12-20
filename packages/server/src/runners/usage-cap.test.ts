@@ -31,10 +31,15 @@ const {
   clearAllRuntimeAvailability,
 } = await import("../repository/runtime-availability.js");
 
+const { EMBER_DEV_CAPACITY_KEY, MUSE_CODE_EMBER_MODEL, capacityAccountKey } = await import(
+  "@agent-dealer/shared"
+);
+const { resolveCapacityAvailability } = await import("../capacity/capacity-account.js");
+
 before(() => migrate());
 beforeEach(() => clearAllRuntimeAvailability());
 
-test("Claude rate_limit_event rejected writes runtime_availability with resetsAt", () => {
+test("Claude rate_limit_event rejected writes runtime_availability with resetsAt", async () => {
   const nowMs = Date.parse("2026-01-01T00:00:00.000Z");
   const events = parseNdjson(claudeFixture);
   const cap = recordUsageCapFromEvents(events, "claude_code", nowMs);
@@ -46,6 +51,26 @@ test("Claude rate_limit_event rejected writes runtime_availability with resetsAt
   if (!avail.available) {
     assert.equal(avail.until, cap!.unavailableUntil);
   }
+
+  // NOT-1256: Claude Dev (Anthropic subscription) and Ember Dev (Meta) are distinct capacity
+  // accounts — a Claude Dev cap never parks Ember Dev, and an Ember cap never parks Claude Dev.
+  assert.equal(capacityAccountKey("claude_code", MUSE_CODE_EMBER_MODEL), EMBER_DEV_CAPACITY_KEY);
+  assert.equal(capacityAccountKey("claude_code", "sonnet"), "claude_code");
+  assert.equal(runtimeAvailability(EMBER_DEV_CAPACITY_KEY, nowMs).available, true, "Claude cap leaves Ember free");
+  assert.equal((await resolveCapacityAvailability("claude_code", MUSE_CODE_EMBER_MODEL, { nowMs })).available, true);
+  clearAllRuntimeAvailability();
+  const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ember-cap-")), "ember.ndjson");
+  fs.writeFileSync(logPath, claudeFixture);
+  const emberCap = recordUsageCapFromLog(logPath, "claude_code", nowMs, {
+    observedAccountKey: null,
+    capacityKey: capacityAccountKey("claude_code", MUSE_CODE_EMBER_MODEL),
+  });
+  assert.ok(emberCap, "Ember session cap detected from its own log");
+  assert.equal(runtimeAvailability(EMBER_DEV_CAPACITY_KEY, nowMs).available, false);
+  assert.equal(runtimeAvailability("claude_code", nowMs).available, true, "Ember cap leaves Claude Dev free");
+  const capped = await resolveCapacityAvailability("claude_code", MUSE_CODE_EMBER_MODEL, { nowMs });
+  assert.equal(capped.available, false);
+  assert.equal(capped.available === false && capped.holdKind, "verified_cap");
 });
 
 test("allowed rate_limit_event with overage rejected (org disabled overage) is not a cap", () => {

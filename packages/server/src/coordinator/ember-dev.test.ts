@@ -1,8 +1,10 @@
 // packages/server/src/coordinator/ember-dev.test.ts
 //
-// NOT-1256: Ember Dev — Claude Code on Meta's muse-ember-1.1. Covers the seeded profile, the
-// per-session Meta env overlay (with token redaction and an isolated CLAUDE_CONFIG_DIR) on the
-// real spawn path, Ember-priced usage, the distinct capacity account, and the Visual QA prompt.
+// NOT-1256: Ember Dev — Claude Code on Meta's muse-ember-1.1. ONE logical scenario (AGENTS.md
+// test budget): the migrated Ember Dev profile, spawned on the real developer path, gets the
+// Meta env overlay with an isolated CLAUDE_CONFIG_DIR, never logs its token, and is priced at
+// Ember rates. Pricing-helper, capacity-key and Visual QA prompt coverage extend the existing
+// usage.test.ts, usage-cap.test.ts and prompts.test.ts patterns instead of adding scenarios here.
 // Fake CLI only — nothing here reaches Meta or Anthropic.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -14,27 +16,14 @@ import { before, test } from "node:test";
 const HOME_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ember-dev-"));
 process.env.AGENT_DEALER_HOME = HOME_DIR;
 
-const {
-  BUILTIN_AGENT_CLAUDE_ID,
-  BUILTIN_AGENT_EMBER_DEV_ID,
-  EMBER_DEV_CAPACITY_KEY,
-  MUSE_CODE_EMBER_MODEL,
-  capacityAccountKey,
-  roleCeiling,
-} = await import("@agent-dealer/shared");
+const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_EMBER_DEV_ID, MUSE_CODE_EMBER_MODEL } = await import(
+  "@agent-dealer/shared"
+);
 const { getDb, migrate, EMBER_DEV_SEED_FLAG } = await import("../db/index.js");
 const { getAgent, listAgents } = await import("../repository/agents.js");
-const { clearAllRuntimeAvailability, recordRuntimeAvailability, runtimeAvailability } = await import(
-  "../repository/runtime-availability.js"
-);
-const { resolveCapacityAvailability } = await import("../capacity/capacity-account.js");
-const { recordUsageCapFromLog } = await import("../runners/usage-cap.js");
-const { capableDeveloperVisualQaPromptSection } = await import("./visual-qa.js");
-const { buildDeveloperPrompt } = await import("./prompts.js");
 const { buildProfileSnapshot } = await import("./profile-snapshot.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
 const { extractSpawnUsage } = await import("./usage.js");
-const { emberCostUsdFromUsage } = await import("../runners/ember-claude.js");
 const { removeSessionScratchDir } = await import("../session-scratch.js");
 
 /** Fake Meta key — the assertions prove this exact value never reaches a log or transcript. */
@@ -56,32 +45,38 @@ function withEnv(t: { after: (fn: () => void) => void }, env: Record<string, str
   }
 }
 
-test("NOT-1256: migrate seeds Ember Dev once (claude_code, muse-ember-1.1, Claude Dev policy) without changing the default developer", () => {
+test("NOT-1256: the migrated Ember Dev profile spawns with the Meta env overlay, an attempt-scoped CLAUDE_CONFIG_DIR, Ember pricing, and never logs the token", async (t) => {
+  const db = getDb();
+  // Migration: only the stable profile satisfies the one-shot seed. An operator's custom row
+  // named "Ember Dev" on the Ember model (different id, wrong permissions) must not suppress it.
+  db.prepare("DELETE FROM agents WHERE id = ?").run(BUILTIN_AGENT_EMBER_DEV_ID);
+  db.prepare("DELETE FROM intake_settings WHERE key = ?").run(EMBER_DEV_SEED_FLAG);
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO agents (id, name, runtime, default_model, permission_policy_json, is_builtin, created_at, updated_at)
+     VALUES ('custom-ember', 'Ember Dev', 'claude_code', ?, '{"bogus":true}', 0, ?, ?)`
+  ).run(MUSE_CODE_EMBER_MODEL, now, now);
+  migrate();
   const ember = getAgent(BUILTIN_AGENT_EMBER_DEV_ID);
-  assert.ok(ember, "Ember Dev seeded");
+  assert.ok(ember, "stable Ember Dev seeded despite a pre-existing custom 'Ember Dev' row");
   assert.equal(ember.name, "Ember Dev");
   assert.equal(ember.runtime, "claude_code");
   assert.equal(ember.defaultModel, MUSE_CODE_EMBER_MODEL);
+  assert.equal(getAgent("custom-ember")?.permissionPolicyJson, '{"bogus":true}', "custom row untouched");
   const claudeDev = getAgent(BUILTIN_AGENT_CLAUDE_ID)!;
   assert.equal(ember.permissionPolicyJson, claudeDev.permissionPolicyJson);
-  assert.deepEqual(
-    buildProfileSnapshot(ember, "developer").permissionPolicy,
-    buildProfileSnapshot(claudeDev, "developer").permissionPolicy
-  );
-  const defaultAgent = getDb()
+  const snapshot = buildProfileSnapshot(ember, "developer");
+  assert.deepEqual(snapshot.permissionPolicy, buildProfileSnapshot(claudeDev, "developer").permissionPolicy);
+  const defaultAgent = db
     .prepare("SELECT value_json FROM intake_settings WHERE key = 'linear.defaultAgentId'")
     .get() as { value_json: string };
-  assert.notEqual(JSON.parse(defaultAgent.value_json), BUILTIN_AGENT_EMBER_DEV_ID);
-  assert.ok(getDb().prepare("SELECT 1 FROM intake_settings WHERE key = ?").get(EMBER_DEV_SEED_FLAG));
-
+  assert.notEqual(JSON.parse(defaultAgent.value_json), BUILTIN_AGENT_EMBER_DEV_ID, "Muse Dev stays default");
   // An operator delete is final: re-running migrate never resurrects the profile.
-  getDb().prepare("DELETE FROM agents WHERE id = ?").run(BUILTIN_AGENT_EMBER_DEV_ID);
+  db.prepare("DELETE FROM agents WHERE id IN (?, 'custom-ember')").run(BUILTIN_AGENT_EMBER_DEV_ID);
   migrate();
   assert.equal(getAgent(BUILTIN_AGENT_EMBER_DEV_ID), null);
   assert.ok(!listAgents().some((a) => a.name === "Ember Dev"));
-});
 
-test("NOT-1256: Ember Dev developer spawn gets the Meta env overlay, an attempt-scoped CLAUDE_CONFIG_DIR, and never logs the token", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), ".dealer-ember-spawn-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const sessionId = "00000000-0000-4000-8000-000000001256";
@@ -136,9 +131,9 @@ setTimeout(() => {
   const logPath = path.join(dir, "ember.ndjson");
   const result = await realDeveloperSpawn({
     sessionId,
-    runtime: "claude_code",
-    model: MUSE_CODE_EMBER_MODEL,
-    policy: roleCeiling("developer"),
+    runtime: ember.runtime,
+    model: snapshot.model,
+    policy: snapshot.permissionPolicy,
     prompt: "ember prompt\n",
     cwd,
     logPath,
@@ -190,69 +185,4 @@ setTimeout(() => {
   assert.equal(usage.tokensOut, 200_000);
   // Claude Dev on the same log keeps the CLI-reported figure.
   assert.equal(extractSpawnUsage(logPath, "claude_code", null).costUsd, 4.12);
-});
-
-test("NOT-1256: Ember cost helper prices uncached, cached, cache-write and output tokens at Ember list rates", () => {
-  // 2,000 uncached + 500 cache-write (billed as uncached) → 2,500 × $0.07/M = $0.000175;
-  // 1,000,000 cached × $0.002/M = $0.002; 10,000 out × $0.35/M = $0.0035 → $0.005675.
-  const cost = emberCostUsdFromUsage({
-    input_tokens: 2_000,
-    cache_creation_input_tokens: 500,
-    cache_read_input_tokens: 1_000_000,
-    output_tokens: 10_000,
-  });
-  assert.equal(cost, 0.005675);
-  assert.equal(emberCostUsdFromUsage({}), null);
-});
-
-test("NOT-1256: Claude Dev and Ember Dev capacity keys are distinct — a cap on one never blocks the other", async (t) => {
-  clearAllRuntimeAvailability();
-  t.after(() => clearAllRuntimeAvailability());
-  assert.equal(capacityAccountKey("claude_code", MUSE_CODE_EMBER_MODEL), EMBER_DEV_CAPACITY_KEY);
-  assert.equal(capacityAccountKey("claude_code", "sonnet"), "claude_code");
-  const until = new Date(Date.now() + 60 * 60_000).toISOString();
-
-  // Claude Dev (Anthropic subscription) capped → Ember Dev still available.
-  recordRuntimeAvailability({ runtime: "claude_code", unavailableUntil: until, reason: "anthropic 5h cap" });
-  assert.equal(runtimeAvailability("claude_code").available, false);
-  assert.equal((await resolveCapacityAvailability("claude_code", MUSE_CODE_EMBER_MODEL)).available, true);
-  clearAllRuntimeAvailability();
-
-  // Ember Dev (Meta) capped, observed from its own session log → Claude Dev unaffected.
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ember-cap-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const capLog = path.join(dir, "ember-cap.ndjson");
-  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
-  fs.writeFileSync(
-    capLog,
-    JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt, rateLimitType: "five_hour" } }) + "\n"
-  );
-  const cap = recordUsageCapFromLog(capLog, "claude_code", Date.now(), {
-    observedAccountKey: null,
-    capacityKey: capacityAccountKey("claude_code", MUSE_CODE_EMBER_MODEL),
-  });
-  assert.ok(cap, "Ember session cap detected");
-  assert.equal(runtimeAvailability(EMBER_DEV_CAPACITY_KEY).available, false);
-  const ember = await resolveCapacityAvailability("claude_code", MUSE_CODE_EMBER_MODEL);
-  assert.equal(ember.available, false);
-  assert.equal(ember.holdKind, "verified_cap");
-  assert.equal(runtimeAvailability("claude_code").available, true, "Claude Dev not capped by Ember's limit");
-});
-
-test("NOT-1256: Ember Dev developer prompt carries the capable-runtime Visual QA section, not the Muse preflight", () => {
-  const ember = {
-    ...getAgent(BUILTIN_AGENT_CLAUDE_ID)!,
-    id: BUILTIN_AGENT_EMBER_DEV_ID,
-    name: "Ember Dev",
-    defaultModel: MUSE_CODE_EMBER_MODEL,
-  };
-  const snapshot = buildProfileSnapshot(ember, "developer");
-  const prompt = buildDeveloperPrompt({
-    taskSnapshot: { title: "UI", description: "d", acceptanceCriteria: "a", repo: "acme/app", baseBranch: "main" },
-    round: 1,
-    runtime: snapshot.runtime,
-    museDeveloper: snapshot.runtime === "muse_code",
-  });
-  for (const line of capableDeveloperVisualQaPromptSection()) assert.ok(prompt.includes(line), line);
-  assert.match(prompt, /ONE bounded capability probe/);
 });
