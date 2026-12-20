@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import type {
   AgentProfile,
+  CapacityAccountKey,
   ExecutionContractV1,
   HumanAction,
   HumanActionType,
@@ -23,8 +24,10 @@ import type {
 } from "@agent-dealer/shared";
 import {
   canTransitionIssue,
+  capacityAccountKey,
   ExecutionContractError,
   isCursorKeychainStuckOutput,
+  resolveProfileModel,
   reviewerIneligibilityReason,
   runtimeAuthClassificationForLog,
   tryCompileContract,
@@ -1178,25 +1181,61 @@ function usageCapProvider(before: WorkItem, issue: Issue): string {
 }
 
 /**
- * NOT-1257: every eligible, uncapped fallback candidate for `role` in Dealer
- * fallback order (`listAgents` order). The current and opposite assignments
- * are never candidates; a profile needs a Deck (workers are fail-closed
- * without one), must be able to serve the role, and its runtime must neither
- * be the just-capped provider nor carry an active stored cap.
+ * NOT-1257 round 4: the capacity account the capped session draws from —
+ * `capacityAccountKey(runtime, model)` over the frozen session model, else
+ * the queued snapshot's, else the assigned profile's resolved model.
+ * Claude Dev (`claude_code`, Anthropic) and Ember Dev (`claude_code`, Meta)
+ * share a runtime but not an account, so fallback filtering compares
+ * accounts, never bare runtimes.
+ */
+function usageCapAccountKey(before: WorkItem, issue: Issue): CapacityAccountKey | null {
+  const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
+  if (session?.runtime) return capacityAccountKey(session.runtime, session.model);
+  const snap = parseWorkItemPayload(before.payloadJson).profileSnapshot;
+  if (typeof snap === "string" && snap) {
+    try {
+      const parsed = JSON.parse(snap) as { runtime?: unknown; model?: unknown };
+      if (typeof parsed.runtime === "string" && parsed.runtime) {
+        return capacityAccountKey(
+          parsed.runtime as Runtime,
+          typeof parsed.model === "string" ? parsed.model : null,
+        );
+      }
+    } catch {
+      // fall through to the assigned profile
+    }
+  }
+  const role = before.kind === "developer" ? "developer" : "reviewer";
+  const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
+  const assigned = assignedId ? getAgent(assignedId) : null;
+  return assigned ? capacityAccountKey(assigned.runtime, resolveProfileModel(assigned)) : null;
+}
+
+/**
+ * NOT-1257 round 4: every eligible, uncapped fallback candidate for `role`
+ * in Dealer fallback order (`listAgents` order). Only the current
+ * assignment is excluded: a profile may hold both assignments (roles run
+ * sequentially), and giving it the capped role leaves the opposite field
+ * unchanged. A profile needs a Deck (workers are fail-closed without one),
+ * must be able to serve the role, and its capacity account
+ * (`capacityAccountKey(agent.runtime, resolveProfileModel(agent))`, as in
+ * admission) must neither be the just-capped account nor carry an active
+ * stored cap — an Anthropic `claude_code` cap never excludes Ember's
+ * `claude_code_meta`, and a `claude_code_meta` cap always excludes Ember.
  */
 function listUsageCapFallbackCandidates(
   issue: Issue,
   role: "developer" | "reviewer",
-  cappedRuntime: string | null
+  cappedAccount: CapacityAccountKey | null
 ): AgentProfile[] {
   const currentId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
-  const oppositeId = role === "developer" ? issue.reviewerAgentId : issue.developerAgentId;
   return listAgents().filter((agent) => {
-    if (agent.id === currentId || agent.id === oppositeId) return false;
+    if (agent.id === currentId) return false;
     if (!agent.deckId) return false;
     if (role === "reviewer" && reviewerIneligibilityReason(agent)) return false;
-    if (cappedRuntime && agent.runtime === cappedRuntime) return false;
-    if (activeRuntimeCap(agent.runtime)) return false;
+    const candidateAccount = capacityAccountKey(agent.runtime, resolveProfileModel(agent));
+    if (cappedAccount && candidateAccount === cappedAccount) return false;
+    if (activeRuntimeCap(candidateAccount)) return false;
     return true;
   });
 }
@@ -1213,9 +1252,9 @@ function listUsageCapFallbackCandidates(
 async function selectHealthyUsageCapFallback(
   issue: Issue,
   role: "developer" | "reviewer",
-  cappedRuntime: string | null
+  cappedAccount: CapacityAccountKey | null
 ): Promise<AgentProfile | null> {
-  const candidates = listUsageCapFallbackCandidates(issue, role, cappedRuntime);
+  const candidates = listUsageCapFallbackCandidates(issue, role, cappedAccount);
   if (candidates.length === 0) return null;
   const deckOnline = await checkAgentDeckHealth();
   for (const candidate of candidates) {
@@ -1282,7 +1321,7 @@ async function applyUsageCapCompletion(
       const selected = await selectHealthyUsageCapFallback(
         issueForSelection,
         selectionRole,
-        usageCapProvider(beforeForSelection, issueForSelection)
+        usageCapAccountKey(beforeForSelection, issueForSelection)
       );
       fallbackId = selected?.id ?? null;
     } finally {
@@ -1308,7 +1347,7 @@ async function applyUsageCapCompletion(
     const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
     const provider: string = usageCapProvider(before, issue);
     const fallback = fallbackId
-      ? (listUsageCapFallbackCandidates(issue, role, provider).find((a) => a.id === fallbackId) ?? null)
+      ? (listUsageCapFallbackCandidates(issue, role, usageCapAccountKey(before, issue)).find((a) => a.id === fallbackId) ?? null)
       : null;
 
     const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: cap });

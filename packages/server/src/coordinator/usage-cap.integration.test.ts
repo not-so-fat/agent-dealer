@@ -567,6 +567,11 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   const revF = createAgent({ name: "lll-rev-f", runtime: "codex_local", deckId });
   registerEffectHandler("developer", async ({ workItem }) => {
     if (snapshotRuntime(workItem.payloadJson) === "claude_code" && snapshotModel(workItem.payloadJson) === emberModel) {
+      // Phase F premise: the Anthropic account is uncapped. Stranded-reviewer
+      // recovery from earlier phases can re-record an Anthropic cap (phase
+      // C's reviewer handler) on an earlier tick of this phase's pump, so
+      // re-assert the premise here, inside the capped session itself.
+      clearRuntimeAvailability("claude_code");
       recordRuntimeAvailability({
         runtime: "claude_code_meta",
         unavailableUntil: capUntil,
@@ -613,6 +618,7 @@ test("in-flight cap reroutes once to fallback or parks visibly when exhausted (N
   // opposite assignment is preserved (same profile, both fields).
   clearRuntimeAvailability("claude_code");
   clearRuntimeAvailability("claude_code_meta");
+  clearRuntimeAvailability("cursor_local");
   recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — phase G test" });
   recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — phase G test" });
   // cursor_local deliberately uncapped: the dual-use reviewer profile is
@@ -706,8 +712,12 @@ test("pending item on capped runtime is not spawned before until (pre-spawn defe
 test("in-flight cap with no fallback parks immediately instead of deferring to the ceiling (NOT-1257)", async () => {
   const capUntil = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
   // Exhaust every other runtime so no fallback profile can continue the role.
+  // Round 4: include the Meta capacity account — Ember profiles from the
+  // reroute test above share this test's database and are legitimate
+  // fallbacks unless their account is capped too.
   recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — test" });
   recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — test" });
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-ceiling-"));
   const dev = createAgent({ name: "dev-ceiling", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
   const rev = createAgent({ name: "rev-ceiling", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
