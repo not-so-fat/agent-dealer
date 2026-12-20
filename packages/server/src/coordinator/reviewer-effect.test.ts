@@ -472,7 +472,7 @@ test("NOT-1251: reviewer-effect passes the latest red_first_proof artifact into 
 });
 
 /** NOT-1251 repair: when the recorded head differs from the reviewed head,
- * reviewer-effect computes `git diff --name-only recorded..reviewed` itself
+ * reviewer-effect computes the recorded..reviewed changed files itself
  * (the shell-less reviewer cannot) and the prompt renders that evidence —
  * here the entry's listed file changed after the proof was recorded. */
 test("NOT-1251: reviewer-effect renders coordinator-verified changed files for a stale proof", async () => {

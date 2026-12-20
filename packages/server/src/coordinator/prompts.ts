@@ -704,13 +704,16 @@ export interface ReviewerPromptInput {
    * prompt stays byte-for-byte unchanged. */
   redFirstProof?: RedFirstProofArtifact | null;
   /** NOT-1251: files changed between the proof's recorded head SHA and the
-   * reviewed head, computed by the coordinator (`git diff --name-only
-   * recorded..reviewed` in reviewer-effect). The shell-less reviewer receives
-   * only the base-to-head diff and cannot compute this itself, so a stale
-   * proof is judged from this rendered evidence alone. `null` means the
-   * coordinator attempted the diff and could not compute it (recorded SHA
-   * unavailable); absent means no evidence was supplied. Both render as
-   * unverifiable — never as acceptable. */
+   * reviewed head, computed by the coordinator (`listChangedFiles` in
+   * reviewer-effect). The list includes BOTH sides of renames and deletions
+   * (`git diff --name-status` old+new paths), so a listed test file's
+   * absence really does mean it is unchanged in both trees — a plain
+   * `--name-only` list (destination only) could rename a listed file away
+   * invisibly. The shell-less reviewer receives only the base-to-head diff
+   * and cannot compute this itself, so a stale proof is judged from this
+   * rendered evidence alone. `null` means the coordinator attempted the diff
+   * and could not compute it (recorded SHA unavailable); absent means no
+   * evidence was supplied. Both render as unverifiable — never acceptable. */
   redFirstProofChangedSinceRecorded?: readonly string[] | null;
 }
 
@@ -737,7 +740,8 @@ function redFirstTestFile(test: string): string {
  * the recorded head SHA beside the reviewed head SHA. A missing or malformed
  * state renders with its error so the reviewer can name it. When the
  * recorded SHA differs from the reviewed head, the section renders the
- * coordinator-computed `git diff --name-only recorded..reviewed` evidence:
+ * coordinator-computed recorded..reviewed changed-files evidence (both
+ * sides of renames/deletions — see `redFirstProofChangedSinceRecorded`):
  * the reviewer has no shell and receives only the base-to-head diff, so it
  * cannot judge staleness without this rendered evidence. Rendered only
  * under the feature/bug-fix gate; anything else renders nothing so those
@@ -779,7 +783,7 @@ function redFirstProofSection(
   } else if (Array.isArray(changedSinceRecorded)) {
     const changed = [...new Set(changedSinceRecorded.map((p) => p.trim()).filter(Boolean))];
     lines.push(
-      `The recorded head SHA differs from the reviewed head SHA. Coordinator-verified files changed between the recorded head and the reviewed head (\`git diff --name-only\` recorded..reviewed, computed by the coordinator — you have no shell to compute this yourself):`
+      `The recorded head SHA differs from the reviewed head SHA. Coordinator-verified files changed between the recorded head and the reviewed head (\`git diff --name-status\` recorded..reviewed, computed by the coordinator — both sides of renames and deletions are listed, so a listed test file absent here is unchanged in both trees; you have no shell to compute this yourself):`
     );
     if (changed.length === 0) {
       lines.push(`- (none — no files changed between the recorded head and the reviewed head)`);
@@ -794,6 +798,9 @@ function redFirstProofSection(
       ...new Set(proof.entries.map((entry) => redFirstTestFile(entry.test)).filter(Boolean)),
     ];
     if (listedTestFiles.length > 0) {
+      // Sound only because `changed` lists BOTH sides of renames/deletions
+      // (see `redFirstProofChangedSinceRecorded`): a renamed-away listed
+      // file appears here under its old path, so absence means unchanged.
       const changedSet = new Set(changed);
       const changedListed = listedTestFiles.filter((file) => changedSet.has(file));
       if (changedListed.length === 0) {

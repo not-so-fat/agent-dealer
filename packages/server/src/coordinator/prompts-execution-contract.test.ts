@@ -209,7 +209,8 @@ const STALE_PROOF: RedFirstProofArtifact = { ...OK_PROOF, headSha: STALE_HEAD };
 
 test("NOT-1251: a stale proof renders both SHAs and the coordinator-verified unchanged test files", () => {
   // The shell-less reviewer cannot diff recorded..reviewed itself; the
-  // coordinator renders `git diff --name-only recorded..reviewed` evidence.
+  // coordinator renders the recorded..reviewed changed-files evidence
+  // (both sides of renames/deletions).
   const prompt = reviewerPrompt(FEATURE_SNAPSHOT, STALE_PROOF, ["src/retry.ts"]);
   assert.match(prompt, /## Red-first proof/);
   assert.ok(prompt.includes(STALE_HEAD), "recorded (stale) head SHA must render");
@@ -226,6 +227,34 @@ test("NOT-1251: a stale proof whose test file changed renders the coordinator-ve
   assert.match(prompt, /## Red-first proof/);
   assert.match(prompt, /CHANGED since the recorded head/);
   assert.match(prompt, /stale/);
+});
+
+test("NOT-1251 repair: a listed test file renamed away since the recorded head renders CHANGED, never unchanged", () => {
+  // Rename regression: `git diff --name-only` with rename detection reports
+  // only the destination (`new.test.ts`), so the coordinator evidence now
+  // lists BOTH sides of a rename. A proof entry naming the OLD path must
+  // therefore render CHANGED (stale), not "every listed test file is
+  // unchanged" — absence from a destination-only list proves nothing.
+  const OLD_TEST_FILE = "packages/shared/src/old-retry.test.ts";
+  const NEW_TEST_FILE = "packages/shared/src/new-retry.test.ts";
+  const renamedProof: RedFirstProofArtifact = {
+    ...OK_PROOF,
+    headSha: STALE_HEAD,
+    proof: {
+      entries: [
+        {
+          ...OK_PROOF.proof!.entries[0],
+          test: `${OLD_TEST_FILE}::retry succeeds on second attempt`,
+        },
+      ],
+      exempt: [],
+    },
+  };
+  const prompt = reviewerPrompt(FEATURE_SNAPSHOT, renamedProof, [NEW_TEST_FILE, OLD_TEST_FILE]);
+  assert.match(prompt, /## Red-first proof/);
+  assert.match(prompt, /CHANGED since the recorded head/);
+  assert.ok(prompt.includes(OLD_TEST_FILE), "renamed-away listed test file must be named as changed");
+  assert.doesNotMatch(prompt, /every listed test file is unchanged since the recorded head/);
 });
 
 test("NOT-1251: a stale proof without coordinator-verified evidence renders as unverifiable stale", () => {

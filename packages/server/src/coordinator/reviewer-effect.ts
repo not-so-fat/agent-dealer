@@ -544,9 +544,11 @@ export async function runReviewerEffect(
     const operatorAttestations = listOperatorAttestations(issue.id);
     // NOT-1251: the latest NOT-1250 `red_first_proof` artifact (canonical
     // reader; absent/unusable reads as its state). When its recorded head
-    // differs from the reviewed head, compute `git diff --name-only
-    // recorded..reviewed` here — the shell-less reviewer receives only the
-    // base-to-head diff and cannot judge the stale-proof exception itself.
+    // differs from the reviewed head, compute the recorded..reviewed changed
+    // files here (`listChangedFiles` — both sides of renames/deletions, so a
+    // listed test file renamed away after recording still reads as changed)
+    // — the shell-less reviewer receives only the base-to-head diff and
+    // cannot judge the stale-proof exception itself.
     // A failed diff (recorded SHA unavailable in this worktree) reads as
     // null so the prompt renders the proof unverifiable, never acceptable.
     const redFirstProof = readRedFirstProof(issue.id);
