@@ -25,6 +25,7 @@ import type {
 import {
   canTransitionIssue,
   capacityAccountKey,
+  EMBER_DEV_CAPACITY_KEY,
   ExecutionContractError,
   isCursorKeychainStuckOutput,
   resolveProfileModel,
@@ -71,6 +72,8 @@ import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/
 import { normalizeReviewerResult } from "./reviewer-result.js";
 import { getAgent, listAgents, reviewerAssignmentError } from "../repository/agents.js";
 import { activeRuntimeCap } from "../repository/runtime-availability.js";
+import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
+import { availabilityBlocksRouting, isCapacityRecheckReason } from "../capacity/live-probe.js";
 import { githubIssuesSync, invalidateMuseHealthCache, runtimeIssuesUncached } from "../adapters/agent-health.js";
 import { checkAgentDeckHealth } from "../adapters/agent-deck.js";
 import { checkAgentHealthyForRole } from "./admission.js";
@@ -1212,16 +1215,24 @@ function usageCapAccountKey(before: WorkItem, issue: Issue): CapacityAccountKey 
 }
 
 /**
- * NOT-1257 round 4: every eligible, uncapped fallback candidate for `role`
- * in Dealer fallback order (`listAgents` order). Only the current
+ * NOT-1257 round 4: every structurally eligible fallback candidate for
+ * `role` in Dealer fallback order (`listAgents` order). Only the current
  * assignment is excluded: a profile may hold both assignments (roles run
  * sequentially), and giving it the capped role leaves the opposite field
  * unchanged. A profile needs a Deck (workers are fail-closed without one),
  * must be able to serve the role, and its capacity account
  * (`capacityAccountKey(agent.runtime, resolveProfileModel(agent))`, as in
- * admission) must neither be the just-capped account nor carry an active
- * stored cap — an Anthropic `claude_code` cap never excludes Ember's
- * `claude_code_meta`, and a `claude_code_meta` cap always excludes Ember.
+ * admission) must not be the just-capped account — an Anthropic
+ * `claude_code` cap never matches Ember's `claude_code_meta`, and a
+ * `claude_code_meta` cap always matches Ember.
+ *
+ * Capacity blocking is deliberately NOT decided here: whether a stored
+ * cap blocks routing is the live resolver's call (`capacity_recheck` rows
+ * are nonblocking, and the resolver may clear a stored cap after an
+ * account switch or a positive live probe). Selection applies
+ * `resolveCapacityAvailability` + `availabilityBlocksRouting` outside the
+ * transaction, and the transaction revalidation fences only a newly
+ * recorded verified (blocking) cap.
  */
 function listUsageCapFallbackCandidates(
   issue: Issue,
@@ -1235,19 +1246,50 @@ function listUsageCapFallbackCandidates(
     if (role === "reviewer" && reviewerIneligibilityReason(agent)) return false;
     const candidateAccount = capacityAccountKey(agent.runtime, resolveProfileModel(agent));
     if (cappedAccount && candidateAccount === cappedAccount) return false;
-    if (activeRuntimeCap(candidateAccount)) return false;
     return true;
   });
 }
 
 /**
- * NOT-1257: the first candidate that also passes the existing role health
- * check (`checkAgentHealthyForRole` — the path the worker loop gates spawn
- * on), or null. Rerouting onto a profile with invalid auth, an unavailable
- * Deck, or an unusable workspace would just defer the new item
- * agent_unhealthy behind an idle active status — exactly what this route
- * exists to remove — so unhealthy candidates are skipped, and none healthy
- * means the caller parks visibly instead.
+ * NOT-1257 round 5: the admission/worker-loop availability policy for one
+ * fallback candidate — resolve live capacity per capacity account (model-
+ * aware, as in `runtimeAvailableRule` and the worker-loop lease gate) and
+ * skip only when that availability blocks routing. A `capacity_recheck`
+ * row (or a stored cap the resolver just cleared after an account switch
+ * or a positive live probe) never blocks; a verified provider cap does.
+ */
+async function usageCapCandidateBlocksRouting(candidate: AgentProfile): Promise<boolean> {
+  const avail = await resolveCapacityAvailability(candidate.runtime, resolveProfileModel(candidate));
+  return availabilityBlocksRouting(avail);
+}
+
+/**
+ * NOT-1257 round 5: synchronous transaction fence over the stored row.
+ * Probes must never run inside the routing transaction, so this mirrors
+ * the resolver's classification of an honored row: every active row is a
+ * verified (blocking) hold except `capacity_recheck` rows, which never
+ * block routing. Ember's Meta account has no live probe — any active Meta
+ * row blocks, exactly as `resolveEmberAvailability` reports it. A row the
+ * pre-transaction resolution already cleared (or a nonblocking recheck
+ * row) reads as no fence here.
+ */
+function hasBlockingStoredCap(account: CapacityAccountKey): boolean {
+  const cap = activeRuntimeCap(account);
+  if (!cap) return false;
+  if (account === EMBER_DEV_CAPACITY_KEY) return true;
+  return !isCapacityRecheckReason(cap.reason);
+}
+
+/**
+ * NOT-1257: the first candidate that is neither routing-blocked by live
+ * capacity resolution nor unhealthy under the existing role health check
+ * (`checkAgentHealthyForRole` — the path the worker loop gates spawn on),
+ * or null. Rerouting onto a capped profile would just re-defer the new
+ * item behind an idle active status, and rerouting onto a profile with
+ * invalid auth, an unavailable Deck, or an unusable workspace would defer
+ * it agent_unhealthy the same way — exactly what this route exists to
+ * remove — so blocked and unhealthy candidates are skipped in fallback
+ * order, and none passing means the caller parks visibly instead.
  */
 async function selectHealthyUsageCapFallback(
   issue: Issue,
@@ -1258,6 +1300,7 @@ async function selectHealthyUsageCapFallback(
   if (candidates.length === 0) return null;
   const deckOnline = await checkAgentDeckHealth();
   for (const candidate of candidates) {
+    if (await usageCapCandidateBlocksRouting(candidate)) continue;
     const health = await checkAgentHealthyForRole(candidate, role, { deckOnline });
     if (health.ok) return candidate;
   }
@@ -1346,9 +1389,18 @@ async function applyUsageCapCompletion(
     const payload = parseWorkItemPayload(before.payloadJson);
     const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
     const provider: string = usageCapProvider(before, issue);
-    const fallback = fallbackId
+    // Revalidate inside the transaction: still structurally eligible, and
+    // no blocking (verified) cap recorded against its account since the
+    // pre-transaction live resolution selected it. A nonblocking
+    // capacity_recheck row never fences the reroute.
+    const fallbackCandidate = fallbackId
       ? (listUsageCapFallbackCandidates(issue, role, usageCapAccountKey(before, issue)).find((a) => a.id === fallbackId) ?? null)
       : null;
+    const fallback =
+      fallbackCandidate &&
+      !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
+        ? fallbackCandidate
+        : null;
 
     const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: cap });
     if (!item) return { applied: false, reason: "lease_lost" };
