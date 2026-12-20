@@ -3,7 +3,7 @@
 // per-criterion evidence — without telling the worker to rediscover them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { ExecutionContractV1 } from "@agent-dealer/shared";
+import type { ExecutionContractV1, RedFirstProofArtifact } from "@agent-dealer/shared";
 import { buildDeveloperPrompt, buildReviewerPrompt } from "./prompts.js";
 import { parseReviewerResult } from "./reviewer-result.js";
 
@@ -95,27 +95,31 @@ test("a null contract is identical to an absent one", () => {
 
 // NOT-1251: feature / bug-fix reviews must show the recorded red-first proof
 // and gate approval on it; every other mode (and contract-free reviews) must
-// stay byte-identical to the prompt without any proof.
+// stay byte-identical to the prompt without any proof. The input is the
+// canonical NOT-1250 artifact (`RedFirstProofArtifact`): state
+// present/missing/malformed, headSha at the artifact level, entries with
+// nested preFix.excerpt / head.result, exemptions under `exempt`.
 const REVIEWED_HEAD = "b".repeat(40);
 const RECORDED_HEAD = "b".repeat(40);
+const TEST_FILE = "packages/shared/src/retry.test.ts";
 
 const FEATURE_CONTRACT: ExecutionContractV1 = { ...CONTRACT, executionMode: "feature" };
 const FEATURE_SNAPSHOT = { ...LEGACY_SNAPSHOT, executionContract: FEATURE_CONTRACT };
 
-const OK_PROOF = {
-  state: "ok" as const,
+const OK_PROOF: RedFirstProofArtifact = {
+  state: "present",
+  headSha: RECORDED_HEAD,
   proof: {
-    headSha: RECORDED_HEAD,
     entries: [
       {
         criterion: "Retry succeeds on the second attempt",
-        test: "retry succeeds on second attempt",
-        command: "npm run test:unit -- retry",
-        preFixExcerpt: "AssertionError: retry count 1 !== 2",
-        headResult: "1 passed",
+        test: `${TEST_FILE}::retry succeeds on second attempt`,
+        command: "node scripts/run-test-suite.mjs packages/shared/src/retry.test.ts",
+        preFix: { result: "fail", excerpt: "AssertionError: retry count 1 !== 2" },
+        head: { result: "pass" },
       },
     ],
-    exemptions: [
+    exempt: [
       {
         criterion: "No new warnings in the log",
         reason: "CI log review covers this; no unit test can observe it",
@@ -126,7 +130,8 @@ const OK_PROOF = {
 
 function reviewerPrompt(
   snapshot: Parameters<typeof buildReviewerPrompt>[0]["taskSnapshot"],
-  redFirstProof?: unknown
+  redFirstProof?: RedFirstProofArtifact | null,
+  redFirstProofChangedSinceRecorded?: readonly string[] | null
 ): string {
   return buildReviewerPrompt({
     taskSnapshot: snapshot,
@@ -137,7 +142,10 @@ function reviewerPrompt(
     implementationConclusion: "Fixed the retry.",
     checksSummary: "success (at bbbbbbbb)",
     ...(redFirstProof !== undefined ? { redFirstProof } : {}),
-  } as Parameters<typeof buildReviewerPrompt>[0]);
+    ...(redFirstProofChangedSinceRecorded !== undefined
+      ? { redFirstProofChangedSinceRecorded }
+      : {}),
+  });
 }
 
 for (const [mode, snapshot] of [
@@ -154,10 +162,10 @@ for (const [mode, snapshot] of [
     assert.ok(conclusionAt >= 0 && ciAt > conclusionAt && proofAt > ciAt, "red-first section must follow conclusion + CI");
     // Each entry renders criterion, test, command, pre-fix excerpt, head result.
     assert.ok(prompt.includes("Retry succeeds on the second attempt"));
-    assert.ok(prompt.includes("retry succeeds on second attempt"));
-    assert.ok(prompt.includes("npm run test:unit -- retry"));
+    assert.ok(prompt.includes(`${TEST_FILE}::retry succeeds on second attempt`));
+    assert.ok(prompt.includes("node scripts/run-test-suite.mjs packages/shared/src/retry.test.ts"));
     assert.ok(prompt.includes("AssertionError: retry count 1 !== 2"));
-    assert.ok(prompt.includes("1 passed"));
+    assert.match(prompt, /Head result: pass/);
     // Each exemption renders with its reason.
     assert.ok(prompt.includes("No new warnings in the log"));
     assert.ok(prompt.includes("CI log review covers this; no unit test can observe it"));
@@ -170,38 +178,64 @@ for (const [mode, snapshot] of [
   });
 }
 
-test("NOT-1251: a missing red-first proof renders its state and error for a feature contract", () => {
-  const prompt = reviewerPrompt(FEATURE_SNAPSHOT, {
-    state: "missing",
-    error: "no red_first_proof artifact recorded for this issue",
-  });
+test("NOT-1251: a missing red-first proof renders its state for a feature contract", () => {
+  // Canonical NOT-1250 `missing` artifact: headSha bound, no proof, no error.
+  const prompt = reviewerPrompt(FEATURE_SNAPSHOT, { state: "missing", headSha: RECORDED_HEAD });
   assert.match(prompt, /## Red-first proof/);
   assert.ok(prompt.includes("missing"));
-  assert.ok(prompt.includes("no red_first_proof artifact recorded for this issue"));
+  assert.ok(prompt.includes("no red-first block was recorded"));
   assert.ok(prompt.includes("red-first-proof-missing"));
+  // No artifact row at all (reader returns null) renders as missing too.
+  const absent = reviewerPrompt(FEATURE_SNAPSHOT, null);
+  assert.match(absent, /## Red-first proof/);
+  assert.ok(absent.includes("no red_first_proof artifact recorded for this issue"));
+  assert.ok(absent.includes("red-first-proof-missing"));
 });
 
 test("NOT-1251: a malformed red-first proof renders its state and error for a bug fix contract", () => {
   const prompt = reviewerPrompt(CONTRACT_SNAPSHOT, {
     state: "malformed",
-    error: "red_first_proof artifact failed validation: entries.0.test is required",
+    headSha: RECORDED_HEAD,
+    error: "stored red_first_proof artifact does not match the contract (proof.entries[0].preFix.result: expected fail)",
   });
   assert.match(prompt, /## Red-first proof/);
   assert.ok(prompt.includes("malformed"));
-  assert.ok(prompt.includes("entries.0.test is required"));
+  assert.ok(prompt.includes("does not match the contract"));
   assert.ok(prompt.includes("red-first-proof-missing"));
 });
 
-test("NOT-1251: a stale proof (recorded head differs from the reviewed head) renders both SHAs", () => {
-  const staleHead = "c".repeat(40);
-  const prompt = reviewerPrompt(FEATURE_SNAPSHOT, {
-    state: "ok",
-    proof: { ...OK_PROOF.proof, headSha: staleHead },
-  });
+const STALE_HEAD = "c".repeat(40);
+const STALE_PROOF: RedFirstProofArtifact = { ...OK_PROOF, headSha: STALE_HEAD };
+
+test("NOT-1251: a stale proof renders both SHAs and the coordinator-verified unchanged test files", () => {
+  // The shell-less reviewer cannot diff recorded..reviewed itself; the
+  // coordinator renders `git diff --name-only recorded..reviewed` evidence.
+  const prompt = reviewerPrompt(FEATURE_SNAPSHOT, STALE_PROOF, ["src/retry.ts"]);
   assert.match(prompt, /## Red-first proof/);
-  assert.ok(prompt.includes(staleHead), "recorded (stale) head SHA must render");
+  assert.ok(prompt.includes(STALE_HEAD), "recorded (stale) head SHA must render");
   assert.ok(prompt.includes(REVIEWED_HEAD), "reviewed head SHA must render");
   assert.match(prompt, /differs/);
+  assert.ok(prompt.includes("src/retry.ts"), "coordinator-verified changed file must render");
+  assert.ok(prompt.includes(TEST_FILE), "listed test file must render");
+  assert.match(prompt, /unchanged since the recorded head/);
+  assert.doesNotMatch(prompt, /CHANGED since the recorded head/);
+});
+
+test("NOT-1251: a stale proof whose test file changed renders the coordinator-verified change", () => {
+  const prompt = reviewerPrompt(FEATURE_SNAPSHOT, STALE_PROOF, [TEST_FILE, "src/retry.ts"]);
+  assert.match(prompt, /## Red-first proof/);
+  assert.match(prompt, /CHANGED since the recorded head/);
+  assert.match(prompt, /stale/);
+});
+
+test("NOT-1251: a stale proof without coordinator-verified evidence renders as unverifiable stale", () => {
+  for (const evidence of [undefined, null] as const) {
+    const prompt = reviewerPrompt(FEATURE_SNAPSHOT, STALE_PROOF, evidence);
+    assert.match(prompt, /## Red-first proof/);
+    assert.ok(prompt.includes(STALE_HEAD));
+    assert.match(prompt, /could not verify which files changed since the recorded head/);
+    assert.match(prompt, /treat this proof as stale/);
+  }
 });
 
 for (const [label, snapshot] of [
@@ -211,7 +245,7 @@ for (const [label, snapshot] of [
   ["no contract", LEGACY_SNAPSHOT],
 ] as const) {
   test(`NOT-1251: ${label} reviewer prompt is byte-identical with and without redFirstProof`, () => {
-    const withProof = reviewerPrompt(snapshot, OK_PROOF);
+    const withProof = reviewerPrompt(snapshot, OK_PROOF, ["src/retry.ts"]);
     const withoutProof = reviewerPrompt(snapshot);
     assert.equal(withProof, withoutProof);
     assert.doesNotMatch(withProof, /## Red-first proof/);

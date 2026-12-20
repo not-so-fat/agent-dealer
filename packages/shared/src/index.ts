@@ -28,7 +28,6 @@ export * from "./usage-events.js";
 export * from "./runtime-availability.js";
 export * from "./runtime-capacity.js";
 export * from "./execution-contract.js";
-export * from "./red-first-proof.js";
 export * from "./queue-entries.js";
 export * from "./execution-analysis.js";
 export * from "./execution-report.js";
