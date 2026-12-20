@@ -15,7 +15,7 @@ import type {
   IssueStatus,
   WorkflowInstance,
 } from "@agent-dealer/shared";
-import { reviewerIneligibilityReason } from "@agent-dealer/shared";
+import { capacityAccountKey, resolveProfileModel, reviewerIneligibilityReason } from "@agent-dealer/shared";
 import {
   admissionLimitOptions,
   getEffectiveMaxActiveIssues,
@@ -38,7 +38,8 @@ import {
   setQueueWaitReason,
   type QueueEntryView,
 } from "../repository/queue-entries.js";
-import { availabilityBlocksRouting, resolveRuntimeAvailability } from "../capacity/live-probe.js";
+import { availabilityBlocksRouting } from "../capacity/live-probe.js";
+import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import { getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import { listWorkItemsForIssue, type WorkItem } from "../repository/work-items.js";
 import {
@@ -329,11 +330,14 @@ async function runtimeAvailableRule(issue: Issue): Promise<EligibilityResult> {
   if (!agentId) return { ok: true };
   const agent = getAgent(agentId);
   if (!agent) return { ok: true };
-  const avail = await resolveRuntimeAvailability(agent.runtime);
+  // NOT-1256: Ember Dev (claude_code on Meta) is checked against its own capacity account,
+  // never the Anthropic subscription cap Claude Dev records under `claude_code`.
+  const capacityKey = capacityAccountKey(agent.runtime, resolveProfileModel(agent));
+  const avail = await resolveCapacityAvailability(agent.runtime, resolveProfileModel(agent));
   if (availabilityBlocksRouting(avail)) {
     return {
       ok: false,
-      reason: `runtime capped: ${agent.runtime} until ${avail.until} (${avail.reason})`,
+      reason: `runtime capped: ${capacityKey} until ${avail.until} (${avail.reason})`,
     };
   }
   return { ok: true };

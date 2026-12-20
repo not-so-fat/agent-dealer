@@ -6,7 +6,7 @@
 // deferral from body text alone.
 
 import fs from "node:fs";
-import type { Runtime } from "@agent-dealer/shared";
+import type { CapacityAccountKey, Runtime } from "@agent-dealer/shared";
 import { currentAccountKey } from "../capacity/account-identity.js";
 import { usageCapFallbackCooldownMs } from "../coordinator/usage-cap-config.js";
 import { recordRuntimeAvailability } from "../repository/runtime-availability.js";
@@ -376,6 +376,13 @@ export interface RecordUsageCapOptions {
    * behavior (the live probe is the backstop for identity-less runtimes).
    */
   observedAccountKey?: string | null;
+  /**
+   * NOT-1256: the capacity account the session draws from (`capacityAccountKey(runtime, model)`).
+   * Defaults to `runtime`. For Ember Dev (`claude_code_meta`) the cap row is stored under that
+   * key — never `claude_code` — and carries no Anthropic login identity, so a Meta limit never
+   * parks Claude Dev and an Anthropic limit never parks Ember Dev.
+   */
+  capacityKey?: CapacityAccountKey;
 }
 
 /**
@@ -399,6 +406,22 @@ export function recordUsageCapFromLog(
 ): UsageCapDetection | null {
   const cap = detectUsageCapFromLog(logPath, runtime, nowMs);
   if (!cap) return null;
+  const capacityKey = opts?.capacityKey ?? runtime;
+  if (capacityKey !== runtime) {
+    // NOT-1256: a separate provider account (Ember Dev on Meta) — no Anthropic login identity
+    // applies, so neither the account-switch fence nor currentAccountKey(runtime) is used.
+    recordRuntimeAvailability({
+      runtime: capacityKey,
+      unavailableUntil: cap.unavailableUntil,
+      reason: cap.reason,
+      evidence: cap.evidence,
+      providerResetAt: cap.providerResetAt,
+      limitType: cap.limitType,
+      accountId: null,
+      providerMessage: cap.providerMessage,
+    });
+    return cap;
+  }
   if (observationAccountStale(runtime, opts?.observedAccountKey)) {
     console.warn(
       `[usage-cap] ${runtime} account changed mid-session — old-account cap observation discarded`

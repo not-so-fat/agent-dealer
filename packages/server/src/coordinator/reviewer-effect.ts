@@ -24,7 +24,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
+import { capacityAccountKey, isMetaClaudeCodeSession, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
 import type { EffectContext } from "./effect-registry.js";
 import type { ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
@@ -680,7 +680,7 @@ export async function runReviewerEffect(
 
     // See developer-effect.ts's identical call: recorded before any early return so a
     // failed/timed-out reviewer session still attributes its incurred cost.
-    const usage = extractSpawnUsage(spawned.logPath, runtime);
+    const usage = extractSpawnUsage(spawned.logPath, runtime, agentModel);
     recordUsageEvent({
       issueId: issue.id,
       workerSessionId: sessionId,
@@ -701,6 +701,8 @@ export async function runReviewerEffect(
 
     const usageCap = recordUsageCapFromLog(spawned.logPath, runtime, Date.now(), {
       observedAccountKey: workerAccountKey,
+      // NOT-1256: Ember Dev caps land under its own (Meta) capacity key.
+      capacityKey: capacityAccountKey(runtime, agentModel),
     });
     // NOT-248: naturally observed Claude unified windows become capacity
     // snapshots. Observational and best-effort — never fails the session
@@ -708,7 +710,11 @@ export async function runReviewerEffect(
     // Events without their own timestamp fall back to spawnStartedAt so a
     // long session's early reading is never stamped as just observed.
     try {
-      recordClaudeCapacityFromLog(spawned.logPath, runtime, Date.now(), spawnStartedAt);
+      // NOT-1256: an Ember (Meta) session's rate-limit events describe Meta's account, not the
+      // Anthropic subscription windows these snapshots represent.
+      if (!isMetaClaudeCodeSession(runtime, agentModel)) {
+        recordClaudeCapacityFromLog(spawned.logPath, runtime, Date.now(), spawnStartedAt);
+      }
     } catch {
       // Capacity is advisory; session outcome stands on its own.
     }
