@@ -93,7 +93,7 @@ test("checkDeveloperWorktreeOwnerLiveness: running session with live pid is aliv
   }
 });
 
-test("checkDeveloperWorktreeOwnerLiveness: terminal session whose pid is still alive is alive (NOT-127)", () => {
+test("checkDeveloperWorktreeOwnerLiveness: terminal session is dead even with a live recorded pid (NOT-1315: pid evidence ignored)", () => {
   const child = spawnLiveChild();
   try {
     const session = createWorkerSession({
@@ -106,13 +106,15 @@ test("checkDeveloperWorktreeOwnerLiveness: terminal session whose pid is still a
     const wt = `/repo/.agent-dealer-worktrees/${session.id}-developer`;
     patchRunningSession(session.id, { worktreePath: wt });
     recordSessionProcess(session.id, child.pid, COORDINATOR_PROCESS_OWNER, child.startTime);
-    // Recovery wrongly marked it failed while the CLI kept running.
+    // Terminal: session state governs. The still-live recorded pid is legacy
+    // local-execution evidence and must never resurrect ownership — attempts
+    // run as Runner jobs, so there is no local pid left to poll.
     completeSession(session.id, {
       status: "failed",
-      errorJson: JSON.stringify({ reason: "recovered — worker process presumed dead" })});
+      errorJson: JSON.stringify({ reason: "recovered — presumed dead" })});
 
     assert.deepEqual(checkDeveloperWorktreeOwnerLiveness(wt), {
-      state: "alive",
+      state: "dead",
       sessionId: session.id});
   } finally {
     child.kill();

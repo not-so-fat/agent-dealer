@@ -1059,7 +1059,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   migrate();
   const { createIssue } = await import("../repository/issues.js");
   const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID, roleCeiling } = await import("@agent-dealer/shared");
-  const { createWorkerSession, startSession, recordSessionProcess, getWorkerSession, mergeSessionMetadata } = await import("../repository/worker-sessions.js");
+  const { createWorkerSession, startSession, recordSessionProcess, getWorkerSession, mergeSessionMetadata, completeSession, patchRunningSession } = await import("../repository/worker-sessions.js");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const workerSessionsMod = (await import("../repository/worker-sessions.js")) as any;
   const { listWorkItemsForIssue, claimWorkItem, bindWorkItemSession, getWorkItem } = await import("../repository/work-items.js");
@@ -1275,6 +1275,25 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     !listHumanActionsForIssue(preSubmit.issueId).some((a) => /legacy local worker attempt rejected/.test(a.reason)),
     "no legacy escalation for the pre-submit attempt"
   );
+  // Owner liveness never polls a local pid: a terminal session is dead even
+  // when its recorded pid (this very process) is demonstrably alive.
+  {
+    const { checkDeveloperWorktreeOwnerLiveness } = await import("../coordinator/worktree-owner-liveness.js");
+    const { COORDINATOR_PROCESS_OWNER, readProcessStartTime } = await import("../coordinator/process-liveness.js");
+    const probe = createWorkerSession({
+      issueId: runnerBacked.issueId, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code",
+    });
+    startSession(probe.id);
+    const probeWt = path.join(home, "worktrees", `${probe.id}-developer`);
+    patchRunningSession(probe.id, { worktreePath: probeWt });
+    recordSessionProcess(probe.id, process.pid, COORDINATOR_PROCESS_OWNER, readProcessStartTime(process.pid));
+    completeSession(probe.id, { status: "failed", errorJson: JSON.stringify({ reason: "presumed dead" }) });
+    assert.equal(
+      checkDeveloperWorktreeOwnerLiveness(probeWt).state,
+      "dead",
+      "terminal session is dead regardless of live legacy pid evidence (no pid polling)"
+    );
+  }
 
   // (4)+(5) Coordinator import boundary over real git: success advances the
   // real branch; stale/lost completions cannot publish.
@@ -1367,6 +1386,9 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   let succRunnerRef = "";
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const succSpawn = async (input: any) => {
+    // Even if the seam fires, the effect must persist no local pid: Runner
+    // attempts have no local child whose pid could be recorded or polled.
+    input.onSpawn?.(process.pid);
     assert.ok(input.baseSha, "success spawn carries the attempt base SHA");
     fs.writeFileSync(path.join(input.cwd, "success.txt"), "runner success attempt\n");
     await git(input.cwd, "add", ".");
@@ -1424,6 +1446,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     "",
     "effect import cleaned the fenced temp ref up after importing"
   );
+  assert.equal(getWorkerSession(succSession.id)?.processPid ?? null, null, "effect recorded no local pid for the Runner attempt");
 
   // Stale lease completion: the ref still carries attemptSha, but the stale
   // result claims the superseded base as its head — import must reject.

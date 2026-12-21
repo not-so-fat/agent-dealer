@@ -103,10 +103,9 @@ import {
 import { checksWaitCeilingExceeded, checksWaitCeilingMs } from "./checks-wait-config.js";
 import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-cap-defer.js";
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
-import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, recordSessionProcess, setSessionInputSha } from "../repository/worker-sessions.js";
+import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, setSessionInputSha } from "../repository/worker-sessions.js";
 import { museIdleMinutes, museStallMetadata } from "./muse-spawn.js";
 import { museIdleTimeoutMs } from "./session-timeouts.js";
-import { COORDINATOR_PROCESS_OWNER, readProcessStartTime } from "./process-liveness.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
 import { developerSessionTimeoutMs } from "./session-timeouts.js";
 import { fenceWorkItemLease, getWorkItem, type WorkItem } from "../repository/work-items.js";
@@ -2125,15 +2124,14 @@ export async function runDeveloperEffect(
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
         signal: ctx.signal,
-        // NOT-124: persist the CLI's pid so recovery can verify this worker is really
-        // gone before presuming it dead on an expired lease.
-        // NOT-131: the start time is read here, while the process is known to be this
-        // spawn's child, so a successor coordinator can still identify it after a restart.
         // NOT-169: the onSpawn callback is the source of truth for agent.started — it
         // fires only after the CLI child actually exists, never before slot acquisition.
+        // NOT-1315: production attempts are Runner jobs and never fire this (no
+        // local child exists); the seam remains for test doubles and the
+        // coordinator-local browser probe. No pid is persisted — there is no
+        // local-worker liveness left to feed.
         onSpawn: (pid) => {
           agentPid = pid;
-          recordSessionProcess(sessionId, pid, COORDINATOR_PROCESS_OWNER, readProcessStartTime(pid));
           try {
             emitAgentStarted({
               issueId: issue.id,
