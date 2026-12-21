@@ -217,7 +217,6 @@ async function fetchRunnerCapacity(): Promise<RunnerCapacityReading | null> {
  */
 export async function refreshRunnerCapacity(): Promise<RunnerCapacityReading | null> {
   const reading = await fetchRunnerCapacity();
-  reconcileReservations(reading);
   cachedRunnerCapacity = reading;
   return cachedRunnerCapacity;
 }
@@ -233,78 +232,54 @@ function currentRunnerCapacity(): RunnerCapacityReading | null {
  * admitted after the reading was taken and before their jobs lease/spawn.
  * Re-reading capacity in a concurrent tick therefore re-grants the same
  * weight. To consume it atomically, every default-policy admission records
- * a reservation (issueId → attempt weight) against the reading generation;
- * `incrementalBounds` subtracts still-outstanding reservations from the
- * cached free weight, so the in-transaction re-check sees the weight spent.
+ * a reservation (one per admitted issue); bounds subtract outstanding
+ * reservations — at the reading's attempt weight each — from the cached
+ * free weight, so the in-transaction re-check sees the weight spent.
  *
- * A reservation is released when its issue leaves occupancy (finished or
- * parked), or when a later reading proves reflection: free weight lower
- * than the generation baseline by some amount means that much weight is now
- * netted in the reading itself, so reservations are released oldest-first
- * by that amount and the baseline moves to the new reading. An equal or
- * higher reading (lease lag, constant double) keeps reservations; an
- * unavailable reading keeps them too (room is zero while unavailable).
+ * The Runner capacity surface is aggregate-only (free/attempt weight, no
+ * job list), and local spawn room is an aggregate count too, so a later
+ * reading's drop cannot be correlated to any specific admitted attempt:
+ * an unrelated job — a reviewer/operator attempt, a job queued before a
+ * restart, another Dealer — produces the same drop. Reservations are
+ * therefore NEVER released on an aggregate drop. Each reservation is held
+ * conservatively until its own issue leaves occupancy (finished or
+ * parked), the only per-attempt signal admission can observe. The cost is
+ * safe-direction under-admission: once the Runner reflects a job in the
+ * reading, that unit is subtracted twice (reading + reservation) until
+ * the issue finishes, so adjusted room can read lower than true free
+ * weight — never higher, and never double-spent.
  */
-const reservedAttemptWeights = new Map<string, number>();
-let reservationBaseline: { freeWeight: number; attemptWeight: number } | null = null;
+const reservedAttempts = new Set<string>();
 
 function pruneReservations(): void {
-  for (const issueId of [...reservedAttemptWeights.keys()]) {
+  for (const issueId of [...reservedAttempts]) {
     const issue = getIssue(issueId);
     if (!issue || !occupyingStatuses.has(issue.status)) {
-      reservedAttemptWeights.delete(issueId);
+      reservedAttempts.delete(issueId);
     }
   }
-}
-
-function reservedWeightTotal(): number {
-  let total = 0;
-  for (const weight of reservedAttemptWeights.values()) total += weight;
-  return total;
 }
 
 function recordReservation(issueId: string): void {
-  const reading = currentRunnerCapacity();
-  const weight =
-    reading && Number.isFinite(reading.attemptWeight) && reading.attemptWeight > 0
-      ? reading.attemptWeight
-      : 1;
-  reservedAttemptWeights.set(issueId, weight);
-  if (!reservationBaseline && reading) {
-    reservationBaseline = { freeWeight: reading.freeWeight, attemptWeight: reading.attemptWeight };
-  }
+  reservedAttempts.add(issueId);
 }
 
-function reconcileReservations(reading: RunnerCapacityReading | null): void {
-  if (!reading) return;
-  if (!reservationBaseline) {
-    reservationBaseline = { freeWeight: reading.freeWeight, attemptWeight: reading.attemptWeight };
-    return;
-  }
-  if (reading.attemptWeight !== reservationBaseline.attemptWeight) {
-    // Units changed: re-price outstanding reservations in the new weight.
-    for (const issueId of [...reservedAttemptWeights.keys()]) {
-      reservedAttemptWeights.set(issueId, reading.attemptWeight);
-    }
-    reservationBaseline = { freeWeight: reading.freeWeight, attemptWeight: reading.attemptWeight };
-    return;
-  }
-  if (reading.freeWeight < reservationBaseline.freeWeight) {
-    let reflected = reservationBaseline.freeWeight - reading.freeWeight;
-    for (const [issueId, weight] of [...reservedAttemptWeights.entries()]) {
-      if (reflected <= 0) break;
-      if (weight <= reflected) {
-        reservedAttemptWeights.delete(issueId);
-        reflected -= weight;
-      } else {
-        reservedAttemptWeights.set(issueId, weight - reflected);
-        reflected = 0;
-      }
-    }
-    reservationBaseline = { ...reservationBaseline, freeWeight: reading.freeWeight };
-  } else {
-    reservationBaseline = { ...reservationBaseline, freeWeight: reading.freeWeight };
-  }
+/**
+ * Free weight net of this process's still-unreflected admissions: raw
+ * reading minus one attempt weight per outstanding reservation. Null when
+ * the reading itself is unavailable. Prunes finished reservations first.
+ */
+function reservationAdjustedFreeWeight(
+  reading: RunnerCapacityReading | null
+): number | null {
+  if (!reading) return null;
+  if (!Number.isFinite(reading.freeWeight)) return null;
+  pruneReservations();
+  const weight =
+    Number.isFinite(reading.attemptWeight) && reading.attemptWeight > 0
+      ? reading.attemptWeight
+      : 0;
+  return Math.max(0, reading.freeWeight - reservedAttempts.size * weight);
 }
 
 /** Serializes admission entry points so walks cannot interleave eligibility awaits. */
@@ -394,14 +369,12 @@ export function incrementalBounds(
   const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
   const reading = currentRunnerCapacity();
   // Consume reservations for attempts admitted from a reading whose weight
-  // they may not be netted in yet (see reservedAttemptWeights above). The
+  // they may not be netted in yet (see reservedAttempts above). The
   // reading's own free weight already nets running Runner jobs — only this
   // process's post-reading admissions are subtracted, exactly once.
-  pruneReservations();
-  const reserved = reservedWeightTotal();
   return {
     remainingOwnerWip: Math.max(0, getMaxActiveIssues() - occupying),
-    freeDealerWeight: reading ? Math.max(0, reading.freeWeight - reserved) : null,
+    freeDealerWeight: reservationAdjustedFreeWeight(reading),
     attemptWeight: reading ? reading.attemptWeight : 1,
     uncappedEligibleRuntimes: countUncappedEligibleQueued() + Math.max(0, Math.floor(extraUncappedEligible)),
   };
@@ -477,8 +450,22 @@ export function getAdmissionStatus(): AdmissionStatus {
   const maxActiveIssues = getMaxActiveIssues();
   // NOT-1305: the ceiling is live Runner capacity — occupying issues plus the
   // whole attempts the free Dealer weight affords (unavailable capacity adds
-  // nothing). The limit is the owner WIP setting clamped to that ceiling.
-  const ceiling = active + weightRoom(currentRunnerCapacity());
+  // nothing). Under the default policy the free weight is reservation-
+  // adjusted, so an attempt admitted during lease lag is not advertised
+  // twice (once as occupying, once as still-free raw weight). The limit is
+  // the owner WIP setting clamped to that ceiling.
+  const reading = currentRunnerCapacity();
+  const adjustedFree =
+    capacityPolicy === defaultCapacityPolicy
+      ? reservationAdjustedFreeWeight(reading)
+      : (reading?.freeWeight ?? null);
+  const ceiling =
+    active +
+    weightRoom(
+      reading && adjustedFree !== null
+        ? { freeWeight: adjustedFree, attemptWeight: reading.attemptWeight }
+        : null
+    );
   const limit = Math.min(maxActiveIssues, ceiling);
   const options: number[] = [];
   for (let v = 1; v <= ceiling; v++) options.push(v);

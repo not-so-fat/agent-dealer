@@ -1045,9 +1045,11 @@ test("NOT-215: fixed capacity 2 admits two eligible different-repository issues 
   assert.equal(instanceCount(a.id), 1);
   assert.equal(instanceCount(b.id), 1);
 
-  // NOT-1305: the ceiling is live capacity — 2 occupying plus the local free
-  // weight room (no spawns running in this fixture), not the old spawn ceiling alone.
-  const expectedCeiling = 2 + workerSpawnCeiling();
+  // NOT-1305: the ceiling is live capacity — 2 occupying plus the
+  // reservation-adjusted local free weight room (5 free − 2 reserved for the
+  // two admissions above, no spawns running in this fixture), so the raw
+  // reading's unspent units are not advertised twice.
+  const expectedCeiling = workerSpawnCeiling();
   assert.deepEqual(getAdmissionStatus(), {
     active: 2,
     waiting: 0,
@@ -1826,6 +1828,10 @@ test("NOT-921: wait reasons compose slot and unresolved Linear IDs without title
 // capacity or a full WIP bound admits zero. Account caps reroute to the
 // next uncapped eligible entry (or expose their wait reason) without
 // double-counting running jobs and without starting a local probe.
+// Later phases of this single scenario pin the reservation rules: an
+// unrelated aggregate capacity drop never releases a pending reservation,
+// the status ceiling uses reservation-adjusted free weight, and concurrent
+// ticks / Manual Starts / Execute-nows consume one unit exactly once.
 // Doubles + virtual state only: the Runner reading is injected, the live
 // probe stub only counts calls, and no service is contacted.
 test("NOT-1305: live Runner capacity permits six, floors fractional room, holds at zero bounds", async () => {
@@ -1924,19 +1930,37 @@ test("NOT-1305: live Runner capacity permits six, floors fractional room, holds 
   assert.equal(probeCalls, 0, "admission starts no local probe for the cap decision");
   assert.equal(getAdmissionStatus().active, 1, "only the rerouted running job occupies; the capped waiter is not counted");
   assert.equal(countOccupyingIssues(), 1);
-});
 
-// NOT-1305 repair: one cached reading of one unit of free weight must not be
-// spent twice by concurrent callers. Serialized admission plus a reservation
-// per admitted attempt (released once the attempt leaves occupancy or a later
-// reading reflects it) means a second concurrent admitNext / Manual Start /
-// Execute-now sees the unit consumed — even though its refreshed reading
-// still reports the same free weight (lease lag / constant double).
-test("NOT-1305: concurrent admissions consume one unit of Runner capacity once", async () => {
-  const setRunnerCapacityReaderForTests = admissionLiveCapacity.setRunnerCapacityReaderForTests;
-  if (typeof setRunnerCapacityReaderForTests !== "function") {
-    throw new Error("capacity reader seam setRunnerCapacityReaderForTests is missing (NOT-1305)");
-  }
+  // Reservation correlation + status ceiling (repair round 3): the capacity
+  // surface is aggregate-only, so a later drop in free weight cannot prove
+  // any specific reservation is reflected. An unrelated drop must not
+  // release the pending reservation (no double-spend), and the status
+  // ceiling must use reservation-adjusted free weight.
+  releaseToNeedsHuman(uncapped.id);
+  dequeueIssue(capped.id);
+  clearAllRuntimeAvailability();
+  let freeWeight = 2;
+  setRunnerCapacityReaderForTests(() => ({ freeWeight, attemptWeight: 1 }));
+  const held = readyIssue("live-six-held");
+  const behind = readyIssue("live-six-behind");
+  enqueueIssue(held.id);
+  assert.equal((await admitNext())?.issueId, held.id);
+  assert.equal(getAdmissionStatus().ceiling, 2, "ceiling = occupying + reservation-adjusted room");
+  assert.equal(getAdmissionStatus().limit, 2);
+  enqueueIssue(behind.id);
+  freeWeight = 1; // unrelated Runner activity consumes one unit
+  assert.equal(await admitNext(), null, "an unrelated aggregate drop must not release the pending reservation");
+  assert.equal(getIssue(behind.id)!.status, "ready");
+  assert.equal(getActiveWorkflowInstance(behind.id), null);
+  assert.equal(getAdmissionStatus().ceiling, 1, "ceiling uses reservation-adjusted free weight, not the raw reading");
+  assert.equal(getAdmissionStatus().limit, 1);
+
+  // Concurrent double-spend (same scenario, final phase): one unit of
+  // weight is consumed exactly once across concurrent ticks, Manual
+  // Starts, and Execute-nows, even while the reading still reports it
+  // (lease lag / constant double).
+  releaseToNeedsHuman(held.id);
+  dequeueIssue(behind.id);
   assert.equal(setMaxActiveIssues(6), 6);
   setRunnerCapacityReaderForTests(() => ({ freeWeight: 1, attemptWeight: 1 }));
 
