@@ -388,9 +388,49 @@ export function createRemoteSpawn(
     if (resumeJobId) {
       jobId = resumeJobId;
     } else {
-      job = buildJob(input, role);
-      jobId = job.jobId;
-      const submitted = await client.submit(job);
+      const newJob = buildJob(input, role);
+      job = newJob;
+      jobId = newJob.jobId;
+      // Durable-before-dispatch: persist the submission identity BEFORE the
+      // Runner is contacted, so a crash (or a lost response) after acceptance
+      // still leaves this session queryable/adoptable by job id — recovery
+      // can poll or carry the accepted job instead of orphaning it and
+      // resubmitting the attempt under a fresh identity.
+      persistRunnerState(input.sessionId, { jobId, cursor });
+      let submitted: RunnerJobView | null = null;
+      while (submitted === null) {
+        if (input.signal?.aborted) {
+          await client.cancel(jobId).catch(() => undefined);
+          persistRunnerState(input.sessionId, { state: "cancelled" });
+          return {
+            exitCode: 1,
+            transcript: transcript(),
+            logPath,
+            timedOut: false,
+            runner: { jobId, ref: newJob.ref, headSha: null, baseSha: newJob.baseSha, cancelled: true },
+          };
+        }
+        try {
+          submitted = await client.submit(newJob);
+        } catch (err) {
+          // Ambiguous outcome: the Runner may have accepted before the
+          // response was lost. Adopt the same idempotent job by id when it
+          // is queryable; retry transient submit failures against the same
+          // deterministic job instead of failing into a fresh identity. The
+          // pre-dispatch persist above is what makes the adopt queryable
+          // after a crash, not just within this invocation.
+          const adopted = await queryRunnerJob(client, jobId, cursor);
+          if (adopted) {
+            submitted = adopted;
+            break;
+          }
+          if (err instanceof RunnerTransientError) {
+            await sleep(pollIntervalMs);
+            continue;
+          }
+          throw err;
+        }
+      }
       appendEvents(submitted.events);
       persistRunnerState(input.sessionId, { jobId, cursor, state: submitted.status });
       if (submitted.status === "queued") {
