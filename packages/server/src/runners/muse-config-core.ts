@@ -146,6 +146,12 @@ export interface MuseAttemptInput {
      * `x-agent-deck-correlation-id` observability header on the agent-deck MCP server.
      */
     correlationId?: string | null;
+    /**
+     * NOT-1338: the attempt's scoped Deck grant token, carried as the
+     * `x-agent-deck-grant` header — the approved worker binding (never admin).
+     * Absent keeps the legacy bare headers for deckless infra callers.
+     */
+    grantToken?: string | null;
   };
   credential: MuseCredential;
   sessionId: string;
@@ -267,6 +273,10 @@ export function buildMuseSettings(
       "x-agent-deck-workspace": agentDeck.workspace,
       // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
       ...(agentDeck.correlationId ? { "x-agent-deck-correlation-id": agentDeck.correlationId } : {}),
+      // NOT-1338: scoped worker grant token (mirrors DECK_GRANT_HEADER in
+      // runners/scoped-grant.ts; duplicated here because this file must stay
+      // loadable standalone). Never an admin/Authorization binding.
+      ...(agentDeck.grantToken ? { "x-agent-deck-grant": agentDeck.grantToken } : {}),
     },
     // `mode`, not `required`: writing both drops the whole MCP block. Never "optional".
     mode: "required",
@@ -585,6 +595,9 @@ function snapshotInput(raw: MuseAttemptInput): MuseAttemptInput {
           deckId: deck.deckId,
           workspace: deck.workspace,
           ...(deck.correlationId !== undefined ? { correlationId: deck.correlationId } : {}),
+          // NOT-1338: the snapshot must carry the scoped grant token too, or
+          // buildMuseSettings silently writes bare headers.
+          ...(deck.grantToken !== undefined ? { grantToken: deck.grantToken } : {}),
         }
       : (raw.agentDeck as never),
     credential: cred ? ({ ...cred } as MuseCredential) : (raw.credential as never),

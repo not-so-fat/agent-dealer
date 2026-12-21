@@ -38,6 +38,11 @@ import {
   type MuseUsage,
 } from "../runners/muse-code-jsonl.js";
 import { spawnCli } from "../runners/spawn-cli.js";
+import {
+  getDefaultWorkerDeckGrantIssuer,
+  type ScopedDeckGrant,
+} from "../runners/scoped-grant.js";
+import { DeckJobGrantError } from "../adapters/agent-deck-grant.js";
 import { museIdleTimeoutMs, museTerminalGraceMs } from "./session-timeouts.js";
 import type { DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 
@@ -301,20 +306,89 @@ export async function runMuseDeveloperSession(
       : `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
   assertDeckEndpointAllowedForTests(mcpUrl, "Muse agentDeck URL");
 
+  // NOT-1338: a Muse attempt always spawns under a scoped Deck grant — the
+  // caller-supplied (preflight) grant, a Runner payload adopted fail-closed,
+  // or (infra/test callers only, when a grant is not required) one requested
+  // locally from Deck. When the caller requires a grant and none can be
+  // resolved, the spawn is prevented *here*, before any settings are written:
+  // the attempt can never fall back to bare deck headers. The resolved grant
+  // is validated before its token is written into the settings headers.
+  const grantProfile = input.deckGrantProfile ?? "edit";
+  const grantIssuer = input.grantIssuer ?? getDefaultWorkerDeckGrantIssuer();
+  let issuedLocally = false;
+  const deckGrant: ScopedDeckGrant =
+    input.deckGrant ??
+    (input.deckGrantPayload !== undefined
+      ? grantIssuer.adopt(input.deckGrantPayload, {
+          deckId,
+          workspaceRoot: input.cwd,
+          runtime: "muse_code",
+          sessionId: input.sessionId,
+          profile: grantProfile,
+        })
+      : input.requireDeckGrant
+        ? (() => {
+            throw new DeckJobGrantError(
+              "deck_job_grant_missing",
+              "deck_job_grant_missing: a scoped deck grant is required before Muse spawn",
+            );
+          })()
+        : await grantIssuer.issueLocal({
+            deckId,
+            workspaceRoot: input.cwd,
+            runtime: "muse_code",
+            sessionId: input.sessionId,
+            profile: grantProfile,
+          }));
+  if (!input.deckGrant && input.deckGrantPayload === undefined && !input.requireDeckGrant) issuedLocally = true;
+  deckGrant.assertUsable({
+    deckId,
+    workspaceRoot: input.cwd,
+    runtime: "muse_code",
+    sessionId: input.sessionId,
+    profile: grantProfile,
+  });
+
   // prepareMuseAttempt validates everything (role controls, deck identity, credential shape,
   // unsafe paths) and writes the per-attempt dir; it removes its own dir when setup fails.
-  const attempt: MuseAttempt = prepareMuseAttempt({
-    role: "developer",
-    worktreePath: input.cwd,
-    baseDir: getWorkerMcpConfigDir(),
-    // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
-    agentDeck: { url: mcpUrl, deckId, workspace: input.cwd, correlationId: input.deckCorrelationId ?? null },
-    credential: resolveMuseCredential(),
-    sessionId: input.sessionId,
-    prompt: input.prompt,
-    maxModelSteps: input.maxModelSteps ?? DEFAULT_MUSE_MAX_MODEL_STEPS,
-    model,
-  });
+  let attempt: MuseAttempt;
+  try {
+    attempt = prepareMuseAttempt({
+      role: "developer",
+      worktreePath: input.cwd,
+      baseDir: getWorkerMcpConfigDir(),
+      // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
+      // NOT-1338: the attempt's scoped grant token rides the settings headers
+      // (approved worker binding). Every deck-bound Muse attempt carries one —
+      // a grantless attempt was refused above, never written bare.
+      agentDeck: {
+        url: mcpUrl,
+        deckId,
+        workspace: input.cwd,
+        correlationId: input.deckCorrelationId ?? null,
+        grantToken: deckGrant.token,
+      },
+      credential: resolveMuseCredential(),
+      sessionId: input.sessionId,
+      prompt: input.prompt,
+      maxModelSteps: input.maxModelSteps ?? DEFAULT_MUSE_MAX_MODEL_STEPS,
+      model,
+    });
+  } catch (err) {
+    // NOT-1338: a locally issued grant that never reached a spawn is revoked
+    // here (durable pending on authority failure) instead of leaking a live
+    // bearer; caller-supplied grants stay the caller's to release.
+    if (issuedLocally) {
+      try {
+        await deckGrant.revoke();
+      } catch (revokeErr) {
+        console.error(
+          `[muse-spawn] locally issued grant revocation failed before spawn; pending durable retry: ${(revokeErr as Error).message}`,
+        );
+      }
+    }
+    throw err;
+  }
   const { logPath } = input;
 
   let spawned: {
@@ -347,6 +421,12 @@ export async function runMuseDeveloperSession(
       timeoutMs: input.timeoutMs,
       env: { ...attempt.env },
       exactEnv: true,
+      // NOT-1338: consumed terminally by spawnCli before the child exists.
+      // requireDeckGrant is always set: the resolved grant above is the only
+      // authority under which this child may exist.
+      deckGrant,
+      requireDeckGrant: true,
+      deckGrantExpected: { deckId, workspaceRoot: input.cwd, profile: grantProfile },
       // NOT-728: the session scratch root as TMPDIR/TMP/TEMP on top of the approved
       // attempt.env (verify() above already pinned the approved env; the child gains
       // only these three vars, so no ambient credential can leak through them).
@@ -368,6 +448,19 @@ export async function runMuseDeveloperSession(
           : undefined,
     });
     sessionLog = readSessionLog(attempt.env.XDG_DATA_HOME, input.sessionId);
+  } catch (err) {
+    // NOT-1338: verify/gate failures before consumption revoke a locally
+    // issued grant here; a consumed grant stays the caller's to release.
+    if (issuedLocally && deckGrant.grantState === "active") {
+      try {
+        await deckGrant.revoke();
+      } catch (revokeErr) {
+        console.error(
+          `[muse-spawn] locally issued grant revocation failed before spawn; pending durable retry: ${(revokeErr as Error).message}`,
+        );
+      }
+    }
+    throw err;
   } finally {
     attempt.cleanup();
   }

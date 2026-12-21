@@ -21,6 +21,81 @@ import { getWorkerMcpConfigDir } from "../paths.js";
 import { resolveAmbientCodexHome } from "../cli-env.js";
 import { codexMcpServersTable } from "./codex-scoped-config.js";
 import { ensureWorktreeExcluded } from "./worktree-exclude.js";
+import type { DeckJobGrantProfile } from "./agent-deck-grant.js";
+import {
+  createChannelWorkerDeckGrantIssuer,
+  getDefaultWorkerDeckGrantIssuer,
+  workerDeckBindingHeaders,
+  type RunnerDeckGrantPayload,
+  type ScopedDeckGrant,
+  type WorkerDeckGrantIssuer,
+  type WorkerDeckGrantScope,
+} from "../runners/scoped-grant.js";
+
+/**
+ * NOT-1338: resolve the attempt's scoped grant fail-closed — an explicitly
+ * supplied grant wins, then a typed Runner-issued payload adopted through
+ * the issuer, otherwise a fresh grant *requested from Deck* for this local
+ * attempt (`issueDeckJobGrant` production path). Dealer never fabricates
+ * bearer material: with no injected deck channel the shared production
+ * issuer delegates to Deck's Runner-grant REST contract; when the caller
+ * injects its deck channel (test doubles), issuance rides that same Deck
+ * boundary through the channel issuer. Terminal state is NOT-1337's durable
+ * grant-id store either way.
+ */
+export async function resolveAttemptDeckGrant(opts: {
+  deckId: string;
+  worktreePath: string;
+  runtime: string;
+  sessionId?: string | null;
+  profile?: DeckJobGrantProfile;
+  deckGrant?: ScopedDeckGrant;
+  deckGrantPayload?: RunnerDeckGrantPayload;
+  grantIssuer?: WorkerDeckGrantIssuer;
+  /** Injected Deck channel: issuance rides it as the authority (tests). */
+  grantChannel?: DeckToolCaller;
+}): Promise<ScopedDeckGrant> {
+  if (opts.deckGrant) return opts.deckGrant;
+  const issuer =
+    opts.grantIssuer ??
+    (opts.grantChannel
+      ? createChannelWorkerDeckGrantIssuer(opts.grantChannel)
+      : getDefaultWorkerDeckGrantIssuer());
+  const scope: WorkerDeckGrantScope = {
+    deckId: opts.deckId,
+    workspaceRoot: opts.worktreePath,
+    runtime: opts.runtime,
+    // Adoption needs the caller's session to validate against; local issuance
+    // without one gets a fresh run identity (never presented for adoption).
+    sessionId: opts.sessionId ?? randomUUID(),
+    profile: opts.profile ?? "readonly",
+  };
+  if (opts.deckGrantPayload !== undefined) {
+    if (!opts.sessionId) {
+      throw new Error("deck_job_grant_missing: adopting a Runner deck grant requires the attempt session identity");
+    }
+    return issuer.adopt(opts.deckGrantPayload, scope);
+  }
+  return issuer.issueLocal(scope);
+}
+
+/**
+ * NOT-1338: revoke a grant whose attempt is being abandoned and return the
+ * surfacing note for the failure reason. Authority failure resolves pending
+ * (durable NOT-1337 row, retried by recovery) — never a false success; a
+ * storage failure throws out of the issuer and is surfaced the same way, so
+ * losing ownership never loses the cleanup obligation silently.
+ */
+async function revokeGrantForFailure(grant: ScopedDeckGrant): Promise<string> {
+  try {
+    const result = await grant.revoke();
+    return result.status === "pending"
+      ? ` (grant authority revocation pending durable retry, grant ${result.grantId})`
+      : "";
+  } catch (err) {
+    return ` (grant authority revocation failed, pending durable retry: ${(err as Error).message})`;
+  }
+}
 
 const CODEX_HOME_ENV_VAR = "CODEX_HOME";
 
@@ -35,6 +110,9 @@ export type WorkerDeckConnectionOutcome =
       mcpConfigPath: string;
       /** Extra env the spawned CLI needs — codex needs `CODEX_HOME` pointed at the scoped directory. */
       mcpEnv?: Record<string, string>;
+      /** NOT-1338: the scoped grant carried by the materialized config headers;
+       * the spawn consumes it terminally and release revokes it. */
+      deckGrant: ScopedDeckGrant;
     }
   | { ok: false; kind: "infra_failure"; reason: string }
   /** NOT-136: nothing answered at all (refused / DNS / timeout). Not the agent's fault and
@@ -191,24 +269,23 @@ export const DECK_CORRELATION_HEADER = "x-agent-deck-correlation-id";
 function deckLaunchHeaders(
   deckId: string,
   worktreePath: string,
-  correlationId?: string | null
+  correlationId?: string | null,
+  grantToken?: string | null
 ): Record<string, string> {
-  const headers: Record<string, string> = {
-    "x-agent-deck-deck-id": deckId,
-    "x-agent-deck-workspace": worktreePath,
-  };
-  if (correlationId) headers[DECK_CORRELATION_HEADER] = correlationId;
-  return headers;
+  // NOT-1338: the approved worker binding — deck + workspace + scoped grant
+  // token. Bare deck headers no longer authorize a worker; no Authorization
+  // and no admin binding is ever emitted.
+  return workerDeckBindingHeaders({ deckId, workspace: worktreePath, correlationId, grantToken });
 }
 
-/** claude's `--mcp-config` file schema — deck headers only, no Authorization. */
-function urlHeaderMcpConfig(mcpUrl: string, deckId: string, worktreePath: string, correlationId?: string | null) {
+/** claude's `--mcp-config` file schema — worker binding headers only, no Authorization. */
+function urlHeaderMcpConfig(mcpUrl: string, deckId: string, worktreePath: string, correlationId?: string | null, grantToken?: string | null) {
   return {
     mcpServers: {
       "agent-deck": {
         type: "http",
         url: mcpUrl,
-        headers: deckLaunchHeaders(deckId, worktreePath, correlationId),
+        headers: deckLaunchHeaders(deckId, worktreePath, correlationId, grantToken),
       },
     },
   };
@@ -259,10 +336,12 @@ async function materializeWorkerMcpConfig(opts: {
    * policy-blind config silently grants whatever the deck exposes (NOT-134).
    */
   policy: PermissionPolicy;
+  /** NOT-1338: the attempt's scoped grant — its token rides every runtime config. */
+  deckGrantToken?: string | null;
 }): Promise<MaterializedMcpConfig> {
   const mcpBase = getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "");
   const mcpUrl = `${mcpBase}/mcp`;
-  const headers = deckLaunchHeaders(opts.deckId, opts.worktreePath, opts.correlationId);
+  const headers = deckLaunchHeaders(opts.deckId, opts.worktreePath, opts.correlationId, opts.deckGrantToken);
 
   // NOT-278: Muse Code settings come only from `prepareMuseAttempt`
   // (runners/muse-config.ts) — never emit a Claude/Codex/Cursor config for Muse. Refuse
@@ -327,7 +406,7 @@ async function materializeWorkerMcpConfig(opts: {
   const dir = getWorkerMcpConfigDir();
   const filePath = path.join(dir, `claude-mcp-${opts.deckId.slice(0, 8)}-${randomUUID()}.json`);
   try {
-    fs.writeFileSync(filePath, JSON.stringify(urlHeaderMcpConfig(mcpUrl, opts.deckId, opts.worktreePath, opts.correlationId)), { mode: 0o600 });
+    fs.writeFileSync(filePath, JSON.stringify(urlHeaderMcpConfig(mcpUrl, opts.deckId, opts.worktreePath, opts.correlationId, opts.deckGrantToken)), { mode: 0o600 });
   } catch (err) {
     fs.rmSync(filePath, { force: true });
     throw err;
@@ -407,6 +486,8 @@ async function verifyDeckConnection(opts: {
   playbookIds: string[];
   callTool?: DeckToolCaller;
   timeoutMs: number;
+  /** NOT-1338: when supplied, its token rides the preflight headers. */
+  deckGrantToken?: string | null;
 }): Promise<VerifyDeckResult> {
   const deadlineMs = Date.now() + opts.timeoutMs;
   const callBeforeDeadline = <T>(label: string, run: () => Promise<T>) =>
@@ -439,7 +520,7 @@ async function verifyDeckConnection(opts: {
   const mcpBase = getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "");
   const transport = createDeckMcpTransport(
     `${mcpBase}/mcp`,
-    deckLaunchHeaders(opts.deckId, opts.worktreePath),
+    deckLaunchHeaders(opts.deckId, opts.worktreePath, undefined, opts.deckGrantToken),
   );
   const client = new Client({ name: "agent-dealer-deck-preflight", version: "0.0.1" });
   try {
@@ -471,14 +552,18 @@ async function verifyDeckConnection(opts: {
 }
 
 export type WorkerDeckVerificationOutcome =
-  | { ok: true }
+  | { ok: true; deckGrant: ScopedDeckGrant }
   | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string };
 
-function toVerificationOutcome(verified: VerifyDeckResult): WorkerDeckVerificationOutcome {
-  if (verified.ok) return { ok: true };
+function toVerificationOutcome(
+  verified: VerifyDeckResult,
+  deckGrant: ScopedDeckGrant,
+  revokeNote = ""
+): WorkerDeckVerificationOutcome {
+  if (verified.ok) return { ok: true, deckGrant };
   return verified.kind === "deck_unavailable"
-    ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${verified.reason}` }
-    : { ok: false, kind: "infra_failure", reason: `preflight failed: ${verified.reason}` };
+    ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${verified.reason}${revokeNote}` }
+    : { ok: false, kind: "infra_failure", reason: `preflight failed: ${verified.reason}${revokeNote}` };
 }
 
 /**
@@ -495,7 +580,54 @@ export async function verifyWorkerDeckConnection(opts: {
   playbookIds?: string[];
   callTool?: DeckToolCaller;
   timeoutMs?: number;
+  /** NOT-1338: runtime scope for a requested/adopted grant (defaults to `muse_code`, this preflight's lane). */
+  runtime?: string;
+  /** NOT-1338: approved worker profile for the requested/adopted grant. */
+  profile?: DeckJobGrantProfile;
+  sessionId?: string | null;
+  /**
+   * NOT-1338: a Runner-issued (adopted) grant for this attempt. When supplied
+   * it is validated fail-closed before any deck call and its token rides the
+   * preflight headers; on success it is returned so the spawn lane can consume it.
+   */
+  deckGrant?: ScopedDeckGrant;
+  /** NOT-1338: typed Runner-issued grant payload, adopted through the issuer (remote path). */
+  deckGrantPayload?: RunnerDeckGrantPayload;
+  /** NOT-1338: issuer to request local grants from / adopt remote ones into (default: shared production issuer). */
+  grantIssuer?: WorkerDeckGrantIssuer;
 }): Promise<WorkerDeckVerificationOutcome> {
+  // NOT-1338: every runtime — Muse included — preflights under a scoped grant.
+  // An absent grant is *requested from Deck* for this local attempt (or adopted
+  // from the Runner payload); bare deck headers never authorize a worker spawn,
+  // and a revoked/consumed/mismatched grant fails closed here. No answer from
+  // the authority at all is `deck_unavailable`, exactly like a silent deck
+  // (NOT-136). On any preflight failure the grant is revoked (or its durable
+  // pending cleanup surfaced) before ownership is lost.
+  let deckGrant: ScopedDeckGrant;
+  try {
+    deckGrant = await resolveAttemptDeckGrant({
+      deckId: opts.deckId,
+      worktreePath: opts.worktreePath,
+      runtime: opts.runtime ?? "muse_code",
+      sessionId: opts.sessionId,
+      profile: opts.profile,
+      deckGrant: opts.deckGrant,
+      deckGrantPayload: opts.deckGrantPayload,
+      grantIssuer: opts.grantIssuer,
+      grantChannel: opts.callTool,
+    });
+    deckGrant.assertUsable({
+      deckId: opts.deckId,
+      workspaceRoot: opts.worktreePath,
+      runtime: opts.runtime ?? "muse_code",
+      sessionId: opts.sessionId ?? undefined,
+      profile: opts.profile,
+    });
+  } catch (err) {
+    return isDeckUnreachableError(err)
+      ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${(err as Error).message}` }
+      : { ok: false, kind: "infra_failure", reason: `preflight failed: ${(err as Error).message}` };
+  }
   const timeoutMs = opts.timeoutMs ?? Number(process.env.DECK_BIND_TIMEOUT_MS ?? 30_000);
   const verified = await verifyDeckConnection({
     deckId: opts.deckId,
@@ -503,14 +635,21 @@ export async function verifyWorkerDeckConnection(opts: {
     playbookIds: opts.playbookIds ?? [],
     callTool: opts.callTool,
     timeoutMs,
+    deckGrantToken: deckGrant.token,
   });
-  return toVerificationOutcome(verified);
+  if (!verified.ok) {
+    const revokeNote = await revokeGrantForFailure(deckGrant);
+    return toVerificationOutcome(verified, deckGrant, revokeNote);
+  }
+  return toVerificationOutcome(verified, deckGrant);
 }
 
 /**
  * Materialize a per-attempt MCP config for the profile's deck and verify with
- * `get_bound_deck` and every configured playbook before spawn. No mint, no ledger, no
- * Authorization. A deck-bound worker is fail-closed: missing playbook authority is an
+ * `get_bound_deck` and every configured playbook before spawn. NOT-1338: the
+ * config carries the attempt's scoped grant (requested from Deck locally,
+ * adopted from the Runner remotely) — never Authorization, never an admin
+ * binding. A deck-bound worker is fail-closed: missing playbook authority is an
  * infrastructure failure, never permission to improvise without the configured recipe.
  *
  * NOT-136: "the deck said no" and "the deck is not running" are different outcomes. Only the
@@ -531,8 +670,49 @@ export async function prepareWorkerDeckConnection(opts: {
   policy: PermissionPolicy;
   verifyCallTool?: DeckToolCaller;
   timeoutMs?: number;
+  /**
+   * NOT-1338: the attempt's scoped grant. Supplied grants (e.g. Runner-issued
+   * ones adopted via the issuer) are validated fail-closed; `deckGrantPayload`
+   * adopts a Runner-issued wire payload through the issuer; otherwise a grant
+   * is *requested from Deck* for this local attempt. `sessionId` scopes it.
+   */
+  profile?: DeckJobGrantProfile;
+  sessionId?: string | null;
+  deckGrant?: ScopedDeckGrant;
+  deckGrantPayload?: RunnerDeckGrantPayload;
+  grantIssuer?: WorkerDeckGrantIssuer;
 }): Promise<WorkerDeckConnectionOutcome> {
   const timeoutMs = opts.timeoutMs ?? Number(process.env.DECK_BIND_TIMEOUT_MS ?? 30_000);
+
+  let deckGrant: ScopedDeckGrant;
+  try {
+    deckGrant = await resolveAttemptDeckGrant({
+      deckId: opts.deckId,
+      worktreePath: opts.worktreePath,
+      runtime: opts.runtime,
+      sessionId: opts.sessionId,
+      profile: opts.profile,
+      deckGrant: opts.deckGrant,
+      deckGrantPayload: opts.deckGrantPayload,
+      grantIssuer: opts.grantIssuer,
+      grantChannel: opts.verifyCallTool,
+    });
+  } catch (err) {
+    return isDeckUnreachableError(err)
+      ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${(err as Error).message}` }
+      : { ok: false, kind: "infra_failure", reason: `preflight failed: ${(err as Error).message}` };
+  }
+  try {
+    deckGrant.assertUsable({
+      deckId: opts.deckId,
+      workspaceRoot: opts.worktreePath,
+      runtime: opts.runtime,
+      sessionId: opts.sessionId ?? undefined,
+      profile: opts.profile,
+    });
+  } catch (err) {
+    return { ok: false, kind: "infra_failure", reason: `preflight failed: ${(err as Error).message}` };
+  }
 
   let materialized: MaterializedMcpConfig;
   try {
@@ -542,9 +722,11 @@ export async function prepareWorkerDeckConnection(opts: {
       worktreePath: opts.worktreePath,
       policy: opts.policy,
       correlationId: opts.correlationId,
+      deckGrantToken: deckGrant.token,
     });
   } catch (err) {
-    return { ok: false, kind: "infra_failure", reason: `MCP materialization failed: ${(err as Error).message}` };
+    const revokeNote = await revokeGrantForFailure(deckGrant);
+    return { ok: false, kind: "infra_failure", reason: `MCP materialization failed: ${(err as Error).message}${revokeNote}` };
   }
 
   const verified = await verifyDeckConnection({
@@ -553,8 +735,10 @@ export async function prepareWorkerDeckConnection(opts: {
     playbookIds: opts.playbookIds ?? [],
     callTool: opts.verifyCallTool,
     timeoutMs,
+    deckGrantToken: deckGrant.token,
   });
   if (!verified.ok) {
+    const revokeNote = await revokeGrantForFailure(deckGrant);
     try {
       fs.rmSync(materialized.mcpConfigPath, { recursive: true, force: true });
     } catch {
@@ -564,15 +748,39 @@ export async function prepareWorkerDeckConnection(opts: {
     // materializing-path type (the shared helper's `ok: true` variant has no
     // mcpConfigPath and is unreachable in this branch).
     return verified.kind === "deck_unavailable"
-      ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${verified.reason}` }
-      : { ok: false, kind: "infra_failure", reason: `preflight failed: ${verified.reason}` };
+      ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${verified.reason}${revokeNote}` }
+      : { ok: false, kind: "infra_failure", reason: `preflight failed: ${verified.reason}${revokeNote}` };
   }
 
-  return { ok: true, mcpConfigPath: materialized.mcpConfigPath, mcpEnv: materialized.mcpEnv };
+  return { ok: true, mcpConfigPath: materialized.mcpConfigPath, mcpEnv: materialized.mcpEnv, deckGrant };
 }
 
-/** Best-effort cleanup of the on-disk MCP config after a spawn ends. */
-export async function releaseWorkerDeckConnection(opts: { mcpConfigPath: string }): Promise<void> {
+/**
+ * Best-effort cleanup of the on-disk MCP config after a spawn ends. When the
+ * attempt's grant is passed it is revoked here — terminally, durably pending
+ * on authority failure — so the released config's token can never authorize a
+ * later spawn (NOT-1338). Never throws: callers release from `finally` blocks
+ * where a throw would mask the session outcome; pending revocations surface
+ * on stderr and retry through NOT-1337 recovery.
+ */
+export async function releaseWorkerDeckConnection(opts: {
+  mcpConfigPath: string;
+  deckGrant?: ScopedDeckGrant;
+}): Promise<void> {
+  if (opts.deckGrant) {
+    try {
+      const result = await opts.deckGrant.revoke();
+      if (result.status === "pending") {
+        console.error(
+          `[agent-deck-bind] grant authority revocation pending durable retry on release (grant ${result.grantId})`,
+        );
+      }
+    } catch (err) {
+      console.error(
+        `[agent-deck-bind] grant authority revocation failed on release; pending durable retry: ${(err as Error).message}`,
+      );
+    }
+  }
   try {
     fs.rmSync(opts.mcpConfigPath, { recursive: true, force: true });
   } catch {
