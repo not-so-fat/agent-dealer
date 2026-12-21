@@ -415,11 +415,22 @@ interface VJob {
   jobId: string;
   issueId: string;
   sessionId: string;
+  // Shared NOT-1302 RunnerJobV1 fields a verification submission must carry
+  // (declared optionally so this fixture still compiles pre-fix, where the
+  // bespoke verification-only job shape lacks them — the assertions on them
+  // below are what fail there).
+  attemptId?: string;
   role: string;
   repo: string;
+  baseSha?: string | null;
+  ref?: string;
   expectedSha: string;
   commands: string[];
   weight: number;
+  runtime?: string | null;
+  permissionPolicy?: { worktreeWrite: boolean; publishReview: boolean; outboundMutation: boolean; resolveHumanAction: boolean };
+  deckGrantProfile?: string;
+  prompt?: string;
   timeoutMs: number;
 }
 interface VCommandOutcome {
@@ -545,6 +556,9 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     localBuildCalls.push([...commands]);
     return { commands: commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [] as string[] };
   };
+  // Virtual time: the injected poll scheduler resolves immediately and records
+  // every requested delay — the fixture never waits on a real timer.
+  const virtualSleeps: number[] = [];
   const runOpts = (client: VRunnerClient) => ({
     client: client as unknown as never,
     localBuild: localBuild as unknown as never,
@@ -555,7 +569,10 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     expectedSha: SHA,
     commands: COMMANDS,
     cwd: "/tmp/dealer-not1303",
-    pollIntervalMs: 1,
+    pollIntervalMs: 250,
+    pollSleep: async (ms: number) => {
+      virtualSleeps.push(ms);
+    },
     timeoutMs: 60_000,
     now: () => NOW,
   });
@@ -582,6 +599,21 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(job.expectedSha, SHA, "verification job is pinned to the expected SHA");
   assert.deepEqual(job.commands, COMMANDS);
   assert.equal(job.weight, COMMANDS.length, "verification job carries its scheduling weight");
+  // The submission is the shared NOT-1302 RunnerJobV1 contract (role extended
+  // to verification), not a bespoke shape the production Runner cannot run:
+  // attempt fence + temp ref + pinned base + no-runtime/no-write policy.
+  assert.equal(job.attemptId, "session-1303", "verification job carries the shared contract's attempt fence");
+  assert.match(job.ref ?? "", /^refs\/heads\/runner\/issue-1303\//, "verification job carries the shared temp-ref fence");
+  assert.equal(job.baseSha, SHA, "verification job's base is the pinned SHA");
+  assert.equal(job.runtime, null, "verification runs commands directly — no agent runtime");
+  assert.deepEqual(
+    job.permissionPolicy,
+    { worktreeWrite: false, publishReview: false, outboundMutation: false, resolveHumanAction: false },
+    "verification job cannot write the worktree or publish"
+  );
+  assert.equal(job.deckGrantProfile, "readonly");
+  assert.match(job.prompt ?? "", /verification/, "verification job prompt names its job");
+  assert.ok(virtualSleeps.length > 0 && virtualSleeps.every((ms) => ms === 250), "polling waits go through the injected virtual scheduler, never real timers");
   assert.deepEqual(okRunner.gets.map((g) => g.cursor), [0, 1, 2], "stream resumes from the event cursor without refetching delivered events");
   assert.equal(okOutcome.ok, true);
   const receipt = okOutcome.receipt!;
@@ -658,6 +690,49 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(missingOutcome.diagnostics?.error, "runner exploded");
   assert.equal(missingOutcome.diagnostics?.jobId, missingRunner.submits[0]!.jobId);
   assert.equal(advanceVerificationOnce({ previousKey: null, receipt: null, expectedSha: SHA, now: NOW }).code, "missing");
+
+  // Partial result: a Runner that omits a requested command can never pass —
+  // the result must correspond exactly to the submitted commands.
+  const partialRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: [{ command: job.commands[0]!, outcome: "passed" as const }],
+      artifacts: [],
+      exitCode: 0,
+    },
+    error: null,
+  }));
+  const partialOutcome = (await runVerificationCommands(runOpts(partialRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+    receipt?: { commands: VCommandOutcome[] } | null;
+  };
+  assert.equal(partialOutcome.ok, false, "a partial Runner result never passes verification");
+  assert.equal(partialOutcome.code, "incomplete_result");
+  assert.equal(partialOutcome.diagnostics?.jobId, partialRunner.submits[0]!.jobId);
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: partialOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
+
+  // Exit-code lie: every command claims passed but the job exit code is 1.
+  const exitLieRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: job.commands.map((command) => ({ command, outcome: "passed" as const })),
+      artifacts: [],
+      exitCode: 1,
+    },
+    error: null,
+  }));
+  const exitLieOutcome = (await runVerificationCommands(runOpts(exitLieRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    receipt?: { commands: VCommandOutcome[] } | null;
+  };
+  assert.equal(exitLieOutcome.ok, false, "a nonzero Runner exit code never passes verification");
+  assert.equal(exitLieOutcome.code, "failed_command");
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: exitLieOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
 
   // Stale: a once-green receipt older than the freshness bound never advances.
   const stale = evaluateVerificationReceipt(receipt, SHA, { now: "2026-12-20T02:00:00.000Z", maxAgeMs: 3_600_000 });
