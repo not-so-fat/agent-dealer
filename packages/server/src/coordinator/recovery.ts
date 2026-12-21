@@ -37,7 +37,7 @@ import {
 } from "../repository/issues.js";
 import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/queue-entries.js";
-import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
+import { appendWorkflowEvent, getActiveWorkflowInstance, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
 import { availabilityBlocksRouting, type ResolvedAvailability } from "../capacity/live-probe.js";
@@ -302,7 +302,7 @@ function reclaimPayloadJson(
   // from cursor, import the verified ref) instead of resubmitted.
   // `priorLogPath` carries the predecessor session's durably appended
   // transcript so the successor composes it without refetching from seq 0.
-  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null } | null
+  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null; sawQueued?: boolean } | null
 ): string {
   let payload: Record<string, unknown> = {};
   try {
@@ -509,7 +509,7 @@ export async function recoverCoordinator(opts?: {
     // below, fenced by the same CAS; a succeeded job is carried into the
     // requeue payload so the next attempt adopts it instead of resubmitting.
     const runnerState = session ? readRunnerState(session.id) : null;
-    let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null } | null = null;
+    let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null; sawQueued: boolean } | null = null;
     if (runnerState?.jobId) {
       const view = await queryRunnerJob(getRunnerJobClient(), runnerState.jobId, runnerState.cursor);
       if (view?.status === "queued" || view?.status === "running") {
@@ -529,6 +529,15 @@ export async function recoverCoordinator(opts?: {
           jobId: runnerState.jobId,
           cursor: runnerState.cursor,
           priorLogPath: session?.logPath ?? null,
+          // NOT-1308 repair: carry the predecessor's durable queue evidence
+          // to the successor. The successor session has no queued stamp of
+          // its own, so without this its first (terminal) poll would skip
+          // the replayable runner.started transition after runner.queued.
+          sawQueued:
+            session?.queuedAtRunner != null ||
+            runnerState.state === "queued" ||
+            view.queuedAtRunner != null ||
+            (session ? hasRunnerQueuedEvent(session.id) : false),
         };
       }
     }

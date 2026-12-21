@@ -243,6 +243,20 @@ export function eventCursor(eventId: string): number | null {
  * stable anchor `guidance.ts`'s `guidanceForNextSession` windows guidance around, instead
  * of the session's own `created_at`/`started_at` timestamps.
  */
+/**
+ * NOT-1308 repair: whether a session ever emitted the durable
+ * `runner.queued` transition. A cross-session successor adopting the
+ * predecessor's Runner job consults this (plus the predecessor's
+ * `queued_at_runner` stamp) because the successor's own rows carry no
+ * queue evidence — its first poll may already be terminal.
+ */
+export function hasRunnerQueuedEvent(workerSessionId: string): boolean {
+  const row = getDb()
+    .prepare("SELECT 1 AS one FROM workflow_events WHERE worker_session_id = ? AND type = 'runner.queued' LIMIT 1")
+    .get(workerSessionId) as { one: number } | undefined;
+  return row !== undefined;
+}
+
 export function workerStartedEventCursor(workerSessionId: string): number | null {
   const row = getDb()
     .prepare(

@@ -48,7 +48,7 @@ import {
   recordRunnerQueuedAt,
 } from "../repository/worker-sessions.js";
 import { getIssue } from "../repository/issues.js";
-import { appendWorkflowEvent } from "../repository/workflow-events.js";
+import { appendWorkflowEvent, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
 import {
   realDeveloperSpawn,
   realReviewerSpawn,
@@ -245,6 +245,26 @@ export async function queryRunnerJob(
   }
 }
 
+/**
+ * NOT-1308 repair: durable queue evidence for a job submitted by a
+ * PREDECESSOR session. The job id's attempt segment is the submitting
+ * session id (`dealer:<attemptId>`, minted by `buildJob`), so a successor
+ * adopting the job can consult the predecessor's own rows — its
+ * `queued_at_runner` stamp, its persisted queued runner state, or its
+ * durable `runner.queued` transition — none of which the successor's own
+ * session rows carry. Without this, a job that queued under the
+ * predecessor and succeeded while Dealer was down is first seen by the
+ * successor at a terminal state and never emits `runner.started`.
+ */
+function predecessorJobSawQueued(jobId: string | null, sessionId: string): boolean {
+  if (!jobId?.startsWith("dealer:")) return false;
+  const predecessorId = jobId.slice("dealer:".length);
+  if (!predecessorId || predecessorId === sessionId) return false;
+  if (getWorkerSession(predecessorId)?.queuedAtRunner != null) return true;
+  if (readRunnerState(predecessorId)?.state === "queued") return true;
+  return hasRunnerQueuedEvent(predecessorId);
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface RemoteSpawnOpts {
@@ -374,12 +394,17 @@ export function createRemoteSpawn(
     // idempotency key makes repeated polls/restarts converge on one row, so
     // feed subscribers can replay (and reconnect after) the queue wait.
     // Whether this job was ever observed queued (this invocation, a
-    // persisted queued state, or the session's queued_at_runner stamp).
+    // persisted queued state, the session's queued_at_runner stamp, the
+    // recovery-carried flag, or — for a cross-session adoption — the
+    // PREDECESSOR session's durable queue evidence keyed by the job id).
     // Only a job that queued needs a later replayable `running`
     // transition: one that ran immediately already has `worker.started`
     // (emitted by worker-loop before the spawn) as its running row.
     let sawQueued =
-      persisted?.state === "queued" || getWorkerSession(input.sessionId)?.queuedAtRunner != null;
+      persisted?.state === "queued" ||
+      getWorkerSession(input.sessionId)?.queuedAtRunner != null ||
+      input.runnerSawQueued === true ||
+      predecessorJobSawQueued(resumeJobId, input.sessionId);
     const recordQueued = (atIso: string): void => {
       sawQueued = true;
       recordRunnerQueuedAt(input.sessionId, atIso);
@@ -480,6 +505,9 @@ export function createRemoteSpawn(
       }
       appendEvents(submitted.events);
       persistRunnerState(input.sessionId, { jobId, cursor, state: submitted.status });
+      // A submit/adopt response that already carries a queue stamp is
+      // durable evidence the job queued, even if this poll lands terminal.
+      if (submitted.queuedAtRunner != null) sawQueued = true;
       if (submitted.status === "queued") {
         recordQueued(submitted.queuedAtRunner ?? new Date().toISOString());
       } else if (sawQueued) {
@@ -521,6 +549,11 @@ export function createRemoteSpawn(
         await sleep(pollIntervalMs);
         continue;
       }
+      // A running/terminal view that still carries the Runner's queue
+      // stamp proves the job queued at some point — including a job this
+      // session first observes after leaving the queue (cross-session
+      // adoption whose predecessor evidence is unavailable).
+      if (view.queuedAtRunner != null) sawQueued = true;
       persistRunnerState(input.sessionId, { jobId, cursor, state: view.status });
       if (view.status === "running") {
         if (sawQueued) recordRunning();

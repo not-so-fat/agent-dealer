@@ -411,6 +411,97 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
     assert.deepStrictEqual(afterResync.events.map((e) => e.phase), ["return"]);
   });
 
+  // Cross-session adoption: the predecessor queued at the Runner and Dealer
+  // went down before ever observing `running`; the Runner meanwhile ran the
+  // job to success. The successor session adopts the succeeded job — its
+  // first poll is terminal and it carries no queue stamp of its own — so the
+  // replayable running transition must come from the predecessor's durable
+  // queue evidence (queued_at_runner stamp + runner.queued row), or a
+  // subscriber reconnecting after the queued cursor never sees it run.
+  await checkAsync("criterion1 cross-session adoption of a predecessor-queued job emits runner.started before terminal", async () => {
+    const CS_QUEUED_AT = "2026-12-20T02:00:00.000Z";
+    const csIssueId = seedIssue("Feed cross-session issue");
+    const predSession = createWorkerSession({ issueId: csIssueId, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code" });
+    startSession(predSession.id);
+    appendWorkflowEvent({
+      issueId: csIssueId, workerSessionId: predSession.id, type: "worker.started", actorType: "developer", stage: "developing", round: 1,
+    });
+    let csStatus = "queued";
+    const csView = (jobId: string) => ({
+      jobId,
+      status: csStatus,
+      cursor: 0,
+      events: [] as { seq: number; chunk: string }[],
+      queuedAtRunner: csStatus === "queued" ? CS_QUEUED_AT : null,
+      result:
+        csStatus === "succeeded"
+          ? { ref: "refs/heads/runner/feed-cs", headSha: "c".repeat(40), baseSha: "d".repeat(40), exitCode: 0 }
+          : null,
+      error: null,
+    });
+    const csRunner = {
+      submit: async (job: { jobId: string }) => csView(job.jobId),
+      get: async (jobId: string) => csView(jobId),
+      cancel: async () => undefined,
+    };
+    const csSpawn = createRemoteSpawn(csRunner as never, { pollIntervalMs: 2 });
+    const csBase = {
+      runtime: "claude_code",
+      policy: roleCeiling("developer"),
+      model: "m-test",
+      role: "developer",
+      issueId: csIssueId,
+      repo: "acme/app",
+      baseSha: "d".repeat(40),
+      realBranch: "issue-feed-cs",
+      prompt: "do the work",
+      cwd: process.env.AGENT_DEALER_HOME!,
+      timeoutMs: 60_000,
+      deckGrantProfile: "edit",
+    };
+    const predAbort = new AbortController();
+    const predPromise = csSpawn({
+      ...csBase,
+      sessionId: predSession.id,
+      logPath: path.join(process.env.AGENT_DEALER_HOME!, `${predSession.id}-runner.ndjson`),
+      signal: predAbort.signal,
+    } as never);
+    predPromise.catch(() => undefined);
+    assert.ok(
+      await waitFor(() => getWorkerSession(predSession.id)!.queuedAtRunner === CS_QUEUED_AT),
+      "predecessor queued at the Runner"
+    );
+    const predQueued = listWorkflowEventsForIssue(csIssueId).find((e) => (e.type as string) === "runner.queued");
+    assert.ok(predQueued, "predecessor emitted the durable runner.queued transition");
+    const csQueuedCursor = eventCursor(predQueued!.id)!;
+
+    // Dealer goes down before observing `running`; the Runner finishes meanwhile.
+    predAbort.abort();
+    await predPromise;
+    csStatus = "succeeded";
+
+    const succSession = createWorkerSession({ issueId: csIssueId, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code" });
+    startSession(succSession.id);
+    appendWorkflowEvent({
+      issueId: csIssueId, workerSessionId: succSession.id, type: "worker.started", actorType: "developer", stage: "developing", round: 1,
+    });
+    assert.equal(getWorkerSession(succSession.id)!.queuedAtRunner, null, "successor carries no queue stamp of its own");
+    const succSpawned = await csSpawn({
+      ...csBase,
+      sessionId: succSession.id,
+      logPath: path.join(process.env.AGENT_DEALER_HOME!, `${succSession.id}-runner.ndjson`),
+      runnerJobId: `dealer:${predSession.id}`,
+      runnerCursor: 0,
+    } as never);
+    assert.equal(succSpawned.exitCode, 0);
+    const startedRows = listWorkflowEventsForIssue(csIssueId).filter((e) => (e.type as string) === "runner.started");
+    assert.equal(startedRows.length, 1, "successor emitted exactly one runner.started for the predecessor-queued job");
+    assert.ok(eventCursor(startedRows[0]!.id)! > csQueuedCursor, "runner.started lands after the predecessor queued cursor");
+    const reconnected = feedForTest(csIssueId, { afterCursor: csQueuedCursor, authorized: true });
+    assert.deepStrictEqual(reconnected.events.map((e) => e.type), ["worker.started", "runner.started"]);
+    assert.ok(reconnected.events.every((e) => e.phase === "running" && e.cursor > csQueuedCursor));
+  });
+
   assert.deepEqual(problems, []);
 });
 

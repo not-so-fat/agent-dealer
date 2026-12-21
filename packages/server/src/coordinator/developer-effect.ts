@@ -1273,7 +1273,7 @@ export async function runDeveloperEffect(
     /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
     deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
-    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null } | null;
+    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
@@ -1922,6 +1922,7 @@ export async function runDeveloperEffect(
         runnerJobId: payload.runnerResume?.jobId ?? null,
         runnerCursor: payload.runnerResume?.cursor ?? null,
         runnerPriorLogPath: payload.runnerResume?.priorLogPath ?? null,
+        runnerSawQueued: payload.runnerResume?.sawQueued ?? null,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
