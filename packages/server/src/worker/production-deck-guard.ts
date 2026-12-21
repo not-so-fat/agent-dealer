@@ -45,6 +45,12 @@ export function workerSandboxEnvVars(existingPath: string | undefined = process.
     [DEALER_WORKER_GUARD_BIN_ENV]: guardDir,
     PATH: workerGuardPathPrepend(existingPath),
     BASH_ENV: bashEnv,
+    // Bash skips BASH_ENV when it looks started by a remote shell daemon:
+    // stdin is a socket (Node's stdio pipes are socketpairs) and the
+    // incremented SHLVL is below 2. The worker env allowlist drops SHLVL, so
+    // without this `bash -c "kill …"` in a worker would run the kill builtin
+    // and skip the guard (NOT-1168). SHLVL=1 makes every child bash level 2+.
+    SHLVL: "1",
   };
 }
 

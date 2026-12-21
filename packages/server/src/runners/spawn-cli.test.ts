@@ -422,6 +422,7 @@ test("spawnCli child env across runtime profiles: sentinels absent, approved inp
       DEALER_WORKER_SANDBOX_ENV,
       DEALER_WORKER_GUARD_BIN_ENV,
       "BASH_ENV",
+      "SHLVL",
     ].sort(),
     "exactEnv: child gains only the approved env plus Dealer scratch/sandbox vars"
   );

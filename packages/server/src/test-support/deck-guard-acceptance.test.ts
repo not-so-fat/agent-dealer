@@ -45,6 +45,7 @@ import {
   workerGuardBinDir,
   workerSandboxEnvVars,
 } from "../worker/production-deck-guard.js";
+import { allowlistedChildEnv } from "../runners/spawn-cli.js";
 
 const {
   attachToActiveProductionSentinel,
@@ -132,8 +133,12 @@ test("NOT-1168: EADDRINUSE with foreign listener blocks port-isolation proof ins
 });
 
 test("NOT-1168: worker sandbox refuses agent-deck stop and killing Deck listeners", async (t) => {
+  // Build the env the way spawnCli does (allowlisted ambient + sandbox vars),
+  // not a raw copy of this process's env: a host that exports POSIXLY_CORRECT
+  // or a posix SHELLOPTS puts bash in POSIX mode, which ignores BASH_ENV, so
+  // the `bash -c kill` proof below would test the host shell, not the guard.
   const workerEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...allowlistedChildEnv(process.env),
     AGENT_DEALER_TEST_ISOLATION: "1",
     ...workerSandboxEnvVars(process.env.PATH),
   };
