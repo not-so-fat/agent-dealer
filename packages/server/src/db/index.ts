@@ -805,7 +805,7 @@ function seedEmberDevAgent(db: Database.Database): void {
       claudeDev?.deck_name ?? null,
       MUSE_CODE_EMBER_MODEL,
       claudeDev?.default_budget_json ?? null,
-      "Claude Code on Meta muse-ember-1.1 (api.meta.ai, Meta key from the Muse login) — full host shell and loopback for UI tickets; not the default developer",
+      "Claude Code on Meta muse-ember-1.1 (api.meta.ai, Meta key from the Muse login) — full host shell and loopback; the default developer (Muse Dev is the fallback)",
       claudeDev?.permission_policy_json ?? null,
       now,
       now

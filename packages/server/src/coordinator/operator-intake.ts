@@ -4,10 +4,12 @@
 // linked, actionable Dealer issue. A Linear-sourced parent is product work, so its
 // child goes through Linear first (a sub-issue of the parent ticket) and is then
 // imported as a Linear-backed Dealer issue; any other parent gets a Dealer-native
-// child. Lineage (repo, base branch, agents, parent link) always comes from the parent.
+// child. Lineage (repo, base branch, agents, parent link) always comes from the parent,
+// except that a Muse Code developer moves to a healthy Ember Dev (Ember first, Muse fallback).
 // Children are created as drafts outside the admission queue — a follow-up never
 // blocks or holds the parent.
-import type { Issue, OperatorFollowUpProposal } from "@agent-dealer/shared";
+import { BUILTIN_AGENT_EMBER_DEV_ID, type Issue, type OperatorFollowUpProposal } from "@agent-dealer/shared";
+import { getAgent } from "../repository/agents.js";
 import { createIssue, getIssue } from "../repository/issues.js";
 import { linearGraphqlRequest } from "../adapters/linear-graphql.js";
 
@@ -53,10 +55,43 @@ function childAcceptanceCriteria(req: OperatorIntakeRequest): string {
   return ac || `- [ ] ${req.proposal.title}`;
 }
 
+/** True when the Ember Dev profile exists and GET /api/agents would report it healthy. */
+export type EmberDevHealthy = () => Promise<boolean>;
+
+async function realEmberDevHealthy(): Promise<boolean> {
+  const ember = getAgent(BUILTIN_AGENT_EMBER_DEV_ID);
+  if (!ember) return false;
+  // Dynamic import: the health adapter is heavy and only needed on this path.
+  const { listAgentsWithHealth } = await import("../adapters/agent-health.js");
+  const [withHealth] = await listAgentsWithHealth([ember]);
+  return withHealth?.healthy === true;
+}
+
+/**
+ * Ember Dev is the default developer and Muse Dev only its fallback, so a child
+ * whose parent ran on a Muse Code developer moves to a healthy Ember Dev. Any
+ * other parent developer (an explicit Claude/Codex/Cursor/Ember choice) is
+ * inherited unchanged, as is Muse when Ember is absent or unhealthy.
+ */
+export async function resolveChildDeveloperAgentId(
+  parent: Issue,
+  emberDevHealthy: EmberDevHealthy = realEmberDevHealthy
+): Promise<string | null> {
+  const inherited = parent.developerAgentId;
+  if (!inherited || inherited === BUILTIN_AGENT_EMBER_DEV_ID) return inherited;
+  if (getAgent(inherited)?.runtime !== "muse_code") return inherited;
+  try {
+    return (await emberDevHealthy()) ? BUILTIN_AGENT_EMBER_DEV_ID : inherited;
+  } catch {
+    return inherited; // a failed health read keeps the parent's developer
+  }
+}
+
 /** Dealer-native child (draft — never enqueued). Idempotent: its id is the request's key. */
 function createDealerChild(
   req: OperatorIntakeRequest,
-  linear?: { id: string; identifier: string; url: string; title?: string }
+  linear?: { id: string; identifier: string; url: string; title?: string },
+  developerAgentId?: string | null
 ): Issue {
   const existing = getIssue(req.idempotencyKey);
   if (existing) return existing;
@@ -70,7 +105,7 @@ function createDealerChild(
     acceptanceCriteria: childAcceptanceCriteria(req),
     repo: p.repo,
     baseBranch: p.baseBranch,
-    developerAgentId: p.developerAgentId,
+    developerAgentId: developerAgentId ?? p.developerAgentId,
     reviewerAgentId: p.reviewerAgentId,
     maxReviewRounds: p.maxReviewRounds,
     maxInfraAttempts: p.maxInfraAttempts,
@@ -166,12 +201,13 @@ export const realOperatorIntake: OperatorIntake = {
   async file(req) {
     const existing = getIssue(req.idempotencyKey);
     if (existing) return { issueId: existing.id };
+    const developerAgentId = await resolveChildDeveloperAgentId(req.parent);
     if (req.parent.source === "linear" && req.parent.externalId) {
       const linear = await createLinearChild(req);
       const title = req.kind === "follow_up" ? await assignFollowUpTitle(req, linear) : req.proposal.title;
-      return { issueId: createDealerChild(req, { ...linear, title }).id };
+      return { issueId: createDealerChild(req, { ...linear, title }, developerAgentId).id };
     }
-    return { issueId: createDealerChild(req).id };
+    return { issueId: createDealerChild(req, undefined, developerAgentId).id };
   },
 };
 
