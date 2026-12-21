@@ -58,17 +58,6 @@ export const WorkflowEventType = z.enum([
   "queue.wait_reason_changed",
   "queue.admitted",
   "queue.removed",
-  /** NOT-1308: a leased Runner attempt was first observed queued at the Runner
-   * (waiting for capacity). Payload carries `reason` + `queuedAtRunner` only —
-   * the durable, replayable counterpart of `worker_sessions.queued_at_runner`
-   * (NOT-1302), emitted set-once per session from the Runner spawn path. */
-  "runner.queued",
-  /** NOT-1308: a previously queued leased Runner job left the queue and started
-   * running at the Runner. Emitted set-once per job from the Runner spawn poll
-   * loop (remote spawns never fire the local `onSpawn`/`agent.started` path),
-   * so feed subscribers reconnecting after `runner.queued` observe the
-   * `running` transition. Payload carries `reason: "runner_running"` only. */
-  "runner.started",
   /** NOT-169: durable agent-process and host-sleep boundaries (see EXECUTION_ANALYSIS.md
    * §2/§6). `agent.started` is emitted only after the CLI child exists (onSpawn);
    * `agent.completed` exactly once per spawned process, before receipt/usage/validation;
@@ -173,68 +162,3 @@ export const WorkflowEvent = z.object({
   ts: z.string(),
 });
 export type WorkflowEvent = z.infer<typeof WorkflowEvent>;
-
-/**
- * NOT-1308: client-facing workflow phase of a feed transition. `stalled` is
- * snapshot-derived (a running session whose heartbeat went stale), never an
- * emitted event type; the rest map 1:1 from durable workflow-event rows.
- */
-export const WorkflowFeedPhase = z.enum([
-  "queued_at_runner",
-  "running",
-  "stalled",
-  "needs_human",
-  "return",
-  "merged",
-]);
-export type WorkflowFeedPhase = z.infer<typeof WorkflowFeedPhase>;
-
-/**
- * One replayable feed transition. `cursor` is the workflow_events rowid —
- * strictly monotonic in append order — and is the reconnect token: a reader
- * resubmits the last cursor it saw and gets only later transitions. Carries a
- * sanitized `reason` only: never the raw payload, logs, or credentials.
- */
-export const WorkflowFeedEvent = z.object({
-  cursor: z.number().int().nonnegative(),
-  id: z.string().uuid(),
-  issueId: z.string().uuid(),
-  phase: WorkflowFeedPhase,
-  type: WorkflowEventType,
-  stage: z.string(),
-  reason: z.string().nullable(),
-  actorType: z.enum(["human", "developer", "reviewer", "system"]),
-  round: z.number().int().nullable(),
-  ts: z.string(),
-  queuedAtRunner: z.string().nullable(),
-});
-export type WorkflowFeedEvent = z.infer<typeof WorkflowFeedEvent>;
-
-/** Current-state snapshot a stale/expired-cursor reader resyncs from. */
-export const WorkflowFeedSnapshot = z.object({
-  issueId: z.string().uuid(),
-  status: z.string(),
-  phase: WorkflowFeedPhase.nullable(),
-  reason: z.string().nullable(),
-  ts: z.string(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  queuedAtRunner: z.string().nullable(),
-  cursor: z.number().int().nonnegative(),
-});
-export type WorkflowFeedSnapshot = z.infer<typeof WorkflowFeedSnapshot>;
-
-/**
- * One feed read. `events` = replay from `afterCursor` (exclusive). `resync` =
- * the cursor expired (retention pruned rows after it): no events, a snapshot
- * to rebuild from, and `nextCursor` at the snapshot so the next read yields
- * only transitions appended after the resync.
- */
-export const WorkflowFeedPage = z.object({
-  kind: z.enum(["events", "resync"]),
-  issueId: z.string().uuid(),
-  events: z.array(WorkflowFeedEvent),
-  snapshot: WorkflowFeedSnapshot.nullable(),
-  nextCursor: z.number().int().nonnegative(),
-});
-export type WorkflowFeedPage = z.infer<typeof WorkflowFeedPage>;

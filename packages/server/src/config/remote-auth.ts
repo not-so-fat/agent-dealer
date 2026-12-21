@@ -68,23 +68,6 @@ function bearerMatches(header: string | string[] | undefined, expected: string):
 }
 
 /**
- * NOT-1308: the same authorization decision `registerRemoteAuth` enforces per
- * request, exposed so a handler that must fail closed on its own (the
- * workflow-event feed subscription) can ask without duplicating the bearer
- * logic or learning anything about the token. Loopback peers pass; remote
- * peers pass only with a matching bearer and a configured token.
- */
-export function isApiRequestAuthorized(
-  peer: string,
-  authorization: string | string[] | undefined,
-  token: string | undefined
-): boolean {
-  if (peer && isLoopbackHost(peer)) return true;
-  if (!token) return false;
-  return bearerMatches(authorization, token);
-}
-
-/**
  * Gates every `/api/*` request (reads, mutations, and stream-like trace
  * reads) for non-loopback peers. Loopback peers are exempt so the local
  * CLI/UI keep working unchanged; `/health` and static UI are not `/api/*`
@@ -100,7 +83,11 @@ export async function registerRemoteAuth(
     const pathname = req.url.split("?")[0] ?? "";
     if (pathname !== "/api" && !pathname.startsWith("/api/")) return;
     const peer = req.ip || req.socket?.remoteAddress || "";
-    if (!isApiRequestAuthorized(peer, req.headers.authorization, token)) {
+    if (peer && isLoopbackHost(peer)) return;
+    if (!token) {
+      return reply.status(401).send({ error: "Unauthorized" });
+    }
+    if (!bearerMatches(req.headers.authorization, token)) {
       return reply.status(401).send({ error: "Unauthorized" });
     }
   });

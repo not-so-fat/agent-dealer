@@ -270,6 +270,14 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
     assert.equal(queuedSnap.updatedAt, apiSnapshot.updatedAt);
   });
 
+  // Non-feed operational history inside the retention range below: guidance
+  // must survive feed pruning (`listGuidanceMarkdownForIssue` reads it), and
+  // its causation edge to the feed row `worker.started` must not FK-block
+  // pruning that row.
+  const guidance = appendWorkflowEvent({
+    issueId, type: "guidance.added", actorType: "human", stage: "developing", round: 1,
+    payload: { markdown: "Feed retention guidance" }, causationEventId: workerStarted.id });
+
   getDb().prepare("UPDATE worker_sessions SET heartbeat_at = ? WHERE id = ?").run(HEARTBEAT_AT, session.id);
   runnerStatus = "running";
   await checkAsync("criterion1 leaving the Runner queue emits a replayable running transition", async () => {
@@ -295,14 +303,17 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
   // The return transition's payload `reason` is a free-text leak probe: raw
   // log + worktree path + plain credential-shaped value, none of them
   // blocklist keywords. Only the allowlisted `outcome` may surface.
-  appendWorkflowEvent({
+  const runnerStartedRow = listWorkflowEventsForIssue(issueId).find((e) => (e.type as string) === "runner.started")!;
+  const deferred = appendWorkflowEvent({
     issueId, workerSessionId: session.id, type: "worker.deferred", actorType: "developer", stage: "developing",
-    payload: { reason: LEAK_REASON, outcome: "usage_capped", worktreePath: WORKTREE, rawLog: RAWLOG }});
-  appendWorkflowEvent({
+    payload: { reason: LEAK_REASON, outcome: "usage_capped", worktreePath: WORKTREE, rawLog: RAWLOG },
+    causationEventId: runnerStartedRow?.id ?? null });
+  const humanAction = appendWorkflowEvent({
     issueId, type: "human_action.requested", actorType: "system", stage: "needs_human",
-    payload: { actionType: "operator_verification", token: SECRET }});
+    payload: { actionType: "operator_verification", token: SECRET }, causationEventId: deferred.id });
   const merged = appendWorkflowEvent({
-    issueId, type: "operator_round.merged", actorType: "system", stage: "done", payload: { prNumber: 7 }});
+    issueId, type: "operator_round.merged", actorType: "system", stage: "done", payload: { prNumber: 7 },
+    causationEventId: humanAction.id });
 
   check("criterion1 reconnect after queued event yields only later transitions matching the API snapshot", () => {
     const reconnected = feedForTest(issueId, { afterCursor: queuedCursor, authorized: true });
@@ -402,6 +413,15 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
     assert.equal(resynced.snapshot!.cursor, eventCursor(merged.id));
     assert.equal(resynced.nextCursor, resynced.snapshot!.cursor);
     assertNoSecrets("resync page", resynced);
+  });
+
+  check("criterion2 retention preserves non-feed guidance and nulls dangling causation without FK failure", () => {
+    assert.deepStrictEqual(listGuidanceMarkdownForIssue(issueId, null), ["Feed retention guidance"]);
+    const retained = listWorkflowEventsForIssue(issueId);
+    assert.equal(retained.find((e) => e.id === guidance.id)?.causationEventId, null);
+    assert.equal(retained.find((e) => e.id === deferred.id)?.causationEventId, null);
+    assert.equal(retained.find((e) => e.id === humanAction.id)?.causationEventId, deferred.id);
+    assert.equal(retained.find((e) => e.id === merged.id)?.causationEventId, humanAction.id);
   });
 
   appendWorkflowEvent({ issueId, type: "queue.enqueued", actorType: "system", stage: "ready", payload: { reason: "requeued" } });

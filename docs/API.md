@@ -121,26 +121,6 @@ Notes on the table:
 - A `close` on an issue whose PR is merged on GitHub lands as `done` (the
   code is on the base branch), not `closed`.
 
-## Workflow-event feed (NOT-1308) — `GET /api/issues/:id/workflow-feed`
-
-Authenticated (NOT-1307: remote callers need the Bearer token; loopback is
-exempt) replayable subscription over `workflow_events`. `?afterCursor=` is
-the monotonic rowid cursor from a previous page (omit or `0` replays all
-retained transitions); a reconnect yields only later transitions. Each event
-carries `{ cursor, id, issueId, phase, type, stage, reason, actorType, round,
-ts, queuedAtRunner }` where `phase` is one of `queued_at_runner`, `running`,
-`stalled` (snapshot-only), `needs_human`, `return`, or `merged`, and `reason`
-is a sanitized allowlisted string — never raw payloads, logs, or credentials.
-A leased Runner attempt that waits for capacity transitions
-`queued_at_runner` (`runner.queued`) → `running` (`runner.started`) even
-though its session row is already `running` in production (worker-loop
-starts the session before the remote spawn).
-When retention has pruned past the cursor, the page is
-`{ kind: "resync", events: [], snapshot, nextCursor }`: rebuild from the
-snapshot (`issueId`, `status`, `phase`, `reason`, timestamps,
-`queuedAtRunner`, `cursor`) and continue from `nextCursor`. `?limit=` bounds
-the page (default 100, max 500); a malformed cursor is a 400.
-
 ## Operator round (NOT-961) — `GET /api/issues` and `GET /api/issues/:id`
 
 When the last allowed review still ends without approval (an exhausted

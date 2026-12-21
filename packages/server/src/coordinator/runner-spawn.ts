@@ -47,8 +47,6 @@ import {
   mergeSessionMetadata,
   recordRunnerQueuedAt,
 } from "../repository/worker-sessions.js";
-import { getIssue } from "../repository/issues.js";
-import { appendWorkflowEvent, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
 import {
   realDeveloperSpawn,
   realReviewerSpawn,
@@ -245,26 +243,6 @@ export async function queryRunnerJob(
   }
 }
 
-/**
- * NOT-1308 repair: durable queue evidence for a job submitted by a
- * PREDECESSOR session. The job id's attempt segment is the submitting
- * session id (`dealer:<attemptId>`, minted by `buildJob`), so a successor
- * adopting the job can consult the predecessor's own rows — its
- * `queued_at_runner` stamp, its persisted queued runner state, or its
- * durable `runner.queued` transition — none of which the successor's own
- * session rows carry. Without this, a job that queued under the
- * predecessor and succeeded while Dealer was down is first seen by the
- * successor at a terminal state and never emits `runner.started`.
- */
-function predecessorJobSawQueued(jobId: string | null, sessionId: string): boolean {
-  if (!jobId?.startsWith("dealer:")) return false;
-  const predecessorId = jobId.slice("dealer:".length);
-  if (!predecessorId || predecessorId === sessionId) return false;
-  if (getWorkerSession(predecessorId)?.queuedAtRunner != null) return true;
-  if (readRunnerState(predecessorId)?.state === "queued") return true;
-  return hasRunnerQueuedEvent(predecessorId);
-}
-
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface RemoteSpawnOpts {
@@ -389,56 +367,6 @@ export function createRemoteSpawn(
         return "";
       }
     };
-    // NOT-1308: stamp the session's queued_at_runner (set-once, NOT-1302) and
-    // append the durable `runner.queued` feed transition beside it. The
-    // idempotency key makes repeated polls/restarts converge on one row, so
-    // feed subscribers can replay (and reconnect after) the queue wait.
-    // Whether this job was ever observed queued (this invocation, a
-    // persisted queued state, the session's queued_at_runner stamp, the
-    // recovery-carried flag, or — for a cross-session adoption — the
-    // PREDECESSOR session's durable queue evidence keyed by the job id).
-    // Only a job that queued needs a later replayable `running`
-    // transition: one that ran immediately already has `worker.started`
-    // (emitted by worker-loop before the spawn) as its running row.
-    let sawQueued =
-      persisted?.state === "queued" ||
-      getWorkerSession(input.sessionId)?.queuedAtRunner != null ||
-      input.runnerSawQueued === true ||
-      predecessorJobSawQueued(resumeJobId, input.sessionId);
-    const recordQueued = (atIso: string): void => {
-      sawQueued = true;
-      recordRunnerQueuedAt(input.sessionId, atIso);
-      const session = getWorkerSession(input.sessionId);
-      if (!session) return;
-      appendWorkflowEvent({
-        issueId: session.issueId,
-        workerSessionId: input.sessionId,
-        type: "runner.queued",
-        actorType: "system",
-        stage: getIssue(session.issueId)?.status ?? "ready",
-        payload: { reason: "runner_capacity", queuedAtRunner: atIso },
-        idempotencyKey: `runner-queued:${input.sessionId}`,
-      });
-    };
-    // NOT-1308: leaving the Runner queue is a replayable feed transition.
-    // `worker.started` was emitted before `runner.queued` and remote
-    // spawns never invoke `onSpawn`, so without this row a subscriber
-    // reconnecting after the queued cursor could never observe the job
-    // start running. Keyed by job id (not session) so a successor session
-    // adopting the job converges on the same single row.
-    const recordRunning = (): void => {
-      const session = getWorkerSession(input.sessionId);
-      if (!session) return;
-      appendWorkflowEvent({
-        issueId: session.issueId,
-        workerSessionId: input.sessionId,
-        type: "runner.started",
-        actorType: "system",
-        stage: getIssue(session.issueId)?.status ?? "ready",
-        payload: { reason: "runner_running" },
-        idempotencyKey: `runner-started:${jobId}`,
-      });
-    };
     const finish = (
       view: RunnerJobView,
       patch: { exitCode?: number; timedOut?: boolean; lost?: boolean; cancelled?: boolean }
@@ -505,13 +433,8 @@ export function createRemoteSpawn(
       }
       appendEvents(submitted.events);
       persistRunnerState(input.sessionId, { jobId, cursor, state: submitted.status });
-      // A submit/adopt response that already carries a queue stamp is
-      // durable evidence the job queued, even if this poll lands terminal.
-      if (submitted.queuedAtRunner != null) sawQueued = true;
       if (submitted.status === "queued") {
-        recordQueued(submitted.queuedAtRunner ?? new Date().toISOString());
-      } else if (sawQueued) {
-        recordRunning();
+        recordRunnerQueuedAt(input.sessionId, submitted.queuedAtRunner ?? new Date().toISOString());
       }
       if (submitted.status === "succeeded" || submitted.status === "failed" || submitted.status === "timed_out" || submitted.status === "lost" || submitted.status === "cancelled") {
         return terminalResult(submitted, job);
@@ -544,26 +467,16 @@ export function createRemoteSpawn(
       if (view.status === "queued") {
         // Waiting for Runner capacity: no Dealer-side timeout, ever. Only an
         // abort (lease loss upstream) or a Runner lease loss ends this wait.
-        recordQueued(view.queuedAtRunner ?? new Date().toISOString());
+        recordRunnerQueuedAt(input.sessionId, view.queuedAtRunner ?? new Date().toISOString());
         persistRunnerState(input.sessionId, { jobId, state: "queued" });
         await sleep(pollIntervalMs);
         continue;
       }
-      // A running/terminal view that still carries the Runner's queue
-      // stamp proves the job queued at some point — including a job this
-      // session first observes after leaving the queue (cross-session
-      // adoption whose predecessor evidence is unavailable).
-      if (view.queuedAtRunner != null) sawQueued = true;
       persistRunnerState(input.sessionId, { jobId, cursor, state: view.status });
       if (view.status === "running") {
-        if (sawQueued) recordRunning();
         await sleep(pollIntervalMs);
         continue;
       }
-      // A queued job observed only at a terminal state still ran — emit
-      // the running transition before the terminal result so replay
-      // after the queued cursor stays contiguous.
-      if (sawQueued) recordRunning();
       return terminalResult(view, job);
     }
 
