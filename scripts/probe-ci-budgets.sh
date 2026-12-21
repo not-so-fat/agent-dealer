@@ -33,6 +33,16 @@ if ! WORK=$(mktemp -d "${TMPDIR:-/tmp}/probe-ci-budgets.XXXXXX") || [ -z "$WORK"
   echo "FAIL setup: cannot create probe scratch directory" >&2
   exit 1
 fi
+# Validate the shape before arming the cleanup trap: an unexpected existing
+# directory (e.g. / or /usr/bin from a stubbed/broken mktemp) must never
+# become the rm -rf target or the prefix for stub writes under bin/.
+case "$WORK" in
+  */probe-ci-budgets.*) ;;
+  *)
+    echo "FAIL setup: cannot create probe scratch directory" >&2
+    exit 1
+    ;;
+esac
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/runner-temp"
 STUB_STATE="$WORK/stub-state"
