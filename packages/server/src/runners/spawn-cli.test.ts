@@ -10,6 +10,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeArgv, spawnCli } from "./spawn-cli.js";
+import { buildEmberClaudeEnv } from "./ember-claude.js";
+import {
+  DEALER_WORKER_GUARD_BIN_ENV,
+  DEALER_WORKER_SANDBOX_ENV,
+  workerGuardBinDir,
+} from "../worker/production-deck-guard.js";
 import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
 
 test("spawnCli does not crash when the child process writes to stderr", async () => {
@@ -230,22 +236,204 @@ test("spawnCli exactEnv delivers only the supplied environment", async () => {
   }
 });
 
-test("spawnCli merges process.env by default (existing callers unchanged)", async () => {
+// NOT-1335: the default merge is a positive allowlist, not the daemon's whole
+// env — login/path keys (PATH/HOME) and LC_* pass, daemon secrets and
+// unrelated sentinels do not, and the caller overlay always lands.
+test("spawnCli inherits only the allowlisted ambient env by default (NOT-1335)", async () => {
   const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-")), "out.ndjson");
+  const saved: Record<string, string | undefined> = {
+    HOME: process.env.HOME,
+    PATH: process.env.PATH,
+    LC_DEALER_PROBE: process.env.LC_DEALER_PROBE,
+  };
+  process.env.HOME = "/dealer-home-probe-1335";
+  process.env.PATH = "/dealer-path-probe-1335";
+  process.env.LC_DEALER_PROBE = "locale-ok";
   process.env.DEALER_SPAWN_CLI_AMBIENT_PROBE = "ambient-present";
+  process.env.LINEAR_API_KEY = "lin-sentinel-1335";
+  process.env.AGENT_DEALER_API_TOKEN = "admin-sentinel-1335";
   try {
     const result = await spawnCli(
       "test-run-merged-env",
       process.execPath,
-      ["-e", "console.log(`${process.env.DEALER_SPAWN_CLI_AMBIENT_PROBE}|${process.env.MERGED_ONLY}`)"],
+      ["-e", "console.log(JSON.stringify(process.env))"],
       process.cwd(),
       { logPath, timeoutMs: 5000, env: { MERGED_ONLY: "yes" } }
     );
     assert.equal(result.exitCode, 0);
-    assert.match(result.transcript, /ambient-present\|yes/);
+    const childEnv = JSON.parse(result.transcript) as Record<string, string>;
+    assert.equal(childEnv.HOME, "/dealer-home-probe-1335", "allowlisted HOME (login path) survives");
+    assert.equal(childEnv.PATH, "/dealer-path-probe-1335", "allowlisted PATH survives");
+    assert.equal(childEnv.LC_DEALER_PROBE, "locale-ok", "allowlisted LC_* locale var survives");
+    assert.equal(childEnv.MERGED_ONLY, "yes", "explicit caller overlay survives");
+    assert.equal("DEALER_SPAWN_CLI_AMBIENT_PROBE" in childEnv, false, "unrelated ambient var is dropped");
+    assert.equal("LINEAR_API_KEY" in childEnv, false, "daemon credential is dropped");
+    assert.equal("AGENT_DEALER_API_TOKEN" in childEnv, false, "admin credential is dropped");
   } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     delete process.env.DEALER_SPAWN_CLI_AMBIENT_PROBE;
+    delete process.env.LINEAR_API_KEY;
+    delete process.env.AGENT_DEALER_API_TOKEN;
   }
+});
+
+// NOT-1335: actual child environments across the runtime profile spawn shapes
+// funnelled through spawnCli — the ordinary merged path (claude/codex/cursor
+// developer spawns), the Ember overlay shape (claude_code + Meta env), and
+// the Muse exactEnv shape (approved attempt.env only). Daemon sentinels
+// never arrive in any shape; approved login (`HOME`), deck (`CODEX_HOME`),
+// Ember (`ANTHROPIC_*` overlay) and sandbox inputs survive; the session
+// scratch root wins over a stale caller TMPDIR in both modes.
+// Assertion order is deliberate: every preservation check (criterion 2:
+// approved inputs survive, scratch wins, exactEnv stays exact) runs before
+// the sentinel-absence checks (criterion 1), so a pre-fix run exercises the
+// preservation block first — it passed before the fix (whole-env merge and
+// already-exact exactEnv) and guards the allowlist against regressions.
+test("spawnCli child env across runtime profiles: sentinels absent, approved inputs survive, scratch wins, exactEnv stays exact (NOT-1335)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-1335-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionId = "00000000-0000-4000-8000-000000001335";
+  t.after(() => removeSessionScratchDir(sessionId));
+  const scratch = sessionScratchDir(sessionId);
+
+  const SENTINELS = [
+    "LINEAR_API_KEY",
+    "AGENT_DEALER_DAEMON_SECRET",
+    "AGENT_DEALER_API_TOKEN",
+    "META_API_KEY",
+    "GITHUB_TOKEN",
+  ] as const;
+  const saved = new Map<string, string | undefined>();
+  for (const key of [...SENTINELS, "ANTHROPIC_API_KEY", "LC_DEALER_PROBE"]) saved.set(key, process.env[key]);
+  for (const key of SENTINELS) process.env[key] = `${key.toLowerCase()}-sentinel-1335`;
+  process.env.ANTHROPIC_API_KEY = "anthropic-ambient-sentinel-1335";
+  process.env.LC_DEALER_PROBE = "locale-ok";
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  let seq = 0;
+  const childEnvFor = async (opts: {
+    sessionId?: string;
+    exactEnv?: boolean;
+    env?: Record<string, string | undefined>;
+  }): Promise<Record<string, string>> => {
+    seq += 1;
+    const result = await spawnCli(
+      `test-run-1335-${seq}`,
+      process.execPath,
+      ["-e", "console.log(JSON.stringify(process.env))"],
+      process.cwd(),
+      { logPath: path.join(dir, `out-${seq}.ndjson`), timeoutMs: 5000, ...opts }
+    );
+    assert.equal(result.exitCode, 0);
+    return JSON.parse(result.transcript) as Record<string, string>;
+  };
+  const assertSentinelsAbsent = (env: Record<string, string>, label: string) => {
+    for (const key of SENTINELS) assert.equal(key in env, false, `${label}: ${key} must not reach the child`);
+  };
+
+  // Criterion 2 (preservation) first, all profiles: approved inputs survive,
+  // session scratch wins, exactEnv stays exact. Criterion 1 sentinel checks
+  // are grouped at the end of this test.
+  // Ordinary merged path with a session: explicit deck CODEX_HOME and the
+  // Dealer sandbox/scratch overlay arrive.
+  const merged = await childEnvFor({
+    sessionId,
+    env: { CODEX_HOME: "/attempt/codex-home", TMPDIR: "/stale-tmpdir" },
+  });
+  assert.equal(merged.CODEX_HOME, "/attempt/codex-home", "merged: explicit deck CODEX_HOME survives");
+  assert.equal(merged.HOME, process.env.HOME, "merged: HOME login path survives");
+  assert.equal(merged.LC_DEALER_PROBE, "locale-ok", "merged: LC_* locale var survives");
+  assert.equal(merged.TMPDIR, scratch, "merged: session scratch wins over a stale caller TMPDIR");
+  assert.equal(merged.TMP, scratch, "merged: session scratch TMP wins");
+  assert.equal(merged.TEMP, scratch, "merged: session scratch TEMP wins");
+  assert.equal(merged[DEALER_WORKER_SANDBOX_ENV], "1", "merged: worker sandbox flag survives");
+  assert.equal(merged[DEALER_WORKER_GUARD_BIN_ENV], workerGuardBinDir(), "merged: guard bin survives");
+  assert.ok(
+    merged.BASH_ENV?.endsWith("bash-env-guard.sh"),
+    `merged: BASH_ENV sandbox hook survives, got ${merged.BASH_ENV}`
+  );
+  assert.ok(
+    merged.PATH?.startsWith(`${workerGuardBinDir()}${path.delimiter}`),
+    `merged: PATH carries the guard prepend, got ${merged.PATH}`
+  );
+  assert.ok(
+    merged.PATH?.includes(process.env.PATH ?? "/usr/bin"),
+    "merged: PATH retains the ambient tail under the guard prepend"
+  );
+
+  // Ember Dev shape: the real overlay builder's values and deletions ride
+  // the same merged path — the Meta token lands, the ambient Anthropic key
+  // and META_API_KEY are gone (overlay `undefined` deletion preserved).
+  const ember = await childEnvFor({
+    sessionId,
+    env: buildEmberClaudeEnv({ apiKey: "meta-token-probe-1335", claudeConfigDir: "/attempt/claude-config" }),
+  });
+
+  assert.equal(ember.ANTHROPIC_AUTH_TOKEN, "meta-token-probe-1335", "ember: explicit Meta token overlay survives");
+  assert.equal(ember.CLAUDE_CONFIG_DIR, "/attempt/claude-config", "ember: disposable config dir survives");
+  assert.equal(ember.ANTHROPIC_BASE_URL, "https://api.meta.ai", "ember: base URL overlay survives");
+  assert.equal("ANTHROPIC_API_KEY" in ember, false, "ember: overlay deletion drops the ambient Anthropic key");
+  assert.equal(ember.TMPDIR, scratch, "ember: session scratch wins");
+
+  // Muse exactEnv shape: exactly the approved attempt env plus Dealer's
+  // scratch/sandbox vars — no ambient key (allowlisted or sentinel) is
+  // merged back in.
+  const exact = await childEnvFor({
+    sessionId,
+    exactEnv: true,
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: "/attempt/home",
+      XDG_CONFIG_HOME: "/attempt/config",
+      XDG_DATA_HOME: "/attempt/data",
+      MUSE_NO_AUTO_UPDATE: "1",
+    },
+  });
+
+  assert.equal("LC_DEALER_PROBE" in exact, false, "exactEnv: allowlisted ambient keys are not merged back");
+  assert.equal("ANTHROPIC_API_KEY" in exact, false, "exactEnv: ambient Anthropic key absent");
+  assert.equal(exact.HOME, "/attempt/home", "exactEnv: approved attempt HOME, not the daemon's");
+  assert.equal(exact.XDG_DATA_HOME, "/attempt/data", "exactEnv: approved XDG_DATA_HOME survives");
+  assert.equal(exact.MUSE_NO_AUTO_UPDATE, "1", "exactEnv: approved Muse flag survives");
+  assert.equal(exact.TMPDIR, scratch, "exactEnv: session scratch still wins");
+  assert.ok(
+    exact.PATH?.startsWith(`${workerGuardBinDir()}${path.delimiter}`) && exact.PATH?.endsWith("/usr/bin:/bin"),
+    `exactEnv: sandbox PATH prepend over the approved PATH, got ${exact.PATH}`
+  );
+  assert.deepEqual(
+    Object.keys(exact).sort(),
+    [
+      "PATH",
+      "HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "MUSE_NO_AUTO_UPDATE",
+      "TMPDIR",
+      "TMP",
+      "TEMP",
+      DEALER_WORKER_SANDBOX_ENV,
+      DEALER_WORKER_GUARD_BIN_ENV,
+      "BASH_ENV",
+    ].sort(),
+    "exactEnv: child gains only the approved env plus Dealer scratch/sandbox vars"
+  );
+
+  // Criterion 1 (leak): daemon sentinels and the ambient Anthropic key never
+  // reach the child in any profile shape. This block is the pre-fix defect:
+  // on the base merge the first check fails here, after every preservation
+  // assertion above has already passed.
+  assertSentinelsAbsent(merged, "merged");
+  assert.equal("ANTHROPIC_API_KEY" in merged, false, "merged: ambient Anthropic key is not allowlisted");
+  assertSentinelsAbsent(ember, "ember");
+  assertSentinelsAbsent(exact, "exactEnv");
 });
 
 // NOT-278: the Muse API key travels on stdin only — written once, closed, never logged.

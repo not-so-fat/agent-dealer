@@ -16,6 +16,46 @@ import {
 
 export { getActiveLogPath, killRunProcess } from "./process-registry.js";
 
+/**
+ * NOT-1335: the only ambient variables a spawned worker CLI inherits by default.
+ * Login paths are retained (HOME/XDG_* resolve the operator's claude/codex/muse
+ * logins exactly as before); every daemon secret and unrelated variable —
+ * `LINEAR_API_KEY`, `META_API_KEY`, `GITHUB_TOKEN`, `AGENT_DEALER_*` — is dropped
+ * unless a caller puts it in `opts.env` explicitly. `LC_*` locale vars pass like
+ * the Muse lane's own allowlist.
+ * Session scratch and worker-sandbox vars (TMPDIR/TMP/TEMP, BASH_ENV, the
+ * guarded PATH) are not ambient inheritance: `spawnCli` adds them itself via
+ * `scratchEnv` whenever `sessionId` is set, in both env modes.
+ */
+export const CHILD_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+] as const;
+
+/** The allowlisted slice of `source` (defaults to the daemon's own env). */
+export function allowlistedChildEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of CHILD_ENV_ALLOWLIST) {
+    const value = source[key];
+    if (value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(source)) {
+    if (key.startsWith("LC_") && value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 export interface RunnerResult {
   exitCode: number;
   transcript: string;
@@ -114,7 +154,8 @@ export async function spawnCli(
      * NOT-278: when true, the child receives exactly `opts.env` — `process.env` is not
      * merged back in. The Muse exec lane uses this with the approved `attempt.env` so ambient
      * `META_API_KEY`, `MUSE_*`, `CODEX_HOME`, and unrelated variables can never reach the
-     * child. Defaults to false (merge), preserving every existing caller.
+     * child. Defaults to false: only the `CHILD_ENV_ALLOWLIST` slice of `process.env`
+     * merges (NOT-1335) — see `allowlistedChildEnv`.
      */
     exactEnv?: boolean;
     /**
@@ -366,16 +407,18 @@ export async function spawnCli(
       });
 
       // Extra vars (e.g. codex's bearer-token env var for its per-attempt CODEX_HOME
-      // MCP config, agent-deck-bind.ts) are added on top of, never in place of, the
-      // process env the CLI itself needs to run — unless the caller asked for the exact
-      // environment (NOT-278: the Muse exec lane's approved attempt.env, stdin key).
+      // MCP config, agent-deck-bind.ts) are added on top of the allowlisted ambient
+      // env the CLI itself needs to run (NOT-1335: `process.env` wholesale is never
+      // inherited — sentinel daemon secrets like `LINEAR_API_KEY` cannot reach the
+      // child) — unless the caller asked for the exact environment (NOT-278: the
+      // Muse exec lane's approved attempt.env, stdin key).
       // NOT-728: the session scratch override wins in both modes (spreading over
       // opts.env last) so a stale caller TMPDIR can never defeat the session root.
       // NOT-802 R3: an explicit `undefined` deletes the key, so fixtures clear
       // inherited tmux selection instead of merging it back from process.env.
       const mergedEnv: Record<string, string | undefined> = opts.exactEnv
         ? { ...opts.env, ...scratchEnv }
-        : { ...process.env, ...opts.env, ...scratchEnv };
+        : { ...allowlistedChildEnv(), ...opts.env, ...scratchEnv };
       if (opts.env) {
         for (const [key, value] of Object.entries(opts.env)) {
           if (value === undefined) delete mergedEnv[key];
