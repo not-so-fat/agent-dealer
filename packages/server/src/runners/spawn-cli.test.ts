@@ -840,7 +840,7 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   const loose = (v: unknown): never => v as never;
   const grants = createFakeWorkerDeckGrantIssuer() as unknown as {
     issueLocal: (scope: Record<string, unknown>) => Promise<{
-      id: string; token: string; grant: { id: string; token: string };
+      id: string; token: string; expiresAtMs: number; grant: { id: string; token: string };
       revoke: () => Promise<unknown>;
     }>;
     cleanupIds: string[];
@@ -946,6 +946,23 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   assert.ok(grants.cleanupIds.includes(museGrant.id), "Muse grant revoked after probe settings");
 
   // (c) A scoped grant spawns exactly once; no admin/unrelated env reaches the child.
+  // Advance time across the await in acquireSpawnSlot, before its continuation runs.
+  const expiring = await grants.issueLocal({
+    deckId: DECK, workspaceRoot: process.cwd(), runtime: "claude_code", sessionId: SESSION, profile: "edit",
+  });
+  const expiredLog = path.join(dir, "expired.ndjson");
+  const pending = spawnCli("grant-expiring", process.execPath, ["-e", "process.exit(0)"], process.cwd(),
+    loose({ logPath: expiredLog, timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION,
+      deckGrant: expiring, requireDeckGrant: true }));
+  const clock = t.mock.method(Date, "now", () => expiring.expiresAtMs);
+  try {
+    await assert.rejects(pending, /expired/, "grant expiring during slot acquisition must prevent spawn");
+    assert.equal(fs.existsSync(expiredLog), false, "expired grant must not open a log");
+  } finally {
+    clock.mock.restore();
+    await expiring.revoke();
+  }
+
   const spawnGrant = await grants.issueLocal({
     deckId: DECK, workspaceRoot: process.cwd(), runtime: "claude_code", sessionId: SESSION, profile: "edit",
   });

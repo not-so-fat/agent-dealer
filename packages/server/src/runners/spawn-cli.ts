@@ -286,19 +286,18 @@ export async function spawnCli(
       );
     }
   }
-  // NOT-1338: scoped Deck grant gate — before the slot, before the log file,
-  // before any child exists. Consumption is terminal: this grant can never
-  // authorize a second spawn, and a revoked grant can never authorize one.
-  if (opts.deckGrant !== undefined || opts.requireDeckGrant) {
-    const expected: WorkerDeckGrantExpected = {
-      runtime: opts.runtime,
-      sessionId: opts.sessionId,
-      ...opts.deckGrantExpected,
-    };
-    requireUsableDeckGrant(opts.deckGrant, expected).consume(expected);
-  }
   await acquireSpawnSlot();
   try {
+    // A queued grant can expire or be revoked while waiting for capacity.
+    // Consume it after the wait, before opening the log or spawning a child.
+    if (opts.deckGrant !== undefined || opts.requireDeckGrant) {
+      const expected: WorkerDeckGrantExpected = {
+        runtime: opts.runtime,
+        sessionId: opts.sessionId,
+        ...opts.deckGrantExpected,
+      };
+      requireUsableDeckGrant(opts.deckGrant, expected).consume(expected);
+    }
     return await new Promise<SpawnCliResult>((resolve, reject) => {
       const stdoutChunks: string[] = [];
       const stderrChunks: string[] = [];
