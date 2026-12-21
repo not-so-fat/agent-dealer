@@ -156,6 +156,8 @@ export interface ReviewerEffectDeps {
   /** Test-only seam: fake `get_bound_deck` so a deckId-bearing profile can exercise the
    * real deck-connection path without a reachable Agent Deck. */
   deckCallTool?: DeckToolCaller;
+  /** NOT-1338: grant issuer override (tests inject a fake authority; production defaults). */
+  grantIssuer?: import("../runners/scoped-grant.js").WorkerDeckGrantIssuer;
   /** Test-only seam: fake Visual run lookup + artifact downloads so tests stage
    * fixture files without a reachable GitHub. Defaults to the `github`
    * adapter's NOT-384 methods. */
@@ -337,7 +339,11 @@ export async function runReviewerEffect(
       payload,
     });
 
-  let payload: { inputSha?: string | null } = {};
+  let payload: {
+    inputSha?: string | null;
+    /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
+    deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
+  } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
   } catch {
@@ -352,7 +358,11 @@ export async function runReviewerEffect(
   let result: ReviewerResult;
   let truncationFinalReviewReason: string | undefined;
   let truncationOmittedPaths: string[] | undefined;
-  let workerAuthority: { mcpConfigPath: string; mcpEnv?: Record<string, string> } | null = null;
+  let workerAuthority: {
+    mcpConfigPath: string;
+    mcpEnv?: Record<string, string>;
+    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  } | null = null;
   let repoPath: string;
   let baseBranch: string;
   // NOT-1087 operator round: this attempt's evidence resolution, lifted out
@@ -441,6 +451,11 @@ export async function runReviewerEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
+        // NOT-1338: requested from Deck locally; Runner payload adopted remotely.
+        profile: "readonly",
+        sessionId,
+        deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
       });
       if (!prepared.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -452,6 +467,8 @@ export async function runReviewerEffect(
       workerAuthority = {
         mcpConfigPath: prepared.mcpConfigPath,
         mcpEnv: prepared.mcpEnv,
+        // NOT-1338: scoped grant — headers carry it, spawn consumes it, release revokes it.
+        deckGrant: prepared.deckGrant,
       };
       milestone("deck.connected", `Reviewer · deck connected (round ${round})`, {
         deckId: snapshot.deckId,
@@ -635,6 +652,12 @@ export async function runReviewerEffect(
         timeoutMs: reviewerEffectConfig.sessionTimeoutMs,
         mcpConfigPath: workerAuthority?.mcpConfigPath,
         mcpEnv: workerAuthority?.mcpEnv,
+        // NOT-1338: scoped grant — spawn validates + terminally consumes it.
+        deckGrant: workerAuthority?.deckGrant,
+        deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
+        requireDeckGrant: true,
+        deckGrantProfile: "readonly",
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
