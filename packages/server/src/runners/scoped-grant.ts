@@ -37,7 +37,8 @@ export type DeckGrantCode =
   | "deck_grant_revoked"
   | "deck_grant_consumed"
   | "deck_grant_expired"
-  | "deck_grant_scope_mismatch";
+  | "deck_grant_scope_mismatch"
+  | "deck_grant_revoke_failed";
 
 export function deckGrantError(code: DeckGrantCode, message: string): Error {
   return Object.assign(new Error(`${code}: ${message}`), { code });
@@ -126,6 +127,8 @@ export type ScopedDeckGrantState = "active" | "consumed" | "revoked";
 interface GrantRecord {
   state: ScopedDeckGrantState;
   scope?: DeckGrantScope;
+  /** Authority acknowledgement of the revocation: false = pending durable retry, true = acked. */
+  authorityRevoked?: boolean;
 }
 
 export interface DeckGrantIssuerOptions {
@@ -177,7 +180,7 @@ export class DeckGrantIssuer {
       const out = new Map<string, GrantRecord>();
       for (const [key, value] of Object.entries(raw)) {
         if (value && (value.state === "consumed" || value.state === "revoked")) {
-          out.set(key, { state: value.state, scope: value.scope });
+          out.set(key, { state: value.state, scope: value.scope, authorityRevoked: value.authorityRevoked });
         }
       }
       return out;
@@ -238,12 +241,26 @@ export class DeckGrantIssuer {
   }
 
   /**
+   * True while a terminal local revocation still awaits its authority
+   * acknowledgement (persisted `authorityRevoked: false`). Such a grant is
+   * never reported as revoked at the authority: re-calling `revoke` retries
+   * the authority call (the caller still holds the bearer/token).
+   */
+  authorityRevocationPending(token: string): boolean {
+    this.mergePersisted();
+    const record = this.records.get(this.tokenKey(token));
+    return record?.state !== undefined && record.state !== "active" && record.authorityRevoked === false;
+  }
+
+  /**
    * Terminally revoke a grant (object or bare token). The tombstone is
    * persisted FIRST (Dealer-side reuse is impossible from here on, across
    * restarts), then the bearer is revoked at the grant authority so Deck
    * itself refuses any later direct presentation. An authority failure is
-   * logged, not silently swallowed into success: the local terminal state
-   * stands regardless. Idempotent.
+   * surfaced, never swallowed into success: `revoke` throws
+   * `deck_grant_revoke_failed`, the local tombstone stands, and the pending
+   * acknowledgement (`authorityRevoked: false`, persisted) is retried by
+   * re-calling `revoke` once the authority recovers. Idempotent once acked.
    */
   async revoke(grantOrToken: ScopedDeckGrant | string): Promise<void> {
     const token = typeof grantOrToken === "string" ? grantOrToken : grantOrToken.token;
@@ -255,18 +272,23 @@ export class DeckGrantIssuer {
     if (!record.scope && scope) record.scope = scope;
     if (record.state === "active") record.state = "revoked";
     this.records.set(key, record);
+    if (record.authorityRevoked === true) return;
+    record.authorityRevoked = this.authority ? false : true;
     // A consumed grant stays consumed locally (it was already single-use spent);
     // the authority revoke below still terminally kills the bearer at Deck.
     this.persistTerminal(key, record);
-    if (this.authority) {
-      try {
-        await this.authority.revoke(token, record.scope ?? scope);
-      } catch (err) {
-        console.error(
-          `[scoped-grant] authority revoke for grant ${record.scope?.sessionId ?? "(unknown session)"} failed; local terminal tombstone persisted: ${(err as Error).message}`
-        );
-      }
+    if (!this.authority) return;
+    try {
+      await this.authority.revoke(token, record.scope ?? scope);
+    } catch (err) {
+      throw deckGrantError(
+        "deck_grant_revoke_failed",
+        `authority revocation failed for grant ${record.scope?.sessionId ?? "(unknown session)"}; local tombstone persisted, revocation pending durable retry: ${(err as Error).message}`
+      );
     }
+    record.authorityRevoked = true;
+    this.records.set(key, record);
+    this.persistTerminal(key, record);
   }
 
   /** Terminally consume (single successful spawn gate). Only from active. */
@@ -295,7 +317,7 @@ export class DeckGrantIssuer {
     }
     const issued = validateRemoteDeckGrantPayload(await this.authority.issue(scope));
     const mismatch = (name: keyof DeckGrantScope, want: string | null | undefined, got: string | null | undefined) => {
-      if (want != null && got != null && want !== got) {
+      if (want != null && want !== got) {
         throw deckGrantError(
           "deck_grant_scope_mismatch",
           `authority-issued deck grant ${name} ${got} does not match requested ${want}`
@@ -413,7 +435,8 @@ export class ScopedDeckGrant {
   /**
    * Terminal revocation — persists locally and revokes the bearer at the
    * grant authority. Prevents any later reuse, including a racing spawn or a
-   * direct presentation of the token to Deck.
+   * direct presentation of the token to Deck. An authority failure throws
+   * (`deck_grant_revoke_failed`) with the revocation pending durable retry.
    */
   async revoke(): Promise<void> {
     await this.issuer.revoke(this.token);
@@ -436,7 +459,7 @@ export class ScopedDeckGrant {
       throw deckGrantError("deck_grant_expired", `deck grant ${this.id} expired at ${new Date(this.expiresAt).toISOString()}`);
     }
     const mismatch = (name: keyof DeckGrantScope, want: string | null | undefined, got: string | null) => {
-      if (want !== undefined && want !== null && got !== null && want !== got) {
+      if (want !== undefined && want !== null && want !== got) {
         throw deckGrantError(
           "deck_grant_scope_mismatch",
           `deck grant ${this.id} is scoped to ${name} ${got}, not ${want}`

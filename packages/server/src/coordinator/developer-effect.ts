@@ -2062,7 +2062,15 @@ export async function runDeveloperEffect(
     }
     // NOT-1300: the Muse grant was consumed by the spawn; revoke terminally
     // so its token can never be re-presented (persisted + revoked at Deck).
-    await museDeckGrant?.revoke();
+    // An authority outage must not fail a completed session: the revocation
+    // stays pending durable retry in the persisted tombstone.
+    try {
+      await museDeckGrant?.revoke();
+    } catch (err) {
+      console.error(
+        `[coordinator] Muse grant authority revocation failed; pending durable retry: ${(err as Error).message}`
+      );
+    }
 
     // NOT-181: Muse cannot disable `cron_*`, so a session that touched any is failed and handed to
     // the operator before anything else is decided. Detection only — a scheduled job could already
@@ -2695,6 +2703,14 @@ export async function runDeveloperEffect(
     // try block — its per-attempt MCP config has no further legitimate use.
     if (workerAuthority) await releaseWorkerDeckConnection(workerAuthority);
     // NOT-1300: terminally revoke any Muse grant that never reached a spawn.
-    await museDeckGrant?.revoke();
+    // In `finally` a throw would mask the session outcome; an authority
+    // failure stays pending durable retry in the persisted tombstone.
+    try {
+      await museDeckGrant?.revoke();
+    } catch (err) {
+      console.error(
+        `[coordinator] Muse grant authority revocation failed; pending durable retry: ${(err as Error).message}`
+      );
+    }
   }
 }

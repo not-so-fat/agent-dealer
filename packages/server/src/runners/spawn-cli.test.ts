@@ -676,6 +676,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
   };
   type IssuerLike = {
     issueLocal: (scope: { deckId: string; workspace: string; runtime: string; sessionId?: string | null }) => Promise<GrantLike>;
+    authorityRevocationPending?: (token: string) => boolean;
   };
   type PreparedLike =
     | { ok: true; mcpConfigPath: string; mcpEnv?: Record<string, string>; deckGrant?: GrantLike }
@@ -1179,4 +1180,75 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
       ),
     { code: "deck_grant_scope_mismatch" }
   );
+
+  // Session scope is fail-closed: a grant requested for a concrete session
+  // whose payload lost its binding (sessionId null) is refused at issuance,
+  // at usability, and at spawn — never accepted as session-bound.
+  const nullSessionIssuer = new DeckGrantIssuer({
+    authority: {
+      issue: async (s: { deckId: string; workspace: string; runtime: string; sessionId?: string | null }) => ({
+        ...(await authority.issue(s)),
+        sessionId: null,
+      }),
+      revoke: authority.revoke,
+    },
+    tombstoneDir,
+  });
+  await assert.rejects(nullSessionIssuer.issueLocal(scope), { code: "deck_grant_scope_mismatch" });
+  const nullSessionGrant = adoptRemoteDeckGrant(
+    {
+      token: "dgr_nullsession_1300",
+      deckId: scope.deckId,
+      workspace: dir,
+      runtime: "claude_code",
+      sessionId: null,
+      binding: "worker",
+      expiresAt: Date.now() + 3_600_000,
+    } as never,
+    issuer
+  );
+  assert.throws(() => nullSessionGrant.assertUsable(scope), { code: "deck_grant_scope_mismatch" });
+  await assert.rejects(
+    spawnCliStructural("t1300-null-session", worker, [], dir, {
+      logPath: path.join(dir, "null-session.ndjson"),
+      timeoutMs: 5000,
+      runtime: "claude_code",
+      sessionId,
+      requireDeckGrant: true,
+      deckGrant: nullSessionGrant,
+    }),
+    { code: "deck_grant_scope_mismatch" }
+  );
+
+  // Authority revocation failure is not terminal success: revoke() rejects,
+  // the local tombstone stands, the bearer stays active at the authority,
+  // and a durable retry (re-revoke once the authority recovers) acks it.
+  let revokeOutage = true;
+  const outageAuthority = {
+    issue: authority.issue,
+    revoke: async (token: string) => {
+      if (revokeOutage) throw new Error("authority unreachable (fixture)");
+      await authority.revoke(token);
+    },
+  };
+  const outageIssuer = new DeckGrantIssuer({ authority: outageAuthority, tombstoneDir });
+  const outageGrant = await outageIssuer.issueLocal(scope);
+  await assert.rejects(outageGrant.revoke(), { code: "deck_grant_revoke_failed" });
+  assert.equal(
+    readAuthority()[outageGrant.token]?.state,
+    "active",
+    "bearer still active at the authority after a failed revocation"
+  );
+  assert.throws(() => outageGrant.assertUsable(scope), { code: "deck_grant_revoked" });
+  assert.equal(outageIssuer.authorityRevocationPending?.(outageGrant.token), true, "pending revocation is surfaced");
+  const restartedOutageIssuer = new DeckGrantIssuer({ authority: outageAuthority, tombstoneDir });
+  assert.equal(
+    restartedOutageIssuer.authorityRevocationPending?.(outageGrant.token),
+    true,
+    "pending revocation survives a restart (persisted, not claimed terminal)"
+  );
+  revokeOutage = false;
+  await outageGrant.revoke();
+  assert.equal(readAuthority()[outageGrant.token]?.state, "revoked", "durable retry revoked the bearer at the authority");
+  assert.equal(outageIssuer.authorityRevocationPending?.(outageGrant.token), false);
 });

@@ -689,8 +689,13 @@ export async function prepareWorkerDeckConnection(opts: {
       deckGrant,
     });
   } catch (err) {
-    await deckGrant.revoke();
-    return { ok: false, kind: "infra_failure", reason: `MCP materialization failed: ${(err as Error).message}` };
+    let revokeNote = "";
+    try {
+      await deckGrant.revoke();
+    } catch (revokeErr) {
+      revokeNote = ` (grant authority revocation failed, pending durable retry: ${(revokeErr as Error).message})`;
+    }
+    return { ok: false, kind: "infra_failure", reason: `MCP materialization failed: ${(err as Error).message}${revokeNote}` };
   }
 
   const verified = await verifyDeckConnection({
@@ -702,7 +707,12 @@ export async function prepareWorkerDeckConnection(opts: {
     deckGrant,
   });
   if (!verified.ok) {
-    await deckGrant.revoke();
+    let revokeNote = "";
+    try {
+      await deckGrant.revoke();
+    } catch (revokeErr) {
+      revokeNote = ` (grant authority revocation failed, pending durable retry: ${(revokeErr as Error).message})`;
+    }
     try {
       fs.rmSync(materialized.mcpConfigPath, { recursive: true, force: true });
     } catch {
@@ -712,8 +722,8 @@ export async function prepareWorkerDeckConnection(opts: {
     // materializing-path type (the shared helper's `ok: true` variant has no
     // mcpConfigPath and is unreachable in this branch).
     return verified.kind === "deck_unavailable"
-      ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${verified.reason}` }
-      : { ok: false, kind: "infra_failure", reason: `preflight failed: ${verified.reason}` };
+      ? { ok: false, kind: "deck_unavailable", reason: `Agent Deck is unreachable — ${verified.reason}${revokeNote}` }
+      : { ok: false, kind: "infra_failure", reason: `preflight failed: ${verified.reason}${revokeNote}` };
   }
 
   return { ok: true, mcpConfigPath: materialized.mcpConfigPath, mcpEnv: materialized.mcpEnv, deckGrant };
@@ -728,7 +738,13 @@ export async function releaseWorkerDeckConnection(opts: {
   mcpConfigPath: string;
   deckGrant?: ScopedDeckGrant;
 }): Promise<void> {
-  await opts.deckGrant?.revoke();
+  try {
+    await opts.deckGrant?.revoke();
+  } catch (err) {
+    console.error(
+      `[agent-deck-bind] grant authority revocation failed on release; pending durable retry: ${(err as Error).message}`
+    );
+  }
   try {
     fs.rmSync(opts.mcpConfigPath, { recursive: true, force: true });
   } catch {
