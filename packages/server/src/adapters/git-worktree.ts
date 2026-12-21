@@ -1414,32 +1414,52 @@ function runnerReject(opts: {
   };
 }
 
-/** Read a remote ref's tip without touching local refs (`ls-remote`). Null
- * when the ref is absent or the read fails — callers decide which that means. */
+/** Result of reading a remote ref's tip without touching local refs
+ * (`ls-remote`). Absent and failed inspections stay distinct: an auth,
+ * network or timeout failure must never read as "the ref is already gone". */
+type RemoteRefTip =
+  | { status: "present"; sha: string }
+  | { status: "absent" }
+  | { status: "error"; reason: string };
+
 async function readRemoteRefTip(
   repo: string,
   remote: string,
   ref: string,
   timeoutMs?: number
-): Promise<string | null> {
+): Promise<RemoteRefTip> {
+  const boundMs = clampFetchTimeoutMs(timeoutMs);
   try {
     const { stdout } = await run("git", ["ls-remote", remote, ref], {
       cwd: repo,
-      timeout: clampFetchTimeoutMs(timeoutMs),
+      timeout: boundMs,
     });
-    const sha = stdout.trim().split(/\s+/)[0];
-    return sha && FULL_SHA.test(sha) ? sha.toLowerCase() : null;
-  } catch {
-    return null;
+    const trimmed = stdout.trim();
+    if (!trimmed) return { status: "absent" };
+    const sha = trimmed.split(/\s+/)[0];
+    if (!sha || !FULL_SHA.test(sha)) {
+      return { status: "error", reason: `unexpected ls-remote output for ${ref} on ${remote}: ${JSON.stringify(trimmed)}` };
+    }
+    return { status: "present", sha: sha.toLowerCase() };
+  } catch (err) {
+    const timedOut = (err as { killed?: boolean })?.killed === true;
+    const detail = fetchErrorDetail(err);
+    return {
+      status: "error",
+      reason: timedOut
+        ? `git ls-remote ${remote} ${ref} timed out after ${boundMs}ms: ${detail}`
+        : `git ls-remote ${remote} ${ref} failed: ${detail}`,
+    };
   }
 }
 
 /**
  * NOT-1301: coordinator-side import of one fenced temporary attempt ref into
  * the managed checkout. Verification order is reject-before-publish:
- * validated ids and fence, remote head vs the expected head, then the
- * expected base must be an ancestor of the fetched head — only then is the
- * real branch advanced (compare-and-swap on its previous tip). Every
+ * validated ids and fence, remote head vs the exact expected head, then the
+ * expected base must be an ancestor of the fetched head and the real branch
+ * must fast-forward to it — only then is the real branch advanced
+ * (compare-and-swap on its previous tip). Every
  * rejection leaves the real branch untouched, preserves the temporary ref
  * on the remote for inspection, and returns its diagnostics. Never throws
  * for an expected rejection.
@@ -1454,8 +1474,9 @@ export async function importRunnerAttemptRef(opts: {
   /** The fence: the attempt this import is authorized for. */
   expectedAttemptId: string;
   expectedBaseSha: string;
-  /** When set, the exported head must equal this SHA exactly. */
-  expectedHeadSha?: string;
+  /** The exact SHA the worker returned (`git rev-parse HEAD`); the exported
+   * head must equal it exactly — there is no accept-whatever-is-on-the-ref path. */
+  expectedHeadSha: string;
   /** The real branch only the coordinator may advance. */
   realBranch: string;
   timeoutMs?: number;
@@ -1479,7 +1500,7 @@ export async function importRunnerAttemptRef(opts: {
       null
     );
   }
-  if (!FULL_SHA.test(opts.expectedBaseSha) || (expectedHeadSha !== null && !FULL_SHA.test(expectedHeadSha))) {
+  if (!FULL_SHA.test(opts.expectedBaseSha) || expectedHeadSha === null || !FULL_SHA.test(expectedHeadSha)) {
     return reject(
       "invalid_id",
       "expected base/head must be full 40-hex SHAs",
@@ -1512,15 +1533,23 @@ export async function importRunnerAttemptRef(opts: {
   }
 
   return withRepoLock(opts.repo, async (): Promise<RunnerAttemptImportResult> => {
-    const observedSha = await readRemoteRefTip(opts.repo, remote, opts.ref, opts.timeoutMs);
-    if (observedSha === null) {
+    const tip = await readRemoteRefTip(opts.repo, remote, opts.ref, opts.timeoutMs);
+    if (tip.status === "error") {
+      return reject(
+        "fetch_failed",
+        `inspecting temporary ref ${opts.ref} on remote ${remote} failed: ${tip.reason}`,
+        null
+      );
+    }
+    if (tip.status === "absent") {
       return reject(
         "fetch_failed",
         `temporary ref ${opts.ref} does not resolve on remote ${remote} — the worker export never landed or was already cleaned up`,
         null
       );
     }
-    if (expectedHeadSha !== null && observedSha !== expectedHeadSha) {
+    const observedSha = tip.sha;
+    if (observedSha !== expectedHeadSha) {
       return reject(
         "head_mismatch",
         `mismatched head: ${opts.ref} is at ${shortSha(observedSha)} on ${remote}, expected ${shortSha(expectedHeadSha)}`,
@@ -1559,6 +1588,20 @@ export async function importRunnerAttemptRef(opts: {
       }
       const realRef = `refs/heads/${opts.realBranch}`;
       const previousRealBranchSha = await revParseRef(opts.repo, realRef).catch(() => null);
+      // Fast-forward only: the current real-branch tip must be the expected
+      // base or an ancestor of the imported head. A tip that already advanced
+      // divergently (descends from the base but is not on the worker's line)
+      // is never discarded by replacing it with the imported head.
+      if (
+        previousRealBranchSha !== null &&
+        !(await isAncestor(opts.repo, previousRealBranchSha, observedSha))
+      ) {
+        return reject(
+          "wrong_base",
+          `stale base: real branch ${opts.realBranch} is at ${shortSha(previousRealBranchSha)}, which is not an ancestor of ${shortSha(observedSha)} (${opts.ref}) — refusing to discard it; expected base ${shortSha(opts.expectedBaseSha)}, expected a fast-forward`,
+          observedSha
+        );
+      }
       try {
         if (previousRealBranchSha !== null) {
           await git(opts.repo, ["update-ref", realRef, observedSha, previousRealBranchSha]);
@@ -1592,7 +1635,9 @@ export async function importRunnerAttemptRef(opts: {
  * Idempotent: a ref that is already gone (a repeated cleanup, or an import
  * that raced its own cleanup) is success with `deleted: false`, never an
  * error — and cleanup never moves the real branch or the imported commit.
- * A genuine remote failure reports `ok: false` and preserves the ref.
+ * A genuine remote failure — including being unable to inspect the remote
+ * at all — reports `ok: false` and preserves the ref; only a confirmed
+ * absent ref is the idempotent `deleted: false` success.
  */
 export async function cleanupRunnerAttemptRef(opts: {
   repo: string;
@@ -1607,8 +1652,11 @@ export async function cleanupRunnerAttemptRef(opts: {
   const remote = opts.remote ?? "origin";
   return withRepoLock(opts.repo, async () => {
     let deleted = false;
-    const remoteSha = await readRemoteRefTip(opts.repo, remote, opts.ref, opts.timeoutMs);
-    if (remoteSha !== null) {
+    const tip = await readRemoteRefTip(opts.repo, remote, opts.ref, opts.timeoutMs);
+    if (tip.status === "error") {
+      return { ok: false, reason: `inspecting ${opts.ref} on ${remote} failed: ${tip.reason}` };
+    }
+    if (tip.status === "present") {
       try {
         await run("git", ["push", remote, `:${opts.ref}`], {
           cwd: opts.repo,

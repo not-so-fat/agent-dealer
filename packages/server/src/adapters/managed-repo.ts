@@ -246,7 +246,8 @@ export async function importRunnerAttemptForCheckout(opts: {
   expectedIssueId: string;
   expectedAttemptId: string;
   expectedBaseSha: string;
-  expectedHeadSha?: string;
+  /** The exact SHA the worker returned; required, never optional. */
+  expectedHeadSha: string;
   realBranch: string;
   timeoutMs?: number;
 }): Promise<RunnerAttemptImportResult> {

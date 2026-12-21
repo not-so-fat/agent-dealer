@@ -2309,6 +2309,28 @@ test("NOT-1301: coordinator imports a fenced runner attempt ref from a local bar
     assert.equal(realSha(), baseSha, "failed imports never advance the real branch");
     assert.equal(git(bare, "rev-parse", instructions.ref), workerSha, "failed imports preserve the temporary ref");
 
+    // Missing returned SHA: an import without the worker's exact returned SHA
+    // is rejected — it must never accept whichever descendant sits on the ref.
+    const missingHead = await adapter.importRunnerAttemptRef({
+      ...importOpts,
+      expectedHeadSha: undefined as unknown as string,
+    });
+    assert.equal(missingHead.ok, false);
+    if (!missingHead.ok) assert.equal(missingHead.code, "invalid_id");
+    assert.equal(realSha(), baseSha, "missing expected head never advances the real branch");
+
+    // Divergent real branch: the branch already advanced to a commit that is
+    // not an ancestor of the exported head, so publishing would discard it.
+    // The import must require a fast-forward instead of replacing the tip.
+    const divergentTree = git(managed, "write-tree");
+    const divergentSha = git(managed, "commit-tree", divergentTree, "-p", baseSha, "-m", "divergent real-branch commit");
+    git(managed, "update-ref", `refs/heads/${realBranch}`, divergentSha);
+    const divergent = await adapter.importRunnerAttemptRef(importOpts);
+    assert.equal(divergent.ok, false);
+    if (!divergent.ok) assert.equal(divergent.code, "wrong_base");
+    assert.equal(realSha(), divergentSha, "divergent import never discards the already-advanced real branch");
+    git(managed, "update-ref", `refs/heads/${realBranch}`, baseSha);
+
     // Happy path through the managed-repo entry point.
     const { importRunnerAttemptForCheckout } = await import("./managed-repo.js");
     const imported = await importRunnerAttemptForCheckout({
@@ -2332,6 +2354,15 @@ test("NOT-1301: coordinator imports a fenced runner attempt ref from a local bar
     const second = await adapter.cleanupRunnerAttemptRef({ repo: managed, ref: instructions.ref });
     assert.deepEqual(second, { ok: true, deleted: false });
     assert.equal(realSha(), workerSha);
+
+    // Remote inspection failure is not an absent ref: cleanup reports the
+    // failure instead of claiming the temporary ref is already gone.
+    const inspectionFailed = await adapter.cleanupRunnerAttemptRef({
+      repo: managed,
+      remote: "no-such-remote",
+      ref: instructions.ref,
+    });
+    assert.equal(inspectionFailed.ok, false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
