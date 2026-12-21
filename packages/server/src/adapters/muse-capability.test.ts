@@ -1127,6 +1127,8 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         | { ok: true }
         | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
       >;
+      /** NOT-1338 repair: named issuer so probe-grant cleanup is assertable. */
+      grantIssuer?: ReturnType<typeof createFakeWorkerDeckGrantIssuer>;
     } = {}
   ): Promise<ProbeResult> {
     const env: Record<string, string> = {
@@ -1158,7 +1160,7 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
         // NOT-1338: the test Deck issues the probe grant in-memory.
-        grantIssuer: createFakeWorkerDeckGrantIssuer(),
+        grantIssuer: opts.grantIssuer ?? createFakeWorkerDeckGrantIssuer(),
       };
       return opts.model !== undefined
         ? await defaultMuseCapabilityProbe(opts.version ?? NEW, opts.model, hooks)
@@ -1210,8 +1212,18 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
 
   test("a session that runs its shell command is capable", async () => {
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
-    assert.deepEqual(await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }), { status: "capable" });
+    // NOT-1338 repair: the default verify hook returns ok without a grant,
+    // so the probe session issues locally inside runMuseDeveloperSession —
+    // a successful probe must still revoke that grant (named issuer).
+    const probeGrants = createFakeWorkerDeckGrantIssuer();
+    assert.deepEqual(
+      await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { grantIssuer: probeGrants }),
+      { status: "capable" }
+    );
     assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
+    assert.deepEqual(probeGrants.issuedIds.length, 1, "probe issued exactly one local grant");
+    assert.deepEqual(probeGrants.cleanupIds, probeGrants.issuedIds, "successful probe revokes its locally issued grant");
+    assert.deepEqual(probeGrants.pendingIds, [], "successful probe leaves no pending cleanup");
   });
 
   test("a session that completes without a shell call is missing shell/write", async () => {

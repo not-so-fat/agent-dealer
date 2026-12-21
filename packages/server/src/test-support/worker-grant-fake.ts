@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import {
   DECK_JOB_GRANT_MAX_TTL_MS,
+  DeckJobGrantError,
   validateDeckJobGrant,
   type DeckJobGrant,
 } from "../adapters/agent-deck-grant.js";
@@ -40,6 +41,13 @@ export interface FakeWorkerDeckGrantIssuer extends WorkerDeckGrantIssuer {
 
 export function createFakeWorkerDeckGrantIssuer(opts: {
   failRevoke?: boolean;
+  /**
+   * Simulate a revocation-store failure: `revoke()` throws
+   * `deck_job_grant_storage_error` before anything is persisted — no
+   * pending row, no cleanup record, grant state unchanged (mirrors the
+   * production issuer's first-write failure).
+   */
+  failRevokeStorage?: boolean;
   nowMs?: number;
 } = {}): FakeWorkerDeckGrantIssuer {
   const states = new Map<string, "active" | "consumed" | "revoked">();
@@ -106,6 +114,12 @@ export function createFakeWorkerDeckGrantIssuer(opts: {
       return new ScopedDeckGrant(parsed, issuer);
     },
     async revoke(grant): Promise<DeckJobGrantCleanupResult> {
+      if (opts.failRevokeStorage) {
+        throw new DeckJobGrantError(
+          "deck_job_grant_storage_error",
+          "deck_job_grant_storage_error: deck job grant revocation state could not be persisted or read (storage failure)",
+        );
+      }
       if (!cleanupIds.includes(grant.id)) cleanupIds.push(grant.id);
       states.set(grant.id, "revoked");
       if (opts.failRevoke) {

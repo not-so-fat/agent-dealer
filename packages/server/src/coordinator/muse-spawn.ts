@@ -40,6 +40,7 @@ import {
 import { spawnCli } from "../runners/spawn-cli.js";
 import {
   getDefaultWorkerDeckGrantIssuer,
+  isDeckJobGrantStorageError,
   type ScopedDeckGrant,
 } from "../runners/scoped-grant.js";
 import { DeckJobGrantError } from "../adapters/agent-deck-grant.js";
@@ -348,6 +349,41 @@ export async function runMuseDeveloperSession(
     sessionId: input.sessionId,
     profile: grantProfile,
   });
+  // NOT-1338: a grant issued *here* is owned here — revoke it on every exit
+  // path (success, spawn failure after consumption, prepare failure), in
+  // whatever state consumption left it, exactly once. Caller-supplied
+  // grants stay the caller's to release. Authority failure resolves
+  // durable-pending (row persisted before the authority call); a storage
+  // failure means no pending row exists and is logged with the grant id so
+  // the still-live bearer stays operator-actionable, never misreported as
+  // pending durable retry. The caught error is returned for the success
+  // path to throw; failure paths log it and rethrow their own error.
+  let localGrantRevokeAttempted = false;
+  const revokeLocalGrant = async (): Promise<Error | null> => {
+    if (!issuedLocally || localGrantRevokeAttempted) return null;
+    localGrantRevokeAttempted = true;
+    try {
+      const result = await deckGrant.revoke();
+      if (result.status === "pending") {
+        console.error(
+          `[muse-spawn] locally issued grant authority revocation pending durable retry (grant ${result.grantId})`,
+        );
+      }
+      return null;
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      if (isDeckJobGrantStorageError(err)) {
+        console.error(
+          `[muse-spawn] locally issued grant revocation storage failure — no durable pending row persisted; grant ${deckGrant.id} remains live at Deck until expiry and must be revoked by id: ${e.message}`,
+        );
+      } else {
+        console.error(
+          `[muse-spawn] locally issued grant revocation failed (grant ${deckGrant.id}): ${e.message}`,
+        );
+      }
+      return e;
+    }
+  };
 
   // prepareMuseAttempt validates everything (role controls, deck identity, credential shape,
   // unsafe paths) and writes the per-attempt dir; it removes its own dir when setup fails.
@@ -376,17 +412,9 @@ export async function runMuseDeveloperSession(
     });
   } catch (err) {
     // NOT-1338: a locally issued grant that never reached a spawn is revoked
-    // here (durable pending on authority failure) instead of leaking a live
-    // bearer; caller-supplied grants stay the caller's to release.
-    if (issuedLocally) {
-      try {
-        await deckGrant.revoke();
-      } catch (revokeErr) {
-        console.error(
-          `[muse-spawn] locally issued grant revocation failed before spawn; pending durable retry: ${(revokeErr as Error).message}`,
-        );
-      }
-    }
+    // here instead of leaking a live bearer; caller-supplied grants stay
+    // the caller's to release.
+    await revokeLocalGrant();
     throw err;
   }
   const { logPath } = input;
@@ -449,17 +477,12 @@ export async function runMuseDeveloperSession(
     });
     sessionLog = readSessionLog(attempt.env.XDG_DATA_HOME, input.sessionId);
   } catch (err) {
-    // NOT-1338: verify/gate failures before consumption revoke a locally
-    // issued grant here; a consumed grant stays the caller's to release.
-    if (issuedLocally && deckGrant.grantState === "active") {
-      try {
-        await deckGrant.revoke();
-      } catch (revokeErr) {
-        console.error(
-          `[muse-spawn] locally issued grant revocation failed before spawn; pending durable retry: ${(revokeErr as Error).message}`,
-        );
-      }
-    }
+    // NOT-1338: a locally issued grant is revoked here whatever state the
+    // failed spawn left it in — spawnCli may already have consumed it
+    // terminally (in-memory only), so an active-only check would leak the
+    // Deck-side bearer until expiry. Caller-supplied grants are untouched:
+    // they stay the caller's to release.
+    await revokeLocalGrant();
     throw err;
   } finally {
     attempt.cleanup();
@@ -519,6 +542,13 @@ export async function runMuseDeveloperSession(
   // best-effort capacity refresh (no synthetic turn, never throws, never
   // blocks this result).
   refreshMuseCapacityAfterSession();
+
+  // NOT-1338: the locally issued grant (consumed by spawnCli above) is
+  // revoked now that the child is done — consumption alone left the bearer
+  // live at Deck. A storage failure here throws instead of returning a
+  // clean result over a still-live bearer (already logged with the grant id).
+  const localRevokeError = await revokeLocalGrant();
+  if (localRevokeError) throw localRevokeError;
 
   const reportedExit = lingerAsCleanExit ? 0 : spawned.exitCode;
   return {

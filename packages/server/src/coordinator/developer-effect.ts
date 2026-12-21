@@ -82,6 +82,7 @@ import {
 } from "../adapters/managed-repo.js";
 import { baseRefCandidates, inspectBranchProgress } from "./branch-progress.js";
 import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, verifyWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
+import { isDeckJobGrantStorageError } from "../runners/scoped-grant.js";
 import {
   ChecksUnreadableError,
   realGithubAdapter,
@@ -1560,8 +1561,12 @@ export async function runDeveloperEffect(
         );
       }
     } catch (err) {
+      // A storage failure persisted no pending row — never claim durable
+      // pending for it; name the grant so the live bearer stays actionable.
       console.error(
-        `[coordinator] Muse grant authority revocation failed; pending durable retry: ${(err as Error).message}`,
+        isDeckJobGrantStorageError(err)
+          ? `[coordinator] Muse grant revocation storage failure — no durable pending row persisted (grant ${museDeckGrant?.id}); remains live at Deck until expiry, revoke by id: ${(err as Error).message}`
+          : `[coordinator] Muse grant authority revocation failed (grant ${museDeckGrant?.id}): ${(err as Error).message}`,
       );
     }
   };

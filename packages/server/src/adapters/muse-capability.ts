@@ -50,6 +50,7 @@ import { getDataDir } from "../db/index.js";
 import { getAgent } from "../repository/agents.js";
 import { createHumanAction, listHumanActionsByRequestId } from "../repository/human-actions.js";
 import { resolveMuseDeveloperModel } from "../runners/muse-config.js";
+import { isDeckJobGrantStorageError } from "../runners/scoped-grant.js";
 
 export type MuseCapabilityProbeResult =
   | { status: "capable" }
@@ -1344,8 +1345,12 @@ export async function defaultMuseCapabilityProbe(
           );
         }
       } catch (err) {
+        // A storage failure persisted no pending row — never claim durable
+        // pending for it; name the grant so the live bearer stays actionable.
         console.error(
-          `[muse-capability] probe grant authority revocation failed; pending durable retry: ${err instanceof Error ? err.message : String(err)}`,
+          isDeckJobGrantStorageError(err)
+            ? `[muse-capability] probe grant revocation storage failure — no durable pending row persisted (grant ${probeGrant.id}); remains live at Deck until expiry, revoke by id: ${err instanceof Error ? err.message : String(err)}`
+            : `[muse-capability] probe grant authority revocation failed (grant ${probeGrant.id}): ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     }

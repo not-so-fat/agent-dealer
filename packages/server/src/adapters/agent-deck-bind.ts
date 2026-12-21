@@ -21,10 +21,11 @@ import { getWorkerMcpConfigDir } from "../paths.js";
 import { resolveAmbientCodexHome } from "../cli-env.js";
 import { codexMcpServersTable } from "./codex-scoped-config.js";
 import { ensureWorktreeExcluded } from "./worktree-exclude.js";
-import type { DeckJobGrantProfile } from "./agent-deck-grant.js";
+import { DeckJobGrantError, type DeckJobGrantProfile } from "./agent-deck-grant.js";
 import {
   createChannelWorkerDeckGrantIssuer,
   getDefaultWorkerDeckGrantIssuer,
+  isDeckJobGrantStorageError,
   workerDeckBindingHeaders,
   type RunnerDeckGrantPayload,
   type ScopedDeckGrant,
@@ -82,9 +83,13 @@ export async function resolveAttemptDeckGrant(opts: {
 /**
  * NOT-1338: revoke a grant whose attempt is being abandoned and return the
  * surfacing note for the failure reason. Authority failure resolves pending
- * (durable NOT-1337 row, retried by recovery) — never a false success; a
- * storage failure throws out of the issuer and is surfaced the same way, so
- * losing ownership never loses the cleanup obligation silently.
+ * (durable NOT-1337 row persisted before the authority call, retried by
+ * recovery) — never a false success. A storage failure is different: the
+ * pending row may never have been persisted and the grant was not marked
+ * locally revoked, so claiming durable pending would lose the only cleanup
+ * ownership. Storage failures (and any other revocation throw) therefore
+ * propagate — wrapped with the grant id so the still-live bearer stays
+ * actionable — instead of returning a note.
  */
 async function revokeGrantForFailure(grant: ScopedDeckGrant): Promise<string> {
   try {
@@ -93,7 +98,13 @@ async function revokeGrantForFailure(grant: ScopedDeckGrant): Promise<string> {
       ? ` (grant authority revocation pending durable retry, grant ${result.grantId})`
       : "";
   } catch (err) {
-    return ` (grant authority revocation failed, pending durable retry: ${(err as Error).message})`;
+    if (isDeckJobGrantStorageError(err)) {
+      throw new DeckJobGrantError(
+        "deck_job_grant_storage_error",
+        `deck_job_grant_storage_error: grant ${grant.id} revocation state could not be persisted — no durable pending row exists; the grant remains live at Deck until expiry and must be revoked by id: ${(err as Error).message}`,
+      );
+    }
+    throw err;
   }
 }
 
@@ -738,12 +749,22 @@ export async function prepareWorkerDeckConnection(opts: {
     deckGrantToken: deckGrant.token,
   });
   if (!verified.ok) {
-    const revokeNote = await revokeGrantForFailure(deckGrant);
+    // A revocation storage failure throws out of revokeGrantForFailure; the
+    // materialized config is still deleted first so its token file never
+    // outlives the failed attempt.
+    let revokeNote = "";
+    let revokeError: unknown;
+    try {
+      revokeNote = await revokeGrantForFailure(deckGrant);
+    } catch (err) {
+      revokeError = err;
+    }
     try {
       fs.rmSync(materialized.mcpConfigPath, { recursive: true, force: true });
     } catch {
       // best-effort
     }
+    if (revokeError) throw revokeError;
     // Same mapping as toVerificationOutcome, inlined so the result carries the
     // materializing-path type (the shared helper's `ok: true` variant has no
     // mcpConfigPath and is unreachable in this branch).
@@ -756,17 +777,22 @@ export async function prepareWorkerDeckConnection(opts: {
 }
 
 /**
- * Best-effort cleanup of the on-disk MCP config after a spawn ends. When the
- * attempt's grant is passed it is revoked here — terminally, durably pending
- * on authority failure — so the released config's token can never authorize a
- * later spawn (NOT-1338). Never throws: callers release from `finally` blocks
- * where a throw would mask the session outcome; pending revocations surface
- * on stderr and retry through NOT-1337 recovery.
+ * Cleanup of the on-disk MCP config after a spawn ends. When the attempt's
+ * grant is passed it is revoked here — terminally, durably pending on
+ * authority failure (NOT-1337 row persisted before the authority call,
+ * retried by recovery) — so the released config's token can never authorize
+ * a later spawn (NOT-1338). The config file is always deleted. A revocation
+ * *storage* failure is the one case that throws (after the deletion):
+ * no pending row was persisted and the grant was not marked locally
+ * revoked, so swallowing it as "pending durable retry" would lose the
+ * only cleanup ownership — the caller keeps its grant reference and the
+ * thrown error names the grant id for by-id revocation.
  */
 export async function releaseWorkerDeckConnection(opts: {
   mcpConfigPath: string;
   deckGrant?: ScopedDeckGrant;
 }): Promise<void> {
+  let revokeError: unknown;
   if (opts.deckGrant) {
     try {
       const result = await opts.deckGrant.revoke();
@@ -776,14 +802,23 @@ export async function releaseWorkerDeckConnection(opts: {
         );
       }
     } catch (err) {
-      console.error(
-        `[agent-deck-bind] grant authority revocation failed on release; pending durable retry: ${(err as Error).message}`,
-      );
+      revokeError = err;
     }
   }
   try {
     fs.rmSync(opts.mcpConfigPath, { recursive: true, force: true });
   } catch {
     // best-effort
+  }
+  if (revokeError) {
+    if (isDeckJobGrantStorageError(revokeError)) {
+      const wrapped = new DeckJobGrantError(
+        "deck_job_grant_storage_error",
+        `deck_job_grant_storage_error: grant ${opts.deckGrant!.id} revocation state could not be persisted on release — no durable pending row exists; the grant remains live at Deck until expiry and must be revoked by id: ${(revokeError as Error).message}`,
+      );
+      console.error(`[agent-deck-bind] ${wrapped.message}`);
+      throw wrapped;
+    }
+    throw revokeError;
   }
 }

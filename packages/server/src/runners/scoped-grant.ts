@@ -233,6 +233,22 @@ class GrantStateRegistry {
   }
 }
 
+/**
+ * True when a revocation failure is a storage failure
+ * (`deck_job_grant_storage_error`): the durable pending row may not have
+ * been persisted, so callers must never report it as pending durable
+ * cleanup — the grant is not registered for recovery and its owner keeps
+ * the only reference. Duck-typed on `code` so a duplicated module copy
+ * still classifies correctly.
+ */
+export function isDeckJobGrantStorageError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { code?: unknown }).code === "deck_job_grant_storage_error"
+  );
+}
+
 function storageError(): DeckJobGrantError {
   return new DeckJobGrantError(
     "deck_job_grant_storage_error",

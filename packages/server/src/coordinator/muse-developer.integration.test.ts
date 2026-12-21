@@ -672,9 +672,14 @@ for (const scenario of ["success", "auth", "usage-cap", "cron"]) {
     const wt = scratchWorktree();
     try {
       process.env.FAKE_MUSE_SCENARIO = scenario;
+      // NOT-1338 repair: named issuer — the locally issued grant must be
+      // revoked after the session, success or failure, not just consumed.
+      const issuer = createFakeWorkerDeckGrantIssuer();
       const result = await runMuseDeveloperSession(
-        directInput(wt, "00000000-0000-4000-8000-000000000001")
+        directInput(wt, "00000000-0000-4000-8000-000000000001", { grantIssuer: issuer })
       );
+      assert.deepEqual(issuer.cleanupIds, issuer.issuedIds, "locally issued grant revoked after the session");
+      assert.deepEqual(issuer.pendingIds, [], "no pending cleanup after a clean session");
       const rec = recorded();
       const mcpRoot = fs.realpathSync(getWorkerMcpConfigDir());
       assert.ok(rec.xdgConfigHome.startsWith(`${mcpRoot}${path.sep}`), "config was written outside the worktree and outside temp");
@@ -701,10 +706,14 @@ test("per-attempt Muse config is removed when the process cannot be started", as
   const prev = process.env.MUSE_CLI;
   process.env.MUSE_CLI = path.join(wt, "no-such-muse");
   const before = new Set(fs.readdirSync(getWorkerMcpConfigDir()));
+  const issuer = createFakeWorkerDeckGrantIssuer();
   try {
     await assert.rejects(
-      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000002"))
+      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000002", { grantIssuer: issuer }))
     );
+    // NOT-1338 repair: spawnCli consumed the grant before the spawn failed;
+    // the consumed locally issued grant is still revoked, not leaked.
+    assert.deepEqual(issuer.cleanupIds, issuer.issuedIds, "consumed grant revoked after spawn failure");
     assert.equal(fs.existsSync(RECORD), false, "no Muse process ever started");
   } finally {
     process.env.MUSE_CLI = prev;

@@ -148,6 +148,51 @@ test("verifyWorkerDeckConnection maps a missing configured playbook to infra_fai
     assert.match(missing.reason, /pending durable retry/);
   }
   assert.deepEqual(flakyGrants.pendingIds, [flakyGrants.issuedIds[0]]);
+
+  // NOT-1338 repair: a revocation *storage* failure persisted no pending
+  // row, so it must never surface as durable pending cleanup. The verify
+  // failure path throws the storage error (grant id named, ownership kept)
+  // instead of returning an infra_failure reason claiming a retry exists.
+  const storageGrants = createFakeWorkerDeckGrantIssuer({ failRevokeStorage: true });
+  await assert.rejects(
+    verifyWorkerDeckConnection({
+      deckId: DECK,
+      worktreePath: WT,
+      grantIssuer: storageGrants,
+      callTool: async () => textResult({ id: "some-other-deck-id" }),
+    }),
+    (err: unknown) => {
+      assert.match((err as Error).message, /deck_job_grant_storage_error/);
+      assert.match((err as Error).message, new RegExp(storageGrants.issuedIds[0]!));
+      assert.doesNotMatch((err as Error).message, /pending durable retry/);
+      return true;
+    },
+    "storage failure on the failure path throws instead of claiming durable pending",
+  );
+  assert.deepEqual(storageGrants.pendingIds, [], "no pending row was persisted");
+  assert.equal(storageGrants.cleanupIds.includes(storageGrants.issuedIds[0]!), false);
+
+  // Release path: the config file is still deleted, but the storage error
+  // throws so the caller retains the grant instead of losing ownership.
+  const prepared = await prepareWorkerDeckConnection({
+    policy: DENIED,
+    deckId: DECK,
+    worktreePath: WT,
+    runtime: "claude_code" as const,
+    grantIssuer: storageGrants,
+    verifyCallTool: async () => textResult({ id: DECK }),
+  });
+  assert.equal(prepared.ok, true);
+  if (prepared.ok) {
+    await assert.rejects(
+      releaseWorkerDeckConnection({ mcpConfigPath: prepared.mcpConfigPath, deckGrant: prepared.deckGrant }),
+      /deck_job_grant_storage_error/,
+      "release storage failure throws instead of logging a false pending claim",
+    );
+    assert.equal(fs.existsSync(prepared.mcpConfigPath), false, "config deleted despite the storage failure");
+    assert.equal(prepared.deckGrant.grantState, "active", "grant not marked revoked — caller keeps ownership to retry");
+    assert.deepEqual(storageGrants.pendingIds, [], "still no pending row after release storage failure");
+  }
 });
 
 test("prepareWorkerDeckConnection refuses Muse Code before writing any MCP config or verifying (NOT-278)", async () => {
