@@ -25,6 +25,7 @@ const {
   pushBranch,
   pushWithLease,
   commitsAhead,
+  diffShas,
   listChangedFiles,
   findWorktreeForBranch,
   resolveDeveloperWorktree,
@@ -138,6 +139,18 @@ after(() => {
   fs.rmSync(otherTemplate, { recursive: true, force: true });
   fs.rmSync(isoTemplateRepo, { recursive: true, force: true });
   fs.rmSync(isoTemplateRemote, { recursive: true, force: true });
+});
+
+test("diffShas returns the complete reviewer patch beyond execFile's 1 MiB default", async (t) => {
+  const worktreePath = freshOtherClone("dealer-large-diff-");
+  t.after(() => fs.rmSync(worktreePath, { recursive: true, force: true }));
+  const baseSha = git(worktreePath, "rev-parse", "HEAD");
+  const content = "a".repeat(1024 * 1024) + "\nlast line\n";
+  const headSha = commitFileAs(worktreePath, "large.txt", content, "large change");
+
+  const diff = await diffShas({ worktreePath, baseSha, headSha });
+  assert.ok(Buffer.byteLength(diff) > 1024 * 1024);
+  assert.ok(diff.endsWith("+last line\n"));
 });
 
 test("createRoleWorktree gives the developer a branch checkout and the reviewer a detached one", async () => {
