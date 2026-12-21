@@ -1,12 +1,15 @@
 // packages/server/src/coordinator/runner-spawn.ts
 //
 // NOT-1302: run Dealer attempts via leased Runner jobs behind a flag.
-//
-// When `AGENT_DEALER_RUNNER_ENABLED=1`, the developer / reviewer / operator
-// `deps.spawn` seam submits a v1 Runner job instead of spawning a local CLI.
-// Remote access stays OFF by default: the dispatchers below fall through to
-// the existing local spawns unless the flag is set, so enabling placement is
-// an explicit operator opt-in (NOT-1288's posture).
+// NOT-1315: the flag now gates *remote access*, not local fallback. Attempts
+// require the Runner: with `AGENT_DEALER_RUNNER_ENABLED=1` the developer /
+// reviewer / operator `deps.spawn` seam submits a v1 Runner job; without it
+// the dispatchers fail closed with a coded `runner_required` error and no
+// local child is ever spawned (remote access stays OFF by default —
+// NOT-1288's posture — but local worker execution no longer exists as a
+// fallback). An enabled-but-unreachable Runner leaves the attempt queued /
+// recoverable on its persisted job id (transient submit/poll retries below),
+// never silently local.
 //
 // The job carries the temp-ref contract from NOT-1301: the disposable worker
 // may write only `refs/heads/runner/<issue>/<attempt>` and return its exact
@@ -49,13 +52,11 @@ import {
 } from "../repository/worker-sessions.js";
 import { getIssue } from "../repository/issues.js";
 import { appendWorkflowEvent, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
-import {
-  realDeveloperSpawn,
-  realReviewerSpawn,
-  type DeveloperSpawn,
-  type DeveloperSpawnInput,
-  type DeveloperSpawnResult,
-  type ReviewerSpawn,
+import type {
+  DeveloperSpawn,
+  DeveloperSpawnInput,
+  DeveloperSpawnResult,
+  ReviewerSpawn,
 } from "./spawn.js";
 import type { DeckJobGrantProfile } from "../adapters/agent-deck-grant.js";
 
@@ -67,6 +68,30 @@ export const RUNNER_ENABLED_ENV = "AGENT_DEALER_RUNNER_ENABLED";
 export function isRemoteRunnerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[RUNNER_ENABLED_ENV]?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
+}
+
+/** NOT-1315: coded failure for an attempt dispatched with the Runner off. */
+export const RUNNER_REQUIRED_CODE = "runner_required";
+
+/**
+ * NOT-1315: attempts require the Runner. Thrown before any child exists and
+ * before any Runner contact when `AGENT_DEALER_RUNNER_ENABLED` is not an
+ * explicit truthy value — the attempt stays queued/recoverable at Dealer
+ * policy level instead of falling back to a local CLI spawn.
+ */
+export class RunnerRequiredError extends Error {
+  readonly code = RUNNER_REQUIRED_CODE;
+  constructor(
+    message = `runner_required: attempts require the Runner (${RUNNER_ENABLED_ENV}=1); local worker execution was removed (NOT-1315)`
+  ) {
+    super(message);
+    this.name = "RunnerRequiredError";
+  }
+}
+
+/** Fail closed unless remote placement was explicitly enabled. */
+export function assertRemoteRunnerEnabled(env: NodeJS.ProcessEnv = process.env): void {
+  if (!isRemoteRunnerEnabled(env)) throw new RunnerRequiredError();
 }
 
 export type RunnerJobRole = "developer" | "reviewer" | "operator" | "verification";
@@ -604,14 +629,22 @@ export function createRemoteSpawn(
   };
 }
 
-/** Flag-gated dispatchers used as the effects' default `deps.spawn`. */
-export const developerSpawnDispatcher: DeveloperSpawn = async (input) =>
-  isRemoteRunnerEnabled() ? createRemoteSpawn(getRunnerJobClient())(input) : realDeveloperSpawn(input);
+/**
+ * Runner-required dispatchers used as the effects' default `deps.spawn`
+ * (NOT-1315). There is no local fallback: with the Runner disabled the
+ * dispatch fails closed (`runner_required`, no child, no Runner contact);
+ * with it enabled the attempt is always a leased Runner job, and a Runner
+ * outage leaves it queued/recoverable on its persisted job id.
+ */
+export const developerSpawnDispatcher: DeveloperSpawn = async (input) => {
+  assertRemoteRunnerEnabled();
+  return createRemoteSpawn(getRunnerJobClient())(input);
+};
 
-export const reviewerSpawnDispatcher: ReviewerSpawn = async (input) =>
-  isRemoteRunnerEnabled()
-    ? createRemoteSpawn(getRunnerJobClient())({ ...input, role: input.role ?? "reviewer" })
-    : realReviewerSpawn(input);
+export const reviewerSpawnDispatcher: ReviewerSpawn = async (input) => {
+  assertRemoteRunnerEnabled();
+  return createRemoteSpawn(getRunnerJobClient())({ ...input, role: input.role ?? "reviewer" });
+};
 
 export type RunnerRefImportOutcome =
   | { ok: true; sha: string; ref: string; cleanupError: string | null }

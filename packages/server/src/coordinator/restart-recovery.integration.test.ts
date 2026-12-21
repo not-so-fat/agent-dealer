@@ -148,36 +148,38 @@ function leasedAttempt(leaseMs = LEASE_MS): { issueId: string; itemId: string; s
 
 // ------------------------------------------------- the ticket's headline acceptance case
 
-test("NOT-131: a restart does not reclaim a session whose CLI is still running", async () => {
+test("NOT-1315: a restart reclaims a legacy local attempt instead of pid-holding it", async () => {
+  // The row names a dead coordinator and a still-running local CLI — the old
+  // NOT-131 headline case. Local execution is gone: the attempt has no Runner
+  // job, so lease expiry reclaims it visibly and the pid is never signalled.
   const { itemId, sessionId, issueId } = leasedAttempt();
   const child = spawnLiveChild();
-  // The restart: the row names a coordinator that is gone, the child it names is not.
   recordSessionProcess(sessionId, child.pid, DEAD_COORDINATOR, child.startTime);
 
   const res = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
 
-  assert.deepEqual(res.reclaimed, [], "the successor must not presume a live worker dead");
+  assert.deepEqual(res.reclaimed, [itemId], "a legacy attempt is reclaimed on lease expiry, not held on pid evidence");
   assert.deepEqual(res.deadLettered, []);
-  assert.deepEqual(res.heldAlive, [itemId]);
-  // No duplicate spawn: the item never returns to the pool a dispatcher claims from.
-  assert.equal(getWorkItem(itemId)!.status, "leased");
-  assert.equal(listWorkerSessionsForIssue(issueId)[0].status, "running");
-  assert.equal(await exitedWithin(child, 200), "still-running", "and the CLI is left alone");
+  assert.deepEqual(res.heldAlive, []);
+  assert.equal(getWorkItem(itemId)!.status, "pending");
+  assert.match(listWorkerSessionsForIssue(issueId)[0].errorJson ?? "", /presumed dead/);
+  assert.equal(await exitedWithin(child, 200), "still-running", "and the recorded pid is never signalled");
 });
 
-test("NOT-131: the restarted coordinator extends the lease, so the item stops re-raising", async () => {
+test("NOT-1315: a legacy expired lease reclaims exactly once and stops re-raising", async () => {
   const { itemId, sessionId } = leasedAttempt(0);
   const child = spawnLiveChild();
-  const before = getWorkItem(itemId)!.leaseExpiresAt!;
   recordSessionProcess(sessionId, child.pid, DEAD_COORDINATOR, child.startTime);
 
   const first = await recoverCoordinator({ now: Date.now() + 1_000, clockJump: null });
-  assert.deepEqual(first.heldAlive, [itemId]);
-  assert.ok(Date.parse(getWorkItem(itemId)!.leaseExpiresAt!) > Date.parse(before));
+  assert.deepEqual(first.reclaimed, [itemId]);
+  assert.deepEqual(first.heldAlive, []);
+  assert.equal(getWorkItem(itemId)!.status, "pending");
 
   const second = await recoverCoordinator({ now: Date.now() + 1_000, clockJump: null });
-  assert.deepEqual(second.heldAlive, [], "no longer an expired lease at all");
-  assert.deepEqual(second.reclaimed, []);
+  assert.deepEqual(second.heldAlive, []);
+  assert.deepEqual(second.reclaimed, [], "already reclaimed — the item is pending, not leased");
+  assert.equal(await exitedWithin(child, 200), "still-running", "the legacy pid is never signalled");
 });
 
 // ------------------------------------------------------------- NOT-116 must not regress
@@ -228,7 +230,6 @@ test("NOT-131: a pre-upgrade row is never read as alive, and never signalled", a
   const res = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
 
   assert.deepEqual(res.reclaimed, [itemId]);
-  assert.deepEqual(res.unverifiedOrphans, [itemId], "reported, not silently assumed clean");
   assert.equal(await exitedWithin(child, 200), "still-running", "an unidentifiable pid is not killed");
 });
 
@@ -241,39 +242,26 @@ test("NOT-131: another host's pid is neither probed nor signalled", async () => 
   const res = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
 
   assert.deepEqual(res.reclaimed, [itemId]);
-  assert.deepEqual(res.unverifiedOrphans, [itemId]);
   assert.equal(await exitedWithin(child, 200), "still-running");
 });
 
 // ------------------------------------------- the bound that keeps "alive" from stalling
 
-test("NOT-131: an alive worker held past its ceiling is killed, then reclaimed", async () => {
-  // Without this bound, making the verdict survive restarts trades a destructive reclaim
-  // for a permanent stall: the CLI's own timeout lived in the process that died, so a hung
-  // worker would re-extend its lease on every tick forever.
+test("NOT-1315: a legacy attempt past any ceiling is reclaimed, never killed by pid", async () => {
+  // The old ceiling test killed a verified-alive CLI before reclaiming. With
+  // pid polling deleted, reclaim needs no kill: the item returns to pending
+  // and the recorded local pid is left entirely alone.
   const { itemId, sessionId, issueId } = leasedAttempt();
   const child = spawnLiveChild();
   recordSessionProcess(sessionId, child.pid, DEAD_COORDINATOR, child.startTime);
 
-  const prev = process.env.COORDINATOR_MAX_ALIVE_HOLD_MS;
-  process.env.COORDINATOR_MAX_ALIVE_HOLD_MS = "1";
-  try {
-    const res = await recoverCoordinator({ now: Date.now() + 60_000, clockJump: null });
+  const res = await recoverCoordinator({ now: Date.now() + 60_000, clockJump: null });
 
-    assert.deepEqual(res.heldAliveExpired, [itemId]);
-    assert.deepEqual(res.heldAlive, [], "the ceiling wins over the liveness hold");
-    assert.deepEqual(res.reclaimed, [itemId]);
-    assert.deepEqual(res.unverifiedOrphans, [], "a verified pid is confirmed stopped");
-    assert.equal(getWorkItem(itemId)!.status, "pending");
-    assert.match(listWorkerSessionsForIssue(issueId)[0].errorJson ?? "", /presumed dead/);
-  } finally {
-    if (prev === undefined) delete process.env.COORDINATOR_MAX_ALIVE_HOLD_MS;
-    else process.env.COORDINATOR_MAX_ALIVE_HOLD_MS = prev;
-  }
-
-  // AC 2: never two live agents on one issue. The predecessor is gone BEFORE the reclaimed
-  // item is available for a successor to claim.
-  assert.equal(await exitedWithin(child, 5_000), "exited");
+  assert.deepEqual(res.heldAlive, []);
+  assert.deepEqual(res.reclaimed, [itemId]);
+  assert.equal(getWorkItem(itemId)!.status, "pending");
+  assert.match(listWorkerSessionsForIssue(issueId)[0].errorJson ?? "", /presumed dead/);
+  assert.equal(await exitedWithin(child, 200), "still-running", "no successor-race kill: recovery never signals a pid");
 });
 
 test("NOT-131: a sleep grace still protects a lease the ceiling would otherwise reclaim", async () => {
@@ -284,21 +272,13 @@ test("NOT-131: a sleep grace still protects a lease the ceiling would otherwise 
   const child = spawnLiveChild();
   recordSessionProcess(sessionId, child.pid, DEAD_COORDINATOR, child.startTime);
 
-  const prev = process.env.COORDINATOR_MAX_ALIVE_HOLD_MS;
-  process.env.COORDINATOR_MAX_ALIVE_HOLD_MS = "1";
-  try {
-    const now = Date.now() + 60_000;
-    const res = await recoverCoordinator({
-      now,
-      clockJump: { detectedAt: now, graceUntil: now + 60_000, wallGapMs: 0, unelapsedMs: 0, unobservedMs: 0 }});
+  const now = Date.now() + 60_000;
+  const res = await recoverCoordinator({
+    now,
+    clockJump: { detectedAt: now, graceUntil: now + 60_000, wallGapMs: 0, unelapsedMs: 0, unobservedMs: 0 }});
 
-    assert.deepEqual(res.reclaimed, []);
-    assert.deepEqual(res.heldAliveExpired, [], "held, so not reported as reclaimed either");
-    assert.deepEqual(res.heldAcrossClockJump, [itemId]);
-  } finally {
-    if (prev === undefined) delete process.env.COORDINATOR_MAX_ALIVE_HOLD_MS;
-    else process.env.COORDINATOR_MAX_ALIVE_HOLD_MS = prev;
-  }
+  assert.deepEqual(res.reclaimed, []);
+  assert.deepEqual(res.heldAcrossClockJump, [itemId]);
   assert.equal(await exitedWithin(child, 200), "still-running");
 });
 
@@ -359,14 +339,12 @@ function installFlakyPs(): { dir: string; restore: () => void } {
   return { dir, restore: () => { process.env.PATH = realPath; } };
 }
 
-test("PR #50 [P1]: one transient ps failure must not turn into a kill", async () => {
-  // The exact interleaving the review found. The verdict and the kill authorization used to
-  // be two SEPARATE `ps` calls: the first failed, producing verdict "unknown" (hold nothing,
-  // fall through to reclaim), then the second succeeded, matched the recorded start time,
-  // and authorized SIGTERM/SIGKILL against a perfectly healthy worker — recreating the
-  // restart failure this whole change exists to prevent, from a single flaky probe.
-  //
-  // With one observation serving both answers, "unknown" and "signalable" cannot co-occur.
+test("NOT-1315: recovery never probes ps and never kills — a legacy attempt reclaims with its pid untouched", async () => {
+  // The PR #50 interleaving (flaky first ps, successful second ps authorizing
+  // a kill) cannot recur: recovery no longer probes or signals pids at all.
+  // The single-observation invariant itself stays covered by the
+  // inspectWorkerProcess unit tests above (the module remains for the
+  // coordinator-local browser probe / legacy evidence).
   const { itemId, sessionId } = leasedAttempt();
   const child = spawnLiveChild();
   recordSessionProcess(sessionId, child.pid, DEAD_COORDINATOR, child.startTime);
@@ -375,23 +353,12 @@ test("PR #50 [P1]: one transient ps failure must not turn into a kill", async ()
   let res;
   try {
     res = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
-    assert.equal(
-      await exitedWithin(child, 200),
-      "still-running",
-      "a healthy worker must survive a flaky ps"
-    );
-    // The fake is spent, so `ps` works again — proving the outage really was transient, and
-    // that the run above had a *second*, successful call available to it had it asked. That
-    // second call is precisely what used to authorize the kill.
-    assert.equal(readProcessStartTime(child.pid), child.startTime);
   } finally {
     ps.restore();
   }
 
-  // Reclaiming on the timestamp alone is the correct fallback for an inconclusive probe —
-  // killing is not.
   assert.deepEqual(res.reclaimed, [itemId]);
-  assert.deepEqual(res.unverifiedOrphans, [itemId], "surfaced, since the orphan may survive");
+  assert.equal(await exitedWithin(child, 200), "still-running", "recovery never signals a recorded pid");
 });
 
 test("a host with no usable ps reaches no verdict, and signals nothing", async () => {
@@ -450,6 +417,9 @@ const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import(
   "../repository/workflow-events.js"
 );
 const { parkUnverifiableStartupWorkers, reconcileInFlightIssues, setRecoveryRemoteForTests } = await import("./recovery.js");
+// NOT-1315: the "live" fixture is a Runner attempt (persisted job id), so its
+// lease is held on Runner evidence; the dead/unknown fixtures stay legacy.
+const { persistRunnerState, setRunnerJobClientForTests } = await import("./runner-spawn.js");
 const { AUTO_MERGE_INTENT, setMergePrForTests } = await import("./auto-merge.js");
 const { deferLeasedWorkItemForChecksPending } = await import("./usage-cap-defer.js");
 type RemotePr = import("./recovery.js").RecoveryRemotePr;
@@ -572,6 +542,14 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   const live = leasedAttempt();
   const liveChild = spawnLiveChild();
   recordSessionProcess(live.sessionId, liveChild.pid, DEAD_COORDINATOR, liveChild.startTime);
+  persistRunnerState(live.sessionId, { jobId: `dealer:${live.sessionId}`, cursor: 0, state: "running" });
+  setRunnerJobClientForTests({
+    async submit() { throw new Error("no submit in reconcile fixture"); },
+    async get(jobId, cursor) {
+      return { jobId, status: "running" as const, cursor, events: [], queuedAtRunner: null, result: null, error: null };
+    },
+    async cancel() {},
+  });
 
   const dead = leasedAttempt();
   const gone = await deadPid();
@@ -626,10 +604,13 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   assert.equal(getWorkItem(live.itemId)!.status, "leased", "a live worker keeps its lease");
   assert.equal(await exitedWithin(liveChild, 200), "still-running", "and its CLI is left alone");
 
-  assert.equal(verdictFor(first, dead.issueId), "awaiting_lease_reclaim");
+  // NOT-1315: a legacy leased attempt (dead pid or not) is rejected at startup.
+  assert.equal(verdictFor(first, dead.issueId), "human_wait");
+  assert.equal(getIssue(dead.issueId)!.status, "needs_human");
+  assert.equal(getWorkItem(dead.itemId)!.status, "dead");
   assert.equal(verdictFor(first, unknown.issueId), "human_wait");
   assert.equal(getIssue(unknown.issueId)!.status, "needs_human");
-  assert.match(getIssue(unknown.issueId)!.currentIntent!, /cannot confirm the previous worker stopped/);
+  assert.match(getIssue(unknown.issueId)!.currentIntent!, /legacy local worker attempt rejected/);
   assert.equal(getWorkItem(unknown.itemId)!.status, "dead");
   assert.equal(await exitedWithin(otherHostChild, 200), "still-running", "do not signal an unknown process");
 
@@ -647,21 +628,21 @@ test("NOT-779: every in-flight stage survives a reopened database on a worker, a
   assert.deepEqual(parkedActions.map((a) => a.id), [existingAction.id], "the existing action stays actionable");
   assert.equal(getIssue(parked)!.status, "needs_human");
 
-  // The dead worker is requeued by the lease-fenced reclaim once its lease lapses — and
-  // only it: hold the live worker and leave the unverifiable attempt parked.
+  // The Runner-backed live worker is held on Runner evidence; both legacy
+  // attempts were already rejected (dead) at startup, so reclaim takes neither.
   const reclaim = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
-  assert.ok(reclaim.reclaimed.includes(dead.itemId));
-  assert.equal(getWorkItem(dead.itemId)!.status, "pending");
+  assert.ok(!reclaim.reclaimed.includes(dead.itemId), "the legacy dead attempt was rejected at startup, not reclaimed");
+  assert.equal(getWorkItem(dead.itemId)!.status, "dead");
   assert.ok(reclaim.heldAlive.includes(live.itemId));
   assert.equal(activeItems(unknown.issueId).length, 0, "no replacement may race an unverifiable worker");
 
   restart();
   const second = await reconcileInFlightIssues({ startupId: "boot-1" });
-  assert.equal(verdictFor(second, dead.issueId), "pending_next_step", "same task, requeued once");
+  assert.equal(verdictFor(second, dead.issueId), "human_wait", "still parked on the legacy rejection");
   for (const id of [live.issueId, dead.issueId, unknown.issueId, reviewing, ciWait]) {
     assert.ok(activeItems(id).length <= 1, `no duplicate active work for ${id}`);
   }
-  assert.equal(activeItems(dead.issueId).length, 1);
+  assert.equal(activeItems(dead.issueId).length, 0, "no replacement races a rejected legacy attempt");
   assert.equal(reconciledEvents(reviewing).length, 1, "a repeated pass in the same startup adds no duplicate evidence");
   assert.equal(reconciledEvents(admitted).length, 1, "the admitted issue is not re-evidenced on a repeat pass");
   assert.ok(getQueuedEntryForIssue(admitted), "still exactly the one row the first pass admitted");

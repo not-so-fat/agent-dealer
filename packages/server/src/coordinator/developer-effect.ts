@@ -48,7 +48,6 @@ import { developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult
 import {
   developerSpawnDispatcher,
   importSpawnedRunnerRef,
-  isRemoteRunnerEnabled,
   resolveRunnerBaseSha,
 } from "./runner-spawn.js";
 import {
@@ -143,7 +142,6 @@ import {
   VERIFICATION_DIAGNOSTICS_KIND,
   advanceVerificationOnce,
   evaluateVerificationReceipt,
-  execLocalVerificationCommands,
   getVerificationRunnerClient,
   isVerificationRunnerEnabled,
   runVerificationCommands,
@@ -277,10 +275,11 @@ export interface DeveloperEffectDeps {
   /** NOT-355: test seam for the pre-publish `git merge-tree` probe; production
    * execFiles real git. */
   probeGitExec?: ProbeGitExec;
-  /** NOT-1303: weighted Runner verification offload seam (only consulted when
-   * `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on; production defaults to
-   * the HTTP Runner client and the local exec placement, which runner mode
-   * never calls). */
+  /** NOT-1303/NOT-1315: weighted Runner verification offload seam (only
+   * consulted when `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on;
+   * production defaults to the HTTP Runner client — verification commands
+   * never execute on the coordinator host). `localBuild` is a legacy
+   * recording seam retained for tests; it is never invoked. */
   verificationRunner?: {
     client?: VerificationRunnerClient;
     localBuild?: LocalBuildRunner;
@@ -299,8 +298,8 @@ export interface DeveloperEffectDeps {
   };
 }
 
-// NOT-1302: the default spawn dispatches to a leased Runner job when the
-// operator opted in (`AGENT_DEALER_RUNNER_ENABLED`), else the local spawn.
+// NOT-1302/NOT-1315: the default spawn is a leased Runner job (Runner-required;
+// no local fallback — dispatch fails closed when the Runner is not enabled).
 const defaultDeps: DeveloperEffectDeps = { spawn: developerSpawnDispatcher, github: realGithubAdapter };
 
 /** Best-effort: the worker's session has already ended and the checkout is known-clean-and-pushed. */
@@ -418,7 +417,7 @@ async function persistVerificationReceiptIfAny(opts: {
     verification?.commands ?? (minedCommands.length ? minedCommands : ["npm run typecheck", "npm test"]);
   const outcome = await runVerificationCommands({
     client: verification?.client ?? getVerificationRunnerClient(opts.worktreePath),
-    localBuild: verification?.localBuild ?? execLocalVerificationCommands,
+    localBuild: verification?.localBuild,
     placement: "runner",
     issueId: opts.issueId,
     sessionId: opts.sessionId,
@@ -2026,12 +2025,10 @@ export async function runDeveloperEffect(
     // the base branch: a merge-base job would drop those commits and its
     // head could not fast-forward the real branch on import. Only computed
     // when remote placement is on; the local spawn never reads it.
-    const runnerBaseSha = isRemoteRunnerEnabled()
-      ? resolveRunnerBaseSha(
-          samplerInputSha ?? (await revParseHead(worktreePath).catch(() => null)),
-          issue.baseSha ?? null
-        )
-      : (issue.baseSha ?? samplerInputSha);
+    const runnerBaseSha = resolveRunnerBaseSha(
+      samplerInputSha ?? (await revParseHead(worktreePath).catch(() => null)),
+      issue.baseSha ?? null
+    );
     let agentPid: number | null = null;
     let spawned;
     try {

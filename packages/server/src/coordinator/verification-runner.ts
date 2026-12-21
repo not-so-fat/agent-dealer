@@ -13,12 +13,14 @@
 // identity, push authority) stay on the coordinator — the job can only
 // report command outcomes for the SHA it was pinned to.
 //
-// Placement is explicit: `"runner"` talks only to the injected
-// VerificationRunnerClient and never touches the local build seam;
-// `"local"` runs the legacy coordinator-local build instead. Remote
-// placement is opt-in behind `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED`
-// (off by default — no remote access by default), mirroring NOT-1302's
-// posture for attempt jobs. The submission is the shared NOT-1302
+// Placement is Runner-only (NOT-1315): `"runner"` talks only to the injected
+// VerificationRunnerClient and never touches a local build seam; `"local"`
+// is retained solely as a rejected placement (blocked outcome, no command
+// ever executes on the coordinator host). Remote placement stays opt-in
+// behind `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` (off by default — no
+// remote access by default), mirroring NOT-1302's posture for attempt jobs;
+// with it off the coordinator mines the attempt transcript instead of
+// executing anything locally (see developer-effect). The submission is the shared NOT-1302
 // `RunnerJobV1` contract with role `verification` (extended in
 // runner-spawn.ts: expectedSha/commands/weight on the job, per-command
 // outcomes + artifacts on the result), with NOT-1302's transient-error
@@ -129,10 +131,11 @@ function defaultVerificationScheduler(): WeightedVerificationScheduler {
 }
 
 // ---------------------------------------------------------------------------
-// Local placement seam. `runVerificationCommands` with placement "runner"
-// never calls this; it exists so the legacy coordinator-local build/test
-// invocation has one named home (and one recording point in tests) instead
-// of ad-hoc exec calls scattered through the coordinator.
+// Local placement seam (NOT-1315): retained as a *type* only so existing
+// call sites/tests that pass a recording double keep compiling and can
+// prove it is never invoked. There is no production local executor:
+// `runVerificationCommands` rejects `"local"` placement without executing
+// anything, and no production caller supplies a `localBuild`.
 // ---------------------------------------------------------------------------
 
 export interface LocalVerificationResult {
@@ -144,22 +147,6 @@ export type LocalBuildRunner = (
   commands: string[],
   opts: { cwd: string; expectedSha: string }
 ) => Promise<LocalVerificationResult>;
-
-/** Production local placement: run each command sequentially in `cwd`. */
-export const execLocalVerificationCommands: LocalBuildRunner = async (commands, opts) => {
-  const results: VerificationCommandResult[] = [];
-  for (const command of commands) {
-    let outcome: VerificationCommandResult["outcome"] = "passed";
-    try {
-      await runShell("sh", ["-c", command], { cwd: opts.cwd, encoding: "utf8", timeout: DEFAULT_VERIFICATION_TIMEOUT_MS });
-    } catch (err) {
-      const code = (err as { code?: unknown }).code;
-      outcome = typeof code === "number" && code === 0 ? "passed" : "failed";
-    }
-    results.push({ command, outcome });
-  }
-  return { commands: results, artifacts: [] };
-};
 
 /** One scheduling-weight unit per command, at least one for an empty list. */
 export function verificationJobWeight(commands: string[]): number {
@@ -796,8 +783,8 @@ export function advanceVerificationOnce(opts: {
 // ---------------------------------------------------------------------------
 // Execution: submit/poll one weighted job pinned to the expected SHA and
 // fold its result into a receipt carrying command statuses, the final
-// event cursor, and artifacts. `placement: "local"` is the legacy path —
-// it calls only the local build seam and never the Runner client.
+// event cursor, and artifacts. `placement: "local"` is rejected (NOT-1315):
+// it never calls the Runner client and never executes commands locally.
 // ---------------------------------------------------------------------------
 
 export type VerificationPlacement = "runner" | "local";
@@ -816,7 +803,12 @@ export type VerificationRunOutcome =
 
 export interface RunVerificationCommandsOpts {
   client: VerificationRunnerClient;
-  localBuild: LocalBuildRunner;
+  /**
+   * NOT-1315: legacy recording seam only. Accepted for call-site/test
+   * compatibility and NEVER invoked — there is no local verification
+   * execution. Production callers omit it.
+   */
+  localBuild?: LocalBuildRunner;
   placement?: VerificationPlacement;
   issueId: string;
   sessionId: string;
@@ -1047,29 +1039,16 @@ export async function runVerificationCommands(
   const commands = opts.commands.map((c) => c.trim()).filter(Boolean);
 
   if ((opts.placement ?? "runner") === "local") {
-    const local = await opts.localBuild(commands, { cwd: opts.cwd, expectedSha });
-    const receipt: VerificationReceipt = {
-      headSha: expectedSha,
-      commands: local.commands,
-      recordedAt: now(),
-    };
-    const mismatch = correspondenceError(commands, local.commands);
-    if (mismatch) {
-      return blockedOutcome(
-        "incomplete_result",
-        `local verification result does not correspond to the requested commands: ${mismatch}`,
-        { ...diagnosticsFromReceipt(receipt, expectedSha), artifacts: local.artifacts },
-        receipt,
-        null
-      );
-    }
-    const evaluation = evaluateVerificationReceipt(receipt, expectedSha, { now: now(), maxAgeMs: opts.maxAgeMs });
-    if (evaluation.ok) return { ok: true, receipt, cursor: 0, jobId: null };
+    // NOT-1315: local verification execution was deleted. A local placement
+    // request blocks with diagnostics preserved — no command runs on the
+    // coordinator host and no receipt is fabricated.
     return blockedOutcome(
-      evaluation.code as Exclude<VerificationBlockCode, "ok" | "already_advanced">,
-      evaluation.reason,
-      { ...evaluation.diagnostics, artifacts: local.artifacts },
-      receipt,
+      "job_failed",
+      "local verification placement was removed (NOT-1315): verification requires a Runner job",
+      diagnosticsFromReceipt(null, expectedSha, {
+        error: "local verification placement removed; Runner required",
+      }),
+      null,
       null
     );
   }

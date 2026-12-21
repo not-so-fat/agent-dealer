@@ -1,22 +1,25 @@
 // packages/server/src/coordinator/spawn.ts
 //
-// The real per-runtime developer/reviewer CLI spawn wrapper. `runners/claude.ts`'s
-// runClaude/runCursor/runCodex are hardcoded to the legacy `Run` shape and a closed
-// plan|execute|reflect|qa mode union (design doc §Coordinator) — they cannot take a
-// developer/reviewer session's prompt/policy directly, so this is new spawn glue reusing
-// only the generic, already-role-agnostic pieces: `spawnCli` (process lifecycle) and
-// `buildDeveloperArgs`/`buildReviewerArgs` (per-runtime arg/permission generation, NOT-60).
+// The per-runtime developer/reviewer attempt spawn seam.
 //
-// `DeveloperSpawn`/`ReviewerSpawn` are the injectable seams — production code uses
-// `realDeveloperSpawn`/`realReviewerSpawn`, tests inject a fake so no paid CLI is ever
-// spawned in CI (the confirmed NOT-61/62 scope call: fake the agent session, keep
-// worktree/push/PR/review verification real).
+// NOT-1315: local worker execution was removed. `realDeveloperSpawn` /
+// `realReviewerSpawn` (the production attempt spawns) delegate to the
+// Runner-required dispatchers in runner-spawn.ts — attempts are leased
+// Runner jobs, never local CLI children, and dispatch fails closed
+// (`runner_required`) when the Runner is not enabled. The local spawnWorker
+// body survives only as `localReviewerSpawn`, the coordinator-local
+// browser-probe tool's spawn (reviewer-browser-probe.ts), which must drive a
+// browser against a coordinator-host preview and is not an attempt path.
+//
+// `DeveloperSpawn`/`ReviewerSpawn` are the injectable seams — production code
+// uses `realDeveloperSpawn`/`realReviewerSpawn`, tests inject a fake (or a
+// RunnerJobClient double) so no paid CLI is ever spawned in CI.
 import fs from "node:fs";
 import path from "node:path";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { isMetaClaudeCodeSession } from "@agent-dealer/shared";
 import { getTemporalLogsDir, getWorkerMcpConfigDir } from "../paths.js";
-import { resolveClaudeBin, resolveCodexBin, resolveCursorBin, resolveMuseBin } from "../cli-env.js";
+import { resolveClaudeBin, resolveCodexBin, resolveCursorBin } from "../cli-env.js";
 import { spawnCli } from "../runners/spawn-cli.js";
 import {
   getDefaultWorkerDeckGrantIssuer,
@@ -25,11 +28,12 @@ import {
   type WorkerDeckGrantIssuer,
 } from "../runners/scoped-grant.js";
 import { prepareEmberClaudeAttempt, type EmberClaudeAttempt } from "../runners/ember-claude.js";
-import { buildDeveloperArgs, buildReviewerArgs } from "./args.js";
+import { buildReviewerArgs } from "./args.js";
 import { assertReviewerReadOnly } from "./permissions.js";
 import { assertWorktreeCwd } from "./worktree-cwd-guard.js";
 import { extractResultTranscript } from "./usage.js";
-import { runMuseDeveloperSession, type MuseSessionSummary } from "./muse-spawn.js";
+import type { MuseSessionSummary } from "./muse-spawn.js";
+import { developerSpawnDispatcher, reviewerSpawnDispatcher } from "./runner-spawn.js";
 
 export interface DeveloperSpawnResult {
   exitCode: number;
@@ -53,7 +57,7 @@ export interface DeveloperSpawnResult {
    */
   muse?: MuseSessionSummary;
   /**
-   * NOT-1302: set only for a remote leased Runner job (flag-gated). Carries the
+   * NOT-1302/NOT-1315: set for every production attempt (leased Runner job). Carries the
    * fenced temporary ref + exact head the coordinator must import/verify before
    * publishing — the worker itself never advances the real branch or a PR.
    * `lost` means the Runner lease was lost (existing Dealer recovery policy
@@ -128,16 +132,15 @@ export interface DeveloperSpawnInput {
    */
   signal?: AbortSignal;
   /**
-   * Called with the spawned CLI's pid once it is running (NOT-124). The coordinator
-   * persists it on the worker session so recovery can check the process is actually gone
-   * before declaring it presumed dead — a laptop sleeping stops the heartbeat, not the CLI.
-   * Optional on the seam: a test's fake spawn simply never calls it, leaving the session
-   * with no pid, which recovery reads as "no evidence" and handles exactly as before.
+   * Called with a locally spawned CLI's pid once it is running (NOT-124).
+   * NOT-1315: production attempts are Runner jobs and never fire this — there
+   * is no local pid to record or poll (liveness is the Runner lease). The
+   * seam remains for test doubles and the coordinator-local browser probe.
    */
   onSpawn?: (pid: number) => void;
   /**
-   * NOT-1302: remote leased Runner job context (flag-gated; ignored by the
-   * local spawn). `role` distinguishes developer / reviewer / operator-round
+   * NOT-1302/NOT-1315: remote leased Runner job context (required for
+   * production attempts). `role` distinguishes developer / reviewer / operator-round
    * attempts for the per-job profile; `issueId` + `repo` fence the job to the
    * attempt's repo (credentials restricted to it); `baseSha` + `realBranch`
    * carry the temp-ref contract the coordinator verifies on import.
@@ -183,45 +186,51 @@ export type ReviewerSpawnResult = DeveloperSpawnResult;
 export type ReviewerSpawnInput = DeveloperSpawnInput;
 export type ReviewerSpawn = (input: ReviewerSpawnInput) => Promise<ReviewerSpawnResult>;
 
-const BIN_FOR: Record<Runtime, () => string> = {
+const BIN_FOR: Record<Exclude<Runtime, "muse_code">, () => string> = {
   claude_code: resolveClaudeBin,
   cursor_local: resolveCursorBin,
   codex_local: resolveCodexBin,
-  muse_code: resolveMuseBin,
-};
-
-export const realDeveloperSpawn: DeveloperSpawn = async (input) => {
-  // NOT-273: never spawn a worker outside a managed worktree — throws before
-  // any child process exists (the effect reports it as "could not start").
-  assertWorktreeCwd(input.cwd);
-  if (input.runtime === "muse_code") {
-    // NOT-278: isolated deck-configured exec attempt (prepareMuseAttempt); the shared serve
-    // lane cannot carry per-session deck/workspace identity, so it is never used here.
-    return runMuseDeveloperSession({
-      ...input,
-      maxModelSteps: input.maxModelSteps ?? undefined,
-      logPath: input.logPath ?? developerSessionLogPath(input.sessionId),
-    });
-  }
-  const args = buildDeveloperArgs(
-    input.runtime,
-    input.prompt,
-    input.model ?? undefined,
-    input.policy,
-    input.mcpConfigPath,
-    input.effort
-  );
-  const logPath = input.logPath ?? developerSessionLogPath(input.sessionId);
-  return spawnWorker(input, args, logPath);
 };
 
 /**
- * Asserts the read-only invariant on the generated args before every real reviewer spawn
- * — not just in tests — so a future change to `buildReviewerArgs`/`roleCeiling` that
- * loosens a reviewer's tools can never silently reach a live spawn.
+ * NOT-1315: production developer attempts are leased Runner jobs. The
+ * worktree-cwd guard still runs first (NOT-273: never dispatch an attempt
+ * outside a managed worktree — the coordinator imports its result there);
+ * the dispatcher then fails closed with `runner_required` when the Runner
+ * is not enabled, instead of spawning a local CLI.
+ */
+export const realDeveloperSpawn: DeveloperSpawn = async (input) => {
+  assertWorktreeCwd(input.cwd);
+  return developerSpawnDispatcher({
+    ...input,
+    logPath: input.logPath ?? developerSessionLogPath(input.sessionId),
+  });
+};
+
+/**
+ * NOT-1315: production reviewer attempts are leased Runner jobs (readonly
+ * per-job profile enforced Runner-side). Same fail-closed dispatch as the
+ * developer path.
  */
 export const realReviewerSpawn: ReviewerSpawn = async (input) => {
-  // NOT-273: same worktree-cwd guard as the developer path — throws before
+  assertWorktreeCwd(input.cwd);
+  return reviewerSpawnDispatcher({
+    ...input,
+    logPath: input.logPath ?? reviewerSessionLogPath(input.sessionId),
+  });
+};
+
+/**
+ * Coordinator-local reviewer spawn for the browser probe ONLY
+ * (reviewer-browser-probe.ts): the probe must run a reviewer CLI on this
+ * host against its local preview server, so it is a tool invocation, not a
+ * Dealer attempt. Asserts the read-only invariant on the generated args
+ * before every spawn — not just in tests — so a future change to
+ * `buildReviewerArgs`/`roleCeiling` that loosens a reviewer's tools can
+ * never silently reach a live spawn.
+ */
+export const localReviewerSpawn: ReviewerSpawn = async (input) => {
+  // NOT-273: same worktree-cwd guard as the attempt paths — throws before
   // any child process exists.
   assertWorktreeCwd(input.cwd);
   const args = buildReviewerArgs(
@@ -237,12 +246,18 @@ export const realReviewerSpawn: ReviewerSpawn = async (input) => {
   return spawnWorker(input, args, logPath);
 };
 
+/** Local probe spawn only (see `localReviewerSpawn`); attempts never reach here. */
 async function spawnWorker(
   input: DeveloperSpawnInput,
   args: string[],
   logPath: string
 ): Promise<DeveloperSpawnResult> {
   const { runtime, sessionId, cwd, prompt, timeoutMs, mcpEnv, signal, onSpawn } = input;
+  if (runtime === "muse_code") {
+    // buildReviewerArgs already threw for muse_code above; this guards the
+    // bin lookup if spawnWorker is ever reused for a developer-shaped input.
+    throw new Error("muse_code is not wired through the local probe spawn — its argv lives in coordinator/muse-spawn.ts");
+  }
   // NOT-1256: Ember Dev (claude_code + a Meta-served model) — Meta base URL/token, Ember model
   // aliases and a disposable CLAUDE_CONFIG_DIR, scoped to this one child. Prepared before any
   // other attempt state so a missing Meta key fails before anything is created or spawned.

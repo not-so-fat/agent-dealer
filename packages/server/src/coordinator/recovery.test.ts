@@ -169,7 +169,7 @@ test("recovery ignores a lease that has not expired", async () => {
   const issueId = newIssue();
   startWorkflow(issueId);
   claimWorkItem("healthy", { leaseMs: 600_000 });
-  assert.deepEqual(await recoverCoordinator({ now: Date.now() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAliveExpired: [], unverifiedOrphans: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
+  assert.deepEqual(await recoverCoordinator({ now: Date.now() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
 });
 
 test("recovery leaves a lease alone when a heartbeat renewed it after the snapshot", async () => {
@@ -184,7 +184,7 @@ test("recovery leaves a lease alone when a heartbeat renewed it after the snapsh
   refreshHeartbeat(devItem.id, claimed.leaseToken!, { leaseMs: 600_000 });
 
   const res = await recoverCoordinator({ now: Date.now() + 1_000 });
-  assert.deepEqual(res, { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAliveExpired: [], unverifiedOrphans: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
+  assert.deepEqual(res, { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
   assert.equal(getWorkItem(devItem.id)!.status, "leased");
 });
 
@@ -216,7 +216,7 @@ test("an expired lease past the infra-attempt limit is dead-lettered AND routed 
   assert.match(last.reason ?? "", /presumed dead/);
 
   // A second recovery pass is a no-op — the item is already dead, nothing to reclaim.
-  assert.deepEqual(await recoverCoordinator({ now: FUTURE() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAliveExpired: [], unverifiedOrphans: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
+  assert.deepEqual(await recoverCoordinator({ now: FUTURE() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
   assert.equal(
     listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
     1,
@@ -233,7 +233,7 @@ test("recovery loses its CAS to a worker that completed concurrently", async () 
   // Worker finishes just before recovery's transaction runs.
   finishWorkItem(devItem.id, claimed.leaseToken!, { status: "done", result: { kind: "no_pr" } });
 
-  assert.deepEqual(await recoverCoordinator({ now: FUTURE() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAliveExpired: [], unverifiedOrphans: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
+  assert.deepEqual(await recoverCoordinator({ now: FUTURE() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
   assert.equal(getWorkItem(devItem.id)!.status, "done");
 });
 
@@ -272,8 +272,6 @@ test("an expired lease on a usage-capped runtime is deferred, not dead-lettered 
       deadLettered: [],
       deferredForCap: [devItem.id],
       heldAlive: [],
-      heldAliveExpired: [],
-      unverifiedOrphans: [],
       heldAcrossClockJump: [],
       autoMergesFinalized: [],
       strandedReviewingRecovered: []});
@@ -292,7 +290,7 @@ test("an expired lease on a usage-capped runtime is deferred, not dead-lettered 
 });
 
 test("recoverCoordinator is a no-op on a clean queue", async () => {
-  assert.deepEqual(await recoverCoordinator({ now: FUTURE() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAliveExpired: [], unverifiedOrphans: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
+  assert.deepEqual(await recoverCoordinator({ now: FUTURE() }), { reclaimed: [], republished: [], deadLettered: [], deferredForCap: [], heldAlive: [], heldAcrossClockJump: [], autoMergesFinalized: [], strandedReviewingRecovered: [] });
 });
 
 /** Settles an issue's developer round so the test can park the issue in `reviewing`. */

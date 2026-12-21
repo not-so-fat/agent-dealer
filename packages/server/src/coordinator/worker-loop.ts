@@ -45,7 +45,6 @@ import { admitNext, checkRoleAgentHealthy } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { availabilityBlocksRouting } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
-import { runHeldWork } from "../power/host-awake-lifecycle.js";
 import {
   deferLeasedWorkItemForUsageCap,
   deferLeasedWorkItemForAgentUnhealthy,
@@ -163,7 +162,7 @@ function handleEffectFailure(itemId: string, leaseToken: string, error: unknown)
   })();
 }
 
-/** Test seam: replace the body inside the host-awake hold (lifecycle tests). */
+/** Test seam: replace the leased-attempt body (lifecycle tests). */
 let processWorkItemHeldForTests:
   | ((claimed: WorkItem, leaseToken: string) => Promise<void>)
   | null = null;
@@ -178,14 +177,13 @@ async function processWorkItem(claimed: WorkItem): Promise<void> {
   const leaseToken = claimed.leaseToken;
   if (!leaseToken) return; // not actually leased — defensive
 
-  // NOT-369: hold idle-sleep for the whole leased attempt (session + publish).
-  // runHeldWork releases on every outcome — clean exit, crash, timeout, kill.
-  await runHeldWork(() =>
-    (processWorkItemHeldForTests ?? processWorkItemHeld)(claimed, leaseToken)
-  );
+  // NOT-1315: no host-awake hold for attempts. The worker runs on the Runner;
+  // keeping the coordinator host awake cannot protect it and only masked
+  // sleep recovery. (Auto-merge's coordinator-local git/PR work still holds.)
+  await (processWorkItemHeldForTests ?? processWorkItemHeld)(claimed, leaseToken);
 }
 
-/** Drive the real processWorkItem path from lifecycle tests (fake held body). */
+/** Drive the real processWorkItem path from lifecycle tests (fake body). */
 export async function processWorkItemForTests(claimed: WorkItem): Promise<void> {
   await processWorkItem(claimed);
 }

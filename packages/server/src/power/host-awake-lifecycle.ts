@@ -1,13 +1,15 @@
 // NOT-369: production lifecycle seam for host-awake holds.
 //
-// Worker-loop / auto-merge call `runHeldWork`. Server startup calls
-// `registerHostAwakeShutdownCleanup`. Lifecycle tests drive those same
-// entry points (via processWorkItem / finalizeAutoMerge / a fake process)
+// NOT-1315: worker-loop attempts no longer hold (workers run on the Runner);
+// auto-merge calls `runHeldWork` for its coordinator-local git/PR work.
+// Server startup calls `registerHostAwakeShutdownCleanup`. Lifecycle tests
+// drive those same entry points (via finalizeAutoMerge / a fake process /
+// processWorkItem-for-tests, which must now observe NO hold for attempts)
 // so a removed finally or an unwired shutdown handler fails the suite.
 
 import { releaseAllHostAwake, withHostAwakeHold } from "./host-awake.js";
 
-/** Acquire → work → release. Used by worker-loop and auto-merge. */
+/** Acquire → work → release. Used by auto-merge (NOT-1315: not worker attempts). */
 export async function runHeldWork<T>(work: () => Promise<T>): Promise<T> {
   return withHostAwakeHold(work);
 }
