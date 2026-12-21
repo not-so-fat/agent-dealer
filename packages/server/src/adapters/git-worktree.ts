@@ -473,7 +473,7 @@ async function attemptRetryBaseMerge(opts: {
         "--no-verify-signatures",
         opts.baseSha,
       ],
-      boundMs
+      { timeout: boundMs }
     );
   } catch (err) {
     mergeError = (err as Error).message;
