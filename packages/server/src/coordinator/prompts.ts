@@ -590,6 +590,8 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
 }
 
 /** NOT-961: the operator round's rules and its required structured report. */
+const followUpRouting = "Use top-level - [ ] checkboxes for followUp.acceptanceCriteria. End each operator-only criterion with [operator]. If only host proof (such as a real sidebar screenshot), live access verification (such as authenticated GitHub access), or other operator evidence remains, tag every criterion [operator] so Dealer sends a check to the owning leader’s ledger. Leave coding, test and documentation work untagged for developer intake.";
+
 export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]): string[] {
   if (!op) return [];
   const lines = [
@@ -623,6 +625,7 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
       `\`\`\`\`operator-round`,
       `{"findings":[{"fingerprint":"...","disposition":"fixed"|"follow_up"|"rejected","blocking":true|false,"rationale":"...","followUp":{"title":"...","description":"...","acceptanceCriteria":"- [ ] ..."}}],"validation":{"commands":[{"command":"...","result":"pass"|"fail"|"expected_fail"|"unavailable","summary":"..."}],"passed":true|false},"finalSha":"<full sha>","exception":null}`,
       `\`\`\`\``,
+      followUpRouting,
       `The \`followUp\` field belongs only to \`follow_up\` findings: for \`fixed\` and \`rejected\` findings omit \`followUp\` entirely — never send \`"followUp": null\`. (Dealer accepts an explicit null on a fixed finding as omitted, but every \`follow_up\` finding must carry a \`followUp\` proposal object — a missing, null or malformed proposal on a \`follow_up\` finding holds the round.)`,
       `For an exception use \`"exception":{"kind":"wrong_spec"|"contradictory_spec"|"unbuildable_spec"|"needs_production_data"|"needs_secrets","question":"...","replacement":{"title":"...","description":"...","acceptanceCriteria":"..."}}\`.`,
       `Report the current \`git rev-parse HEAD\` as \`finalSha\` and repeat the validation results already recorded for this head.`,
@@ -636,7 +639,7 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
     `Rules:`,
     `1. First decide whether the frozen spec is wrong, contradictory or unbuildable, or whether a repair needs production data or secrets. If so, STOP before any edit: commit nothing and report an \`exception\` with exactly one plain question (never include secret values) and, when you can, a corrected replacement proposal (title, description, acceptance criteria) — the frozen issue is closed, never rewritten.`,
     `2. Otherwise classify each finding with a rationale: \`blocking: true\` only for a defect you can reproduce against the frozen contract. Fix every blocking defect once (disposition \`fixed\`) with the smallest change; do not touch anything else.`,
-    `3. Every non-blocking finding gets disposition \`follow_up\` (with a \`followUp\` title, description and acceptance criteria — Dealer files it as a linked issue) or \`rejected\` (not a defect against the contract, with why). Do not implement follow-ups here.`,
+    `3. Every non-blocking finding gets disposition \`follow_up\` (with a \`followUp\` title, description and acceptance criteria) or \`rejected\` (not a defect against the contract, with why). Do not implement follow-ups here.`,
     `4. Validate locally even when nothing needed fixing: run the targeted tests for the change and record only commands run at the final head with their result. Commit your fixes, then report the final \`git rev-parse HEAD\` as \`finalSha\`. Use result \`"expected_fail"\` only for a before-fix reproduction run — pair it with a \`pass\` entry for the exact same command run at the final head. Use result \`"unavailable"\` (with a \`summary\` saying why) for a command the sandbox cannot run (no network, Postgres, browser or listening sockets) — an operator is asked to run it and paste the output. Never record a before-fix reproduction or a sandbox-unavailable command as \`fail\`. A command that ran at the final head and failed means \`passed: false\` — never report a failed validation or an unfixed blocker as passed.`,
     ``,
     `After the pr-description block, end with exactly one block fenced by four backticks whose info string is \`operator-round\`, containing only this JSON:`,
@@ -647,6 +650,7 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
     // NOT-991: the example shape above carries `followUp` on every finding, and
     // sessions copied it as `"followUp": null` for fixed findings — rejected by the
     // schema. Say plainly that the field is omitted, not nulled, off follow_up.
+    followUpRouting,
     `The \`followUp\` field belongs only to \`follow_up\` findings: for \`fixed\` and \`rejected\` findings omit \`followUp\` entirely — never send \`"followUp": null\`. (Dealer accepts an explicit null on a fixed finding as omitted, but every \`follow_up\` finding must carry a \`followUp\` proposal object — a missing, null or malformed proposal on a \`follow_up\` finding holds the round.)`,
     ``
   );
