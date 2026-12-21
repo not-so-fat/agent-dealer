@@ -264,11 +264,15 @@ case_verify_missing_start() {
 case_changes_workflow() {
   # A PR touching the workflow itself plus docs must classify as code=true,
   # or verify is skipped and leaves no timing/boot/count evidence at that head.
+  # The canned list mirrors this branch's exact changed-file set vs main
+  # (.github/workflows/ci.yml, docs/TESTING.md, scripts/probe-ci-budgets.sh),
+  # so the branch itself can never land as "docs-only" with verify skipped.
   # The detector writes code= to $GITHUB_OUTPUT (not stdout), so assert there.
   reset_case
   EVENT_NAME=pull_request
   PROBE_CHANGED_FILES='.github/workflows/ci.yml
-docs/TESTING.md'
+docs/TESTING.md
+scripts/probe-ci-budgets.sh'
   run_block "$CHANGES_BLOCK"
   local ok=1 detail=""
   [ "$CASE_EXIT" -eq 0 ] || { ok=0; detail="exit=$CASE_EXIT want=0"; }
@@ -305,4 +309,3 @@ done
 
 echo "probe-ci-budgets: $PASS passed, $FAIL failed (workflow: $CI_YML)"
 [ "$FAIL" -eq 0 ]
-
