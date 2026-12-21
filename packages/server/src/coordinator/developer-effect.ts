@@ -67,6 +67,8 @@ import {
   mergeBase,
   branchExists,
   pushBranchRef,
+  pushCommitToRef,
+  cleanupRunnerAttemptRef,
   revParseHead,
   revParseRef,
   fetchRef,
@@ -136,6 +138,20 @@ import {
   shouldCarryVerificationReceipt,
   type VerificationReceipt,
 } from "./verification-receipt.js";
+import {
+  DEFAULT_VERIFICATION_MAX_AGE_MS,
+  VERIFICATION_DIAGNOSTICS_KIND,
+  advanceVerificationOnce,
+  evaluateVerificationReceipt,
+  execLocalVerificationCommands,
+  getVerificationRunnerClient,
+  isVerificationRunnerEnabled,
+  runVerificationCommands,
+  verificationAdvanceKey,
+  type LocalBuildRunner,
+  type VerificationBlockCode,
+  type VerificationRunnerClient,
+} from "./verification-runner.js";
 import { persistRedFirstProof, rebindRedFirstProofToPublishedHead } from "./red-first.js";
 
 export { readRedFirstProof } from "./red-first.js";
@@ -261,6 +277,26 @@ export interface DeveloperEffectDeps {
   /** NOT-355: test seam for the pre-publish `git merge-tree` probe; production
    * execFiles real git. */
   probeGitExec?: ProbeGitExec;
+  /** NOT-1303: weighted Runner verification offload seam (only consulted when
+   * `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on; production defaults to
+   * the HTTP Runner client and the local exec placement, which runner mode
+   * never calls). */
+  verificationRunner?: {
+    client?: VerificationRunnerClient;
+    localBuild?: LocalBuildRunner;
+    commands?: string[];
+    timeoutMs?: number;
+    pollIntervalMs?: number;
+    pollSleep?: (ms: number) => Promise<void>;
+    maxAgeMs?: number;
+    /** Test seam for the pre-submit pin export; production pushes the pinned
+     * SHA to the job's temp ref (see `persistVerificationReceiptIfAny`). */
+    publishPin?: (job: { expectedSha?: string; ref: string }) => Promise<void>;
+    /** Test seam for the post-run pin-ref deletion; production deletes the
+     * job's temp ref after every terminal outcome (see
+     * `persistVerificationReceiptIfAny`). */
+    cleanupPin?: (job: { expectedSha?: string; ref: string }) => Promise<void>;
+  };
 }
 
 // NOT-1302: the default spawn dispatches to a leased Runner job when the
@@ -333,26 +369,139 @@ async function bestEffortUpdatePrBody(opts: {
 /** NOT-130: mine + persist a SHA-scoped suite receipt while the worktree still exists.
  * Tip-tree equivalence: only vouch for HEAD when the tree is clean — a green suite on a
  * dirty checkout must not be reloaded as tip evidence after a later clean/revert.
- * Returns the persisted receipt so the caller can record its checkpoint. */
+ * Returns the persisted receipt so the caller can record its checkpoint.
+ *
+ * NOT-1303: when verification offload is enabled, the commands run as an
+ * isolated weighted Runner job pinned to HEAD instead of being trusted from
+ * the session log — no local build spawn happens on this path. A matching
+ * successful receipt persists (once per advance key) and is returned; a
+ * rejected run persists its diagnostics and returns `blocked` so the push
+ * gate below refuses PR advancement with the evidence intact. Policy and
+ * git checks remain coordinator-side either way. */
 async function persistVerificationReceiptIfAny(opts: {
   issueId: string;
   sessionId: string;
   logPath: string;
   worktreePath: string;
-}): Promise<VerificationReceipt | null> {
+  repo: string;
+  verification?: DeveloperEffectDeps["verificationRunner"];
+  /** Attempt abort signal: forwarded so a cancelled attempt cancels its
+   * queued/running verification job instead of polling it forever. */
+  signal?: AbortSignal;
+}): Promise<{
+  receipt: VerificationReceipt | null;
+  blocked: { code: VerificationBlockCode; reason: string } | null;
+}> {
   const clean = await isWorktreeClean(opts.worktreePath).catch(() => false);
-  if (!clean) return null;
+  if (!clean) return { receipt: null, blocked: null };
   const headShaHint = await revParseHead(opts.worktreePath).catch(() => null);
-  const receipt = extractVerificationReceiptFromLog(opts.logPath, { headShaHint });
-  if (!receipt) return null;
-  createIssueArtifact({
+  if (!headShaHint) return { receipt: null, blocked: null };
+
+  if (!isVerificationRunnerEnabled()) {
+    const receipt = extractVerificationReceiptFromLog(opts.logPath, { headShaHint });
+    if (!receipt) return { receipt: null, blocked: null };
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.sessionId,
+      kind: VERIFICATION_RECEIPT_KIND,
+      author: "system",
+      content: receipt,
+    });
+    return { receipt, blocked: null };
+  }
+
+  const verification = opts.verification;
+  const maxAgeMs = verification?.maxAgeMs ?? DEFAULT_VERIFICATION_MAX_AGE_MS;
+  const mined = extractVerificationReceiptFromLog(opts.logPath, { headShaHint });
+  const minedCommands = mined?.commands.map((c) => c.command) ?? [];
+  const commands =
+    verification?.commands ?? (minedCommands.length ? minedCommands : ["npm run typecheck", "npm test"]);
+  const outcome = await runVerificationCommands({
+    client: verification?.client ?? getVerificationRunnerClient(opts.worktreePath),
+    localBuild: verification?.localBuild ?? execLocalVerificationCommands,
+    placement: "runner",
     issueId: opts.issueId,
-    workerSessionId: opts.sessionId,
-    kind: VERIFICATION_RECEIPT_KIND,
-    author: "system",
-    content: receipt,
+    sessionId: opts.sessionId,
+    repo: opts.repo,
+    expectedSha: headShaHint,
+    commands,
+    cwd: opts.worktreePath,
+    timeoutMs: verification?.timeoutMs,
+    pollIntervalMs: verification?.pollIntervalMs,
+    pollSleep: verification?.pollSleep,
+    maxAgeMs,
+    signal: opts.signal,
+    // Verification runs before the real branch is pushed, so the pinned
+    // local tip is not fetchable yet — export it to the job's temp ref
+    // first (a salvaged/new commit, or a cleaned-up attempt ref, would
+    // otherwise leave the disposable checkout with nothing to fetch).
+    publishPin:
+      verification?.publishPin ??
+      (async (job) => {
+        const pushed = await pushCommitToRef({
+          cwd: opts.worktreePath,
+          sha: job.expectedSha ?? headShaHint,
+          ref: job.ref,
+        });
+        if (!pushed.ok) throw new Error(pushed.reason);
+      }),
+    // The pin ref holds an unpublished commit: delete it after every
+    // terminal outcome (success, failure, cancellation, transport) so
+    // enabled verification never leaks one remote ref per run. The
+    // runner treats cleanup as best-effort; a miss here is recovered by
+    // the next attempt import cleaning the same ref.
+    cleanupPin:
+      verification?.cleanupPin ??
+      (async (job) => {
+        await cleanupRunnerAttemptRef({ repo: opts.worktreePath, ref: job.ref });
+      }),
   });
-  return receipt;
+  if (!outcome.ok) {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.sessionId,
+      kind: VERIFICATION_DIAGNOSTICS_KIND,
+      author: "system",
+      content: { code: outcome.code, reason: outcome.reason, ...outcome.diagnostics },
+    });
+    return { receipt: null, blocked: { code: outcome.code, reason: outcome.reason } };
+  }
+  const priorArt = latestIssueArtifact(opts.issueId, VERIFICATION_RECEIPT_KIND);
+  let previousKey: string | null = null;
+  if (priorArt?.contentJson) {
+    try {
+      previousKey = verificationAdvanceKey(parseVerificationReceipt(JSON.parse(priorArt.contentJson)));
+    } catch {
+      previousKey = null;
+    }
+  }
+  const advance = advanceVerificationOnce({
+    previousKey,
+    receipt: outcome.receipt,
+    expectedSha: headShaHint,
+    maxAgeMs,
+    expectedCommands: commands,
+  });
+  if (!advance.advance && advance.code !== "already_advanced") {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.sessionId,
+      kind: VERIFICATION_DIAGNOSTICS_KIND,
+      author: "system",
+      content: { code: advance.code, reason: advance.reason, ...advance.diagnostics },
+    });
+    return { receipt: null, blocked: { code: advance.code, reason: advance.reason } };
+  }
+  if (advance.advance) {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.sessionId,
+      kind: VERIFICATION_RECEIPT_KIND,
+      author: "system",
+      content: outcome.receipt,
+    });
+  }
+  return { receipt: outcome.receipt, blocked: null };
 }
 
 function loadPriorVerificationReceipt(
@@ -2072,12 +2221,18 @@ export async function runDeveloperEffect(
 
     // NOT-130: record suite evidence even when the session later fails/times out — an
     // interrupted-but-verified tip must carry the receipt into the retry prompt.
-    const verificationReceipt = await persistVerificationReceiptIfAny({
-      issueId: issue.id,
-      sessionId,
-      logPath: spawned.logPath,
-      worktreePath,
-    });
+    // `let`: a dirty successful attempt is salvaged into a commit below (NOT-275),
+    // moving HEAD — verification then reruns against the salvaged SHA there.
+    let { receipt: verificationReceipt, blocked: verificationBlocked } =
+      await persistVerificationReceiptIfAny({
+        issueId: issue.id,
+        sessionId,
+        logPath: spawned.logPath,
+        worktreePath,
+        repo: issue.repo,
+        verification: deps.verificationRunner,
+        signal: ctx.signal,
+      });
 
     // NOT-172: durable checkpoints at the existing post-session success points.
     // All read-only and idempotent per (session, kind): when the sampler already
@@ -2413,6 +2568,7 @@ export async function runDeveloperEffect(
     // first (same mechanism as the crash/timeout path above): on success fall
     // through to push/PR as if the agent had committed itself; only when the
     // salvage commit itself fails do we escalate dirty_worktree with recovery.
+    let salvagedSha: string | null = null;
     if (!(await isWorktreeClean(worktreePath))) {
       const salvaged = await salvageDirtyWorktree(worktreePath, "crash");
       if (!salvaged.ok) {
@@ -2423,6 +2579,7 @@ export async function runDeveloperEffect(
           recoveryCommands: dirtyWorktreeRecoveryCommands(repoPath, worktreePath),
         };
       }
+      salvagedSha = salvaged.commitSha;
       // NOT-172: durable salvage-commit checkpoint at the existing success point.
       try {
         emitCheckpointObserved({
@@ -2443,10 +2600,66 @@ export async function runDeveloperEffect(
       }
     }
 
+    // NOT-1303 repair: the first verification pass ran while the worktree was
+    // still dirty, so it produced neither a receipt nor blocked diagnostics —
+    // and the salvage commit above just moved HEAD to a SHA no Runner job has
+    // verified. Rerun verification now, pinned to the final salvaged SHA, so
+    // a dirty successful attempt can advance exactly like a self-committed
+    // one; a rejected rerun persists its diagnostics here and blocks below.
+    if (isVerificationRunnerEnabled() && salvagedSha && !verificationReceipt && !verificationBlocked) {
+      const rerun = await persistVerificationReceiptIfAny({
+        issueId: issue.id,
+        sessionId,
+        logPath: spawned.logPath,
+        worktreePath,
+        repo: issue.repo,
+        verification: deps.verificationRunner,
+        signal: ctx.signal,
+      });
+      verificationReceipt = rerun.receipt;
+      verificationBlocked = rerun.blocked;
+      if (verificationReceipt) {
+        try {
+          emitCheckpointObserved({
+            issueId: issue.id,
+            workflowInstanceId: instance.id,
+            workerSessionId: sessionId,
+            role: "developer",
+            stage,
+            round,
+            kind: "verification_receipt",
+            observedSha: verificationReceipt.headSha,
+          });
+        } catch {
+          // checkpoint evidence must never fail the attempt itself
+        }
+      }
+    }
+
     const ahead = await commitsAhead({ worktreePath, baseRef: `origin/${baseBranch}` });
     if (ahead === 0) {
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "no_pr" };
+    }
+
+    // NOT-1303: with verification offload on, PR advancement requires the
+    // offloaded receipt to still match the current HEAD and be fresh —
+    // wrong SHA, a failed command, a missing result, or a stale receipt
+    // stops here with diagnostics preserved (artifact + this reason) and
+    // the worktree left in place; nothing is pushed.
+    if (isVerificationRunnerEnabled()) {
+      const headNow = await revParseHead(worktreePath).catch(() => null);
+      const evaluation = verificationBlocked
+        ? { ok: false as const, code: verificationBlocked.code, reason: verificationBlocked.reason }
+        : evaluateVerificationReceipt(verificationReceipt, headNow ?? "", {
+            maxAgeMs: deps.verificationRunner?.maxAgeMs ?? DEFAULT_VERIFICATION_MAX_AGE_MS,
+          });
+      if (!evaluation.ok) {
+        return {
+          kind: "session_failed",
+          reason: `verification offload blocked PR advancement (${evaluation.code}): ${evaluation.reason}`,
+        };
+      }
     }
 
     // NOT-355: a branch never pushed before (no PR can exist yet) is probed against
