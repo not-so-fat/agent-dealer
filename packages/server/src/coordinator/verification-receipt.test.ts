@@ -404,6 +404,81 @@ test("formatVerificationReceiptSection names the tip and keeps skip optional", (
   assert.match(section, /Do not re-run an unchanged green suite by default/);
 });
 
+// NOT-1303: offloaded verification shapes are declared locally (not imported
+// from ./verification-runner.js) so this fixture still compiles against the
+// pre-feature base — there it fails on the behavioral assertions below
+// (no Runner offload exists, receipts carry no runner cursor/artifacts),
+// not on a missing-module import error.
+type VRunnerStatus = "queued" | "running" | "succeeded" | "failed" | "timed_out" | "lost" | "cancelled";
+interface VJob {
+  version: 1;
+  jobId: string;
+  issueId: string;
+  sessionId: string;
+  role: string;
+  repo: string;
+  expectedSha: string;
+  commands: string[];
+  weight: number;
+  timeoutMs: number;
+}
+interface VCommandOutcome {
+  command: string;
+  outcome: "passed" | "failed" | "unknown";
+  detail?: string;
+  artifacts?: string[];
+}
+interface VJobResult {
+  headSha: string;
+  commands: VCommandOutcome[];
+  artifacts: string[];
+  exitCode: number;
+}
+interface VJobView {
+  jobId: string;
+  status: VRunnerStatus;
+  cursor: number;
+  events: { seq: number; chunk: string }[];
+  result: VJobResult | null;
+  error: string | null;
+}
+interface VRunnerClient {
+  submit(job: VJob): Promise<VJobView>;
+  get(jobId: string, cursor: number): Promise<VJobView>;
+  cancel(jobId: string): Promise<void>;
+}
+/** Scripted Runner double: queued -> running (events) -> scripted terminal. */
+class FakeVerificationRunner implements VRunnerClient {
+  submits: VJob[] = [];
+  gets: { jobId: string; cursor: number }[] = [];
+  cancels: string[] = [];
+  steps = new Map<string, number>();
+  constructor(
+    private settle: (job: VJob) => { status: VRunnerStatus; result: VJobResult | null; error: string | null }
+  ) {}
+  async submit(job: VJob): Promise<VJobView> {
+    this.submits.push(job);
+    this.steps.set(job.jobId, 0);
+    return { jobId: job.jobId, status: "queued", cursor: 0, events: [], result: null, error: null };
+  }
+  async get(jobId: string, cursor: number): Promise<VJobView> {
+    this.gets.push({ jobId, cursor });
+    const job = this.submits.find((j) => j.jobId === jobId)!;
+    const step = (this.steps.get(jobId) ?? 0) + 1;
+    this.steps.set(jobId, step);
+    const events = step === 1 ? [{ seq: 1, chunk: "typecheck ok\n" }] : step === 2 ? [{ seq: 2, chunk: "tests ok\n" }] : [];
+    const fresh = events.filter((e) => e.seq > cursor);
+    if (step <= 2) {
+      return { jobId, status: "running", cursor: fresh.length ? fresh[fresh.length - 1]!.seq : cursor, events: fresh, result: null, error: null };
+    }
+    const terminal = this.settle(job);
+    return { jobId, status: terminal.status, cursor: 2, events: [], result: terminal.result, error: terminal.error };
+  }
+  async cancel(jobId: string): Promise<void> {
+    this.cancels.push(jobId);
+  }
+}
+
 test("formatVerificationReceiptSection scopes skip guidance when outcomes are mixed", () => {
   const section = formatVerificationReceiptSection({
     headSha: SHA,
@@ -415,4 +490,178 @@ test("formatVerificationReceiptSection scopes skip guidance when outcomes are mi
   }).join("\n");
   assert.doesNotMatch(section, /Do not re-run an unchanged green suite by default/);
   assert.match(section, /Treat only commands marked passed as already green/);
+});
+
+// NOT-1303 golden (+1 logical scenario): coordinator verification commands run
+// as isolated weighted Runner jobs pinned to the expected SHA — never as a
+// local build spawn — and the returned command/status/cursor/artifacts land
+// on the verification receipt. A matching successful receipt advances
+// verification exactly once; wrong SHA, a failed command, a missing result,
+// or a stale receipt never advances and keeps its diagnostics.
+test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; matching receipt advances once, wrong/failed/missing/stale never advance", async () => {
+  const specifier = "./verification-runner.js";
+  const mod = (await import(specifier).catch(() => null)) as unknown as {
+    runVerificationCommands?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    evaluateVerificationReceipt?: (
+      receipt: unknown,
+      expectedSha: string,
+      opts?: { now?: string; maxAgeMs?: number }
+    ) => { ok: boolean; code: string; reason: string; diagnostics?: Record<string, unknown> };
+    advanceVerificationOnce?: (opts: {
+      previousKey: string | null;
+      receipt: unknown;
+      expectedSha: string;
+      now?: string;
+      maxAgeMs?: number;
+    }) => { advance: boolean; code: string; reason: string; key: string | null };
+    isVerificationRunnerEnabled?: (env?: NodeJS.ProcessEnv) => boolean;
+  } | null;
+  const probes: string[] = [];
+  const parsedRunner = (
+    parseVerificationReceipt({
+      headSha: SHA,
+      commands: [{ command: "npm test", outcome: "passed" }],
+      recordedAt: "2026-12-20T00:00:00.000Z",
+      runner: { jobId: "dealer-verify:probe", cursor: 3, weight: 1, artifacts: ["artifact://probe"] },
+    }) as unknown as { runner?: { jobId?: string; cursor?: number; artifacts?: string[] } } | null
+  )?.runner;
+  if (parsedRunner?.jobId !== "dealer-verify:probe" || parsedRunner?.cursor !== 3) {
+    probes.push("verification receipts carry no Runner job/cursor evidence, so an offloaded run cannot be audited or resumed");
+  }
+  if (!mod?.runVerificationCommands || !mod?.evaluateVerificationReceipt || !mod?.advanceVerificationOnce) {
+    probes.push("no verification Runner offload exists: coordinator build/test commands cannot move to isolated weighted jobs");
+    assert.deepEqual(probes, [], `NOT-1303 pre-fix behavior: ${probes.join("; ")}`);
+  }
+  const runVerificationCommands = mod!.runVerificationCommands!;
+  const evaluateVerificationReceipt = mod!.evaluateVerificationReceipt!;
+  const advanceVerificationOnce = mod!.advanceVerificationOnce!;
+  assert.equal(mod!.isVerificationRunnerEnabled!({}), false, "verification offload stays off by default (no remote access by default)");
+  assert.equal(mod!.isVerificationRunnerEnabled!({ AGENT_DEALER_VERIFICATION_RUNNER_ENABLED: "1" }), true);
+
+  const NOW = "2026-12-20T00:00:00.000Z";
+  const COMMANDS = ["npm run typecheck", "npm test -w packages/server -- coordinator/verification-receipt.test.ts"];
+  const localBuildCalls: string[][] = [];
+  const localBuild = async (commands: string[]) => {
+    localBuildCalls.push([...commands]);
+    return { commands: commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [] as string[] };
+  };
+  const runOpts = (client: VRunnerClient) => ({
+    client: client as unknown as never,
+    localBuild: localBuild as unknown as never,
+    placement: "runner",
+    issueId: "issue-1303",
+    sessionId: "session-1303",
+    repo: "acme/app",
+    expectedSha: SHA,
+    commands: COMMANDS,
+    cwd: "/tmp/dealer-not1303",
+    pollIntervalMs: 1,
+    timeoutMs: 60_000,
+    now: () => NOW,
+  });
+
+  // Matching success: pinned, weighted, cursor-resumed, artifacts returned.
+  const okRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: job.commands.map((command) => ({ command, outcome: "passed" as const, artifacts: ["artifact://runner-log-1"] })),
+      artifacts: ["artifact://runner-log-1"],
+      exitCode: 0,
+    },
+    error: null,
+  }));
+  const okOutcome = (await runVerificationCommands(runOpts(okRunner))) as unknown as {
+    ok: boolean;
+    receipt?: { headSha: string; commands: VCommandOutcome[]; recordedAt: string; runner?: { jobId: string; cursor: number; weight: number; artifacts: string[] } };
+  };
+  assert.equal(localBuildCalls.length, 0, "recording adapter shows no local build spawn for an offloaded verification");
+  assert.equal(okRunner.submits.length, 1);
+  const job = okRunner.submits[0]!;
+  assert.equal(job.role, "verification");
+  assert.equal(job.expectedSha, SHA, "verification job is pinned to the expected SHA");
+  assert.deepEqual(job.commands, COMMANDS);
+  assert.equal(job.weight, COMMANDS.length, "verification job carries its scheduling weight");
+  assert.deepEqual(okRunner.gets.map((g) => g.cursor), [0, 1, 2], "stream resumes from the event cursor without refetching delivered events");
+  assert.equal(okOutcome.ok, true);
+  const receipt = okOutcome.receipt!;
+  assert.equal(receipt.headSha, SHA);
+  assert.ok(receipt.commands.every((c) => c.outcome === "passed"));
+  assert.equal(receipt.recordedAt, NOW);
+  assert.equal(receipt.runner?.jobId, job.jobId);
+  assert.equal(receipt.runner?.cursor, 2, "receipt returns the final event cursor");
+  assert.equal(receipt.runner?.weight, COMMANDS.length);
+  assert.deepEqual(receipt.runner?.artifacts, ["artifact://runner-log-1"], "receipt returns the job artifacts");
+
+  const evaluation = evaluateVerificationReceipt(receipt, SHA, { now: NOW });
+  assert.equal(evaluation.ok, true);
+  assert.equal(evaluation.code, "ok");
+  const firstAdvance = advanceVerificationOnce({ previousKey: null, receipt, expectedSha: SHA, now: NOW });
+  assert.equal(firstAdvance.advance, true, "matching successful receipt advances verification");
+  assert.ok(firstAdvance.key);
+  const secondAdvance = advanceVerificationOnce({ previousKey: firstAdvance.key, receipt, expectedSha: SHA, now: NOW });
+  assert.equal(secondAdvance.advance, false, "the same receipt never advances verification twice");
+  assert.equal(secondAdvance.code, "already_advanced");
+
+  // Wrong SHA: never advances; diagnostics (job, cursor, reported head) survive.
+  const wrongRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: { headSha: SHA2, commands: job.commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [], exitCode: 0 },
+    error: null,
+  }));
+  const wrongOutcome = (await runVerificationCommands(runOpts(wrongRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+    receipt?: unknown;
+  };
+  assert.equal(wrongOutcome.ok, false);
+  assert.equal(wrongOutcome.code, "wrong_sha");
+  assert.equal(wrongOutcome.diagnostics?.resultHeadSha, SHA2);
+  assert.equal(wrongOutcome.diagnostics?.jobId, wrongRunner.submits[0]!.jobId);
+  assert.equal(wrongOutcome.diagnostics?.cursor, 2);
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: wrongOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
+  assert.equal(localBuildCalls.length, 0, "a rejected offload never falls back to a local build spawn");
+
+  // Failed command: never advances; the failed receipt rides along as diagnostics.
+  const failedRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: job.commands.map((command, i) => ({ command, outcome: i === 0 ? ("passed" as const) : ("failed" as const) })),
+      artifacts: ["artifact://runner-log-2"],
+      exitCode: 1,
+    },
+    error: null,
+  }));
+  const failedOutcome = (await runVerificationCommands(runOpts(failedRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+    receipt?: { commands: VCommandOutcome[] } | null;
+  };
+  assert.equal(failedOutcome.ok, false);
+  assert.equal(failedOutcome.code, "failed_command");
+  assert.equal(failedOutcome.receipt?.commands.some((c) => c.outcome === "failed"), true, "failed-command diagnostics are preserved on the receipt");
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: failedOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
+
+  // Missing result (job failed): never advances; the Runner error survives.
+  const missingRunner = new FakeVerificationRunner(() => ({ status: "failed", result: null, error: "runner exploded" }));
+  const missingOutcome = (await runVerificationCommands(runOpts(missingRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+    receipt?: unknown;
+  };
+  assert.equal(missingOutcome.ok, false);
+  assert.equal(missingOutcome.code, "job_failed");
+  assert.equal(missingOutcome.diagnostics?.error, "runner exploded");
+  assert.equal(missingOutcome.diagnostics?.jobId, missingRunner.submits[0]!.jobId);
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: null, expectedSha: SHA, now: NOW }).code, "missing");
+
+  // Stale: a once-green receipt older than the freshness bound never advances.
+  const stale = evaluateVerificationReceipt(receipt, SHA, { now: "2026-12-20T02:00:00.000Z", maxAgeMs: 3_600_000 });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, "stale");
+  assert.equal(localBuildCalls.length, 0, "no boundary case spawned a local build");
 });
