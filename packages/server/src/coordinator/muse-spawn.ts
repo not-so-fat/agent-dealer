@@ -502,81 +502,98 @@ export async function runMuseDeveloperSession(
     attempt.cleanup();
   }
 
-  const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : spawned.transcript;
-  // Only remap a linger kill to exit 0 when the primary run's terminal was actually
-  // seen — a spurious linger (e.g. armed on a secondary run) must keep the real
-  // signal exit so parseMuseRun does not invent a clean "exited 0 without terminal".
-  const lingerAsCleanExit = spawned.lingeredAfterTerminal && primaryTerminal.sawPrimaryTerminal();
-  const parseExit = spawned.timedOut ? null : lingerAsCleanExit ? 0 : spawned.exitCode;
-  const { stdout, stderr } = splitSpawnLog(rawLog);
-  const run = parseMuseRun({
-    stdout,
-    stderr,
-    exitCode: parseExit,
-    sessionLog,
-    expectedModel: model,
-    lineTs,
-    // Log-write time: every normalized event below carries a `ts`, stream-derived
-    // where the arrival was observed, this fallback everywhere else.
-    now: new Date().toISOString(),
-  });
-  const cronCalls = run.tools.map((t) => t.name).filter((n): n is string => n !== null && CRON_TOOL_RE.test(n));
-
-  const summary: MuseSessionSummary = {
-    museSessionId: input.sessionId,
-    requestedModel: model,
-    confirmedModel: run.confirmedModel,
-    usage: run.usage,
-    failure: run.failure,
-    cronCalls,
-    runCount: run.runCount,
-    rawLogPath: null,
-    firstOutputMs: spawned.firstOutputMs,
-    lastActivityAt: spawned.lastActivityAt,
-    idleTimedOut: spawned.idleTimedOut,
-    lingeredAfterTerminal: spawned.lingeredAfterTerminal,
-    toolCallCount: run.tools.length,
-    lastToolName: run.tools.length > 0 ? (run.tools[run.tools.length - 1].name ?? null) : null,
-  };
-
-  // The raw envelopes stay as evidence; the log path every reader knows becomes the normalized stream.
-  const rawLogPath = `${logPath.replace(/\.ndjson$/, "")}.muse-raw.jsonl`;
+  // NOT-1338: every post-spawn step below (raw-log read, parse, normalized
+  // log write) runs under locally issued grant ownership. A throw here must
+  // revoke the grant — exactly once, as in the spawn branch — instead of
+  // discarding a still-live bearer when the attempt config is already gone.
   try {
-    fs.writeFileSync(rawLogPath, rawLog);
-    summary.rawLogPath = rawLogPath;
-  } catch {
-    // evidence copy is best-effort; the normalized log below still carries the outcome
+    const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : spawned.transcript;
+    // Only remap a linger kill to exit 0 when the primary run's terminal was actually
+    // seen — a spurious linger (e.g. armed on a secondary run) must keep the real
+    // signal exit so parseMuseRun does not invent a clean "exited 0 without terminal".
+    const lingerAsCleanExit = spawned.lingeredAfterTerminal && primaryTerminal.sawPrimaryTerminal();
+    const parseExit = spawned.timedOut ? null : lingerAsCleanExit ? 0 : spawned.exitCode;
+    const { stdout, stderr } = splitSpawnLog(rawLog);
+    const run = parseMuseRun({
+      stdout,
+      stderr,
+      exitCode: parseExit,
+      sessionLog,
+      expectedModel: model,
+      lineTs,
+      // Log-write time: every normalized event below carries a `ts`, stream-derived
+      // where the arrival was observed, this fallback everywhere else.
+      now: new Date().toISOString(),
+    });
+    const cronCalls = run.tools.map((t) => t.name).filter((n): n is string => n !== null && CRON_TOOL_RE.test(n));
+
+    const summary: MuseSessionSummary = {
+      museSessionId: input.sessionId,
+      requestedModel: model,
+      confirmedModel: run.confirmedModel,
+      usage: run.usage,
+      failure: run.failure,
+      cronCalls,
+      runCount: run.runCount,
+      rawLogPath: null,
+      firstOutputMs: spawned.firstOutputMs,
+      lastActivityAt: spawned.lastActivityAt,
+      idleTimedOut: spawned.idleTimedOut,
+      lingeredAfterTerminal: spawned.lingeredAfterTerminal,
+      toolCallCount: run.tools.length,
+      lastToolName: run.tools.length > 0 ? (run.tools[run.tools.length - 1].name ?? null) : null,
+    };
+
+    // The raw envelopes stay as evidence; the log path every reader knows becomes the normalized stream.
+    const rawLogPath = `${logPath.replace(/\.ndjson$/, "")}.muse-raw.jsonl`;
+    try {
+      fs.writeFileSync(rawLogPath, rawLog);
+      summary.rawLogPath = rawLogPath;
+    } catch {
+      // evidence copy is best-effort; the normalized log below still carries the outcome
+    }
+    const events = run.events.map((e) =>
+      e.type === "result" ? { ...e, muse: { ...summary, usage: run.usage } } : e
+    );
+    writeMuseNormalizedLog(logPath, events, stderr);
+
+    // The real session above is the observation opportunity: kick the
+    // best-effort capacity refresh (no synthetic turn, never throws, never
+    // blocks this result).
+    refreshMuseCapacityAfterSession();
+
+    // NOT-1338: the locally issued grant (consumed by spawnCli above) is
+    // revoked now that the child is done — consumption alone left the bearer
+    // live at Deck. A storage failure here throws instead of returning a
+    // clean result over a still-live bearer (already logged with the grant id).
+    const localRevokeError = await revokeLocalGrant();
+    if (localRevokeError) throw localRevokeError;
+
+    const reportedExit = lingerAsCleanExit ? 0 : spawned.exitCode;
+    return {
+      // A failed session must not read as success just because Muse exited 0 (wrong model, no terminal event).
+      // A linger kill after a terminal event is not a timeout: classify via parseMuseRun (failed
+      // keeps its reason; completed is a normal completion) and report exit 0 unless the run failed.
+      exitCode: run.failure && reportedExit === 0 ? 1 : reportedExit,
+      transcript: run.finalText ?? "",
+      logPath,
+      timedOut: spawned.timedOut,
+      // NOT-307: an idle kill reads as a timeout downstream (same salvage, same
+      // infra-retry budget) with the idle flag distinguishing the cause.
+      idleTimedOut: spawned.idleTimedOut,
+      lingeredAfterTerminal: spawned.lingeredAfterTerminal,
+      muse: summary,
+    };
+  } catch (err) {
+    // revokeLocalGrant is exactly-once: on the success-path storage failure
+    // this is a no-op and the original error rethrows unchanged.
+    const cleanupError = await revokeLocalGrant();
+    if (cleanupError) {
+      throw new AggregateError(
+        [err, cleanupError],
+        `Muse post-processing failed (${err instanceof Error ? err.message : String(err)}) and locally issued grant ${deckGrant.id} revocation also failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${cleanupError.message}`,
+      );
+    }
+    throw err;
   }
-  const events = run.events.map((e) =>
-    e.type === "result" ? { ...e, muse: { ...summary, usage: run.usage } } : e
-  );
-  writeMuseNormalizedLog(logPath, events, stderr);
-
-  // The real session above is the observation opportunity: kick the
-  // best-effort capacity refresh (no synthetic turn, never throws, never
-  // blocks this result).
-  refreshMuseCapacityAfterSession();
-
-  // NOT-1338: the locally issued grant (consumed by spawnCli above) is
-  // revoked now that the child is done — consumption alone left the bearer
-  // live at Deck. A storage failure here throws instead of returning a
-  // clean result over a still-live bearer (already logged with the grant id).
-  const localRevokeError = await revokeLocalGrant();
-  if (localRevokeError) throw localRevokeError;
-
-  const reportedExit = lingerAsCleanExit ? 0 : spawned.exitCode;
-  return {
-    // A failed session must not read as success just because Muse exited 0 (wrong model, no terminal event).
-    // A linger kill after a terminal event is not a timeout: classify via parseMuseRun (failed
-    // keeps its reason; completed is a normal completion) and report exit 0 unless the run failed.
-    exitCode: run.failure && reportedExit === 0 ? 1 : reportedExit,
-    transcript: run.finalText ?? "",
-    logPath,
-    timedOut: spawned.timedOut,
-    // NOT-307: an idle kill reads as a timeout downstream (same salvage, same
-    // infra-retry budget) with the idle flag distinguishing the cause.
-    idleTimedOut: spawned.idleTimedOut,
-    lingeredAfterTerminal: spawned.lingeredAfterTerminal,
-    muse: summary,
-  };
 }
