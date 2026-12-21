@@ -149,6 +149,37 @@ Worker-bin shims import `../dist`; without a build they fail fast.
   limit is claimed without optimized measurements showing the same
   20% margin, so the finite 182s/224s limits stand until a paired
   before/after profile proves a saving.
+- **Boundary probes for the 182s/224s gates** (replayable, no network,
+  no servers, no sleeps; ~0.3s total). `scripts/probe-ci-budgets.sh`
+  extracts the actual `run:` blocks from `ci.yml` and executes them
+  with stubbed `date`/`npm`/`git`, so the assertions exercise the
+  workflow's own comparisons. Exact commands:
+
+  ```bash
+  bash scripts/probe-ci-budgets.sh limits-pin          # ci.yml limits == 182/224
+  bash scripts/probe-ci-budgets.sh unit-limit          # 182s green -> exit 0
+  bash scripts/probe-ci-budgets.sh unit-over           # 183s green -> nonzero, names 182s limit
+  bash scripts/probe-ci-budgets.sh unit-failure        # npm exit 1 -> nonzero + tests_failed=true
+  bash scripts/probe-ci-budgets.sh unit-count-floor    # 2962 server / 346 web -> nonzero
+  bash scripts/probe-ci-budgets.sh verify-limit        # 224s -> exit 0
+  bash scripts/probe-ci-budgets.sh verify-over         # 225s -> nonzero, names 224s limit
+  bash scripts/probe-ci-budgets.sh verify-missing-start # no start file -> nonzero
+  bash scripts/probe-ci-budgets.sh changes-workflow    # .github/* -> code=true; docs-only -> false
+  bash scripts/probe-ci-budgets.sh                     # all cases (11 assertions)
+  ```
+
+  Observed in the NOT-1336 repair: all 11 assertions PASS (exit 0) at
+  the 182s/224s limits; run against the pre-margin workflow
+  (149s/189s) the same script fails 7 assertions and exits 1, with
+  the workflow's own output naming the measured duration and the
+  (old) limit, e.g. `Unit tests step duration: 182s (budget 149s)`.
+  The genuine-failure case proves `tests_failed=true` is exported
+  only when the test command itself fails, so baseline reruns still
+  happen for actual test failures and still do not run for
+  budget-/count-only failures. Draft PRs skip `verify` by design;
+  `ready_for_review` re-runs it, so a workflow-touching PR must be
+  marked ready at its head to produce a verify log there — and
+  `.github/*` paths always classify as `code=true`, never docs-only.
 - A budget- or count-only failure of the Unit step does **not** run
   "Verify baseline failures" (that step re-runs failing tests against
   the merge-base, which is meaningless when every test passed).

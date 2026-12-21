@@ -58,6 +58,11 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
+              # Workflow/bot config always runs full verify: the timing,
+              # count and boot evidence lives in this file, so a skipped
+              # verify on a workflow PR leaves no evidence at that head
+              # (NOT-1336 repair). Probed by scripts/probe-ci-budgets.sh.
+              .github/*) code=true ;;
               CHANGELOG.md) code=true ;;
               docs/*) ;;
               */*) code=true ;;
@@ -138,6 +143,9 @@ jobs:
         # tests_failed=true only when the test command itself failed, so
         # the baseline-failure step below does not run (and burn minutes
         # trying to reproduce nothing) on a budget- or count-only failure.
+        # Boundary probes for both budget gates (limit, limit+1, missing
+        # start, genuine failure, count floors) replay the extracted blocks
+        # from this file: bash scripts/probe-ci-budgets.sh (docs/TESTING.md).
         run: |
           unit_log="$RUNNER_TEMP/unit-tests.log"
           start=$(date +%s)
@@ -242,7 +250,7 @@ jobs:
       # install + version check + build before Unit, boot gate after).
       # Measured from the Record job start step to here; the echoed line
       # is the duration evidence in the log, and a green verify proves the
-      # budget held.
+      # budget held. Boundary probes: bash scripts/probe-ci-budgets.sh.
       - name: Verify job duration budget
         if: always()
         run: |
