@@ -676,10 +676,10 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
   // Virtual time: every expiry assertion below is pinned to NOW.
   const NOW = Date.parse("2026-12-20T12:00:00.000Z");
   const SESSION = "11111111-2222-4333-8444-555555555555";
-  const SECRET = "adg_test_secret_must_never_be_logged";
   const ADMIN_SECRET = "box-admin-secret-for-test-only";
   const DISPATCHER_ID = "agent-dealer";
   const GRANT_ID = "ag_99999999-8888-4777-8666-555555555555";
+  const SECRET = `adg_${GRANT_ID}_test_secret_must_never_be_logged`;
   const AUTH = { adminSecret: ADMIN_SECRET, dispatcherId: DISPATCHER_ID };
   // Deck fixes Runner expiry at five minutes; Dealer never supplies expiresAt.
   assert.equal(DECK_JOB_GRANT_MAX_TTL_MS, 5 * 60 * 1000, "Runner grant lifetime is Deck-fixed at five minutes");
@@ -842,6 +842,15 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
   reject("missing allowed decks is rejected", (g) => { delete g.allowedDecks; });
   assert.throws(() => validateDeckJobGrant({ grant: grantBody, token: " " }, expected, NOW), /token/i);
 
+  const otherId = "ag_00000000-8888-4777-8666-555555555555";
+  for (const token of [SECRET.replace(GRANT_ID, otherId), "malformed", `adg_${GRANT_ID}_`, `${SECRET} space`]) {
+    assert.throws(
+      () => validateDeckJobGrant({ grant: grantBody, token }, expected, NOW),
+      { message: "deck_job_grant_scope_mismatch: token does not match grant id" },
+      "a different grant's bearer or malformed token is rejected without echoing secrets",
+    );
+  }
+
   // Revoke by issued ID (never by bearer), authenticated as the dispatcher.
   const revokeFetch = async (url: string, init: RequestInit = {}) => {
     calls.push({ url, init });
@@ -955,4 +964,3 @@ test("prepareWorkerDeckConnection writes the exact correlation header for cursor
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
-

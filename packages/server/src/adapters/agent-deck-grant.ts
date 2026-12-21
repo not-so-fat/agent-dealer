@@ -171,6 +171,11 @@ export function validateDeckJobGrant(
     throw grantError("deck_job_grant_missing", "deck job grant is missing the grant record");
   }
   const id = requiredString(grant.id, "grant id");
+  // Match Deck v1 client-grants.ts before accepting the bearer alongside its scope.
+  const bearerId = /^adg_(ag_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_\S+$/.exec(token)?.[1];
+  if (bearerId !== id) {
+    throw grantError("deck_job_grant_scope_mismatch", "token does not match grant id");
+  }
   const scoped = (field: string): string => requiredString(grant[field], field);
   const label = scoped("label");
   const defaultDeck = scoped("defaultDeck");
