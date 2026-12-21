@@ -524,6 +524,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
       expectedSha: string;
       now?: string;
       maxAgeMs?: number;
+      expectedCommands?: string[];
     }) => { advance: boolean; code: string; reason: string; key: string | null };
     isVerificationRunnerEnabled?: (env?: NodeJS.ProcessEnv) => boolean;
   } | null;
@@ -712,7 +713,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(partialOutcome.ok, false, "a partial Runner result never passes verification");
   assert.equal(partialOutcome.code, "incomplete_result");
   assert.equal(partialOutcome.diagnostics?.jobId, partialRunner.submits[0]!.jobId);
-  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: partialOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: partialOutcome.receipt ?? null, expectedSha: SHA, now: NOW, expectedCommands: COMMANDS }).advance, false, "the partial receipt itself never advances, even fed straight to the gate");
 
   // Exit-code lie: every command claims passed but the job exit code is 1.
   const exitLieRunner = new FakeVerificationRunner((job) => ({

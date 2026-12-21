@@ -285,6 +285,7 @@ export interface DeveloperEffectDeps {
     commands?: string[];
     timeoutMs?: number;
     pollIntervalMs?: number;
+    pollSleep?: (ms: number) => Promise<void>;
     maxAgeMs?: number;
   };
 }
@@ -415,6 +416,7 @@ async function persistVerificationReceiptIfAny(opts: {
     cwd: opts.worktreePath,
     timeoutMs: verification?.timeoutMs,
     pollIntervalMs: verification?.pollIntervalMs,
+    pollSleep: verification?.pollSleep,
     maxAgeMs,
   });
   if (!outcome.ok) {
@@ -441,6 +443,7 @@ async function persistVerificationReceiptIfAny(opts: {
     receipt: outcome.receipt,
     expectedSha: headShaHint,
     maxAgeMs,
+    expectedCommands: commands,
   });
   if (!advance.advance && advance.code !== "already_advanced") {
     createIssueArtifact({
@@ -2181,7 +2184,9 @@ export async function runDeveloperEffect(
 
     // NOT-130: record suite evidence even when the session later fails/times out — an
     // interrupted-but-verified tip must carry the receipt into the retry prompt.
-    const { receipt: verificationReceipt, blocked: verificationBlocked } =
+    // `let`: a dirty successful attempt is salvaged into a commit below (NOT-275),
+    // moving HEAD — verification then reruns against the salvaged SHA there.
+    let { receipt: verificationReceipt, blocked: verificationBlocked } =
       await persistVerificationReceiptIfAny({
         issueId: issue.id,
         sessionId,
@@ -2525,6 +2530,7 @@ export async function runDeveloperEffect(
     // first (same mechanism as the crash/timeout path above): on success fall
     // through to push/PR as if the agent had committed itself; only when the
     // salvage commit itself fails do we escalate dirty_worktree with recovery.
+    let salvagedSha: string | null = null;
     if (!(await isWorktreeClean(worktreePath))) {
       const salvaged = await salvageDirtyWorktree(worktreePath, "crash");
       if (!salvaged.ok) {
@@ -2535,6 +2541,7 @@ export async function runDeveloperEffect(
           recoveryCommands: dirtyWorktreeRecoveryCommands(repoPath, worktreePath),
         };
       }
+      salvagedSha = salvaged.commitSha;
       // NOT-172: durable salvage-commit checkpoint at the existing success point.
       try {
         emitCheckpointObserved({
@@ -2552,6 +2559,41 @@ export async function runDeveloperEffect(
         });
       } catch {
         // checkpoint evidence must never fail the attempt itself
+      }
+    }
+
+    // NOT-1303 repair: the first verification pass ran while the worktree was
+    // still dirty, so it produced neither a receipt nor blocked diagnostics —
+    // and the salvage commit above just moved HEAD to a SHA no Runner job has
+    // verified. Rerun verification now, pinned to the final salvaged SHA, so
+    // a dirty successful attempt can advance exactly like a self-committed
+    // one; a rejected rerun persists its diagnostics here and blocks below.
+    if (isVerificationRunnerEnabled() && salvagedSha && !verificationReceipt && !verificationBlocked) {
+      const rerun = await persistVerificationReceiptIfAny({
+        issueId: issue.id,
+        sessionId,
+        logPath: spawned.logPath,
+        worktreePath,
+        repo: issue.repo,
+        verification: deps.verificationRunner,
+      });
+      verificationReceipt = rerun.receipt;
+      verificationBlocked = rerun.blocked;
+      if (verificationReceipt) {
+        try {
+          emitCheckpointObserved({
+            issueId: issue.id,
+            workflowInstanceId: instance.id,
+            workerSessionId: sessionId,
+            role: "developer",
+            stage,
+            round,
+            kind: "verification_receipt",
+            observedSha: verificationReceipt.headSha,
+          });
+        } catch {
+          // checkpoint evidence must never fail the attempt itself
+        }
       }
     }
 

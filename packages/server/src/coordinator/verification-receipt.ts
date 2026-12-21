@@ -70,6 +70,8 @@ export interface VerificationReceiptRunner {
   cursor: number;
   weight?: number;
   artifacts: string[];
+  /** Runner job exit code; a nonzero value never advances verification. */
+  exitCode?: number;
 }
 
 export interface VerificationReceipt {
@@ -329,7 +331,7 @@ export function parseVerificationReceipt(content: unknown): VerificationReceipt 
   let runner: VerificationReceiptRunner | undefined;
   const rawRunner = (raw as { runner?: unknown }).runner;
   if (rawRunner && typeof rawRunner === "object" && !Array.isArray(rawRunner)) {
-    const r = rawRunner as { jobId?: unknown; cursor?: unknown; weight?: unknown; artifacts?: unknown };
+    const r = rawRunner as { jobId?: unknown; cursor?: unknown; weight?: unknown; artifacts?: unknown; exitCode?: unknown };
     if (
       typeof r.jobId === "string" &&
       r.jobId.trim() &&
@@ -344,6 +346,7 @@ export function parseVerificationReceipt(content: unknown): VerificationReceipt 
         artifacts: Array.isArray(r.artifacts)
           ? r.artifacts.filter((a): a is string => typeof a === "string" && a.length > 0)
           : [],
+        ...(typeof r.exitCode === "number" && Number.isFinite(r.exitCode) ? { exitCode: r.exitCode } : {}),
       };
     }
   }

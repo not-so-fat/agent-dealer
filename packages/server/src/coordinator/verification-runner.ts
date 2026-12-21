@@ -18,15 +18,26 @@
 // `"local"` runs the legacy coordinator-local build instead. Remote
 // placement is opt-in behind `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED`
 // (off by default — no remote access by default), mirroring NOT-1302's
-// posture for attempt jobs. Consumption of NOT-1302's transport: the same
-// `/api/runner/jobs` endpoints, the same transient-error discipline, and
-// the same cursor-resume rule (poll from the last delivered cursor, never
-// refetch delivered events, never resubmit a job recovery already knows).
+// posture for attempt jobs. The submission is the shared NOT-1302
+// `RunnerJobV1` contract with role `verification` (extended in
+// runner-spawn.ts: expectedSha/commands/weight on the job, per-command
+// outcomes + artifacts on the result) over NOT-1302's own transport —
+// the same `/api/runner/jobs` endpoints, transient-error discipline, and
+// cursor-resume rule (poll from the last delivered cursor, never refetch
+// delivered events, never resubmit a job recovery already knows).
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { getAgentDeckApiUrl } from "../adapters/agent-deck.js";
-import { fetchDeckAllowed } from "../test-support/deck-isolation.js";
-import { RunnerTransientError, type RunnerJobStatus } from "./runner-spawn.js";
+import { runnerAttemptRef } from "../adapters/git-worktree.js";
+import type { PermissionPolicy } from "@agent-dealer/shared";
+import {
+  RunnerTransientError,
+  getRunnerJobClient,
+  httpRunnerJobClient,
+  type RunnerJobClient,
+  type RunnerJobResult,
+  type RunnerJobV1,
+  type RunnerJobView,
+} from "./runner-spawn.js";
 import type {
   VerificationCommandResult,
   VerificationReceipt,
@@ -50,91 +61,26 @@ export const DEFAULT_VERIFICATION_TIMEOUT_MS = 600_000;
 /** A receipt older than this (when a bound is supplied) is stale, never advancement. */
 export const DEFAULT_VERIFICATION_MAX_AGE_MS = 30 * 60_000;
 
-/** The v1 verification job submitted to the Runner. Pinned, weighted, command-only. */
-export interface VerificationJobV1 {
-  version: 1;
-  /** Deterministic per attempt (`dealer-verify:<sessionId>`) so a resubmit dedupes. */
-  jobId: string;
-  issueId: string;
-  /** Fence segment tying the job to the coordinator attempt that ordered it. */
-  sessionId: string;
-  role: "verification";
-  /** Attempt repo identity; the job's credentials are restricted to it. */
-  repo: string;
-  /** The exact SHA the commands must run — and report — against. */
-  expectedSha: string;
-  commands: string[];
-  /** Scheduling weight: one unit per command (see verificationJobWeight). */
-  weight: number;
-  timeoutMs: number;
-}
+/**
+ * The verification job is the shared NOT-1302 `RunnerJobV1` contract with
+ * role `verification` — pinned (expectedSha/baseSha), weighted, and
+ * command-only (runtime null, all-false permission policy, readonly grant).
+ * Aliases keep the verification vocabulary at call sites without inventing
+ * a second wire shape the production Runner cannot execute.
+ */
+export type VerificationJobV1 = RunnerJobV1;
+/** Shared result: headSha/exitCode plus verification commands/artifacts. */
+export type VerificationJobResult = RunnerJobResult;
+export type VerificationJobView = RunnerJobView;
 
-export interface VerificationJobResult {
-  /** HEAD the Runner actually verified — must equal the pinned expectedSha. */
-  headSha: string;
-  commands: Array<VerificationCommandResult & { artifacts?: string[] }>;
-  artifacts: string[];
-  exitCode: number;
-}
-
-export interface VerificationJobView {
-  jobId: string;
-  status: RunnerJobStatus;
-  /** Last delivered event seq (the resume cursor). */
-  cursor: number;
-  events: { seq: number; chunk: string }[];
-  result: VerificationJobResult | null;
-  error: string | null;
-}
-
-/** The verification Runner transport. Tests inject a double; production uses HTTP below. */
-export interface VerificationRunnerClient {
-  submit(job: VerificationJobV1): Promise<VerificationJobView>;
-  get(jobId: string, cursor: number): Promise<VerificationJobView>;
-  cancel(jobId: string): Promise<void>;
-}
+/** The verification Runner transport — NOT-1302's client, unchanged. */
+export type VerificationRunnerClient = RunnerJobClient;
 
 /**
- * Production transport over the same Agent Deck Runner endpoints NOT-1302
- * uses for attempt jobs. Error messages carry statuses only — never command
- * output or credential material.
+ * Production transport: NOT-1302's own Runner client, reused verbatim —
+ * one transport, one contract, for attempt and verification jobs alike.
  */
-export const httpVerificationRunnerClient: VerificationRunnerClient = {
-  async submit(job) {
-    const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/runner/jobs`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-agent-deck-client": "dealer" },
-      body: JSON.stringify(job),
-      signal: AbortSignal.timeout(10_000),
-    }).catch((err) => {
-      throw new RunnerTransientError(
-        `verification runner submit unreachable: ${err instanceof Error ? err.message : String(err)}`
-      );
-    });
-    if (!res.ok) throw new Error(`verification runner submit failed: HTTP ${res.status}`);
-    return (await res.json()) as VerificationJobView;
-  },
-  async get(jobId, cursor) {
-    const res = await fetchDeckAllowed(
-      `${getAgentDeckApiUrl()}/api/runner/jobs/${encodeURIComponent(jobId)}?cursor=${cursor}`,
-      { headers: { "x-agent-deck-client": "dealer" }, signal: AbortSignal.timeout(10_000) }
-    ).catch((err) => {
-      throw new RunnerTransientError(
-        `verification runner poll unreachable: ${err instanceof Error ? err.message : String(err)}`
-      );
-    });
-    if (!res.ok) throw new Error(`verification runner poll failed: HTTP ${res.status}`);
-    return (await res.json()) as VerificationJobView;
-  },
-  async cancel(jobId) {
-    await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/runner/jobs/${encodeURIComponent(jobId)}/cancel`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-agent-deck-client": "dealer" },
-      body: "{}",
-      signal: AbortSignal.timeout(10_000),
-    }).catch(() => undefined);
-  },
-};
+export const httpVerificationRunnerClient: VerificationRunnerClient = httpRunnerJobClient;
 
 let verificationClientOverride: VerificationRunnerClient | null = null;
 
@@ -144,7 +90,7 @@ export function setVerificationRunnerClientForTests(client: VerificationRunnerCl
 }
 
 export function getVerificationRunnerClient(): VerificationRunnerClient {
-  return verificationClientOverride ?? httpVerificationRunnerClient;
+  return verificationClientOverride ?? getRunnerJobClient();
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +131,23 @@ export function verificationJobWeight(commands: string[]): number {
   return Math.max(1, commands.length);
 }
 
+/** Verification may not write the worktree or publish anything. */
+const VERIFICATION_PERMISSION_POLICY: PermissionPolicy = {
+  worktreeWrite: false,
+  publishReview: false,
+  outboundMutation: false,
+  resolveHumanAction: false,
+};
+
+/**
+ * Build the shared-contract verification job: a `RunnerJobV1` with role
+ * `verification`, the attempt fence (attemptId + temp ref) and pinned base
+ * NOT-1302 requires, runtime null (commands run directly, no agent CLI),
+ * and the verification-only expectedSha/commands/weight fields. The jobId
+ * is deterministic per (session, expected SHA) — `dealer-verify:<session>:<sha12>`
+ * — so a resubmit for the same pin dedupes, while a post-salvage rerun
+ * pinned to the salvaged SHA is a distinct job, never a collision.
+ */
 export function buildVerificationJob(opts: {
   issueId: string;
   sessionId: string;
@@ -194,17 +157,31 @@ export function buildVerificationJob(opts: {
   timeoutMs?: number;
 }): VerificationJobV1 {
   const commands = opts.commands.map((c) => c.trim()).filter(Boolean);
+  const expectedSha = opts.expectedSha.trim().toLowerCase();
   return {
     version: 1,
-    jobId: `dealer-verify:${opts.sessionId}`,
+    jobId: `dealer-verify:${opts.sessionId}:${expectedSha.slice(0, 12)}`,
     issueId: opts.issueId,
-    sessionId: opts.sessionId,
+    attemptId: opts.sessionId,
     role: "verification",
     repo: opts.repo,
-    expectedSha: opts.expectedSha.trim().toLowerCase(),
+    baseSha: expectedSha,
+    ref: runnerAttemptRef(opts.issueId, opts.sessionId),
+    realBranch: null,
+    runtime: null,
+    model: null,
+    effort: null,
+    permissionPolicy: VERIFICATION_PERMISSION_POLICY,
+    deckId: null,
+    deckCorrelationId: null,
+    deckGrantProfile: "readonly",
+    prompt:
+      `Run this verification job: execute each command in a disposable checkout of ${expectedSha} ` +
+      `and report one outcome per command.\n${commands.join("\n")}`,
+    timeoutMs: opts.timeoutMs ?? DEFAULT_VERIFICATION_TIMEOUT_MS,
+    expectedSha,
     commands,
     weight: verificationJobWeight(commands),
-    timeoutMs: opts.timeoutMs ?? DEFAULT_VERIFICATION_TIMEOUT_MS,
   };
 }
 
@@ -222,6 +199,7 @@ export type VerificationBlockCode =
   | "wrong_sha"
   | "failed_command"
   | "unknown_outcome"
+  | "incomplete_result"
   | "stale"
   | "job_failed"
   | "already_advanced";
@@ -271,11 +249,17 @@ function toNowMs(now: string | number | (() => string) | undefined): number {
  * Validate a receipt against the SHA verification must advance at.
  * `maxAgeMs` bounds freshness: a receipt recorded earlier than the bound
  * (by the injected clock) is stale and cannot advance a later gate.
+ * `expectedCommands`, when supplied, requires exact correspondence with
+ * the receipt's commands — a partial receipt never advances on its own.
  */
 export function evaluateVerificationReceipt(
   receipt: VerificationReceipt | null | undefined,
   expectedSha: string,
-  opts: { now?: string | number | (() => string); maxAgeMs?: number } = {}
+  opts: {
+    now?: string | number | (() => string);
+    maxAgeMs?: number;
+    expectedCommands?: string[];
+  } = {}
 ): VerificationEvaluation {
   const expected = expectedSha.trim().toLowerCase();
   if (!receipt) {
@@ -295,12 +279,32 @@ export function evaluateVerificationReceipt(
       diagnostics,
     };
   }
+  if (opts.expectedCommands) {
+    const expectedCommands = opts.expectedCommands.map((c) => c.trim()).filter(Boolean);
+    const mismatch = correspondenceError(expectedCommands, receipt.commands);
+    if (mismatch) {
+      return {
+        ok: false,
+        code: "incomplete_result",
+        reason: `verification receipt does not account for every expected command: ${mismatch}`,
+        diagnostics,
+      };
+    }
+  }
   if (receipt.commands.some((c) => c.outcome === "failed")) {
     const failed = receipt.commands.filter((c) => c.outcome === "failed").map((c) => c.command);
     return {
       ok: false,
       code: "failed_command",
       reason: `verification command(s) failed at the expected SHA: ${failed.join("; ")}`,
+      diagnostics,
+    };
+  }
+  if (receipt.runner?.exitCode !== undefined && receipt.runner.exitCode !== 0) {
+    return {
+      ok: false,
+      code: "failed_command",
+      reason: `verification runner job reported exit code ${receipt.runner.exitCode} at the expected SHA`,
       diagnostics,
     };
   }
@@ -352,11 +356,13 @@ export function advanceVerificationOnce(opts: {
   expectedSha: string;
   now?: string | number | (() => string);
   maxAgeMs?: number;
+  expectedCommands?: string[];
 }): VerificationAdvance {
   const key = verificationAdvanceKey(opts.receipt);
   const evaluation = evaluateVerificationReceipt(opts.receipt, opts.expectedSha, {
     now: opts.now,
     maxAgeMs: opts.maxAgeMs,
+    expectedCommands: opts.expectedCommands,
   });
   if (!evaluation.ok) {
     return { advance: false, code: evaluation.code, reason: evaluation.reason, key, diagnostics: evaluation.diagnostics };
@@ -406,6 +412,12 @@ export interface RunVerificationCommandsOpts {
   cwd: string;
   timeoutMs?: number;
   pollIntervalMs?: number;
+  /**
+   * Poll-wait scheduler. Production defaults to a real `setTimeout` sleep;
+   * tests inject a virtual scheduler that resolves immediately (and can
+   * record/advance virtual time) so no fixture waits on wall-clock timers.
+   */
+  pollSleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
   /** Resume an already-submitted job from its cursor instead of resubmitting. */
   resume?: { jobId: string; cursor?: number } | null;
@@ -415,6 +427,27 @@ export interface RunVerificationCommandsOpts {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Exact-correspondence check between the submitted command list and a
+ * returned result: same length, same commands, same order (after trim).
+ * Returns a reason when they diverge — a Runner that omits, substitutes,
+ * or adds a command has not proven the requested verification ran.
+ */
+function correspondenceError(
+  submitted: string[],
+  reported: Array<{ command: string }>
+): string | null {
+  if (reported.length !== submitted.length) {
+    return `runner reported ${reported.length} command result(s) for ${submitted.length} submitted command(s)`;
+  }
+  for (let i = 0; i < submitted.length; i++) {
+    if (reported[i]!.command.trim() !== submitted[i]) {
+      return `runner result #${i + 1} is for "${reported[i]!.command}", not the submitted "${submitted[i]}"`;
+    }
+  }
+  return null;
+}
 
 function receiptFromResult(
   view: VerificationJobView,
@@ -437,7 +470,7 @@ function receiptFromResult(
     headSha: result.headSha.trim().toLowerCase(),
     commands,
     recordedAt: now(),
-    runner: { jobId: view.jobId, cursor: view.cursor, weight: job.weight, artifacts },
+    runner: { jobId: view.jobId, cursor: view.cursor, weight: job.weight ?? verificationJobWeight(job.commands ?? []), artifacts, exitCode: result.exitCode },
   };
 }
 
@@ -473,6 +506,16 @@ export async function runVerificationCommands(
       commands: local.commands,
       recordedAt: now(),
     };
+    const mismatch = correspondenceError(commands, local.commands);
+    if (mismatch) {
+      return blockedOutcome(
+        "incomplete_result",
+        `local verification result does not correspond to the requested commands: ${mismatch}`,
+        { ...diagnosticsFromReceipt(receipt, expectedSha), artifacts: local.artifacts },
+        receipt,
+        null
+      );
+    }
     const evaluation = evaluateVerificationReceipt(receipt, expectedSha, { now: now(), maxAgeMs: opts.maxAgeMs });
     if (evaluation.ok) return { ok: true, receipt, cursor: 0, jobId: null };
     return blockedOutcome(
@@ -486,6 +529,7 @@ export async function runVerificationCommands(
 
   const client = opts.client;
   const pollIntervalMs = opts.pollIntervalMs ?? 250;
+  const pollSleep = opts.pollSleep ?? sleep;
   const job = buildVerificationJob({
     issueId: opts.issueId,
     sessionId: opts.sessionId,
@@ -530,9 +574,22 @@ export async function runVerificationCommands(
         jobId
       );
     }
+    // Exact correspondence: the result must account for every submitted
+    // command — a partial result proves nothing about the missing ones.
+    const mismatch = correspondenceError(job.commands ?? [], view.result?.commands ?? []);
+    if (mismatch) {
+      return blockedOutcome(
+        "incomplete_result",
+        `verification runner result does not correspond to the submitted commands: ${mismatch}`,
+        diagnosticsFor(view),
+        receipt,
+        jobId
+      );
+    }
     const evaluation = evaluateVerificationReceipt(receipt, expectedSha, {
       now: now(),
       maxAgeMs: opts.maxAgeMs,
+      expectedCommands: commands,
     });
     if (!evaluation.ok) {
       return blockedOutcome(
@@ -543,6 +600,10 @@ export async function runVerificationCommands(
         jobId
       );
     }
+    // (A nonzero Runner exit code is stamped onto the receipt's runner
+    // evidence by receiptFromResult and rejected by evaluation above as
+    // failed_command — including when the receipt is fed to the advance
+    // gate directly.)
     return { ok: true, receipt, cursor: view.cursor, jobId };
   };
 
@@ -568,7 +629,7 @@ export async function runVerificationCommands(
             // Brief Runner unreachability retries; a Runner that never
             // answers must not hang the attempt forever.
             if (++consecutiveTransients > 40) throw err;
-            await sleep(pollIntervalMs);
+            await pollSleep(pollIntervalMs);
             continue;
           }
           throw err;
@@ -597,14 +658,14 @@ export async function runVerificationCommands(
       } catch (err) {
         if (err instanceof RunnerTransientError) {
           if (++consecutiveTransients > 40) throw err;
-          await sleep(pollIntervalMs);
+          await pollSleep(pollIntervalMs);
           continue;
         }
         throw err;
       }
       cursor = view.cursor;
       if (view.status === "queued" || view.status === "running") {
-        await sleep(pollIntervalMs);
+        await pollSleep(pollIntervalMs);
         continue;
       }
       return finishTerminal(view);
