@@ -680,9 +680,12 @@ export async function cleanupDeckJobGrant(
  * Production recovery sweep: retries every pending revocation that is due
  * (its persisted backoff instant has arrived) through the trusted issuer,
  * by grant id alone — no grant or issuer object from before a restart is
- * needed. Server startup calls this with `force: true` so pending work
- * is retried immediately on boot, then the recovery loop calls it on its
- * cadence respecting backoff. One grant's authority failure never stops
+ * needed. Server startup calls this without `force`, so pending work is
+ * retried on boot only once its persisted backoff instant has arrived —
+ * repeated restarts never make not-yet-due rows eligible early — and the
+ * recovery loop likewise calls it on its cadence respecting backoff.
+ * `force` remains an explicit caller override only; production startup
+ * and the loop do not use it. One grant's authority failure never stops
  * the others; a storage failure aborts the sweep as
  * `deck_job_grant_storage_error` (distinct from authority outcomes), with
  * rows already acknowledged in this sweep durably marked.

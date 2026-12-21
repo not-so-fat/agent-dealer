@@ -109,11 +109,13 @@ async function main(): Promise<void> {
 
   migrate();
   // NOT-1337: retry revocations Deck never acknowledged before a restart —
-  // by persisted grant id alone, forced on boot, then on a bounded-backoff
-  // loop. Counts only in the log line; a storage failure is reported
-  // distinctly from authority outcomes and never aborts boot.
+  // by persisted grant id alone, respecting each row's persisted bounded-
+  // backoff instant (no force: repeated restarts must not defeat the
+  // schedule), then on a bounded-backoff loop. Counts only in the log
+  // line; a storage failure is reported distinctly from authority
+  // outcomes and never aborts boot.
   try {
-    const grantRevocations = await recoverPendingDeckJobGrantRevocations({ force: true });
+    const grantRevocations = await recoverPendingDeckJobGrantRevocations();
     if (grantRevocations.revoked.length || grantRevocations.pending.length) {
       console.warn(
         `[startup] deck job-grant revocation recovery: revoked ${grantRevocations.revoked.length}, pending ${grantRevocations.pending.length}`
