@@ -609,6 +609,7 @@ test("playwright overlay extends a scoped codex home without touching the origin
 
 test("runner uses injected seams and appends lifecycle controls (no real spawn)", async () => {
   const report = validReport();
+  let expectedDeck: string | null | undefined;
   const manifest = await runReviewerBrowserProbe(
     {
       runtime: "claude_code",
@@ -627,7 +628,8 @@ test("runner uses injected seams and appends lifecycle controls (no real spawn)"
       readHead: (async () => HEAD) as never,
       readRuntimeVersion: async () => "claude 9.9.9",
       now: () => new Date("2026-10-08T00:00:00.000Z"),
-      spawn: (async (input: { runtime: string; policy: { worktreeWrite: boolean; outboundMutation: boolean }; prompt: string; mcpConfigPath?: string }) => {
+      spawn: (async (input: { deckId?: string | null; runtime: string; policy: { worktreeWrite: boolean; outboundMutation: boolean }; prompt: string; mcpConfigPath?: string }) => {
+        expectedDeck = input.deckId;
         // The runner drives the REAL reviewer spawn SHAPE: reviewer policy, the
         // probe prompt, the detached worktree cwd, and the deck config.
         assert.equal(input.runtime, "claude_code");
@@ -644,6 +646,7 @@ test("runner uses injected seams and appends lifecycle controls (no real spawn)"
       }) as never,
     }
   );
+  assert.equal(expectedDeck, "deck-1");
   assert.equal(manifest.status, "pass");
   assert.equal(manifest.headSha, HEAD);
   assert.equal(manifest.verdictBinding.headShaVerified, true);

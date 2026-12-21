@@ -653,6 +653,7 @@ export async function runReviewerEffect(
         mcpConfigPath: workerAuthority?.mcpConfigPath,
         mcpEnv: workerAuthority?.mcpEnv,
         // NOT-1338: scoped grant — spawn validates + terminally consumes it.
+        deckId: snapshot.deckId,
         deckGrant: workerAuthority?.deckGrant,
         deckGrantPayload: payload.deckGrant,
         grantIssuer: deps.grantIssuer,

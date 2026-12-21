@@ -59,6 +59,7 @@ function stubUnknownLiveProbe(): void {
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
+const { ScopedDeckGrant } = await import("../runners/scoped-grant.js");
 const { realDeveloperSpawn, realReviewerSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
 type SpawnFn = typeof realDeveloperSpawn;
@@ -364,8 +365,22 @@ test("approved: the coordinator verifies the pinned SHA, publishes the review, a
   const issueId = await makeIssue();
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  let gateError: unknown;
+  const spawn: ReviewerSpawnFn = async (input) => {
+    const grant = input.deckGrant!;
+    const wrongDeck = new ScopedDeckGrant({ ...grant.grant, defaultDeck: "another-deck" }, grant.issuer);
+    // Stop before any child even if the real adapter accidentally accepts the wrong deck.
+    wrongDeck.consume = () => { throw new Error("wrong deck reached consumption"); };
+    try {
+      await realReviewerSpawn({ ...input, deckGrant: wrongDeck });
+    } catch (error) {
+      gateError = error;
+    }
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
   await pump(1);
+  assert.match(String(gateError), /defaultDeck does not match the requested scope/);
 
   const issue = getIssue(issueId)!;
   assert.equal(issue.status, "final_review");

@@ -1065,6 +1065,7 @@ export async function runReviewerBrowserProbe(
       mcpConfigPath: deck.mcpConfigPath,
       mcpEnv: deck.mcpEnv,
       // NOT-1338: the spawn consumes the prepared grant terminally.
+      deckId: opts.deckId,
       deckGrant: deck.deckGrant,
       requireDeckGrant: Boolean(deck.deckGrant),
       deckGrantProfile: "readonly",
