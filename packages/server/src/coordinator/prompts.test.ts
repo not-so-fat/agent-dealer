@@ -1108,6 +1108,10 @@ test("NOT-1008: operator re-ask prompt carries the validation error and carried 
   const error =
     "the operator-round report does not match the contract (findings[0].disposition: expected 'fixed' | 'follow_up' | 'rejected', received undefined)";
   const prompt = buildDeveloperPrompt({ ...base, operatorRound: { ...base.operatorRound, reask: { error } } });
+  for (const text of [ordinary, prompt]) {
+    assert.ok(text.includes("tag every criterion [operator]"));
+    assert.ok(text.includes("owning leader’s ledger"));
+  }
   assert.match(prompt, /## Operator-round report re-ask — corrected report only/);
   assert.ok(prompt.includes(error), "prompt carries the payload-free validation error verbatim");
   assert.match(prompt, /Carried fingerprints \(classify each exactly once, with a disposition\):/);

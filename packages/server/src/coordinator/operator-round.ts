@@ -35,6 +35,7 @@ import {
   type OperatorCarriedFinding,
   type OperatorRound,
 } from "../repository/operator-rounds.js";
+import { fileOperatorCheck } from "./operator-ledger.js";
 import { operatorIntake } from "./operator-intake.js";
 import { redactOperatorReport, redactProposal, redactSensitive } from "./operator-redact.js";
 
@@ -42,6 +43,7 @@ export { redactOperatorReport, redactSensitive };
 import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval } from "./auto-merge.js";
 import {
   OPERATOR_VERIFICATION_RESPONSE_OPTIONS,
+  isOperatorOnly,
   operatorVerificationRequestId,
 } from "./operator-criteria.js";
 
@@ -913,6 +915,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
             finding: round.findings.find((carried) => carried.fingerprint === f.fingerprint) ?? null,
           }));
 
+  const ledgerChecks: string[] = [];
   const intake = operatorIntake();
   let failure: string | null = null;
   for (const f of followUpsToFile) {
@@ -929,18 +932,19 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
       // The key is durable before any child exists; a replay after a crash between
       // creating the child and linking it below lands on that same child.
       const idempotencyKey = reserveOperatorFollowUpKey(issueId, f.fingerprint);
-      const child = await intake.file({
+      const request = {
         parent,
         findingKey: f.fingerprint,
         idempotencyKey,
-        proposal: {
-          title: redactSensitive(proposal.title),
-          description: redactSensitive(proposal.description),
-          acceptanceCriteria: redactSensitive(proposal.acceptanceCriteria),
-        },
+        proposal: redactProposal(proposal),
         evidence: followUpEvidence(f),
-        kind: "follow_up",
-      });
+        kind: "follow_up" as const,
+      };
+      if (isOperatorOnly(proposal.acceptanceCriteria)) {
+        ledgerChecks.push(await fileOperatorCheck(request));
+        continue;
+      }
+      const child = await intake.file(request);
       // Linked immediately; even if this never runs, the replay reuses the keyed child.
       linkOperatorFollowUp(issueId, f.fingerprint, child.issueId);
     } catch (err) {
@@ -1005,7 +1009,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         round: current.currentRound,
         payload,
       });
-    emit("operator_round.follow_ups_filed", "repairing", { followUpIds });
+    emit("operator_round.follow_ups_filed", "repairing", { followUpIds, ledgerChecks });
     const headSha = fresh.validatedHeadSha!;
     if (current.autoMerge) {
       // Existing guarded merge: the approval pins the exact validated, CI-green head.

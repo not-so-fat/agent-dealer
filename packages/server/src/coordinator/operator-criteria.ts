@@ -84,6 +84,14 @@ const INDENTED_BULLET_RE = /^\s+[-*]\s+(.*)$/;
  */
 const INDENTED_EVIDENCE_RE = /^\s+(?:[-*+]\s+)?Evidence\s*:\s*(.*)$/i;
 
+const TOP_CHECKBOX = /^[-*]\s*\[[ xX]?\]\s*(.*)$/;
+
+/** A mixed proposal still requires developer work. */
+export function isOperatorOnly(criteria: string): boolean {
+  const items = criteria.split("\n").filter(line => TOP_CHECKBOX.test(line));
+  return items.length > 0 && items.every(hasTrailingOperatorTag);
+}
+
 /**
  * Returns each top-level (unindented) checkbox AC with a trailing `[operator]`
  * tag (NOT-575: the tag at the end of the criterion line only, never a
@@ -103,7 +111,7 @@ export function extractOperatorCriteria(acceptanceCriteria: string): OperatorCri
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
-    const top = line.match(/^[-*]\s*\[[ xX]?\]\s*(.*)$/);
+    const top = line.match(TOP_CHECKBOX);
     if (top && hasTrailingOperatorTag(top[1] ?? "")) {
       const criterion: OperatorCriterion = { text: (top[1] ?? "").trim(), commands: [] };
       i += 1;

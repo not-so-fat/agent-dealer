@@ -6,6 +6,7 @@
 import { test, before, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -790,14 +791,32 @@ test("NOT-961: duplicate reviewer completion and a restart never open a second o
   );
 });
 
-test("NOT-961: two follow-ups with a partial intake failure are filed once each across a restart, then merge", async () => {
+test("NOT-961: two developer follow-ups and two ledger checks are filed once each across a partial failure and restart, then merge", async () => {
   const h = installOperatorHarness();
   h.failIntakeOnce.add("b-docs");
   const findings = [
+    { fingerprint: "host", severity: "non_blocking", title: "Capture sidebar screenshot", rationale: "needs host" },
+    { fingerprint: "live", severity: "non_blocking", title: "Verify live GitHub access", rationale: "token=private" },
     { fingerprint: "a-copy", severity: "non_blocking", title: "Copy tweak", rationale: "wording" },
     { fingerprint: "b-docs", severity: "non_blocking", title: "Docs gap", rationale: "missing doc" },
   ];
   const issueId = newOperatorIssue();
+  const root = process.env.AGENT_DEALER_HOME!;
+  const ledger = path.join(root, "leaders", "example", "ledger");
+  const origins = path.join(root, "supervisor", "origins");
+  fs.mkdirSync(ledger, { recursive: true });
+  fs.mkdirSync(origins, { recursive: true });
+  const digest = createHash("sha256").update(issueId).digest("hex").slice(0, 12);
+  fs.writeFileSync(path.join(origins, issueId + "-" + digest + ".json"),
+    JSON.stringify({ issue_id: issueId, leader: "example", ledger_id: "parent" }));
+  const parent = "---\nid: parent\nowner: leader:example\ngoal_id: example/G1\nquest: example/G1/Q2\nstatus: done\n---\n";
+  fs.writeFileSync(path.join(ledger, "parent.md"), parent);
+  const previous = {
+    AGENT_BOX_LEADERS_ROOT: process.env.AGENT_BOX_LEADERS_ROOT,
+    AGENT_BOX_DEALER_SUPERVISOR_STATE: process.env.AGENT_BOX_DEALER_SUPERVISOR_STATE,
+  };
+  process.env.AGENT_BOX_LEADERS_ROOT = path.join(root, "leaders");
+  process.env.AGENT_BOX_DEALER_SUPERVISOR_STATE = path.dirname(origins);
   // Observe the state the replay starts from: no false success after the partial failure.
   const seenAtRetry: Array<{ status: string; outcome: string; children: number; merges: number }> = [];
   setOperatorIntakeForTests({
@@ -822,7 +841,10 @@ test("NOT-961: two follow-ups with a partial intake failure are filed once each 
         disposition: "follow_up",
         blocking: false,
         rationale: `${f.title} is polish`,
-        followUp: { title: `Follow-up: ${f.title}`, description: f.rationale, acceptanceCriteria: `- [ ] ${f.title} done` },
+        followUp: { title: `Follow-up: ${f.title}`, description: f.rationale, acceptanceCriteria:
+          f.fingerprint === "host" || f.fingerprint === "live"
+            ? `- [ ] ${f.title} [operator]`
+            : `- [ ] ${f.title} done` },
       })),
       validation: { commands: [{ command: "npm test -- x", result: "pass" }], passed: true },
       finalSha: "head1",
@@ -831,8 +853,26 @@ test("NOT-961: two follow-ups with a partial intake failure are filed once each 
   );
   registerEffectHandler("reviewer", async () => exhaustedVerdict("changes_requested", findings));
   startWorkflow(issueId);
-  await pump(); // the first filing fails on b-docs; the next recovery tick replays it
-  await recoverStrandedOperatorRounds(); // a repeated restart callback is a no-op
+  try {
+    await pump(); // the first filing fails on b-docs; the next recovery tick replays it
+    await recoverStrandedOperatorRounds();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  assert.equal(fs.readFileSync(path.join(ledger, "parent.md"), "utf8"), parent);
+  const checks = fs.readdirSync(ledger).filter(name => name !== "parent.md");
+  assert.equal(checks.length, 2);
+  for (const name of checks) {
+    const check = fs.readFileSync(path.join(ledger, name), "utf8");
+    assert.match(check, /owner: leader:example/);
+    assert.match(check, /quest: example\/G1\/Q2/);
+    assert.match(check, /check_by: \d{4}-\d{2}-\d{2}/);
+    assert.ok(check.includes(issueId));
+    assert.doesNotMatch(check, /token=private/);
+  }
 
   assert.deepEqual(seenAtRetry, [{ status: "repairing", outcome: "filing", children: 1, merges: 0 }]);
   // The persisted child is reused; only the failed one is retried — one child per finding.

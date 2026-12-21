@@ -193,3 +193,20 @@ Testing budgets, fixture-reuse rules, and the per-ticket test budget:
 
 - **Dev:** [`scripts/templates/dev.env.example`](scripts/templates/dev.env.example) → `~/.agent-dealer-dev/.env`
 - **Prod:** [`scripts/templates/prod.env.example`](scripts/templates/prod.env.example) → `~/.agent-dealer/.env`
+
+### Operator-only follow-ups
+
+In an operator-round report, use top-level checkboxes in each proposal’s
+`acceptanceCriteria`. When every checkbox ends in `[operator]` (for example,
+`- [ ] Capture the real host sidebar [operator]`), Dealer files a due review
+check in the owning leader’s ledger. Mixed or untagged work retains normal
+issue intake. This routing applies to non-blocking follow-ups only. It does
+not waive a blocking finding or a required verification on the parent.
+
+The coordinator needs access to Agent Box’s supervisor origins and leader
+ledgers on the host. It honors `AGENT_BOX_DEALER_SUPERVISOR_STATE` (default
+`$XDG_STATE_HOME/agent-box/dealer-supervisor`, under `~/.local/state` by
+default) and `AGENT_BOX_LEADERS_ROOT` (default `~/leaders`). Without an origin,
+only a unique structured `dealer_issue` link can establish ownership. Filing
+errors use the existing retry and human hold path. Checks use the durable
+filing key and leave the parent ledger entry untouched.
