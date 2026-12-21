@@ -300,7 +300,9 @@ function reclaimPayloadJson(
   republish: PublishableBranch | null,
   // NOT-1302: a succeeded Runner job is adopted by the next attempt (poll
   // from cursor, import the verified ref) instead of resubmitted.
-  runnerResume?: { jobId: string; cursor: number } | null
+  // `priorLogPath` carries the predecessor session's durably appended
+  // transcript so the successor composes it without refetching from seq 0.
+  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null } | null
 ): string {
   let payload: Record<string, unknown> = {};
   try {
@@ -507,7 +509,7 @@ export async function recoverCoordinator(opts?: {
     // below, fenced by the same CAS; a succeeded job is carried into the
     // requeue payload so the next attempt adopts it instead of resubmitting.
     const runnerState = session ? readRunnerState(session.id) : null;
-    let runnerResume: { jobId: string; cursor: number } | null = null;
+    let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null } | null = null;
     if (runnerState?.jobId) {
       const view = await queryRunnerJob(getRunnerJobClient(), runnerState.jobId, runnerState.cursor);
       if (view?.status === "queued" || view?.status === "running") {
@@ -523,7 +525,11 @@ export async function recoverCoordinator(opts?: {
         continue;
       }
       if (view?.status === "succeeded") {
-        runnerResume = { jobId: runnerState.jobId, cursor: runnerState.cursor };
+        runnerResume = {
+          jobId: runnerState.jobId,
+          cursor: runnerState.cursor,
+          priorLogPath: session?.logPath ?? null,
+        };
       }
     }
     let aliveButCapped = false;

@@ -49,6 +49,7 @@ import {
   developerSpawnDispatcher,
   importSpawnedRunnerRef,
   isRemoteRunnerEnabled,
+  resolveRunnerBaseSha,
 } from "./runner-spawn.js";
 import {
   ensureWorktreeDeps,
@@ -1272,7 +1273,7 @@ export async function runDeveloperEffect(
     /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
     deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
-    runnerResume?: { jobId: string; cursor?: number | null } | null;
+    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null } | null;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
@@ -1870,12 +1871,16 @@ export async function runDeveloperEffect(
     // login — the snapshot travels into cap persistence below.
     const workerAccountKey = currentAccountKey(runtime);
     const agentModel = snapshot?.model ?? null;
-    // NOT-1302: the temp-ref contract's base for a remote job — the branch
-    // point the disposable workspace starts from. Only computed when remote
-    // placement is on; the local spawn never reads it.
+    // NOT-1302: the temp-ref contract's base for a remote job is the
+    // attempt's current input tip (samplerInputSha/HEAD — including commits
+    // a reused issue branch already carries), never the merge base against
+    // the base branch: a merge-base job would drop those commits and its
+    // head could not fast-forward the real branch on import. Only computed
+    // when remote placement is on; the local spawn never reads it.
     const runnerBaseSha = isRemoteRunnerEnabled()
-      ? await mergeBase({ repo: worktreePath, base: `origin/${baseBranch}`, head: "HEAD" }).catch(
-          () => issue.baseSha ?? samplerInputSha
+      ? resolveRunnerBaseSha(
+          samplerInputSha ?? (await revParseHead(worktreePath).catch(() => null)),
+          issue.baseSha ?? null
         )
       : (issue.baseSha ?? samplerInputSha);
     let agentPid: number | null = null;
@@ -1916,6 +1921,7 @@ export async function runDeveloperEffect(
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,
         runnerCursor: payload.runnerResume?.cursor ?? null,
+        runnerPriorLogPath: payload.runnerResume?.priorLogPath ?? null,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.

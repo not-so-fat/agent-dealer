@@ -151,6 +151,12 @@ export interface DeveloperSpawnInput {
   realBranch?: string | null;
   runnerJobId?: string | null;
   runnerCursor?: number | null;
+  /**
+   * NOT-1302: predecessor session's transcript file, carried by recovery so a
+   * successor session adopting the same Runner job seeds its own log from the
+   * durably appended chunks instead of refetching the stream from seq 0.
+   */
+  runnerPriorLogPath?: string | null;
 }
 
 export function developerSessionLogPath(sessionId: string): string {

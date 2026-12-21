@@ -249,6 +249,21 @@ export interface RemoteSpawnOpts {
   pollIntervalMs?: number;
 }
 
+/**
+ * NOT-1302: the temp-ref contract's base for a remote job is the attempt's
+ * current input tip (the worktree HEAD the session inherited, including any
+ * commits a reused issue branch already carries) — never the merge base
+ * against the base branch. A merge-base job would silently drop those
+ * commits: its head could not fast-forward the real branch and the fenced
+ * import would reject a valid retry.
+ */
+export function resolveRunnerBaseSha(
+  inputTipSha: string | null | undefined,
+  fallbackSha: string | null | undefined
+): string | null {
+  return inputTipSha ?? fallbackSha ?? null;
+}
+
 function assertRemoteProfile(input: DeveloperSpawnInput, role: RunnerJobRole): void {
   if (!input.issueId) throw new Error("remote runner spawn requires the issue id (temp-ref fence)");
   if (!input.repo) throw new Error("remote runner spawn requires the attempt repo (credential scope)");
@@ -301,11 +316,29 @@ export function createRemoteSpawn(
     const logPath = input.logPath ?? `${input.sessionId}-runner.ndjson`;
     const persisted = readRunnerState(input.sessionId);
     const resumeJobId = input.runnerJobId ?? persisted?.jobId ?? null;
-    // A job carried over from a predecessor session has no chunks in THIS
-    // session's log yet — rebuild the transcript from seq 0. A same-session
-    // resume continues strictly after the persisted cursor.
+    // Resume strictly after the durable cursor — same session (persisted
+    // metadata) or successor session (cursor carried by the recovery
+    // requeue). Resetting to seq 0 on a cross-session resume would refetch
+    // and re-append the whole stream; instead the successor seeds its log
+    // from the predecessor's durably appended transcript (below) and polls
+    // on from the cursor.
     const crossSession = resumeJobId !== null && resumeJobId !== persisted?.jobId;
-    let cursor = crossSession ? 0 : (input.runnerCursor ?? persisted?.cursor ?? 0);
+    let cursor = input.runnerCursor ?? persisted?.cursor ?? 0;
+    if (crossSession && input.runnerPriorLogPath && input.runnerPriorLogPath !== logPath) {
+      try {
+        const prior = fs.readFileSync(input.runnerPriorLogPath, "utf8");
+        const existing = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+        if (prior && !existing) fs.writeFileSync(logPath, prior, "utf8");
+      } catch {
+        // Seeding is best-effort composition: the cursor still resumes
+        // without refetch, and the predecessor log remains on disk.
+      }
+    }
+    if (resumeJobId) {
+      // Adopt the job onto THIS session durably before polling, so a second
+      // crash recovers from the successor's own metadata, not the dead one.
+      persistRunnerState(input.sessionId, { jobId: resumeJobId, cursor });
+    }
     let jobId: string;
     let job: RunnerJobV1 | null = null;
 
@@ -451,12 +484,20 @@ export async function importSpawnedRunnerRef(opts: {
   if (!runner.baseSha) {
     return { ok: false, reason: "remote spawn produced no base SHA to verify the import against" };
   }
+  // A successor session adopting a predecessor's job imports under the
+  // JOB's fence (the attempt that submitted it), not its own session id:
+  // the temporary ref was minted for the submitting attempt, and the job
+  // id (`dealer:<attemptId>`) is the coordinator-verifiable link between
+  // the adopted job and its ref.
+  const attemptFromJob = runner.jobId.startsWith("dealer:")
+    ? runner.jobId.slice("dealer:".length)
+    : null;
   const imported = await importRunnerAttemptForCheckout({
     checkout: opts.checkout,
     remote: opts.remote,
     ref: runner.ref,
     expectedIssueId: opts.issueId,
-    expectedAttemptId: opts.sessionId,
+    expectedAttemptId: attemptFromJob ?? opts.sessionId,
     expectedBaseSha: runner.baseSha,
     expectedHeadSha: runner.headSha,
     realBranch: opts.realBranch,
