@@ -582,6 +582,8 @@ export function sanitizeProbeManifest(
 export interface ProbeDeckPreparation {
   mcpConfigPath: string;
   mcpEnv?: Record<string, string>;
+  /** NOT-1300: the prepared scoped grant — forwarded to the reviewer spawn (which consumes it) and revoked on release. */
+  deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
 }
 
 export interface ReviewerBrowserProbeDeps {
@@ -592,11 +594,20 @@ export interface ReviewerBrowserProbeDeps {
     runtime: Runtime;
     policy: PermissionPolicy;
     correlationId: string;
+    sessionId?: string | null;
   }) => Promise<
-    | { ok: true; mcpConfigPath: string; mcpEnv?: Record<string, string> }
+    | {
+        ok: true;
+        mcpConfigPath: string;
+        mcpEnv?: Record<string, string>;
+        deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+      }
     | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
   >;
-  releaseDeck: (opts: { mcpConfigPath: string }) => Promise<void>;
+  releaseDeck: (opts: {
+    mcpConfigPath: string;
+    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  }) => Promise<void>;
   createWorktree: typeof createRoleWorktree;
   removeWorktree: typeof safeRemoveWorktree;
   readHead: typeof revParseHead;
@@ -626,6 +637,8 @@ const defaultDeps: ReviewerBrowserProbeDeps = {
       runtime: opts.runtime,
       policy: opts.policy,
       correlationId: opts.correlationId,
+      // NOT-1300: scope the issuer-requested grant to this probe session.
+      sessionId: opts.sessionId,
     }),
   releaseDeck: (opts) => releaseWorkerDeckConnection(opts),
   createWorktree: createRoleWorktree,
@@ -825,7 +838,8 @@ export async function runReviewerBrowserProbe(
   const finishCleanup = async (): Promise<ReviewerBrowserProbeCleanup> => {
     if (deck) {
       try {
-        await d.releaseDeck({ mcpConfigPath: deck.mcpConfigPath });
+        // NOT-1300: release revokes the prepared grant terminally.
+        await d.releaseDeck({ mcpConfigPath: deck.mcpConfigPath, deckGrant: deck.deckGrant });
       } catch {
         // best-effort
       }
@@ -873,6 +887,7 @@ export async function runReviewerBrowserProbe(
       runtime: opts.runtime,
       policy,
       correlationId: probeId,
+      sessionId: probeId,
     });
     if (!prepared.ok) {
       const cleanup = await finishCleanup();
@@ -905,7 +920,9 @@ export async function runReviewerBrowserProbe(
         reason: `deck preflight ${prepared.kind}: ${prepared.reason}`,
       });
     }
-    deck = { mcpConfigPath: prepared.mcpConfigPath, mcpEnv: prepared.mcpEnv };
+    // NOT-1300: retain the prepared grant — the reviewer spawn consumes it
+    // and cleanup revokes it (never discarded here).
+    deck = { mcpConfigPath: prepared.mcpConfigPath, mcpEnv: prepared.mcpEnv, deckGrant: prepared.deckGrant };
 
     // Evaluation-only Playwright overlay (NOT production config): copy the
     // materialized deck config into the probe temp dir and add one stdio
@@ -944,7 +961,7 @@ export async function runReviewerBrowserProbe(
         server: opts.playwrightServer,
       });
       if (overlaid.ok) {
-        deck = { mcpConfigPath: overlaid.mcpConfigPath, mcpEnv: overlaid.mcpEnv ?? deck.mcpEnv };
+        deck = { mcpConfigPath: overlaid.mcpConfigPath, mcpEnv: overlaid.mcpEnv ?? deck.mcpEnv, deckGrant: deck.deckGrant };
       } else {
         const cleanup = await finishCleanup();
         return unexecutedProbeManifest({
@@ -1006,6 +1023,9 @@ export async function runReviewerBrowserProbe(
       timeoutMs,
       mcpConfigPath: deck.mcpConfigPath,
       mcpEnv: deck.mcpEnv,
+      // NOT-1300: the spawn consumes the prepared grant terminally.
+      deckGrant: deck.deckGrant,
+      requireDeckGrant: Boolean(deck.deckGrant),
       logPath,
       signal: opts.signal,
       onSpawn: (pid) => {
