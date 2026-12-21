@@ -1144,6 +1144,33 @@ export async function pushBranchRef(opts: {
  * When origin no longer matches the pin the push fails and nothing is published — the
  * caller leaves the action open and shows the freshly observed tip instead.
  */
+/**
+ * NOT-1303: export one exact commit to a (temporary) ref on origin —
+ * `git push origin <sha>:<ref>` — so a disposable checkout elsewhere can
+ * fetch a SHA the coordinator has not pushed to its real branch yet.
+ * Verification runs before the real-branch push, and its pinned tip may
+ * be a freshly committed/salvaged local commit (or the attempt ref may
+ * already have been cleaned up); without this export the pinned SHA is
+ * simply unavailable to the verification job. The ref is disposable
+ * per-attempt, so the push forces to land the pin exactly.
+ */
+export async function pushCommitToRef(opts: {
+  cwd: string;
+  sha: string;
+  ref: string;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const sha = opts.sha.trim().toLowerCase();
+  const ref = opts.ref.trim();
+  if (!/^[0-9a-f]{40}$/.test(sha)) return { ok: false, reason: `invalid SHA: ${opts.sha}` };
+  if (!ref.startsWith("refs/heads/")) return { ok: false, reason: `invalid ref: ${opts.ref}` };
+  try {
+    await git(opts.cwd, ["push", "--force", "origin", `${sha}:${ref}`]);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 export async function pushLeaseToSha(opts: {
   cwd: string;
   branch: string;

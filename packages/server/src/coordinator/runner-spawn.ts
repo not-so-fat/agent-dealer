@@ -67,7 +67,7 @@ export function isRemoteRunnerEnabled(env: NodeJS.ProcessEnv = process.env): boo
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
-export type RunnerJobRole = "developer" | "reviewer" | "operator";
+export type RunnerJobRole = "developer" | "reviewer" | "operator" | "verification";
 export type RunnerJobStatus =
   | "queued"
   | "running"
@@ -93,7 +93,9 @@ export interface RunnerJobV1 {
   ref: string;
   /** Coordinator-only publish target, carried for verification context. */
   realBranch: string | null;
-  runtime: Runtime;
+  /** Agent runtime for attempt jobs; null for `verification` jobs, which run
+   * shell commands directly (expectedSha/commands/weight below) — no CLI. */
+  runtime: Runtime | null;
   model: string | null;
   effort: ReasoningEffort | null;
   permissionPolicy: PermissionPolicy;
@@ -102,6 +104,14 @@ export interface RunnerJobV1 {
   deckGrantProfile: DeckJobGrantProfile;
   prompt: string;
   timeoutMs: number;
+  /** Verification jobs only (NOT-1303): the exact SHA the commands must run —
+   * and report — against. Equals baseSha; kept explicit so the executor's
+   * contract does not depend on attempt-job semantics. */
+  expectedSha?: string;
+  /** Verification jobs only: the coordinator-decided command list. */
+  commands?: string[];
+  /** Verification jobs only: scheduling weight (one unit per command). */
+  weight?: number;
 }
 
 export interface RunnerJobResult {
@@ -109,6 +119,15 @@ export interface RunnerJobResult {
   headSha: string;
   baseSha: string | null;
   exitCode: number;
+  /** Verification jobs only (NOT-1303): one outcome per submitted command. */
+  commands?: Array<{
+    command: string;
+    outcome: "passed" | "failed" | "unknown";
+    detail?: string;
+    artifacts?: string[];
+  }>;
+  /** Verification jobs only: artifacts the job produced (logs, reports). */
+  artifacts?: string[];
 }
 
 export interface RunnerJobView {
