@@ -8,7 +8,7 @@ import path from "node:path";
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-events-"));
 
 const { migrate } = await import("../db/index.js");
-const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
+const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID, roleCeiling } = await import("@agent-dealer/shared");
 const { createIssue } = await import("./issues.js");
 const { appendWorkflowEvent, listWorkflowEventsForIssue, listGuidanceMarkdownForIssue, eventCursor } =
   await import("./workflow-events.js");
@@ -17,8 +17,9 @@ const { appendWorkflowEvent, listWorkflowEventsForIssue, listGuidanceMarkdownFor
 // pre-feature base, where the fallbacks reproduce the old unfiltered listing.
 const wfModule = (await import("./workflow-events.js")) as unknown as Record<string, unknown>;
 const { getIssue } = await import("./issues.js");
-const { createWorkerSession, getWorkerSession, recordRunnerQueuedAt, startSession, heartbeatSession } =
+const { createWorkerSession, getWorkerSession, startSession } =
   await import("./worker-sessions.js");
+const { createRemoteSpawn } = await import("../coordinator/runner-spawn.js");
 const { getDb } = await import("../db/index.js");
 const { registerIssueRoutes } = await import("../routes/issues.js");
 const { registerRemoteAuth } = await import("../config/remote-auth.js");
@@ -105,19 +106,52 @@ test("listGuidanceMarkdownForIssue ignores non-guidance events and malformed pay
   assert.deepStrictEqual(listGuidanceMarkdownForIssue(issueId, null), []);
 });
 
-// NOT-1308 (+1 logical scenario): authenticated replayable workflow feed —
-// reconnect after the queued_at_runner transition yields only later
-// transitions whose issue id/reason/timestamps match the API snapshot, an
-// expired cursor resyncs from a snapshot, and unauthorized reads get nothing
-// (no raw log or credential material in any payload). Virtual time via
-// explicit timestamps/nowMs; doubles only, no live services.
+// NOT-1308 (+1 logical scenario): authenticated replayable workflow feed.
+// Criterion 1 drives the PRODUCTION path in production order (worker-loop:
+// create -> startSession -> worker.started, THEN the remote spawn queues at
+// the Runner) so a `running` session row waiting for capacity must still
+// snapshot as queued_at_runner, and leaving the queue must emit a replayable
+// running transition after the queued cursor. Criterion 2 checks the
+// boundary (expired cursor resync, unauthorized reads, and no raw
+// log/path/credential material — including material placed in the payload
+// `reason` field itself). Checks are collected per criterion instead of
+// throwing at the first failure, so a red run names every broken criterion.
+// Virtual time via explicit timestamps/nowMs; the Runner is a double, no
+// live services, no sleeps beyond 2ms poll ticks.
 test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth boundary", async () => {
   const QUEUED_AT = "2026-12-20T01:00:00.000Z";
   const HEARTBEAT_AT = "2026-12-20T01:05:00.000Z";
   const SECRET = "secret-token-value";
   const RAWLOG = "RAWLOG-MARKER";
-  const WORKTREE = "/home/agent/secret-worktree";
+  const WORKTREE = "/home/agent/worktree-marker-path";
   const TOKEN = "not1308-feed-token";
+  // No blocklist keywords (token/secret/credential/...): a keyword filter
+  // would pass this verbatim; only a closed allowlist drops it.
+  const LEAK_REASON = `${RAWLOG} ${WORKTREE} plainvalue123 at capacity`;
+
+  const problems: string[] = [];
+  const check = (label: string, fn: () => void): void => {
+    try {
+      fn();
+    } catch (err) {
+      problems.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const checkAsync = async (label: string, fn: () => Promise<void>): Promise<void> => {
+    try {
+      await fn();
+    } catch (err) {
+      problems.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const waitFor = async (cond: () => boolean, timeoutMs = 1000): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      if (cond()) return true;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return cond();
+  };
 
   interface FeedEventForTest {
     cursor: number; id: string; issueId: string; phase: string; type: string;
@@ -154,121 +188,229 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
     assert.ok(!text.includes(RAWLOG), `${label} must not contain raw log material`);
     assert.ok(!text.includes(WORKTREE), `${label} must not contain raw worktree paths`);
     assert.ok(!text.includes(TOKEN), `${label} must not contain the API token`);
+    assert.ok(!text.includes("plainvalue123"), `${label} must not contain raw reason values`);
   };
 
   const issueId = seedIssue("Feed issue");
   const apiSnapshot = getIssue(issueId)!;
+
+  // Production order (worker-loop.ts): the session is started and
+  // `worker.started` emitted BEFORE the effect's remote spawn submits to
+  // the Runner — so the queue wait happens on an already-`running` row.
   const session = createWorkerSession({ issueId, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code" });
-  recordRunnerQueuedAt(session.id, QUEUED_AT);
-  assert.equal(getWorkerSession(session.id)!.queuedAtRunner, QUEUED_AT);
-
-  const queued = appendWorkflowEvent({
-    issueId, workerSessionId: session.id, type: "runner.queued" as "worker.started", actorType: "system", stage: "ready",
-    payload: { reason: "runner_capacity", queuedAtRunner: QUEUED_AT, token: SECRET, rawLog: RAWLOG }});
-  const queuedCursor = eventCursor(queued.id)!;
-
-  // Queued snapshot matches the API snapshot (issue id, reason, timestamps).
-  const queuedSnap = snapshotForTest(issueId, { nowMs: Date.parse(QUEUED_AT) })!;
-  assert.equal(queuedSnap.issueId, apiSnapshot.id);
-  assert.equal(queuedSnap.phase, "queued_at_runner");
-  assert.equal(queuedSnap.reason, "runner_capacity");
-  assert.equal(queuedSnap.ts, QUEUED_AT);
-  assert.equal(queuedSnap.queuedAtRunner, QUEUED_AT);
-  assert.equal(queuedSnap.updatedAt, apiSnapshot.updatedAt);
-
   startSession(session.id);
-  heartbeatSession(session.id);
-  getDb().prepare("UPDATE worker_sessions SET heartbeat_at = ? WHERE id = ?").run(HEARTBEAT_AT, session.id);
-  const started = appendWorkflowEvent({ issueId, workerSessionId: session.id, type: "worker.started", actorType: "developer", stage: "developing" });
-  assert.equal(snapshotForTest(issueId, { nowMs: Date.parse(HEARTBEAT_AT) + 60_000, stalledAfterMs: 120_000 })!.phase, "running");
-  const stalledSnap = snapshotForTest(issueId, { nowMs: Date.parse(HEARTBEAT_AT) + 20 * 60_000, stalledAfterMs: 120_000 })!;
-  assert.equal(stalledSnap.phase, "stalled");
-  assert.equal(stalledSnap.reason, "heartbeat_stale");
+  const workerStarted = appendWorkflowEvent({
+    issueId, workerSessionId: session.id, type: "worker.started", actorType: "developer", stage: "developing", round: 1,
+  });
+  check("criterion1 production-order session is running before the Runner spawn sees the job", () => {
+    assert.equal(getWorkerSession(session.id)!.status, "running");
+    assert.equal(getWorkerSession(session.id)!.queuedAtRunner, null);
+  });
 
+  // Runner double: status flips queued -> running -> succeeded under test
+  // control while the real createRemoteSpawn poll loop drives it.
+  let runnerStatus: string = "queued";
+  const runnerView = (jobId: string) => ({
+    jobId,
+    status: runnerStatus,
+    cursor: 0,
+    events: [] as { seq: number; chunk: string }[],
+    queuedAtRunner: runnerStatus === "queued" ? QUEUED_AT : null,
+    result:
+      runnerStatus === "succeeded"
+        ? { ref: "refs/heads/runner/feed", headSha: "a".repeat(40), baseSha: "b".repeat(40), exitCode: 0 }
+        : null,
+    error: null,
+  });
+  const fakeRunner = {
+    submit: async (job: { jobId: string }) => runnerView(job.jobId),
+    get: async (jobId: string) => runnerView(jobId),
+    cancel: async () => undefined,
+  };
+  const remoteSpawn = createRemoteSpawn(fakeRunner as never, { pollIntervalMs: 2 });
+  const spawnPromise = remoteSpawn({
+    sessionId: session.id,
+    runtime: "claude_code",
+    policy: roleCeiling("developer"),
+    model: "m-test",
+    role: "developer",
+    issueId,
+    repo: "acme/app",
+    baseSha: "b".repeat(40),
+    realBranch: "issue-feed",
+    prompt: "do the work",
+    cwd: process.env.AGENT_DEALER_HOME!,
+    timeoutMs: 60_000,
+    logPath: path.join(process.env.AGENT_DEALER_HOME!, `${session.id}-runner.ndjson`),
+    deckGrantProfile: "edit",
+  } as never);
+  spawnPromise.catch(() => undefined);
+
+  let queuedCursor = 0;
+  let queuedSnapReason: string | null = null;
+  await checkAsync("criterion1 queued_at_runner observed while the session is already running (production order)", async () => {
+    assert.ok(
+      await waitFor(() => getWorkerSession(session.id)!.queuedAtRunner === QUEUED_AT),
+      "queued_at_runner persisted on the running session"
+    );
+    const queuedEvent = listWorkflowEventsForIssue(issueId).find((e) => e.type === "runner.queued");
+    assert.ok(queuedEvent, "durable runner.queued transition emitted");
+    queuedCursor = eventCursor(queuedEvent!.id)!;
+    assert.ok(eventCursor(workerStarted.id)! < queuedCursor, "worker.started precedes runner.queued in production order");
+  });
+
+  check("criterion1 queued snapshot matches API snapshot (issue id, reason, timestamps)", () => {
+    const queuedSnap = snapshotForTest(issueId, { nowMs: Date.parse(QUEUED_AT) })!;
+    queuedSnapReason = queuedSnap.reason;
+    assert.equal(queuedSnap.issueId, apiSnapshot.id);
+    assert.equal(queuedSnap.phase, "queued_at_runner");
+    assert.equal(queuedSnap.reason, "runner_capacity");
+    assert.equal(queuedSnap.ts, QUEUED_AT);
+    assert.equal(queuedSnap.queuedAtRunner, QUEUED_AT);
+    assert.equal(queuedSnap.updatedAt, apiSnapshot.updatedAt);
+  });
+
+  getDb().prepare("UPDATE worker_sessions SET heartbeat_at = ? WHERE id = ?").run(HEARTBEAT_AT, session.id);
+  runnerStatus = "running";
+  await checkAsync("criterion1 leaving the Runner queue emits a replayable running transition", async () => {
+    assert.ok(
+      await waitFor(() => listWorkflowEventsForIssue(issueId).some((e) => e.type === "runner.started")),
+      "runner.started emitted after runner.queued"
+    );
+    assert.equal(
+      snapshotForTest(issueId, { nowMs: Date.parse(HEARTBEAT_AT) + 60_000, stalledAfterMs: 120_000 })!.phase,
+      "running"
+    );
+    const stalledSnap = snapshotForTest(issueId, { nowMs: Date.parse(HEARTBEAT_AT) + 20 * 60_000, stalledAfterMs: 120_000 })!;
+    assert.equal(stalledSnap.phase, "stalled");
+    assert.equal(stalledSnap.reason, "heartbeat_stale");
+  });
+
+  runnerStatus = "succeeded";
+  await checkAsync("criterion1 remote spawn completes after leaving the queue", async () => {
+    const spawned = await spawnPromise;
+    assert.equal(spawned.exitCode, 0);
+  });
+
+  // The return transition's payload `reason` is a free-text leak probe: raw
+  // log + worktree path + plain credential-shaped value, none of them
+  // blocklist keywords. Only the allowlisted `outcome` may surface.
   appendWorkflowEvent({
     issueId, workerSessionId: session.id, type: "worker.deferred", actorType: "developer", stage: "developing",
-    payload: { reason: "capacity_wait", worktreePath: WORKTREE, rawLog: RAWLOG }});
+    payload: { reason: LEAK_REASON, outcome: "usage_capped", worktreePath: WORKTREE, rawLog: RAWLOG }});
   appendWorkflowEvent({
     issueId, type: "human_action.requested", actorType: "system", stage: "needs_human",
     payload: { actionType: "operator_verification", token: SECRET }});
   const merged = appendWorkflowEvent({
     issueId, type: "operator_round.merged", actorType: "system", stage: "done", payload: { prNumber: 7 }});
 
-  // Reconnect after the queued event: only later transitions, monotonic cursors.
-  const reconnected = feedForTest(issueId, { afterCursor: queuedCursor, authorized: true });
-  assert.equal(reconnected.kind, "events");
-  assert.deepStrictEqual(reconnected.events.map((e) => e.phase), ["running", "return", "needs_human", "merged"]);
-  assert.ok(reconnected.events.every((e) => e.cursor > queuedCursor && e.issueId === apiSnapshot.id));
-  assert.ok(reconnected.events.every((e, i, all) => i === 0 || all[i - 1].cursor < e.cursor), "cursors are strictly monotonic");
-  assert.equal(reconnected.events.find((e) => e.phase === "return")!.reason, "capacity_wait");
-  assert.equal(reconnected.events.find((e) => e.phase === "needs_human")!.reason, "operator_verification");
-  assertNoSecrets("reconnected feed", reconnected);
+  check("criterion1 reconnect after queued event yields only later transitions matching the API snapshot", () => {
+    const reconnected = feedForTest(issueId, { afterCursor: queuedCursor, authorized: true });
+    assert.equal(reconnected.kind, "events");
+    assert.deepStrictEqual(reconnected.events.map((e) => e.phase), ["running", "return", "needs_human", "merged"]);
+    assert.ok(reconnected.events.every((e) => e.cursor > queuedCursor && e.issueId === apiSnapshot.id));
+    assert.ok(reconnected.events.every((e, i, all) => i === 0 || all[i - 1].cursor < e.cursor), "cursors are strictly monotonic");
+    const running = reconnected.events.find((e) => e.phase === "running")!;
+    assert.equal(running.type, "runner.started");
+    assert.equal(running.reason, "runner_running");
+    assert.equal(reconnected.events.find((e) => e.phase === "return")!.reason, "usage_capped");
+    assert.equal(reconnected.events.find((e) => e.phase === "needs_human")!.reason, "operator_verification");
+  });
 
-  // Full replay: the queued transition matches the snapshot's reason/timestamps.
-  const full = feedForTest(issueId, { afterCursor: 0, authorized: true });
-  assert.equal(full.events[0].phase, "queued_at_runner");
-  assert.equal(full.events[0].ts, QUEUED_AT);
-  assert.equal(full.events[0].queuedAtRunner, QUEUED_AT);
-  assert.equal(full.events[0].reason, queuedSnap.reason);
-  assert.equal(full.events[0].issueId, apiSnapshot.id);
+  check("criterion1 full replay queued transition matches snapshot reason and timestamps", () => {
+    const full = feedForTest(issueId, { afterCursor: 0, authorized: true });
+    assert.deepStrictEqual(
+      full.events.map((e) => e.phase),
+      ["running", "queued_at_runner", "running", "return", "needs_human", "merged"]
+    );
+    const queued = full.events.find((e) => e.phase === "queued_at_runner")!;
+    assert.equal(queued.ts, QUEUED_AT);
+    assert.equal(queued.queuedAtRunner, QUEUED_AT);
+    assert.equal(queued.reason, queuedSnapReason ?? "runner_capacity");
+    assert.equal(queued.issueId, apiSnapshot.id);
+  });
 
-  // Unauthorized subscription reads nothing and learns nothing.
-  let unauthorizedErr = "";
-  try { feedForTest(issueId, { afterCursor: 0, authorized: false }); } catch (err) { unauthorizedErr = err instanceof Error ? err.message : String(err); }
-  assert.ok(unauthorizedErr.length > 0, "unauthorized feed read must be refused");
-  for (const secret of [SECRET, RAWLOG, TOKEN]) assert.ok(!unauthorizedErr.includes(secret), "error must not leak payload material");
-  assert.throws(() => feedForTest(issueId, { afterCursor: -1, authorized: true }), "invalid cursor must be refused");
+  check("criterion2 no raw log, path, or credential material in feed payloads (including via reason)", () => {
+    const page = feedForTest(issueId, { afterCursor: 0, authorized: true });
+    assertNoSecrets("feed", page);
+    assert.equal(page.events.find((e) => e.phase === "return")!.reason, "usage_capped");
+  });
 
-  // HTTP boundary: remote callers need the NOT-1307 bearer; loopback is exempt.
-  const app = Fastify({ logger: false });
-  const prevApiToken = process.env.AGENT_DEALER_API_TOKEN;
-  process.env.AGENT_DEALER_API_TOKEN = TOKEN;
-  try {
-    await registerRemoteAuth(app, { token: TOKEN });
-    await registerIssueRoutes(app);
-    const REMOTE = "203.0.113.9";
-    const loopback = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=${queuedCursor}` });
-    assert.equal(loopback.statusCode, 200);
-    assert.deepStrictEqual((loopback.json() as FeedPageForTest).events.map((e) => e.phase), ["running", "return", "needs_human", "merged"]);
-    assertNoSecrets("loopback feed response", loopback.body);
+  check("criterion2 unauthorized subscription cannot read events and leaks nothing", () => {
+    let unauthorizedErr = "";
+    try {
+      feedForTest(issueId, { afterCursor: 0, authorized: false });
+    } catch (err) {
+      unauthorizedErr = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(unauthorizedErr.length > 0, "unauthorized feed read must be refused");
+    for (const secret of [SECRET, RAWLOG, TOKEN]) assert.ok(!unauthorizedErr.includes(secret), "error must not leak payload material");
+    assert.throws(() => feedForTest(issueId, { afterCursor: -1, authorized: true }), "invalid cursor must be refused");
+  });
 
-    const detail = await app.inject({ method: "GET", url: `/api/issues/${issueId}` });
-    assert.equal(detail.statusCode, 200);
-    const detailJson = detail.json() as { issue: { id: string }; activeWorkerSession: { queuedAtRunner: string | null } | null };
-    assert.equal(detailJson.issue.id, apiSnapshot.id);
-    assert.equal(detailJson.activeWorkerSession!.queuedAtRunner, QUEUED_AT);
-    assert.equal(full.events[0].ts, detailJson.activeWorkerSession!.queuedAtRunner);
+  await checkAsync("criterion2 HTTP boundary: remote bearer gate, loopback exempt, API snapshot match", async () => {
+    const app = Fastify({ logger: false });
+    const prevApiToken = process.env.AGENT_DEALER_API_TOKEN;
+    process.env.AGENT_DEALER_API_TOKEN = TOKEN;
+    try {
+      await registerRemoteAuth(app, { token: TOKEN });
+      await registerIssueRoutes(app);
+      const REMOTE = "203.0.113.9";
+      const loopback = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=${queuedCursor}` });
+      assert.equal(loopback.statusCode, 200);
+      assert.deepStrictEqual((loopback.json() as FeedPageForTest).events.map((e) => e.phase), ["running", "return", "needs_human", "merged"]);
+      assertNoSecrets("loopback feed response", loopback.body);
 
-    const remoteDenied = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed`, remoteAddress: REMOTE });
-    assert.equal(remoteDenied.statusCode, 401);
-    assertNoSecrets("remote denied response", remoteDenied.body);
-    const remoteBad = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed`, remoteAddress: REMOTE, headers: { authorization: "Bearer wrong" } });
-    assert.equal(remoteBad.statusCode, 401);
-    const remoteOk = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=${queuedCursor}`, remoteAddress: REMOTE, headers: { authorization: `Bearer ${TOKEN}` } });
-    assert.equal(remoteOk.statusCode, 200);
-    assert.deepStrictEqual((remoteOk.json() as FeedPageForTest).events.map((e) => e.phase), ["running", "return", "needs_human", "merged"]);
-    assertNoSecrets("remote authorized response", remoteOk.body);
+      const detail = await app.inject({ method: "GET", url: `/api/issues/${issueId}` });
+      assert.equal(detail.statusCode, 200);
+      const detailJson = detail.json() as { issue: { id: string }; activeWorkerSession: { queuedAtRunner: string | null } | null };
+      assert.equal(detailJson.issue.id, apiSnapshot.id);
+      assert.equal(detailJson.activeWorkerSession!.queuedAtRunner, QUEUED_AT);
+      const full = feedForTest(issueId, { afterCursor: 0, authorized: true });
+      assert.equal(full.events.find((e) => e.phase === "queued_at_runner")!.ts, detailJson.activeWorkerSession!.queuedAtRunner);
 
-    const badCursor = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=-1` });
-    assert.equal(badCursor.statusCode, 400);
-  } finally {
-    await app.close();
-    if (prevApiToken === undefined) delete process.env.AGENT_DEALER_API_TOKEN;
-    else process.env.AGENT_DEALER_API_TOKEN = prevApiToken;
-  }
+      const remoteDenied = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed`, remoteAddress: REMOTE });
+      assert.equal(remoteDenied.statusCode, 401);
+      assertNoSecrets("remote denied response", remoteDenied.body);
+      const remoteBad = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed`, remoteAddress: REMOTE, headers: { authorization: "Bearer [REDACTED]" } });
+      assert.equal(remoteBad.statusCode, 401);
+      const remoteOk = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=${queuedCursor}`, remoteAddress: REMOTE, headers: { authorization: `Bearer ${TOKEN}` } });
+      assert.equal(remoteOk.statusCode, 200);
+      assert.deepStrictEqual((remoteOk.json() as FeedPageForTest).events.map((e) => e.phase), ["running", "return", "needs_human", "merged"]);
+      assertNoSecrets("remote authorized response", remoteOk.body);
+
+      const badCursor = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=-1` });
+      assert.equal(badCursor.statusCode, 400);
+    } finally {
+      await app.close();
+      if (prevApiToken === undefined) delete process.env.AGENT_DEALER_API_TOKEN;
+      else process.env.AGENT_DEALER_API_TOKEN = prevApiToken;
+    }
+  });
 
   // Retention: pruning through the running transition expires the queued cursor.
-  pruneForTest(issueId, eventCursor(started.id)!);
-  const resynced = feedForTest(issueId, { afterCursor: queuedCursor, authorized: true });
-  assert.equal(resynced.kind, "resync");
-  assert.deepStrictEqual(resynced.events, []);
-  assert.equal(resynced.snapshot!.issueId, apiSnapshot.id);
-  assert.equal(resynced.snapshot!.cursor, eventCursor(merged.id));
-  assert.equal(resynced.nextCursor, resynced.snapshot!.cursor);
-  assertNoSecrets("resync page", resynced);
+  let resyncNextCursor = queuedCursor;
+  check("criterion2 expired cursor requests resync with a snapshot after retention", () => {
+    const runnerStarted = listWorkflowEventsForIssue(issueId).find((e) => e.type === "runner.started");
+    const upTo = runnerStarted ? eventCursor(runnerStarted.id)! : queuedCursor;
+    pruneForTest(issueId, upTo);
+    const resynced = feedForTest(issueId, { afterCursor: queuedCursor, authorized: true });
+    resyncNextCursor = resynced.nextCursor;
+    assert.equal(resynced.kind, "resync");
+    assert.deepStrictEqual(resynced.events, []);
+    assert.equal(resynced.snapshot!.issueId, apiSnapshot.id);
+    assert.equal(resynced.snapshot!.cursor, eventCursor(merged.id));
+    assert.equal(resynced.nextCursor, resynced.snapshot!.cursor);
+    assertNoSecrets("resync page", resynced);
+  });
 
   appendWorkflowEvent({ issueId, type: "queue.enqueued", actorType: "system", stage: "ready", payload: { reason: "requeued" } });
-  const afterResync = feedForTest(issueId, { afterCursor: resynced.nextCursor, authorized: true });
-  assert.equal(afterResync.kind, "events");
-  assert.deepStrictEqual(afterResync.events.map((e) => e.phase), ["return"]);
+  check("criterion2 reads after resync yield only later transitions", () => {
+    const afterResync = feedForTest(issueId, { afterCursor: resyncNextCursor, authorized: true });
+    assert.equal(afterResync.kind, "events");
+    assert.deepStrictEqual(afterResync.events.map((e) => e.phase), ["return"]);
+  });
+
+  assert.deepEqual(problems, []);
 });
+

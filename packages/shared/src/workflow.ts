@@ -63,6 +63,12 @@ export const WorkflowEventType = z.enum([
    * the durable, replayable counterpart of `worker_sessions.queued_at_runner`
    * (NOT-1302), emitted set-once per session from the Runner spawn path. */
   "runner.queued",
+  /** NOT-1308: a previously queued leased Runner job left the queue and started
+   * running at the Runner. Emitted set-once per job from the Runner spawn poll
+   * loop (remote spawns never fire the local `onSpawn`/`agent.started` path),
+   * so feed subscribers reconnecting after `runner.queued` observe the
+   * `running` transition. Payload carries `reason: "runner_running"` only. */
+  "runner.started",
   /** NOT-169: durable agent-process and host-sleep boundaries (see EXECUTION_ANALYSIS.md
    * §2/§6). `agent.started` is emitted only after the CLI child exists (onSpawn);
    * `agent.completed` exactly once per spawned process, before receipt/usage/validation;

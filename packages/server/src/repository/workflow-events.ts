@@ -330,6 +330,7 @@ export class WorkflowFeedCursorError extends Error {
 
 const FEED_EVENT_TYPES = [
   "runner.queued",
+  "runner.started",
   "worker.started",
   "agent.started",
   "worker.deferred",
@@ -351,19 +352,49 @@ function parseFeedPayload(payloadJson: string | null): Record<string, unknown> {
 }
 
 /**
- * Copy one allowlisted reason string out of a payload, or null. Anything
- * credential-shaped, overlong, or control-char-laden is dropped, never
- * truncated into the feed — payloads variously carry tokens, worktree paths,
- * and raw evidence that must not reach subscribers.
+ * Closed allowlist of reason codes the feed may copy out of a payload. A
+ * blocklist (length/control-char/keyword checks) is not a boundary: a raw
+ * log line, filesystem path, or credential value without a blocked keyword
+ * would pass it verbatim, and payloads variously carry all three in their
+ * free-text `reason` fields (e.g. `worker.deferred` reasons are human-readable
+ * cap/outage explanations). Only codes minted by producers as stable enums —
+ * the feed's own phase codes, the `worker.deferred` deferral outcomes, and
+ * the `HumanActionType` values carried as `actionType` — may reach
+ * subscribers; everything else is dropped and the caller falls back to the
+ * phase default or the next allowlisted field (`outcome`/`actionType`).
  */
+const FEED_REASON_ALLOWLIST = new Set([
+  // Feed-internal phase codes (snapshot + `runner.queued`/`runner.started`).
+  "runner_capacity",
+  "runner_running",
+  "heartbeat_stale",
+  "needs_human",
+  "returned",
+  "merged",
+  "capacity_wait",
+  "requeued",
+  // `worker.deferred` deferral outcomes (coordinator/usage-cap-defer.ts).
+  "usage_capped",
+  "deck_unavailable",
+  "base_fetch_failed",
+  "agent_unhealthy",
+  "checks_pending",
+  // `human_action.requested` action types (shared HumanActionType).
+  "product_scope_decision",
+  "policy_escalation",
+  "attempts_exhausted",
+  "final_review",
+  "deck_interaction_required",
+  "reflection_interaction_required",
+  "outbound_delivery_interaction_required",
+  "muse_capability",
+  "operator_verification",
+]);
+
 function sanitizeFeedReason(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 200) return null;
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  if (/(bearer|authorization|password|passwd|secret|token|api[_-]?key|credential)/i.test(trimmed)) return null;
-  return trimmed;
+  return FEED_REASON_ALLOWLIST.has(trimmed) ? trimmed : null;
 }
 
 function sanitizeFeedTimestamp(value: unknown): string | null {
@@ -375,7 +406,7 @@ function feedPhaseForEvent(row: WorkflowEventRow): WorkflowFeedPhase | null {
   if (row.type === "operator_round.merged" || row.type === "issue.completed") return "merged";
   if (row.stage === "needs_human") return "needs_human";
   if (row.type === "runner.queued") return "queued_at_runner";
-  if (row.type === "worker.started" || row.type === "agent.started") return "running";
+  if (row.type === "runner.started" || row.type === "worker.started" || row.type === "agent.started") return "running";
   if (row.type === "worker.deferred" || row.type === "queue.enqueued") return "return";
   return null;
 }
@@ -429,10 +460,66 @@ interface FeedIssueRow {
 }
 
 interface FeedSessionRow {
+  id: string;
   status: string;
   queued_at_runner: string | null;
   heartbeat_at: string | null;
   started_at: string | null;
+  metadata_json: string | null;
+  updated_at: string;
+}
+
+/** The Runner job state persisted on a session (`runnerState` in
+ * `metadata_json`, written by coordinator/runner-spawn.ts), or null. */
+function runnerStateFromMetadata(metadataJson: string | null): string | null {
+  if (!metadataJson) return null;
+  try {
+    const meta = JSON.parse(metadataJson) as Record<string, unknown>;
+    return typeof meta.runnerState === "string" ? meta.runnerState : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the issue's latest leased Runner job is still waiting for
+ * capacity. Production order matters here: the coordinator calls
+ * `startSession` (status `running`) and emits `worker.started` BEFORE the
+ * remote spawn submits the job, so a session waiting at the Runner is a
+ * `running` row with `queued_at_runner` stamped — session status alone
+ * never proves the job left the queue. Evidence, in order: the latest
+ * durable `runner.queued`/`runner.started` transition for the issue (a
+ * `runner.started` after the last queue row means it left; cross-session
+ * successors emit it under their own session), then — for rows written
+ * before `runner.started` existed, where `running` was never emitted —
+ * persisted `runnerState` on the queued session or a newer successor.
+ */
+function issueIsQueuedAtRunner(issueId: string, sessions: FeedSessionRow[]): boolean {
+  const latestRunner = getDb()
+    .prepare(
+      `SELECT type, worker_session_id FROM workflow_events
+       WHERE issue_id = ? AND type IN ('runner.queued', 'runner.started')
+       ORDER BY rowid DESC LIMIT 1`
+    )
+    .get(issueId) as { type: string; worker_session_id: string | null } | undefined;
+  if (latestRunner?.type === "runner.started") return false;
+  if (latestRunner?.type === "runner.queued") {
+    const queuedSession = sessions.find((s) => s.id === latestRunner.worker_session_id);
+    // Legacy rows: the job left the queue but no `runner.started` was ever
+    // emitted — a non-queued persisted state on the queued session (or on a
+    // successor updated since) is the only evidence it is running.
+    const leftQueueInMetadata = sessions.some((s) => {
+      const state = runnerStateFromMetadata(s.metadata_json);
+      if (!state || state === "queued") return false;
+      return !queuedSession || s.updated_at >= queuedSession.updated_at;
+    });
+    return !leftQueueInMetadata;
+  }
+  return sessions.some(
+    (s) =>
+      s.queued_at_runner &&
+      (runnerStateFromMetadata(s.metadata_json) === "queued" || s.status === "queued")
+  );
 }
 
 function latestFeedEvent(issueId: string): WorkflowFeedEvent | null {
@@ -453,10 +540,12 @@ function latestFeedEvent(issueId: string): WorkflowFeedEvent | null {
 /**
  * Current-state snapshot for one issue: the API snapshot's identity/status/
  * timestamps plus the derived feed phase. Precedence: terminal `merged`,
- * then `needs_human`, then the live session (`queued_at_runner` while it
- * still waits for Runner capacity, `stalled` when its heartbeat age exceeds
- * `stalledAfterMs`, else `running`), then the latest durable transition.
- * `nowMs` is injectable so tests (and virtual clocks) never sleep.
+ * then `needs_human`, then `queued_at_runner` while the latest Runner job
+ * still waits for capacity (see `issueIsQueuedAtRunner` — the session row
+ * is already `running` by then in production), then the live session
+ * (`stalled` when its heartbeat age exceeds `stalledAfterMs`, else
+ * `running`), then the latest durable transition. `nowMs` is injectable
+ * so tests (and virtual clocks) never sleep.
  */
 export function getWorkflowFeedSnapshot(
   issueId: string,
@@ -472,7 +561,7 @@ export function getWorkflowFeedSnapshot(
     .get(issueId) as { max_rid: number };
   const sessions = db
     .prepare(
-      `SELECT status, queued_at_runner, heartbeat_at, started_at FROM worker_sessions
+      `SELECT id, status, queued_at_runner, heartbeat_at, started_at, metadata_json, updated_at FROM worker_sessions
        WHERE issue_id = ? ORDER BY created_at DESC LIMIT 20`
     )
     .all(issueId) as FeedSessionRow[];
@@ -481,6 +570,7 @@ export function getWorkflowFeedSnapshot(
     sessions.find((s) => s.status === "running") ??
     sessions.find((s) => s.status === "queued" && s.queued_at_runner) ??
     null;
+  const queuedAtRunnerNow = queuedAtRunner !== null && issueIsQueuedAtRunner(issueId, sessions);
 
   const nowMs = opts.nowMs ?? Date.now();
   const stalledAfterMs = opts.stalledAfterMs ?? WORKFLOW_FEED_STALLED_AFTER_MS;
@@ -494,10 +584,12 @@ export function getWorkflowFeedSnapshot(
   } else if (issue.status === "needs_human") {
     phase = "needs_human";
     reason = "needs_human";
-  } else if (liveSession?.status === "queued" && liveSession.queued_at_runner) {
+  } else if (queuedAtRunnerNow && queuedAtRunner) {
+    // The session row is already `running` here in production (worker-loop
+    // starts it before the remote spawn); the Runner evidence decides.
     phase = "queued_at_runner";
     reason = "runner_capacity";
-    ts = liveSession.queued_at_runner;
+    ts = queuedAtRunner;
   } else if (liveSession?.status === "running") {
     const heartbeatMs = liveSession.heartbeat_at ? Date.parse(liveSession.heartbeat_at) : NaN;
     if (!Number.isNaN(heartbeatMs) && nowMs - heartbeatMs > stalledAfterMs) {

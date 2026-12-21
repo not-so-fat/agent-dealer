@@ -131,6 +131,10 @@ carries `{ cursor, id, issueId, phase, type, stage, reason, actorType, round,
 ts, queuedAtRunner }` where `phase` is one of `queued_at_runner`, `running`,
 `stalled` (snapshot-only), `needs_human`, `return`, or `merged`, and `reason`
 is a sanitized allowlisted string — never raw payloads, logs, or credentials.
+A leased Runner attempt that waits for capacity transitions
+`queued_at_runner` (`runner.queued`) → `running` (`runner.started`) even
+though its session row is already `running` in production (worker-loop
+starts the session before the remote spawn).
 When retention has pruned past the cursor, the page is
 `{ kind: "resync", events: [], snapshot, nextCursor }`: rebuild from the
 snapshot (`issueId`, `status`, `phase`, `reason`, timestamps,

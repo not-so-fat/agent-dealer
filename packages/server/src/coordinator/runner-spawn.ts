@@ -373,7 +373,15 @@ export function createRemoteSpawn(
     // append the durable `runner.queued` feed transition beside it. The
     // idempotency key makes repeated polls/restarts converge on one row, so
     // feed subscribers can replay (and reconnect after) the queue wait.
+    // Whether this job was ever observed queued (this invocation, a
+    // persisted queued state, or the session's queued_at_runner stamp).
+    // Only a job that queued needs a later replayable `running`
+    // transition: one that ran immediately already has `worker.started`
+    // (emitted by worker-loop before the spawn) as its running row.
+    let sawQueued =
+      persisted?.state === "queued" || getWorkerSession(input.sessionId)?.queuedAtRunner != null;
     const recordQueued = (atIso: string): void => {
+      sawQueued = true;
       recordRunnerQueuedAt(input.sessionId, atIso);
       const session = getWorkerSession(input.sessionId);
       if (!session) return;
@@ -385,6 +393,25 @@ export function createRemoteSpawn(
         stage: getIssue(session.issueId)?.status ?? "ready",
         payload: { reason: "runner_capacity", queuedAtRunner: atIso },
         idempotencyKey: `runner-queued:${input.sessionId}`,
+      });
+    };
+    // NOT-1308: leaving the Runner queue is a replayable feed transition.
+    // `worker.started` was emitted before `runner.queued` and remote
+    // spawns never invoke `onSpawn`, so without this row a subscriber
+    // reconnecting after the queued cursor could never observe the job
+    // start running. Keyed by job id (not session) so a successor session
+    // adopting the job converges on the same single row.
+    const recordRunning = (): void => {
+      const session = getWorkerSession(input.sessionId);
+      if (!session) return;
+      appendWorkflowEvent({
+        issueId: session.issueId,
+        workerSessionId: input.sessionId,
+        type: "runner.started",
+        actorType: "system",
+        stage: getIssue(session.issueId)?.status ?? "ready",
+        payload: { reason: "runner_running" },
+        idempotencyKey: `runner-started:${jobId}`,
       });
     };
     const finish = (
@@ -455,6 +482,8 @@ export function createRemoteSpawn(
       persistRunnerState(input.sessionId, { jobId, cursor, state: submitted.status });
       if (submitted.status === "queued") {
         recordQueued(submitted.queuedAtRunner ?? new Date().toISOString());
+      } else if (sawQueued) {
+        recordRunning();
       }
       if (submitted.status === "succeeded" || submitted.status === "failed" || submitted.status === "timed_out" || submitted.status === "lost" || submitted.status === "cancelled") {
         return terminalResult(submitted, job);
@@ -494,9 +523,14 @@ export function createRemoteSpawn(
       }
       persistRunnerState(input.sessionId, { jobId, cursor, state: view.status });
       if (view.status === "running") {
+        if (sawQueued) recordRunning();
         await sleep(pollIntervalMs);
         continue;
       }
+      // A queued job observed only at a terminal state still ran — emit
+      // the running transition before the terminal result so replay
+      // after the queued cursor stays contiguous.
+      if (sawQueued) recordRunning();
       return terminalResult(view, job);
     }
 
