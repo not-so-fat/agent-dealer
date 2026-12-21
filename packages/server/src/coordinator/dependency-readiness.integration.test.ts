@@ -27,6 +27,7 @@ const { fetchLinearBlockers } = await import("../adapters/linear-inbox.js");
 const {
   admitNext,
   setAdmissionHealthCheckerForTests,
+  setRunnerCapacityReaderForTests,
   setCapacityPolicyForTests,
   resetCapacityPolicyForTests,
   resetEligibilityRulesForTests} = await import("./admission.js");
@@ -65,6 +66,8 @@ beforeEach(() => {
   resetTables();
   // Admission otherwise probes the real Claude/Cursor/gh CLIs per queued entry.
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  // NOT-1315: live Runner capacity double (no local spawn-room default).
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
@@ -72,6 +75,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setAdmissionHealthCheckerForTests(null);
+  setRunnerCapacityReaderForTests(null);
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
   resetDependenciesForTests();

@@ -72,8 +72,7 @@ import {
 } from "../adapters/managed-repo.js";
 import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
 import { realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
-import { getOrAssignSessionCorrelationId, getWorkerSession, patchRunningSession, recordSessionProcess } from "../repository/worker-sessions.js";
-import { COORDINATOR_PROCESS_OWNER, readProcessStartTime } from "./process-liveness.js";
+import { getOrAssignSessionCorrelationId, getWorkerSession, patchRunningSession } from "../repository/worker-sessions.js";
 import { reviewerSessionTimeoutMs } from "./session-timeouts.js";
 import { getWorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
@@ -89,7 +88,7 @@ import {
   emitSessionMilestone,
   setLiveIntent,
   shortWorktreePath,
-  startActivitySampler,
+  flushSessionActivity,
   taskBriefIsComplete,
 } from "./session-progress.js";
 import { syncIssueBaseBranch } from "./sync-issue-base-branch.js";
@@ -634,7 +633,8 @@ export async function runReviewerEffect(
     const logPath = reviewerSessionLogPath(sessionId);
     patchRunningSession(sessionId, { logPath, worktreePath });
     setLiveIntent(issue.id, `Reviewer · session running (round ${round})`);
-    const sampler = startActivitySampler({ issueId: issue.id, role: "reviewer", round, logPath, workerSessionId: sessionId });
+    // NOT-1315: no activity sampler polls the session log while this Runner
+    // attempt runs; the transcript is consumed once in the spawn finally.
 
     const spawnStartedAt = Date.now();
     // NOT-733 round 7: the login this worker session runs as. An operator
@@ -681,15 +681,14 @@ export async function runReviewerEffect(
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
         signal: ctx.signal,
-        // NOT-124: persist the CLI's pid so recovery can verify this worker is really
-        // gone before presuming it dead on an expired lease.
-        // NOT-131: the start time is read here, while the process is known to be this
-        // spawn's child, so a successor coordinator can still identify it after a restart.
         // NOT-169: the onSpawn callback is the source of truth for agent.started — it
         // fires only after the CLI child actually exists, never before slot acquisition.
+        // NOT-1315: production attempts are Runner jobs and never fire this (no
+        // local child exists); the seam remains for test doubles and the
+        // coordinator-local browser probe. No pid is persisted — there is no
+        // local-worker liveness left to feed.
         onSpawn: (pid) => {
           agentPid = pid;
-          recordSessionProcess(sessionId, pid, COORDINATOR_PROCESS_OWNER, readProcessStartTime(pid));
           try {
             emitAgentStarted({
               issueId: issue.id,
@@ -733,7 +732,9 @@ export async function runReviewerEffect(
       }
       throw err;
     } finally {
-      sampler.stop();
+      // NOT-1315: one-shot consumption of the settled attempt's transcript —
+      // intent refresh + structured activity persistence, no polling loop.
+      flushSessionActivity({ issueId: issue.id, role: "reviewer", round, logPath, workerSessionId: sessionId });
     }
     // NOT-169: exactly one agent.completed per spawned process, at child exit and before
     // any usage extraction or validation. Raw outcome only — no failure classification.

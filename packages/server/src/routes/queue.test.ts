@@ -13,6 +13,8 @@ const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agen
 const { createIssue } = await import("../repository/issues.js");
 const { registerQueueRoutes } = await import("./queue.js");
 const { startWorkflow } = await import("../coordinator/commands.js");
+// NOT-1315: live Runner capacity double (no local spawn-room derivation).
+const { setRunnerCapacityReaderForTests } = await import("../coordinator/admission.js");
 
 before(() => migrate());
 
@@ -36,6 +38,13 @@ beforeEach(() => {
   // NOT-378: ceiling assertions assume no environment overrides.
   delete process.env.MAX_COORDINATOR_CONCURRENCY;
   delete process.env.MAX_CONCURRENT_RUNS;
+  // NOT-1315: inject the Runner capacity reading (5 free weight, weight 1)
+  // the old local spawn-room derivation provided.
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
+});
+
+afterEach(() => {
+  setRunnerCapacityReaderForTests(null);
 });
 
 afterEach(() => {
@@ -177,7 +186,7 @@ test("NOT-1305: PUT /api/queue/settings rejects non-positive/non-integer values 
 
   // NOT-1305: the five-issue ceiling is gone — any positive integer persists
   // as the owner WIP bound; the effective limit clamps to live capacity
-  // (the local five-process room in this fixture).
+  // (the injected Runner reading: free weight 5 in this fixture).
   for (const value of [6, 99]) {
     const put = await f.inject({
       method: "PUT",
@@ -195,9 +204,8 @@ test("NOT-1305: PUT /api/queue/settings rejects non-positive/non-integer values 
 });
 
 test("NOT-1305: PUT above live capacity persists owner WIP; the effective limit clamps to live capacity", async () => {
-  // Local-mode live capacity derives from the spawn bound admission reads.
-  process.env.MAX_COORDINATOR_CONCURRENCY = "3";
-  process.env.MAX_CONCURRENT_RUNS = "3";
+  // NOT-1315: live capacity is the Runner reading — pin it to 3 free weight.
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 3, attemptWeight: 1 }));
   const f = await app();
   const res = await f.inject({
     method: "PUT",

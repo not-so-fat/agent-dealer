@@ -48,7 +48,6 @@ import { developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult
 import {
   developerSpawnDispatcher,
   importSpawnedRunnerRef,
-  isRemoteRunnerEnabled,
   resolveRunnerBaseSha,
 } from "./runner-spawn.js";
 import {
@@ -104,13 +103,12 @@ import {
 import { checksWaitCeilingExceeded, checksWaitCeilingMs } from "./checks-wait-config.js";
 import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-cap-defer.js";
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
-import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, recordSessionProcess, setSessionInputSha } from "../repository/worker-sessions.js";
+import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, setSessionInputSha } from "../repository/worker-sessions.js";
 import { museIdleMinutes, museStallMetadata } from "./muse-spawn.js";
 import { museIdleTimeoutMs } from "./session-timeouts.js";
-import { COORDINATOR_PROCESS_OWNER, readProcessStartTime } from "./process-liveness.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
 import { developerSessionTimeoutMs } from "./session-timeouts.js";
-import { getWorkItem } from "../repository/work-items.js";
+import { fenceWorkItemLease, getWorkItem, type WorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { recordUsageEvent } from "../repository/usage-events.js";
@@ -126,7 +124,7 @@ import {
   emitSessionMilestone,
   setLiveIntent,
   shortWorktreePath,
-  startActivitySampler,
+  flushSessionActivity,
   taskBriefIsComplete,
 } from "./session-progress.js";
 import {
@@ -143,7 +141,6 @@ import {
   VERIFICATION_DIAGNOSTICS_KIND,
   advanceVerificationOnce,
   evaluateVerificationReceipt,
-  execLocalVerificationCommands,
   getVerificationRunnerClient,
   isVerificationRunnerEnabled,
   runVerificationCommands,
@@ -277,10 +274,11 @@ export interface DeveloperEffectDeps {
   /** NOT-355: test seam for the pre-publish `git merge-tree` probe; production
    * execFiles real git. */
   probeGitExec?: ProbeGitExec;
-  /** NOT-1303: weighted Runner verification offload seam (only consulted when
-   * `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on; production defaults to
-   * the HTTP Runner client and the local exec placement, which runner mode
-   * never calls). */
+  /** NOT-1303/NOT-1315: weighted Runner verification offload seam (only
+   * consulted when `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on;
+   * production defaults to the HTTP Runner client — verification commands
+   * never execute on the coordinator host). `localBuild` is a legacy
+   * recording seam retained for tests; it is never invoked. */
   verificationRunner?: {
     client?: VerificationRunnerClient;
     localBuild?: LocalBuildRunner;
@@ -299,9 +297,51 @@ export interface DeveloperEffectDeps {
   };
 }
 
-// NOT-1302: the default spawn dispatches to a leased Runner job when the
-// operator opted in (`AGENT_DEALER_RUNNER_ENABLED`), else the local spawn.
+// NOT-1302/NOT-1315: the default spawn is a leased Runner job (Runner-required;
+// no local fallback — dispatch fails closed when the Runner is not enabled).
 const defaultDeps: DeveloperEffectDeps = { spawn: developerSpawnDispatcher, github: realGithubAdapter };
+
+/**
+ * How long a passed publication fence guarantees the lease stays valid for —
+ * comfortably beyond a push / `gh` PR-create call, mirroring the reviewer
+ * publication fence (`review-publications.ts`). One-shot per fence, not
+ * heartbeat-refreshed.
+ */
+function publicationLeaseExtensionMs(): number {
+  return num("DEVELOPER_PUBLICATION_LEASE_EXTENSION_MS", 5 * 60_000);
+}
+
+/**
+ * NOT-1315 repair: publication fence. A Runner attempt can reach its terminal
+ * state after its Dealer lease was lost and the item reclaimed under a new
+ * token — the heartbeat only trips `ctx.signal` on its next interval, and
+ * the token-fenced `applyCompletion` CAS runs only after this effect's
+ * external publication effects. Without this check that zombie completion
+ * would still import its ref onto the real branch and push/open the PR even
+ * though its outcome is later rejected. Re-read the live row and require it
+ * still leased under the token this attempt claimed: status alone is not
+ * enough, because a reclaimed item is `leased` again under a successor's
+ * token — and neither is token+status, because an expired-but-not-yet-
+ * reclaimed item sits `leased` under its old token for the whole window
+ * between expiry and recovery's next sweep. So the tokened path is the
+ * atomic fence (`fenceWorkItemLease`): one statement requires the lease
+ * unexpired AND extends it, so recovery cannot reclaim it out from under
+ * the import/push/PR operation that follows, and an already-expired lease
+ * is never resurrected. A work item carrying no token (legacy direct calls)
+ * defers to a read-only status+expiry check; worker-loop always carries
+ * the claimed token, so production always takes the atomic fence.
+ */
+function leaseStillHeld(workItem: WorkItem): boolean {
+  if (workItem.leaseToken) {
+    return fenceWorkItemLease(workItem.id, workItem.leaseToken, publicationLeaseExtensionMs());
+  }
+  const live = getWorkItem(workItem.id);
+  if (!live || live.status !== "leased" || !live.leaseToken) return false;
+  return live.leaseExpiresAt != null && live.leaseExpiresAt > new Date().toISOString();
+}
+
+const LEASE_LOST_REASON =
+  "lease lost before publication: stale Runner completion cannot publish (work item no longer leased under this attempt's token)";
 
 /** Best-effort: the worker's session has already ended and the checkout is known-clean-and-pushed. */
 async function bestEffortRemove(repo: string, worktreePath: string): Promise<void> {
@@ -418,7 +458,7 @@ async function persistVerificationReceiptIfAny(opts: {
     verification?.commands ?? (minedCommands.length ? minedCommands : ["npm run typecheck", "npm test"]);
   const outcome = await runVerificationCommands({
     client: verification?.client ?? getVerificationRunnerClient(opts.worktreePath),
-    localBuild: verification?.localBuild ?? execLocalVerificationCommands,
+    localBuild: verification?.localBuild,
     placement: "runner",
     issueId: opts.issueId,
     sessionId: opts.sessionId,
@@ -1086,6 +1126,11 @@ async function runPublishOnlyHandoff(
           });
           if (blocked) return { kind: "early", outcome: blocked };
         }
+        // NOT-1315 repair: same publication fence as the live path — a
+        // publish-only holder whose lease was lost/reclaimed must not push.
+        if (!leaseStillHeld(workItem)) {
+          return { kind: "early", outcome: { kind: "session_failed", reason: LEASE_LOST_REASON } };
+        }
         setLiveIntent(
           issue.id,
           `Developer · pushing ${progress.unpushed} recovered commit${progress.unpushed === 1 ? "" : "s"} (round ${round})`
@@ -1175,6 +1220,11 @@ async function runPublishOnlyHandoff(
       };
     }
     if (!prView) {
+      // NOT-1315 repair: fence PR creation on the current lease token (see
+      // the live path) — a stale publish-only holder opens no PR.
+      if (!leaseStillHeld(workItem)) {
+        return { kind: "session_failed", reason: LEASE_LOST_REASON };
+      }
       setLiveIntent(issue.id, `Developer · opening draft PR (publish retry, round ${round})`);
       const prior = latestIssueArtifact(issue.id, "implementation_conclusion");
       let body = taskSnapshot.description;
@@ -1680,7 +1730,7 @@ export async function runDeveloperEffect(
 
   // NOT-172: capture the worktree HEAD as this session's input-SHA baseline before
   // the agent spawns — developer work items are never enqueued with an input SHA,
-  // so without this the sampler's HEAD diff (and the session_end fallback) have
+  // so without this the session_end fallback has
   // nothing per-session to compare against. Read-only `rev-parse`; a retry on a
   // reused branch baselines at the inherited tip, so only commits this session
   // adds count as its evidence. Persisted set-once: a restart re-entrant into the
@@ -1938,7 +1988,7 @@ export async function runDeveloperEffect(
     // live status right before incurring that cost, and never remove the worktree here —
     // nothing has run in it yet, so leaving it is always safe, and force-removing it is
     // exactly what the abort contract (NOT-83) says never to do.
-    if (getWorkItem(workItem.id)?.status !== "leased") {
+    if (!leaseStillHeld(workItem)) {
       return { kind: "session_failed" };
     }
 
@@ -1979,40 +2029,11 @@ export async function runDeveloperEffect(
       }
     }
 
-    // NOT-172: the sampler also watches HEAD read-only and records the `commit`
-    // checkpoint once when HEAD first differs from the session input SHA
-    // (captured at worktree-ready above and persisted on the session).
-    const sampler = startActivitySampler({
-      issueId: issue.id,
-      role: "developer",
-      round,
-      logPath,
-      workerSessionId: sessionId,
-      headCheck: {
-        inputSha: samplerInputSha,
-        readHead: () => revParseHead(worktreePath).catch(() => null),
-        onCommit: ({ observedSha, observedAt }) => {
-          try {
-            emitCheckpointObserved({
-              issueId: issue.id,
-              workflowInstanceId: instance.id,
-              workerSessionId: sessionId,
-              role: "developer",
-              stage,
-              round,
-              kind: "commit",
-              observedSha,
-              observedAt,
-              origin: "sampler",
-              inputSha: samplerInputSha,
-              samplingPrecisionMs: 10_000,
-            });
-          } catch {
-            // checkpoint evidence must never fail the attempt itself
-          }
-        },
-      },
-    });
+    // NOT-1315: no activity sampler polls the session log while this Runner
+    // attempt runs. The transcript is consumed once, in the spawn finally
+    // below (`flushSessionActivity`); first-commit evidence comes from the
+    // session-end fallback at the post-session checkpoints (NOT-172),
+    // against the input-SHA baseline captured above.
 
     const spawnStartedAt = Date.now();
     // NOT-733 round 7: the login this worker session runs as. An operator
@@ -2026,12 +2047,10 @@ export async function runDeveloperEffect(
     // the base branch: a merge-base job would drop those commits and its
     // head could not fast-forward the real branch on import. Only computed
     // when remote placement is on; the local spawn never reads it.
-    const runnerBaseSha = isRemoteRunnerEnabled()
-      ? resolveRunnerBaseSha(
-          samplerInputSha ?? (await revParseHead(worktreePath).catch(() => null)),
-          issue.baseSha ?? null
-        )
-      : (issue.baseSha ?? samplerInputSha);
+    const runnerBaseSha = resolveRunnerBaseSha(
+      samplerInputSha ?? (await revParseHead(worktreePath).catch(() => null)),
+      issue.baseSha ?? null
+    );
     let agentPid: number | null = null;
     let spawned;
     try {
@@ -2076,15 +2095,14 @@ export async function runDeveloperEffect(
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
         signal: ctx.signal,
-        // NOT-124: persist the CLI's pid so recovery can verify this worker is really
-        // gone before presuming it dead on an expired lease.
-        // NOT-131: the start time is read here, while the process is known to be this
-        // spawn's child, so a successor coordinator can still identify it after a restart.
         // NOT-169: the onSpawn callback is the source of truth for agent.started — it
         // fires only after the CLI child actually exists, never before slot acquisition.
+        // NOT-1315: production attempts are Runner jobs and never fire this (no
+        // local child exists); the seam remains for test doubles and the
+        // coordinator-local browser probe. No pid is persisted — there is no
+        // local-worker liveness left to feed.
         onSpawn: (pid) => {
           agentPid = pid;
-          recordSessionProcess(sessionId, pid, COORDINATOR_PROCESS_OWNER, readProcessStartTime(pid));
           try {
             emitAgentStarted({
               issueId: issue.id,
@@ -2128,12 +2146,24 @@ export async function runDeveloperEffect(
       }
       throw err;
     } finally {
-      sampler.stop();
+      // NOT-1315: one-shot consumption of the settled attempt's transcript —
+      // intent refresh + structured activity persistence, no polling loop.
+      flushSessionActivity({ issueId: issue.id, role: "developer", round, logPath, workerSessionId: sessionId });
     }
     // NOT-225: deps.spawn resolved — the worker's process existed. Every throw from
     // here on (usage, receipt, push, PR verify, checks poll) is post-spawn and must
     // not be mislabeled as a session that could not start.
     sessionStarted = true;
+    // NOT-1315 repair: fence publication on the current lease token BEFORE
+    // importing the Runner ref (or any later push/PR). A lease lost while the
+    // Runner job ran — heartbeat abort still pending — makes this completion
+    // stale: import nothing, push nothing, open no PR; the successor holding
+    // the lease adopts or re-runs the attempt. The fenced applyCompletion CAS
+    // alone cannot undo effects already taken, which is exactly the race
+    // this check closes.
+    if (!leaseStillHeld(workItem)) {
+      return { kind: "session_failed", reason: LEASE_LOST_REASON };
+    }
     // NOT-1302: a remote attempt's work lands only on its fenced temporary
     // ref. Import + verify it here (coordinator-side, NOT-1301) and converge
     // the worktree onto it, so every check below — clean tree, push, PR
@@ -2236,8 +2266,8 @@ export async function runDeveloperEffect(
       });
 
     // NOT-172: durable checkpoints at the existing post-session success points.
-    // All read-only and idempotent per (session, kind): when the sampler already
-    // recorded the commit, the session_end re-emit is a no-op.
+    // All read-only and idempotent per (session, kind); NOT-1315 removed the
+    // mid-session sampler, so the session_end commit emit below is primary.
     try {
       if (verificationReceipt) {
         emitCheckpointObserved({
@@ -2678,6 +2708,12 @@ export async function runDeveloperEffect(
       if (blocked) return blocked;
     }
 
+    // NOT-1315 repair: verification/salvage above can take as long as a Runner
+    // wait — re-fence on the lease token immediately before the push so a
+    // lease lost in between cannot publish the branch.
+    if (!leaseStillHeld(workItem)) {
+      return { kind: "session_failed", reason: LEASE_LOST_REASON };
+    }
     setLiveIntent(issue.id, `Developer · pushing branch (round ${round})`);
     // NOT-220: pushBranch retries once with a lease pin when the divergence is
     // proven safe (remote tip is issue.headSha, remote-only commits
@@ -2752,6 +2788,12 @@ export async function runDeveloperEffect(
       };
     }
     if (!prView) {
+      // NOT-1315 repair: fence again immediately before PR creation — a lease
+      // lost during the push must not let this zombie open the PR. The branch
+      // is already pushed durably; the successor holder adopts it.
+      if (!leaseStillHeld(workItem)) {
+        return { kind: "session_failed", reason: LEASE_LOST_REASON };
+      }
       setLiveIntent(issue.id, `Developer · opening draft PR (round ${round})`);
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));
       const bodyFilePath = path.join(bodyDir, "body.md");

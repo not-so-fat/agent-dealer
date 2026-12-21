@@ -9,7 +9,7 @@
 // What the harness does:
 //   detached-HEAD worktree at the pinned head SHA (via `createRoleWorktree`) →
 //   per-attempt Agent Deck MCP config (via `prepareWorkerDeckConnection`) →
-//   spawn through Dealer's REAL reviewer spawn path (`realReviewerSpawn`, same
+//   spawn through Dealer's coordinator-local reviewer spawn (`localReviewerSpawn`, same
 //   argv builder + read-only preflight as production) with a probe prompt →
 //   parse the reviewer's deterministic JSON report (fail-closed) →
 //   verify coordinator-side facts (HEAD still pinned, no leaked child processes,
@@ -49,7 +49,7 @@ import {
 import { buildReviewerArgs } from "./args.js";
 import { assertReviewerReadOnly } from "./permissions.js";
 import {
-  realReviewerSpawn,
+  localReviewerSpawn,
   reviewerSessionLogPath,
   type ReviewerSpawn,
   type ReviewerSpawnInput,
@@ -255,7 +255,7 @@ export function resolveProbeBin(runtime: ReviewerBrowserProbeRuntime): string {
 
 /**
  * Reviewer argv from the same builder and role ceiling as production.
- * Cursor's per-attempt prompt file is allocated later by realReviewerSpawn.
+ * Cursor's per-attempt prompt file is allocated later by the local reviewer spawn.
  */
 export function resolveProbeArgv(opts: {
   runtime: Runtime;
@@ -643,7 +643,10 @@ async function defaultReadRuntimeVersion(bin: string): Promise<string | null> {
 }
 
 const defaultDeps: ReviewerBrowserProbeDeps = {
-  spawn: realReviewerSpawn,
+  // NOT-1315: the probe is a coordinator-local tool (it drives a browser
+  // against this host's preview), so it keeps the local reviewer spawn;
+  // Dealer attempts themselves are Runner jobs via realReviewerSpawn.
+  spawn: localReviewerSpawn,
   prepareDeck: (opts) =>
     prepareWorkerDeckConnection({
       deckId: opts.deckId,

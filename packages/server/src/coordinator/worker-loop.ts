@@ -22,6 +22,7 @@ import {
   startSession,
   heartbeatSession,
   completeSession,
+  stampRunnerRequiredPlacement,
 } from "../repository/worker-sessions.js";
 import {
   attemptCapReached,
@@ -45,7 +46,6 @@ import { admitNext, checkRoleAgentHealthy } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { availabilityBlocksRouting } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
-import { runHeldWork } from "../power/host-awake-lifecycle.js";
 import {
   deferLeasedWorkItemForUsageCap,
   deferLeasedWorkItemForAgentUnhealthy,
@@ -163,7 +163,7 @@ function handleEffectFailure(itemId: string, leaseToken: string, error: unknown)
   })();
 }
 
-/** Test seam: replace the body inside the host-awake hold (lifecycle tests). */
+/** Test seam: replace the leased-attempt body (lifecycle tests). */
 let processWorkItemHeldForTests:
   | ((claimed: WorkItem, leaseToken: string) => Promise<void>)
   | null = null;
@@ -178,14 +178,13 @@ async function processWorkItem(claimed: WorkItem): Promise<void> {
   const leaseToken = claimed.leaseToken;
   if (!leaseToken) return; // not actually leased — defensive
 
-  // NOT-369: hold idle-sleep for the whole leased attempt (session + publish).
-  // runHeldWork releases on every outcome — clean exit, crash, timeout, kill.
-  await runHeldWork(() =>
-    (processWorkItemHeldForTests ?? processWorkItemHeld)(claimed, leaseToken)
-  );
+  // NOT-1315: no host-awake hold for attempts. The worker runs on the Runner;
+  // keeping the coordinator host awake cannot protect it and only masked
+  // sleep recovery. (Auto-merge's coordinator-local git/PR work still holds.)
+  await (processWorkItemHeldForTests ?? processWorkItemHeld)(claimed, leaseToken);
 }
 
-/** Drive the real processWorkItem path from lifecycle tests (fake held body). */
+/** Drive the real processWorkItem path from lifecycle tests (fake body). */
 export async function processWorkItemForTests(claimed: WorkItem): Promise<void> {
   await processWorkItem(claimed);
 }
@@ -269,6 +268,13 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
         throw new Error("lease lost before session setup");
       }
       startSession(s.id);
+      // NOT-1315 (repair): stamp the durable Runner-placement marker in this
+      // same transaction, before any await below (health checks, worktree /
+      // deck setup, the Runner submit in the effect). A crash in that window
+      // must not read as a drained legacy attempt at startup — the marker is
+      // what distinguishes a current pre-submit Runner-required attempt
+      // (lease-expiry reclaim) from a pre-marker legacy row (startup reject).
+      stampRunnerRequiredPlacement(s.id);
       // NOT-109: attribute start to the role (not system) so Issue Detail shows
       // "Developer started" / "Reviewer started" with a role badge, and carry runtime /
       // model / session id for ops debugging.

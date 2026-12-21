@@ -63,7 +63,7 @@ const { registerEffectHandler, resetEffectHandlers } = await import("./coordinat
 const { runDeveloperEffect } = await import("./coordinator/developer-effect.js");
 const { runReviewerEffect } = await import("./coordinator/reviewer-effect.js");
 const { startCoordinatorLoop, stopCoordinatorLoop } = await import("./coordinator/worker-loop.js");
-const { setAdmissionHealthCheckerForTests } = await import("./coordinator/admission.js");
+const { setAdmissionHealthCheckerForTests, setRunnerCapacityReaderForTests } = await import("./coordinator/admission.js");
 const { setMergePrForTests, clearFinalizeInflightForTests } = await import("./coordinator/auto-merge.js");
 type DeveloperDeps = Parameters<typeof runDeveloperEffect>[1];
 type ReviewerDeps = Parameters<typeof runReviewerEffect>[1];
@@ -81,9 +81,11 @@ before(() => {
   // real Claude/Cursor/gh CLIs and Agent Deck. This suite runs fixture effect handlers, so
   // agent health is stubbed the same way the fixture PR/deck adapters are.
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
 });
 after(() => {
   setAdmissionHealthCheckerForTests(null);
+  setRunnerCapacityReaderForTests(null);
   stopCoordinatorLoop();
   resetEffectHandlers();
   clearFinalizeInflightForTests();

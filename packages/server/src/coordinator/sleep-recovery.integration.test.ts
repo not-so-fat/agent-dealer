@@ -1,6 +1,8 @@
 // packages/server/src/coordinator/sleep-recovery.integration.test.ts
 //
-// NOT-124 + NOT-125: a sleeping laptop must not kill live workers.
+// NOT-124 + NOT-125, migrated by NOT-1315: a sleeping laptop must not kill live
+// workers. The pid gate is gone (no local workers); a Runner-backed attempt is
+// held on its Runner lease, and the clock-jump gate still protects pre-jump leases.
 //
 // Six healthy developer sessions were failed as "presumed dead" across five macOS wakes on
 // 2026-09-15/16 — one of them had already pushed and opened its PR. The coordinator process
@@ -35,6 +37,19 @@ const { startWorkflow } = await import("./commands.js");
 const { recoverCoordinator } = await import("./recovery.js");
 const { COORDINATOR_PROCESS_OWNER, processLiveness } = await import("./process-liveness.js");
 const { observeClockJump, activeClockJumpGrace, resetClockJumpState } = await import("./clock-jump.js");
+// NOT-1315: held-lease fixtures are Runner attempts, not local pid attempts.
+const { persistRunnerState, setRunnerJobClientForTests } = await import("./runner-spawn.js");
+
+function asRunnerAttempt(sessionId: string): void {
+  persistRunnerState(sessionId, { jobId: `dealer:${sessionId}`, cursor: 0, state: "running" });
+  setRunnerJobClientForTests({
+    async submit() { throw new Error("no submit in sleep-recovery fixture"); },
+    async get(jobId, cursor) {
+      return { jobId, status: "running" as const, cursor, events: [], queuedAtRunner: null, result: null, error: null };
+    },
+    async cancel() {},
+  });
+}
 
 const LEASE_MS = 60_000;
 /** A clock far enough past any lease that timestamp-only recovery would always reclaim. */
@@ -46,6 +61,7 @@ beforeEach(() => {
   // picked up as this test's candidates.
   getDb().exec("DELETE FROM work_items");
   resetClockJumpState();
+  setRunnerJobClientForTests(null);
 });
 
 function newIssue(): string {
@@ -88,10 +104,9 @@ async function deadPid(): Promise<number> {
 
 // ---------------------------------------------------------------- NOT-124: pid liveness
 
-test("NOT-124: a lease whose CLI is still running is never reclaimed, however stale", async () => {
+test("NOT-1315: a lease whose Runner job is still running is never reclaimed, however stale", async () => {
   const { itemId, sessionId, issueId } = leasedAttempt();
-  // process.pid is this test runner — a process that is unambiguously alive.
-  recordSessionProcess(sessionId, process.pid, COORDINATOR_PROCESS_OWNER);
+  asRunnerAttempt(sessionId);
 
   const res = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
 
@@ -102,12 +117,12 @@ test("NOT-124: a lease whose CLI is still running is never reclaimed, however st
   assert.equal(listWorkerSessionsForIssue(issueId)[0].status, "running", "session stays running");
 });
 
-test("NOT-124: holding a live lease extends it, so it stops re-raising every tick", async () => {
+test("NOT-1315: holding a Runner-backed lease extends it, so it stops re-raising every tick", async () => {
   // A lease that is expired against the real clock, not an injected one — the renewal this
   // asserts is written with Date.now(), the same clock the next tick's scan will read.
   const { itemId, sessionId } = leasedAttempt(0);
   const before = getWorkItem(itemId)!.leaseExpiresAt!;
-  recordSessionProcess(sessionId, process.pid, COORDINATOR_PROCESS_OWNER);
+  asRunnerAttempt(sessionId);
 
   const first = await recoverCoordinator({ now: Date.now() + 1_000, clockJump: null });
   assert.deepEqual(first.heldAlive, [itemId]);
@@ -260,9 +275,9 @@ test("NOT-125: a lease that expired AFTER the jump is not protected by it", asyn
 
 // --------------------------------------------- both gates: the actual production scenario
 
-test("NOT-124+125: the observed incident — a live CLI across a 49-minute clamshell sleep", async () => {
+test("NOT-1315+125: the observed incident shape — a Runner job across a 49-minute clamshell sleep", async () => {
   const { itemId, sessionId, issueId } = leasedAttempt();
-  recordSessionProcess(sessionId, process.pid, COORDINATOR_PROCESS_OWNER);
+  asRunnerAttempt(sessionId);
 
   const t0 = Date.now();
   observeClockJump({ now: t0, monotonic: 1_000 });
@@ -272,7 +287,7 @@ test("NOT-124+125: the observed incident — a live CLI across a 49-minute clams
   // The first tick on wake — the one that failed all six sessions before this fix.
   const onWake = await recoverCoordinator({ now: wake });
   assert.deepEqual(onWake.reclaimed, [], "no reclaim storm on wake");
-  assert.deepEqual(onWake.heldAlive, [itemId], "the pid gate answers first — it is verifiably alive");
+  assert.deepEqual(onWake.heldAlive, [itemId], "the Runner lease answers first — the job is verifiably leased");
   assert.equal(listWorkerSessionsForIssue(issueId)[0].status, "running");
 
   // ...and it keeps surviving later ticks, long past the grace window, because the process

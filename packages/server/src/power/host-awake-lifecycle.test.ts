@@ -1,7 +1,8 @@
-// NOT-369: drive session outcomes through the real worker-loop / auto-merge /
+// NOT-369/NOT-1315: drive outcomes through the real worker-loop / auto-merge /
 // shutdown registration paths — not a test-local withHostAwakeHold mirror.
-// A removed runHeldWork finally, or an unwired registerHostAwakeShutdownCleanup
-// in index.ts, must fail this file.
+// Worker attempts must observe NO host-awake hold (workers run on the Runner);
+// auto-merge must still hold and release in finally, and an unwired
+// registerHostAwakeShutdownCleanup in index.ts must fail this file.
 import { test, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -106,7 +107,7 @@ function stubHeldBodyForOutcome(outcome: SessionOutcome): void {
 async function runWorkerSessionOutcome(outcome: SessionOutcome): Promise<void> {
   stubHeldBodyForOutcome(outcome);
   await processWorkItemForTests(leasedWorkItem()).catch(() => {
-    // crash / kill — hold must still be released by runHeldWork's finally
+    // crash / kill — no hold was taken (NOT-1315)
   });
 }
 
@@ -139,14 +140,19 @@ test("index.ts registers host-awake shutdown via the lifecycle seam", () => {
   assert.doesNotMatch(indexSrc, /releaseAllHostAwake\s*\(/);
 });
 
-test("each worker-session outcome through processWorkItem leaves zero live holds", async () => {
+test("each worker-session outcome through processWorkItem takes no host-awake hold (NOT-1315)", async () => {
   for (const outcome of ["done", "failed", "timed_out", "cancelled", "kill"] as const) {
     const { children } = installFake();
-    await runWorkerSessionOutcome(outcome);
+    const activeDuring: boolean[] = [];
+    setProcessWorkItemHeldForTests(async () => {
+      activeDuring.push(isHostAwakeHoldActive());
+      if (outcome === "kill" || outcome === "failed") throw new Error(outcome);
+    });
+    await processWorkItemForTests(leasedWorkItem()).catch(() => undefined);
+    assert.deepEqual(activeDuring, [false], `${outcome}: no hold while the attempt runs`);
     assert.equal(getHostAwakeGuard().holdCount(), 0, outcome);
     assert.equal(isHostAwakeHoldActive(), false, outcome);
-    assert.equal(children.length, 1, outcome);
-    assert.equal(children[0]!.kills, 1, outcome);
+    assert.equal(children.length, 0, `${outcome}: caffeinate never spawns for an attempt`);
     // Double release after terminal is harmless.
     releaseHostAwake();
     assert.equal(getHostAwakeGuard().holdCount(), 0, outcome);
@@ -201,19 +207,21 @@ test("linux: processWorkItem completes with no spawn and no log", async () => {
   assert.equal(getHostAwakeGuard().holdCount(), 0);
 });
 
-test("darwin: throwing spawner does not fail processWorkItem; at most one log", async () => {
+test("darwin: processWorkItem never spawns caffeinate, so a broken spawner cannot fail or log (NOT-1315)", async () => {
   const logs: string[] = [];
+  let spawned = 0;
   installHostAwakeForTests({
     platform: "darwin",
     pid: 9,
     spawn: () => {
+      spawned += 1;
       throw new Error("ENOENT");
     },
     log: (m) => logs.push(m),
   });
   await runWorkerSessionOutcome("done");
   await runWorkerSessionOutcome("kill");
+  assert.equal(spawned, 0);
+  assert.equal(logs.length, 0);
   assert.equal(getHostAwakeGuard().holdCount(), 0);
-  assert.equal(logs.length, 1);
-  assert.match(logs[0]!, /caffeinate unavailable/);
 });

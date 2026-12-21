@@ -1,139 +1,185 @@
+// packages/server/src/coordinator/spawn.test.ts
+//
+// NOT-1315 migration: production attempts no longer launch local CLIs, so the
+// local-launch fixtures (fake worker bins recording argv/stdin/env) are gone.
+// The same contracts are now asserted at the Runner boundary with a job-client
+// double: the full prompt reaches the leased Runner job byte-for-byte, the
+// per-job profile (runtime / readonly-or-edit grant / permission ceiling /
+// repo fence) matches the frozen snapshot, no ambient credential material
+// rides the job, and attempt evidence lands at the session log with a
+// persisted runner cursor. Per-runtime argv/stdin/scratch-env transport is
+// Runner-side execution detail (spawnCli covers the generic mechanism).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { before, beforeEach, test } from "node:test";
 import { roleCeiling } from "@agent-dealer/shared";
-import { assertReviewerReadOnly } from "./permissions.js";
-import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
-import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
-import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
-import { realDeveloperSpawn, realReviewerSpawn } from "./spawn.js";
-import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
+import type { RunnerJobClient, RunnerJobV1 } from "./runner-spawn.js";
 
-const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
-const TEST_DECK_MCP_URL = `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-remote-"));
+process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
 
-const BIN_ENV = {
-  codex_local: "CODEX_CLI",
-  claude_code: "CLAUDE_CLI",
-  cursor_local: "CURSOR_CLI",
-  muse_code: "MUSE_CLI",
-} as const;
+const { migrate } = await import("../db/index.js");
+const { createIssue } = await import("../repository/issues.js");
+const { createWorkerSession } = await import("../repository/worker-sessions.js");
+const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
+const { realDeveloperSpawn, realReviewerSpawn } = await import("./spawn.js");
+const { setRunnerJobClientForTests, readRunnerState } = await import("./runner-spawn.js");
+const { getWorkerSession } = await import("../repository/worker-sessions.js");
 
-for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
-  for (const role of runtime === "muse_code" ? ["developer"] as const : ["developer", "reviewer"] as const) {
-    test(`${runtime} ${role} launches with the full large prompt`, async (t) => {
-      const scratch = runtime === "muse_code" ? REPO_ROOT : os.tmpdir();
-      const dir =
-        runtime === "muse_code"
-          ? createMuseFixtureScratchDir(REPO_ROOT, ".dealer-worker-spawn-")
-          : fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
-      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-      const sessionId = "00000000-0000-4000-8000-000000000635";
-      // NOT-728: the spawn under test creates the session scratch dir — remove it.
-      t.after(() => removeSessionScratchDir(sessionId));
-      const cwd = path.join(dir, "worktrees", `${sessionId}-${role}`);
-      fs.mkdirSync(cwd, { recursive: true });
-      const bin = path.join(dir, "worker.cjs");
-      fs.writeFileSync(bin, `#!${process.execPath}
-const fs = require("node:fs");
-const argv = process.argv.slice(2);
-const input = fs.readFileSync(0);
-const muse = argv.includes("--prompt-file");
-const pathMatch = argv.at(-1)?.match(/from (".*") and follow/);
-const promptFile = muse ? argv[argv.indexOf("--prompt-file") + 1] : pathMatch && JSON.parse(pathMatch[1]);
-const prompt = promptFile ? fs.readFileSync(promptFile) : input;
-const mode = promptFile ? fs.statSync(promptFile).mode & 0o777 : null;
-const digest = require("node:crypto").createHash("sha256").update(prompt).digest("hex");
-const receipt = { argv, digest, bytes: prompt.length, promptFile, mode, inputBytes: input.length };
-fs.writeFileSync("receipt.json", JSON.stringify(receipt));
-`, { mode: 0o700 });
-      const env = {
-        [BIN_ENV[runtime]]: bin,
-        AGENT_DEALER_HOME: dir,
-        XDG_CONFIG_HOME: path.join(dir, "operator-config"),
-        META_API_KEY: "test-key",
+before(() => migrate());
+
+interface Captured {
+  jobs: RunnerJobV1[];
+  cancels: string[];
+}
+
+/** Runner double: records the submitted job, streams one chunk, succeeds. */
+function installRunnerDouble(): Captured {
+  const captured: Captured = { jobs: [], cancels: [] };
+  const headSha = "b".repeat(40);
+  const client: RunnerJobClient = {
+    async submit(job) {
+      captured.jobs.push(job);
+      return {
+        jobId: job.jobId,
+        status: "succeeded",
+        cursor: 1,
+        events: [{ seq: 1, chunk: "runner-output-line\n" }],
+        queuedAtRunner: null,
+        result: { ref: job.ref, headSha, baseSha: job.baseSha, exitCode: 0 },
+        error: null,
       };
-      for (const [key, value] of Object.entries(env)) {
-        const previous = process.env[key];
-        process.env[key] = value;
-        t.after(() => {
-          if (previous === undefined) delete process.env[key];
-          else process.env[key] = previous;
-        });
-      }
+    },
+    async get(jobId, cursor) {
+      return { jobId, status: "succeeded", cursor, events: [], queuedAtRunner: null, result: null, error: null };
+    },
+    async cancel(jobId) {
+      captured.cancels.push(jobId);
+    },
+  };
+  setRunnerJobClientForTests(client);
+  return captured;
+}
+
+beforeEach(() => {
+  setRunnerJobClientForTests(null);
+});
+
+/** A persisted issue + running session row, as the effects create before spawning. */
+function attemptSession(role: "developer" | "reviewer") {
+  const issue = createIssue({
+    title: "Remote spawn fixture",
+    acceptanceCriteria: "Job carries the attempt contract",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+  });
+  const session = createWorkerSession({
+    issueId: issue.id,
+    role,
+    round: 1,
+    agentId: role === "developer" ? BUILTIN_AGENT_CLAUDE_ID : BUILTIN_AGENT_CURSOR_ID,
+    runtime: null,
+  });
+  return { issue, session };
+}
+
+const RUNTIMES = ["codex_local", "claude_code", "cursor_local", "muse_code"] as const;
+
+for (const runtime of RUNTIMES) {
+  for (const role of runtime === "muse_code" ? ["developer"] as const : ["developer", "reviewer"] as const) {
+    test(`${runtime} ${role} submits the full large prompt as a leased Runner job`, async (t) => {
+      const captured = installRunnerDouble();
+      t.after(() => setRunnerJobClientForTests(null));
+      const { issue, session } = attemptSession(role);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), ".dealer-worker-spawn-"));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      // Worktree-shaped cwd (NOT-273 guard still runs before dispatch).
+      const cwd = path.join(dir, "worktrees", `${session.id}-${role}`);
+      fs.mkdirSync(cwd, { recursive: true });
+      const logPath = path.join(dir, "worker.ndjson");
+      // Ambient credential present in the coordinator env must never ride the job.
+      const previousMeta = process.env.META_API_KEY;
+      process.env.META_API_KEY = "test-key";
+      t.after(() => {
+        if (previousMeta === undefined) delete process.env.META_API_KEY;
+        else process.env.META_API_KEY = previousMeta;
+      });
 
       const prompt = "sentinel worker prompt\n" + "é".repeat(100 * 1024) + "\n";
       const spawn = role === "reviewer" ? realReviewerSpawn : realDeveloperSpawn;
       const result = await spawn({
-        runtime, cwd, sessionId, prompt, policy: roleCeiling(role), model: null,
-        logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
-        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL, grantIssuer: createFakeWorkerDeckGrantIssuer(),
+        runtime, cwd, sessionId: session.id, prompt, policy: roleCeiling(role), model: null,
+        logPath, timeoutMs: 5000, deckId: "test-deck",
+        role, issueId: issue.id, repo: issue.repo, baseSha: "a".repeat(40), realBranch: `issue-${issue.id}`,
       });
+
       assert.equal(result.timedOut, false);
-      // The Muse stub records transport only. Muse's parser requires model events for a successful turn.
-      if (runtime !== "muse_code") assert.equal(result.exitCode, 0);
-      const receipt = JSON.parse(fs.readFileSync(path.join(cwd, "receipt.json"), "utf8"));
-      assert.equal(receipt.bytes, Buffer.byteLength(prompt));
-      assert.equal(receipt.digest, createHash("sha256").update(prompt).digest("hex"));
-      assert.ok(receipt.argv.every((arg: string) => !arg.includes("sentinel worker prompt")));
-      if (role === "reviewer") assertReviewerReadOnly(receipt.argv, {});
-      if (runtime === "codex_local") assert.equal(receipt.argv.at(-1), "-");
-      if (runtime === "claude_code") assert.equal(receipt.argv[receipt.argv.indexOf("-p") + 1], "--output-format");
-      if (runtime === "cursor_local" || runtime === "muse_code") {
-        assert.equal(receipt.mode, 0o600);
-        assert.equal(fs.existsSync(receipt.promptFile), false);
-        assert.equal(receipt.inputBytes, runtime === "muse_code" ? Buffer.byteLength("test-key\n") : 0);
-      }
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.runner?.headSha, "b".repeat(40));
+      assert.equal(captured.jobs.length, 1);
+      const job = captured.jobs[0]!;
+      // Full prompt intact on the job (bytes + digest), and nowhere else on it.
+      assert.equal(Buffer.byteLength(job.prompt), Buffer.byteLength(prompt));
+      assert.equal(createHash("sha256").update(job.prompt).digest("hex"), createHash("sha256").update(prompt).digest("hex"));
+      const wireWithoutPrompt = JSON.stringify({ ...job, prompt: "" });
+      assert.ok(!wireWithoutPrompt.includes("sentinel worker prompt"), "prompt travels only as the job prompt");
+      assert.ok(!JSON.stringify(job).includes("test-key"), "no ambient credential material on the wire");
+      // Per-job profile from the frozen snapshot.
+      assert.equal(job.runtime, runtime);
+      assert.equal(job.role, role);
+      assert.equal(job.deckGrantProfile, role === "reviewer" ? "readonly" : "edit");
+      assert.deepEqual(job.permissionPolicy, roleCeiling(role));
+      assert.equal(job.repo, issue.repo);
+      assert.equal(job.ref, `refs/heads/runner/${issue.id}/${session.id}`);
+      assert.equal(job.baseSha, "a".repeat(40));
+      // Evidence lands coordinator-side: streamed chunk in the log, cursor persisted.
+      assert.match(fs.readFileSync(logPath, "utf8"), /runner-output-line/);
+      assert.equal(readRunnerState(session.id)?.jobId, job.jobId);
+      assert.equal(readRunnerState(session.id)?.cursor, 1);
+      assert.equal(getWorkerSession(session.id)?.processPid ?? null, null, "no local pid exists for a Runner attempt");
     });
   }
 }
 
-// NOT-728: every worker CLI — claude, codex, cursor via the merged env, muse exec
-// via the exact attempt env — runs with TMPDIR/TMP/TEMP = the session scratch dir.
-for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
+// NOT-728 successor: session scratch env is Runner-side execution detail now.
+// The coordinator-side contract that survives: a large-prompt attempt still
+// completes end-to-end (job accepted, transcript composed at logPath, runner
+// state persisted) for every runtime/role.
+for (const runtime of RUNTIMES) {
   for (const role of runtime === "muse_code" ? ["developer"] as const : ["developer", "reviewer"] as const) {
-    test(`${runtime} ${role} child receives the session scratch TMPDIR/TMP/TEMP`, async (t) => {
-      const scratch = runtime === "muse_code" ? REPO_ROOT : os.tmpdir();
-      const dir =
-        runtime === "muse_code"
-          ? createMuseFixtureScratchDir(REPO_ROOT, ".dealer-worker-spawn-")
-          : fs.mkdtempSync(path.join(scratch, ".dealer-worker-spawn-"));
+    test(`${runtime} ${role} attempt evidence lands at the log with a persisted runner cursor (remote)`, async (t) => {
+      const captured = installRunnerDouble();
+      t.after(() => setRunnerJobClientForTests(null));
+      const { issue, session } = attemptSession(role);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), ".dealer-worker-spawn-"));
       t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-      const sessionId = "00000000-0000-4000-8000-000000000731";
-      t.after(() => removeSessionScratchDir(sessionId));
-      const cwd = path.join(dir, "worktrees", `${sessionId}-${role}`);
+      const cwd = path.join(dir, "worktrees", `${session.id}-${role}`);
       fs.mkdirSync(cwd, { recursive: true });
-      const bin = path.join(dir, "worker.cjs");
-      fs.writeFileSync(bin, `#!${process.execPath}\nrequire("node:fs").writeFileSync("receipt.json", JSON.stringify({ TMPDIR: process.env.TMPDIR ?? null, TMP: process.env.TMP ?? null, TEMP: process.env.TEMP ?? null }));\n`, { mode: 0o700 });
-      const env = {
-        [BIN_ENV[runtime]]: bin,
-        AGENT_DEALER_HOME: dir,
-        XDG_CONFIG_HOME: path.join(dir, "operator-config"),
-        META_API_KEY: "test-key",
-      };
-      for (const [key, value] of Object.entries(env)) {
-        const previous = process.env[key];
-        process.env[key] = value;
-        t.after(() => {
-          if (previous === undefined) delete process.env[key];
-          else process.env[key] = previous;
-        });
-      }
+      const logPath = path.join(dir, "worker.ndjson");
 
       const spawn = role === "reviewer" ? realReviewerSpawn : realDeveloperSpawn;
-      await spawn({
-        runtime, cwd, sessionId, prompt: "scratch probe", policy: roleCeiling(role), model: null,
-        logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
-        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL, grantIssuer: createFakeWorkerDeckGrantIssuer(),
+      const result = await spawn({
+        runtime, cwd, sessionId: session.id, prompt: "scratch probe", policy: roleCeiling(role), model: null,
+        logPath, timeoutMs: 5000, deckId: "test-deck",
+        role, issueId: issue.id, repo: issue.repo, baseSha: "a".repeat(40), realBranch: `issue-${issue.id}`,
       });
-      const receipt = JSON.parse(fs.readFileSync(path.join(cwd, "receipt.json"), "utf8"));
-      const expected = sessionScratchDir(sessionId);
-      assert.equal(receipt.TMPDIR, expected);
-      assert.equal(receipt.TMP, expected);
-      assert.equal(receipt.TEMP, expected);
+      assert.equal(result.exitCode, 0);
+      assert.equal(captured.jobs.length, 1);
+      assert.match(fs.readFileSync(logPath, "utf8"), /runner-output-line/);
+      assert.equal(result.logPath, logPath);
+      assert.deepEqual(readRunnerState(session.id), {
+        jobId: captured.jobs[0]!.jobId,
+        cursor: 1,
+        state: "succeeded",
+      });
     });
   }
 }

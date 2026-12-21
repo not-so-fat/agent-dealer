@@ -23,11 +23,11 @@ const num = (name: string, dflt: number): number => Number(process.env[name] ?? 
 /**
  * Local spawn bound: the lower of the coordinator dispatcher bound
  * (worker-loop `coordinatorConfig.maxConcurrency`) and the process-spawn
- * bound (process-registry `maxConcurrentSpawns`). This is NOT an admission
- * ceiling any more (NOT-1305) — it only derives the default local-mode free
- * weight admission reads when no Runner capacity reading exists. Mirrors
- * both defaults here so admission never depends on worker-loop (which
- * imports admission — a direct import would be a module cycle).
+ * bound (process-registry `maxConcurrentSpawns`). Retained for the
+ * coordinator-local spawn lanes only (browser probe / reflect, whose slots
+ * `spawnCli` still bounds). NOT an admission ceiling (NOT-1305) and no
+ * longer a capacity source at all (NOT-1315): admission reads live Runner
+ * capacity only, and unavailable capacity admits zero.
  */
 export function workerSpawnCeiling(): number {
   const coordinator = num("MAX_COORDINATOR_CONCURRENCY", 5);

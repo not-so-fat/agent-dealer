@@ -2,8 +2,9 @@
 //
 // NOT-109: low-volume mid-session milestones + live intent updates so Issue Detail answers
 // "what happened last?" while a developer/reviewer is running. Timeline events are
-// milestones only — never per-tool-call. During a long agent spawn, a log sampler may
-// refresh `currentIntent` without appending events.
+// milestones only — never per-tool-call. NOT-1315: after a Runner attempt settles, one
+// flush refreshes `currentIntent` from the transcript and persists its structured
+// activity — no polling loop tails the log while the attempt runs.
 //
 // NOT-120: deriveLiveProgressFromLog parses the session NDJSON tail into a concrete
 // operator-facing line (assistant sentence and/or tool activity) for the live strip.
@@ -468,13 +469,6 @@ function summarizeActivityEvent(
 }
 
 /**
- * Read-only HEAD observer for a developer session's worktree. Injected (rather
- * than a direct git call) so the sampler stays side-effect free and testable;
- * implementations must be read-only (`git rev-parse HEAD`).
- */
-export type HeadReader = () => Promise<string | null>;
-
-/**
  * NOT-172 first-commit detection: pure decision over a HEAD read. Returns the
  * observed SHA when it is the first durable commit evidence for the session —
  * HEAD resolves and differs from the session input SHA — and null otherwise
@@ -492,43 +486,31 @@ export function firstCommitFromHead(
 }
 
 /**
- * While an agent CLI is running, periodically refresh currentIntent from the session log
- * without flooding the timeline. No-ops when the log has no new activity label.
+ * NOT-1315: one-shot consumption of a finished attempt's session log — the
+ * replacement for the deleted polling sampler. Refreshes `currentIntent`
+ * once from the log tail (no timeline events: milestones stay low-volume),
+ * then persists the not-yet-persisted structured events, draining to EOF.
+ * First-commit evidence is the developer effect's session-end fallback
+ * (NOT-172), which compares the same input-SHA baseline — "coordinator-
+ * observed checkpoint time", never an invented Git author/commit time.
  *
- * NOT-172: with `headCheck`, the same tick also performs a read-only HEAD check
- * for developer sessions and records the `commit` checkpoint once when HEAD
- * first differs from the session `inputSha` — "coordinator-observed checkpoint
- * time" at sampling precision, never an invented Git author/commit time. The
- * check never writes to the worktree and never affects spawn/routing behavior.
- * The caller owns the durable `onCommit` emit (idempotent per session, so a
- * restart re-emit is a no-op); tests may substitute an in-memory recorder.
- *
- * NOT-170: the same tick also persists new structured stream events (tool starts and
+ * NOT-170: the flush also persists new structured stream events (tool starts and
  * completions, assistant output, provider wait/retry) into `session_activity_events` —
- * no second polling loop. Ticks with no new log bytes persist nothing, and repeated
- * ticks never duplicate rows: resume starts from the durable MAX(source_offset) and
+ * no second polling loop. Flushes with no new log bytes persist nothing, and repeated
+ * flushes never duplicate rows: resume starts from the durable MAX(source_offset) and
  * re-inserts are no-ops on UNIQUE(worker_session_id, source_offset, source_seq), where
  * source_seq distinguishes parallel entries from one NDJSON line. All offsets are
  * file byte offsets. `workerSessionId` is required for persistence; without it the
- * sampler only refreshes intent.
+ * flush only refreshes intent.
  */
-export function startActivitySampler(opts: {
+export function flushSessionActivity(opts: {
   issueId: string;
   role: SessionRole;
   round: number;
   logPath: string;
   workerSessionId?: string;
-  intervalMs?: number;
-  headCheck?: {
-    inputSha: string | null;
-    readHead: HeadReader;
-    onCommit: (evidence: { observedSha: string; observedAt: string }) => void;
-  };
-}): { stop: () => void } {
+}): void {
   const prefix = `${ROLE_LABEL[opts.role]} ·`;
-  let lastLabel: string | null = null;
-  let commitRecorded = false;
-  let headInFlight = false;
   let lastOffset = 0;
   let baseCursor = 0;
   let resumeDone = false;
@@ -608,49 +590,20 @@ export function startActivitySampler(opts: {
     // offset untouched. bytesRead beyond nextOffset is the held-back partial tail.
     return nextOffset > 0;
   };
-  const tick = () => {
+  // One-shot intent refresh (no timeline events), then drain the log to EOF
+  // so events written after any earlier flush still persist. The drain loop
+  // is bounded so a pathological log cannot hang the attempt's exit.
+  try {
     const activity = deriveLiveProgressFromLog(opts.logPath);
-    if (activity && activity !== lastLabel) {
-      lastLabel = activity;
-      setLiveIntent(opts.issueId, `${prefix} ${activity} (round ${opts.round})`);
-    }
-    sampleAndPersistActivity();
-    const headCheck = opts.headCheck;
-    if (!headCheck || commitRecorded || headInFlight) return;
-    headInFlight = true;
-    headCheck.readHead().then(
-      (headSha) => {
-        headInFlight = false;
-        const first = firstCommitFromHead(headSha, headCheck.inputSha, commitRecorded);
-        if (!first) return;
-        commitRecorded = true;
-        try {
-          headCheck.onCommit({ observedSha: first, observedAt: new Date().toISOString() });
-        } catch {
-          // checkpoint evidence must never fail the attempt itself
-        }
-      },
-      () => {
-        headInFlight = false;
-      }
-    );
-  };
-  const handle = setInterval(tick, opts.intervalMs ?? 10_000);
-  // First sample soon so the strip moves off "session running" once tools appear.
-  const first = setTimeout(tick, 2_000);
-  return {
-    stop() {
-      clearInterval(handle);
-      clearTimeout(first);
-      // Final flush: events written after the last tick (e.g. a trailing tool
-      // completion) must still close their flight before the process is gone.
-      // Loop until EOF so a large backlog spanning several read windows still
-      // persists; bounded so a pathological log cannot hang process exit.
-      for (let i = 0; i < 64; i++) {
-        if (!sampleAndPersistActivity()) break;
-      }
-    },
-  };
+    if (activity) setLiveIntent(opts.issueId, `${prefix} ${activity} (round ${opts.round})`);
+  } catch {
+    // the live strip must never fail the attempt
+  }
+  if (!opts.workerSessionId) return;
+  ensureResumed();
+  for (let i = 0; i < 64; i++) {
+    if (!sampleAndPersistActivity()) break;
+  }
 }
 
 /** Task/AC are "complete enough" that the agent need not fetch Linear for the brief. */

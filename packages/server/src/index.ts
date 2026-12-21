@@ -22,7 +22,7 @@ import { registerHumanActionRoutes } from "./routes/human-actions.js";
 import { registerExecutionAnalysisRoutes } from "./routes/execution-analysis.js";
 import { registerExecutionReportRoutes } from "./routes/execution-report.js";
 import { registerRepositoryMappingsRoutes } from "./routes/repository-mappings.js";
-import { parkUnverifiableStartupWorkers, reconcileInFlightIssues, recoverCoordinator } from "./coordinator/recovery.js";
+import { rejectLegacyStartupWorkers, reconcileInFlightIssues, recoverCoordinator } from "./coordinator/recovery.js";
 import { startCoordinatorLoop } from "./coordinator/worker-loop.js";
 import { startLinearUsageSummary } from "./adapters/linear-graphql.js";
 import { registerEffectHandler } from "./coordinator/effect-registry.js";
@@ -164,7 +164,8 @@ async function main(): Promise<void> {
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx));
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx));
 
-  parkUnverifiableStartupWorkers();
+  // NOT-1315: drained migration — reject active legacy local attempts visibly.
+  rejectLegacyStartupWorkers();
   const coordinatorRecovery = await recoverCoordinator();
   if (
     coordinatorRecovery.reclaimed.length ||

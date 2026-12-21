@@ -19,6 +19,12 @@
 // every pre-jump lease one grace window. Both only ever BLOCK a reclaim — neither can
 // cause one, and neither replaces the lease-token CAS that fences the write itself.
 //
+// NOT-1315: local worker execution was removed, so the pid gate is gone. A
+// queued/running Runner job holds its Dealer lease on Runner evidence alone
+// (below); a legacy local attempt has no Runner job and is rejected visibly
+// at startup (`rejectLegacyStartupWorkers`) or reclaimed on lease expiry —
+// never held or killed by pid polling.
+//
 // Each candidate is reclaimed in its OWN transaction. The reclaim CAS is fenced on both
 // the lease token AND `lease_expires_at < now`, so a worker that heartbeats or completes
 // between recovery's read-only snapshot and its write keeps/wins its lease. A dead-lettered
@@ -39,7 +45,7 @@ import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/queue-entries.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
-import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
+import { completeSession, getWorkerSession, hasRunnerRequiredPlacement } from "../repository/worker-sessions.js";
 import { availabilityBlocksRouting, type ResolvedAvailability } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import {
@@ -54,9 +60,8 @@ import {
 } from "../repository/work-items.js";
 import { infraAttemptsRemain } from "./routing.js";
 import { activeClockJumpGrace, type ClockJump } from "./clock-jump.js";
-import { COORDINATOR_PROCESS_OWNER, inspectWorkerProcess, terminateWorkerProcess } from "./process-liveness.js";
+import { COORDINATOR_PROCESS_OWNER } from "./process-liveness.js";
 import { getRunnerJobClient, queryRunnerJob, readRunnerState } from "./runner-spawn.js";
-import { maxAliveHoldMsFor } from "./session-timeouts.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
 import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
 import {
@@ -94,20 +99,8 @@ export interface RecoverResult {
   autoMergesFinalized: string[];
   /** Expired leases deferred (not spent) because the runtime is known usage-capped (NOT-111). */
   deferredForCap: string[];
-  /** Expired leases left alone because their spawned CLI is verifiably still running (NOT-124). */
+  /** Expired leases left alone because their Runner job is queued/running (NOT-1302). */
   heldAlive: string[];
-  /**
-   * Reclaimed despite a live CLI, because the hold ran past `maxAliveHoldMsFor` (NOT-131).
-   * The CLI is killed first — this is the bound that stops a hung worker holding a lease
-   * forever now that an "alive" verdict survives a coordinator restart.
-   */
-  heldAliveExpired: string[];
-  /**
-   * Reclaims that could NOT confirm the predecessor's CLI was stopped (NOT-131): another
-   * host, or a row written before the start-time evidence existed. An orphan may still be
-   * running for these, so they are surfaced rather than silently assumed clean.
-   */
-  unverifiedOrphans: string[];
   /** Expired leases left alone because the host was suspended across them (NOT-125). */
   heldAcrossClockJump: string[];
   /** NOT-333: reviewer work items re-enqueued for issues stranded in `reviewing`
@@ -412,53 +405,56 @@ function protectedByClockJump(item: WorkItem, grace: ClockJump | null): boolean 
 }
 
 /**
- * Has this session been held alive past the point any healthy run could still be going
- * (NOT-131)?
- *
- * The session's own wall clock is a `setTimeout` inside `spawnCli`, in the process that
- * spawned it. After a restart that timer is gone, so an "alive" verdict — which NOT-131
- * makes survive restarts — would otherwise re-extend a hung CLI's lease on every tick and
- * the item would never resolve. Measured from `started_at` (falling back to `created_at`,
- * so there is no branch that holds forever) against a ceiling that is generously larger
- * than the role's timeout, because `started_at` predates the spawn itself.
+ * NOT-1315 drained migration: fence every active legacy (local) attempt at
+ * startup. After the drain, no local worker may legitimately be running, so
+ * a leased item whose session is a pre-NOT-1315 legacy row — no Runner job
+ * AND no durable Runner-placement marker — is rejected visibly (dead +
+ * human escalation) instead of being adopted, held, or pid-polled. Runner
+ * attempts are untouched: their lease is the evidence, checked by
+ * recoverCoordinator. That includes a current pre-submit attempt: the
+ * worker loop stamps the placement marker at session creation, before the
+ * health checks / worktree / deck setup and the eventual job submit, so a
+ * coordinator crash in that window leaves placement-but-no-job — recoverable
+ * by lease-expiry reclaim, never a legacy rejection. The recorded legacy
+ * pid (when present) is preserved in the escalation evidence for the
+ * operator, never probed or signalled.
  */
-function aliveHoldExpired(session: WorkerSession | null, now: number): boolean {
-  if (!session) return false; // no session row: nothing was ever held on liveness evidence
-  const since = Date.parse(session.startedAt ?? session.createdAt);
-  if (!Number.isFinite(since)) return false;
-  return now - since > maxAliveHoldMsFor(session.role);
-}
-
-/** Fence an unidentifiable predecessor before the startup lease sweep can requeue it. */
-export function parkUnverifiableStartupWorkers(): void {
+export function rejectLegacyStartupWorkers(): void {
   for (const issue of listIssues(["developing", "reviewing", "repairing"])) {
     for (const item of listWorkItemsForIssue(issue.id)) {
       const leaseToken = item.leaseToken;
       if (item.status !== "leased" || !leaseToken || !item.workerSessionId) continue;
       const session = getWorkerSession(item.workerSessionId);
       if (session && session.status !== "running") continue;
-      // NOT-1302: a remote attempt has no local pid evidence to verify — its
-      // Runner lease is the liveness evidence, checked by recoverCoordinator.
-      if (session && readRunnerState(session.id)?.jobId) continue;
-      if (inspectWorkerProcess(
-        session?.processPid ?? null,
-        session?.processOwner ?? null,
-        session?.processStartedAt ?? null
-      ).verdict !== "unknown") continue;
+      // A Runner attempt's lease is its liveness evidence — never a legacy
+      // rejection, whatever any stale local pid evidence says. That holds
+      // for a persisted job AND for a placement-marked pre-submit session
+      // (crash between creation and submit): both are current attempts.
+      // Only a marker-less, job-less row is a drained legacy attempt.
+      if (session && (readRunnerState(session.id)?.jobId || hasRunnerRequiredPlacement(session))) continue;
 
-      const reason = "Restart recovery cannot confirm the previous worker stopped. Verify that it has exited before resuming or closing.";
+      const reason =
+        "legacy local worker attempt rejected at startup (NOT-1315): local execution was removed and the attempt has no Runner job, so it was not adopted. Verify the branch before resuming or closing.";
       getDb().transaction(() => {
         if (!finishWorkItem(item.id, leaseToken, { status: "dead", error: { reason } })) return;
         const action = escalateForRecovery(issue.id, {
           reason,
           requestId: `startup-worker:${item.id}`,
-          evidence: { workItemId: item.id, workerSessionId: item.workerSessionId, pid: session?.processPid ?? null },
+          evidence: {
+            workItemId: item.id,
+            workerSessionId: item.workerSessionId,
+            legacyPid: session?.processPid ?? null,
+            legacy: true,
+          },
         });
-        if (!action) throw new Error(`Could not park unverified startup worker for ${issue.id}`);
+        if (!action) throw new Error(`Could not reject legacy startup worker for ${issue.id}`);
       })();
     }
   }
 }
+
+/** @deprecated NOT-1315 alias — startup now rejects legacy attempts (above). */
+export const parkUnverifiableStartupWorkers = rejectLegacyStartupWorkers;
 
 /**
  * @param opts.now  current epoch ms (injectable for tests). Recovery reclaims every lease
@@ -483,31 +479,24 @@ export async function recoverCoordinator(opts?: {
   const deadLettered: string[] = [];
   const deferredForCap: string[] = [];
   const heldAlive: string[] = [];
-  const heldAliveExpired: string[] = [];
-  const unverifiedOrphans: string[] = [];
   const heldAcrossClockJump: string[] = [];
 
   for (const item of candidates) {
     if (!item.leaseToken) continue;
     const token = item.leaseToken;
 
-    // NOT-124: the lease says this worker stopped heartbeating; the pid says whether it
-    // stopped running. Only the second one is evidence. A live CLI gets its lease extended
-    // — the heartbeat timer that should have done so was frozen by the host, not by a
-    // crash, and leaving the lease expired would just re-raise this candidate every tick.
-    //
-    // NOT-131: the verdict now survives a coordinator restart, because `process_started_at`
-    // identifies the pid rather than merely naming it. That is what stops a restart from
-    // reclaiming every live worker — and it is also why the hold below must be bounded.
     const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
-    // NOT-1302: a remote attempt's liveness is its Runner lease, not a local
-    // pid. Queued (waiting for capacity) or running at the Runner holds the
-    // Dealer lease exactly like a verified-alive local CLI — including when
-    // local pid evidence is dead/absent — and is never bounded by the local
-    // alive-hold ceiling (the Runner lease bounds it). A lost/failed job (or
-    // an unreachable Runner) falls through to the existing reclaim policy
-    // below, fenced by the same CAS; a succeeded job is carried into the
-    // requeue payload so the next attempt adopts it instead of resubmitting.
+    // NOT-1302/NOT-1315: a remote attempt's liveness is its Runner lease —
+    // there is no local pid to poll. Queued (waiting for capacity) or
+    // running at the Runner holds the Dealer lease (the Runner lease bounds
+    // the hold). A lost/failed job (or an unreachable Runner) falls through
+    // to the existing reclaim policy below, fenced by the same CAS; a
+    // succeeded job is carried into the requeue payload so the next attempt
+    // adopts it instead of resubmitting. A pre-submit attempt (placement
+    // marker stamped at creation, no job yet — a crash before submit)
+    // likewise falls through: lease-expiry reclaim re-runs it. Only a
+    // marker-less, job-less legacy row was rejected earlier at startup by
+    // rejectLegacyStartupWorkers.
     const runnerState = session ? readRunnerState(session.id) : null;
     let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null; sawQueued: boolean } | null = null;
     if (runnerState?.jobId) {
@@ -541,46 +530,9 @@ export async function recoverCoordinator(opts?: {
         };
       }
     }
-    let aliveButCapped = false;
-    // One probe, reused for both the hold decision and the kill authorization below — two
-    // separate probes could disagree, and a `ps` hiccup between them would kill a healthy
-    // worker (see WorkerProcessCheck).
-    const probe = inspectWorkerProcess(
-      session?.processPid ?? null,
-      session?.processOwner ?? null,
-      session?.processStartedAt ?? null
-    );
-
-    if (probe.verdict === "alive") {
-      // NOT-131: the CLI's own wall clock (`spawnCli`'s setTimeout) died with the process
-      // that spawned it, so nothing but this bound will ever stop a hung-but-breathing
-      // worker. Honouring "alive" forever would trade a destructive reclaim for a permanent
-      // stall — strictly the worse failure, and the one this module's own comment warns of.
-      const heldTooLong = aliveHoldExpired(session, now);
-      if (!heldTooLong) {
-        // Token-fenced like every other write here: a false return means this attempt already
-        // lost its lease to a peer, in which case there is nothing here to reclaim either.
-        if (refreshHeartbeat(item.id, token, { leaseMs })) {
-          heldAlive.push(item.id);
-          console.warn(
-            `[coordinator] lease expired but worker pid ${session?.processPid} is alive — extending`,
-            { workItemId: item.id, workerSessionId: item.workerSessionId }
-          );
-        }
-        continue;
-      }
-      aliveButCapped = true;
-    }
-
-    // NOT-125: no usable pid (or a dead one) is not enough when the host itself was
-    // suspended across this lease — the CLI may have finished cleanly while the coordinator
-    // was frozen mid-publish. Hold pre-jump leases for one grace window; a worker that is
+    // NOT-125: a host suspension across this lease is not evidence the
+    // attempt died — hold pre-jump leases for one grace window; a worker
     // genuinely gone is still reclaimed once it passes.
-    //
-    // Checked before the ceiling above takes effect, and deliberately so: a host that slept
-    // burned this session's wall-clock budget without the CLI running for any of it, so the
-    // ceiling can fire on a perfectly healthy run. One grace window is enough for the
-    // resumed heartbeat to renew the lease and drop the item from the candidate set.
     if (protectedByClockJump(item, grace)) {
       heldAcrossClockJump.push(item.id);
       // NOT-169: durable sleep evidence, one idempotent host.suspended per affected
@@ -611,52 +563,6 @@ export async function recoverCoordinator(opts?: {
       continue;
     }
 
-    if (aliveButCapped) {
-      heldAliveExpired.push(item.id);
-      console.warn(
-        `[coordinator] worker pid ${session?.processPid} still alive past its session ceiling — reclaiming`,
-        {
-          workItemId: item.id,
-          workerSessionId: item.workerSessionId,
-          startedAt: session?.startedAt,
-          maxHoldMs: maxAliveHoldMsFor(session?.role ?? null),
-        }
-      );
-    }
-
-    // NOT-131 AC 2: never two live agents on one issue. Everything below reclaims the item,
-    // and a later tick will spawn a successor into the same worktree — so the predecessor's
-    // CLI must be gone *first*. NOT-126 kills it from the AbortController, but that lives in
-    // the memory of the process that spawned it, which in the restart case is the process
-    // that just died. This is the out-of-process equivalent, and it is deliberately outside
-    // the transaction below: signalling is not rollback-able.
-    //
-    // A pid this probe did not positively identify is never signalled — a wrong verdict
-    // costs one redundant attempt, a wrong kill takes out an unrelated program on the
-    // developer's machine.
-    if (session?.processPid && !runnerState?.jobId) {
-      const stopped = await terminateWorkerProcess(session.processPid, probe.signalable).catch((err) => {
-        console.error("[coordinator] terminateWorkerProcess", item.id, err);
-        return "failed" as const;
-      });
-      if (stopped !== "stopped") {
-        unverifiedOrphans.push(item.id);
-        console.warn(
-          `[coordinator] could not confirm worker pid ${session.processPid} is stopped (${stopped}) — ` +
-            "a successor may run alongside it",
-          { workItemId: item.id, workerSessionId: item.workerSessionId }
-        );
-      }
-    }
-    // NOT-129: the session is not the unit of progress, the branch is. A dead attempt that
-    // already committed is republished (push + PR + checks, no agent) rather than redone
-    // from zero by a fresh ~40-minute session. Resolved before the transaction below — see
-    // republishTargetFor for why doing this outside the CAS is safe.
-    //
-    // Read *after* the kill above, deliberately: a predecessor CLI still running could land
-    // another commit between the read and the requeue, and the republish would then push a
-    // branch state nobody inspected. Once the pid is confirmed stopped, what git reports is
-    // what the successor will publish.
     const republish = await republishTargetFor(item);
     const reason = reclaimReason(item, republish);
     // NOT-733: live capacity verdict before the CAS — a crashed lease on a
@@ -764,8 +670,6 @@ export async function recoverCoordinator(opts?: {
     deadLettered,
     deferredForCap,
     heldAlive,
-    heldAliveExpired,
-    unverifiedOrphans,
     heldAcrossClockJump,
     autoMergesFinalized: stranded.finalized,
     strandedReviewingRecovered,
@@ -794,11 +698,11 @@ export async function recoverCoordinator(opts?: {
 // ------------------------------------------------------------------------------------
 
 export type ReconcileVerdict =
-  /** A leased item whose CLI is verifiably still running — held; lease recovery extends it. */
+  /** A leased item with a Runner job (queued/running) — held; lease recovery extends it on Runner evidence. */
   | "held_worker"
-  /** A leased item whose CLI is gone — the lease (≤ COORDINATOR_LEASE_MS) reclaims it. */
+  /** A leased legacy item with no Runner job — the lease (<= COORDINATOR_LEASE_MS) reclaims it, or startup already rejected it. */
   | "awaiting_lease_reclaim"
-  /** A leased item whose worker cannot be identified (no session/pid, other host, no ps). */
+  /** A leased item with no worker session bound — cannot be classified. */
   | "unknown_worker"
   /** A pending work item (incl. a CI wait / cap deferral) is the durable next step. */
   | "pending_next_step"
@@ -1043,15 +947,19 @@ async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
   const leased = items.find((w) => w.status === "leased");
   if (leased) {
     const session = leased.workerSessionId ? getWorkerSession(leased.workerSessionId) : null;
-    const probe = inspectWorkerProcess(
-      session?.processPid ?? null,
-      session?.processOwner ?? null,
-      session?.processStartedAt ?? null
-    );
-    const verdict: ReconcileVerdict =
-      probe.verdict === "alive" ? "held_worker" : probe.verdict === "dead" ? "awaiting_lease_reclaim" : "unknown_worker";
+    // NOT-1315: no pid polling. A Runner job is the liveness evidence
+    // (held_worker); a placement-marked pre-submit attempt without one
+    // awaits lease reclaim (startup leaves it leased, see
+    // rejectLegacyStartupWorkers — only marker-less legacy rows are
+    // rejected there); no session at all is unclassifiable.
+    const runnerJobId = session ? readRunnerState(session.id)?.jobId : null;
+    const verdict: ReconcileVerdict = runnerJobId
+      ? "held_worker"
+      : session
+        ? "awaiting_lease_reclaim"
+        : "unknown_worker";
     if (verdict === "unknown_worker") {
-      console.warn("[coordinator] restart: in-flight worker cannot be identified — lease recovery will reclaim it unverified", {
+      console.warn("[coordinator] restart: in-flight worker has no session — lease recovery will reclaim it unverified", {
         issueId: snapshot.id,
         workItemId: leased.id,
         workerSessionId: leased.workerSessionId,
@@ -1063,7 +971,7 @@ async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
       workItemId: leased.id,
       prNumber: snapshot.prNumber,
       detail: session
-        ? `worker session ${session.id} (pid ${session.processPid ?? "none"}, owner ${session.processOwner ?? "none"})`
+        ? `worker session ${session.id} (runner job ${runnerJobId ?? "none"})`
         : `no worker session bound to work item ${leased.id}`,
     };
   }

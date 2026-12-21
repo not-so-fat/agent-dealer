@@ -20,14 +20,18 @@ const { claimWorkItem } = await import("../repository/work-items.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { applyCompletion, resolveHumanActionAndAdvance, getTaskSnapshot } = await import("../coordinator/commands.js");
 const { ReviewerResult } = await import("../coordinator/reviewer-result.js");
-const { setAdmissionHealthCheckerForTests } = await import("../coordinator/admission.js");
+const { setAdmissionHealthCheckerForTests, setRunnerCapacityReaderForTests } = await import("../coordinator/admission.js");
 
 before(() => {
   migrate();
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
 });
 
-after(() => setAdmissionHealthCheckerForTests(null));
+after(() => {
+  setAdmissionHealthCheckerForTests(null);
+  setRunnerCapacityReaderForTests(null);
+});
 
 beforeEach(() => {
   getDb().exec(`

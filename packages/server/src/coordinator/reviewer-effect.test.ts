@@ -60,10 +60,10 @@ const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
 const { ScopedDeckGrant } = await import("../runners/scoped-grant.js");
-const { realDeveloperSpawn, realReviewerSpawn } = await import("./spawn.js");
+const { realDeveloperSpawn, localReviewerSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
 type SpawnFn = typeof realDeveloperSpawn;
-type ReviewerSpawnFn = typeof realReviewerSpawn;
+type ReviewerSpawnFn = typeof localReviewerSpawn;
 type GithubFn = typeof realGithubAdapter;
 
 before(() => migrate());
@@ -372,7 +372,9 @@ test("approved: the coordinator verifies the pinned SHA, publishes the review, a
     // Stop before any child even if the real adapter accidentally accepts the wrong deck.
     wrongDeck.consume = () => { throw new Error("wrong deck reached consumption"); };
     try {
-      await realReviewerSpawn({ ...input, deckGrant: wrongDeck });
+      // NOT-1315: the local grant gate lives in localReviewerSpawn (probe path);
+      // production reviewer attempts are Runner jobs and never reach it.
+      await localReviewerSpawn({ ...input, deckGrant: wrongDeck });
     } catch (error) {
       gateError = error;
     }

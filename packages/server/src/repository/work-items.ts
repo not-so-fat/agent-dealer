@@ -240,6 +240,35 @@ export function bindWorkItemSession(
   return info.changes > 0;
 }
 
+/**
+ * Publication fence (NOT-1315): atomically require the lease to still be
+ * unexpired and extend it by `extensionMs`, in one statement — the reviewer
+ * publication fence's pattern (`review-publications.ts`). Status/token alone
+ * lag reality: a work item sits `leased` under its old token for the whole
+ * window between expiry and recovery's reclaim sweep, and a completion in
+ * that window is not live just because nobody has swept it yet. The
+ * extension guarantees the lease cannot expire (and be reclaimed) during the
+ * external operation the caller is about to perform, because recovery's
+ * reclaim (`lease_expires_at < now`) is a single statement too, so the two
+ * cannot interleave. Returns false when expired or reclaimed — the caller
+ * must not publish.
+ */
+export function fenceWorkItemLease(id: string, leaseToken: string, extensionMs: number): boolean {
+  const nowMs = Date.now();
+  const info = getDb()
+    .prepare(
+      `UPDATE work_items SET lease_expires_at = @expires, updated_at = @now
+       WHERE id = @id AND status = 'leased' AND lease_token = @token AND lease_expires_at > @now`
+    )
+    .run({
+      id,
+      token: leaseToken,
+      now: new Date(nowMs).toISOString(),
+      expires: new Date(nowMs + extensionMs).toISOString(),
+    });
+  return info.changes > 0;
+}
+
 /** Extends the lease. Returns false if this token no longer holds it (reclaimed/expired). */
 export function refreshHeartbeat(id: string, leaseToken: string, opts: ClaimOpts): boolean {
   const now = Date.now();
