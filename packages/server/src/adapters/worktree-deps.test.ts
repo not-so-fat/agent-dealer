@@ -50,7 +50,7 @@ test("lockfile present and node_modules absent -> install runs once with the exp
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.cmd, "npm");
   assert.deepEqual(calls[0]!.args, [...NPM_CI_ARGS]);
-  assert.deepEqual(calls[0]!.args, ["ci", "--prefer-offline", "--no-audit", "--no-fund"]);
+  assert.deepEqual(calls[0]!.args, ["ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"]);
   assert.equal(calls[0]!.cwd, dir);
   assert.equal(calls[0]!.timeoutMs, 1234);
   assert.equal(result.ran, true);
@@ -146,7 +146,7 @@ test("a killed (timed-out) install names the timeout in the reason", async () =>
   const dir = makeWorktree({ "package.json": PKG, "package-lock.json": LOCK });
   const killed: WorktreeDepsRunner = async () => {
     // Shape of a real execFile timeout: killed by SIGTERM with little stderr.
-    const err = new Error("Command failed: npm ci --prefer-offline --no-audit --no-fund") as Error & {
+    const err = new Error("Command failed: npm ci --include=dev --prefer-offline --no-audit --no-fund") as Error & {
       killed: boolean;
       signal: string;
     };
