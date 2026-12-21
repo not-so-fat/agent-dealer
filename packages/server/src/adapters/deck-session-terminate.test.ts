@@ -11,6 +11,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
+const { createFakeWorkerDeckGrantIssuer } = await import("../test-support/worker-grant-fake.js");
 const { canListenOnLoopback, skipIfListenBlocked } = await import("../../../../scripts/test/can-listen.mjs");
 const { withDeckClient } = await import("./reflect-authority.js");
 const { verifyWorkerDeckConnection } = await import("./agent-deck-bind.js");
@@ -106,18 +107,23 @@ test("reflect withDeckClient DELETEs its MCP session on success and on error", a
 
 test("worker deck preflight DELETEs its MCP session on success and on error", async (t) => {
   if (await skipIfListenBlocked(t)) return;
-  const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000 });
-  assert.deepEqual(ok, { ok: true });
+  const grantIssuer = createFakeWorkerDeckGrantIssuer();
+  const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000, grantIssuer });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.deckGrant.id, grantIssuer.issuedIds[0]);
+  await ok.deckGrant.revoke();
   assert.equal(opened.length, 1);
   assert.deepEqual(deleted, expectedDeletes(), "success path must DELETE /mcp with the session id");
 
   // A different expected deck makes get_bound_deck fail validation after the session opened.
   const wrong = await verifyWorkerDeckConnection({
+    grantIssuer,
     deckId: "00000000-0000-0000-0000-000000000000",
     worktreePath: "/tmp/wt",
     timeoutMs: 5_000,
   });
   assert.equal(wrong.ok, false);
+  assert.deepEqual(grantIssuer.cleanupIds, grantIssuer.issuedIds);
   assert.equal(opened.length, 2);
   assert.deepEqual(deleted, expectedDeletes(), "error path must DELETE /mcp with the session id");
 });
