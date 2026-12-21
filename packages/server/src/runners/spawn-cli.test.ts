@@ -10,6 +10,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeArgv, spawnCli } from "./spawn-cli.js";
+import {
+  adoptRemoteDeckGrant,
+  mintLocalDeckGrant,
+  workerDeckBindingHeaders,
+} from "./scoped-grant.js";
 import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
 
 test("spawnCli does not crash when the child process writes to stderr", async () => {
@@ -230,19 +235,24 @@ test("spawnCli exactEnv delivers only the supplied environment", async () => {
   }
 });
 
-test("spawnCli merges process.env by default (existing callers unchanged)", async () => {
+// NOT-1300: the default merge is now the allowlist — login paths (PATH/HOME)
+// pass, unrelated ambient vars do not, and the caller overlay always lands.
+test("spawnCli inherits only the allowlisted ambient env by default (NOT-1300)", async () => {
   const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-")), "out.ndjson");
   process.env.DEALER_SPAWN_CLI_AMBIENT_PROBE = "ambient-present";
   try {
     const result = await spawnCli(
       "test-run-merged-env",
       process.execPath,
-      ["-e", "console.log(`${process.env.DEALER_SPAWN_CLI_AMBIENT_PROBE}|${process.env.MERGED_ONLY}`)"],
+      [
+        "-e",
+        "console.log(`${'DEALER_SPAWN_CLI_AMBIENT_PROBE' in process.env}|${process.env.MERGED_ONLY}|${process.env.PATH ? 'path-ok' : 'path-missing'}|${process.env.HOME ? 'home-ok' : 'home-missing'}`)",
+      ],
       process.cwd(),
       { logPath, timeoutMs: 5000, env: { MERGED_ONLY: "yes" } }
     );
     assert.equal(result.exitCode, 0);
-    assert.match(result.transcript, /ambient-present\|yes/);
+    assert.match(result.transcript, /false\|yes\|path-ok\|home-ok/);
   } finally {
     delete process.env.DEALER_SPAWN_CLI_AMBIENT_PROBE;
   }
@@ -632,4 +642,110 @@ test("spawnCli without sessionId leaves the child environment unchanged", async 
   // substring check would false-fire when the ambient TMPDIR path itself
   // contains "agent-dealer-session" (sandbox scratch roots do).
   assert.ok(result.transcript.includes(`TMPDIR=${process.env.TMPDIR ?? ""}`));
+});
+
+// NOT-1300: one boundary scenario over the fixture worker — sentinel daemon
+// secrets never reach the child, the worker binding headers carry the scoped
+// grant and omit admin, an absent grant prevents spawn, terminal consumption
+// and revocation prevent reuse, a Runner-issued grant is adopted and runs the
+// fixture skill within profile, and an admin-binding payload is refused.
+test("NOT-1300 allowlisted env + scoped grant gate: absent/consumed/revoked prevent spawn, valid grants run within profile", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-1300-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionId = "sess-1300";
+  t.after(() => removeSessionScratchDir(sessionId));
+  const worker = path.join(dir, "worker.cjs");
+  fs.writeFileSync(
+    worker,
+    `#!${process.execPath}\nrequire("node:fs").writeFileSync("receipt.json", JSON.stringify({ linear: "LINEAR_API_KEY" in process.env, daemon: "AGENT_DEALER_DAEMON_SECRET" in process.env, pathOk: Boolean(process.env.PATH), homeOk: Boolean(process.env.HOME) }));\nconsole.log("skill-ok");\n`,
+    { mode: 0o700 }
+  );
+  const receiptPath = path.join(dir, "receipt.json");
+  const scope = { deckId: "deck-1300", workspace: dir, runtime: "claude_code", sessionId };
+  const spawnOpts = (logPath: string) => ({
+    logPath,
+    timeoutMs: 5000,
+    runtime: "claude_code",
+    sessionId,
+    requireDeckGrant: true,
+  });
+
+  process.env.LINEAR_API_KEY = "lin-sentinel-1300";
+  process.env.AGENT_DEALER_DAEMON_SECRET = "daemon-sentinel-1300";
+  t.after(() => {
+    delete process.env.LINEAR_API_KEY;
+    delete process.env.AGENT_DEALER_DAEMON_SECRET;
+  });
+
+  // Absent grant prevents spawn: no child, no receipt, no log.
+  const absentLog = path.join(dir, "absent.ndjson");
+  await assert.rejects(spawnCli("t1300-absent", worker, [], dir, spawnOpts(absentLog)), {
+    code: "deck_grant_missing",
+  });
+  assert.equal(fs.existsSync(receiptPath), false, "absent grant: no child ran");
+  assert.equal(fs.existsSync(absentLog), false, "absent grant: no spawn started");
+
+  // Local grant: approved worker binding headers (grant present, admin absent).
+  const grant = mintLocalDeckGrant(scope);
+  const headers = workerDeckBindingHeaders({ deckId: scope.deckId, workspace: dir, grantToken: grant.token });
+  assert.equal(headers["x-agent-deck-deck-id"], "deck-1300");
+  assert.equal(headers["x-agent-deck-grant"], grant.token);
+  assert.equal(Object.keys(headers).some((k) => k.toLowerCase().includes("admin")), false, "no admin binding");
+  assert.equal("Authorization" in headers, false, "no Authorization header");
+
+  // Fixture skill call works within profile; sentinels absent, login paths kept.
+  const ok = await spawnCli("t1300-local", worker, [], dir, {
+    ...spawnOpts(path.join(dir, "local.ndjson")),
+    deckGrant: grant,
+  });
+  assert.equal(ok.exitCode, 0);
+  assert.match(ok.transcript, /skill-ok/);
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as Record<string, boolean>;
+  assert.equal(receipt.linear, false, "sentinel LINEAR_API_KEY never reaches the child");
+  assert.equal(receipt.daemon, false, "unrelated daemon variable never reaches the child");
+  assert.equal(receipt.pathOk, true, "allowlisted PATH retained");
+  assert.equal(receipt.homeOk, true, "allowlisted HOME (login path) retained");
+
+  // Terminal consumption prevents reuse; revocation prevents first use.
+  fs.rmSync(receiptPath, { force: true });
+  await assert.rejects(
+    spawnCli("t1300-reuse", worker, [], dir, { ...spawnOpts(path.join(dir, "reuse.ndjson")), deckGrant: grant }),
+    { code: "deck_grant_consumed" }
+  );
+  const revoked = mintLocalDeckGrant(scope);
+  revoked.revoke();
+  await assert.rejects(
+    spawnCli("t1300-revoked", worker, [], dir, { ...spawnOpts(path.join(dir, "revoked.ndjson")), deckGrant: revoked }),
+    { code: "deck_grant_revoked" }
+  );
+  assert.equal(fs.existsSync(receiptPath), false, "consumed/revoked grants never spawn");
+
+  // Runner-issued grant adopted remotely runs within profile; admin refused.
+  const remote = adoptRemoteDeckGrant({
+    token: "dgr_remote_1300",
+    deckId: scope.deckId,
+    workspace: dir,
+    runtime: "claude_code",
+    sessionId,
+    binding: "worker",
+    expiresAt: Date.now() + 60_000,
+  });
+  const remoteOk = await spawnCli("t1300-remote", worker, [], dir, {
+    ...spawnOpts(path.join(dir, "remote.ndjson")),
+    deckGrant: remote,
+  });
+  assert.equal(remoteOk.exitCode, 0);
+  assert.match(remoteOk.transcript, /skill-ok/);
+  assert.throws(
+    () =>
+      adoptRemoteDeckGrant({
+        token: "dgr_admin_1300",
+        deckId: scope.deckId,
+        workspace: dir,
+        runtime: "claude_code",
+        binding: "admin",
+        expiresAt: Date.now() + 60_000,
+      }),
+    { code: "deck_grant_scope_mismatch" }
+  );
 });
