@@ -30,8 +30,8 @@ export function worktreeDepsTimeoutMs(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_WORKTREE_DEPS_TIMEOUT_MS;
 }
 
-/** Exact install invocation — asserted by tests, never drifted silently. */
-export const NPM_CI_ARGS = ["ci", "--prefer-offline", "--no-audit", "--no-fund"] as const;
+/** Validation needs tools like tsc even when the coordinator inherits NODE_ENV=production. */
+export const NPM_CI_ARGS = ["ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"] as const;
 
 /** Lockfiles that mean "another package manager owns this worktree" — npm is out of scope. */
 const NON_NPM_LOCKFILES = ["pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"] as const;

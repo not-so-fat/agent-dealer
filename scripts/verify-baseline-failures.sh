@@ -173,7 +173,7 @@ if [[ -n "${AGENT_DEALER_VERIFY_BASELINE_SETUP:-}" ]]; then
   (cd "$WORKTREE" && bash -c "$AGENT_DEALER_VERIFY_BASELINE_SETUP")
 else
   echo "[verify-baseline] Setting up baseline worktree (npm ci + shared build)..."
-  (cd "$WORKTREE" && npm ci --no-audit --no-fund --quiet)
+  (cd "$WORKTREE" && npm ci --include=dev --no-audit --no-fund --quiet)
   (cd "$WORKTREE" && npm run build --quiet -w @agent-dealer/shared)
 fi
 
