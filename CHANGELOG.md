@@ -4,6 +4,30 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.5.1 — 2026-12-21
+
+reviewer git diff 64 MiB buffer (NOT-1310)
+
+### Changes
+
+- Allow large reviewer diffs before prompt truncation (#348)
+- Include development tools in Dealer validation installs under NODE_ENV=production (#347)
+- NOT-1308: Stream Dealer workflow changes including Runner queue waits (#345)
+- NOT-1305: Replace the five-issue ceiling with live Runner capacity (#346)
+- NOT-1303: Offload verification commands to weighted Runner jobs (#344)
+- NOT-1302: Run Dealer attempts via leased Runner jobs (#343)
+- NOT-1338: Bind Dealer workers to scoped grants and release failed Muse probes (#342)
+- NOT-1337: Recover pending Dealer grant revocations after restart (#341)
+- NOT-1336: Use Deck’s issued Runner grant contract in Dealer (#337)
+- Restore 20% timing margin for Dealer CI Unit and Verify without reducing coverage (#338)
+- Lead Linear follow-up titles with the child identifier (#340)
+- Route operator-only follow-ups to the owning leader’s ledger (#339)
+- NOT-1335: Allowlist Dealer CLI child environments across runtime profiles (#336)
+- NOT-1301: Import a fenced temporary attempt ref into Dealer (#334)
+- NOT-1307: Require authenticated Dealer API access before remote binding (#333)
+- Stop visual-evidence hold from entry files in non-web repos (#332)
+- NOT-1323: Auto-sync approved PR after operator round when main moved (stale base) (#331)
+
 ## 1.5.0 — 2026-12-20
 
 Ember Dev developer agent and usage-capped worker reroute
