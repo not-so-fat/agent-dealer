@@ -19,7 +19,6 @@ import { capacityAccountKey, resolveProfileModel, reviewerIneligibilityReason } 
 import { getMaxActiveIssues } from "../repository/admission-settings.js";
 import { checkAgentDeckHealth, getAgentDeckApiUrl } from "../adapters/agent-deck.js";
 import { fetchDeckAllowed } from "../test-support/deck-isolation.js";
-import { currentActiveSpawnCount, hasActiveSpawn, maxConcurrentSpawns } from "../runners/process-registry.js";
 import { healthForAgent } from "../adapters/agent-health.js";
 import { ensureMuseCapabilityEscalation } from "../adapters/muse-capability.js";
 import { getDb } from "../db/index.js";
@@ -186,20 +185,16 @@ function runnerEnabledFromEnv(): boolean {
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
-function localRunnerCapacity(): RunnerCapacityReading {
-  const max = maxConcurrentSpawns();
-  const total = Number.isFinite(max) && max >= 0 ? Math.floor(max) : 0;
-  return { freeWeight: Math.max(0, total - currentActiveSpawnCount()), attemptWeight: 1 };
-}
-
 /**
- * Default reading: local spawn room while the Runner is off; the Deck
- * Runner capacity surface while it is on. Any failure there is unavailable
- * capacity (null), never a guessed number.
+ * NOT-1315: live Runner capacity only — there is no local spawn room to
+ * read. With the Runner disabled (or unreachable) the reading is
+ * unavailable (null), which admits zero: attempts wait visibly instead of
+ * falling back to local execution. Any Deck failure is likewise null,
+ * never a guessed number.
  */
 async function fetchRunnerCapacity(): Promise<RunnerCapacityReading | null> {
   if (runnerCapacityReader) return runnerCapacityReader();
-  if (!runnerEnabledFromEnv()) return localRunnerCapacity();
+  if (!runnerEnabledFromEnv()) return null;
   try {
     const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/runner/capacity`, {
       headers: { "x-agent-deck-client": "dealer" },
@@ -221,8 +216,8 @@ async function fetchRunnerCapacity(): Promise<RunnerCapacityReading | null> {
 /**
  * Refresh the cached live reading before a tick evaluates capacity. Sync
  * read paths (queue list, admission status) use the last refreshed value;
- * before the first refresh a local-mode process derives its spawn room
- * directly and runner mode reads as unavailable.
+ * before the first refresh capacity reads as unavailable (NOT-1315: no
+ * local spawn-room derivation).
  */
 export async function refreshRunnerCapacity(): Promise<RunnerCapacityReading | null> {
   // Snapshot unreflected attempts BEFORE the fetch: a reading taken during
@@ -238,9 +233,19 @@ export async function refreshRunnerCapacity(): Promise<RunnerCapacityReading | n
   return cachedRunnerCapacity;
 }
 
+/**
+ * NOT-1315: sync read paths (queue status) ensure one live reading exists
+ * before deriving bounds from the cache — before the first tick, capacity
+ * would otherwise read unavailable even with a healthy Runner.
+ */
+export async function ensureRunnerCapacity(): Promise<RunnerCapacityReading | null> {
+  if (cachedRunnerCapacity !== undefined) return cachedRunnerCapacity;
+  return refreshRunnerCapacity();
+}
+
 function currentRunnerCapacity(): RunnerCapacityReading | null {
   if (cachedRunnerCapacity !== undefined) return cachedRunnerCapacity;
-  return runnerEnabledFromEnv() ? null : localRunnerCapacity();
+  return null;
 }
 
 /**
@@ -255,9 +260,8 @@ function currentRunnerCapacity(): RunnerCapacityReading | null {
  * aggregate drop (an unrelated job produces the same drop): an occupying
  * issue reserves while its active instance's latest developer attempt has
  * no job observably consuming weight yet — its work item is still
- * `pending`, or `leased` without a submitted/running job (Runner mode:
- * the session's persisted Runner state is absent/`queued`; local mode: no
- * spawn registered for the bound session). Once that attempt's own job is
+ * `pending`, or `leased` without a submitted/running job (the session's
+ * persisted Runner state is absent/`queued`). Once that attempt's own job is
  * running, the next reading taken after it nets the job and the
  * reservation releases — the reading's own snapshot ordering guarantees
  * this via the capture in `refreshRunnerCapacity`, plus admissions since
@@ -290,13 +294,11 @@ function developerAttemptReflected(issueId: string): boolean {
   if (!item) return true;
   if (item.status !== "pending" && item.status !== "leased") return true;
   if (item.status === "pending" || !item.workerSessionId) return false;
-  if (runnerEnabledFromEnv()) {
-    const state = runnerStateForSession(item.workerSessionId);
-    // `queued` Runner jobs do not consume free weight yet; running (or a
-    // terminal status, whose weight is already freed) does.
-    return state !== null && state !== "queued";
-  }
-  return hasActiveSpawn(item.workerSessionId);
+  // NOT-1315: attempts are Runner jobs — reflection is Runner state only
+  // (no local spawn registry). `queued` jobs do not consume free weight
+  // yet; running (or a terminal status, whose weight is already freed) does.
+  const state = runnerStateForSession(item.workerSessionId);
+  return state !== null && state !== "queued";
 }
 
 /** Occupying issues whose admitted developer attempt is not yet reflected in a fresh reading. */

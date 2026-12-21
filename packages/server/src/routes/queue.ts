@@ -12,7 +12,7 @@ import {
   moveQueueEntry,
 } from "../repository/queue-entries.js";
 import { setMaxActiveIssues } from "../repository/admission-settings.js";
-import { getAdmissionStatus, listQueuedEntriesForRead } from "../coordinator/admission.js";
+import { ensureRunnerCapacity, getAdmissionStatus, listQueuedEntriesForRead } from "../coordinator/admission.js";
 
 export async function registerQueueRoutes(app: FastifyInstance): Promise<void> {
   /** NOT-118 positions are 1-based ranks. NOT-921: the read model composes the live
@@ -24,6 +24,7 @@ export async function registerQueueRoutes(app: FastifyInstance): Promise<void> {
 
   /** NOT-215: truthful Admission read model — `N active · M waiting · limit X`. */
   app.get("/api/queue/status", async () => {
+    await ensureRunnerCapacity();
     return getAdmissionStatus();
   });
 
@@ -39,6 +40,7 @@ export async function registerQueueRoutes(app: FastifyInstance): Promise<void> {
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.message });
     try {
       setMaxActiveIssues(parsed.data.maxActiveIssues);
+      await ensureRunnerCapacity();
       return getAdmissionStatus();
     } catch (err) {
       const code = (err as { code?: number }).code;

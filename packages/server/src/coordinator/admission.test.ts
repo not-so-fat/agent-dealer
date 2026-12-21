@@ -44,6 +44,7 @@ const {
   listQueuedEntriesForRead,
   queueStatusForIssue,
   refreshQueueWaitReasonForIssue,
+  refreshRunnerCapacity,
   setAdmissionHealthCheckerForTests,
   setCapacityPolicyForTests,
   resetCapacityPolicyForTests,
@@ -116,7 +117,10 @@ beforeEach(() => {
   clearAllCapacitySnapshots();
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
   resetCapacityPolicyForTests();
-  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(null);
+  // NOT-1315: no local spawn-room default — inject the Runner capacity double
+  // (the old local reading: 5 free weight, attempt weight 1). Tests that pin
+  // capacity install their own reader.
+  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(() => ({ freeWeight: 5, attemptWeight: 1 }));
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
   stubUnknownLiveProbe();
@@ -125,7 +129,10 @@ beforeEach(() => {
 afterEach(() => {
   setAdmissionHealthCheckerForTests(null);
   resetCapacityPolicyForTests();
-  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(null);
+  // NOT-1315: no local spawn-room default — inject the Runner capacity double
+  // (the old local reading: 5 free weight, attempt weight 1). Tests that pin
+  // capacity install their own reader.
+  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(() => ({ freeWeight: 5, attemptWeight: 1 }));
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
   setLiveProbeForTests(null);
@@ -1145,6 +1152,9 @@ test("NOT-371: a stale persisted repository-slot reason never surfaces and clear
   const stale = `waiting for repository slot — ${repo} already active (Issue stale-a)`;
   setQueueWaitReason(getQueuedEntryForIssue(b.id)!.id, stale);
 
+  // NOT-1315: capacity is a live Runner reading now (no local derivation) —
+  // refresh before the sync read model can see the free slot.
+  await refreshRunnerCapacity();
   // Read model: the dead reason clears to "next up" while a slot is free.
   assert.equal(queueStatusForIssue(b.id)?.waitReason, null);
   assert.equal(listQueuedEntriesForRead().find((e) => e.issueId === b.id)?.waitReason, null);
