@@ -538,6 +538,8 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
       deps: Record<string, unknown>
     ) => Promise<Record<string, unknown>>;
     createIsolatedVerificationRunnerClient?: (deps: Record<string, unknown>) => unknown;
+    getVerificationRunnerClient?: (repoPath?: string | null) => unknown;
+    httpVerificationRunnerClient?: unknown;
     WeightedVerificationScheduler?: new (capacity?: number) => {
       acquire: (weight: number) => Promise<() => void>;
       snapshot: () => { capacity: number; activeWeight: number; queued: number };
@@ -585,6 +587,22 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   const advanceVerificationOnce = mod!.advanceVerificationOnce!;
   assert.equal(mod!.isVerificationRunnerEnabled!({}), false, "verification offload stays off by default (no remote access by default)");
   assert.equal(mod!.isVerificationRunnerEnabled!({ AGENT_DEALER_VERIFICATION_RUNNER_ENABLED: "1" }), true);
+  // Production transport: the default verification client is the shared
+  // HTTP Runner client — never an in-process executor that spawns build
+  // commands on the coordinator — and one shared client serves every
+  // worktree (never a per-worktree client with its own scheduler).
+  const defaultClientA = mod!.getVerificationRunnerClient!("/tmp/dealer-wt-a");
+  const defaultClientB = mod!.getVerificationRunnerClient!("/tmp/dealer-wt-b");
+  assert.equal(
+    defaultClientA,
+    mod!.httpVerificationRunnerClient,
+    "production verification transport is the shared HTTP Runner client, never an in-process local executor"
+  );
+  assert.equal(
+    defaultClientA,
+    defaultClientB,
+    "all worktrees share one verification Runner client (one weighted capacity), never per-worktree clients"
+  );
 
   const NOW = "2026-12-20T00:00:00.000Z";
   const COMMANDS = ["npm run typecheck", "npm test -w packages/server -- coordinator/verification-receipt.test.ts"];
@@ -871,10 +889,13 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
         order.push("publish");
         publishedPins.push({ expectedSha: job.expectedSha, ref: job.ref });
       },
+      cleanupPin: async () => {
+        order.push("cleanup");
+      },
     })
   )) as unknown as { ok: boolean };
   assert.equal(pinOutcome.ok, true);
-  assert.deepEqual(order, ["publish", "submit"], "the pinned SHA is exported to the temp ref before the job is submitted");
+  assert.deepEqual(order, ["publish", "submit", "cleanup"], "the pinned SHA is exported before submit and its temp ref is cleaned up exactly once afterward");
   assert.equal(publishedPins[0]!.expectedSha, SHA);
   assert.match(publishedPins[0]!.ref ?? "", /^refs\/heads\/runner\/issue-1303\//);
 
@@ -883,13 +904,18 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     result: { headSha: job.expectedSha, commands: job.commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [], exitCode: 0 },
     error: null,
   }));
+  let pinFailCleanups = 0;
   const pinFailOutcome = (await runVerificationCommands(
     runOpts(pinFailRunner, {
       publishPin: async () => {
         throw new Error("origin unreachable");
       },
+      cleanupPin: async () => {
+        pinFailCleanups += 1;
+      },
     })
   )) as unknown as { ok: boolean; code: string; diagnostics?: Record<string, unknown> };
+  assert.equal(pinFailCleanups, 1, "a failed pin publish still cleans up its temp ref exactly once");
   assert.equal(pinFailOutcome.ok, false, "a failed pin publish never submits the job");
   assert.equal(pinFailOutcome.code, "job_failed");
   assert.equal(pinFailRunner.submits.length, 0, "no job is submitted against an unfetchable SHA");
@@ -904,15 +930,21 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     result: { headSha: job.expectedSha, commands: job.commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [], exitCode: 0 },
     error: null,
   }));
+  let abortCleanups = 0;
   const abortOutcome = (await runVerificationCommands(
     runOpts(abortRunner, {
       signal: abortController.signal,
+      publishPin: async () => {},
+      cleanupPin: async () => {
+        abortCleanups += 1;
+      },
       pollSleep: async () => {
         abortSleeps += 1;
         if (abortSleeps >= 2) abortController.abort();
       },
     })
   )) as unknown as { ok: boolean; code: string };
+  assert.equal(abortCleanups, 1, "a cancelled verification still cleans up its pin ref exactly once");
   assert.equal(abortOutcome.ok, false, "an aborted verification never advances");
   assert.deepEqual(abortRunner.cancels, [abortRunner.submits[0]!.jobId], "coordinator cancellation reaches the Runner cancel endpoint");
 
@@ -994,6 +1026,10 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     assert.deepEqual(failResult.commands.map((c) => c.outcome), ["failed"], "a failing command is reported as a failed outcome, not thrown");
 
     const isolatedClient = mod!.createIsolatedVerificationRunnerClient!({ repoPath: repoDir });
+    // Virtual-time poll driver: records each requested delay and yields
+    // one deterministic event-loop turn (setImmediate — no wall-clock
+    // timer) so the executor's child processes can progress between polls.
+    const isolatedPolls: number[] = [];
     const isolatedOutcome = (await runVerificationCommands({
       client: isolatedClient as never,
       localBuild: localBuild as unknown as never,
@@ -1006,7 +1042,9 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
       cwd: repoDir,
       pollIntervalMs: 5,
       pollSleep: async (ms: number) => {
-        await new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10)));
+        isolatedPolls.push(ms);
+        if (isolatedPolls.length > 5_000) throw new Error("virtual poll driver exceeded its bound");
+        await new Promise((resolve) => setImmediate(resolve));
       },
       timeoutMs: 60_000,
       now: () => NOW,
@@ -1026,6 +1064,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
       "the executor-produced receipt advances exactly once"
     );
     assert.equal(localBuildCalls.length, 0, "the Runner-side executor path never spawns a local build");
+    assert.ok(isolatedPolls.length > 0 && isolatedPolls.every((ms) => ms === 5), "isolated polling runs on the injected driver, never a real timer");
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
