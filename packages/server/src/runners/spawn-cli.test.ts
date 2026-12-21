@@ -1015,3 +1015,250 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   );
   await wrongGrant.revoke();
 });
+
+// NOT-1315: local worker execution is removed. One boundary scenario over the
+// production dispatch seams (doubles + virtual poll intervals, no live
+// service): (1) with the Runner disabled, dispatch fails closed
+// `runner_required` — no Runner contact, no local child, no pid; (2) during a
+// Runner outage the attempt stays queued/recoverable on its persisted job id
+// (transient submit retries, cancel forwarded on abort, resume polls the same
+// job without resubmitting) still with no local child; (3) the drained startup
+// migration rejects an active legacy attempt visibly while a Runner-backed
+// leased attempt is untouched; (4) a Runner success imports through the
+// coordinator's fenced-ref path onto the real branch (the existing
+// push/PR path's precondition); (5) stale/lost lease completions cannot
+// publish — import rejects and the branch does not move. New exports are
+// accessed defensively so this compiles against the pre-fix base and fails
+// there behaviorally (local spawn / no legacy rejection), not with a
+// compile error.
+test("NOT-1315: Runner outage queues without a local child, drained migration rejects legacy attempts, Runner success imports and stale lease completion cannot publish", { timeout: 15_000 }, async (t) => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const runGit = promisify(execFile);
+  const savedHome = process.env.AGENT_DEALER_HOME;
+  const savedRunner = process.env.AGENT_DEALER_RUNNER_ENABLED;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1315-"));
+  process.env.AGENT_DEALER_HOME = home;
+  t.after(() => {
+    if (savedHome === undefined) delete process.env.AGENT_DEALER_HOME;
+    else process.env.AGENT_DEALER_HOME = savedHome;
+    if (savedRunner === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    else process.env.AGENT_DEALER_RUNNER_ENABLED = savedRunner;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const { migrate } = await import("../db/index.js");
+  migrate();
+  const { createIssue } = await import("../repository/issues.js");
+  const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID, roleCeiling } = await import("@agent-dealer/shared");
+  const { createWorkerSession, startSession, recordSessionProcess, getWorkerSession } = await import("../repository/worker-sessions.js");
+  const { listWorkItemsForIssue, claimWorkItem, bindWorkItemSession, getWorkItem } = await import("../repository/work-items.js");
+  const { startWorkflow } = await import("../coordinator/commands.js");
+  const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const runnerMod = (await import("../coordinator/runner-spawn.js")) as any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const recoveryMod = (await import("../coordinator/recovery.js")) as any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const spawnMod = (await import("../coordinator/spawn.js")) as any;
+
+  const issue = createIssue({
+    title: "NOT-1315 boundary",
+    acceptanceCriteria: "Runner-required boundaries hold",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+  });
+  const session = createWorkerSession({
+    issueId: issue.id, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code",
+  });
+  startSession(session.id);
+  const workDir = path.join(home, "worktrees", `${session.id}-developer`);
+  fs.mkdirSync(workDir, { recursive: true });
+  const logPath = path.join(home, "attempt.ndjson");
+  const baseInput = {
+    sessionId: session.id,
+    runtime: "claude_code" as const,
+    policy: roleCeiling("developer"),
+    model: null,
+    prompt: "boundary prompt",
+    cwd: workDir,
+    timeoutMs: 5_000,
+    logPath,
+    role: "developer" as const,
+    issueId: issue.id,
+    repo: issue.repo,
+    baseSha: "a".repeat(40),
+    realBranch: `issue-${issue.id}`,
+  };
+
+  // (1) Runner disabled: fail closed, no contact, no child, no pid.
+  delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+  let submitCalls = 0;
+  const recordingClient = {
+    async submit() { submitCalls += 1; throw new Error("must not be contacted while disabled"); },
+    async get() { throw new Error("must not be contacted while disabled"); },
+    async cancel() {},
+  };
+  runnerMod.setRunnerJobClientForTests(recordingClient);
+  t.after(() => runnerMod.setRunnerJobClientForTests(null));
+  await assert.rejects(spawnMod.realDeveloperSpawn({ ...baseInput }), /runner_required/, "disabled Runner rejects instead of spawning locally");
+  assert.equal(submitCalls, 0, "no Runner contact while disabled (remote access stays off by default)");
+  assert.equal(getWorkerSession(session.id)?.processPid ?? null, null, "no local pid was recorded");
+
+  // (2) Runner outage: transient retries keep the attempt queued on its
+  // persisted job id; abort forwards cancel; resume polls the same job.
+  process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
+  let outageSubmits = 0;
+  let cancels = 0;
+  const outageClient = {
+    async submit() { outageSubmits += 1; throw new runnerMod.RunnerTransientError("runner outage"); },
+    async get() { throw new runnerMod.RunnerTransientError("runner outage"); },
+    async cancel() { cancels += 1; },
+  };
+  const controller = new AbortController();
+  const outagePromise = runnerMod.createRemoteSpawn(outageClient, { pollIntervalMs: 1 })({
+    ...baseInput, signal: controller.signal,
+  });
+  const deadline = Date.now() + 3_000;
+  while (outageSubmits < 3 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(outageSubmits >= 3, `outage retries the same job instead of failing local (submits=${outageSubmits})`);
+  controller.abort();
+  const outageResult = await outagePromise;
+  assert.equal(outageResult.runner?.cancelled, true, "abort reaches the Runner as a cancellation");
+  assert.ok(cancels >= 1, "cancellation was forwarded");
+  assert.equal(runnerMod.readRunnerState(session.id)?.jobId, `dealer:${session.id}`, "job id persisted before dispatch — recoverable");
+  assert.equal(getWorkerSession(session.id)?.processPid ?? null, null, "still no local child during the outage");
+
+  let resumeSubmits = 0;
+  const healthyClient = {
+    async submit() { resumeSubmits += 1; throw new Error("resume must not resubmit"); },
+    async get(jobId: string, cursor: number) {
+      return {
+        jobId, status: "succeeded", cursor: 5,
+        events: [{ seq: 5, chunk: "recovered-output\n" }],
+        queuedAtRunner: null,
+        result: { ref: `refs/heads/runner/${issue.id}/${session.id}`, headSha: "d".repeat(40), baseSha: "a".repeat(40), exitCode: 0 },
+        error: null,
+      };
+    },
+    async cancel() {},
+  };
+  const resumed = await runnerMod.createRemoteSpawn(healthyClient, { pollIntervalMs: 1 })({ ...baseInput, logPath });
+  assert.equal(resumeSubmits, 0, "resume polls the persisted job without resubmitting");
+  assert.equal(resumed.exitCode, 0);
+  assert.equal(resumed.runner?.headSha, "d".repeat(40));
+  assert.match(fs.readFileSync(logPath, "utf8"), /recovered-output/);
+
+  // (3) Drained migration rejects an active legacy attempt; a Runner-backed
+  // leased attempt at the same startup is untouched.
+  function leasedSession(withRunnerJob: boolean) {
+    const i = createIssue({
+      title: withRunnerJob ? "Runner leased" : "Legacy leased",
+      acceptanceCriteria: "boundary",
+      repo: "acme/app",
+      developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+      reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+      baseBranch: "main",
+      maxReviewRounds: 3,
+      maxInfraAttempts: 3,
+      source: "manual",
+    });
+    startWorkflow(i.id);
+    const item = listWorkItemsForIssue(i.id).find((w) => w.kind === "developer")!;
+    const claimed = claimWorkItem("not1315-boundary", { leaseMs: 60_000 })!;
+    const s = createWorkerSession({
+      issueId: i.id, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code",
+    });
+    startSession(s.id);
+    assert.equal(bindWorkItemSession(item.id, s.id, claimed.leaseToken!), true);
+    if (withRunnerJob) {
+      runnerMod.persistRunnerState(s.id, { jobId: `dealer:${s.id}`, cursor: 0, state: "running" });
+    } else {
+      recordSessionProcess(s.id, 424242, "dead-host:999:deadbeef", "some start time");
+    }
+    return { issueId: i.id, itemId: item.id, sessionId: s.id };
+  }
+  const legacy = leasedSession(false);
+  const runnerBacked = leasedSession(true);
+  const rejectLegacy = recoveryMod.rejectLegacyStartupWorkers;
+  assert.equal(typeof rejectLegacy, "function", "drained migration entry point exists");
+  rejectLegacy();
+  assert.equal(getWorkItem(legacy.itemId)!.status, "dead", "active legacy attempt is rejected at startup");
+  const legacyActions = listHumanActionsForIssue(legacy.issueId);
+  assert.ok(
+    legacyActions.some((a) => /legacy local worker attempt rejected/.test(a.reason)),
+    "legacy rejection is visible as a human action with its reason"
+  );
+  assert.equal(getWorkItem(runnerBacked.itemId)!.status, "leased", "Runner-backed attempt survives the drain untouched");
+
+  // (4)+(5) Coordinator import boundary over real git: success advances the
+  // real branch; stale/lost completions cannot publish.
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "boundary", GIT_AUTHOR_EMAIL: "boundary@example.com",
+    GIT_COMMITTER_NAME: "boundary", GIT_COMMITTER_EMAIL: "boundary@example.com",
+  };
+  const git = async (cwd: string, ...args: string[]) =>
+    (await runGit("git", args, { cwd, env: gitEnv, encoding: "utf8" })).stdout.trim();
+  const origin = path.join(home, "origin.git");
+  fs.mkdirSync(origin, { recursive: true });
+  await git(origin, "init", "--bare", "-b", "main");
+  const seed = path.join(home, "seed");
+  await git(home, "clone", origin, seed);
+  await git(seed, "config", "user.email", "boundary@example.com");
+  await git(seed, "config", "user.name", "boundary");
+  fs.writeFileSync(path.join(seed, "base.txt"), "base\n");
+  await git(seed, "add", ".");
+  await git(seed, "commit", "-m", "base");
+  const baseSha = await git(seed, "rev-parse", "HEAD");
+  await git(seed, "push", "origin", "HEAD:main");
+  const runnerRef = `refs/heads/runner/${issue.id}/${session.id}`;
+  const runnerClone = path.join(home, "runner");
+  await git(home, "clone", origin, runnerClone);
+  await git(runnerClone, "config", "user.email", "boundary@example.com");
+  await git(runnerClone, "config", "user.name", "boundary");
+  fs.writeFileSync(path.join(runnerClone, "attempt.txt"), "attempt\n");
+  await git(runnerClone, "add", ".");
+  await git(runnerClone, "commit", "-m", "attempt");
+  const attemptSha = await git(runnerClone, "rev-parse", "HEAD");
+  await git(runnerClone, "push", "origin", `HEAD:${runnerRef}`);
+  const coordClone = path.join(home, "coord");
+  await git(home, "clone", origin, coordClone);
+  const realBranch = `issue-${issue.id}`;
+  await git(coordClone, "checkout", "-b", realBranch, "origin/main");
+  const checkout = { kind: "legacy_local", repoPath: coordClone, identity: null };
+  const spawnedOk = {
+    exitCode: 0, transcript: "", logPath, timedOut: false,
+    runner: { jobId: `dealer:${session.id}`, ref: runnerRef, headSha: attemptSha, baseSha },
+  };
+  const imported = await runnerMod.importSpawnedRunnerRef({
+    checkout, spawned: spawnedOk, issueId: issue.id, sessionId: session.id, realBranch,
+  });
+  assert.equal(imported.ok, true, `verified Runner success imports (${JSON.stringify(imported)})`);
+  assert.equal(await git(coordClone, "rev-parse", realBranch), attemptSha, "real branch advanced to the verified Runner head");
+
+  // Stale lease completion: the ref still carries attemptSha, but the stale
+  // result claims the superseded base as its head — import must reject.
+  await git(runnerClone, "push", "origin", `HEAD:${runnerRef}`);
+  const stale = await runnerMod.importSpawnedRunnerRef({
+    checkout,
+    spawned: { ...spawnedOk, runner: { ...spawnedOk.runner, headSha: baseSha } },
+    issueId: issue.id, sessionId: session.id, realBranch,
+  });
+  assert.equal(stale.ok, false, "stale head cannot publish");
+  assert.equal(await git(coordClone, "rev-parse", realBranch), attemptSha, "branch unmoved by stale completion");
+  // Lost lease: no head at all — likewise cannot publish.
+  const lost = await runnerMod.importSpawnedRunnerRef({
+    checkout,
+    spawned: { ...spawnedOk, runner: { ...spawnedOk.runner, headSha: null, lost: true } },
+    issueId: issue.id, sessionId: session.id, realBranch,
+  });
+  assert.equal(lost.ok, false, "lost lease cannot publish");
+  assert.equal(await git(coordClone, "rev-parse", realBranch), attemptSha, "branch unmoved by lost lease");
+});
