@@ -59,10 +59,24 @@ export interface VerificationCommandResult {
   detail?: string;
 }
 
+/**
+ * NOT-1303: evidence returned by an offloaded verification Runner job —
+ * which job ran, the final event cursor it resolved at, its scheduling
+ * weight, and the artifacts it produced. Absent on receipts mined from a
+ * local session log (NOT-130), which never left the coordinator.
+ */
+export interface VerificationReceiptRunner {
+  jobId: string;
+  cursor: number;
+  weight?: number;
+  artifacts: string[];
+}
+
 export interface VerificationReceipt {
   headSha: string;
   commands: VerificationCommandResult[];
   recordedAt: string;
+  runner?: VerificationReceiptRunner;
 }
 
 export function isVerificationCommand(command: string): boolean {
@@ -310,10 +324,34 @@ export function parseVerificationReceipt(content: unknown): VerificationReceipt 
     });
   }
   if (!commands.length) return null;
+  // NOT-1303: preserve well-formed Runner evidence; a malformed runner block
+  // drops to a plain mined receipt instead of invalidating the whole record.
+  let runner: VerificationReceiptRunner | undefined;
+  const rawRunner = (raw as { runner?: unknown }).runner;
+  if (rawRunner && typeof rawRunner === "object" && !Array.isArray(rawRunner)) {
+    const r = rawRunner as { jobId?: unknown; cursor?: unknown; weight?: unknown; artifacts?: unknown };
+    if (
+      typeof r.jobId === "string" &&
+      r.jobId.trim() &&
+      typeof r.cursor === "number" &&
+      Number.isFinite(r.cursor) &&
+      r.cursor >= 0
+    ) {
+      runner = {
+        jobId: r.jobId.trim(),
+        cursor: r.cursor,
+        ...(typeof r.weight === "number" && Number.isFinite(r.weight) && r.weight > 0 ? { weight: r.weight } : {}),
+        artifacts: Array.isArray(r.artifacts)
+          ? r.artifacts.filter((a): a is string => typeof a === "string" && a.length > 0)
+          : [],
+      };
+    }
+  }
   return {
     headSha: raw.headSha.toLowerCase(),
     commands,
     recordedAt: typeof raw.recordedAt === "string" ? raw.recordedAt : new Date(0).toISOString(),
+    ...(runner ? { runner } : {}),
   };
 }
 
@@ -354,6 +392,15 @@ export function formatVerificationReceiptSection(receipt: VerificationReceipt): 
   for (const c of receipt.commands) {
     const detail = c.detail ? ` (${c.detail})` : "";
     lines.push(`- \`${c.command}\` ${c.outcome}${detail}`);
+  }
+  if (receipt.runner) {
+    const weight = receipt.runner.weight ? `, weight ${receipt.runner.weight}` : "";
+    const artifacts = receipt.runner.artifacts.length
+      ? `; artifacts: ${receipt.runner.artifacts.join(", ")}`
+      : "";
+    lines.push(
+      `- Runner job \`${receipt.runner.jobId}\` cursor ${receipt.runner.cursor}${weight}${artifacts}`
+    );
   }
   if (receiptIsUniformlyGreen(receipt)) {
     lines.push(
