@@ -29,6 +29,10 @@ import { registerEffectHandler } from "./coordinator/effect-registry.js";
 import { runDeveloperEffect } from "./coordinator/developer-effect.js";
 import { runReviewerEffect } from "./coordinator/reviewer-effect.js";
 import { registerStaticUi } from "./static-ui.js";
+import {
+  recoverPendingDeckJobGrantRevocations,
+  startDeckJobGrantRevocationRecoveryLoop,
+} from "./adapters/agent-deck-grant.js";
 import { cleanupOrphanedWorkerMcpConfig } from "./paths.js";
 import { getWorkerSession } from "./repository/worker-sessions.js";
 import { sweepSessionScratchDirs } from "./session-scratch.js";
@@ -104,6 +108,25 @@ async function main(): Promise<void> {
   });
 
   migrate();
+  // NOT-1337: retry revocations Deck never acknowledged before a restart —
+  // by persisted grant id alone, respecting each row's persisted bounded-
+  // backoff instant (no force: repeated restarts must not defeat the
+  // schedule), then on a bounded-backoff loop. Counts only in the log
+  // line; a storage failure is reported distinctly from authority
+  // outcomes and never aborts boot.
+  try {
+    const grantRevocations = await recoverPendingDeckJobGrantRevocations();
+    if (grantRevocations.revoked.length || grantRevocations.pending.length) {
+      console.warn(
+        `[startup] deck job-grant revocation recovery: revoked ${grantRevocations.revoked.length}, pending ${grantRevocations.pending.length}`
+      );
+    }
+  } catch (err) {
+    console.error(
+      `[startup] deck job-grant revocation recovery failed: ${err instanceof Error ? err.message : "unknown error"}`
+    );
+  }
+  startDeckJobGrantRevocationRecoveryLoop();
   cleanupOrphanedWorkerMcpConfig();
   // NOT-728: crash orphans of per-session scratch roots (`completeSession` removes
   // its own on every clean terminal transition; this only sees unclean exits).

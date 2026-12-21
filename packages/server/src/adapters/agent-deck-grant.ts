@@ -30,7 +30,24 @@
 // mis-scoped, or identity-missing payloads — including a null session on a
 // session-bound grant — fail closed. Error messages carry field names and
 // HTTP statuses only, never bearer material (grant token or admin secret).
+//
+// NOT-1337 adds the durable revocation lifecycle below: cleanup persists
+// the nonsecret grant id as `pending` BEFORE calling Deck, denies local
+// reuse from that moment, and production recovery
+// (`recoverPendingDeckJobGrantRevocations`, run at startup and on a
+// bounded-backoff loop) retries by id until Deck acknowledges. Storage
+// failures surface as `deck_job_grant_storage_error`, never as authority
+// outcomes, and no path here logs or persists a bearer or its hash.
 import { fetchDeckAllowed } from "../test-support/deck-isolation.js";
+import {
+  getDeckJobGrantRevocation,
+  isDeckJobGrantLocallyTerminal,
+  listPendingDeckJobGrantRevocations,
+  markDeckJobGrantRevocationRevoked,
+  recordDeckJobGrantRevocationAuthorityFailure,
+  recordPendingDeckJobGrantRevocation,
+  type DeckJobGrantRevocationRecord,
+} from "../repository/deck-job-grant-revocations.js";
 import { getAgentDeckApiUrl } from "./agent-deck.js";
 
 /** Deck-fixed Runner grant lifetime: five minutes. Dealer never sets expiry. */
@@ -83,7 +100,11 @@ export type DeckJobGrantErrorCode =
   | "deck_job_grant_scope_mismatch"
   | "deck_job_grant_expired"
   | "deck_job_grant_unbounded_expiry"
-  | "deck_job_grant_denied";
+  | "deck_job_grant_denied"
+  // NOT-1337: the durable revocation store could not be read or written.
+  // Distinct from an authority denial so callers never report a storage
+  // failure as (or mistake it for) a successful cleanup.
+  | "deck_job_grant_storage_error";
 
 export class DeckJobGrantError extends Error {
   readonly code: DeckJobGrantErrorCode;
@@ -460,4 +481,266 @@ export async function revokeDeckJobGrant(id: string, opts?: DeckJobGrantTranspor
   if (!acknowledged) {
     throw grantError("deck_job_grant_denied", "Agent Deck did not acknowledge the job grant revoke request");
   }
+}
+
+// ---------------------------------------------------------------------------
+// NOT-1337: terminal grant state + production revocation recovery.
+// ---------------------------------------------------------------------------
+
+/** First retry delay after one failed authority call. */
+export const DECK_JOB_GRANT_REVOCATION_BASE_BACKOFF_MS = 30_000;
+/** Retry delays never exceed this bound, however many attempts fail. */
+export const DECK_JOB_GRANT_REVOCATION_MAX_BACKOFF_MS = 30 * 60 * 1000;
+/** Default cadence of the production recovery loop started at server boot. */
+export const DECK_JOB_GRANT_REVOCATION_RECOVERY_INTERVAL_MS = 60_000;
+
+/**
+ * Bounded exponential backoff for revocation retries: `failedAttempts`
+ * (1-based — the retry scheduled after that many failed authority calls)
+ * waits BASE * 2^(n-1), capped at MAX. Deterministic (no jitter): the
+ * persisted `next_retry_at` is the schedule, so a restart resumes it
+ * exactly instead of re-deriving a random instant.
+ */
+export function deckJobGrantRevocationBackoffMs(failedAttempts: number): number {
+  const n = Number.isFinite(failedAttempts) ? Math.max(1, Math.floor(failedAttempts)) : 1;
+  return Math.min(DECK_JOB_GRANT_REVOCATION_BASE_BACKOFF_MS * 2 ** (n - 1), DECK_JOB_GRANT_REVOCATION_MAX_BACKOFF_MS);
+}
+
+export interface DeckJobGrantLifecycleOptions extends DeckJobGrantTransportOptions {}
+
+export type DeckJobGrantCleanupResult =
+  | { status: "revoked"; grantId: string; attempts: number }
+  | {
+      status: "pending";
+      grantId: string;
+      attempts: number;
+      nextRetryAtMs: number;
+      failureKind: "authority";
+    };
+
+export interface DeckJobGrantRevocationRecoveryResult {
+  /** Grant ids Deck acknowledged during this sweep. */
+  revoked: string[];
+  /** Grant ids attempted this sweep that remain pending (authority failure). */
+  pending: string[];
+  /** Pending grant ids left untouched because their backoff instant has not arrived. */
+  notDue: string[];
+}
+
+function lifecycleNowMs(opts?: DeckJobGrantLifecycleOptions): number {
+  return opts?.nowFn ? opts.nowFn() : (opts?.nowMs ?? Date.now());
+}
+
+function lifecycleIso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+/**
+ * Wraps any store failure as `deck_job_grant_storage_error` — a distinct
+ * code from every authority outcome, carrying no underlying error text
+ * (which could name paths or payloads) and no secret material.
+ */
+function storageGrantError(err: unknown): DeckJobGrantError {
+  if (err instanceof DeckJobGrantError && err.code === "deck_job_grant_storage_error") return err;
+  return grantError(
+    "deck_job_grant_storage_error",
+    "deck job grant revocation state could not be persisted or read (storage failure)",
+  );
+}
+
+/**
+ * Deny local reuse of a grant that has entered cleanup. Any durable row
+ * (pending or revoked) is terminal: the grant must never be used or
+ * re-adopted locally again, even while Deck has not yet acknowledged the
+ * revocation. An unreadable store fails closed as a storage error.
+ */
+export function assertDeckJobGrantUsableLocally(grantId: string): void {
+  const id = requiredString(grantId, "grant id");
+  let record: DeckJobGrantRevocationRecord | null;
+  try {
+    record = getDeckJobGrantRevocation(id);
+  } catch (err) {
+    throw storageGrantError(err);
+  }
+  if (record) {
+    throw grantError(
+      "deck_job_grant_denied",
+      `deck job grant ${id} is terminally revoked locally (${record.status}, revocation ${record.status === "pending" ? "pending" : "acknowledged"})`,
+    );
+  }
+}
+
+/** True when `grantId` is terminal locally; storage failures throw, never read as usable. */
+export function isDeckJobGrantTerminalLocally(grantId: string): boolean {
+  const id = requiredString(grantId, "grant id");
+  try {
+    return isDeckJobGrantLocallyTerminal(id);
+  } catch (err) {
+    throw storageGrantError(err);
+  }
+}
+
+/**
+ * The local-use adoption path: the pure scope validator, then the
+ * terminal-state check — so a grant whose cleanup has begun is refused
+ * here even when Deck still (while unreachable) considers its bearer live.
+ */
+export function validateDeckJobGrantForLocalUse(
+  issued: { grant: unknown; token: unknown },
+  expected: DeckJobGrantScope,
+  nowMs: number = Date.now(),
+): DeckJobGrant {
+  const grant = validateDeckJobGrant(issued, expected, nowMs);
+  assertDeckJobGrantUsableLocally(grant.id);
+  return grant;
+}
+
+/**
+ * One authority attempt against an already-persisted pending row. On
+ * Deck's acknowledgement the row becomes `revoked` (terminal) and no
+ * further attempt is ever made for it; on authority failure the row stays
+ * pending with a bounded-backoff retry instant. Storage failures throw
+ * `deck_job_grant_storage_error` — a failed mark after acknowledgement
+ * leaves the row pending, so the next sweep retries and Deck's
+ * acknowledgement simply confirms again.
+ */
+async function attemptPendingDeckJobGrantRevocation(
+  record: DeckJobGrantRevocationRecord,
+  opts?: DeckJobGrantLifecycleOptions,
+): Promise<DeckJobGrantCleanupResult> {
+  try {
+    await revokeDeckJobGrant(record.grantId, opts);
+  } catch {
+    const failedAtMs = lifecycleNowMs(opts);
+    const failedAttempts = record.attempts + 1;
+    const nextRetryAtMs = failedAtMs + deckJobGrantRevocationBackoffMs(failedAttempts);
+    let updated: DeckJobGrantRevocationRecord | null;
+    try {
+      updated = recordDeckJobGrantRevocationAuthorityFailure(record.grantId, {
+        nowIso: lifecycleIso(failedAtMs),
+        nextRetryAtIso: lifecycleIso(nextRetryAtMs),
+      });
+    } catch (err) {
+      throw storageGrantError(err);
+    }
+    return {
+      status: "pending",
+      grantId: record.grantId,
+      attempts: updated?.attempts ?? failedAttempts,
+      nextRetryAtMs,
+      failureKind: "authority",
+    };
+  }
+  const ackAtMs = lifecycleNowMs(opts);
+  try {
+    const marked = markDeckJobGrantRevocationRevoked(record.grantId, lifecycleIso(ackAtMs));
+    if (!marked || marked.status !== "revoked") {
+      throw new Error("deck job grant revocation acknowledgement was not persisted");
+    }
+  } catch (err) {
+    throw storageGrantError(err);
+  }
+  return { status: "revoked", grantId: record.grantId, attempts: record.attempts };
+}
+
+/**
+ * Production cleanup for one issued grant — the only path that should end
+ * a grant's life. Order is the contract:
+ *   1. Persist the nonsecret grant id as pending BEFORE any authority
+ *      call. If that write fails, cleanup throws
+ *      `deck_job_grant_storage_error` and never calls Deck untracked.
+ *   2. From that instant the grant is terminal locally
+ *      (`assertDeckJobGrantUsableLocally` refuses it), whatever Deck does.
+ *   3. Ask Deck to revoke by id. Acknowledgement marks the row revoked
+ *      and stops all retries; failure leaves it pending on bounded
+ *      backoff for startup/loop recovery.
+ * Repeated calls are safe: an already-revoked grant returns `revoked`
+ * without an authority call, and a pending one simply attempts again.
+ * Accepts the issued grant object or its id — the bearer is never read,
+ * logged, or persisted.
+ */
+export async function cleanupDeckJobGrant(
+  grant: string | Pick<DeckJobGrant, "id">,
+  opts?: DeckJobGrantLifecycleOptions,
+): Promise<DeckJobGrantCleanupResult> {
+  const grantId = requiredString(typeof grant === "string" ? grant : grant?.id, "grant id");
+  let record: DeckJobGrantRevocationRecord;
+  try {
+    record = recordPendingDeckJobGrantRevocation(grantId, lifecycleIso(lifecycleNowMs(opts)));
+  } catch (err) {
+    throw storageGrantError(err);
+  }
+  if (record.status === "revoked") {
+    return { status: "revoked", grantId, attempts: record.attempts };
+  }
+  return attemptPendingDeckJobGrantRevocation(record, opts);
+}
+
+/**
+ * Production recovery sweep: retries every pending revocation that is due
+ * (its persisted backoff instant has arrived) through the trusted issuer,
+ * by grant id alone — no grant or issuer object from before a restart is
+ * needed. Server startup calls this without `force`, so pending work is
+ * retried on boot only once its persisted backoff instant has arrived —
+ * repeated restarts never make not-yet-due rows eligible early — and the
+ * recovery loop likewise calls it on its cadence respecting backoff.
+ * `force` remains an explicit caller override only; production startup
+ * and the loop do not use it. One grant's authority failure never stops
+ * the others; a storage failure aborts the sweep as
+ * `deck_job_grant_storage_error` (distinct from authority outcomes), with
+ * rows already acknowledged in this sweep durably marked.
+ */
+export async function recoverPendingDeckJobGrantRevocations(
+  opts?: DeckJobGrantLifecycleOptions & { force?: boolean; limit?: number },
+): Promise<DeckJobGrantRevocationRecoveryResult> {
+  let pendingRows: DeckJobGrantRevocationRecord[];
+  try {
+    pendingRows = listPendingDeckJobGrantRevocations();
+  } catch (err) {
+    throw storageGrantError(err);
+  }
+  const limit = opts?.limit !== undefined && Number.isFinite(opts.limit) ? Math.max(0, Math.floor(opts.limit)) : undefined;
+  const result: DeckJobGrantRevocationRecoveryResult = { revoked: [], pending: [], notDue: [] };
+  let considered = 0;
+  for (const record of pendingRows) {
+    if (limit !== undefined && considered >= limit) break;
+    considered += 1;
+    const due = record.nextRetryAt === null || Date.parse(record.nextRetryAt) <= lifecycleNowMs(opts);
+    if (!opts?.force && !due) {
+      result.notDue.push(record.grantId);
+      continue;
+    }
+    const attempt = await attemptPendingDeckJobGrantRevocation(record, opts);
+    if (attempt.status === "revoked") result.revoked.push(record.grantId);
+    else result.pending.push(record.grantId);
+  }
+  return result;
+}
+
+/**
+ * Starts the bounded-backoff recovery loop (production: server boot).
+ * Each tick is one `recoverPendingDeckJobGrantRevocations` sweep; sweep
+ * failures go to `onError` (default: swallowed — the pending rows stay
+ * durable and the next tick retries; startup performs the loud report).
+ * The timer is unref'd so it never keeps a process alive. Returns the
+ * stop function.
+ */
+export function startDeckJobGrantRevocationRecoveryLoop(
+  opts?: DeckJobGrantLifecycleOptions & {
+    intervalMs?: number;
+    onError?: (err: unknown) => void;
+  },
+): () => void {
+  const intervalMs = opts?.intervalMs ?? DECK_JOB_GRANT_REVOCATION_RECOVERY_INTERVAL_MS;
+  const timer = setInterval(() => {
+    void recoverPendingDeckJobGrantRevocations(opts).catch((err: unknown) => {
+      try {
+        opts?.onError?.(err);
+      } catch {
+        // A throwing error hook must never kill the loop.
+      }
+    });
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }

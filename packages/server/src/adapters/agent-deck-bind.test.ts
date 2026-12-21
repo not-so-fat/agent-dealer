@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { parse as parseToml } from "smol-toml";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -940,6 +941,318 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
   }
   assert.equal(logged.join("\n").includes(SECRET), false, "denied calls log no grant secrets");
   assert.equal(logged.join("\n").includes(ADMIN_SECRET), false, "denied calls log no admin secret");
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1337: pending Dealer grant revocations survive restart. One logical
+// scenario: cleanup persists the nonsecret grant ID before calling Deck;
+// a revoke outage leaves the row pending (local reuse denied at once); every
+// Dealer-side issuer/grant object is then discarded, state is reconstructed
+// from isolated disk, and the production recovery path retries by the same
+// ID on bounded backoff until Deck acknowledges — after which Deck denies
+// the bearer and retries stop. The post-restart sweep below is the
+// production startup shape (no force), so a not-yet-due row is left for
+// its persisted backoff instant. No bearer (or its hash) reaches disk or
+// logs.
+// ---------------------------------------------------------------------------
+
+test("NOT-1337 pending Deck job-grant revocation survives discarding the grant and issuer, retries by ID until acknowledged, and never persists the bearer", async () => {
+  // Tolerant imports + loose structural typing: this file also compiles
+  // and runs against the pre-NOT-1337 adapter (red-first proof), where the
+  // durable store and the recovery exports do not exist yet. Absence is
+  // therefore handled below by falling back to the pre-existing raw
+  // by-ID revoke / pure validator, and every NOT-1337 expectation is a
+  // collected behavioral check — on the old code the checks fail because
+  // no pending row is persisted, local reuse is not denied, and there is
+  // no acknowledgement memory, never because a module import failed.
+  const mod = await import("./agent-deck-grant.js").catch(() => ({}));
+  const repoPath: string = "../repository/deck-job-grant-revocations.js";
+  const repoMod = await import(repoPath).catch(() => null);
+  const m = mod as unknown as Record<string, unknown>;
+  const {
+    buildDeckJobGrantRequest,
+    issueDeckJobGrant,
+    revokeDeckJobGrant,
+    validateDeckJobGrant,
+    cleanupDeckJobGrant,
+    recoverPendingDeckJobGrantRevocations,
+    assertDeckJobGrantUsableLocally,
+    validateDeckJobGrantForLocalUse,
+    deckJobGrantRevocationBackoffMs,
+  } = m as unknown as {
+    buildDeckJobGrantRequest: (opts: Record<string, unknown>) => Record<string, unknown>;
+    issueDeckJobGrant: (req: Record<string, unknown>, opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    revokeDeckJobGrant: (id: string, opts: Record<string, unknown>) => Promise<void>;
+    validateDeckJobGrant: (issued: { grant: unknown; token: unknown }, expected: Record<string, unknown>, nowMs: number) => Record<string, unknown>;
+    cleanupDeckJobGrant: (grant: string | { id: string }, opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    recoverPendingDeckJobGrantRevocations: (opts: Record<string, unknown>) => Promise<{ revoked: string[]; pending: string[]; notDue: string[] }>;
+    assertDeckJobGrantUsableLocally: (grantId: string) => void;
+    validateDeckJobGrantForLocalUse: (issued: { grant: unknown; token: unknown }, expected: Record<string, unknown>, nowMs: number) => Record<string, unknown>;
+    deckJobGrantRevocationBackoffMs: (failedAttempts: number) => number;
+  };
+  const getRevocation = ((repoMod as unknown as { getDeckJobGrantRevocation?: (id: string) => Record<string, unknown> | null } | null)?.getDeckJobGrantRevocation ?? (() => null)) as (id: string) => Record<string, unknown> | null;
+  const { closeDb, getDb, getDbPath } = await import("../db/index.js");
+
+  const failures: string[] = [];
+  const check = (label: string, fn: () => void): void => {
+    try {
+      fn();
+    } catch (err) {
+      failures.push(`${label} — ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+    }
+  };
+  const checkAsync = async (label: string, fn: () => Promise<void>): Promise<void> => {
+    try {
+      await fn();
+    } catch (err) {
+      failures.push(`${label} — ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+    }
+  };
+  const backoffMs = typeof deckJobGrantRevocationBackoffMs === "function"
+    ? deckJobGrantRevocationBackoffMs
+    : (failedAttempts: number) => Math.min(30_000 * 2 ** (Math.max(1, failedAttempts) - 1), 30 * 60 * 1000);
+  const cleanupOrRaw = async (grant: string | { id: string }, opts: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (typeof cleanupDeckJobGrant === "function") return cleanupDeckJobGrant(grant, opts);
+    const grantId = typeof grant === "string" ? grant : grant.id;
+    try {
+      await revokeDeckJobGrant(grantId, opts);
+      return { status: "revoked", grantId, attempts: 0 };
+    } catch {
+      return { status: "authority-error", grantId, attempts: 0 };
+    }
+  };
+  const recoverOrRaw = async (opts: Record<string, unknown>, dueId: string | null): Promise<{ revoked: string[]; pending: string[]; notDue: string[] }> => {
+    if (typeof recoverPendingDeckJobGrantRevocations === "function") return recoverPendingDeckJobGrantRevocations(opts);
+    if (dueId === null) return { revoked: [], pending: [], notDue: [] };
+    try {
+      await revokeDeckJobGrant(dueId, opts);
+      return { revoked: [dueId], pending: [], notDue: [] };
+    } catch {
+      return { revoked: [], pending: [dueId], notDue: [] };
+    }
+  };
+  const usableOrRaw = (grantId: string): void => {
+    if (typeof assertDeckJobGrantUsableLocally === "function") assertDeckJobGrantUsableLocally(grantId);
+  };
+  const validateLocalOrRaw = (issued: { grant: unknown; token: unknown }, expected: Record<string, unknown>, nowMs: number): Record<string, unknown> =>
+    typeof validateDeckJobGrantForLocalUse === "function"
+      ? validateDeckJobGrantForLocalUse(issued, expected, nowMs)
+      : validateDeckJobGrant(issued, expected, nowMs);
+
+  const ADMIN_SECRET = "box-admin-secret-for-test-only";
+  const AUTH = { adminSecret: ADMIN_SECRET, dispatcherId: "agent-dealer" };
+  const SESSION = "22222222-3333-4444-8555-666666666666";
+  let virtualNow = Date.parse("2026-12-20T13:00:00.000Z");
+  const nowFn = () => virtualNow;
+
+  // Isolated Deck authority double: the issuer side of Deck. Its state is
+  // the server-side truth and survives a Dealer restart; Dealer-side
+  // transport/issuer closures are discarded and rebuilt below.
+  const authority = {
+    outage: false,
+    grants: new Map<string, { token: string; revoked: boolean }>(),
+    revokeAttempts: [] as string[],
+    mintSeq: 0,
+  };
+  const mintIds = [
+    "ag_77777777-6666-4555-8444-333333333333",
+    "ag_12121212-3434-4565-8765-909090909090",
+  ];
+  const makeIssuerFetch = () => async (url: string, init: RequestInit = {}) => {
+    const body = init.body ? String(init.body) : "";
+    if (/\/api\/agent-grants$/.test(url)) {
+      const id = mintIds[authority.mintSeq++]!;
+      const token = `adg_${id}_revoke_outage_secret_must_never_be_logged`;
+      authority.grants.set(id, { token, revoked: false });
+      const payload = {
+        success: true,
+        data: {
+          grant: {
+            id, grantKind: "runner", allowedDecks: [DECK], label: "dealer-runner-grant",
+            defaultDeck: DECK, runId: SESSION, workspaceRoot: WT, profile: "edit",
+            submitter: "dealer-dispatcher", sessionId: SESSION,
+            expiresAt: new Date(virtualNow + 300_000).toISOString(),
+          },
+          token,
+        },
+      };
+      return { ok: true, status: 201, json: async () => payload, text: async () => JSON.stringify(payload) } as Response;
+    }
+    const revokeMatch = /\/api\/agent-grants\/([^/]+)\/revoke$/.exec(url);
+    if (revokeMatch) {
+      const id = decodeURIComponent(revokeMatch[1]!);
+      authority.revokeAttempts.push(id);
+      assert.equal(body, "", "revoke retries carry the grant ID in the path, never a bearer body");
+      if (authority.outage) {
+        return { ok: false, status: 503, json: async () => ({ success: false, error: "revoke outage" }), text: async () => "revoke outage" } as Response;
+      }
+      const held = authority.grants.get(id);
+      assert.ok(held, `authority must see a revoke for its known grant id ${id}`);
+      held.revoked = true;
+      const payload = { success: true, data: { id, revoked: true } };
+      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) } as Response;
+    }
+    throw new Error(`unexpected authority url ${url}`);
+  };
+  const bearerAccepted = (token: string): boolean => {
+    const id = /^adg_(ag_\S+?)_\S+$/.exec(token)?.[1];
+    const held = id ? authority.grants.get(id) : undefined;
+    return !!held && held.token === token && !held.revoked;
+  };
+
+  const logged: string[] = [];
+  const savedConsole = { error: console.error, warn: console.warn, log: console.log };
+  console.error = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+  console.warn = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+  console.log = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+  let bearerForLogCheck = "";
+  try {
+    // Phase A: issue, then cleanup during a revoke outage.
+    let issuerFetchA: unknown = makeIssuerFetch();
+    const request = buildDeckJobGrantRequest({
+      dealerSessionId: SESSION, label: "dealer-runner-grant", defaultDeck: DECK,
+      workspaceRoot: WT, profile: "edit", submitter: "dealer-dispatcher", sessionId: SESSION,
+    });
+    let phaseAGrant: Record<string, unknown> | null = await issueDeckJobGrant(request, { fetchFn: issuerFetchA, nowFn, ...AUTH });
+    const GRANT_ID = String(phaseAGrant.id);
+    const bearerCopy = String(phaseAGrant.token); // an attacker's retained copy, for the final denial check
+    bearerForLogCheck = bearerCopy;
+    assert.equal(bearerAccepted(bearerCopy), true, "authority accepts the freshly issued bearer");
+
+    authority.outage = true;
+    const first = await cleanupOrRaw(phaseAGrant as unknown as { id: string }, { fetchFn: issuerFetchA, nowFn, ...AUTH });
+    check("outage cleanup outcome", () => {
+      assert.equal(first.status, "pending", "outage cleanup reports pending, never success");
+      assert.equal(first.failureKind, "authority", "authority failure is distinguished from success");
+      assert.equal(first.grantId, GRANT_ID);
+    });
+    check("first revoke attempt", () => {
+      assert.deepEqual(authority.revokeAttempts, [GRANT_ID], "authority saw the same grant ID (first attempt)");
+      assert.equal(bearerAccepted(bearerCopy), true, "outage means Deck has not revoked yet");
+    });
+
+    // Local reuse is denied immediately, while the row is merely pending.
+    check("local reuse while pending", () => {
+      assert.throws(() => usableOrRaw(GRANT_ID), /revok|terminal|pending/i, "pending revocation denies local reuse at once");
+      assert.throws(
+        () => validateLocalOrRaw({ grant: phaseAGrant, token: bearerCopy }, request, virtualNow),
+        /revok|terminal|pending/i,
+        "a still-valid bearer cannot be re-adopted locally once revocation is pending",
+      );
+    });
+
+    // Repeated cleanup is safe and keeps the single pending row.
+    const again = await cleanupOrRaw(GRANT_ID, { fetchFn: issuerFetchA, nowFn, ...AUTH });
+    check("repeated cleanup during outage", () => {
+      assert.equal(again.status, "pending", "repeated cleanup during outage stays pending, without throwing");
+      assert.deepEqual(authority.revokeAttempts, [GRANT_ID, GRANT_ID]);
+      const pendingRow = getRevocation(GRANT_ID);
+      assert.equal(pendingRow?.status, "pending", "pending work survives failed calls on disk");
+      assert.equal(pendingRow?.attempts, 2, "each failed authority call is counted");
+      assert.equal(pendingRow?.nextRetryAt, new Date(virtualNow + backoffMs(2)).toISOString(), "retry is scheduled on bounded backoff");
+    });
+
+    // Discard every Dealer-side issuer and grant object; reconstruct from disk.
+    phaseAGrant = null;
+    issuerFetchA = null;
+    closeDb();
+    migrate(); // production startup reopens the same isolated dealer.db
+    const issuerFetchB = makeIssuerFetch();
+    check("reconstruction from disk", () => {
+      assert.equal(getRevocation(GRANT_ID)?.status, "pending", "reconstructed store still holds the pending revocation by ID alone");
+    });
+
+    // Startup-shape sweep (production boot passes no force, respecting
+    // next_retry_at): before the backoff instant the authority is untouched.
+    const early = await recoverOrRaw({ fetchFn: issuerFetchB, nowFn, ...AUTH }, null);
+    check("startup sweep before backoff instant", () => {
+      assert.deepEqual(early.revoked, []);
+      assert.ok(early.notDue.includes(GRANT_ID), "not-yet-due pending work is left for its backoff instant");
+      assert.equal(authority.revokeAttempts.length, 2, "no authority call before the backoff instant");
+    });
+
+    // ...at the instant it retries (same ID), survives another outage failure...
+    virtualNow += backoffMs(2);
+    const stillOut = await recoverOrRaw({ fetchFn: issuerFetchB, nowFn, ...AUTH }, GRANT_ID);
+    check("post-restart recovery during continued outage", () => {
+      assert.deepEqual(stillOut.revoked, []);
+      assert.ok(stillOut.pending.includes(GRANT_ID), "failed startup recovery leaves the revocation pending");
+      assert.deepEqual(authority.revokeAttempts, [GRANT_ID, GRANT_ID, GRANT_ID], "recovery after restart retries by the same ID");
+    });
+
+    // ...and stops at Deck's acknowledgement, which denies the bearer.
+    virtualNow += backoffMs(3);
+    authority.outage = false;
+    const recovered = await recoverOrRaw({ fetchFn: issuerFetchB, nowFn, ...AUTH }, GRANT_ID);
+    check("acknowledged recovery", () => {
+      assert.deepEqual(recovered.revoked, [GRANT_ID], "acknowledged recovery reports the grant revoked");
+      assert.equal(bearerAccepted(bearerCopy), false, "authority denies subsequent bearer use after acknowledgement");
+      assert.throws(() => usableOrRaw(GRANT_ID), /revok|terminal|pending/i, "revoked grant stays terminally denied locally");
+    });
+
+    // Acknowledgement stops retries; repeated cleanup/recovery are safe no-ops.
+    const attemptsAfterAck = authority.revokeAttempts.length;
+    const repeatCleanup = await cleanupOrRaw(GRANT_ID, { fetchFn: issuerFetchB, nowFn, ...AUTH });
+    const repeatRecovery = await recoverOrRaw({ fetchFn: issuerFetchB, nowFn, ...AUTH }, GRANT_ID);
+    const revokedRow = getRevocation(GRANT_ID);
+    check("acknowledgement stops retries", () => {
+      assert.equal(repeatCleanup.status, "revoked");
+      assert.deepEqual(repeatRecovery.revoked, [], "repeated recovery after acknowledgement revokes nothing more");
+      assert.equal(authority.revokeAttempts.length, attemptsAfterAck, "acknowledgement stops all further authority retries");
+    });
+    check("revoked row on disk", () => {
+      assert.equal(revokedRow?.status, "revoked");
+      assert.equal(revokedRow?.nextRetryAt ?? null, null, "revoked rows schedule no retry");
+    });
+
+    // Durable records carry the nonsecret ID only: no bearer, no bearer hash,
+    // no admin secret — so a hash alone could neither be found nor retried.
+    const bearerHash = createHash("sha256").update(bearerCopy).digest("hex");
+    check("nonsecret durable record shape", () => {
+      assert.equal(getRevocation(bearerHash), null, "a bearer hash alone finds no revocation record to retry from");
+      assert.deepEqual(
+        Object.keys(revokedRow ?? {}).sort(),
+        ["attempts", "createdAt", "grantId", "lastFailureKind", "nextRetryAt", "revokedAt", "status", "updatedAt"],
+        "revocation record fields carry no token or hash column",
+      );
+    });
+    getDb().pragma("wal_checkpoint(TRUNCATE)");
+    const dbBytes = fs.readFileSync(getDbPath()).toString("latin1");
+    check("durable bytes carry no bearer", () => {
+      for (const secret of [bearerCopy, bearerHash, ADMIN_SECRET]) {
+        assert.equal(dbBytes.includes(secret), false, "durable records contain no bearer, bearer hash, or admin secret");
+        assert.equal(JSON.stringify(revokedRow).includes(secret), false);
+      }
+    });
+
+    // Storage failure is distinct from authority failure: with the store
+    // gone, cleanup fails closed as a storage error and never calls Deck.
+    const second = await issueDeckJobGrant(request, { fetchFn: issuerFetchB, nowFn, ...AUTH });
+    const SECOND_ID = String(second.id);
+    getDb().exec("DROP TABLE IF EXISTS deck_job_grant_revocations");
+    const attemptsBeforeStorage = authority.revokeAttempts.length;
+    await checkAsync("storage failure distinct from authority failure", async () => {
+      await assert.rejects(
+        () => cleanupOrRaw(SECOND_ID, { fetchFn: issuerFetchB, nowFn, ...AUTH }),
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.match(msg, /storage/i, "missing store surfaces as a storage failure, not an authority denial");
+          return true;
+        },
+        "cleanup without durable storage fails closed",
+      );
+      assert.equal(authority.revokeAttempts.length, attemptsBeforeStorage, "storage failure never reaches the authority");
+      assert.throws(() => usableOrRaw(SECOND_ID), /storage/i, "local reuse fails closed when the store cannot be read");
+    });
+    migrate(); // restore the table for later tests in this file
+  } finally {
+    console.error = savedConsole.error;
+    console.warn = savedConsole.warn;
+    console.log = savedConsole.log;
+  }
+  assert.equal(logged.join("\n").includes(bearerForLogCheck), false, "logs contain no bearer");
+  assert.equal(logged.join("\n").includes(ADMIN_SECRET), false, "logs contain no admin secret");
+  assert.equal(failures.length, 0, `NOT-1337 revocation-recovery behavior failures: ${failures.join("; ")}`);
 });
 
 test("prepareWorkerDeckConnection writes the exact correlation header for cursor_local", async () => {
