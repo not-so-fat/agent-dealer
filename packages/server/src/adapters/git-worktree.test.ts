@@ -2241,7 +2241,7 @@ test("NOT-1301: coordinator imports a fenced runner attempt ref from a local bar
     execFileSync("git", ["clone", "-q", bare, managed]);
     git(managed, "config", "user.email", "test@example.com");
     git(managed, "config", "user.name", "Test");
-    const realBranch = "issue-not-1301";
+    const realBranch = "dealer/not-1301";
     git(managed, "branch", realBranch, baseSha);
 
     // Disposable worker workspace: one descendant commit, exported worker-side.
@@ -2318,6 +2318,30 @@ test("NOT-1301: coordinator imports a fenced runner attempt ref from a local bar
     assert.equal(missingHead.ok, false);
     if (!missingHead.ok) assert.equal(missingHead.code, "invalid_id");
     assert.equal(realSha(), baseSha, "missing expected head never advances the real branch");
+
+    // Slashed Dealer issue branches (`dealer/<issue>`) are legitimate real
+    // branches, but malformed slashed refs and the reserved runner namespace
+    // are rejected as invalid_id before any fetch or publish.
+    for (const badBranch of [
+      "runner/not-1301/attempt-1",
+      "runner",
+      "/dealer/not-1301",
+      "dealer//not-1301",
+      "dealer/not-1301/",
+      "dealer/.not-1301",
+      "dealer/not-1301.lock",
+      "dealer.lock/not-1301",
+      "dealer/not-1301.",
+      "dealer/not..1301",
+      "dealer/not@{1301}",
+      "dealer/not 1301",
+      "-dealer/not-1301",
+    ]) {
+      const invalidBranch = await adapter.importRunnerAttemptRef({ ...importOpts, realBranch: badBranch });
+      assert.equal(invalidBranch.ok, false, badBranch);
+      if (!invalidBranch.ok) assert.equal(invalidBranch.code, "invalid_id", badBranch);
+      assert.equal(realSha(), baseSha, `${badBranch}: never advances the real branch`);
+    }
 
     // Divergent real branch: the branch already advanced to a commit that is
     // not an ancestor of the exported head, so publishing would discard it.

@@ -1317,6 +1317,22 @@ export function isValidRunnerAttemptSegment(id: string): boolean {
   );
 }
 
+/** Whether `branch` is a plain issue branch the coordinator may publish:
+ * the complete `refs/heads/<branch>` must satisfy Git ref-format rules
+ * (`git check-ref-format`), slashes included — Dealer branches such as
+ * `dealer/not-405` are legitimate — and it must never enter the reserved
+ * `runner/` namespace. A leading `-` stays rejected so a claimed branch can
+ * never be read as a git option. */
+export function isValidRealBranch(branch: string): boolean {
+  if (!branch || branch.startsWith("-") || branch === "runner" || branch.startsWith("runner/")) return false;
+  if (branch.startsWith("/") || branch.endsWith("/") || branch.endsWith(".")) return false;
+  if (branch.includes("..") || branch.includes("//") || branch.includes("@{")) return false;
+  if (/[\x00-\x20\x7f~^:?*\[\\]/.test(branch)) return false;
+  return !branch
+    .split("/")
+    .some((component) => !component || component.startsWith(".") || component.endsWith(".lock"));
+}
+
 function assertRunnerSegment(id: string, kind: "issue" | "attempt"): void {
   if (!isValidRunnerAttemptSegment(id)) {
     throw new Error(`invalid runner ${kind} id ${JSON.stringify(id)}: expected a single ref-safe segment`);
@@ -1507,16 +1523,10 @@ export async function importRunnerAttemptRef(opts: {
       null
     );
   }
-  if (
-    !opts.realBranch ||
-    opts.realBranch.startsWith("-") ||
-    opts.realBranch.startsWith("runner/") ||
-    opts.realBranch.includes("..") ||
-    /[\s~^:?*[\\]/.test(opts.realBranch)
-  ) {
+  if (!isValidRealBranch(opts.realBranch)) {
     return reject(
       "invalid_id",
-      `invalid real branch ${JSON.stringify(opts.realBranch)}: the coordinator publishes only a plain issue branch, never the runner namespace`,
+      `invalid real branch ${JSON.stringify(opts.realBranch)}: expected a valid Git branch name (slashes allowed), never the runner namespace`,
       null
     );
   }
