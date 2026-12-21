@@ -63,6 +63,14 @@ export const WorkerSession = z.object({
    * authority. Null only for rows written before NOT-305.
    */
   deckCorrelationId: z.string().uuid().nullable(),
+  /**
+   * NOT-1302: when this attempt's leased Runner job was first observed queued
+   * at the Runner (waiting for capacity). Null for local attempts and until a
+   * remote job queues. Exposed so operators can tell "waiting for Runner
+   * capacity" apart from a stalled local session. `.default(null)` keeps
+   * pre-feature payloads/fixtures parseable.
+   */
+  queuedAtRunner: z.string().nullable().default(null),
   createdAt: z.string(),
   startedAt: z.string().nullable(),
   heartbeatAt: z.string().nullable(),

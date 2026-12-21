@@ -154,6 +154,7 @@ function sessionFixture(extra: Partial<WorkerSession> = {}): WorkerSession {
     logPath: "/tmp/logs/session-1.log",
     exitCode: null,
     deckCorrelationId: null,
+    queuedAtRunner: null,
     errorJson: null,
     metadataJson: null,
     profileSnapshotJson: null,

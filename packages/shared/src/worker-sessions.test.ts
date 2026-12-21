@@ -25,6 +25,7 @@ test("WorkerSession schema parses a queued developer session", () => {
     processOwner: null,
     processStartedAt: null,
     deckCorrelationId: null,
+    queuedAtRunner: null,
     createdAt: new Date().toISOString(),
     startedAt: null,
     heartbeatAt: null,

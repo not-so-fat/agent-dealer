@@ -164,6 +164,11 @@ export function migrate(): void {
   if (!workerSessionCols.some((c) => c.name === "deck_correlation_id")) {
     db.exec("ALTER TABLE worker_sessions ADD COLUMN deck_correlation_id TEXT");
   }
+  // NOT-1302: first Runner-queue observation for remote leased attempts.
+  // Existing rows stay NULL (local attempts never queue at a Runner).
+  if (!workerSessionCols.some((c) => c.name === "queued_at_runner")) {
+    db.exec("ALTER TABLE worker_sessions ADD COLUMN queued_at_runner TEXT");
+  }
 
   // NOT-181: the model a session actually ran (Muse's server-confirmed one). Existing rows stay
   // NULL, which every reader treats as "not recorded".
