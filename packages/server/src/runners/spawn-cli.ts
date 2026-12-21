@@ -22,7 +22,7 @@ export { getActiveLogPath, killRunProcess } from "./process-registry.js";
  * logins exactly as before); every daemon secret and unrelated variable —
  * `LINEAR_API_KEY`, `META_API_KEY`, `GITHUB_TOKEN`, `AGENT_DEALER_*` — is dropped
  * unless a caller puts it in `opts.env` explicitly. `LC_*` locale vars pass like
- * the Muse lane's own allowlist (`muse-config-core.ts` `ENV_ALLOWLIST`).
+ * the Muse lane's own allowlist.
  * Session scratch and worker-sandbox vars (TMPDIR/TMP/TEMP, BASH_ENV, the
  * guarded PATH) are not ambient inheritance: `spawnCli` adds them itself via
  * `scratchEnv` whenever `sessionId` is set, in both env modes.
