@@ -29,7 +29,10 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 CI_YML="${PROBE_CI_YML:-$SCRIPT_DIR/../.github/workflows/ci.yml}"
 [ -f "$CI_YML" ] || { echo "FAIL setup: workflow not found at $CI_YML" >&2; exit 1; }
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/probe-ci-budgets.XXXXXX")
+if ! WORK=$(mktemp -d "${TMPDIR:-/tmp}/probe-ci-budgets.XXXXXX") || [ -z "$WORK" ] || [ ! -d "$WORK" ]; then
+  echo "FAIL setup: cannot create probe scratch directory" >&2
+  exit 1
+fi
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/runner-temp"
 STUB_STATE="$WORK/stub-state"
