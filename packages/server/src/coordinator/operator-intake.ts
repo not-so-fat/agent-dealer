@@ -56,7 +56,7 @@ function childAcceptanceCriteria(req: OperatorIntakeRequest): string {
 /** Dealer-native child (draft — never enqueued). Idempotent: its id is the request's key. */
 function createDealerChild(
   req: OperatorIntakeRequest,
-  linear?: { id: string; identifier: string; url: string }
+  linear?: { id: string; identifier: string; url: string; title?: string }
 ): Issue {
   const existing = getIssue(req.idempotencyKey);
   if (existing) return existing;
@@ -65,7 +65,7 @@ function createDealerChild(
     throw new Error("parent issue has no developer/reviewer agent to inherit");
   }
   return createIssue({
-    title: req.proposal.title,
+    title: linear?.title ?? req.proposal.title,
     description: childDescription(req),
     acceptanceCriteria: childAcceptanceCriteria(req),
     repo: p.repo,
@@ -80,14 +80,42 @@ function createDealerChild(
   }, { id: req.idempotencyKey });
 }
 
-type LinearChild = { id: string; identifier: string; url: string };
+type LinearChild = { id: string; identifier: string; url: string; parent: { identifier: string } | null };
+
+function followUpSubject(title: string, parentId: string): string {
+  // Operator proposals sometimes already include the parent as a prefix or suffix.
+  const reference = /[(\[]?(?:follow[- ]?up(?: of| for| to)?[: ]+)?\b([a-z][a-z0-9]*-\d+)\b[)\]]?/gi;
+  const subject = title
+    .replace(reference, (match, id: string) => id.toUpperCase() === parentId.toUpperCase() ? " " : match)
+    .replace(/^[\s,:–—-]+|[\s,:–—-]+$/g, "")
+    .replace(/\s{2,}/g, " ");
+  return subject || "Follow-up";
+}
+
+// Linear allocates the identifier on create. Repeat this assignment on recovery
+// before saving the Dealer draft so a failed rename never requires another child.
+async function assignFollowUpTitle(req: OperatorIntakeRequest, child: LinearChild): Promise<string> {
+  const parentId = child.parent?.identifier ?? req.parent.externalLabel;
+  if (!parentId) throw new Error("Linear follow-up has no parent identifier");
+  const title = `${child.identifier}: ${followUpSubject(req.proposal.title, parentId)} (follow-up of ${parentId})`;
+  const data = (await linearGraphqlRequest({
+    operation: "operatorFollowUpTitle",
+    query: `mutation Title($id: String!, $title: String!) {
+      issueUpdate(id: $id, input: { title: $title }) { success }
+    }`,
+    variables: { id: child.id, title },
+    timeoutMs: 15_000,
+  })) as { issueUpdate?: { success: boolean } };
+  if (!data?.issueUpdate?.success) throw new Error("Linear issueUpdate failed to set follow-up title");
+  return title;
+}
 
 /** The Linear issue created by an earlier attempt with this key (null when none exists yet). */
 async function findLinearChild(id: string): Promise<LinearChild | null> {
   try {
     const data = (await linearGraphqlRequest({
       operation: "operatorFollowUpLookup",
-      query: `query Existing($id: String!) { issue(id: $id) { id identifier url } }`,
+      query: `query Existing($id: String!) { issue(id: $id) { id identifier url parent { identifier } } }`,
       variables: { id },
       timeoutMs: 15_000,
     })) as { issue?: LinearChild | null };
@@ -106,16 +134,16 @@ async function createLinearChild(req: OperatorIntakeRequest): Promise<LinearChil
   const parentRef = req.parent.externalId!;
   const parentData = (await linearGraphqlRequest({
     operation: "operatorFollowUpParent",
-    query: `query Parent($id: String!) { issue(id: $id) { id team { id } } }`,
+    query: `query Parent($id: String!) { issue(id: $id) { id identifier team { id } } }`,
     variables: { id: parentRef },
     timeoutMs: 15_000,
-  })) as { issue?: { id: string; team?: { id: string } | null } | null };
+  })) as { issue?: { id: string; identifier: string; team?: { id: string } | null } | null };
   const parent = parentData?.issue;
   if (!parent?.team?.id) throw new Error(`Linear parent ${parentRef} not found`);
   const created = (await linearGraphqlRequest({
     operation: "operatorFollowUpCreate",
     query: `mutation Create($input: IssueCreateInput!) {
-      issueCreate(input: $input) { success issue { id identifier url } }
+      issueCreate(input: $input) { success issue { id identifier url parent { identifier } } }
     }`,
     variables: {
       input: {
@@ -123,12 +151,12 @@ async function createLinearChild(req: OperatorIntakeRequest): Promise<LinearChil
         id: req.idempotencyKey,
         teamId: parent.team.id,
         parentId: parent.id,
-        title: req.proposal.title,
+        title: req.kind === "follow_up" ? followUpSubject(req.proposal.title, parent.identifier) : req.proposal.title,
         description: `${childDescription(req)}\n\nAcceptance criteria:\n${childAcceptanceCriteria(req)}`,
       },
     },
     timeoutMs: 15_000,
-  })) as { issueCreate?: { success: boolean; issue?: { id: string; identifier: string; url: string } | null } };
+  })) as { issueCreate?: { success: boolean; issue?: LinearChild | null } };
   const issue = created?.issueCreate?.issue;
   if (!created?.issueCreate?.success || !issue) throw new Error("Linear issueCreate did not return an issue");
   return issue;
@@ -140,7 +168,8 @@ export const realOperatorIntake: OperatorIntake = {
     if (existing) return { issueId: existing.id };
     if (req.parent.source === "linear" && req.parent.externalId) {
       const linear = await createLinearChild(req);
-      return { issueId: createDealerChild(req, linear).id };
+      const title = req.kind === "follow_up" ? await assignFollowUpTitle(req, linear) : req.proposal.title;
+      return { issueId: createDealerChild(req, { ...linear, title }).id };
     }
     return { issueId: createDealerChild(req).id };
   },
