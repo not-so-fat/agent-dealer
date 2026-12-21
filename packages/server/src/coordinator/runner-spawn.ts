@@ -47,6 +47,8 @@ import {
   mergeSessionMetadata,
   recordRunnerQueuedAt,
 } from "../repository/worker-sessions.js";
+import { getIssue } from "../repository/issues.js";
+import { appendWorkflowEvent } from "../repository/workflow-events.js";
 import {
   realDeveloperSpawn,
   realReviewerSpawn,
@@ -367,6 +369,24 @@ export function createRemoteSpawn(
         return "";
       }
     };
+    // NOT-1308: stamp the session's queued_at_runner (set-once, NOT-1302) and
+    // append the durable `runner.queued` feed transition beside it. The
+    // idempotency key makes repeated polls/restarts converge on one row, so
+    // feed subscribers can replay (and reconnect after) the queue wait.
+    const recordQueued = (atIso: string): void => {
+      recordRunnerQueuedAt(input.sessionId, atIso);
+      const session = getWorkerSession(input.sessionId);
+      if (!session) return;
+      appendWorkflowEvent({
+        issueId: session.issueId,
+        workerSessionId: input.sessionId,
+        type: "runner.queued",
+        actorType: "system",
+        stage: getIssue(session.issueId)?.status ?? "ready",
+        payload: { reason: "runner_capacity", queuedAtRunner: atIso },
+        idempotencyKey: `runner-queued:${input.sessionId}`,
+      });
+    };
     const finish = (
       view: RunnerJobView,
       patch: { exitCode?: number; timedOut?: boolean; lost?: boolean; cancelled?: boolean }
@@ -434,7 +454,7 @@ export function createRemoteSpawn(
       appendEvents(submitted.events);
       persistRunnerState(input.sessionId, { jobId, cursor, state: submitted.status });
       if (submitted.status === "queued") {
-        recordRunnerQueuedAt(input.sessionId, submitted.queuedAtRunner ?? new Date().toISOString());
+        recordQueued(submitted.queuedAtRunner ?? new Date().toISOString());
       }
       if (submitted.status === "succeeded" || submitted.status === "failed" || submitted.status === "timed_out" || submitted.status === "lost" || submitted.status === "cancelled") {
         return terminalResult(submitted, job);
@@ -467,7 +487,7 @@ export function createRemoteSpawn(
       if (view.status === "queued") {
         // Waiting for Runner capacity: no Dealer-side timeout, ever. Only an
         // abort (lease loss upstream) or a Runner lease loss ends this wait.
-        recordRunnerQueuedAt(input.sessionId, view.queuedAtRunner ?? new Date().toISOString());
+        recordQueued(view.queuedAtRunner ?? new Date().toISOString());
         persistRunnerState(input.sessionId, { jobId, state: "queued" });
         await sleep(pollIntervalMs);
         continue;

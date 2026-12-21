@@ -1,6 +1,10 @@
 import type {
   WorkflowEvent,
   WorkflowEventType,
+  WorkflowFeedEvent,
+  WorkflowFeedPage,
+  WorkflowFeedPhase,
+  WorkflowFeedSnapshot,
   WorkflowInstance,
   WorkflowInstanceOutcome,
 } from "@agent-dealer/shared";
@@ -283,4 +287,336 @@ export function listGuidanceMarkdownForIssue(
       }
     })
     .filter((m): m is string => !!m);
+}
+
+// ---------------------------------------------------------------------------
+// NOT-1308: authenticated replayable workflow feed.
+//
+// A subscription is a cursor walk over `workflow_events`: `cursor` is the
+// rowid (see `eventCursor` above for why rowid, not `ts`, is the stable
+// monotonic token), and reconnecting with the last seen cursor replays only
+// later transitions. Only durable transitions appear — mapped to a feed
+// phase — and only a sanitized `reason` is copied out of a payload: raw
+// logs, worktree paths, transcripts, and credential-shaped strings never
+// leave this module. Retention may prune old rows (see
+// `pruneWorkflowEventsBefore`); a cursor at or behind the prune gap is
+// expired and reads answer `resync` with a snapshot instead of silently
+// skipping the missing transitions. Authorization is the caller's to prove
+// (the NOT-1307 bearer gate); this read model fails closed when told the
+// caller is unauthorized, before reading or validating anything else.
+// ---------------------------------------------------------------------------
+
+/** Default heartbeat age after which a running session snapshot reads `stalled`. */
+export const WORKFLOW_FEED_STALLED_AFTER_MS = 120_000;
+export const WORKFLOW_FEED_DEFAULT_LIMIT = 100;
+export const WORKFLOW_FEED_MAX_LIMIT = 500;
+
+/** Raised when an unauthorized caller tries to subscribe to the feed. The
+ * message is generic by design — it carries no payload, id, or credential. */
+export class WorkflowFeedUnauthorizedError extends Error {
+  constructor() {
+    super("workflow feed subscription is not authorized");
+    this.name = "WorkflowFeedUnauthorizedError";
+  }
+}
+
+/** Raised for a malformed cursor/limit. Generic message, no reflected input. */
+export class WorkflowFeedCursorError extends Error {
+  constructor() {
+    super("invalid workflow feed cursor");
+    this.name = "WorkflowFeedCursorError";
+  }
+}
+
+const FEED_EVENT_TYPES = [
+  "runner.queued",
+  "worker.started",
+  "agent.started",
+  "worker.deferred",
+  "queue.enqueued",
+  "operator_round.merged",
+  "issue.completed",
+] as const;
+
+function parseFeedPayload(payloadJson: string | null): Record<string, unknown> {
+  if (!payloadJson) return {};
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Copy one allowlisted reason string out of a payload, or null. Anything
+ * credential-shaped, overlong, or control-char-laden is dropped, never
+ * truncated into the feed — payloads variously carry tokens, worktree paths,
+ * and raw evidence that must not reach subscribers.
+ */
+function sanitizeFeedReason(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 200) return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (/(bearer|authorization|password|passwd|secret|token|api[_-]?key|credential)/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeFeedTimestamp(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  return Number.isNaN(Date.parse(value)) ? null : value;
+}
+
+function feedPhaseForEvent(row: WorkflowEventRow): WorkflowFeedPhase | null {
+  if (row.type === "operator_round.merged" || row.type === "issue.completed") return "merged";
+  if (row.stage === "needs_human") return "needs_human";
+  if (row.type === "runner.queued") return "queued_at_runner";
+  if (row.type === "worker.started" || row.type === "agent.started") return "running";
+  if (row.type === "worker.deferred" || row.type === "queue.enqueued") return "return";
+  return null;
+}
+
+function rowToFeedEvent(row: WorkflowEventRow & { rid: number }): WorkflowFeedEvent | null {
+  const phase = feedPhaseForEvent(row);
+  if (!phase) return null;
+  const payload = parseFeedPayload(row.payload_json);
+  const queuedAtRunner =
+    phase === "queued_at_runner" ? sanitizeFeedTimestamp(payload.queuedAtRunner) : null;
+  let reason: string | null;
+  switch (phase) {
+    case "queued_at_runner":
+      reason = sanitizeFeedReason(payload.reason) ?? "runner_capacity";
+      break;
+    case "needs_human":
+      reason = sanitizeFeedReason(payload.actionType) ?? sanitizeFeedReason(payload.reason) ?? "needs_human";
+      break;
+    case "return":
+      reason = sanitizeFeedReason(payload.reason) ?? sanitizeFeedReason(payload.outcome) ?? "returned";
+      break;
+    case "merged":
+      reason = sanitizeFeedReason(payload.outcome) ?? "merged";
+      break;
+    default:
+      reason = sanitizeFeedReason(payload.reason);
+  }
+  return {
+    cursor: row.rid,
+    id: row.id,
+    issueId: row.issue_id,
+    phase,
+    type: row.type as WorkflowEventType,
+    stage: row.stage,
+    reason,
+    actorType: row.actor_type as WorkflowEvent["actorType"],
+    round: row.round,
+    // The queued transition's timestamp is when the Runner queued the job,
+    // so it matches `worker_sessions.queued_at_runner` in the API snapshot
+    // even when the append landed a poll later.
+    ts: queuedAtRunner ?? row.ts,
+    queuedAtRunner,
+  };
+}
+
+interface FeedIssueRow {
+  id: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface FeedSessionRow {
+  status: string;
+  queued_at_runner: string | null;
+  heartbeat_at: string | null;
+  started_at: string | null;
+}
+
+function latestFeedEvent(issueId: string): WorkflowFeedEvent | null {
+  const rows = getDb()
+    .prepare(
+      `SELECT rowid AS rid, * FROM workflow_events
+       WHERE issue_id = ? AND (type IN (${FEED_EVENT_TYPES.map(() => "?").join(", ")}) OR stage = 'needs_human')
+       ORDER BY rowid DESC LIMIT 50`
+    )
+    .all(issueId, ...FEED_EVENT_TYPES) as Array<WorkflowEventRow & { rid: number }>;
+  for (const row of rows) {
+    const event = rowToFeedEvent(row);
+    if (event) return event;
+  }
+  return null;
+}
+
+/**
+ * Current-state snapshot for one issue: the API snapshot's identity/status/
+ * timestamps plus the derived feed phase. Precedence: terminal `merged`,
+ * then `needs_human`, then the live session (`queued_at_runner` while it
+ * still waits for Runner capacity, `stalled` when its heartbeat age exceeds
+ * `stalledAfterMs`, else `running`), then the latest durable transition.
+ * `nowMs` is injectable so tests (and virtual clocks) never sleep.
+ */
+export function getWorkflowFeedSnapshot(
+  issueId: string,
+  opts: { nowMs?: number; stalledAfterMs?: number } = {}
+): WorkflowFeedSnapshot | null {
+  const db = getDb();
+  const issue = db.prepare("SELECT id, status, created_at, updated_at FROM issues WHERE id = ?").get(issueId) as
+    | FeedIssueRow
+    | undefined;
+  if (!issue) return null;
+  const maxRow = db
+    .prepare("SELECT COALESCE(MAX(rowid), 0) AS max_rid FROM workflow_events WHERE issue_id = ?")
+    .get(issueId) as { max_rid: number };
+  const sessions = db
+    .prepare(
+      `SELECT status, queued_at_runner, heartbeat_at, started_at FROM worker_sessions
+       WHERE issue_id = ? ORDER BY created_at DESC LIMIT 20`
+    )
+    .all(issueId) as FeedSessionRow[];
+  const queuedAtRunner = sessions.find((s) => s.queued_at_runner)?.queued_at_runner ?? null;
+  const liveSession =
+    sessions.find((s) => s.status === "running") ??
+    sessions.find((s) => s.status === "queued" && s.queued_at_runner) ??
+    null;
+
+  const nowMs = opts.nowMs ?? Date.now();
+  const stalledAfterMs = opts.stalledAfterMs ?? WORKFLOW_FEED_STALLED_AFTER_MS;
+  let phase: WorkflowFeedPhase | null = null;
+  let reason: string | null = null;
+  let ts = issue.updated_at;
+
+  if (issue.status === "done") {
+    phase = "merged";
+    reason = "merged";
+  } else if (issue.status === "needs_human") {
+    phase = "needs_human";
+    reason = "needs_human";
+  } else if (liveSession?.status === "queued" && liveSession.queued_at_runner) {
+    phase = "queued_at_runner";
+    reason = "runner_capacity";
+    ts = liveSession.queued_at_runner;
+  } else if (liveSession?.status === "running") {
+    const heartbeatMs = liveSession.heartbeat_at ? Date.parse(liveSession.heartbeat_at) : NaN;
+    if (!Number.isNaN(heartbeatMs) && nowMs - heartbeatMs > stalledAfterMs) {
+      phase = "stalled";
+      reason = "heartbeat_stale";
+      ts = liveSession.heartbeat_at ?? ts;
+    } else {
+      phase = "running";
+      ts = liveSession.started_at ?? ts;
+    }
+  }
+  if (phase === "merged" || phase === "needs_human") {
+    const latest = latestFeedEvent(issueId);
+    if (latest && latest.phase === phase) {
+      reason = latest.reason;
+      ts = latest.ts;
+    }
+  } else if (!phase) {
+    const latest = latestFeedEvent(issueId);
+    if (latest) {
+      phase = latest.phase;
+      reason = latest.reason;
+      ts = latest.ts;
+    }
+  }
+
+  return {
+    issueId: issue.id,
+    status: issue.status,
+    phase,
+    reason,
+    ts,
+    createdAt: issue.created_at,
+    updatedAt: issue.updated_at,
+    queuedAtRunner,
+    cursor: maxRow.max_rid,
+  };
+}
+
+export interface ListWorkflowFeedOptions {
+  /** Exclusive rowid cursor from a previous page; 0 (default) replays all retained transitions. */
+  afterCursor?: number;
+  limit?: number;
+  /** Caller-proven authorization (NOT-1307). False fails closed before any read. */
+  authorized: boolean;
+  nowMs?: number;
+  stalledAfterMs?: number;
+}
+
+/**
+ * One replayable feed read for an issue. Throws
+ * `WorkflowFeedUnauthorizedError` when `authorized` is false (nothing is read
+ * or validated first) and `WorkflowFeedCursorError` for a malformed
+ * cursor/limit. When `afterCursor` has expired — retention pruned rows that
+ * followed it, detected as `afterCursor < earliest retained rowid - 1` —
+ * returns a `resync` page carrying a snapshot and `nextCursor` at that
+ * snapshot, so the following read yields only newer transitions.
+ */
+export function listWorkflowFeedForIssue(issueId: string, opts: ListWorkflowFeedOptions): WorkflowFeedPage {
+  if (!opts.authorized) throw new WorkflowFeedUnauthorizedError();
+  const afterCursor = opts.afterCursor ?? 0;
+  const limit = opts.limit ?? WORKFLOW_FEED_DEFAULT_LIMIT;
+  if (!Number.isInteger(afterCursor) || afterCursor < 0 || !Number.isInteger(limit) || limit < 1 || limit > WORKFLOW_FEED_MAX_LIMIT) {
+    throw new WorkflowFeedCursorError();
+  }
+  const db = getDb();
+  const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId) as { id: string } | undefined;
+  if (!issue) throw new Error("workflow feed issue not found");
+
+  if (afterCursor > 0) {
+    const minRow = db
+      .prepare("SELECT MIN(rowid) AS min_rid FROM workflow_events WHERE issue_id = ?")
+      .get(issueId) as { min_rid: number | null };
+    if (minRow.min_rid === null || afterCursor < minRow.min_rid - 1) {
+      const snapshot = getWorkflowFeedSnapshot(issueId, opts);
+      return {
+        kind: "resync",
+        issueId,
+        events: [],
+        snapshot,
+        nextCursor: snapshot?.cursor ?? afterCursor,
+      };
+    }
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT rowid AS rid, * FROM workflow_events
+       WHERE issue_id = ? AND rowid > ? AND (type IN (${FEED_EVENT_TYPES.map(() => "?").join(", ")}) OR stage = 'needs_human')
+       ORDER BY rowid ASC LIMIT ?`
+    )
+    .all(issueId, afterCursor, ...FEED_EVENT_TYPES, limit) as Array<WorkflowEventRow & { rid: number }>;
+  const events = rows
+    .map(rowToFeedEvent)
+    .filter((e): e is WorkflowFeedEvent => e !== null);
+  return {
+    kind: "events",
+    issueId,
+    events,
+    snapshot: null,
+    nextCursor: events.length ? events[events.length - 1].cursor : afterCursor,
+  };
+}
+
+/**
+ * Retention seam: delete this issue's feed rows up to and including
+ * `upToCursor`. The newest row for the issue is always retained, so rowid
+ * allocation stays monotonic and post-prune readers resync from a snapshot
+ * (see `listWorkflowFeedForIssue`) instead of observing reused cursors.
+ * Returns the number of rows pruned.
+ */
+export function pruneWorkflowEventsBefore(issueId: string, upToCursor: number): number {
+  if (!Number.isInteger(upToCursor) || upToCursor < 0) throw new WorkflowFeedCursorError();
+  const info = getDb()
+    .prepare(
+      `DELETE FROM workflow_events
+       WHERE issue_id = ? AND rowid <= ?
+         AND rowid < (SELECT COALESCE(MAX(rowid), 0) FROM workflow_events WHERE issue_id = ?)`
+    )
+    .run(issueId, upToCursor, issueId);
+  return info.changes;
 }

@@ -23,7 +23,11 @@ import {
   appendWorkflowEvent,
   listWorkflowInstancesForIssue,
   getActiveWorkflowInstance,
+  listWorkflowFeedForIssue,
+  WorkflowFeedCursorError,
+  WorkflowFeedUnauthorizedError,
 } from "../repository/workflow-events.js";
+import { isApiRequestAuthorized, resolveApiToken } from "../config/remote-auth.js";
 import { listHumanActionsForIssue, listOpenHumanActions } from "../repository/human-actions.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { abortIssueAsync, applyAutoMergePolicyUpdate, applyParkedEdit, autoMergePolicyEditability, canEditParkedIssue, capWaitForIssue, checkIssueReadiness, closeReadyIssue, diffTaskSnapshotFromLive, parkCapWait, parkedEditableFields, parkedEditableFieldsLabel } from "../coordinator/commands.js";
@@ -234,6 +238,41 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
     if (!analysis) return reply.status(404).send({ error: "Not found" });
     return analysis;
   });
+
+  /**
+   * NOT-1308: replayable workflow-event feed subscription. `?afterCursor=`
+   * is the monotonic rowid cursor from a previous page (omit/0 for a full
+   * replay of retained transitions); an expired cursor answers `resync`
+   * with a snapshot instead of a gap. The global NOT-1307 hook already
+   * gates remote `/api` callers — this handler re-checks with the same
+   * predicate so the subscription fails closed however it is mounted, and
+   * the feed itself carries sanitized reasons only (no payload/logs/secrets).
+   */
+  app.get<{ Params: { id: string }; Querystring: { afterCursor?: string; limit?: string } }>(
+    "/api/issues/:id/workflow-feed",
+    async (req, reply) => {
+      const { id } = req.params;
+      const issue = getIssue(id);
+      if (!issue) return reply.status(404).send({ error: "Not found" });
+      const peer = req.ip || req.socket?.remoteAddress || "";
+      const authorized = isApiRequestAuthorized(peer, req.headers.authorization, resolveApiToken());
+      if (!authorized) return reply.status(401).send({ error: "Unauthorized" });
+      const afterRaw = req.query.afterCursor;
+      const afterCursor = afterRaw === undefined ? 0 : Number(afterRaw);
+      const limitRaw = req.query.limit;
+      const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+      if (!Number.isInteger(afterCursor) || afterCursor < 0 || (limit !== undefined && (!Number.isInteger(limit) || limit < 1))) {
+        return reply.status(400).send({ error: "Invalid cursor" });
+      }
+      try {
+        return listWorkflowFeedForIssue(id, { afterCursor, limit, authorized: true });
+      } catch (err) {
+        if (err instanceof WorkflowFeedCursorError) return reply.status(400).send({ error: "Invalid cursor" });
+        if (err instanceof WorkflowFeedUnauthorizedError) return reply.status(401).send({ error: "Unauthorized" });
+        throw err;
+      }
+    }
+  );
 
   app.get("/api/issues/:id/evidence", async (req, reply) => {
     const { id } = req.params as { id: string };
