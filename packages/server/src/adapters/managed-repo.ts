@@ -18,6 +18,11 @@ import {
 } from "@agent-dealer/shared";
 import { getExecutionRoot } from "../paths.js";
 import { withRepoLock } from "../runners/process-registry.js";
+import {
+  cleanupRunnerAttemptRef,
+  importRunnerAttemptRef,
+  type RunnerAttemptImportResult,
+} from "./git-worktree.js";
 
 const run = promisify(execFile);
 
@@ -222,3 +227,58 @@ export function resolveCheckoutBaseBranch(
   }
   return issueBaseBranch;
 }
+
+/**
+ * NOT-1301: import a worker's fenced temporary attempt ref
+ * (`refs/heads/runner/<issue>/<attempt>`, exported worker-side per
+ * `runnerAttemptExportInstructions` in git-worktree.ts) into this resolved
+ * managed (or legacy local) checkout. All verification — fence, exact head,
+ * descendant-of-base — and the real-branch advance happen in
+ * `importRunnerAttemptRef`; this entry point only binds the checkout the
+ * coordinator already resolved for the issue, so no caller can import into
+ * an arbitrary path by accident. Real-branch/PR publication stays with the
+ * coordinator's existing push paths.
+ */
+export async function importRunnerAttemptForCheckout(opts: {
+  checkout: IssueRepoResolution;
+  remote?: string;
+  ref: string;
+  expectedIssueId: string;
+  expectedAttemptId: string;
+  expectedBaseSha: string;
+  /** The exact SHA the worker returned; required, never optional. */
+  expectedHeadSha: string;
+  realBranch: string;
+  timeoutMs?: number;
+}): Promise<RunnerAttemptImportResult> {
+  return importRunnerAttemptRef({
+    repo: opts.checkout.repoPath,
+    remote: opts.remote,
+    ref: opts.ref,
+    expectedIssueId: opts.expectedIssueId,
+    expectedAttemptId: opts.expectedAttemptId,
+    expectedBaseSha: opts.expectedBaseSha,
+    expectedHeadSha: opts.expectedHeadSha,
+    realBranch: opts.realBranch,
+    timeoutMs: opts.timeoutMs,
+  });
+}
+
+/** NOT-1301: idempotent temporary-ref cleanup for a resolved checkout — see
+ * `cleanupRunnerAttemptRef` in git-worktree.ts. Safe to call after every
+ * durable import and again on recovery; a missing ref is success. */
+export async function cleanupRunnerAttemptForCheckout(opts: {
+  checkout: IssueRepoResolution;
+  remote?: string;
+  ref: string;
+  timeoutMs?: number;
+}): Promise<{ ok: true; deleted: boolean } | { ok: false; reason: string }> {
+  return cleanupRunnerAttemptRef({
+    repo: opts.checkout.repoPath,
+    remote: opts.remote,
+    ref: opts.ref,
+    timeoutMs: opts.timeoutMs,
+  });
+}
+
+export type { RunnerAttemptImportResult };
