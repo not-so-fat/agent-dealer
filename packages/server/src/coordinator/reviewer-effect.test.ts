@@ -401,48 +401,6 @@ test("approved: the coordinator verifies the pinned SHA, publishes the review, a
   assert.equal(usage[0].workerSessionId, revSession.id);
 });
 
-test("NOT-1302: a recovered reviewer attempt adopts the succeeded Runner job instead of resubmitting", async () => {
-  const issueId = await makeIssue();
-  const github = fakeGithub();
-  await advanceToReviewing(issueId, github);
-  const priorLogPath = path.join(
-    fs.mkdtempSync(path.join(os.tmpdir(), "dealer-reveff-prior-")),
-    "pred.ndjson"
-  );
-  fs.writeFileSync(priorLogPath, "prior chunk\n");
-  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
-  const payload = JSON.parse(item.payloadJson ?? "{}") as Record<string, unknown>;
-  getDb()
-    .prepare("UPDATE work_items SET payload_json = ? WHERE id = ?")
-    .run(
-      JSON.stringify({
-        ...payload,
-        runnerResume: { jobId: "dealer:rev-pred", cursor: 2, priorLogPath },
-      }),
-      item.id
-    );
-  const seen: Array<{ runnerJobId: string | null; runnerCursor: number | null; runnerPriorLogPath: string | null }> = [];
-  const spawn: ReviewerSpawnFn = async (input) => {
-    const resume = input as unknown as {
-      runnerJobId?: string | null;
-      runnerCursor?: number | null;
-      runnerPriorLogPath?: string | null;
-    };
-    seen.push({
-      runnerJobId: resume.runnerJobId ?? null,
-      runnerCursor: resume.runnerCursor ?? null,
-      runnerPriorLogPath: resume.runnerPriorLogPath ?? null,
-    });
-    return verdictSpawn({ verdict: "approved" })(input);
-  };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
-  await pump(1);
-  assert.equal(getIssue(issueId)!.status, "final_review", "adopted reviewer job still resolves the attempt once");
-  assert.deepEqual(seen, [
-    { runnerJobId: "dealer:rev-pred", runnerCursor: 2, runnerPriorLogPath: priorLogPath },
-  ]);
-});
-
 test("NOT-575: the reviewer prompt carries the PR's live body as evidence", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();

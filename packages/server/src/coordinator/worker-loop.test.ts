@@ -1678,6 +1678,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
     persistRunnerState?: (sessionId: string, patch: { jobId?: string; cursor?: number; state?: RunnerJobStatus }) => void;
     setRunnerJobClientForTests?: (client: RunnerJobClient | null) => void;
     resolveRunnerBaseSha?: (tipSha: string | null, fallbackSha: string | null) => string | null;
+    RunnerTransientError?: new (message: string) => Error;
   } | null;
   if (!runnerSpawnModule?.createRemoteSpawn) {
     // Pre-feature behavior probe (base APIs only): a leased attempt whose
@@ -1739,6 +1740,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
   const persistRunnerState = runnerSpawnModule!.persistRunnerState!;
   const setRunnerJobClientForTests = runnerSpawnModule!.setRunnerJobClientForTests!;
   const resolveRunnerBaseSha = runnerSpawnModule!.resolveRunnerBaseSha;
+  const RunnerTransientErrorCtor = runnerSpawnModule!.RunnerTransientError;
   // The `runner` outcome rides on the spawn result only for remote jobs;
   // read it through a cast so this fixture compiles against a spawn result
   // without the field (pre-feature base) and fails behaviorally instead.
@@ -1762,12 +1764,28 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
     cancels: string[] = [];
     gets: { jobId: string; cursor: number }[] = [];
     failNextGet = false;
+    /** Job ids whose first submit response is "lost" after acceptance. */
+    dropSubmitResponseFor = new Set<string>();
+    /** Whether the session row already carried the job id at dispatch time. */
+    jobIdPersistedAtSubmit = new Map<string, boolean>();
     async submit(job: RunnerJobV1): Promise<RunnerJobView> {
       this.submits.push(job);
+      try {
+        const meta = JSON.parse(getWorkerSession(job.attemptId)?.metadataJson ?? "{}") as { runnerJobId?: string };
+        this.jobIdPersistedAtSubmit.set(job.jobId, meta.runnerJobId === job.jobId);
+      } catch {
+        this.jobIdPersistedAtSubmit.set(job.jobId, false);
+      }
       const existing = this.jobs.get(job.jobId);
       if (existing) return this.view(existing, 0);
       const created: FakeJob = { job, status: "queued", events: [], result: null };
       this.jobs.set(job.jobId, created);
+      if (this.dropSubmitResponseFor.has(job.jobId)) {
+        this.dropSubmitResponseFor.delete(job.jobId);
+        throw new (RunnerTransientErrorCtor ?? Error)(
+          "runner accepted the job but the submit response was lost (simulated crash)"
+        );
+      }
       return this.view(created, 0);
     }
     async get(jobId: string, cursor: number): Promise<RunnerJobView> {
@@ -1888,6 +1906,16 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       const imported = await importSpawnedRunnerRef({ checkout, spawned, issueId, sessionId, realBranch });
       assert.equal(imported.ok, true, imported.ok ? "" : imported.reason);
       importedSha = imported.ok ? imported.sha : headSha;
+      // Crash-after-cleanup restart: the temp ref is already deleted and the
+      // real branch already sits at the verified head — a successor's
+      // re-import must recognize the durable advance and succeed
+      // idempotently, never reject the now-absent ref.
+      const reimported = await importSpawnedRunnerRef({ checkout, spawned, issueId, sessionId, realBranch });
+      assert.equal(
+        reimported.ok,
+        true,
+        reimported.ok ? "" : `re-import after cleanup rejected: ${reimported.reason}`
+      );
       return cleanHandoff(importedSha);
     });
     registerEffectHandler("reviewer", async () => ({
@@ -2256,6 +2284,184 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
     reviewerJob.result = { ref: reviewerJob.job.ref, headSha, baseSha, exitCode: 0 };
     const reviewerDone = await reviewerPromise;
     assert.equal(reviewerDone.exitCode, 0);
+
+    // Ambiguous submit outcome: the Runner accepted the job but the response
+    // was lost (crash/timeout between dispatch and any later persist). The job
+    // id must already be durable at dispatch time, and the spawn must adopt
+    // that same job — never resubmit under a fresh identity.
+    {
+      const dropSession = createWorkerSession({
+        issueId,
+        role: "developer",
+        round: 1,
+        agentId: BUILTIN_AGENT_CLAUDE_ID,
+        runtime: null,
+      });
+      startSession(dropSession.id);
+      const dropJobId = `dealer:${dropSession.id}`;
+      fake.dropSubmitResponseFor.add(dropJobId);
+      const dropPromise = remoteSpawn({
+        sessionId: dropSession.id,
+        runtime: "claude_code" as const,
+        policy: roleCeiling("developer"),
+        model: "m-test",
+        role: "developer" as const,
+        issueId,
+        repo: "acme/app",
+        baseSha,
+        realBranch,
+        prompt: "dropped response work",
+        cwd: worker,
+        timeoutMs: 60_000,
+        logPath: path.join(root, "drop.ndjson"),
+        deckGrantProfile: "edit" as const,
+      });
+      void dropPromise.catch(() => undefined);
+      await waitFor(() => fake.jobs.has(dropJobId), "dropped-response job accepted at runner", 5000);
+      assert.equal(
+        fake.jobIdPersistedAtSubmit.get(dropJobId),
+        true,
+        "runner job id must be persisted before dispatch so a crash after acceptance can adopt the job"
+      );
+      const dropFake = fake.jobs.get(dropJobId)!;
+      dropFake.status = "succeeded";
+      dropFake.result = { ref: dropFake.job.ref, headSha, baseSha, exitCode: 0 };
+      const dropDone = await dropPromise;
+      assert.equal(dropDone.exitCode, 0, "adopted job resolves after ambiguous submit");
+      assert.equal(
+        fake.submits.filter((j) => j.jobId === dropJobId).length,
+        1,
+        "ambiguous submit adopts the same idempotent job instead of resubmitting"
+      );
+    }
+
+    // Reviewer adoption boundary (folded into this golden per the NOT-1302
+    // one-scenario budget): a recovered reviewer attempt whose predecessor
+    // Runner job already succeeded adopts that job from its durable cursor —
+    // the real reviewer effect forwards payload.runnerResume into the spawn
+    // input — instead of resubmitting, and still resolves/publishes once.
+    {
+      const { createAgent } = await import("../repository/agents.js");
+      const { queuedProfileSnapshot } = (await import("./commands.js")) as unknown as {
+        queuedProfileSnapshot: (issue: unknown, kind: string) => string | null;
+      };
+      const { runReviewerEffect } = await import("./reviewer-effect.js");
+      const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
+      const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
+      const okDeckCallTool = withDeckGrantChannel(async () => ({
+        content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
+      }));
+      const revAgent = createAgent({ name: `rev-not1302-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+      const devAgent = createAgent({ name: `dev-not1302-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+      const revIssueId = createIssue({
+        title: "Review via adopted runner job",
+        description: "Build the widget.",
+        acceptanceCriteria: "Widget renders.",
+        repo: managed,
+        baseBranch: "main",
+        developerAgentId: devAgent.id,
+        reviewerAgentId: revAgent.id,
+        maxReviewRounds: 3,
+        maxInfraAttempts: 3,
+        autoMerge: false,
+        source: "manual",
+      }).id;
+      startWorkflow(revIssueId);
+      const revItem = listWorkItemsForIssue(revIssueId)[0]!;
+      const revSession = createWorkerSession({
+        issueId: revIssueId,
+        role: "reviewer",
+        round: revItem.round,
+        agentId: revAgent.id,
+        runtime: "claude_code",
+        profileSnapshotJson: queuedProfileSnapshot(getIssue(revIssueId), "reviewer"),
+      });
+      startSession(revSession.id);
+      const revPriorLogPath = path.join(root, "rev-prior.ndjson");
+      fs.writeFileSync(revPriorLogPath, "prior chunk\n");
+      const revPayload = JSON.parse(revItem.payloadJson ?? "{}") as Record<string, unknown>;
+      const revLeaseToken = "not1302-rev-adopt-token";
+      getDb()
+        .prepare(
+          "UPDATE work_items SET status = 'leased', lease_token = ?, lease_expires_at = ?, worker_session_id = ?, payload_json = ? WHERE id = ?"
+        )
+        .run(
+          revLeaseToken,
+          new Date(Date.now() + 60_000).toISOString(),
+          revSession.id,
+          JSON.stringify({
+            ...revPayload,
+            inputSha: baseSha,
+            runnerResume: { jobId: "dealer:rev-pred", cursor: 2, priorLogPath: revPriorLogPath },
+          }),
+          revItem.id
+        );
+      getDb().prepare("UPDATE issues SET pr_number = 7 WHERE id = ?").run(revIssueId);
+      const seenResume: Array<{ runnerJobId: string | null; runnerCursor: number | null; runnerPriorLogPath: string | null }> = [];
+      let publishCalls = 0;
+      const outcome = await runReviewerEffect(
+        {
+          workItem: getWorkItem(revItem.id)!,
+          issue: getIssue(revIssueId)!,
+          instance: getActiveWorkflowInstance(revIssueId)!,
+          signal: new AbortController().signal,
+        },
+        {
+          spawn: (async (input: unknown) => {
+            const resume = input as {
+              runnerJobId?: string | null;
+              runnerCursor?: number | null;
+              runnerPriorLogPath?: string | null;
+              prompt: string;
+            };
+            seenResume.push({
+              runnerJobId: resume.runnerJobId ?? null,
+              runnerCursor: resume.runnerCursor ?? null,
+              runnerPriorLogPath: resume.runnerPriorLogPath ?? null,
+            });
+            const body = {
+              verdict: "approved",
+              baseSha: resume.prompt.match(/"baseSha" to exactly "([0-9a-f]+)"/)?.[1],
+              headSha: resume.prompt.match(/"headSha" to exactly "([0-9a-f]+)"/)?.[1],
+              acceptanceCriteriaAssessment: "Assessed.",
+              evidenceAssessment: "Evidence checked.",
+              findings: [],
+              risks: [],
+            };
+            return {
+              exitCode: 0,
+              transcript: `preamble\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`,
+              logPath: "/dev/null",
+              timedOut: false,
+            };
+          }) as never,
+          github: {
+            viewPr: async () => ({
+              number: 7,
+              url: "https://gh/pr/7",
+              baseRefName: "main",
+              headRefName: "issue-rev",
+              headRefOid: baseSha,
+              isDraft: true,
+            }),
+            createDraftPr: async () => ({ ok: true, number: 7, url: "https://gh/pr/7" }),
+            checksSnapshot: async () => "success",
+            publishReview: async ({ event }: { event: string }) => {
+              publishCalls++;
+              return { ok: true, event, usedCommentFallback: false };
+            },
+          } as never,
+          deckCallTool: okDeckCallTool,
+        }
+      );
+      assert.deepEqual(
+        seenResume,
+        [{ runnerJobId: "dealer:rev-pred", runnerCursor: 2, runnerPriorLogPath: revPriorLogPath }],
+        "reviewer effect forwards runnerResume into the spawn input (adopt, never resubmit)"
+      );
+      assert.equal(outcome.kind, "verdict", "adopted reviewer job still resolves the attempt once");
+      assert.equal(publishCalls, 1, "adopted reviewer verdict publishes exactly once");
+    }
 
     // Flag off: the dispatcher stays on the local spawn (worktree guard fires,
     // nothing is submitted to the Runner).
