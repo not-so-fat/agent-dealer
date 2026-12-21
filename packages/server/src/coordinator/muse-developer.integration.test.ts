@@ -74,9 +74,18 @@ function stubUnknownLiveProbe(): void {
   }));
 }
 const { runDeveloperEffect } = await import("./developer-effect.js");
-const { realDeveloperSpawn } = await import("./spawn.js");
+const { realDeveloperSpawn, developerSessionLogPath } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
 const { runMuseDeveloperSession } = await import("./muse-spawn.js");
+// NOT-1315: muse attempts are Runner jobs in production; this integration
+// suite exercises the retained muse exec lane (capability-probe lane in
+// muse-spawn.ts) through the effect seam, so it injects the lane directly.
+const museLaneSpawn: typeof realDeveloperSpawn = (input) =>
+  runMuseDeveloperSession({
+    ...input,
+    maxModelSteps: input.maxModelSteps ?? undefined,
+    logPath: input.logPath ?? developerSessionLogPath(input.sessionId),
+  });
 const { getAgentDeckMcpUrl } = await import("../adapters/agent-deck.js");
 const { getWorkerMcpConfigDir } = await import("../paths.js");
 const { assertMuseSettings } = await import("../runners/muse-config.js");
@@ -227,7 +236,7 @@ function museDeckCallTool(deckId: string = TEST_DECK_ID) {
 
 function registerMuseDeveloper(deckCallTool: (name: string, args: Record<string, unknown>) => Promise<unknown> = museDeckCallTool()): void {
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool, spawn: realDeveloperSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { deckCallTool, spawn: museLaneSpawn, github: fakeGithub() })
   );
 }
 
@@ -235,7 +244,7 @@ function registerMuseDeveloper(deckCallTool: (name: string, args: Record<string,
 function countingSpawn(counter: { count: number }): typeof realDeveloperSpawn {
   return async (input) => {
     counter.count += 1;
-    return realDeveloperSpawn(input);
+    return museLaneSpawn(input);
   };
 }
 
