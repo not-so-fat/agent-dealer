@@ -291,24 +291,37 @@ export function evaluateVerificationReceipt(
       };
     }
   }
-  if (receipt.commands.some((c) => c.outcome === "failed")) {
-    const failed = receipt.commands.filter((c) => c.outcome === "failed").map((c) => c.command);
+  // Strict gate: only an explicit "passed" outcome proves a command ran
+  // green. "failed" is named as such; every other non-passed outcome —
+  // "unknown" from a mined receipt, or an unrecognized wire value such as
+  // "skipped"/"cancelled" (receipts are plain JSON, outcomes are not
+  // trusted to the declared union) — has not proven anything.
+  const failedCommands = receipt.commands.filter((c) => c.outcome === "failed");
+  if (failedCommands.length > 0) {
     return {
       ok: false,
       code: "failed_command",
-      reason: `verification command(s) failed at the expected SHA: ${failed.join("; ")}`,
+      reason: `verification command(s) failed at the expected SHA: ${failedCommands.map((c) => c.command).join("; ")}`,
       diagnostics,
     };
   }
-  if (receipt.runner?.exitCode !== undefined && receipt.runner.exitCode !== 0) {
+  // An offloaded receipt must carry the job's finite zero exit code — a
+  // missing/non-finite exit code proves nothing about the run, however
+  // green the per-command outcomes claim to be.
+  if (
+    receipt.runner &&
+    !(typeof receipt.runner.exitCode === "number" &&
+      Number.isFinite(receipt.runner.exitCode) &&
+      receipt.runner.exitCode === 0)
+  ) {
     return {
       ok: false,
       code: "failed_command",
-      reason: `verification runner job reported exit code ${receipt.runner.exitCode} at the expected SHA`,
+      reason: `verification runner job reported exit code ${String(receipt.runner.exitCode)} at the expected SHA`,
       diagnostics,
     };
   }
-  if (!receipt.commands.length || receipt.commands.some((c) => c.outcome === "unknown")) {
+  if (!receipt.commands.length || receipt.commands.some((c) => c.outcome !== "passed")) {
     return {
       ok: false,
       code: "unknown_outcome",
@@ -419,6 +432,16 @@ export interface RunVerificationCommandsOpts {
    */
   pollSleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
+  /**
+   * Export the pinned SHA to the job's temporary ref before submission.
+   * Verification runs before the coordinator pushes the real branch, so a
+   * freshly committed/salvaged local tip — or a cleaned-up attempt ref —
+   * would otherwise be unfetchable from a disposable checkout of the
+   * repository. Production pushes `expectedSha:<job ref>` to origin; a
+   * failure blocks submission with diagnostics instead of handing the
+   * Runner a SHA it cannot fetch.
+   */
+  publishPin?: (job: VerificationJobV1) => Promise<void>;
   /** Resume an already-submitted job from its cursor instead of resubmitting. */
   resume?: { jobId: string; cursor?: number } | null;
   /** Freshness bound applied when evaluating the produced receipt. */
@@ -447,6 +470,118 @@ function correspondenceError(
     }
   }
   return null;
+}
+
+const RUNNER_JOB_STATUSES = new Set(["queued", "running", "succeeded", "failed", "timed_out", "lost", "cancelled"]);
+const FULL_SHA_WIRE_RE = /^[0-9a-f]{40}$/i;
+
+/**
+ * Runtime validation of a Runner job view arriving over HTTP. Responses
+ * are untrusted JSON: a value cast to `RunnerJobView` without checking
+ * would let an unrecognized status, a missing/non-finite exit code, or a
+ * missing/garbled per-command outcome sail through the receipt gate
+ * below. Anything malformed is rejected here, before any receipt is
+ * constructed from it.
+ */
+function validateVerificationView(
+  raw: unknown,
+  expectedJobId: string
+): { view: VerificationJobView } | { error: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "job view is not an object" };
+  const v = raw as Record<string, unknown>;
+  if (typeof v.jobId !== "string" || !v.jobId) return { error: "job view jobId is missing" };
+  if (v.jobId !== expectedJobId) return { error: `job view is for job ${v.jobId}, not ${expectedJobId}` };
+  if (typeof v.status !== "string" || !RUNNER_JOB_STATUSES.has(v.status)) {
+    return { error: `job view status is unrecognized: ${String(v.status)}` };
+  }
+  if (typeof v.cursor !== "number" || !Number.isFinite(v.cursor) || v.cursor < 0) {
+    return { error: "job view cursor is not a finite non-negative number" };
+  }
+  if (v.events !== undefined && !Array.isArray(v.events)) return { error: "job view events is not an array" };
+  for (const e of (v.events as unknown[] | undefined) ?? []) {
+    if (!e || typeof e !== "object") return { error: "job view event is not an object" };
+    const ev = e as Record<string, unknown>;
+    if (typeof ev.seq !== "number" || !Number.isFinite(ev.seq) || typeof ev.chunk !== "string") {
+      return { error: "job view event lacks a finite seq or string chunk" };
+    }
+  }
+  if (v.error !== undefined && v.error !== null && typeof v.error !== "string") {
+    return { error: "job view error is not a string" };
+  }
+  if (v.queuedAtRunner !== undefined && v.queuedAtRunner !== null && typeof v.queuedAtRunner !== "string") {
+    return { error: "job view queuedAtRunner is not a string" };
+  }
+  let result: RunnerJobResult | null = null;
+  if (v.result !== undefined && v.result !== null) {
+    if (typeof v.result !== "object" || Array.isArray(v.result)) return { error: "job result is not an object" };
+    const r = v.result as Record<string, unknown>;
+    if (r.ref !== undefined && typeof r.ref !== "string") return { error: "job result ref is not a string" };
+    if (typeof r.headSha !== "string" || !FULL_SHA_WIRE_RE.test(r.headSha)) {
+      return { error: "job result headSha is not a full SHA" };
+    }
+    if (r.baseSha !== undefined && r.baseSha !== null && typeof r.baseSha !== "string") {
+      return { error: "job result baseSha is not a string" };
+    }
+    if (typeof r.exitCode !== "number" || !Number.isFinite(r.exitCode)) {
+      return { error: "job result exitCode is not a finite number" };
+    }
+    if (r.commands !== undefined && !Array.isArray(r.commands)) return { error: "job result commands is not an array" };
+    const commands: NonNullable<RunnerJobResult["commands"]> = [];
+    for (const c of (r.commands as unknown[] | undefined) ?? []) {
+      if (!c || typeof c !== "object") return { error: "job result command entry is not an object" };
+      const row = c as Record<string, unknown>;
+      if (typeof row.command !== "string" || !row.command.trim()) return { error: "job result command lacks its command string" };
+      if (typeof row.outcome !== "string" || !row.outcome) return { error: "job result command lacks its outcome string" };
+      if (row.detail !== undefined && typeof row.detail !== "string") return { error: "job result command detail is not a string" };
+      if (row.artifacts !== undefined && (!Array.isArray(row.artifacts) || row.artifacts.some((a) => typeof a !== "string"))) {
+        return { error: "job result command artifacts is not a string array" };
+      }
+      commands.push({
+        command: row.command,
+        outcome: row.outcome as NonNullable<RunnerJobResult["commands"]>[number]["outcome"],
+        ...(typeof row.detail === "string" ? { detail: row.detail } : {}),
+        ...(Array.isArray(row.artifacts) ? { artifacts: row.artifacts as string[] } : {}),
+      });
+    }
+    if (r.artifacts !== undefined && (!Array.isArray(r.artifacts) || r.artifacts.some((a) => typeof a !== "string"))) {
+      return { error: "job result artifacts is not a string array" };
+    }
+    result = {
+      ref: typeof r.ref === "string" ? r.ref : "",
+      headSha: r.headSha,
+      baseSha: typeof r.baseSha === "string" ? r.baseSha : null,
+      exitCode: r.exitCode,
+      commands,
+      artifacts: Array.isArray(r.artifacts) ? (r.artifacts as string[]) : [],
+    };
+  }
+  return {
+    view: {
+      jobId: v.jobId,
+      status: v.status as RunnerJobView["status"],
+      cursor: v.cursor,
+      events: (v.events as VerificationJobView["events"] | undefined) ?? [],
+      queuedAtRunner: typeof v.queuedAtRunner === "string" ? v.queuedAtRunner : null,
+      result,
+      error: typeof v.error === "string" ? v.error : null,
+    },
+  };
+}
+
+/** Best-effort evidence from a malformed view, for preserved diagnostics. */
+function looseViewDiagnostics(raw: unknown): Partial<VerificationDiagnostics> {
+  if (!raw || typeof raw !== "object") return {};
+  const v = raw as Record<string, unknown>;
+  const result = v.result && typeof v.result === "object" ? (v.result as Record<string, unknown>) : null;
+  return {
+    ...(typeof v.cursor === "number" && Number.isFinite(v.cursor) ? { cursor: v.cursor } : {}),
+    ...(typeof v.status === "string" ? { status: v.status } : {}),
+    ...(typeof v.error === "string" ? { error: v.error } : {}),
+    ...(typeof result?.headSha === "string" ? { resultHeadSha: result.headSha.trim().toLowerCase() } : {}),
+    ...(Array.isArray(result?.artifacts)
+      ? { artifacts: result.artifacts.filter((a): a is string => typeof a === "string") }
+      : {}),
+  };
 }
 
 function receiptFromResult(
@@ -620,10 +755,27 @@ export async function runVerificationCommands(
           jobId
         );
       }
+      // Export the pinned SHA to the job's temp ref first: without it a
+      // disposable checkout cannot fetch a not-yet-pushed local tip.
+      if (opts.publishPin) {
+        try {
+          await opts.publishPin(job);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return blockedOutcome(
+            "job_failed",
+            `verification SHA ${expectedSha} could not be published to ${job.ref} before submit: ${message}`,
+            diagnosticsFor(null, { error: message }),
+            null,
+            jobId
+          );
+        }
+      }
       let submitted: VerificationJobView | null = null;
       while (submitted === null) {
+        let rawSubmitted: unknown;
         try {
-          submitted = await client.submit(job);
+          rawSubmitted = await client.submit(job);
         } catch (err) {
           if (err instanceof RunnerTransientError) {
             // Brief Runner unreachability retries; a Runner that never
@@ -634,6 +786,17 @@ export async function runVerificationCommands(
           }
           throw err;
         }
+        const checked = validateVerificationView(rawSubmitted, jobId);
+        if ("error" in checked) {
+          return blockedOutcome(
+            "incomplete_result",
+            `verification runner returned a malformed job view on submit: ${checked.error}`,
+            { jobId, cursor: 0, status: null, error: checked.error, resultHeadSha: null, expectedSha, artifacts: [], ...looseViewDiagnostics(rawSubmitted) },
+            null,
+            jobId
+          );
+        }
+        submitted = checked.view;
       }
       cursor = submitted.cursor;
       if (submitted.status === "succeeded" || submitted.status === "failed" || submitted.status === "timed_out" || submitted.status === "lost" || submitted.status === "cancelled") {
@@ -653,7 +816,18 @@ export async function runVerificationCommands(
       }
       let view: VerificationJobView;
       try {
-        view = await client.get(jobId, cursor);
+        const rawView: unknown = await client.get(jobId, cursor);
+        const checked = validateVerificationView(rawView, jobId);
+        if ("error" in checked) {
+          return blockedOutcome(
+            "incomplete_result",
+            `verification runner returned a malformed job view: ${checked.error}`,
+            { jobId, cursor, status: null, error: checked.error, resultHeadSha: null, expectedSha, artifacts: [], ...looseViewDiagnostics(rawView) },
+            null,
+            jobId
+          );
+        }
+        view = checked.view;
         consecutiveTransients = 0;
       } catch (err) {
         if (err instanceof RunnerTransientError) {

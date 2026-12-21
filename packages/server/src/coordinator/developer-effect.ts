@@ -67,6 +67,7 @@ import {
   mergeBase,
   branchExists,
   pushBranchRef,
+  pushCommitToRef,
   revParseHead,
   revParseRef,
   fetchRef,
@@ -287,6 +288,9 @@ export interface DeveloperEffectDeps {
     pollIntervalMs?: number;
     pollSleep?: (ms: number) => Promise<void>;
     maxAgeMs?: number;
+    /** Test seam for the pre-submit pin export; production pushes the pinned
+     * SHA to the job's temp ref (see `persistVerificationReceiptIfAny`). */
+    publishPin?: (job: { expectedSha?: string; ref: string }) => Promise<void>;
   };
 }
 
@@ -376,6 +380,9 @@ async function persistVerificationReceiptIfAny(opts: {
   worktreePath: string;
   repo: string;
   verification?: DeveloperEffectDeps["verificationRunner"];
+  /** Attempt abort signal: forwarded so a cancelled attempt cancels its
+   * queued/running verification job instead of polling it forever. */
+  signal?: AbortSignal;
 }): Promise<{
   receipt: VerificationReceipt | null;
   blocked: { code: VerificationBlockCode; reason: string } | null;
@@ -418,6 +425,21 @@ async function persistVerificationReceiptIfAny(opts: {
     pollIntervalMs: verification?.pollIntervalMs,
     pollSleep: verification?.pollSleep,
     maxAgeMs,
+    signal: opts.signal,
+    // Verification runs before the real branch is pushed, so the pinned
+    // local tip is not fetchable yet — export it to the job's temp ref
+    // first (a salvaged/new commit, or a cleaned-up attempt ref, would
+    // otherwise leave the disposable checkout with nothing to fetch).
+    publishPin:
+      verification?.publishPin ??
+      (async (job) => {
+        const pushed = await pushCommitToRef({
+          cwd: opts.worktreePath,
+          sha: job.expectedSha ?? headShaHint,
+          ref: job.ref,
+        });
+        if (!pushed.ok) throw new Error(pushed.reason);
+      }),
   });
   if (!outcome.ok) {
     createIssueArtifact({
@@ -2194,6 +2216,7 @@ export async function runDeveloperEffect(
         worktreePath,
         repo: issue.repo,
         verification: deps.verificationRunner,
+        signal: ctx.signal,
       });
 
     // NOT-172: durable checkpoints at the existing post-session success points.
@@ -2576,6 +2599,7 @@ export async function runDeveloperEffect(
         worktreePath,
         repo: issue.repo,
         verification: deps.verificationRunner,
+        signal: ctx.signal,
       });
       verificationReceipt = rerun.receipt;
       verificationBlocked = rerun.blocked;
