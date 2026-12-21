@@ -819,6 +819,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
     workspace: string,
     runtime: string
   ) => {
+    assert.ok(grant?.token, `${runtime}: preflight returns an authority-issued grant`);
     assert.equal(headers["x-agent-deck-grant"], grant.token, `${runtime}: materialized profile carries the authority-issued grant`);
     assert.equal(headers["x-agent-deck-deck-id"], "deck-1300", `${runtime}: deck scope`);
     assert.equal(headers["x-agent-deck-workspace"], workspace, `${runtime}: workspace scope`);
