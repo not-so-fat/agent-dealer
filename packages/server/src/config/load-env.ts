@@ -13,6 +13,7 @@ const DEFAULTS: Record<
   AgentDealerEnv,
   {
     home: string;
+    host: string;
     port: string;
     webPort: string;
     webUrl: string;
@@ -21,6 +22,9 @@ const DEFAULTS: Record<
 > = {
   development: {
     home: path.join(os.homedir(), ".agent-dealer-dev"),
+    // NOT-1307: loopback-only by default; a non-loopback bind requires
+    // AGENT_DEALER_API_TOKEN (see config/remote-auth.ts).
+    host: "127.0.0.1",
     port: "3221",
     webPort: "3222",
     webUrl: "http://localhost:3222",
@@ -28,6 +32,7 @@ const DEFAULTS: Record<
   },
   production: {
     home: path.join(os.homedir(), ".agent-dealer"),
+    host: "127.0.0.1",
     port: "2221",
     webPort: "2222",
     webUrl: "http://localhost:2222",
@@ -65,6 +70,7 @@ function setDefault(key: string, value: string): void {
 function applyDefaults(mode: AgentDealerEnv): void {
   const d = DEFAULTS[mode];
   setDefault("AGENT_DEALER_HOME", d.home);
+  setDefault("AGENT_DEALER_HOST", d.host);
   setDefault("PORT", d.port);
   setDefault("WEB_PORT", d.webPort);
   setDefault("AGENT_DEALER_WEB_URL", d.webUrl);
