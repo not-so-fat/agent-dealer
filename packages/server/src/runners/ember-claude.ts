@@ -82,8 +82,8 @@ const EMBER_UNSET_ENV = [
 ] as const;
 
 /**
- * The child-process env overlay for an Ember Dev session (merged over `process.env` by spawnCli;
- * `undefined` deletes). Pure — exported for tests.
+ * The child-process env overlay for an Ember Dev session (merged over the allowlisted
+ * ambient env by spawnCli, NOT-1335; `undefined` deletes). Pure — exported for tests.
  */
 export function buildEmberClaudeEnv(opts: {
   apiKey: string;
