@@ -1563,3 +1563,47 @@ test("NOT-1008: a corrected report on a changed head holds — the first handoff
   assert.equal(round.outcome, "needs_human");
   assert.equal(operatorItemsOf(issueId).length, 2);
 });
+
+test("Linear follow-up retries title assignment before storing the Dealer draft", async (t) => {
+  const { realOperatorIntake } = await import("./operator-intake.js");
+  const parent = getIssue(newOperatorIssue())!;
+  const req = {
+    parent: { ...parent, source: "linear" as const, externalId: "parent", externalLabel: "NOT-1245" },
+    kind: "follow_up" as const,
+    findingKey: "polish",
+    idempotencyKey: crypto.randomUUID(),
+    evidence: "Review",
+    proposal: { title: "NOT-1245: Rename helper (follow-up of NOT-1245)", description: "", acceptanceCriteria: "" },
+  };
+  const expected = "NOT-1246: Rename helper (follow-up of NOT-1245)";
+  const oldKey = process.env.LINEAR_API_KEY;
+  process.env.LINEAR_API_KEY = "test";
+  t.after(() => {
+    if (oldKey === undefined) delete process.env.LINEAR_API_KEY;
+    else process.env.LINEAR_API_KEY = oldKey;
+  });
+  let creates = 0;
+  let updates = 0;
+  const child = { id: req.idempotencyKey, identifier: "NOT-1246", url: "https://linear.app/test", parent: { identifier: "NOT-1245" } };
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    const reply = (data: unknown) => Response.json({ data });
+    if (query.includes("query Existing")) return reply({ issue: creates ? child : null });
+    if (query.includes("query Parent")) return reply({ issue: { id: "parent", identifier: "NOT-1245", team: { id: "team" } } });
+    if (query.includes("issueCreate")) {
+      creates++;
+      assert.equal(variables.input.title, "Rename helper");
+      return reply({ issueCreate: { success: true, issue: child } });
+    }
+    assert.match(query, /issueUpdate/);
+    assert.equal(variables.id, child.id);
+    assert.equal(variables.title, expected);
+    return reply({ issueUpdate: { success: ++updates > 1 } });
+  });
+  await assert.rejects(realOperatorIntake.file(req), /issueUpdate/);
+  assert.ok(!getIssue(child.id));
+  await realOperatorIntake.file(req);
+  assert.equal(getIssue(child.id)!.title, expected);
+  assert.equal(creates, 1);
+  assert.equal(updates, 2);
+});
