@@ -157,6 +157,15 @@ export interface DeveloperSpawnInput {
    * durably appended chunks instead of refetching the stream from seq 0.
    */
   runnerPriorLogPath?: string | null;
+  /**
+   * NOT-1308 repair: recovery-carried evidence that the resumed job was
+   * observed queued under its predecessor session (`runner.queued` /
+   * `queued_at_runner`). A successor whose first poll is already terminal
+   * needs it to emit the replayable `runner.started` transition; absent
+   * the carried flag the spawn falls back to the predecessor's durable
+   * rows keyed by the job id's attempt segment.
+   */
+  runnerSawQueued?: boolean | null;
 }
 
 export function developerSessionLogPath(sessionId: string): string {

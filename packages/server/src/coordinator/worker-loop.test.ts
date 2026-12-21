@@ -2090,10 +2090,17 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         problems.push("recovery did not reclaim the crashed predecessor item");
       }
       const payload2 = JSON.parse(getWorkItem(item2.id)?.payloadJson ?? "{}") as {
-        runnerResume?: { jobId?: string; cursor?: number; priorLogPath?: string | null };
+        runnerResume?: { jobId?: string; cursor?: number; priorLogPath?: string | null; sawQueued?: boolean };
       };
       if (payload2.runnerResume?.jobId !== predJobId) {
         problems.push(`recovery payload runnerResume.jobId=${payload2.runnerResume?.jobId}, want ${predJobId}`);
+      }
+      // NOT-1308 repair: the predecessor queued at the Runner (FakeRunner
+      // submits queued), so recovery must carry that durable queue evidence
+      // to the successor — otherwise a successor whose first poll is already
+      // terminal never emits the replayable runner.started transition.
+      if (payload2.runnerResume?.sawQueued !== true) {
+        problems.push(`recovery payload runnerResume.sawQueued=${payload2.runnerResume?.sawQueued}, want true (predecessor queued at the Runner)`);
       }
       if (payload2.runnerResume?.cursor !== 2) {
         problems.push(`recovery payload runnerResume.cursor=${payload2.runnerResume?.cursor}, want durable cursor 2`);
@@ -2134,6 +2141,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         runnerJobId: payload2.runnerResume?.jobId ?? predJobId,
         runnerCursor: payload2.runnerResume?.cursor ?? 2,
         runnerPriorLogPath: payload2.runnerResume?.priorLogPath ?? predLog,
+        runnerSawQueued: payload2.runnerResume?.sawQueued ?? null,
       };
       const succSpawned = await remoteSpawn(succInput);
       const succGets = fake.gets.slice(getsBefore);

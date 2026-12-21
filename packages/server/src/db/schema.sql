@@ -204,6 +204,13 @@ CREATE TABLE IF NOT EXISTS workflow_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_workflow_events_issue ON workflow_events(issue_id, ts);
+-- NOT-1308: per-issue workflow feed retention watermark. Pruning keeps
+-- non-feed operational rows (e.g. guidance.added), so MIN(rowid) can no longer
+-- tell a reader its cursor expired; the highest pruned-through cursor can.
+CREATE TABLE IF NOT EXISTS workflow_feed_retention (
+  issue_id TEXT PRIMARY KEY REFERENCES issues(id),
+  pruned_through_cursor INTEGER NOT NULL
+);
 -- NOT-173: the execution-analysis read model loads one issue set's events with
 -- `WHERE issue_id IN (...) ORDER BY ts, rowid`, and the cohort listing filters
 -- sessions/instances per issue via EXISTS. EXPLAIN QUERY PLAN for those
