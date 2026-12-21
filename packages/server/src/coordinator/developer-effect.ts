@@ -1552,21 +1552,33 @@ export async function runDeveloperEffect(
   // NOT-1338: Muse-branch grant (Runner-issued when supplied to the preflight);
   // the materializing branch carries its grant on `workerAuthority` instead.
   let museDeckGrant: import("../runners/scoped-grant.js").ScopedDeckGrant | undefined;
-  const revokeMuseDeckGrant = async (): Promise<void> => {
+  // Returns the cleanup error instead of swallowing it: revoke() throws
+  // only on storage failure (no durable pending row), so the caller must
+  // surface it (success path throws into the outcome; the finally combines
+  // it with any primary failure) rather than completing normally over a
+  // live bearer nobody owns. Durable-pending resolves normally.
+  const revokeMuseDeckGrant = async (): Promise<Error | null> => {
+    if (!museDeckGrant) return null;
     try {
-      const result = await museDeckGrant?.revoke();
-      if (result?.status === "pending") {
+      const result = await museDeckGrant.revoke();
+      if (result.status === "pending") {
         console.error(
           `[coordinator] Muse grant authority revocation pending durable retry (grant ${result.grantId})`,
         );
       }
+      return null;
     } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
       // A storage failure persisted no pending row — never claim durable
       // pending for it; name the grant so the live bearer stays actionable.
       console.error(
         isDeckJobGrantStorageError(err)
-          ? `[coordinator] Muse grant revocation storage failure — no durable pending row persisted (grant ${museDeckGrant?.id}); remains live at Deck until expiry, revoke by id: ${(err as Error).message}`
-          : `[coordinator] Muse grant authority revocation failed (grant ${museDeckGrant?.id}): ${(err as Error).message}`,
+          ? `[coordinator] Muse grant revocation storage failure — no durable pending row persisted (grant ${museDeckGrant.id}); remains live at Deck until expiry, revoke by id: ${e.message}`
+          : `[coordinator] Muse grant authority revocation failed (grant ${museDeckGrant.id}): ${e.message}`,
+      );
+      return new Error(
+        `Muse grant ${museDeckGrant.id} revocation failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${e.message}`,
+        { cause: e },
       );
     }
   };
@@ -1575,6 +1587,9 @@ export async function runDeveloperEffect(
   // successful spawn (push, PR verify, checks poll) keeps the pre-existing
   // adapter_failure path, since the session did start, run, and possibly commit.
   let sessionStarted = false;
+  // Set in the catch below so the finally can surface a grant-cleanup
+  // storage failure alongside (not instead of only) the primary failure.
+  let primaryError: unknown;
   try {
     if (!snapshot?.deckId) {
       await bestEffortRemove(repoPath, worktreePath);
@@ -2084,7 +2099,11 @@ export async function runDeveloperEffect(
     }
     // NOT-1338: the Muse grant was consumed by the spawn; revoke terminally
     // so its token can never be re-presented (durable pending on outage).
-    await revokeMuseDeckGrant();
+    // A storage failure (no durable pending row) throws into the outcome
+    // instead of publishing over a still-live, unowned bearer.
+    const museRevokeError = await revokeMuseDeckGrant();
+    if (museRevokeError) throw museRevokeError;
+    museDeckGrant = undefined;
 
     // NOT-181: Muse cannot disable `cron_*`, so a session that touched any is failed and handed to
     // the operator before anything else is decided. Detection only — a scheduled job could already
@@ -2693,6 +2712,7 @@ export async function runDeveloperEffect(
       ...(operatorReport ? { operatorReport } : {}),
     };
   } catch (err) {
+    primaryError = err;
     // NOT-225: only a throw before the worker's process existed (worktree setup,
     // deck bind, prompt build, deps.spawn) surfaces as "could not start" — the
     // NUL-byte spawn throw used to be swallowed upstream as a generic failure with
@@ -2717,7 +2737,18 @@ export async function runDeveloperEffect(
     // try block — its per-attempt MCP config has no further legitimate use.
     if (workerAuthority) await releaseWorkerDeckConnection(workerAuthority);
     // NOT-1338: terminally revoke any Muse grant that never reached a spawn
-    // (idempotent after the release above). Never throws into the outcome.
-    await revokeMuseDeckGrant();
+    // (idempotent after the release above). A cleanup storage failure (no
+    // durable pending row) surfaces instead of being logged away: combined
+    // with the primary failure when there is one, thrown alone otherwise —
+    // same finally-throw contract as releaseWorkerDeckConnection above.
+    const museCleanupError = await revokeMuseDeckGrant();
+    if (museCleanupError) {
+      throw primaryError !== undefined
+        ? new AggregateError(
+            [primaryError, museCleanupError],
+            `developer session failed (${primaryError instanceof Error ? primaryError.message : String(primaryError)}) and Muse grant cleanup also failed: ${museCleanupError.message}`,
+          )
+        : museCleanupError;
+    }
   }
 }

@@ -413,8 +413,15 @@ export async function runMuseDeveloperSession(
   } catch (err) {
     // NOT-1338: a locally issued grant that never reached a spawn is revoked
     // here instead of leaking a live bearer; caller-supplied grants stay
-    // the caller's to release.
-    await revokeLocalGrant();
+    // the caller's to release. A cleanup storage failure (no durable
+    // pending row) must not hide behind the prepare error: surface both.
+    const cleanupError = await revokeLocalGrant();
+    if (cleanupError) {
+      throw new AggregateError(
+        [err, cleanupError],
+        `Muse attempt preparation failed (${err instanceof Error ? err.message : String(err)}) and locally issued grant ${deckGrant.id} revocation also failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${cleanupError.message}`,
+      );
+    }
     throw err;
   }
   const { logPath } = input;
@@ -481,8 +488,15 @@ export async function runMuseDeveloperSession(
     // failed spawn left it in — spawnCli may already have consumed it
     // terminally (in-memory only), so an active-only check would leak the
     // Deck-side bearer until expiry. Caller-supplied grants are untouched:
-    // they stay the caller's to release.
-    await revokeLocalGrant();
+    // they stay the caller's to release. A cleanup storage failure must
+    // surface alongside the spawn failure, not hide behind it.
+    const cleanupError = await revokeLocalGrant();
+    if (cleanupError) {
+      throw new AggregateError(
+        [err, cleanupError],
+        `Muse spawn failed (${err instanceof Error ? err.message : String(err)}) and locally issued grant ${deckGrant.id} revocation also failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${cleanupError.message}`,
+      );
+    }
     throw err;
   } finally {
     attempt.cleanup();

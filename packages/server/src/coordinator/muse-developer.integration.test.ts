@@ -715,6 +715,23 @@ test("per-attempt Muse config is removed when the process cannot be started", as
     // the consumed locally issued grant is still revoked, not leaked.
     assert.deepEqual(issuer.cleanupIds, issuer.issuedIds, "consumed grant revoked after spawn failure");
     assert.equal(fs.existsSync(RECORD), false, "no Muse process ever started");
+    // NOT-1338 repair r3: when that cleanup itself fails on storage (no
+    // durable pending row), the failure surfaces alongside the spawn
+    // failure instead of hiding behind it — naming the live grant.
+    const storageIssuer = createFakeWorkerDeckGrantIssuer({ failRevokeStorage: true });
+    await assert.rejects(
+      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000003", { grantIssuer: storageIssuer })),
+      (err: unknown) => {
+        assert.ok(err instanceof AggregateError, "spawn and cleanup failures both surface");
+        assert.match((err as AggregateError).message, /also failed/, "cleanup failure is not hidden behind the spawn failure");
+        assert.ok(
+          (err as AggregateError).message.includes(storageIssuer.issuedIds[0] ?? ""),
+          "combined error names the still-live grant for by-id revocation",
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(storageIssuer.cleanupIds, [], "storage failure persisted no cleanup record");
   } finally {
     process.env.MUSE_CLI = prev;
     fs.rmSync(wt, { recursive: true, force: true });

@@ -1224,6 +1224,29 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     assert.deepEqual(probeGrants.issuedIds.length, 1, "probe issued exactly one local grant");
     assert.deepEqual(probeGrants.cleanupIds, probeGrants.issuedIds, "successful probe revokes its locally issued grant");
     assert.deepEqual(probeGrants.pendingIds, [], "successful probe leaves no pending cleanup");
+    // NOT-1338 repair r3: a revocation storage failure (no durable pending
+    // row) must override the capable verdict — never report capable over a
+    // still-live grant whose ownership was just discarded.
+    const storageGrants = createFakeWorkerDeckGrantIssuer({ failRevokeStorage: true });
+    const storageResult = await probeWith("capability-shell", {}, {
+      grantIssuer: storageGrants,
+      verifyDeck: (async (args: { deckId: string; worktreePath: string; sessionId: string }) => ({
+        ok: true as const,
+        deckGrant: await storageGrants.issueLocal({
+          deckId: args.deckId,
+          workspaceRoot: args.worktreePath,
+          runtime: "muse_code",
+          sessionId: args.sessionId,
+          profile: "edit",
+        }),
+      })) as never,
+    });
+    assert.equal(storageResult.status, "error", "capable must not stand over a live, unowned grant");
+    const storageDetail = (storageResult as { detail?: string }).detail ?? "";
+    assert.match(storageDetail, /revocation failed/, "cleanup failure surfaces in the probe result");
+    assert.ok(storageDetail.includes(storageGrants.issuedIds[0]!), "result names the live grant for by-id revocation");
+    assert.match(storageDetail, /probe result was capable/, "the overridden verdict is preserved for diagnosis");
+    assert.deepEqual(storageGrants.cleanupIds, [], "storage failure persisted no cleanup record");
   });
 
   test("a session that completes without a shell call is missing shell/write", async () => {

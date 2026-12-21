@@ -1214,10 +1214,15 @@ export async function defaultMuseCapabilityProbe(
   const scratchParent = path.join(getDataDir(), ".temporal");
   fs.mkdirSync(scratchParent, { recursive: true });
   const dir = fs.mkdtempSync(path.join(scratchParent, "muse-capability-"));
-  // NOT-1338: the preflight grant (when issued) is revoked in `finally` below
-  // on every exit path — the probe must never leave a live bearer behind.
+  // NOT-1338: the preflight grant (when issued) is revoked below on every
+  // exit path — the probe must never leave a live bearer behind. A cleanup
+  // failure (revoke throws only on storage failure: no durable pending row)
+  // overrides the probe verdict with an error naming the grant, instead of
+  // letting e.g. `capable` stand over a live bearer nobody owns anymore.
   let probeGrant: import("../runners/scoped-grant.js").ScopedDeckGrant | undefined;
+  let probeResult: MuseCapabilityProbeResult;
   try {
+    probeResult = await (async (): Promise<MuseCapabilityProbeResult> => {
     execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
     const nonce = randomUUID();
     fs.writeFileSync(
@@ -1333,27 +1338,42 @@ export async function defaultMuseCapabilityProbe(
           ? "probe session completed without running its shell command"
           : "probe session completed but the shell command's output was not produced",
     };
+    })();
   } catch (err) {
-    return { status: "error", detail: `probe could not run: ${err instanceof Error ? err.message : String(err)}` };
-  } finally {
-    if (probeGrant) {
-      try {
-        const result = await probeGrant.revoke();
-        if (result.status === "pending") {
-          console.error(
-            `[muse-capability] probe grant authority revocation pending durable retry (grant ${result.grantId})`,
-          );
-        }
-      } catch (err) {
-        // A storage failure persisted no pending row — never claim durable
-        // pending for it; name the grant so the live bearer stays actionable.
+    probeResult = { status: "error", detail: `probe could not run: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  let cleanupError: unknown;
+  if (probeGrant) {
+    try {
+      const result = await probeGrant.revoke();
+      if (result.status === "pending") {
         console.error(
-          isDeckJobGrantStorageError(err)
-            ? `[muse-capability] probe grant revocation storage failure — no durable pending row persisted (grant ${probeGrant.id}); remains live at Deck until expiry, revoke by id: ${err instanceof Error ? err.message : String(err)}`
-            : `[muse-capability] probe grant authority revocation failed (grant ${probeGrant.id}): ${err instanceof Error ? err.message : String(err)}`,
+          `[muse-capability] probe grant authority revocation pending durable retry (grant ${result.grantId})`,
         );
       }
+    } catch (err) {
+      cleanupError = err;
+      // A storage failure persisted no pending row — never claim durable
+      // pending for it; name the grant so the live bearer stays actionable.
+      console.error(
+        isDeckJobGrantStorageError(err)
+          ? `[muse-capability] probe grant revocation storage failure — no durable pending row persisted (grant ${probeGrant.id}); remains live at Deck until expiry, revoke by id: ${err instanceof Error ? err.message : String(err)}`
+          : `[muse-capability] probe grant authority revocation failed (grant ${probeGrant.id}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  fs.rmSync(dir, { recursive: true, force: true });
+  if (cleanupError !== undefined && probeGrant) {
+    const priorDetail = (probeResult as { detail?: string }).detail;
+    const prior = priorDetail ? `${probeResult.status}: ${priorDetail}` : probeResult.status;
+    return {
+      status: "error",
+      detail:
+        `probe grant ${probeGrant.id} revocation failed — no durable pending cleanup row ` +
+        `persisted; the grant remains live at Deck until expiry and must be revoked by id ` +
+        `(${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}); ` +
+        `probe result was ${prior}`,
+    };
+  }
+  return probeResult;
 }

@@ -204,6 +204,10 @@ export const ReviewerBrowserProbeCleanup = z.object({
   childProcessesRemaining: z.number().int().nonnegative(),
   previewServerStopped: z.boolean(),
   detail: z.string(),
+  // NOT-1338: set when the prepared grant's revocation threw (storage
+  // failure — no durable pending row). Persisted in the manifest so a
+  // still-live bearer is never silently discarded; fails the probe.
+  grantRevocationError: z.string().optional(),
 });
 export type ReviewerBrowserProbeCleanup = z.infer<typeof ReviewerBrowserProbeCleanup>;
 
@@ -456,6 +460,9 @@ export function computeProbeStatus(opts: {
   }
   if (!cleanup.tempDirRemoved) {
     return { status: "fail", reason: "cleanup left the disposable temp directory behind" };
+  }
+  if (cleanup.grantRevocationError) {
+    return { status: "fail", reason: `cleanup failed to revoke the scoped grant: ${cleanup.grantRevocationError}` };
   }
   const viewports = new Map(report.viewports.map((v) => [`${v.width}x${v.height}`, v]));
   const missingViewport = REVIEWER_BROWSER_VIEWPORTS.find((v) => !viewports.has(`${v.width}x${v.height}`));
@@ -837,12 +844,21 @@ export async function runReviewerBrowserProbe(
   const logPath = reviewerSessionLogPath(`probe-${probeId}`);
 
   const finishCleanup = async (): Promise<ReviewerBrowserProbeCleanup> => {
+    // NOT-1338: a release failure (revocation storage failure — no durable
+    // pending row, grant still live at Deck) is recorded on the cleanup
+    // facts persisted in the manifest and fails the probe, instead of
+    // being swallowed best-effort while ownership of the bearer is lost.
+    // Remaining cleanup still runs.
+    let grantRevocationError: string | undefined;
     if (deck) {
       try {
         // NOT-1338: release revokes the prepared grant terminally.
         await d.releaseDeck({ mcpConfigPath: deck.mcpConfigPath, deckGrant: deck.deckGrant });
-      } catch {
-        // best-effort
+      } catch (err) {
+        grantRevocationError =
+          `grant ${deck.deckGrant?.id ?? "unknown"} revocation failed — no durable pending row persisted; ` +
+          `remains live at Deck until expiry, revoke by id: ${err instanceof Error ? err.message : String(err)}`;
+        console.error(`[reviewer-browser-probe] ${grantRevocationError}`);
       }
     }
     if (worktreePath) {
@@ -868,7 +884,9 @@ export async function runReviewerBrowserProbe(
       previewServerStopped: true,
       detail:
         "probe v1 starts no harness-owned preview server (preview ownership is defined " +
-        "in the evaluation doc); child-process check covers the spawned reviewer CLI",
+        "in the evaluation doc); child-process check covers the spawned reviewer CLI" +
+        (grantRevocationError ? ` Grant revocation FAILED: ${grantRevocationError}` : ""),
+      ...(grantRevocationError ? { grantRevocationError } : {}),
     };
   };
 
