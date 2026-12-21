@@ -664,3 +664,144 @@ test("prepareWorkerDeckConnection writes the exact correlation header for cursor
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1336: Deck-issued Runner grant contract (adapter + validator only).
+// One logical scenario: a contract-shaped transport double verifies the
+// trusted-local dispatcher call (run/submitter/workspace/deck/worker profile,
+// bounded expiry, revoke by issued ID); denied calls fail closed without
+// logging secrets; Runner-supplied grants validate without minting.
+// ---------------------------------------------------------------------------
+
+test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID; mis-scoped or denied calls fail closed without secrets", async () => {
+  const mod = await import("./agent-deck-grant.js").catch((err) => {
+    assert.fail(`agent-deck-grant adapter module must exist: ${(err as Error).message}`);
+  });
+  const {
+    buildDeckJobGrantRequest,
+    issueDeckJobGrant,
+    revokeDeckJobGrant,
+    runIdForDealerSession,
+    validateDeckJobGrant,
+    DECK_JOB_GRANT_MAX_TTL_MS,
+  } = mod as typeof import("./agent-deck-grant.js");
+
+  // Virtual time: every expiry assertion below is pinned to NOW.
+  const NOW = Date.parse("2026-12-20T12:00:00.000Z");
+  const SESSION = "11111111-2222-4333-8444-555555555555";
+  const SECRET = "adg_test_secret_must_never_be_logged";
+  const GRANT_ID = "ag_99999999-8888-4777-8666-555555555555";
+  const expected = {
+    runId: runIdForDealerSession(SESSION),
+    submitter: "dealer-dispatcher",
+    workspace: WT,
+    deckId: DECK,
+    workerProfile: "claude_code",
+    sessionId: SESSION,
+  };
+  assert.equal(expected.runId, SESSION, "Dealer session maps explicitly to the contractual run identity");
+  assert.throws(() => runIdForDealerSession("  "), /session/i);
+
+  const grantBody = {
+    id: GRANT_ID,
+    runId: expected.runId,
+    submitter: expected.submitter,
+    workspace: expected.workspace,
+    deckId: expected.deckId,
+    workerProfile: expected.workerProfile,
+    sessionId: SESSION,
+    expiresAt: new Date(NOW + 3_600_000).toISOString(),
+  };
+  const issuedJson = { success: true, data: { grant: grantBody, token: SECRET } };
+
+  type FetchCall = { url: string; init: RequestInit };
+  const calls: FetchCall[] = [];
+  const okFetch = async (url: string, init: RequestInit = {}) => {
+    calls.push({ url, init });
+    return { ok: true, status: 201, json: async () => issuedJson, text: async () => JSON.stringify(issuedJson) } as Response;
+  };
+
+  const request = buildDeckJobGrantRequest({
+    dealerSessionId: SESSION,
+    submitter: expected.submitter,
+    workspace: expected.workspace,
+    deckId: expected.deckId,
+    workerProfile: expected.workerProfile,
+    expiresAtMs: NOW + 3_600_000,
+    nowMs: NOW,
+  });
+  assert.equal(request.runId, SESSION);
+  assert.throws(
+    () => buildDeckJobGrantRequest({ dealerSessionId: SESSION, submitter: expected.submitter, workspace: WT, deckId: DECK, workerProfile: "claude_code", expiresAtMs: NOW + DECK_JOB_GRANT_MAX_TTL_MS + 1, nowMs: NOW }),
+    /expiry|bounded/i,
+    "an unbounded expiry is refused before any transport call",
+  );
+  assert.equal(calls.length, 0);
+
+  const grant = await issueDeckJobGrant(request, { fetchFn: okFetch, nowMs: NOW });
+  assert.equal(grant.id, GRANT_ID, "data.grant.id is parsed as the issued grant id");
+  assert.equal(grant.token, SECRET, "data.token is parsed separately as the bearer");
+  assert.notEqual(grant.id, grant.token);
+  assert.equal(grant.expiresAtMs, NOW + 3_600_000);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!.url, /\/api\/agent-grants$/);
+  const sentHeaders = calls[0]!.init.headers as Record<string, string>;
+  assert.equal(sentHeaders["x-agent-deck-client"], "dealer", "trusted-local dispatcher authentication rides the guarded transport");
+  assert.equal(sentHeaders.Authorization, undefined, "no worker/admin bearer is invented");
+  const sentBody = JSON.parse(String(calls[0]!.init.body));
+  assert.deepEqual(
+    { runId: sentBody.runId, submitter: sentBody.submitter, workspace: sentBody.workspace, deckId: sentBody.deckId, workerProfile: sentBody.workerProfile },
+    { runId: SESSION, submitter: expected.submitter, workspace: WT, deckId: DECK, workerProfile: "claude_code" },
+  );
+  assert.equal(sentBody.expiresAt, new Date(NOW + 3_600_000).toISOString());
+
+  // Runner-supplied grants validate without minting (pure validator, no fetch).
+  const adopted = validateDeckJobGrant({ grant: grantBody, token: SECRET }, expected, NOW);
+  assert.equal(adopted.id, GRANT_ID);
+  const reject = (label: string, mutate: (g: Record<string, unknown>) => void) => {
+    const tampered = { ...grantBody } as Record<string, unknown>;
+    mutate(tampered);
+    assert.throws(() => validateDeckJobGrant({ grant: tampered, token: SECRET }, expected, NOW), Error, label);
+  };
+  reject("stale grant is rejected", (g) => { g.expiresAt = new Date(NOW - 1).toISOString(); });
+  reject("unbounded grant is rejected", (g) => { g.expiresAt = new Date(NOW + DECK_JOB_GRANT_MAX_TTL_MS + 1).toISOString(); });
+  reject("wrong deck is rejected", (g) => { g.deckId = "some-other-deck"; });
+  reject("wrong workspace is rejected", (g) => { g.workspace = "/tmp/elsewhere"; });
+  reject("wrong worker profile is rejected", (g) => { g.workerProfile = "codex_local"; });
+  reject("wrong submitter is rejected", (g) => { g.submitter = "mallory"; });
+  reject("wrong run is rejected", (g) => { g.runId = "99999999-0000-4000-8000-000000000000"; });
+  reject("null session when session-bound is rejected", (g) => { g.sessionId = null; });
+  reject("missing requested identity is rejected", (g) => { delete g.submitter; });
+  assert.throws(() => validateDeckJobGrant({ grant: grantBody, token: " " }, expected, NOW), /token/i);
+
+  // Revoke by issued ID (never by bearer).
+  const revokeFetch = async (url: string, init: RequestInit = {}) => {
+    calls.push({ url, init });
+    return { ok: true, status: 200, json: async () => ({ success: true, data: { revoked: true } }), text: async () => "{}" } as Response;
+  };
+  await revokeDeckJobGrant(GRANT_ID, { fetchFn: revokeFetch });
+  const revokeCall = calls[calls.length - 1]!;
+  assert.match(revokeCall.url, new RegExp(`/api/agent-grants/${GRANT_ID}/revoke$`));
+  assert.equal(String(revokeCall.init.body ?? ""), "", "revoke carries no bearer body");
+  await assert.rejects(() => revokeDeckJobGrant(" ", { fetchFn: revokeFetch }), /grant id/i);
+
+  // Denied calls fail closed and never surface the secret they were handed.
+  const logged: string[] = [];
+  const origError = console.error;
+  const origWarn = console.warn;
+  const origLog = console.log;
+  console.error = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+  console.warn = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+  console.log = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+  try {
+    const deniedFetch = async () =>
+      ({ ok: false, status: 403, json: async () => ({ success: false, error: `denied ${SECRET}` }), text: async () => `denied ${SECRET}` }) as Response;
+    await assert.rejects(() => issueDeckJobGrant(request, { fetchFn: deniedFetch, nowMs: NOW }));
+    await assert.rejects(() => revokeDeckJobGrant(GRANT_ID, { fetchFn: deniedFetch }));
+  } finally {
+    console.error = origError;
+    console.warn = origWarn;
+    console.log = origLog;
+  }
+  assert.equal(logged.join("\n").includes(SECRET), false, "denied calls log no secrets");
+});
