@@ -457,12 +457,16 @@ test("NOT-643 a 5s poll tick re-requests admission status and the header shows t
   }
 });
 
-test("cap tooltip compares the ceiling against the shared hard maximum", async () => {
-  const { MAX_ACTIVE_ISSUES_HARD_MAX } = await import("@agent-dealer/shared");
-  assert.equal(MAX_ACTIVE_ISSUES_HARD_MAX, 5, "shared hard maximum is 5");
+test("cap tooltip compares the live ceiling against the owner WIP setting", async () => {
+  const shared = await import("@agent-dealer/shared");
+  assert.equal(
+    (shared as Record<string, unknown>).MAX_ACTIVE_ISSUES_HARD_MAX,
+    undefined,
+    "NOT-1305: the five-issue hard maximum is gone"
+  );
   assert.ok(
-    headerSource.includes("admission.ceiling < MAX_ACTIVE_ISSUES_HARD_MAX"),
-    "capped tooltip shows whenever the ceiling is below the hard maximum"
+    headerSource.includes("admission.ceiling < admission.maxActiveIssues"),
+    "capped tooltip shows whenever live capacity is below the WIP setting"
   );
   assert.ok(
     !pageSource.includes("admission.ceiling < 2") &&

@@ -45,6 +45,18 @@ const {
   setCapacityPolicyForTests,
   resetCapacityPolicyForTests,
   resetEligibilityRulesForTests} = await import("./admission.js");
+// NOT-1305 exports accessed defensively so this fixture compiles against the
+// pre-fix base and fails behaviorally there (no live-ceiling behavior), like
+// the NOT-1302 golden fixture.
+const admissionLiveCapacity = (await import("./admission.js")) as unknown as {
+  incrementalStartRoom?: (bounds: {
+    remainingOwnerWip: number;
+    freeDealerWeight: number | null;
+    attemptWeight: number;
+    uncappedEligibleRuntimes: number;
+  }) => number;
+  setRunnerCapacityReaderForTests?: (reader: unknown) => void;
+};
 const {
   getMaxActiveIssues,
   setMaxActiveIssues,
@@ -99,6 +111,7 @@ beforeEach(() => {
   clearAllCapacitySnapshots();
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
   resetCapacityPolicyForTests();
+  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(null);
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
   stubUnknownLiveProbe();
@@ -107,6 +120,7 @@ beforeEach(() => {
 afterEach(() => {
   setAdmissionHealthCheckerForTests(null);
   resetCapacityPolicyForTests();
+  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(null);
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
   setLiveProbeForTests(null);
@@ -1029,13 +1043,16 @@ test("NOT-215: fixed capacity 2 admits two eligible different-repository issues 
   assert.equal(instanceCount(a.id), 1);
   assert.equal(instanceCount(b.id), 1);
 
+  // NOT-1305: the ceiling is live capacity — 2 occupying plus the local free
+  // weight room (no spawns running in this fixture), not the old spawn ceiling alone.
+  const expectedCeiling = 2 + workerSpawnCeiling();
   assert.deepEqual(getAdmissionStatus(), {
     active: 2,
     waiting: 0,
     limit: 2,
     maxActiveIssues: 2,
-    ceiling: workerSpawnCeiling(),
-    options: admissionLimitOptions(),
+    ceiling: expectedCeiling,
+    options: Array.from({ length: expectedCeiling }, (_, i) => i + 1),
     overCap: false,
   });
 });
@@ -1509,9 +1526,17 @@ function not733Probe(status: "available" | "capped" | "unknown", resetAt: string
   });
 }
 
-test("NOT-733: stored cap + available probe admits without a restart", async () => {
+// NOT-1305 supersedes the NOT-733 live re-check at admission: admission reads
+// the stored cap and starts no local probe. A stored verified cap therefore
+// parks the issue visibly even when a probe double would call it available —
+// lease-time gates keep their live re-check (NOT-1257 reroute unchanged).
+test("NOT-1305: stored cap parks admission without starting a local probe", async () => {
   setAccountIdentityForTests({ codex_local: "o***@example.com" });
-  setLiveProbeForTests(not733Probe("available"));
+  let probeCalls = 0;
+  setLiveProbeForTests(async () => {
+    probeCalls += 1;
+    return not733Probe("available")();
+  });
   try {
     const issue = readyIssue("recheck-admit", { runtimes: { dev: "codex_local", rev: "codex_local" } });
     enqueueIssue(issue.id);
@@ -1521,9 +1546,11 @@ test("NOT-733: stored cap + available probe admits without a restart", async () 
       reason: "codex_local usage capped — stale",
       accountId: "o***@example.com",
     });
-    const admitted = await admitNext();
-    assert.equal(admitted?.issueId, issue.id);
-    assert.equal(getIssue(issue.id)!.status, "developing");
+    assert.equal(await admitNext(), null);
+    assert.equal(getIssue(issue.id)!.status, "ready");
+    assert.equal(getActiveWorkflowInstance(issue.id), null);
+    assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+    assert.equal(probeCalls, 0, "admission must not start a local probe");
   } finally {
     setAccountIdentityForTests(null);
   }
@@ -1788,4 +1815,111 @@ test("NOT-921: wait reasons compose slot and unresolved Linear IDs without title
   ]);
   assert.deepEqual(blockedByIdsFromWaitReason("Waiting for slot"), []);
   assert.deepEqual(blockedByIdsFromWaitReason(null), []);
+});
+
+// NOT-1305: the five-issue ceiling is replaced by live Runner capacity.
+// Incremental starts clamp to min(remaining owner WIP, floor(free Dealer
+// weight / attempt weight), uncapped eligible runtimes) — six admit when
+// every bound allows, fractional weight room floors, and unavailable
+// capacity or a full WIP bound admits zero. Account caps reroute to the
+// next uncapped eligible entry (or expose their wait reason) without
+// double-counting running jobs and without starting a local probe.
+// Doubles + virtual state only: the Runner reading is injected, the live
+// probe stub only counts calls, and no service is contacted.
+test("NOT-1305: live Runner capacity permits six, floors fractional room, holds at zero bounds", async () => {
+  const incrementalStartRoom = admissionLiveCapacity.incrementalStartRoom;
+  const setRunnerCapacityReaderForTests = admissionLiveCapacity.setRunnerCapacityReaderForTests;
+  if (typeof incrementalStartRoom !== "function") {
+    throw new Error("live-capacity clamp incrementalStartRoom is missing (NOT-1305)");
+  }
+  if (typeof setRunnerCapacityReaderForTests !== "function") {
+    throw new Error("capacity reader seam setRunnerCapacityReaderForTests is missing (NOT-1305)");
+  }
+  // Pure clamp boundaries.
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: 13, attemptWeight: 2, uncappedEligibleRuntimes: 7 }),
+    6,
+    "floor(13/2) floors fractional room to six"
+  );
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: null, attemptWeight: 2, uncappedEligibleRuntimes: 7 }),
+    0,
+    "unavailable capacity admits zero"
+  );
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 0, freeDealerWeight: 100, attemptWeight: 1, uncappedEligibleRuntimes: 7 }),
+    0,
+    "full owner WIP admits zero"
+  );
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: 100, attemptWeight: 1, uncappedEligibleRuntimes: 0 }),
+    0,
+    "no uncapped eligible runtime admits zero"
+  );
+
+  // Permits six when all bounds allow — WIP 6 sat above the removed five ceiling.
+  assert.equal(setMaxActiveIssues(6), 6);
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 13, attemptWeight: 2 }));
+  const queued = Array.from({ length: 7 }, (_, i) =>
+    readyIssue(`live-six-${i}`, { runtimes: { dev: "codex_local", rev: "codex_local" } })
+  );
+  for (const issue of queued) enqueueIssue(issue.id);
+
+  const first = await admitNext();
+  assert.equal(first?.issueId, queued[0]!.id);
+  for (const issue of queued.slice(0, 6)) {
+    assert.equal(getIssue(issue.id)!.status, "developing", "six admitted under every bound");
+    assert.equal(instanceCount(issue.id), 1);
+  }
+  assert.equal(getIssue(queued[6]!.id)!.status, "ready", "the seventh waits on floored weight room");
+  assert.equal(getActiveWorkflowInstance(queued[6]!.id), null);
+  assert.equal(getAdmissionStatus().active, 6, "running jobs counted once, as occupying");
+  assert.equal(getAdmissionStatus().limit, 6);
+  assert.equal(countOccupyingIssues(), 6);
+
+  // Unavailable capacity admits zero even with owner WIP free.
+  for (const issue of queued.slice(0, 6)) releaseToNeedsHuman(issue.id);
+  setRunnerCapacityReaderForTests(() => null);
+  assert.equal(await admitNext(), null);
+  assert.equal(getIssue(queued[6]!.id)!.status, "ready");
+  assert.match(getQueuedEntryForIssue(queued[6]!.id)?.waitReason ?? "", /Waiting for slot/);
+
+  // Full owner WIP admits zero even with ample weight.
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 100, attemptWeight: 1 }));
+  assert.equal(setMaxActiveIssues(1), 1);
+  assert.equal((await admitNext())?.issueId, queued[6]!.id);
+  const eighth = readyIssue("live-six-eighth", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+  enqueueIssue(eighth.id);
+  assert.equal(await admitNext(), null, "owner WIP full at the setting admits zero");
+  assert.equal(getIssue(eighth.id)!.status, "ready");
+  assert.match(getQueuedEntryForIssue(eighth.id)?.waitReason ?? "", /Waiting for slot/);
+
+  // Account-cap boundary: the capped head reroutes to the uncapped sibling,
+  // exposes its wait reason, double-counts nothing, and starts no probe.
+  releaseToNeedsHuman(queued[6]!.id);
+  dequeueIssue(eighth.id);
+  assert.equal(setMaxActiveIssues(6), 6);
+  let probeCalls = 0;
+  setLiveProbeForTests(async () => {
+    probeCalls += 1;
+    return not733Probe("available")();
+  });
+  const capped = readyIssue("live-six-capped", { runtimes: { dev: "claude_code", rev: "claude_code" } });
+  recordRuntimeAvailability({
+    runtime: "claude_code",
+    unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+    reason: "claude_code usage capped",
+  });
+  const uncapped = readyIssue("live-six-uncapped", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+  enqueueIssue(capped.id);
+  enqueueIssue(uncapped.id);
+
+  assert.equal((await admitNext())?.issueId, uncapped.id, "eligible work reroutes around the capped head");
+  assert.equal(getIssue(uncapped.id)!.status, "developing");
+  assert.equal(getIssue(capped.id)!.status, "ready");
+  assert.equal(getActiveWorkflowInstance(capped.id), null);
+  assert.match(getQueuedEntryForIssue(capped.id)?.waitReason ?? "", /runtime capped/);
+  assert.equal(probeCalls, 0, "admission starts no local probe for the cap decision");
+  assert.equal(getAdmissionStatus().active, 1, "only the rerouted running job occupies; the capped waiter is not counted");
+  assert.equal(countOccupyingIssues(), 1);
 });

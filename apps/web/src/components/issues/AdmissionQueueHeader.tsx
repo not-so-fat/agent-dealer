@@ -4,7 +4,6 @@
 // Issues page renders this unconditionally — only the queue rows below stay
 // conditional on waiting entries (NOT-287's idle-line collapse is gone).
 import type { AdmissionStatus } from "@agent-dealer/shared";
-import { MAX_ACTIVE_ISSUES_HARD_MAX } from "@agent-dealer/shared";
 
 type Props = {
   /** Latest admission read model; null while the first load is in flight. */
@@ -41,8 +40,8 @@ export default function AdmissionQueueHeader({
                   value={admission.options.includes(admission.maxActiveIssues) ? admission.maxActiveIssues : admission.limit}
                   disabled={limitBusy}
                   title={
-                    admission.ceiling < MAX_ACTIVE_ISSUES_HARD_MAX
-                      ? `Capped by the worker/spawn ceiling (${admission.ceiling})`
+                    admission.ceiling < admission.maxActiveIssues
+                      ? `Capped by live Runner capacity (${admission.ceiling})`
                       : "How many issues may execute in parallel (same-repository issues may run together)"
                   }
                   onChange={(e) => onLimitChange(Number(e.target.value))}
@@ -55,7 +54,7 @@ export default function AdmissionQueueHeader({
                 </select>
               </label>
             ) : (
-              <span title={`Capped by the worker/spawn ceiling (${admission.ceiling})`}>
+              <span title={`Capped by live Runner capacity (${admission.ceiling})`}>
                 max {admission.ceiling}
               </span>
             )}

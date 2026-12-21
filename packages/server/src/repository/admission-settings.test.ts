@@ -1,7 +1,8 @@
 // packages/server/src/repository/admission-settings.test.ts
 //
-// NOT-215: validation, persistence, and ceiling clamping of `maxActiveIssues`.
-// NOT-378: the configurable range widens to 1–5 with a five-process default ceiling.
+// NOT-215: validation and persistence of `maxActiveIssues` (the owner WIP bound).
+// NOT-1305: no hard maximum and no worker/spawn-ceiling rejection — live Runner
+// capacity clamps incremental starts in coordinator admission instead.
 
 import { test, before, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +16,6 @@ const { migrate, getDb } = await import("../db/index.js");
 const {
   ADMISSION_MAX_ACTIVE_ISSUES_KEY,
   DEFAULT_MAX_ACTIVE_ISSUES,
-  MAX_ACTIVE_ISSUES_HARD_MAX,
   getMaxActiveIssues,
   setMaxActiveIssues,
   getEffectiveMaxActiveIssues,
@@ -46,9 +46,8 @@ afterEach(() => {
   }
 });
 
-test("NOT-378: the default stays 1 while the hard maximum widens to 5", () => {
+test("NOT-1305: the default WIP bound stays 1 with no hard maximum", () => {
   assert.equal(DEFAULT_MAX_ACTIVE_ISSUES, 1);
-  assert.equal(MAX_ACTIVE_ISSUES_HARD_MAX, 5);
   assert.equal(getMaxActiveIssues(), 1);
   assert.equal(getEffectiveMaxActiveIssues(), 1);
 });
@@ -63,8 +62,8 @@ test("persisted value survives re-read (page reload / server restart read the sa
   assert.equal(row.value_json, "5");
 });
 
-test("every integer 1–5 persists and reads back", () => {
-  for (const value of [1, 2, 3, 4, 5]) {
+test("every integer 1–6 persists and reads back (no five ceiling)", () => {
+  for (const value of [1, 2, 3, 4, 5, 6]) {
     assert.equal(setMaxActiveIssues(value), value);
     assert.equal(getMaxActiveIssues(), value);
     assert.equal(getEffectiveMaxActiveIssues(), value);
@@ -88,74 +87,62 @@ test("corrupt or out-of-range stored values fall back to the default", () => {
   );
   upsert.run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "not-json");
   assert.equal(getMaxActiveIssues(), 1);
-  upsert.run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "99");
-  assert.equal(getMaxActiveIssues(), 1);
   upsert.run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "0");
   assert.equal(getMaxActiveIssues(), 1);
-  upsert.run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "6");
+  upsert.run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "-2");
+  assert.equal(getMaxActiveIssues(), 1);
+  upsert.run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "1.5");
   assert.equal(getMaxActiveIssues(), 1);
 });
 
-test("validation rejects non-integers and values outside 1..5", () => {
-  for (const bad of [0, 6, 99, 1.5, NaN, "x", null, undefined, {}]) {
+test("validation rejects non-integers and values below 1", () => {
+  for (const bad of [0, -1, 1.5, NaN, "x", null, undefined, {}]) {
     assert.throws(() => setMaxActiveIssues(bad), /maxActiveIssues/, `rejects ${String(bad)}`);
   }
   assert.equal(getMaxActiveIssues(), 1, "a rejected write leaves the stored value alone");
 });
 
-test("range rejection names the exact 1–5 bounds", () => {
+test("range rejection names the lower bound only; six is valid WIP now", () => {
   assert.throws(
     () => setMaxActiveIssues(0),
-    /maxActiveIssues must be between 1 and 5/
+    /maxActiveIssues must be at least 1/
   );
-  assert.throws(
-    () => setMaxActiveIssues(6),
-    /maxActiveIssues must be between 1 and 5/
-  );
+  assert.equal(setMaxActiveIssues(6), 6, "six exceeds the old five ceiling and now persists");
   assert.throws(
     () => setMaxActiveIssues(1.5),
     /maxActiveIssues must be an integer/
   );
 });
 
-test("values above the worker/spawn ceiling are rejected, never silently stored", () => {
+test("NOT-1305: values above the local spawn bound persist; live capacity clamps at admission", () => {
   process.env.MAX_COORDINATOR_CONCURRENCY = "1";
   assert.equal(workerSpawnCeiling(), 1);
   assert.deepEqual(admissionLimitOptions(), [1]);
-  assert.throws(
-    () => setMaxActiveIssues(2),
-    /maxActiveIssues 2 exceeds the effective worker\/spawn ceiling of 1/
-  );
-  assert.equal(getMaxActiveIssues(), 1);
+  assert.equal(setMaxActiveIssues(2), 2, "owner WIP is not rejected against the local bound");
+  assert.equal(getMaxActiveIssues(), 2);
 });
 
-test("NOT-378: the default ceiling is 5 with options 1–5 and no overrides", () => {
+test("NOT-1305: the local spawn bound defaults to 5 with options 1–5 and no overrides", () => {
   assert.equal(workerSpawnCeiling(), 5);
   assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5]);
 });
 
-test("NOT-378: a lower coordinator bound clamps the ceiling and options to 3", () => {
+test("NOT-1305: a lower coordinator bound clamps the local bound and options to 3, not the WIP setting", () => {
   process.env.MAX_COORDINATOR_CONCURRENCY = "3";
   assert.equal(workerSpawnCeiling(), 3);
   assert.deepEqual(admissionLimitOptions(), [1, 2, 3]);
   assert.equal(setMaxActiveIssues(3), 3);
-  assert.throws(
-    () => setMaxActiveIssues(4),
-    /maxActiveIssues 4 exceeds the effective worker\/spawn ceiling of 3/
-  );
-  assert.equal(getMaxActiveIssues(), 3, "a rejected write leaves the stored value alone");
+  assert.equal(setMaxActiveIssues(4), 4, "WIP above the local bound persists; admission clamps live");
+  assert.equal(getMaxActiveIssues(), 4);
 });
 
-test("NOT-378: a lower spawn bound clamps the ceiling and options to 2", () => {
+test("NOT-1305: a lower spawn bound clamps the local bound and options to 2, not the WIP setting", () => {
   process.env.MAX_CONCURRENT_RUNS = "2";
   assert.equal(workerSpawnCeiling(), 2);
   assert.deepEqual(admissionLimitOptions(), [1, 2]);
   assert.equal(setMaxActiveIssues(2), 2);
-  assert.throws(
-    () => setMaxActiveIssues(3),
-    /maxActiveIssues 3 exceeds the effective worker\/spawn ceiling of 2/
-  );
-  assert.equal(getMaxActiveIssues(), 2, "a rejected write leaves the stored value alone");
+  assert.equal(setMaxActiveIssues(3), 3, "WIP above the local bound persists; admission clamps live");
+  assert.equal(getMaxActiveIssues(), 3);
 });
 
 test("the ceiling is the lower of the coordinator and spawn bounds", () => {
@@ -170,14 +157,14 @@ test("the ceiling is the lower of the coordinator and spawn bounds", () => {
   assert.deepEqual(admissionLimitOptions(), [1, 2, 3]);
 });
 
-test("the effective limit clamps a persisted value when the ceiling drops below it", () => {
+test("NOT-1305: the effective WIP bound is the persisted setting even when the local bound drops", () => {
   assert.equal(setMaxActiveIssues(5), 5);
   process.env.MAX_CONCURRENT_RUNS = "1";
   assert.equal(getMaxActiveIssues(), 5, "persisted setting is untouched");
-  assert.equal(getEffectiveMaxActiveIssues(), 1, "admission uses the clamped value");
+  assert.equal(getEffectiveMaxActiveIssues(), 5, "live capacity clamps starts in admission, not here");
 });
 
-test("NOT-378: authoritative runtime defaults agree on the five-process ceiling", () => {
+test("NOT-1305: authoritative local runtime defaults agree on the five-process spawn bound", () => {
   assert.equal(workerSpawnCeiling(), 5);
   assert.equal(coordinatorConfig.maxConcurrency, 5);
   assert.equal(maxConcurrentSpawns(), 5);

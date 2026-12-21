@@ -10,6 +10,11 @@ export function maxConcurrentSpawns(): number {
   return Number(process.env.MAX_CONCURRENT_RUNS ?? 5);
 }
 
+/** NOT-1305: live local spawn occupancy, for admission's default free-weight reading. */
+export function currentActiveSpawnCount(): number {
+  return activeSpawnCount;
+}
+
 export async function acquireSpawnSlot(): Promise<void> {
   const max = maxConcurrentSpawns();
   if (activeSpawnCount < max) {
