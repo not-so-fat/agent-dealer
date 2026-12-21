@@ -287,6 +287,11 @@ test("spawnCli inherits only the allowlisted ambient env by default (NOT-1335)",
 // never arrive in any shape; approved login (`HOME`), deck (`CODEX_HOME`),
 // Ember (`ANTHROPIC_*` overlay) and sandbox inputs survive; the session
 // scratch root wins over a stale caller TMPDIR in both modes.
+// Assertion order is deliberate: every preservation check (criterion 2:
+// approved inputs survive, scratch wins, exactEnv stays exact) runs before
+// the sentinel-absence checks (criterion 1), so a pre-fix run exercises the
+// preservation block first — it passed before the fix (whole-env merge and
+// already-exact exactEnv) and guards the allowlist against regressions.
 test("spawnCli child env across runtime profiles: sentinels absent, approved inputs survive, scratch wins, exactEnv stays exact (NOT-1335)", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-1335-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -334,14 +339,15 @@ test("spawnCli child env across runtime profiles: sentinels absent, approved inp
     for (const key of SENTINELS) assert.equal(key in env, false, `${label}: ${key} must not reach the child`);
   };
 
+  // Criterion 2 (preservation) first, all profiles: approved inputs survive,
+  // session scratch wins, exactEnv stays exact. Criterion 1 sentinel checks
+  // are grouped at the end of this test.
   // Ordinary merged path with a session: explicit deck CODEX_HOME and the
-  // Dealer sandbox/scratch overlay arrive; ambient daemon secrets do not.
+  // Dealer sandbox/scratch overlay arrive.
   const merged = await childEnvFor({
     sessionId,
     env: { CODEX_HOME: "/attempt/codex-home", TMPDIR: "/stale-tmpdir" },
   });
-  assertSentinelsAbsent(merged, "merged");
-  assert.equal("ANTHROPIC_API_KEY" in merged, false, "merged: ambient Anthropic key is not allowlisted");
   assert.equal(merged.CODEX_HOME, "/attempt/codex-home", "merged: explicit deck CODEX_HOME survives");
   assert.equal(merged.HOME, process.env.HOME, "merged: HOME login path survives");
   assert.equal(merged.LC_DEALER_PROBE, "locale-ok", "merged: LC_* locale var survives");
@@ -370,7 +376,7 @@ test("spawnCli child env across runtime profiles: sentinels absent, approved inp
     sessionId,
     env: buildEmberClaudeEnv({ apiKey: "meta-token-probe-1335", claudeConfigDir: "/attempt/claude-config" }),
   });
-  assertSentinelsAbsent(ember, "ember");
+
   assert.equal(ember.ANTHROPIC_AUTH_TOKEN, "meta-token-probe-1335", "ember: explicit Meta token overlay survives");
   assert.equal(ember.CLAUDE_CONFIG_DIR, "/attempt/claude-config", "ember: disposable config dir survives");
   assert.equal(ember.ANTHROPIC_BASE_URL, "https://api.meta.ai", "ember: base URL overlay survives");
@@ -391,7 +397,7 @@ test("spawnCli child env across runtime profiles: sentinels absent, approved inp
       MUSE_NO_AUTO_UPDATE: "1",
     },
   });
-  assertSentinelsAbsent(exact, "exactEnv");
+
   assert.equal("LC_DEALER_PROBE" in exact, false, "exactEnv: allowlisted ambient keys are not merged back");
   assert.equal("ANTHROPIC_API_KEY" in exact, false, "exactEnv: ambient Anthropic key absent");
   assert.equal(exact.HOME, "/attempt/home", "exactEnv: approved attempt HOME, not the daemon's");
@@ -419,6 +425,15 @@ test("spawnCli child env across runtime profiles: sentinels absent, approved inp
     ].sort(),
     "exactEnv: child gains only the approved env plus Dealer scratch/sandbox vars"
   );
+
+  // Criterion 1 (leak): daemon sentinels and the ambient Anthropic key never
+  // reach the child in any profile shape. This block is the pre-fix defect:
+  // on the base merge the first check fails here, after every preservation
+  // assertion above has already passed.
+  assertSentinelsAbsent(merged, "merged");
+  assert.equal("ANTHROPIC_API_KEY" in merged, false, "merged: ambient Anthropic key is not allowlisted");
+  assertSentinelsAbsent(ember, "ember");
+  assertSentinelsAbsent(exact, "exactEnv");
 });
 
 // NOT-278: the Muse API key travels on stdin only — written once, closed, never logged.
