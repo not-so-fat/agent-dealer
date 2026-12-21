@@ -199,7 +199,30 @@ function fakeGithub(): GithubFn {
 /** Tracks every get_bound_deck verify so the test can prove the profile's deckId reached
  * the launch deck-connection path, not just the profile snapshot. */
 const deckVerifyCalls: string[] = [];
-const fixtureDeckCallTool = async (name: string) => {
+const fixtureDeckCallTool = async (name: string, args: Record<string, unknown>) => {
+  // NOT-1300: the stub Deck issues scoped grants (authority side).
+  if (name === "request_deck_grant" || name === "revoke_deck_grant") {
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            name === "request_deck_grant"
+              ? {
+                  token: `dgr_test_${Math.random().toString(36).slice(2)}`,
+                  deckId: args.deckId,
+                  workspace: args.workspace,
+                  runtime: args.runtime,
+                  sessionId: args.sessionId ?? null,
+                  binding: "worker",
+                  expiresAt: Date.now() + 3_600_000,
+                }
+              : { ok: true }
+          ),
+        },
+      ],
+    };
+  }
   assert.equal(name, "get_bound_deck");
   deckVerifyCalls.push(name);
   return { content: [{ type: "text", text: JSON.stringify({ id: DECK_ID }) }] };

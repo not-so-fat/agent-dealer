@@ -131,14 +131,38 @@ function issueBranchName(issueId: string): string {
 /** NOT-149: agents always carry a deckId; effect tests that do not exercise Deck failures
  * inject a get_bound_deck stub that reports the test deck as bound. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-const okDeckCallTool = async (name: string, _args: Record<string, unknown>) => ({
-  content: [
-    {
-      type: "text" as const,
-      text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
-    },
-  ],
-});
+
+/** NOT-1300: the stub Deck issues scoped grants (authority side) — Dealer never mints tokens. */
+let deckGrantSeq = 0;
+function deckGrantResult(args: Record<string, unknown>) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          token: `dgr_test_${Math.random().toString(36).slice(2)}${++deckGrantSeq}`,
+          deckId: args.deckId,
+          workspace: args.workspace,
+          runtime: args.runtime,
+          sessionId: args.sessionId ?? null,
+          binding: "worker",
+          expiresAt: Date.now() + 3_600_000,
+        }),
+      },
+    ],
+  };
+}
+const okDeckCallTool = async (name: string, args: Record<string, unknown>) =>
+  name === "request_deck_grant"
+    ? deckGrantResult(args)
+    : {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
+          },
+        ],
+      };
 
 /** NOT-1117: one shared dev/reviewer agent pair for the plain makeIssue path
  * (created once, reused by every test — agents are read-only during a run).
@@ -654,10 +678,13 @@ test("deck_failure: reviewer preflight preserves and routes the failing deck bin
       return verdictSpawn({ verdict: "approved" })(input);
     },
     github,
-    deckCallTool: async () => ({
-      isError: true,
-      content: [{ type: "text", text: "deck bind refused" }],
-    }),
+    deckCallTool: async (name: string, args: Record<string, unknown>) =>
+      name === "request_deck_grant"
+        ? deckGrantResult(args)
+        : {
+            isError: true,
+            content: [{ type: "text", text: "deck bind refused" }],
+          },
   });
 
   assert.equal(spawnCalled, false, "failed deck preflight must stop before reviewer spawn");

@@ -168,14 +168,38 @@ function issueBranchName(issueId: string): string {
 /** NOT-149: agents always carry a deckId; effect tests that do not exercise Deck failures
  * inject a get_bound_deck stub that reports the test deck as bound. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-const okDeckCallTool = async (name: string, _args: Record<string, unknown>) => ({
-  content: [
-    {
-      type: "text" as const,
-      text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
-    },
-  ],
-});
+
+/** NOT-1300: the stub Deck issues scoped grants (authority side) — Dealer never mints tokens. */
+let deckGrantSeq = 0;
+function deckGrantResult(args: Record<string, unknown>) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          token: `dgr_test_${Math.random().toString(36).slice(2)}${++deckGrantSeq}`,
+          deckId: args.deckId,
+          workspace: args.workspace,
+          runtime: args.runtime,
+          sessionId: args.sessionId ?? null,
+          binding: "worker",
+          expiresAt: Date.now() + 3_600_000,
+        }),
+      },
+    ],
+  };
+}
+const okDeckCallTool = async (name: string, args: Record<string, unknown>) =>
+  name === "request_deck_grant"
+    ? deckGrantResult(args)
+    : {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
+          },
+        ],
+      };
 
 async function makeIssue(opts: { maxInfraAttempts?: number } = {}): Promise<string> {
   const dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
@@ -2831,6 +2855,8 @@ test("cursor_local + deckId: prepares worker deck connection and passes mcpConfi
       spawn: spySpawn,
       github: fakeGithub(),
       deckCallTool: async (name, args) => {
+        if (name === "request_deck_grant") return deckGrantResult(args);
+        if (name === "revoke_deck_grant") return { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
         deckCalls.push(name);
         return {
           content: [

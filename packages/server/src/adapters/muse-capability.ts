@@ -1154,6 +1154,8 @@ export type MuseCapabilityProbeHooks = {
   resolveModel?: () => string | null | Promise<string | null>;
   /** Tests: substitute the Agent Deck health gate (defaults to live `checkAgentDeckHealth`). */
   checkDeckHealth?: () => Promise<boolean>;
+  /** NOT-1300: grant issuer override (tests inject a fake authority; production defaults). */
+  grantIssuer?: import("../runners/scoped-grant.js").DeckGrantIssuer;
 };
 
 export async function defaultMuseCapabilityProbe(
@@ -1184,6 +1186,7 @@ export async function defaultMuseCapabilityProbe(
         worktreePath: args.worktreePath,
         playbookIds: [],
         runtime: "muse_code",
+        grantIssuer: opts.grantIssuer,
       }));
   // NOT-1191: the probe is a developer session, so it launches with the model resolved once
   // for this check — passed in by the check path (explicitModel), or by a direct caller via
@@ -1252,6 +1255,7 @@ export async function defaultMuseCapabilityProbe(
       deckId: probeDeckId,
       // NOT-1300: consume the preflight grant terminally at spawn.
       deckGrant: verified.deckGrant,
+      grantIssuer: opts.grantIssuer,
       requireDeckGrant: Boolean(verified.deckGrant),
       agentDeckUrl: `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`,
       maxModelSteps: PROBE_MAX_MODEL_STEPS,

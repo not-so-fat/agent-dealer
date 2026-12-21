@@ -22,7 +22,42 @@ const opened: string[] = [];
 const deleted: string[] = [];
 const transports = new Map<string, StreamableHTTPServerTransport>();
 let server: http.Server;
+let apiServer: http.Server;
 let savedApiUrl: string | undefined;
+let grantSeq = 0;
+
+/**
+ * NOT-1300: the stub Deck's launch grant REST authority (issue/revoke) — the
+ * production HTTP authority's endpoints, served on the derived API port.
+ */
+function handleGrantRequest(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  if (!req.url?.startsWith("/api/launch/deck-grants")) return false;
+  let body = "";
+  req.on("data", (chunk) => (body += chunk));
+  req.on("end", () => {
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(body || "{}") as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+    const reply = (data: unknown) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, data }));
+    };
+    if (req.url === "/api/launch/deck-grants/revoke") return reply({ ok: true });
+    return reply({
+      token: `dgr_stub_${++grantSeq}`,
+      deckId: req.headers["x-agent-deck-deck-id"],
+      workspace: parsed.workspace,
+      runtime: parsed.runtime,
+      sessionId: parsed.sessionId ?? null,
+      binding: "worker",
+      expiresAt: Date.now() + 3_600_000,
+    });
+  });
+  return true;
+}
 
 function makeMcpServer(): Server {
   const s = new Server({ name: "stub-deck", version: "0.0.0" }, { capabilities: { tools: {} } });
@@ -60,8 +95,14 @@ before(async () => {
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const mcpPort = (server.address() as AddressInfo).port;
-  // getAgentDeckMcpUrl derives the MCP port as API port - 1; the API port is never dialed.
+  // getAgentDeckMcpUrl derives the MCP port as API port - 1. The API port serves
+  // the stub's launch grant authority (NOT-1300 HTTP issuance/revocation).
   const apiUrl = `http://127.0.0.1:${mcpPort + 1}`;
+  apiServer = http.createServer((req, res) => {
+    if (handleGrantRequest(req, res)) return;
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => apiServer.listen(mcpPort + 1, "127.0.0.1", r));
   registerTestOwnedDeckUrl(apiUrl);
   registerTestOwnedDeckUrl(`http://127.0.0.1:${mcpPort}`);
   savedApiUrl = process.env.AGENT_DECK_API_URL;
@@ -74,6 +115,10 @@ after(async () => {
   else process.env.AGENT_DECK_API_URL = savedApiUrl;
   server.closeAllConnections();
   await new Promise<void>((r) => server.close(() => r()));
+  if (apiServer) {
+    apiServer.closeAllConnections();
+    await new Promise<void>((r) => apiServer.close(() => r()));
+  }
 });
 
 /** Every opened session must have been DELETEd at the MCP endpoint path, in order. */
@@ -107,7 +152,8 @@ test("reflect withDeckClient DELETEs its MCP session on success and on error", a
 test("worker deck preflight DELETEs its MCP session on success and on error", async (t) => {
   if (await skipIfListenBlocked(t)) return;
   const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000 });
-  assert.deepEqual(ok, { ok: true });
+  assert.equal(ok.ok, true);
+  if (ok.ok) assert.ok(ok.deckGrant, "NOT-1300: preflight carries the authority-issued grant");
   assert.equal(opened.length, 1);
   assert.deepEqual(deleted, expectedDeletes(), "success path must DELETE /mcp with the session id");
 

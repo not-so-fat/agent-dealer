@@ -595,6 +595,9 @@ function snapshotInput(raw: MuseAttemptInput): MuseAttemptInput {
           deckId: deck.deckId,
           workspace: deck.workspace,
           ...(deck.correlationId !== undefined ? { correlationId: deck.correlationId } : {}),
+          // NOT-1300: the snapshot must carry the scoped grant token too, or
+          // buildMuseSettings silently writes bare headers.
+          ...(deck.grantToken !== undefined ? { grantToken: deck.grantToken } : {}),
         }
       : (raw.agentDeck as never),
     credential: cred ? ({ ...cred } as MuseCredential) : (raw.credential as never),

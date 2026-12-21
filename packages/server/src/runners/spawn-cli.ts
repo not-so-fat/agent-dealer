@@ -14,12 +14,11 @@ import {
 export {
   adoptRemoteDeckGrant,
   DeckGrantIssuer,
-  defaultDeckGrantIssuer,
-  mintLocalDeckGrant,
   requestLocalDeckGrant,
   revokeDeckGrant,
+  validateRemoteDeckGrantPayload,
 } from "./scoped-grant.js";
-export type { ScopedDeckGrant } from "./scoped-grant.js";
+export type { DeckGrantAuthority, RemoteDeckGrant, ScopedDeckGrant } from "./scoped-grant.js";
 
 /**
  * NOT-1300: the only ambient variables a spawned worker CLI inherits by default.

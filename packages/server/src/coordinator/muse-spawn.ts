@@ -41,9 +41,9 @@ import { spawnCli } from "../runners/spawn-cli.js";
 import {
   adoptRemoteDeckGrant,
   deckGrantError,
-  requestLocalDeckGrant,
   type ScopedDeckGrant,
 } from "../runners/scoped-grant.js";
+import { getDefaultDeckGrantIssuer } from "../adapters/deck-grant-authority.js";
 import { museIdleTimeoutMs, museTerminalGraceMs } from "./session-timeouts.js";
 import type { DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 
@@ -314,15 +314,16 @@ export async function runMuseDeveloperSession(
   // resolved, the spawn is prevented *here*, before any settings are written:
   // the attempt can never fall back to bare deck headers. The resolved grant
   // is validated before its token is written into the settings headers.
+  const grantIssuer = input.grantIssuer ?? getDefaultDeckGrantIssuer();
   const deckGrant: ScopedDeckGrant =
     input.deckGrant ??
     (input.deckGrantPayload !== undefined
-      ? adoptRemoteDeckGrant(input.deckGrantPayload)
+      ? adoptRemoteDeckGrant(input.deckGrantPayload, grantIssuer)
       : input.requireDeckGrant
         ? (() => {
             throw deckGrantError("deck_grant_missing", "a scoped deck grant is required before Muse spawn");
           })()
-        : requestLocalDeckGrant({
+        : await grantIssuer.issueLocal({
             deckId,
             workspace: input.cwd,
             runtime: "muse_code",

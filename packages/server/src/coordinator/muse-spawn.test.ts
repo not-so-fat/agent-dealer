@@ -22,6 +22,25 @@ import {
   DEFAULT_MUSE_TERMINAL_GRACE_MS,
 } from "./session-timeouts.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
+import { DeckGrantIssuer } from "../runners/scoped-grant.js";
+
+/** NOT-1300: fake grant authority — the test Deck issues grants; Dealer never mints tokens. */
+function fakeGrantIssuer(): DeckGrantIssuer {
+  return new DeckGrantIssuer({
+    authority: {
+      issue: async (scope) => ({
+        token: `dgr_test_${Math.random().toString(36).slice(2)}`,
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+        binding: "worker" as const,
+        expiresAt: Date.now() + 3_600_000,
+      }),
+      revoke: async () => {},
+    },
+  });
+}
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
 import {
   museIdleMinutes,
@@ -359,6 +378,7 @@ async function runLingeringMuse(opts: {
       sessionId: opts.sessionId,
       runtime: "muse_code",
       policy: { worktreeWrite: true } as never,
+      grantIssuer: fakeGrantIssuer(),
       model: MUSE_CODE_CONTRIBUTOR_MODEL,
       deckId: "00000000-0000-4000-a000-000000000099",
       agentDeckUrl: TEST_DECK_MCP_URL,
@@ -506,6 +526,7 @@ async function runSelectedMuse(opts: {
         sessionId: opts.sessionId,
         runtime: "muse_code",
         policy: { worktreeWrite: true } as never,
+        grantIssuer: fakeGrantIssuer(),
         model: opts.model ?? null,
         deckId: "00000000-0000-4000-a000-000000000099",
         agentDeckUrl: TEST_DECK_MCP_URL,

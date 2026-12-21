@@ -49,6 +49,25 @@ const {
   defaultMuseCapabilityProbe,
 } = await import("./muse-capability.js");
 const { resolveMuseDeveloperModel, allowedMuseModels } = await import("../runners/muse-config.js");
+const { DeckGrantIssuer } = await import("../runners/scoped-grant.js");
+
+/** NOT-1300: fake grant authority — the test Deck issues grants; Dealer never mints tokens. */
+function fakeGrantIssuer(): InstanceType<typeof DeckGrantIssuer> {
+  return new DeckGrantIssuer({
+    authority: {
+      issue: async (scope: { deckId: string; workspace: string; runtime: string; sessionId?: string | null }) => ({
+        token: `dgr_test_${Math.random().toString(36).slice(2)}`,
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+        binding: "worker" as const,
+        expiresAt: Date.now() + 3_600_000,
+      }),
+      revoke: async () => {},
+    },
+  });
+}
 const { MUSE_CODE_CONTRIBUTOR_MODEL, MUSE_CODE_EMBER_MODEL } = await import("@agent-dealer/shared");
 const { migrate, getDb } = await import("../db/index.js");
 const { listHumanActionsByRequestId, resolveHumanAction } = await import(
@@ -1156,6 +1175,7 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         checkDeckHealth,
         listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
+        grantIssuer: fakeGrantIssuer(),
       };
       return opts.model !== undefined
         ? await defaultMuseCapabilityProbe(opts.version ?? NEW, opts.model, hooks)
@@ -1364,6 +1384,7 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
       const run = await runMuseDeveloperSession({
         sessionId: randomUUID(),
         runtime: "muse_code",
+        grantIssuer: fakeGrantIssuer(),
         policy: {} as never,
         model: null,
         deckId: "00000000-0000-4000-a000-000000000099",

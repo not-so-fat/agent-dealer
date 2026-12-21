@@ -156,6 +156,8 @@ export interface ReviewerEffectDeps {
   /** Test-only seam: fake `get_bound_deck` so a deckId-bearing profile can exercise the
    * real deck-connection path without a reachable Agent Deck. */
   deckCallTool?: DeckToolCaller;
+  /** NOT-1300: grant issuer override (tests inject a fake authority; production defaults). */
+  grantIssuer?: import("../runners/scoped-grant.js").DeckGrantIssuer;
   /** Test-only seam: fake Visual run lookup + artifact downloads so tests stage
    * fixture files without a reachable GitHub. Defaults to the `github`
    * adapter's NOT-384 methods. */
@@ -337,7 +339,10 @@ export async function runReviewerEffect(
       payload,
     });
 
-  let payload: { inputSha?: string | null; deckGrant?: unknown } = {};
+  let payload: {
+    inputSha?: string | null;
+    deckGrant?: import("../runners/scoped-grant.js").RemoteDeckGrant;
+  } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
   } catch {
@@ -445,9 +450,10 @@ export async function runReviewerEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
-        // NOT-1300: requested from the issuer locally; Runner payload adopted remotely.
+        // NOT-1300: requested from the authority locally; Runner payload adopted remotely.
         sessionId,
         deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
       });
       if (!prepared.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -647,6 +653,7 @@ export async function runReviewerEffect(
         // NOT-1300: scoped grant — spawnCli validates + terminally consumes it.
         deckGrant: workerAuthority?.deckGrant,
         deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
         requireDeckGrant: true,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps

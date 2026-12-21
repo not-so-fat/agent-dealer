@@ -9,12 +9,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { sanitizeArgv, spawnCli } from "./spawn-cli.js";
-import {
-  adoptRemoteDeckGrant,
-  mintLocalDeckGrant,
-  workerDeckBindingHeaders,
-} from "./scoped-grant.js";
 import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
 
 test("spawnCli does not crash when the child process writes to stderr", async () => {
@@ -644,37 +640,130 @@ test("spawnCli without sessionId leaves the child environment unchanged", async 
   assert.ok(result.transcript.includes(`TMPDIR=${process.env.TMPDIR ?? ""}`));
 });
 
-// NOT-1300: one boundary scenario over the fixture worker — sentinel daemon
-// secrets never reach the child, the worker binding headers carry the scoped
-// grant and omit admin, an absent grant prevents spawn, terminal consumption
-// and revocation prevent reuse (including across re-adopted copies of the same
-// token), a Runner-issued grant is adopted and runs the fixture skill within
-// profile, and admin/missing-binding payloads are refused. The fixture worker
-// makes a real JSON-RPC `tools/call` to a Deck double process over stdio —
-// the double validates the presented grant headers (accepted token, deck,
-// workspace; no Authorization, no admin) before answering the skill call, so
-// `skill-ok` in the receipt is the double's answer, not a printed literal.
-test("NOT-1300 allowlisted env + scoped grant gate: absent/consumed/revoked prevent spawn, valid grants run within profile", async (t) => {
+// NOT-1300: one boundary scenario over the fixture worker, extended through
+// the REAL runtime profile materializers. Sentinel daemon secrets never reach
+// the child; every runtime profile (claude `--mcp-config`, codex `CODEX_HOME`
+// config.toml, cursor `.cursor/mcp.json`, Muse settings.json) is produced by
+// its production materializer carrying the authority-issued scoped grant and
+// omitting Authorization/admin; an absent grant prevents spawn; terminal
+// consumption and revocation prevent reuse — revocation at the grant
+// authority (its registry file is what the Deck double consults, so direct
+// presentation of a revoked token is refused there too) and in Dealer's
+// persisted tombstones (a fresh issuer — daemon restart — still refuses a
+// re-presented Runner payload). The fixture worker makes a real JSON-RPC
+// `tools/call` to a Deck double process over stdio; `skill-ok` in the receipt
+// is the double's answer under the presented headers, not a printed literal.
+// Grants here are issued by the in-test authority double (the NOT-1268 issuer
+// interface): Dealer code under test never fabricates token material.
+test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry authority-issued grants; absent/revoked/consumed prevent spawn", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-1300-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const sessionId = "sess-1300";
+  const sessionId = "00000000-0000-4000-8000-000000001300";
   t.after(() => removeSessionScratchDir(sessionId));
-  // Deck double: line-delimited JSON-RPC over stdio. Validates the grant
-  // headers presented with every request against the test-written state
-  // (accepted tokens + expected deck/workspace; Authorization/admin refused),
-  // then answers MCP `initialize` and the `fixture_skill` tools/call.
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+
+  // Real production materializers (dynamic imports: at the issue base these
+  // entry points exist but mint bare headers / no scoped grants, so the
+  // assertions below fail behaviorally there instead of on a missing module).
+  const { prepareWorkerDeckConnection, releaseWorkerDeckConnection, verifyWorkerDeckConnection } =
+    await import("../adapters/agent-deck-bind.js");
+  const { roleCeiling } = await import("@agent-dealer/shared");
+  const { prepareMuseAttempt } = await import("./muse-config.js");
+  const { parse: parseToml } = await import("smol-toml");
+  let grantModule: typeof import("./scoped-grant.js") | undefined;
+  try {
+    grantModule = await import("./scoped-grant.js");
+  } catch {
+    grantModule = undefined;
+  }
+  const { DeckGrantIssuer, adoptRemoteDeckGrant } = grantModule ?? {};
+
+  // Grant authority double: owns the token registry (file-backed, like Deck's
+  // own store). It *issues* tokens and records revocations; the Deck double
+  // below consults this same registry per request.
+  const authorityStatePath = path.join(dir, "authority-state.json");
+  type AuthorityRecord = {
+    state: "active" | "revoked";
+    deckId: string;
+    workspace: string;
+    runtime: string;
+    sessionId: string | null;
+  };
+  const readAuthority = (): Record<string, AuthorityRecord> => {
+    try {
+      return JSON.parse(fs.readFileSync(authorityStatePath, "utf8")) as Record<string, AuthorityRecord>;
+    } catch {
+      return {};
+    }
+  };
+  let authSeq = 0;
+  const authority = {
+    issue: async (scope: { deckId: string; workspace: string; runtime: string; sessionId?: string | null }) => {
+      const token = `dgr_authority_${++authSeq}`;
+      const records = readAuthority();
+      records[token] = {
+        state: "active",
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+      };
+      fs.writeFileSync(authorityStatePath, JSON.stringify(records));
+      return {
+        token,
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+        binding: "worker" as const,
+        expiresAt: Date.now() + 3_600_000,
+      };
+    },
+    revoke: async (token: string) => {
+      const records = readAuthority();
+      if (records[token]) {
+        records[token] = { ...records[token], state: "revoked" };
+        fs.writeFileSync(authorityStatePath, JSON.stringify(records));
+      }
+    },
+  };
+  const tombstoneDir = path.join(dir, "grant-tombstones");
+  const issuer = DeckGrantIssuer
+    ? new DeckGrantIssuer({ authority, tombstoneDir })
+    : (authority as never);
+
+  // Deck preflight channel double: answers the bound-deck/playbook verifies.
+  // (Issuance goes through the injected issuer's authority above — the same
+  // `DeckGrantAuthority` interface the production HTTP/MCP adapters serve.)
+  const channelDouble = async (name: string, args: Record<string, unknown>) => {
+    if (name === "get_bound_deck") {
+      return { content: [{ type: "text" as const, text: JSON.stringify({ id: "deck-1300", name: "fixture-deck" }) }] };
+    }
+    if (name === "get_playbook") {
+      return { content: [{ type: "text" as const, text: JSON.stringify({ id: args.playbook_id }) }] };
+    }
+    throw new Error(`unexpected deck channel call ${name}`);
+  };
+  const policy = roleCeiling("reviewer");
+
+  // Deck double: line-delimited JSON-RPC over stdio. Validates the presented
+  // grant headers against the AUTHORITY's registry file on every request
+  // (active token, scope match; Authorization/admin refused), then answers
+  // MCP `initialize` and the `fixture_skill` tools/call.
   const doublePath = path.join(dir, "deck-double.cjs");
   fs.writeFileSync(
     doublePath,
     [
       'const fs = require("node:fs");',
-      'const state = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));',
+      'const statePath = process.argv[2];',
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
       "  let msg; try { msg = JSON.parse(line); } catch { return; }",
       "  const h = (msg.params && msg.params.headers) || {};",
       "  const keys = Object.keys(h).map((k) => k.toLowerCase());",
-      '  const bad = !state.acceptedTokens.includes(h["x-agent-deck-grant"]) || h["x-agent-deck-deck-id"] !== state.deckId || h["x-agent-deck-workspace"] !== state.workspace || keys.includes("authorization") || keys.some((k) => k.includes("admin"));',
+      '  const registry = JSON.parse(fs.readFileSync(statePath, "utf8"));',
+      '  const rec = registry[h["x-agent-deck-grant"]] || {};',
+      '  const bad = rec.state !== "active" || h["x-agent-deck-deck-id"] !== rec.deckId || h["x-agent-deck-workspace"] !== rec.workspace || keys.includes("authorization") || keys.some((k) => k.includes("admin"));',
       '  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");',
       '  const replyErr = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32001, message } }) + "\\n");',
       '  if (bad) return replyErr("grant rejected");',
@@ -686,9 +775,9 @@ test("NOT-1300 allowlisted env + scoped grant gate: absent/consumed/revoked prev
     ].join("\n"),
     { mode: 0o700 }
   );
-  // Fixture worker: reads its materialized profile (worker binding headers),
-  // connects to the Deck double, invokes the fixture skill over JSON-RPC, and
-  // records what it actually presented plus its (allowlisted) environment.
+  // Fixture worker: reads the profile headers the test extracted from the real
+  // materialized config, connects to the Deck double, invokes the fixture
+  // skill over JSON-RPC, and records what it actually presented plus its env.
   const worker = path.join(dir, "worker.cjs");
   fs.writeFileSync(
     worker,
@@ -715,22 +804,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: absent/consumed/revoked prev
     { mode: 0o700 }
   );
   const profilePath = path.join(dir, "profile.json");
-  const statePath = path.join(dir, "deck-state.json");
-  const writeProfile = (grantToken: string) => {
-    const headers = workerDeckBindingHeaders({ deckId: "deck-1300", workspace: dir, grantToken });
-    fs.writeFileSync(profilePath, JSON.stringify({ headers, doublePath, statePath }));
-    fs.writeFileSync(statePath, JSON.stringify({ acceptedTokens: [grantToken], deckId: "deck-1300", workspace: dir }));
-    return headers;
-  };
-  const receiptPath = path.join(dir, "receipt.json");
   const scope = { deckId: "deck-1300", workspace: dir, runtime: "claude_code", sessionId };
-  const spawnOpts = (logPath: string) => ({
-    logPath,
-    timeoutMs: 5000,
-    runtime: "claude_code",
-    sessionId,
-    requireDeckGrant: true,
-  });
 
   process.env.LINEAR_API_KEY = "lin-sentinel-1300";
   process.env.AGENT_DEALER_DAEMON_SECRET = "daemon-sentinel-1300";
@@ -739,135 +813,324 @@ test("NOT-1300 allowlisted env + scoped grant gate: absent/consumed/revoked prev
     delete process.env.AGENT_DEALER_DAEMON_SECRET;
   });
 
-  // NOT-1300 boundary: a Runner payload with no worker binding is refused
-  // fail-closed (never silently represented as worker).
-  await t.test("Runner grant without a worker binding is refused", () => {
-    assert.throws(
-      () =>
-        adoptRemoteDeckGrant({
+  const assertWorkerHeaders = (
+    headers: Record<string, string>,
+    grant: { token: string },
+    workspace: string,
+    runtime: string
+  ) => {
+    assert.equal(headers["x-agent-deck-grant"], grant.token, `${runtime}: materialized profile carries the authority-issued grant`);
+    assert.equal(headers["x-agent-deck-deck-id"], "deck-1300", `${runtime}: deck scope`);
+    assert.equal(headers["x-agent-deck-workspace"], workspace, `${runtime}: workspace scope`);
+    assert.equal("Authorization" in headers, false, `${runtime}: no Authorization header`);
+    assert.equal(
+      Object.keys(headers).some((k) => /authorization|admin/i.test(k)),
+      false,
+      `${runtime}: no admin binding`
+    );
+    assert.equal(readAuthority()[grant.token]?.state, "active", `${runtime}: token issued and active at the authority`);
+  };
+
+  const spawnWithProfile = async (
+    runtime: string,
+    workspace: string,
+    headers: Record<string, string>,
+    grant: Parameters<typeof spawnCli>[4]["deckGrant"],
+    label: string
+  ) => {
+    fs.writeFileSync(profilePath, JSON.stringify({ headers, doublePath, statePath: authorityStatePath }));
+    const receiptPath = path.join(workspace, "receipt.json");
+    const res = await spawnCli(`t1300-${label}`, worker, [], workspace, {
+      logPath: path.join(dir, `${label}.ndjson`),
+      timeoutMs: 5000,
+      runtime,
+      sessionId,
+      requireDeckGrant: true,
+      deckGrant: grant,
+      env: { FIXTURE_DECK_PROFILE: profilePath },
+    });
+    assert.equal(res.exitCode, 0, `${runtime} fixture skill call failed: ${res.transcript}`);
+    assert.match(res.transcript, /skill:skill-ok:worker/);
+    const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
+    assert.equal(receipt.linear, false, "sentinel LINEAR_API_KEY never reaches the child");
+    assert.equal(receipt.daemon, false, "unrelated daemon variable never reaches the child");
+    assert.equal(receipt.pathOk, true, "allowlisted PATH retained");
+    assert.equal(receipt.homeOk, true, "allowlisted HOME (login path) retained");
+    assert.equal(receipt.skill, "skill-ok", "skill result came from the Deck double's tools/call answer");
+    assert.equal(receipt.binding, "worker", "double answered under the approved worker binding");
+    assert.equal(receipt.deckId, "deck-1300");
+    assert.equal(receipt.grantHeader, grant?.token, "worker presented the scoped grant header to Deck");
+    assert.equal(receipt.hasAuth, false, "no Authorization presented to Deck");
+    assert.equal(receipt.hasAdmin, false, "no admin binding presented to Deck");
+    assert.equal(receipt.server, "agent-deck-double", "worker actually connected to the Deck double");
+    fs.rmSync(receiptPath, { force: true });
+  };
+
+  // Absent grant prevents spawn: no child, no receipt, no log.
+  const absentLog = path.join(dir, "absent.ndjson");
+  await assert.rejects(
+    spawnCli("t1300-absent", worker, [], dir, {
+      logPath: absentLog,
+      timeoutMs: 5000,
+      runtime: "claude_code",
+      sessionId,
+      requireDeckGrant: true,
+    }),
+    { code: "deck_grant_missing" }
+  );
+  assert.equal(fs.existsSync(path.join(dir, "receipt.json")), false, "absent grant: no child ran");
+  assert.equal(fs.existsSync(absentLog), false, "absent grant: no spawn started");
+
+  // No authority configured: local issuance fails closed at the preflight —
+  // Dealer never fabricates a token to fall back on.
+  const noAuthorityIssuer = DeckGrantIssuer ? new DeckGrantIssuer({ tombstoneDir }) : issuer;
+  const absentPrepared = await prepareWorkerDeckConnection({
+    deckId: "deck-1300",
+    worktreePath: dir,
+    runtime: "claude_code",
+    policy,
+    sessionId,
+    grantIssuer: noAuthorityIssuer,
+    verifyCallTool: channelDouble,
+  });
+  assert.equal(absentPrepared.ok, false, "no authority: preflight fails closed");
+  if (!absentPrepared.ok) assert.match(absentPrepared.reason, /deck_grant_missing/);
+
+  // claude_code: real `--mcp-config` materializer.
+  const preparedClaude = await prepareWorkerDeckConnection({
+    deckId: "deck-1300",
+    worktreePath: dir,
+    runtime: "claude_code",
+    policy,
+    sessionId,
+    grantIssuer: issuer,
+    verifyCallTool: channelDouble,
+  });
+  assert.equal(preparedClaude.ok, true, preparedClaude.ok ? "" : preparedClaude.reason);
+  if (!preparedClaude.ok) throw new Error("unreachable");
+  const claudeHeaders = (
+    JSON.parse(fs.readFileSync(preparedClaude.mcpConfigPath, "utf8")) as {
+      mcpServers: Record<string, { headers: Record<string, string> }>;
+    }
+  ).mcpServers["agent-deck"].headers;
+  assertWorkerHeaders(claudeHeaders, preparedClaude.deckGrant, dir, "claude_code");
+  await spawnWithProfile("claude_code", dir, claudeHeaders, preparedClaude.deckGrant, "claude");
+
+  // Terminal consumption prevents reuse of the claude grant.
+  await assert.rejects(
+    spawnCli("t1300-reuse", worker, [], dir, {
+      logPath: path.join(dir, "reuse.ndjson"),
+      timeoutMs: 5000,
+      runtime: "claude_code",
+      sessionId,
+      requireDeckGrant: true,
+      deckGrant: preparedClaude.deckGrant,
+    }),
+    { code: "deck_grant_consumed" }
+  );
+  assert.equal(fs.existsSync(path.join(dir, "receipt.json")), false, "consumed grant never spawns again");
+  await releaseWorkerDeckConnection({ mcpConfigPath: preparedClaude.mcpConfigPath, deckGrant: preparedClaude.deckGrant });
+
+  // codex_local: real CODEX_HOME config.toml materializer.
+  const preparedCodex = await prepareWorkerDeckConnection({
+    deckId: "deck-1300",
+    worktreePath: dir,
+    runtime: "codex_local",
+    policy,
+    sessionId,
+    grantIssuer: issuer,
+    verifyCallTool: channelDouble,
+  });
+  assert.equal(preparedCodex.ok, true, preparedCodex.ok ? "" : preparedCodex.reason);
+  if (!preparedCodex.ok) throw new Error("unreachable");
+  const codexToml = parseToml(fs.readFileSync(path.join(preparedCodex.mcpConfigPath, "config.toml"), "utf8")) as {
+    mcp_servers: Record<string, { http_headers?: Record<string, string> }>;
+  };
+  const codexHeaders = codexToml.mcp_servers["agent-deck"].http_headers ?? {};
+  assertWorkerHeaders(codexHeaders, preparedCodex.deckGrant, dir, "codex_local");
+  assert.equal(preparedCodex.mcpEnv?.CODEX_HOME, preparedCodex.mcpConfigPath);
+  await spawnWithProfile("codex_local", dir, codexHeaders, preparedCodex.deckGrant, "codex");
+  await releaseWorkerDeckConnection({ mcpConfigPath: preparedCodex.mcpConfigPath, deckGrant: preparedCodex.deckGrant });
+
+  // cursor_local: real `.cursor/mcp.json` materializer (inside the git worktree).
+  const preparedCursor = await prepareWorkerDeckConnection({
+    deckId: "deck-1300",
+    worktreePath: dir,
+    runtime: "cursor_local",
+    policy,
+    sessionId,
+    grantIssuer: issuer,
+    verifyCallTool: channelDouble,
+  });
+  assert.equal(preparedCursor.ok, true, preparedCursor.ok ? "" : preparedCursor.reason);
+  if (!preparedCursor.ok) throw new Error("unreachable");
+  const cursorHeaders = (
+    JSON.parse(fs.readFileSync(preparedCursor.mcpConfigPath, "utf8")) as {
+      mcpServers: Record<string, { headers: Record<string, string> }>;
+    }
+  ).mcpServers["agent-deck"].headers;
+  assertWorkerHeaders(cursorHeaders, preparedCursor.deckGrant, dir, "cursor_local");
+  await spawnWithProfile("cursor_local", dir, cursorHeaders, preparedCursor.deckGrant, "cursor");
+  await releaseWorkerDeckConnection({ mcpConfigPath: preparedCursor.mcpConfigPath, deckGrant: preparedCursor.deckGrant });
+
+  // muse_code: real preflight (`verifyWorkerDeckConnection`) + real Muse
+  // settings generation (`prepareMuseAttempt`).
+  const museWt = path.join(dir, "muse-worktree");
+  const museBaseDir = path.join(dir, "muse-attempts");
+  fs.mkdirSync(museWt, { recursive: true });
+  fs.mkdirSync(museBaseDir, { recursive: true });
+  const verifiedMuse = await verifyWorkerDeckConnection({
+    deckId: "deck-1300",
+    worktreePath: museWt,
+    runtime: "muse_code",
+    sessionId,
+    grantIssuer: issuer,
+    callTool: channelDouble,
+  });
+  assert.equal(verifiedMuse.ok, true, verifiedMuse.ok ? "" : verifiedMuse.reason);
+  if (!verifiedMuse.ok) throw new Error("unreachable");
+  const museAttempt = prepareMuseAttempt({
+    role: "developer",
+    worktreePath: museWt,
+    baseDir: museBaseDir,
+    agentDeck: {
+      url: "http://127.0.0.1:42220/mcp",
+      deckId: "deck-1300",
+      workspace: museWt,
+      grantToken: verifiedMuse.deckGrant.token,
+    },
+    credential: { kind: "api-key", apiKey: "mk-test-1300-fixture-key" },
+    sessionId,
+    prompt: "Implement the fixture skill",
+    maxModelSteps: 10,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? dir },
+  });
+  try {
+    const museHeaders = museAttempt.settings.mcpServers["agent-deck"].headers;
+    const onDisk = JSON.parse(fs.readFileSync(museAttempt.settingsPath, "utf8")) as typeof museAttempt.settings;
+    assert.deepEqual(onDisk.mcpServers["agent-deck"].headers, museHeaders, "muse_code: on-disk settings carry the same headers");
+    assertWorkerHeaders(museHeaders, verifiedMuse.deckGrant, museWt, "muse_code");
+    await spawnWithProfile("muse_code", museWt, museHeaders, verifiedMuse.deckGrant, "muse");
+  } finally {
+    museAttempt.cleanup();
+  }
+
+  // Revocation is terminal at the authority AND across a Dealer restart:
+  // revoke reaches the authority registry, a fresh issuer (restart) still
+  // refuses the re-presented Runner payload, and direct presentation of the
+  // revoked token to the Deck double (bypassing Dealer's spawn gate) is
+  // refused by the double consulting that same authority registry.
+  assert.ok(DeckGrantIssuer && adoptRemoteDeckGrant, "scoped-grant module must exist for the revocation boundary");
+  if (!DeckGrantIssuer || !adoptRemoteDeckGrant) throw new Error("unreachable");
+  const revokedGrant = await issuer.issueLocal(scope);
+  await revokedGrant.revoke();
+  assert.equal(readAuthority()[revokedGrant.token]?.state, "revoked", "revocation reached the grant authority");
+  await assert.rejects(
+    spawnCli("t1300-revoked", worker, [], dir, {
+      logPath: path.join(dir, "revoked.ndjson"),
+      timeoutMs: 5000,
+      runtime: "claude_code",
+      sessionId,
+      requireDeckGrant: true,
+      deckGrant: revokedGrant,
+    }),
+    { code: "deck_grant_revoked" }
+  );
+  const revokedPayload = {
+    token: revokedGrant.token,
+    deckId: scope.deckId,
+    workspace: dir,
+    runtime: "claude_code",
+    sessionId,
+    binding: "worker" as const,
+    expiresAt: revokedGrant.expiresAt,
+  };
+  assert.throws(() => adoptRemoteDeckGrant(revokedPayload, issuer).assertUsable(scope), { code: "deck_grant_revoked" });
+  const restartedIssuer = new DeckGrantIssuer({ authority, tombstoneDir });
+  assert.throws(
+    () => adoptRemoteDeckGrant(revokedPayload, restartedIssuer).assertUsable(scope),
+    { code: "deck_grant_revoked" }
+  );
+  assert.equal(fs.existsSync(path.join(dir, "receipt.json")), false, "revoked grant never spawns");
+  fs.writeFileSync(
+    profilePath,
+    JSON.stringify({
+      headers: { ...claudeHeaders, "x-agent-deck-grant": revokedGrant.token },
+      doublePath,
+      statePath: authorityStatePath,
+    })
+  );
+  const direct = await spawnCli("t1300-direct-revoked", worker, [], dir, {
+    logPath: path.join(dir, "direct-revoked.ndjson"),
+    timeoutMs: 5000,
+    runtime: "claude_code",
+    sessionId,
+    env: { FIXTURE_DECK_PROFILE: profilePath },
+  });
+  assert.notEqual(direct.exitCode, 0, "direct presentation of a revoked token must fail at Deck");
+  assert.match(
+    fs.readFileSync(path.join(dir, "direct-revoked.ndjson"), "utf8"),
+    /skill-call-failed: grant rejected/,
+    "the Deck double refused the revoked token (stderr lands in the spawn log)"
+  );
+  assert.equal(fs.existsSync(path.join(dir, "receipt.json")), false, "revoked token answered no skill call");
+
+  // Runner-issued (typed) grant adopted remotely runs the fixture skill
+  // within profile through the real claude materializer.
+  const remoteIssued = await authority.issue(scope);
+  const preparedRemote = await prepareWorkerDeckConnection({
+    deckId: "deck-1300",
+    worktreePath: dir,
+    runtime: "claude_code",
+    policy,
+    sessionId,
+    grantIssuer: issuer,
+    deckGrantPayload: remoteIssued,
+    verifyCallTool: channelDouble,
+  });
+  assert.equal(preparedRemote.ok, true, preparedRemote.ok ? "" : preparedRemote.reason);
+  if (!preparedRemote.ok) throw new Error("unreachable");
+  const remoteHeaders = (
+    JSON.parse(fs.readFileSync(preparedRemote.mcpConfigPath, "utf8")) as {
+      mcpServers: Record<string, { headers: Record<string, string> }>;
+    }
+  ).mcpServers["agent-deck"].headers;
+  assertWorkerHeaders(remoteHeaders, preparedRemote.deckGrant, dir, "claude_code (Runner grant)");
+  await spawnWithProfile("claude_code", dir, remoteHeaders, preparedRemote.deckGrant, "remote");
+  await releaseWorkerDeckConnection({
+    mcpConfigPath: preparedRemote.mcpConfigPath,
+    deckGrant: preparedRemote.deckGrant,
+  });
+
+  // Fail-closed bindings: admin and missing-binding payloads are refused.
+  assert.throws(
+    () =>
+      adoptRemoteDeckGrant(
+        {
+          token: "dgr_admin_1300",
+          deckId: scope.deckId,
+          workspace: dir,
+          runtime: "claude_code",
+          binding: "admin",
+          expiresAt: Date.now() + 60_000,
+        } as never,
+        issuer
+      ),
+    { code: "deck_grant_scope_mismatch" }
+  );
+  assert.throws(
+    () =>
+      adoptRemoteDeckGrant(
+        {
           token: "dgr_nobind_1300",
           deckId: scope.deckId,
           workspace: dir,
           runtime: "claude_code",
           sessionId,
           expiresAt: Date.now() + 60_000,
-        }),
-      { code: "deck_grant_scope_mismatch" }
-    );
-  });
-
-  // NOT-1300 boundary: revocation is terminal for the token, not one object —
-  // re-adopting the same payload after revocation cannot resurrect it.
-  await t.test("revoked grant cannot be reused via a re-adopted copy of the same token", async () => {
-    const issued = mintLocalDeckGrant(scope);
-    const payload = {
-      token: issued.token,
-      deckId: scope.deckId,
-      workspace: dir,
-      runtime: "claude_code",
-      sessionId,
-      binding: "worker",
-      expiresAt: issued.expiresAt,
-    };
-    issued.revoke();
-    const copy = adoptRemoteDeckGrant(payload);
-    assert.throws(() => copy.assertUsable(scope), { code: "deck_grant_revoked" });
-    await assert.rejects(
-      spawnCli("t1300-readopt-revoked", worker, [], dir, {
-        ...spawnOpts(path.join(dir, "readopt-revoked.ndjson")),
-        deckGrant: copy,
-      }),
-      { code: "deck_grant_revoked" }
-    );
-    assert.equal(fs.existsSync(receiptPath), false, "re-adopted revoked grant never spawns");
-  });
-
-  // Absent grant prevents spawn: no child, no receipt, no log.
-  const absentLog = path.join(dir, "absent.ndjson");
-  await assert.rejects(spawnCli("t1300-absent", worker, [], dir, spawnOpts(absentLog)), {
-    code: "deck_grant_missing",
-  });
-  assert.equal(fs.existsSync(receiptPath), false, "absent grant: no child ran");
-  assert.equal(fs.existsSync(absentLog), false, "absent grant: no spawn started");
-
-  // Local grant: approved worker binding headers (grant present, admin absent).
-  const grant = mintLocalDeckGrant(scope);
-  const headers = workerDeckBindingHeaders({ deckId: scope.deckId, workspace: dir, grantToken: grant.token });
-  assert.equal(headers["x-agent-deck-deck-id"], "deck-1300");
-  assert.equal(headers["x-agent-deck-grant"], grant.token);
-  assert.equal(Object.keys(headers).some((k) => k.toLowerCase().includes("admin")), false, "no admin binding");
-  assert.equal("Authorization" in headers, false, "no Authorization header");
-
-  // Fixture skill call works within profile: the worker connects to the Deck
-  // double and invokes `fixture_skill` under the grant headers; the double
-  // answers only for the accepted worker binding. Sentinels absent, login
-  // paths kept.
-  writeProfile(grant.token);
-  const ok = await spawnCli("t1300-local", worker, [], dir, {
-    ...spawnOpts(path.join(dir, "local.ndjson")),
-    deckGrant: grant,
-    env: { FIXTURE_DECK_PROFILE: profilePath },
-  });
-  assert.equal(ok.exitCode, 0, `fixture skill call failed: ${ok.transcript}`);
-  assert.match(ok.transcript, /skill:skill-ok:worker/);
-  const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
-  assert.equal(receipt.linear, false, "sentinel LINEAR_API_KEY never reaches the child");
-  assert.equal(receipt.daemon, false, "unrelated daemon variable never reaches the child");
-  assert.equal(receipt.pathOk, true, "allowlisted PATH retained");
-  assert.equal(receipt.homeOk, true, "allowlisted HOME (login path) retained");
-  assert.equal(receipt.skill, "skill-ok", "skill result came from the Deck double's tools/call answer");
-  assert.equal(receipt.binding, "worker", "double answered under the approved worker binding");
-  assert.equal(receipt.deckId, "deck-1300");
-  assert.equal(receipt.grantHeader, grant.token, "worker presented the scoped grant header to Deck");
-  assert.equal(receipt.hasAuth, false, "no Authorization presented to Deck");
-  assert.equal(receipt.hasAdmin, false, "no admin binding presented to Deck");
-  assert.equal(receipt.server, "agent-deck-double", "worker actually connected to the Deck double");
-
-  // Terminal consumption prevents reuse; revocation prevents first use.
-  fs.rmSync(receiptPath, { force: true });
-  await assert.rejects(
-    spawnCli("t1300-reuse", worker, [], dir, { ...spawnOpts(path.join(dir, "reuse.ndjson")), deckGrant: grant }),
-    { code: "deck_grant_consumed" }
-  );
-  const revoked = mintLocalDeckGrant(scope);
-  revoked.revoke();
-  await assert.rejects(
-    spawnCli("t1300-revoked", worker, [], dir, { ...spawnOpts(path.join(dir, "revoked.ndjson")), deckGrant: revoked }),
-    { code: "deck_grant_revoked" }
-  );
-  assert.equal(fs.existsSync(receiptPath), false, "consumed/revoked grants never spawn");
-
-  // Runner-issued grant adopted remotely runs within profile; admin refused.
-  const remote = adoptRemoteDeckGrant({
-    token: "dgr_remote_1300",
-    deckId: scope.deckId,
-    workspace: dir,
-    runtime: "claude_code",
-    sessionId,
-    binding: "worker",
-    expiresAt: Date.now() + 60_000,
-  });
-  writeProfile(remote.token);
-  const remoteOk = await spawnCli("t1300-remote", worker, [], dir, {
-    ...spawnOpts(path.join(dir, "remote.ndjson")),
-    deckGrant: remote,
-    env: { FIXTURE_DECK_PROFILE: profilePath },
-  });
-  assert.equal(remoteOk.exitCode, 0, `remote fixture skill call failed: ${remoteOk.transcript}`);
-  assert.match(remoteOk.transcript, /skill:skill-ok:worker/);
-  const remoteReceipt = JSON.parse(fs.readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
-  assert.equal(remoteReceipt.skill, "skill-ok", "Runner-grant skill call answered by the Deck double");
-  assert.equal(remoteReceipt.grantHeader, remote.token, "worker presented the Runner-issued grant to Deck");
-  assert.throws(
-    () =>
-      adoptRemoteDeckGrant({
-        token: "dgr_admin_1300",
-        deckId: scope.deckId,
-        workspace: dir,
-        runtime: "claude_code",
-        binding: "admin",
-        expiresAt: Date.now() + 60_000,
-      }),
+        } as never,
+        issuer
+      ),
     { code: "deck_grant_scope_mismatch" }
   );
 });

@@ -35,6 +35,20 @@ function errorResult(msg: string) {
   return { isError: true, content: [{ type: "text", text: msg }] };
 }
 
+/** NOT-1300: the stub Deck *issues* scoped grants (authority side) — Dealer never mints tokens. */
+let grantSeq = 0;
+function grantTextResult(args: Record<string, unknown>) {
+  return textResult({
+    token: `dgr_test_${Math.random().toString(36).slice(2)}${++grantSeq}`,
+    deckId: args.deckId,
+    workspace: args.workspace,
+    runtime: args.runtime,
+    sessionId: args.sessionId ?? null,
+    binding: "worker",
+    expiresAt: Date.now() + 3_600_000,
+  });
+}
+
 const BASE_OPTS = {
   deckId: DECK,
   worktreePath: WT,
@@ -51,7 +65,8 @@ test("prepareWorkerDeckConnection verifies and writes a claude MCP config with d
   const result = await prepareWorkerDeckConnection({
     policy: DENIED,
     ...BASE_OPTS,
-    verifyCallTool: async (name) => {
+    verifyCallTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       verifyCalled = true;
       assert.equal(name, "get_bound_deck");
       return textResult({ id: DECK, name: "personal-dev" });
@@ -79,6 +94,7 @@ test("verifyWorkerDeckConnection preflights Muse without materializing any MCP c
     deckId: DECK,
     worktreePath: WT,
     callTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       calls.push(name);
       if (name === "get_bound_deck") return textResult({ id: DECK, name: "personal-dev" });
       return textResult({ id: args.playbook_id });
@@ -92,7 +108,7 @@ test("verifyWorkerDeckConnection maps a wrong deck to infra_failure and silence 
   const wrong = await verifyWorkerDeckConnection({
     deckId: DECK,
     worktreePath: WT,
-    callTool: async () => textResult({ id: "some-other-deck-id" }),
+    callTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: "some-other-deck-id" })),
   });
   assert.equal(wrong.ok, false);
   if (!wrong.ok) {
@@ -119,6 +135,7 @@ test("verifyWorkerDeckConnection maps a missing configured playbook to infra_fai
     worktreePath: WT,
     playbookIds: ["pb-required"],
     callTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       if (name === "get_bound_deck") return textResult({ id: DECK, name: "personal-dev" });
       return errorResult(`playbook ${(args as { playbook_id: string }).playbook_id} not found`);
     },
@@ -131,13 +148,14 @@ test("verifyWorkerDeckConnection maps a missing configured playbook to infra_fai
 });
 
 test("prepareWorkerDeckConnection refuses Muse Code before writing any MCP config or verifying (NOT-278)", async () => {
-  let verifyCalled = false;
+  const calls: string[] = [];
   const result = await prepareWorkerDeckConnection({
     policy: DENIED,
     ...BASE_OPTS,
     runtime: "muse_code",
-    verifyCallTool: async () => {
-      verifyCalled = true;
+    verifyCallTool: async (name, args) => {
+      calls.push(name);
+      if (name === "request_deck_grant") return grantTextResult(args);
       return textResult({ id: DECK });
     },
   });
@@ -146,14 +164,16 @@ test("prepareWorkerDeckConnection refuses Muse Code before writing any MCP confi
     assert.equal(result.kind, "infra_failure");
     assert.match(result.reason, /Muse Code does not support Agent Deck MCP/);
   }
-  assert.equal(verifyCalled, false);
+  // NOT-1300: the grant is requested (and revoked on the refusal) — but no
+  // verification call is made and no MCP config is written for Muse here.
+  assert.deepEqual(calls, ["request_deck_grant", "revoke_deck_grant"]);
 });
 
 test("prepareWorkerDeckConnection rejects when get_bound_deck reports a different deck", async () => {
   const result = await prepareWorkerDeckConnection({
     policy: DENIED,
     ...BASE_OPTS,
-    verifyCallTool: async () => textResult({ id: "some-other-deck-id" }),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: "some-other-deck-id" })),
   });
   assert.equal(result.ok, false);
   if (!result.ok) {
@@ -166,7 +186,7 @@ test("prepareWorkerDeckConnection returns infra_failure when verify fails", asyn
   const result = await prepareWorkerDeckConnection({
     policy: DENIED,
     ...BASE_OPTS,
-    verifyCallTool: async () => errorResult("no session"),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : errorResult("no session")),
   });
   assert.equal(result.ok, false);
   if (!result.ok) {
@@ -182,6 +202,7 @@ test("prepareWorkerDeckConnection preflights every configured playbook before sp
     ...BASE_OPTS,
     playbookIds: ["pb-review", "pb-security", "pb-review"],
     verifyCallTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       calls.push({ name, args });
       if (name === "get_bound_deck") return textResult({ id: DECK });
       return textResult({ id: args.playbook_id });
@@ -202,8 +223,12 @@ test("prepareWorkerDeckConnection fails closed when a configured playbook is una
     policy: DENIED,
     ...BASE_OPTS,
     playbookIds: ["pb-required"],
-    verifyCallTool: async (name) =>
-      name === "get_bound_deck" ? textResult({ id: DECK }) : errorResult("playbook missing"),
+    verifyCallTool: async (name, args) =>
+      name === "request_deck_grant"
+        ? grantTextResult(args)
+        : name === "get_bound_deck"
+          ? textResult({ id: DECK })
+          : errorResult("playbook missing"),
   });
 
   assert.equal(result.ok, false);
@@ -220,6 +245,7 @@ test("prepareWorkerDeckConnection shares one timeout budget across all preflight
     playbookIds: ["pb-one", "pb-two"],
     timeoutMs: 40,
     verifyCallTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       if (name === "get_bound_deck") return textResult({ id: DECK });
       await new Promise((resolve) => setTimeout(resolve, 25));
       return textResult({ id: args.playbook_id });
@@ -235,7 +261,7 @@ test("prepareWorkerDeckConnection for codex_local writes http_headers (no bearer
     policy: DENIED,
     ...BASE_OPTS,
     runtime: "codex_local",
-    verifyCallTool: async () => textResult({ id: DECK }),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
   });
   assert.equal(result.ok, true);
   if (result.ok) {
@@ -259,7 +285,7 @@ test("the codex scoped config carries the send-gate denial, and drops it only wh
     policy: DENIED,
     ...BASE_OPTS,
     runtime: "codex_local",
-    verifyCallTool: async () => textResult({ id: DECK }),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
   });
   assert.equal(denied.ok, true);
   if (denied.ok) {
@@ -291,7 +317,7 @@ test("the codex scoped config carries the send-gate denial, and drops it only wh
     policy: { ...DENIED, outboundMutation: true },
     ...BASE_OPTS,
     runtime: "codex_local",
-    verifyCallTool: async () => textResult({ id: DECK }),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
   });
   assert.equal(allowed.ok, true);
   if (allowed.ok) {
@@ -324,7 +350,7 @@ test("prepareWorkerDeckConnection for codex_local symlinks ambient auth.json and
     policy: DENIED,
       ...BASE_OPTS,
       runtime: "codex_local",
-      verifyCallTool: async () => textResult({ id: DECK }),
+      verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
     });
     assert.equal(result.ok, true);
     if (result.ok) {
@@ -363,7 +389,7 @@ test("prepareWorkerDeckConnection for codex_local tolerates no ambient auth.json
     policy: DENIED,
       ...BASE_OPTS,
       runtime: "codex_local",
-      verifyCallTool: async () => textResult({ id: DECK }),
+      verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
     });
     assert.equal(result.ok, true);
     if (result.ok) {
@@ -396,7 +422,7 @@ test("prepareWorkerDeckConnection for cursor_local writes mcp.json and excludes 
       deckId: DECK,
       worktreePath: repo,
       runtime: "cursor_local",
-      verifyCallTool: async () => textResult({ id: DECK }),
+      verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
     });
     assert.equal(result.ok, true);
     if (result.ok) {
@@ -432,7 +458,7 @@ test("prepareWorkerDeckConnection refuses cursor_local when .cursor/mcp.json is 
       deckId: DECK,
       worktreePath: repo,
       runtime: "cursor_local",
-      verifyCallTool: async () => textResult({ id: DECK }),
+      verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
     });
     assert.equal(result.ok, false);
     if (!result.ok) {
@@ -529,7 +555,11 @@ test("preflight that exhausts its budget with no answer is deck_unavailable", as
     policy: DENIED,
     ...BASE_OPTS,
     timeoutMs: 20,
-    verifyCallTool: () => new Promise(() => {}),
+    verifyCallTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
+      if (name === "revoke_deck_grant") return textResult({ ok: true });
+      return new Promise(() => {});
+    },
   });
 
   assert.equal(result.ok, false);
@@ -562,7 +592,7 @@ test("a deck that answers, reporting its own upstream as dead, is not mistaken f
   const result = await prepareWorkerDeckConnection({
     policy: DENIED,
     ...BASE_OPTS,
-    verifyCallTool: async () => errorResult("fetch failed"),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : errorResult("fetch failed")),
   });
 
   assert.equal(result.ok, false);
@@ -577,7 +607,8 @@ test("a deck that loses the connection mid-playbook is deck_unavailable", async 
     policy: DENIED,
     ...BASE_OPTS,
     playbookIds: ["pb-review"],
-    verifyCallTool: async (name) => {
+    verifyCallTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       if (name === "get_bound_deck") return textResult({ id: DECK });
       throw fetchFailed("ECONNRESET");
     },
@@ -597,7 +628,8 @@ test("prepareWorkerDeckConnection writes the exact correlation header for claude
     policy: DENIED,
     ...BASE_OPTS,
     correlationId: CORRELATION_ID,
-    verifyCallTool: async (name) => {
+    verifyCallTool: async (name, args) => {
+      if (name === "request_deck_grant") return grantTextResult(args);
       assert.equal(name, "get_bound_deck");
       return textResult({ id: DECK, name: "personal-dev" });
     },
@@ -615,7 +647,7 @@ test("prepareWorkerDeckConnection omits the correlation header when the session 
   const result = await prepareWorkerDeckConnection({
     policy: DENIED,
     ...BASE_OPTS,
-    verifyCallTool: async () => textResult({ id: DECK, name: "personal-dev" }),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK, name: "personal-dev" })),
   });
   assert.equal(result.ok, true);
   if (result.ok) {
@@ -632,7 +664,7 @@ test("prepareWorkerDeckConnection writes the exact correlation header for codex_
     ...BASE_OPTS,
     runtime: "codex_local",
     correlationId: CORRELATION_ID,
-    verifyCallTool: async () => textResult({ id: DECK }),
+    verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
   });
   assert.equal(result.ok, true);
   if (result.ok) {
@@ -652,7 +684,7 @@ test("prepareWorkerDeckConnection writes the exact correlation header for cursor
       worktreePath: repo,
       runtime: "cursor_local",
       correlationId: CORRELATION_ID,
-      verifyCallTool: async () => textResult({ id: DECK }),
+      verifyCallTool: async (name, args) => (name === "request_deck_grant" ? grantTextResult(args) : textResult({ id: DECK })),
     });
     assert.equal(result.ok, true);
     if (result.ok) {

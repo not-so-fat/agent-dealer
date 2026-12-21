@@ -18,7 +18,13 @@ import { isMetaClaudeCodeSession } from "@agent-dealer/shared";
 import { getTemporalLogsDir, getWorkerMcpConfigDir } from "../paths.js";
 import { resolveClaudeBin, resolveCodexBin, resolveCursorBin, resolveMuseBin } from "../cli-env.js";
 import { spawnCli } from "../runners/spawn-cli.js";
-import { adoptRemoteDeckGrant, type ScopedDeckGrant } from "../runners/scoped-grant.js";
+import {
+  adoptRemoteDeckGrant,
+  type DeckGrantIssuer,
+  type RemoteDeckGrant,
+  type ScopedDeckGrant,
+} from "../runners/scoped-grant.js";
+import { getDefaultDeckGrantIssuer } from "../adapters/deck-grant-authority.js";
 import { prepareEmberClaudeAttempt, type EmberClaudeAttempt } from "../runners/ember-claude.js";
 import { buildDeveloperArgs, buildReviewerArgs } from "./args.js";
 import { assertReviewerReadOnly } from "./permissions.js";
@@ -97,8 +103,10 @@ export interface DeveloperSpawnInput {
    * Absent on infra/test callers that spawn without a deck profile.
    */
   deckGrant?: ScopedDeckGrant;
-  /** NOT-1300: Runner-issued grant wire payload, adopted fail-closed at spawn when no grant object was supplied. */
-  deckGrantPayload?: unknown;
+  /** NOT-1300: typed Runner-issued grant payload, adopted fail-closed at spawn when no grant object was supplied. */
+  deckGrantPayload?: RemoteDeckGrant;
+  /** NOT-1300: issuer to adopt/request grants through (default: shared production issuer). */
+  grantIssuer?: DeckGrantIssuer;
   /** NOT-1300: when true, an absent grant prevents the spawn entirely (production deck-bound attempts). */
   requireDeckGrant?: boolean;
   /** When set, write the NDJSON stream here (NOT-109 live strip / activity sampler). */
@@ -229,7 +237,9 @@ async function spawnWorker(
         // always requires a grant, as does an explicit requireDeckGrant.
         deckGrant:
           input.deckGrant ??
-          (input.deckGrantPayload !== undefined ? adoptRemoteDeckGrant(input.deckGrantPayload) : undefined),
+          (input.deckGrantPayload !== undefined
+            ? adoptRemoteDeckGrant(input.deckGrantPayload, input.grantIssuer ?? getDefaultDeckGrantIssuer())
+            : undefined),
         requireDeckGrant: input.requireDeckGrant ?? Boolean(input.mcpConfigPath),
         redact: ember?.redact,
         signal,

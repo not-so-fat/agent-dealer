@@ -10,6 +10,25 @@ import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
 import { realDeveloperSpawn, realReviewerSpawn } from "./spawn.js";
 import { removeSessionScratchDir, sessionScratchDir } from "../session-scratch.js";
+import { DeckGrantIssuer } from "../runners/scoped-grant.js";
+
+/** NOT-1300: fake grant authority — the test Deck issues grants; Dealer never mints tokens. */
+function fakeGrantIssuer(): DeckGrantIssuer {
+  return new DeckGrantIssuer({
+    authority: {
+      issue: async (scope) => ({
+        token: `dgr_test_${Math.random().toString(36).slice(2)}`,
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+        binding: "worker" as const,
+        expiresAt: Date.now() + 3_600_000,
+      }),
+      revoke: async () => {},
+    },
+  });
+}
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const TEST_DECK_MCP_URL = `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
@@ -69,7 +88,7 @@ fs.writeFileSync("receipt.json", JSON.stringify(receipt));
       const result = await spawn({
         runtime, cwd, sessionId, prompt, policy: roleCeiling(role), model: null,
         logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
-        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL,
+        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL, grantIssuer: fakeGrantIssuer(),
       });
       assert.equal(result.timedOut, false);
       // The Muse stub records transport only. Muse's parser requires model events for a successful turn.
@@ -126,7 +145,7 @@ for (const runtime of Object.keys(BIN_ENV) as Array<keyof typeof BIN_ENV>) {
       await spawn({
         runtime, cwd, sessionId, prompt: "scratch probe", policy: roleCeiling(role), model: null,
         logPath: path.join(dir, "worker.ndjson"), timeoutMs: 5000,
-        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL,
+        deckId: "test-deck", agentDeckUrl: TEST_DECK_MCP_URL, grantIssuer: fakeGrantIssuer(),
       });
       const receipt = JSON.parse(fs.readFileSync(path.join(cwd, "receipt.json"), "utf8"));
       const expected = sessionScratchDir(sessionId);

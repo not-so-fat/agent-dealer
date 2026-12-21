@@ -77,6 +77,25 @@ const { runDeveloperEffect } = await import("./developer-effect.js");
 const { realDeveloperSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
 const { runMuseDeveloperSession } = await import("./muse-spawn.js");
+const { DeckGrantIssuer } = await import("../runners/scoped-grant.js");
+
+/** NOT-1300: fake grant authority — the test Deck issues grants; Dealer never mints tokens. */
+function fakeGrantIssuer(): InstanceType<typeof DeckGrantIssuer> {
+  return new DeckGrantIssuer({
+    authority: {
+      issue: async (scope) => ({
+        token: `dgr_test_${Math.random().toString(36).slice(2)}`,
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+        binding: "worker" as const,
+        expiresAt: Date.now() + 3_600_000,
+      }),
+      revoke: async () => {},
+    },
+  });
+}
 const { getAgentDeckMcpUrl } = await import("../adapters/agent-deck.js");
 const { getWorkerMcpConfigDir } = await import("../paths.js");
 const { assertMuseSettings } = await import("../runners/muse-config.js");
@@ -212,8 +231,31 @@ function fakeGithub(): GithubFn {
 }
 
 /** Live deck preflight stub: the test deck answers as bound (same shape as the real MCP tool). */
+let deckGrantSeq = 0;
 function museDeckCallTool(deckId: string = TEST_DECK_ID) {
-  return async (name: string, _args: Record<string, unknown>) => {
+  return async (name: string, args: Record<string, unknown>) => {
+    // NOT-1300: the stub Deck issues scoped grants (authority side).
+    if (name === "request_deck_grant") {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({
+              token: `dgr_test_${Math.random().toString(36).slice(2)}${++deckGrantSeq}`,
+              deckId: args.deckId,
+              workspace: args.workspace,
+              runtime: args.runtime,
+              sessionId: args.sessionId ?? null,
+              binding: "worker",
+              expiresAt: Date.now() + 3_600_000,
+            }),
+          },
+        ],
+      };
+    }
+    if (name === "revoke_deck_grant") {
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ok: true }) }] };
+    }
     if (name !== "get_bound_deck") throw new Error(`unexpected deck call ${name}`);
     return {
       content: [{ type: "text" as const, text: JSON.stringify({ id: deckId, name: "test-deck" }) }],
@@ -275,16 +317,27 @@ function expectDeckSettings(rec: ReturnType<typeof recorded>, issueId: string, d
   assert.ok(dev.deckCorrelationId, "the developer session persists a Deck correlation ID");
   // cwdReal was resolved by the fixture at spawn time: the coordinator removes the
   // worktree after the turn, so resolving rec.cwd here would race cleanup.
+  // NOT-1300: every Muse profile carries the scoped grant header (approved
+  // worker binding) issued by the stub Deck authority — never bare headers.
+  const grantHeader = server.headers["x-agent-deck-grant"] as string | undefined;
+  assert.ok(typeof grantHeader === "string" && grantHeader.length > 0, "Muse settings carry the scoped grant header");
   assert.deepEqual(server.headers, {
     "x-agent-deck-deck-id": deckId,
     "x-agent-deck-workspace": rec.cwdReal,
     "x-agent-deck-correlation-id": dev.deckCorrelationId,
+    "x-agent-deck-grant": grantHeader,
   });
   assert.equal("enabled_tools" in server, false, "developers are unfiltered: no allowlist claim");
   assert.equal("disabled_tools" in server, false, "developers are unfiltered: no denylist claim");
   assertMuseSettings(
     settings,
-    { url: expectedMcpUrl(), deckId, workspace: rec.cwdReal, correlationId: dev.deckCorrelationId },
+    {
+      url: expectedMcpUrl(),
+      deckId,
+      workspace: rec.cwdReal,
+      correlationId: dev.deckCorrelationId,
+      grantToken: grantHeader,
+    },
     "developer"
   );
   return settings;
@@ -637,6 +690,7 @@ function directInput(wt: string, sessionId: string, extra: Record<string, unknow
   return {
     sessionId,
     runtime: "muse_code",
+    grantIssuer: fakeGrantIssuer(),
     policy: { worktreeWrite: true } as never,
     model: MUSE_CODE_CONTRIBUTOR_MODEL,
     deckId: TEST_DECK_ID,

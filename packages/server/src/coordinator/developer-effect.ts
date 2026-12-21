@@ -245,6 +245,8 @@ export interface DeveloperEffectDeps {
   /** Test-only seam: fake `get_bound_deck` so a deckId-bearing profile can exercise the
    * real deck-connection path without a reachable Agent Deck. */
   deckCallTool?: DeckToolCaller;
+  /** NOT-1300: grant issuer override (tests inject a fake authority; production defaults). */
+  grantIssuer?: import("../runners/scoped-grant.js").DeckGrantIssuer;
   /** NOT-354: test seam for the base sync a conflicting PR's CI wait runs; production
    * uses the NOT-310 `runMergeConflictSync`. */
   conflictSync?: typeof runMergeConflictSync;
@@ -1258,8 +1260,8 @@ export async function runDeveloperEffect(
     scopeDecisionNote?: string | null;
     conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown } | null;
     operatorRepairNote?: string | null;
-    /** NOT-1300: Runner-issued scoped Deck grant payload (remote attempts). */
-    deckGrant?: unknown;
+    /** NOT-1300: typed Runner-issued scoped Deck grant payload (remote attempts). */
+    deckGrant?: import("../runners/scoped-grant.js").RemoteDeckGrant;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
@@ -1570,10 +1572,11 @@ export async function runDeveloperEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
-        // NOT-1300: local attempts request a grant from the issuer; Runner
-        // payloads (remote attempts) are adopted through it fail-closed.
+        // NOT-1300: local attempts request a grant from the authority; Runner
+        // payloads (remote attempts) are adopted through the issuer fail-closed.
         sessionId,
         deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
       });
       if (!prepared.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -1605,6 +1608,7 @@ export async function runDeveloperEffect(
         runtime,
         sessionId,
         deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
       });
       if (!verified.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -1842,6 +1846,7 @@ export async function runDeveloperEffect(
         // NOT-1300: scoped grant — spawnCli validates + terminally consumes it.
         deckGrant: workerAuthority?.deckGrant ?? museDeckGrant,
         deckGrantPayload: payload.deckGrant,
+        grantIssuer: deps.grantIssuer,
         requireDeckGrant: true,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
@@ -2056,8 +2061,8 @@ export async function runDeveloperEffect(
       workerAuthority = null;
     }
     // NOT-1300: the Muse grant was consumed by the spawn; revoke terminally
-    // so its token can never be re-presented (registry-keyed, cross-copy).
-    museDeckGrant?.revoke();
+    // so its token can never be re-presented (persisted + revoked at Deck).
+    await museDeckGrant?.revoke();
 
     // NOT-181: Muse cannot disable `cron_*`, so a session that touched any is failed and handed to
     // the operator before anything else is decided. Detection only — a scheduled job could already
@@ -2690,6 +2695,6 @@ export async function runDeveloperEffect(
     // try block — its per-attempt MCP config has no further legitimate use.
     if (workerAuthority) await releaseWorkerDeckConnection(workerAuthority);
     // NOT-1300: terminally revoke any Muse grant that never reached a spawn.
-    museDeckGrant?.revoke();
+    await museDeckGrant?.revoke();
   }
 }
