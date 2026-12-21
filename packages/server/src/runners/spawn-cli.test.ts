@@ -1027,7 +1027,10 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
 // leased attempt is untouched; (4) a Runner success imports through the
 // coordinator's fenced-ref path onto the real branch (the existing
 // push/PR path's precondition); (5) stale/lost lease completions cannot
-// publish — import rejects and the branch does not move. New exports are
+// publish — import rejects and the branch does not move; (6) a real
+// lease-loss drive over runDeveloperEffect: the item is requeued and
+// reclaimed under a successor token while the Runner job runs, and the
+// effect's publication fences (import, push, PR) stop the zombie. New exports are
 // accessed defensively so this compiles against the pre-fix base and fails
 // there behaviorally (local spawn / no legacy rejection), not with a
 // compile error.
@@ -1261,4 +1264,114 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   });
   assert.equal(lost.ok, false, "lost lease cannot publish");
   assert.equal(await git(coordClone, "rev-parse", realBranch), attemptSha, "branch unmoved by lost lease");
+
+  // (6) Real lease-loss boundary over the developer effect (repair): the
+  // Runner job succeeds, but its Dealer lease was lost and reclaimed under a
+  // successor token while the job ran — before the heartbeat abort could
+  // fire. The effect must fence publication on the CURRENT lease token:
+  // no ref import onto the real branch, no push, no PR — even though the
+  // completion CAS (which runs only after these effects) would reject the
+  // outcome anyway. Drives runDeveloperEffect end-to-end (worktree, deck
+  // double, fake GitHub) with the lease loss injected mid-spawn.
+  const { createAgent } = await import("../repository/agents.js");
+  const { getIssue: getIssue1315 } = await import("../repository/issues.js");
+  const { requeueWorkItem } = await import("../repository/work-items.js");
+  const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+  const { buildProfileSnapshot, serializeProfileSnapshot } = await import("../coordinator/profile-snapshot.js");
+  const { runDeveloperEffect } = await import("../coordinator/developer-effect.js");
+  const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
+  const effDeckId = "00000000-0000-4000-a000-000000000131";
+  const effAgent = createAgent({ name: "not1315-dev", runtime: "claude_code", deckId: effDeckId });
+  const effIssue = createIssue({
+    title: "NOT-1315 lease-loss boundary",
+    description: "Lease loss during the Runner job must not publish.",
+    acceptanceCriteria: "Stale Runner completion cannot publish",
+    repo: coordClone,
+    developerAgentId: effAgent.id,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+  });
+  startWorkflow(effIssue.id);
+  const effClaimed = claimWorkItem("not1315-effect", { leaseMs: 60_000 })!;
+  assert.equal(effClaimed.issueId, effIssue.id, "effect drive claimed the new issue's developer item");
+  const effSession = createWorkerSession({
+    issueId: effIssue.id, role: "developer", round: effClaimed.round, agentId: effAgent.id, runtime: "claude_code",
+    profileSnapshotJson: serializeProfileSnapshot(buildProfileSnapshot(effAgent, "developer")),
+  });
+  assert.equal(bindWorkItemSession(effClaimed.id, effSession.id, effClaimed.leaseToken!), true);
+  startSession(effSession.id);
+  let effPrCreates = 0;
+  let effAttemptSha = "";
+  let effBaseSha = "";
+  let effRunnerRef = "";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const effSpawn = async (input: any) => {
+    effBaseSha = input.baseSha ?? "";
+    assert.ok(effBaseSha, "effect spawn carries the attempt base SHA");
+    fs.writeFileSync(path.join(input.cwd, "effect.txt"), "effect attempt\n");
+    await git(input.cwd, "add", ".");
+    await git(input.cwd, "commit", "-m", "effect attempt");
+    effAttemptSha = await git(input.cwd, "rev-parse", "HEAD");
+    effRunnerRef = `refs/heads/runner/${effIssue.id}/${effSession.id}`;
+    await git(input.cwd, "push", "origin", `HEAD:${effRunnerRef}`);
+    // Lease lost + reclaimed while the zombie job is still "running": the
+    // heartbeat abort has not fired (direct effect call, no heartbeat), so
+    // only a token fence at publication can stop this completion.
+    assert.equal(
+      requeueWorkItem(effClaimed.id, effClaimed.leaseToken!, { reason: "lease expired" }, { backoffMs: 0 }),
+      true,
+      "recovery requeues on expiry"
+    );
+    const successor = claimWorkItem("not1315-successor", { leaseMs: 60_000 })!;
+    assert.equal(successor.id, effClaimed.id, "successor reclaims the same item");
+    assert.notEqual(successor.leaseToken, effClaimed.leaseToken, "reclaim mints a fresh token");
+    fs.writeFileSync(input.logPath, "effect transcript\n");
+    return {
+      exitCode: 0, transcript: "effect transcript\n", logPath: input.logPath, timedOut: false,
+      runner: { jobId: `dealer:${effSession.id}`, ref: effRunnerRef, headSha: effAttemptSha, baseSha: input.baseSha },
+    };
+  };
+  const effGithub = {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async viewPr({ branch }: any) {
+      if (effPrCreates === 0) return null;
+      return { number: 131, url: "https://github.com/o/r/pull/131", baseRefName: "main", headRefName: branch, headRefOid: effAttemptSha, isDraft: true };
+    },
+    async createDraftPr() {
+      effPrCreates += 1;
+      return { ok: true, number: 131, url: "https://github.com/o/r/pull/131" };
+    },
+    async checksSnapshot() { return "success" as const; },
+    async publishReview() { throw new Error("unused by the developer effect"); },
+  };
+  const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
+    content: [{ type: "text" as const, text: JSON.stringify({ id: effDeckId, name: "test-deck" }) }],
+  }));
+  const effCtx = {
+    workItem: { ...effClaimed, workerSessionId: effSession.id },
+    issue: getIssue1315(effIssue.id)!,
+    instance: getActiveWorkflowInstance(effIssue.id)!,
+    signal: new AbortController().signal,
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const effOutcome = await runDeveloperEffect(effCtx as any, { deckCallTool: okDeckCallTool as any, spawn: effSpawn as any, github: effGithub as any });
+  assert.equal(effCtx.signal.aborted, false, "heartbeat abort never fired — the token fence, not the abort, stopped publication");
+  assert.equal(effOutcome.kind, "session_failed", `stale Runner completion must not reach handoff (${JSON.stringify(effOutcome)})`);
+  assert.match((effOutcome as { reason?: string }).reason ?? "", /lease/i, "rejection names the lost lease");
+  assert.equal(effPrCreates, 0, "zombie attempt opened no PR");
+  const effBranch = `issue-${effIssue.id}`;
+  assert.equal((await git(origin, "branch", "--list", effBranch)).trim(), "", "zombie attempt pushed nothing to origin");
+  // Import never ran: a successful import cleans the temp ref up, so the
+  // preserved ref at the attempt head proves the fence fired before import.
+  // (The local branch ref following the worktree commit is not publication —
+  // only the origin push/PR above are, and neither happened.)
+  assert.equal(
+    (await git(origin, "rev-parse", effRunnerRef).catch(() => "")).trim(),
+    effAttemptSha,
+    "fenced temp ref preserved intact for inspection (import never ran)"
+  );
+  assert.ok(effBaseSha && effBaseSha !== effAttemptSha, "attempt advanced past its base in the worktree only");
 });

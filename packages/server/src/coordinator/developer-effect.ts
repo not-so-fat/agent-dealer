@@ -109,7 +109,7 @@ import { museIdleTimeoutMs } from "./session-timeouts.js";
 import { COORDINATOR_PROCESS_OWNER, readProcessStartTime } from "./process-liveness.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
 import { developerSessionTimeoutMs } from "./session-timeouts.js";
-import { getWorkItem } from "../repository/work-items.js";
+import { getWorkItem, type WorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { recordUsageEvent } from "../repository/usage-events.js";
@@ -301,6 +301,28 @@ export interface DeveloperEffectDeps {
 // NOT-1302/NOT-1315: the default spawn is a leased Runner job (Runner-required;
 // no local fallback — dispatch fails closed when the Runner is not enabled).
 const defaultDeps: DeveloperEffectDeps = { spawn: developerSpawnDispatcher, github: realGithubAdapter };
+
+/**
+ * NOT-1315 repair: publication fence. A Runner attempt can reach its terminal
+ * state after its Dealer lease was lost and the item reclaimed under a new
+ * token — the heartbeat only trips `ctx.signal` on its next interval, and
+ * the token-fenced `applyCompletion` CAS runs only after this effect's
+ * external publication effects. Without this check that zombie completion
+ * would still import its ref onto the real branch and push/open the PR even
+ * though its outcome is later rejected. Re-read the live row and require it
+ * still leased under the token this attempt claimed: status alone is not
+ * enough, because a reclaimed item is `leased` again under a successor's
+ * token. A work item carrying no token (legacy direct calls) defers to
+ * the status check; worker-loop always carries the claimed token.
+ */
+function leaseStillHeld(workItem: WorkItem): boolean {
+  const live = getWorkItem(workItem.id);
+  if (!live || live.status !== "leased" || !live.leaseToken) return false;
+  return workItem.leaseToken == null || live.leaseToken === workItem.leaseToken;
+}
+
+const LEASE_LOST_REASON =
+  "lease lost before publication: stale Runner completion cannot publish (work item no longer leased under this attempt's token)";
 
 /** Best-effort: the worker's session has already ended and the checkout is known-clean-and-pushed. */
 async function bestEffortRemove(repo: string, worktreePath: string): Promise<void> {
@@ -1085,6 +1107,11 @@ async function runPublishOnlyHandoff(
           });
           if (blocked) return { kind: "early", outcome: blocked };
         }
+        // NOT-1315 repair: same publication fence as the live path — a
+        // publish-only holder whose lease was lost/reclaimed must not push.
+        if (!leaseStillHeld(workItem)) {
+          return { kind: "early", outcome: { kind: "session_failed", reason: LEASE_LOST_REASON } };
+        }
         setLiveIntent(
           issue.id,
           `Developer · pushing ${progress.unpushed} recovered commit${progress.unpushed === 1 ? "" : "s"} (round ${round})`
@@ -1174,6 +1201,11 @@ async function runPublishOnlyHandoff(
       };
     }
     if (!prView) {
+      // NOT-1315 repair: fence PR creation on the current lease token (see
+      // the live path) — a stale publish-only holder opens no PR.
+      if (!leaseStillHeld(workItem)) {
+        return { kind: "session_failed", reason: LEASE_LOST_REASON };
+      }
       setLiveIntent(issue.id, `Developer · opening draft PR (publish retry, round ${round})`);
       const prior = latestIssueArtifact(issue.id, "implementation_conclusion");
       let body = taskSnapshot.description;
@@ -1937,7 +1969,7 @@ export async function runDeveloperEffect(
     // live status right before incurring that cost, and never remove the worktree here —
     // nothing has run in it yet, so leaving it is always safe, and force-removing it is
     // exactly what the abort contract (NOT-83) says never to do.
-    if (getWorkItem(workItem.id)?.status !== "leased") {
+    if (!leaseStillHeld(workItem)) {
       return { kind: "session_failed" };
     }
 
@@ -2131,6 +2163,16 @@ export async function runDeveloperEffect(
     // here on (usage, receipt, push, PR verify, checks poll) is post-spawn and must
     // not be mislabeled as a session that could not start.
     sessionStarted = true;
+    // NOT-1315 repair: fence publication on the current lease token BEFORE
+    // importing the Runner ref (or any later push/PR). A lease lost while the
+    // Runner job ran — heartbeat abort still pending — makes this completion
+    // stale: import nothing, push nothing, open no PR; the successor holding
+    // the lease adopts or re-runs the attempt. The fenced applyCompletion CAS
+    // alone cannot undo effects already taken, which is exactly the race
+    // this check closes.
+    if (!leaseStillHeld(workItem)) {
+      return { kind: "session_failed", reason: LEASE_LOST_REASON };
+    }
     // NOT-1302: a remote attempt's work lands only on its fenced temporary
     // ref. Import + verify it here (coordinator-side, NOT-1301) and converge
     // the worktree onto it, so every check below — clean tree, push, PR
@@ -2675,6 +2717,12 @@ export async function runDeveloperEffect(
       if (blocked) return blocked;
     }
 
+    // NOT-1315 repair: verification/salvage above can take as long as a Runner
+    // wait — re-fence on the lease token immediately before the push so a
+    // lease lost in between cannot publish the branch.
+    if (!leaseStillHeld(workItem)) {
+      return { kind: "session_failed", reason: LEASE_LOST_REASON };
+    }
     setLiveIntent(issue.id, `Developer · pushing branch (round ${round})`);
     // NOT-220: pushBranch retries once with a lease pin when the divergence is
     // proven safe (remote tip is issue.headSha, remote-only commits
@@ -2749,6 +2797,12 @@ export async function runDeveloperEffect(
       };
     }
     if (!prView) {
+      // NOT-1315 repair: fence again immediately before PR creation — a lease
+      // lost during the push must not let this zombie open the PR. The branch
+      // is already pushed durably; the successor holder adopts it.
+      if (!leaseStillHeld(workItem)) {
+        return { kind: "session_failed", reason: LEASE_LOST_REASON };
+      }
       setLiveIntent(issue.id, `Developer · opening draft PR (round ${round})`);
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));
       const bodyFilePath = path.join(bodyDir, "body.md");
