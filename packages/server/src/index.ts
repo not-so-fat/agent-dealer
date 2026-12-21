@@ -2,6 +2,14 @@ import {
   formatEnvStartupLine,
   loadAgentDealerEnv,
 } from "./config/load-env.js";
+import {
+  API_AUTH_REDACT_PATHS,
+  assertBindingAuthorized,
+  isLoopbackHost,
+  registerRemoteAuth,
+  resolveApiToken,
+  resolveListenHost,
+} from "./config/remote-auth.js";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import { enrichPathForCliTools } from "./cli-env.js";
@@ -32,6 +40,9 @@ const { mode, envFile } = loadAgentDealerEnv();
 console.log(formatEnvStartupLine(mode, envFile));
 
 const port = Number(process.env.PORT ?? 2221);
+// NOT-1307: loopback by default; a non-loopback bind needs AGENT_DEALER_API_TOKEN.
+const host = resolveListenHost();
+const apiToken = resolveApiToken();
 
 // Hosts that publish AAAA records but have no usable IPv6 route make Node's
 // happy-eyeballs burn its whole connect budget on unreachable addresses, so
@@ -39,6 +50,10 @@ const port = Number(process.env.PORT ?? 2221);
 net.setDefaultAutoSelectFamily(false);
 
 async function main(): Promise<void> {
+  // NOT-1307: fail before any startup side effect (and long before listen)
+  // when a non-loopback bind has no credential configured.
+  assertBindingAuthorized(host, apiToken);
+
   enrichPathForCliTools();
 
   // Written before migrate() touches the database, and independent of how this process
@@ -106,8 +121,10 @@ async function main(): Promise<void> {
     console.warn(`[startup] ${sleepNotice.message}`);
   }
 
-  const app = Fastify({ logger: true });
+  // NOT-1307: never let a presented Bearer token reach the request logs.
+  const app = Fastify({ logger: { redact: [...API_AUTH_REDACT_PATHS] } });
   await app.register(cors, { origin: true });
+  await registerRemoteAuth(app, { token: apiToken });
   await registerRoutes(app);
   await registerIssueRoutes(app);
   await registerQueueRoutes(app);
@@ -152,11 +169,20 @@ async function main(): Promise<void> {
   startCoordinatorLoop();
   startLinearUsageSummary();
 
-  await app.listen({ port, host: "127.0.0.1" });
-  const base = `http://127.0.0.1:${port}`;
+  await app.listen({ port, host });
+  const displayHost =
+    host === "0.0.0.0" || host === "::"
+      ? "127.0.0.1"
+      : host.includes(":") && !host.startsWith("[")
+        ? `[${host}]`
+        : host;
+  const base = `http://${displayHost}:${port}`;
   console.log(`agent-dealer API ${base}`);
   if (uiDist) {
     console.log(`agent-dealer dashboard ${base}`);
+  }
+  if (!isLoopbackHost(host)) {
+    console.log("[startup] non-loopback bind: /api requires Authorization: Bearer <AGENT_DEALER_API_TOKEN>");
   }
 }
 
