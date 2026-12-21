@@ -47,7 +47,8 @@ import {
 import { readLatestVisualQa } from "./visual-qa.js";
 import { readRedFirstProof } from "./red-first.js";
 import { guidanceForNextSession } from "./guidance.js";
-import { realReviewerSpawn, reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
+import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
+import { reviewerSpawnDispatcher } from "./runner-spawn.js";
 import {
   parseReviewerResult,
   normalizeReviewerResult,
@@ -164,7 +165,8 @@ export interface ReviewerEffectDeps {
   visualEvidenceFetcher?: VisualEvidenceFetcher | null;
 }
 
-const defaultDeps: ReviewerEffectDeps = { spawn: realReviewerSpawn, github: realGithubAdapter };
+// NOT-1302: flag-gated leased Runner dispatcher (local spawn when off).
+const defaultDeps: ReviewerEffectDeps = { spawn: reviewerSpawnDispatcher, github: realGithubAdapter };
 
 const EVENT_FOR_VERDICT: Record<ReviewerVerdict, ReviewEvent> = {
   approved: "APPROVE",
@@ -659,6 +661,13 @@ export async function runReviewerEffect(
         grantIssuer: deps.grantIssuer,
         requireDeckGrant: true,
         deckGrantProfile: "readonly",
+        // NOT-1302: remote leased-job context (ignored by the local spawn).
+        // A reviewer publishes nothing, so no ref import follows a remote
+        // review — the fenced outbox transcript carries the verdict.
+        role: "reviewer",
+        issueId: issue.id,
+        repo: issue.repo,
+        baseSha: headSha ?? null,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
