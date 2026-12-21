@@ -931,7 +931,7 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   });
   const attempt = prepareMuseAttempt(loose({
     role: "developer", worktreePath: museWt, baseDir: museBase,
-    agentDeck: { url: "http://127.0.0.1:1110/mcp", deckId: DECK, workspace: museWt, grantToken: museGrant.token },
+    agentDeck: { url: "http://127.0.0.1:42220/mcp", deckId: DECK, workspace: museWt, grantToken: museGrant.token },
     credential: { kind: "api-key", apiKey: "mk-grant-fixture-key-0123456789" },
     sessionId: SESSION, prompt: "grant boundary fixture", maxModelSteps: 5, model: "muse-spark-1.3-contributor",
   }));
