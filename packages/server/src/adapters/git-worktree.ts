@@ -1283,6 +1283,351 @@ export async function diffShas(opts: { worktreePath: string; baseSha: string; he
   return stdout;
 }
 
+/**
+ * NOT-1301: a disposable-workspace worker never writes the real issue branch or
+ * a PR. It exports exactly one descendant commit to the fenced temporary ref
+ * `refs/heads/runner/<issue>/<attempt>` on its per-run bare remote (NOT-1291),
+ * and the coordinator — the only publisher — fetches, verifies and advances
+ * the real branch locally. The `<attempt>` segment is the fence: an import
+ * whose ref was minted for any other attempt is a stale-fence rejection,
+ * however valid its history looks. No remote access is enabled by default;
+ * the fetch/push here run against whatever `origin` the managed checkout (or
+ * the disposable workspace) was already configured with — a local bare remote
+ * in tests and offline setups.
+ */
+export const RUNNER_ATTEMPT_REF_PREFIX = "refs/heads/runner/";
+
+/** Local scratch ref an import lands in before verification — never published. */
+const RUNNER_IMPORT_REF_PREFIX = "refs/dealer/runner-import/";
+
+const RUNNER_ID_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const FULL_SHA = /^[0-9a-f]{40}$/i;
+
+/** Whether one `<issue>`/`<attempt>` segment is safe to embed in a ref: a
+ * single allow-listed segment (no `/`, traversal, or ref punctuation), so a
+ * validated id can never escape the `runner/` namespace or forge another ref. */
+export function isValidRunnerAttemptSegment(id: string): boolean {
+  return (
+    id.length >= 1 &&
+    id.length <= 128 &&
+    RUNNER_ID_SEGMENT.test(id) &&
+    !id.includes("..") &&
+    !id.endsWith(".") &&
+    !id.endsWith(".lock")
+  );
+}
+
+function assertRunnerSegment(id: string, kind: "issue" | "attempt"): void {
+  if (!isValidRunnerAttemptSegment(id)) {
+    throw new Error(`invalid runner ${kind} id ${JSON.stringify(id)}: expected a single ref-safe segment`);
+  }
+}
+
+/** The fenced temporary ref for one attempt. Throws on an unvalidated id. */
+export function runnerAttemptRef(issueId: string, attemptId: string): string {
+  assertRunnerSegment(issueId, "issue");
+  assertRunnerSegment(attemptId, "attempt");
+  return `${RUNNER_ATTEMPT_REF_PREFIX}${issueId}/${attemptId}`;
+}
+
+/** Parse a claimed temporary ref back to its ids, or null when it is not exactly
+ * `refs/heads/runner/<issue>/<attempt>` with validated segments. */
+export function parseRunnerAttemptRef(
+  ref: string
+): { issueId: string; attemptId: string } | null {
+  if (!ref.startsWith(RUNNER_ATTEMPT_REF_PREFIX)) return null;
+  const parts = ref.slice(RUNNER_ATTEMPT_REF_PREFIX.length).split("/");
+  if (parts.length !== 2) return null;
+  const [issueId, attemptId] = parts;
+  if (!isValidRunnerAttemptSegment(issueId) || !isValidRunnerAttemptSegment(attemptId)) return null;
+  return { issueId, attemptId };
+}
+
+/**
+ * NOT-1301: the exact worker-side export for a disposable workspace. The
+ * worker's only write is `HEAD` → the temporary ref on its per-run remote;
+ * the returned SHA (`git rev-parse HEAD`) is what the coordinator expects
+ * back. Real-branch and PR writes stay with the coordinator.
+ */
+export function runnerAttemptExportInstructions(opts: {
+  issueId: string;
+  attemptId: string;
+  remote?: string;
+}): { ref: string; remote: string; commands: string[] } {
+  const ref = runnerAttemptRef(opts.issueId, opts.attemptId);
+  const remote = opts.remote ?? "origin";
+  return {
+    ref,
+    remote,
+    commands: [
+      `git push ${remote} HEAD:${ref}`,
+      "git rev-parse HEAD",
+    ],
+  };
+}
+
+export type RunnerAttemptRejectCode =
+  | "invalid_id"
+  | "stale_fence"
+  | "head_mismatch"
+  | "wrong_base"
+  | "fetch_failed"
+  | "publish_failed";
+
+/** Diagnostic metadata carried by every rejected import — enough to inspect
+ * the preserved temporary ref without re-reading the remote. */
+export type RunnerAttemptDiagnostics = {
+  ref: string | null;
+  issueId: string;
+  attemptId: string;
+  expectedBaseSha: string;
+  expectedHeadSha: string | null;
+  observedSha: string | null;
+};
+
+export type RunnerAttemptImportResult =
+  | { ok: true; sha: string; ref: string; realBranch: string; previousRealBranchSha: string | null }
+  | { ok: false; code: RunnerAttemptRejectCode; reason: string; diagnostics: RunnerAttemptDiagnostics };
+
+function runnerReject(opts: {
+  code: RunnerAttemptRejectCode;
+  reason: string;
+  ref: string | null;
+  issueId: string;
+  attemptId: string;
+  expectedBaseSha: string;
+  expectedHeadSha: string | null;
+  observedSha: string | null;
+}): RunnerAttemptImportResult {
+  return {
+    ok: false,
+    code: opts.code,
+    reason: opts.reason,
+    diagnostics: {
+      ref: opts.ref,
+      issueId: opts.issueId,
+      attemptId: opts.attemptId,
+      expectedBaseSha: opts.expectedBaseSha,
+      expectedHeadSha: opts.expectedHeadSha,
+      observedSha: opts.observedSha,
+    },
+  };
+}
+
+/** Read a remote ref's tip without touching local refs (`ls-remote`). Null
+ * when the ref is absent or the read fails — callers decide which that means. */
+async function readRemoteRefTip(
+  repo: string,
+  remote: string,
+  ref: string,
+  timeoutMs?: number
+): Promise<string | null> {
+  try {
+    const { stdout } = await run("git", ["ls-remote", remote, ref], {
+      cwd: repo,
+      timeout: clampFetchTimeoutMs(timeoutMs),
+    });
+    const sha = stdout.trim().split(/\s+/)[0];
+    return sha && FULL_SHA.test(sha) ? sha.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * NOT-1301: coordinator-side import of one fenced temporary attempt ref into
+ * the managed checkout. Verification order is reject-before-publish:
+ * validated ids and fence, remote head vs the expected head, then the
+ * expected base must be an ancestor of the fetched head — only then is the
+ * real branch advanced (compare-and-swap on its previous tip). Every
+ * rejection leaves the real branch untouched, preserves the temporary ref
+ * on the remote for inspection, and returns its diagnostics. Never throws
+ * for an expected rejection.
+ */
+export async function importRunnerAttemptRef(opts: {
+  /** Managed checkout (or legacy local checkout) holding the real branch. */
+  repo: string;
+  remote?: string;
+  /** Claimed worker ref, e.g. `refs/heads/runner/<issue>/<attempt>`. */
+  ref: string;
+  expectedIssueId: string;
+  /** The fence: the attempt this import is authorized for. */
+  expectedAttemptId: string;
+  expectedBaseSha: string;
+  /** When set, the exported head must equal this SHA exactly. */
+  expectedHeadSha?: string;
+  /** The real branch only the coordinator may advance. */
+  realBranch: string;
+  timeoutMs?: number;
+}): Promise<RunnerAttemptImportResult> {
+  const remote = opts.remote ?? "origin";
+  const expectedHeadSha = opts.expectedHeadSha ? opts.expectedHeadSha.toLowerCase() : null;
+  const base = {
+    ref: opts.ref,
+    issueId: opts.expectedIssueId,
+    attemptId: opts.expectedAttemptId,
+    expectedBaseSha: opts.expectedBaseSha,
+    expectedHeadSha,
+  };
+  const reject = (code: RunnerAttemptRejectCode, reason: string, observedSha: string | null) =>
+    runnerReject({ code, reason, observedSha, ...base });
+
+  if (!isValidRunnerAttemptSegment(opts.expectedIssueId) || !isValidRunnerAttemptSegment(opts.expectedAttemptId)) {
+    return reject(
+      "invalid_id",
+      `invalid runner ids (issue ${JSON.stringify(opts.expectedIssueId)}, attempt ${JSON.stringify(opts.expectedAttemptId)}): expected single ref-safe segments`,
+      null
+    );
+  }
+  if (!FULL_SHA.test(opts.expectedBaseSha) || (expectedHeadSha !== null && !FULL_SHA.test(expectedHeadSha))) {
+    return reject(
+      "invalid_id",
+      "expected base/head must be full 40-hex SHAs",
+      null
+    );
+  }
+  if (
+    !opts.realBranch ||
+    opts.realBranch.startsWith("-") ||
+    opts.realBranch.startsWith("runner/") ||
+    opts.realBranch.includes("..") ||
+    /[\s~^:?*[\\]/.test(opts.realBranch)
+  ) {
+    return reject(
+      "invalid_id",
+      `invalid real branch ${JSON.stringify(opts.realBranch)}: the coordinator publishes only a plain issue branch, never the runner namespace`,
+      null
+    );
+  }
+  const parsed = parseRunnerAttemptRef(opts.ref);
+  if (!parsed) {
+    return reject("invalid_id", `ref ${opts.ref} is not a fenced runner attempt ref (refs/heads/runner/<issue>/<attempt>)`, null);
+  }
+  if (parsed.issueId !== opts.expectedIssueId || parsed.attemptId !== opts.expectedAttemptId) {
+    return reject(
+      "stale_fence",
+      `stale fence: ref ${opts.ref} was minted for issue ${parsed.issueId} attempt ${parsed.attemptId}, but this import is fenced to attempt ${opts.expectedAttemptId}`,
+      null
+    );
+  }
+
+  return withRepoLock(opts.repo, async (): Promise<RunnerAttemptImportResult> => {
+    const observedSha = await readRemoteRefTip(opts.repo, remote, opts.ref, opts.timeoutMs);
+    if (observedSha === null) {
+      return reject(
+        "fetch_failed",
+        `temporary ref ${opts.ref} does not resolve on remote ${remote} — the worker export never landed or was already cleaned up`,
+        null
+      );
+    }
+    if (expectedHeadSha !== null && observedSha !== expectedHeadSha) {
+      return reject(
+        "head_mismatch",
+        `mismatched head: ${opts.ref} is at ${shortSha(observedSha)} on ${remote}, expected ${shortSha(expectedHeadSha)}`,
+        observedSha
+      );
+    }
+    const scratchRef = `${RUNNER_IMPORT_REF_PREFIX}${parsed.issueId}/${parsed.attemptId}`;
+    try {
+      await run(
+        "git",
+        ["fetch", "--no-write-fetch-head", remote, `+${opts.ref}:${scratchRef}`],
+        { cwd: opts.repo, timeout: clampFetchTimeoutMs(opts.timeoutMs) }
+      );
+    } catch (err) {
+      return reject(
+        "fetch_failed",
+        `fetching ${opts.ref} from ${remote} failed: ${fetchErrorDetail(err)}`,
+        observedSha
+      );
+    }
+    try {
+      const fetchedSha = await revParseRef(opts.repo, scratchRef).catch(() => null);
+      if (fetchedSha !== observedSha) {
+        return reject(
+          "fetch_failed",
+          `fetched ${opts.ref} landed at ${fetchedSha ? shortSha(fetchedSha) : "no commit"}, expected the observed ${shortSha(observedSha)}`,
+          observedSha
+        );
+      }
+      if (!(await isAncestor(opts.repo, opts.expectedBaseSha, observedSha))) {
+        return reject(
+          "wrong_base",
+          `wrong base: expected base ${shortSha(opts.expectedBaseSha)} is not an ancestor of ${shortSha(observedSha)} (${opts.ref})`,
+          observedSha
+        );
+      }
+      const realRef = `refs/heads/${opts.realBranch}`;
+      const previousRealBranchSha = await revParseRef(opts.repo, realRef).catch(() => null);
+      try {
+        if (previousRealBranchSha !== null) {
+          await git(opts.repo, ["update-ref", realRef, observedSha, previousRealBranchSha]);
+        } else {
+          await git(opts.repo, ["update-ref", realRef, observedSha]);
+        }
+      } catch (err) {
+        return reject(
+          "publish_failed",
+          `advancing ${opts.realBranch} to ${shortSha(observedSha)} failed: ${(err as Error).message}`,
+          observedSha
+        );
+      }
+      return {
+        ok: true,
+        sha: observedSha,
+        ref: opts.ref,
+        realBranch: opts.realBranch,
+        previousRealBranchSha,
+      };
+    } finally {
+      // The scratch ref is import bookkeeping only; the durable handle is the
+      // advanced real branch. Deleting it never touches the remote ref.
+      await git(opts.repo, ["update-ref", "-d", scratchRef]).catch(() => undefined);
+    }
+  });
+}
+
+/**
+ * NOT-1301: delete the temporary attempt ref after its import is durable.
+ * Idempotent: a ref that is already gone (a repeated cleanup, or an import
+ * that raced its own cleanup) is success with `deleted: false`, never an
+ * error — and cleanup never moves the real branch or the imported commit.
+ * A genuine remote failure reports `ok: false` and preserves the ref.
+ */
+export async function cleanupRunnerAttemptRef(opts: {
+  repo: string;
+  remote?: string;
+  ref: string;
+  timeoutMs?: number;
+}): Promise<{ ok: true; deleted: boolean } | { ok: false; reason: string }> {
+  const parsed = parseRunnerAttemptRef(opts.ref);
+  if (!parsed) {
+    return { ok: false, reason: `ref ${opts.ref} is not a fenced runner attempt ref (refs/heads/runner/<issue>/<attempt>)` };
+  }
+  const remote = opts.remote ?? "origin";
+  return withRepoLock(opts.repo, async () => {
+    let deleted = false;
+    const remoteSha = await readRemoteRefTip(opts.repo, remote, opts.ref, opts.timeoutMs);
+    if (remoteSha !== null) {
+      try {
+        await run("git", ["push", remote, `:${opts.ref}`], {
+          cwd: opts.repo,
+          timeout: clampFetchTimeoutMs(opts.timeoutMs),
+        });
+        deleted = true;
+      } catch (err) {
+        return { ok: false, reason: `deleting ${opts.ref} on ${remote} failed: ${fetchErrorDetail(err)}` };
+      }
+    }
+    const scratchRef = `${RUNNER_IMPORT_REF_PREFIX}${parsed.issueId}/${parsed.attemptId}`;
+    await git(opts.repo, ["update-ref", "-d", scratchRef]).catch(() => undefined);
+    await git(opts.repo, ["update-ref", "-d", `refs/remotes/${remote}/runner/${parsed.issueId}/${parsed.attemptId}`]).catch(
+      () => undefined
+    );
+    return { ok: true as const, deleted };
+  });
+}
+
 export type WorktreeRemoval =
   | { removed: true }
   | { removed: false; preserved: true; path: string; reason: string; recoveryCommands: string[] };

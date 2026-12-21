@@ -2212,3 +2212,127 @@ test("NOT-1251: listChangedFiles includes both sides of a rename and deletions",
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** NOT-1301: a disposable-workspace worker exports only the fenced temporary ref
+ * `refs/heads/runner/<issue>/<attempt>` to its per-run bare remote; the
+ * coordinator imports that exact descendant SHA into the managed checkout,
+ * rejecting a stale fence, a mismatched head and a wrong base before the real
+ * branch moves. Cleanup after the durable import is idempotent, and a failed
+ * import preserves the temporary ref (diagnostic metadata) untouched. */
+test("NOT-1301: coordinator imports a fenced runner attempt ref from a local bare remote, rejects stale fence/head/base without advancing the real branch, and cleanup is idempotent", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-wt-runner-import-"));
+  try {
+    const bare = path.join(root, "bare.git");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", bare]);
+    const seed = path.join(root, "seed");
+    fs.mkdirSync(seed);
+    git(seed, "init", "-q", "-b", "main");
+    git(seed, "config", "user.email", "test@example.com");
+    git(seed, "config", "user.name", "Test");
+    fs.writeFileSync(path.join(seed, "README.md"), "base\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "base");
+    git(seed, "remote", "add", "origin", bare);
+    git(seed, "push", "-q", "origin", "main");
+    const baseSha = git(seed, "rev-parse", "HEAD");
+
+    // Managed checkout (coordinator side) holding the real branch at the base.
+    const managed = path.join(root, "managed");
+    execFileSync("git", ["clone", "-q", bare, managed]);
+    git(managed, "config", "user.email", "test@example.com");
+    git(managed, "config", "user.name", "Test");
+    const realBranch = "issue-not-1301";
+    git(managed, "branch", realBranch, baseSha);
+
+    // Disposable worker workspace: one descendant commit, exported worker-side.
+    const worker = path.join(root, "worker");
+    execFileSync("git", ["clone", "-q", bare, worker]);
+    git(worker, "config", "user.email", "test@example.com");
+    git(worker, "config", "user.name", "Test");
+    const workerSha = commitFileAs(worker, "work.txt", "attempt work\n", "attempt work");
+
+    const issueId = "not-1301";
+    const attemptId = "attempt-1";
+    const instructions = adapter.runnerAttemptExportInstructions({ issueId, attemptId });
+    assert.equal(instructions.ref, `refs/heads/runner/${issueId}/${attemptId}`);
+    assert.ok(
+      instructions.commands.some((c) => c.includes(`HEAD:${instructions.ref}`)),
+      "worker instructions push HEAD to the temporary ref only"
+    );
+    assert.ok(
+      !instructions.commands.some((c) => c.includes(realBranch)),
+      "worker instructions never name the real branch"
+    );
+    git(worker, "push", "-q", "origin", `HEAD:${instructions.ref}`);
+
+    const importOpts = {
+      repo: managed,
+      ref: instructions.ref,
+      expectedIssueId: issueId,
+      expectedAttemptId: attemptId,
+      expectedBaseSha: baseSha,
+      expectedHeadSha: workerSha,
+      realBranch,
+    };
+    const realSha = () => git(managed, "rev-parse", `refs/heads/${realBranch}`);
+
+    // Mismatched head: rejected before publishing, diagnostics preserved.
+    const headMismatch = await adapter.importRunnerAttemptRef({ ...importOpts, expectedHeadSha: baseSha });
+    assert.equal(headMismatch.ok, false);
+    if (!headMismatch.ok) {
+      assert.equal(headMismatch.code, "head_mismatch");
+      assert.equal(headMismatch.diagnostics.observedSha, workerSha);
+      assert.equal(headMismatch.diagnostics.expectedHeadSha, baseSha);
+    }
+    assert.equal(realSha(), baseSha);
+
+    // Stale fence: a ref minted for an older attempt never imports.
+    const stale = await adapter.importRunnerAttemptRef({
+      ...importOpts,
+      ref: adapter.runnerAttemptRef(issueId, "attempt-0"),
+    });
+    assert.equal(stale.ok, false);
+    if (!stale.ok) assert.equal(stale.code, "stale_fence");
+    assert.equal(realSha(), baseSha);
+
+    // Wrong base: the expected base is not an ancestor of the exported head.
+    git(worker, "checkout", "-q", "--orphan", "unrelated");
+    git(worker, "rm", "-q", "-rf", ".");
+    const unrelatedSha = commitFileAs(worker, "unrelated.txt", "elsewhere\n", "unrelated root");
+    const wrongBase = await adapter.importRunnerAttemptRef({ ...importOpts, expectedBaseSha: unrelatedSha });
+    assert.equal(wrongBase.ok, false);
+    if (!wrongBase.ok) {
+      assert.equal(wrongBase.code, "wrong_base");
+      assert.equal(wrongBase.diagnostics.observedSha, workerSha);
+      assert.equal(wrongBase.diagnostics.expectedBaseSha, unrelatedSha);
+    }
+    assert.equal(realSha(), baseSha, "failed imports never advance the real branch");
+    assert.equal(git(bare, "rev-parse", instructions.ref), workerSha, "failed imports preserve the temporary ref");
+
+    // Happy path through the managed-repo entry point.
+    const { importRunnerAttemptForCheckout } = await import("./managed-repo.js");
+    const imported = await importRunnerAttemptForCheckout({
+      checkout: { kind: "legacy_local", repoPath: managed, identity: null },
+      ref: instructions.ref,
+      expectedIssueId: issueId,
+      expectedAttemptId: attemptId,
+      expectedBaseSha: baseSha,
+      expectedHeadSha: workerSha,
+      realBranch,
+    });
+    assert.equal(imported.ok, true);
+    if (imported.ok) assert.equal(imported.sha, workerSha);
+    assert.equal(realSha(), workerSha);
+    assert.equal(git(managed, "cat-file", "-e", `${workerSha}^{commit}`), "", "exact SHA is durable in the managed checkout");
+
+    // Cleanup after the durable import: idempotent, and never moves the import.
+    const first = await adapter.cleanupRunnerAttemptRef({ repo: managed, ref: instructions.ref });
+    assert.deepEqual(first, { ok: true, deleted: true });
+    assert.throws(() => git(bare, "rev-parse", "--verify", instructions.ref));
+    const second = await adapter.cleanupRunnerAttemptRef({ repo: managed, ref: instructions.ref });
+    assert.deepEqual(second, { ok: true, deleted: false });
+    assert.equal(realSha(), workerSha);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
