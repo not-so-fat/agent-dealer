@@ -591,6 +591,13 @@ export interface ProbeDeckPreparation {
   mcpEnv?: Record<string, string>;
   /** NOT-1338: the prepared scoped grant — forwarded to the reviewer spawn (which consumes it) and revoked on release. */
   deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  /**
+   * NOT-1338: the original preparation path displaced when the Playwright
+   * overlay replaces `mcpConfigPath` with its temp copy. Cleanup releases
+   * (revokes + deletes) this original and deletes the overlay separately,
+   * so the token-bearing prepared config is never abandoned.
+   */
+  originalMcpConfigPath?: string;
 }
 
 export interface ReviewerBrowserProbeDeps {
@@ -851,14 +858,27 @@ export async function runReviewerBrowserProbe(
     // Remaining cleanup still runs.
     let grantRevocationError: string | undefined;
     if (deck) {
+      // NOT-1338: when the Playwright overlay displaced the prepared config,
+      // release the ORIGINAL path (revoke + delete the bearer-bearing file)
+      // and delete the temp overlay separately — even if release throws.
+      const releasePath = deck.originalMcpConfigPath ?? deck.mcpConfigPath;
+      const overlayPath = deck.originalMcpConfigPath ? deck.mcpConfigPath : null;
       try {
         // NOT-1338: release revokes the prepared grant terminally.
-        await d.releaseDeck({ mcpConfigPath: deck.mcpConfigPath, deckGrant: deck.deckGrant });
+        await d.releaseDeck({ mcpConfigPath: releasePath, deckGrant: deck.deckGrant });
       } catch (err) {
         grantRevocationError =
           `grant ${deck.deckGrant?.id ?? "unknown"} revocation failed — no durable pending row persisted; ` +
           `remains live at Deck until expiry, revoke by id: ${err instanceof Error ? err.message : String(err)}`;
         console.error(`[reviewer-browser-probe] ${grantRevocationError}`);
+      } finally {
+        if (overlayPath) {
+          try {
+            fs.rmSync(overlayPath, { recursive: true, force: true });
+          } catch {
+            // best-effort; the overlay also lives under the temp dir removed below
+          }
+        }
       }
     }
     if (worktreePath) {
@@ -980,7 +1000,9 @@ export async function runReviewerBrowserProbe(
         server: opts.playwrightServer,
       });
       if (overlaid.ok) {
-        deck = { mcpConfigPath: overlaid.mcpConfigPath, mcpEnv: overlaid.mcpEnv ?? deck.mcpEnv, deckGrant: deck.deckGrant };
+        // NOT-1338: retain the original preparation path — cleanup releases
+        // it (and the grant) while deleting this temp overlay separately.
+        deck = { mcpConfigPath: overlaid.mcpConfigPath, mcpEnv: overlaid.mcpEnv ?? deck.mcpEnv, deckGrant: deck.deckGrant, originalMcpConfigPath: deck.mcpConfigPath };
       } else {
         const cleanup = await finishCleanup();
         return unexecutedProbeManifest({
