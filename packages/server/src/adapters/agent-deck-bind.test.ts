@@ -698,6 +698,9 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
 
   const grantBody = {
     id: GRANT_ID,
+    // Deck's persisted Runner-grant identity/scope (v1 contract).
+    grantKind: "runner",
+    allowedDecks: [DECK],
     label: expected.label,
     defaultDeck: expected.defaultDeck,
     runId: expected.runId,
@@ -786,12 +789,35 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
   }
   assert.equal(calls.length, 1, "unauthenticated calls never reach the transport");
 
+  // Expiry is bounded from Deck's issuance, not Dealer's request: a grant
+  // minted 2s after the request carries expiresAt = mint + 5min — beyond
+  // requestNow + 5min, yet exactly bounded at response time. The response-
+  // time clock (nowFn, consulted after Deck answers) must accept it, while
+  // the same payload measured at request time stays rejected as unbounded.
+  let virtualNow = NOW;
+  const slowFetch = async (url: string, init: RequestInit = {}) => {
+    calls.push({ url, init });
+    virtualNow = NOW + 2_000;
+    const minted = { ...grantBody, expiresAt: new Date(virtualNow + 300_000).toISOString() };
+    const payload = { success: true, data: { grant: minted, token: SECRET } };
+    return { ok: true, status: 201, json: async () => payload, text: async () => JSON.stringify(payload) } as Response;
+  };
+  const slowGrant = await issueDeckJobGrant(request, { fetchFn: slowFetch, nowMs: NOW, nowFn: () => virtualNow, ...AUTH });
+  assert.equal(slowGrant.expiresAtMs, NOW + 2_000 + 300_000, "slow-minted grant is accepted at response time");
+  await assert.rejects(
+    () => issueDeckJobGrant(request, { fetchFn: slowFetch, nowMs: NOW, ...AUTH }),
+    /unbounded|exceeds/i,
+    "the same grant measured at request time exceeds the five-minute bound",
+  );
+
   // Runner-supplied grants validate without minting (pure validator, no fetch).
   const adopted = validateDeckJobGrant({ grant: grantBody, token: SECRET }, expected, NOW);
   assert.equal(adopted.id, GRANT_ID);
   assert.equal(adopted.workspaceRoot, WT);
   assert.equal(adopted.defaultDeck, DECK);
   assert.equal(adopted.profile, "edit");
+  assert.equal(adopted.grantKind, "runner", "adopted grant identifies itself as a Runner grant");
+  assert.deepEqual(adopted.allowedDecks, [DECK], "adopted grant is scoped to exactly the requested deck");
   const reject = (label: string, mutate: (g: Record<string, unknown>) => void) => {
     const tampered = { ...grantBody } as Record<string, unknown>;
     mutate(tampered);
@@ -809,6 +835,11 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
   reject("null session when session-bound is rejected", (g) => { g.sessionId = null; });
   reject("missing requested identity is rejected", (g) => { delete g.submitter; });
   reject("missing label is rejected", (g) => { delete g.label; });
+  reject("non-Runner grant kind is rejected", (g) => { g.grantKind = "admin"; });
+  reject("missing grant kind is rejected", (g) => { delete g.grantKind; });
+  reject("broadened allowed decks are rejected", (g) => { g.allowedDecks = [DECK, "some-other-deck"]; });
+  reject("wrong single allowed deck is rejected", (g) => { g.allowedDecks = ["some-other-deck"]; });
+  reject("missing allowed decks is rejected", (g) => { delete g.allowedDecks; });
   assert.throws(() => validateDeckJobGrant({ grant: grantBody, token: " " }, expected, NOW), /token/i);
 
   // Revoke by issued ID (never by bearer), authenticated as the dispatcher.

@@ -69,6 +69,10 @@ export interface DeckJobGrantRequest extends DeckJobGrantScope {}
 export interface DeckJobGrant extends Required<Omit<DeckJobGrantScope, "sessionId">> {
   id: string;
   token: string;
+  /** Deck v1 Runner-grant identity, pinned by the validator. */
+  grantKind: "runner";
+  /** Exactly `[defaultDeck]` — the single deck this grant may act on. */
+  allowedDecks: string[];
   sessionId: string | null;
   expiresAt: string;
   expiresAtMs: number;
@@ -150,7 +154,9 @@ export function buildDeckJobGrantRequest(opts: {
  * Validate a Deck-issued (or Runner-supplied) grant against the requested
  * scope — fail closed on stale/unbounded expiry, any scope mismatch, missing
  * requested identity, or a null session on a session-bound expectation.
- * Reads Deck's persisted shape (`workspaceRoot`/`profile`/`defaultDeck`).
+ * Reads Deck's persisted shape (`workspaceRoot`/`profile`/`defaultDeck`) and
+ * pins the Runner identity: `grantKind` must be `runner` and `allowedDecks`
+ * exactly `[defaultDeck]`.
  * Pure: mints nothing, performs no I/O. `issued` keeps the grant record and
  * the bearer separate, exactly as Deck's create response does.
  */
@@ -173,6 +179,22 @@ export function validateDeckJobGrant(
   const profile = requiredProfile(grant.profile, "profile");
   const submitter = scoped("submitter");
 
+  // Runner-grant identity (Deck v1 contract): the persisted record must
+  // identify itself as a Runner grant scoped to exactly one deck — carrying
+  // the requested defaultDeck among broader authority is not Runner scope.
+  const grantKind = grant.grantKind;
+  if (typeof grantKind !== "string" || grantKind.trim() === "") {
+    throw grantError("deck_job_grant_missing", "deck job grant is missing grantKind");
+  }
+  if (grantKind !== "runner") {
+    throw grantError("deck_job_grant_scope_mismatch", `deck job grant ${id} grantKind is not a Runner grant`);
+  }
+  const allowedDecksRaw = grant.allowedDecks;
+  if (!Array.isArray(allowedDecksRaw) || allowedDecksRaw.some((d) => typeof d !== "string" || d.trim() === "")) {
+    throw grantError("deck_job_grant_missing", "deck job grant is missing allowedDecks");
+  }
+  const allowedDecks = allowedDecksRaw as string[];
+
   const expiresAtRaw = grant.expiresAt;
   const expiresAtMs = typeof expiresAtRaw === "string" ? Date.parse(expiresAtRaw) : NaN;
   if (!Number.isFinite(expiresAtMs)) {
@@ -194,7 +216,14 @@ export function validateDeckJobGrant(
     }
   };
   mismatch("label", requiredString(expected.label, "requested label"), label);
-  mismatch("defaultDeck", requiredString(expected.defaultDeck, "requested defaultDeck"), defaultDeck);
+  const expectedDefaultDeck = requiredString(expected.defaultDeck, "requested defaultDeck");
+  mismatch("defaultDeck", expectedDefaultDeck, defaultDeck);
+  if (allowedDecks.length !== 1 || allowedDecks[0] !== expectedDefaultDeck) {
+    throw grantError(
+      "deck_job_grant_scope_mismatch",
+      `deck job grant ${id} allowedDecks is not exactly the requested deck`,
+    );
+  }
   mismatch("runId", requiredString(expected.runId, "requested runId"), runId);
   mismatch("workspaceRoot", requiredString(expected.workspaceRoot, "requested workspaceRoot"), workspaceRoot);
   mismatch("profile", requiredProfile(expected.profile, "requested profile"), profile);
@@ -227,6 +256,8 @@ export function validateDeckJobGrant(
   return {
     id,
     token,
+    grantKind: "runner",
+    allowedDecks: [defaultDeck],
     label,
     defaultDeck,
     runId,
@@ -257,7 +288,15 @@ export type DeckJobGrantFetch = (url: string, init?: RequestInit) => Promise<Res
 export interface DeckJobGrantTransportOptions {
   /** Guarded transport; defaults to `fetchDeckAllowed` (test-guarded). */
   fetchFn?: DeckJobGrantFetch;
+  /** Fixed virtual validation time, resolved at validation (response) time. */
   nowMs?: number;
+  /**
+   * Response-time clock for the remaining-TTL check: consulted only after
+   * Deck answers, so request/processing latency cannot shrink the bound.
+   * Takes precedence over `nowMs`; defaults to `Date.now()` at response time.
+   * Tests inject a virtual clock here to simulate mint latency.
+   */
+  nowFn?: () => number;
   timeoutMs?: number;
   /**
    * Box admin secret presented as the dispatcher Bearer. Defaults to
@@ -367,7 +406,6 @@ export async function issueDeckJobGrant(
   request: DeckJobGrantRequest,
   opts?: DeckJobGrantTransportOptions,
 ): Promise<DeckJobGrant> {
-  const nowMs = opts?.nowMs ?? Date.now();
   const expected: DeckJobGrantScope = {
     label: requiredString(request.label, "label"),
     defaultDeck: requiredString(request.defaultDeck, "defaultDeck"),
@@ -386,7 +424,13 @@ export async function issueDeckJobGrant(
     submitter: expected.submitter,
   });
   const json = await postGrant("/api/agent-grants", body, opts);
-  return parseDeckJobGrantResponse(json, expected, nowMs);
+  // Measure the remaining TTL at response time: Deck computes expiresAt
+  // from its own issuance instant, so validating against a request-time
+  // capture would reject authentic grants by the request latency. The
+  // injected clock (nowFn, consulted here after Deck answered) or a fixed
+  // nowMs keeps this deterministic under virtual time.
+  const responseNowMs = opts?.nowFn ? opts.nowFn() : (opts?.nowMs ?? Date.now());
+  return parseDeckJobGrantResponse(json, expected, responseNowMs);
 }
 
 /**
