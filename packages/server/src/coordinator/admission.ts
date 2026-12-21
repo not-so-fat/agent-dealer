@@ -19,7 +19,7 @@ import { capacityAccountKey, resolveProfileModel, reviewerIneligibilityReason } 
 import { getMaxActiveIssues } from "../repository/admission-settings.js";
 import { checkAgentDeckHealth, getAgentDeckApiUrl } from "../adapters/agent-deck.js";
 import { fetchDeckAllowed } from "../test-support/deck-isolation.js";
-import { currentActiveSpawnCount, maxConcurrentSpawns } from "../runners/process-registry.js";
+import { currentActiveSpawnCount, hasActiveSpawn, maxConcurrentSpawns } from "../runners/process-registry.js";
 import { healthForAgent } from "../adapters/agent-health.js";
 import { ensureMuseCapabilityEscalation } from "../adapters/muse-capability.js";
 import { getDb } from "../db/index.js";
@@ -41,6 +41,7 @@ import {
   storedCapacityBlocksRouting,
 } from "../capacity/capacity-account.js";
 import { getActiveWorkflowInstance } from "../repository/workflow-events.js";
+import { getWorkerSession } from "../repository/worker-sessions.js";
 import { listWorkItemsForIssue, type WorkItem } from "../repository/work-items.js";
 import {
   activeWorkflowConflictMessage,
@@ -164,10 +165,18 @@ export type RunnerCapacityReader = () => RunnerCapacityReading | null | Promise<
 
 let runnerCapacityReader: RunnerCapacityReader | null = null;
 let cachedRunnerCapacity: RunnerCapacityReading | null | undefined = undefined;
+/** Issue ids unreflected at the moment the cached reading was taken (see below). */
+const pendingAtReading = new Set<string>();
+/** Issue ids admitted since the cached reading was taken. */
+const admittedSinceReading = new Set<string>();
 
 export function setRunnerCapacityReaderForTests(reader: RunnerCapacityReader | null): void {
   runnerCapacityReader = reader;
   cachedRunnerCapacity = undefined;
+  // A fresh reader simulates a fresh process's capacity cache: durable
+  // pending attempts re-derive from the DB on the next refresh.
+  pendingAtReading.clear();
+  admittedSinceReading.clear();
 }
 
 function runnerEnabledFromEnv(): boolean {
@@ -216,6 +225,14 @@ async function fetchRunnerCapacity(): Promise<RunnerCapacityReading | null> {
  * directly and runner mode reads as unavailable.
  */
 export async function refreshRunnerCapacity(): Promise<RunnerCapacityReading | null> {
+  // Snapshot unreflected attempts BEFORE the fetch: a reading taken during
+  // the fetch nets every job submitted before it, so only attempts pending
+  // at this capture (or admitted after it) may still be missing from it.
+  pendingAtReading.clear();
+  for (const issueId of pendingReservationIssueIds(listOccupyingIssues())) {
+    pendingAtReading.add(issueId);
+  }
+  admittedSinceReading.clear();
   const reading = await fetchRunnerCapacity();
   cachedRunnerCapacity = reading;
   return cachedRunnerCapacity;
@@ -228,58 +245,98 @@ function currentRunnerCapacity(): RunnerCapacityReading | null {
 
 /**
  * NOT-1305 repair (concurrent double-spend): a cached reading's free weight
- * is already net of *running Runner jobs*, but not of attempts this process
- * admitted after the reading was taken and before their jobs lease/spawn.
- * Re-reading capacity in a concurrent tick therefore re-grants the same
- * weight. To consume it atomically, every default-policy admission records
- * a reservation (one per admitted issue); bounds subtract outstanding
- * reservations — at the reading's attempt weight each — from the cached
- * free weight, so the in-transaction re-check sees the weight spent.
+ * is already net of *running Runner jobs*, but not of attempts admitted
+ * after the reading was taken and before their jobs lease/spawn. Bounds
+ * therefore subtract one attempt weight per still-unreflected admission
+ * from the cached free weight, so the in-transaction re-check sees the
+ * weight spent exactly once.
  *
- * The Runner capacity surface is aggregate-only (free/attempt weight, no
- * job list), and local spawn room is an aggregate count too, so a later
- * reading's drop cannot be correlated to any specific admitted attempt:
- * an unrelated job — a reviewer/operator attempt, a job queued before a
- * restart, another Dealer — produces the same drop. Reservations are
- * therefore NEVER released on an aggregate drop. Each reservation is held
- * conservatively until its own issue leaves occupancy (finished or
- * parked), the only per-attempt signal admission can observe. The cost is
- * safe-direction under-admission: once the Runner reflects a job in the
- * reading, that unit is subtracted twice (reading + reservation) until
- * the issue finishes, so adjusted room can read lower than true free
- * weight — never higher, and never double-spent.
+ * "Unreflected" is derived from durable state, per issue, never from an
+ * aggregate drop (an unrelated job produces the same drop): an occupying
+ * issue reserves while its active instance's latest developer attempt has
+ * no job observably consuming weight yet — its work item is still
+ * `pending`, or `leased` without a submitted/running job (Runner mode:
+ * the session's persisted Runner state is absent/`queued`; local mode: no
+ * spawn registered for the bound session). Once that attempt's own job is
+ * running, the next reading taken after it nets the job and the
+ * reservation releases — the reading's own snapshot ordering guarantees
+ * this via the capture in `refreshRunnerCapacity`, plus admissions since
+ * that reading. Because derivation reads work items/sessions from the DB,
+ * a coordinator restart reconstructs every outstanding reservation on its
+ * first tick; only the capture/admitted-since sets are process-local, and
+ * they merely widen the derived set until the next refresh.
  */
-const reservedAttempts = new Set<string>();
-
-function pruneReservations(): void {
-  for (const issueId of [...reservedAttempts]) {
-    const issue = getIssue(issueId);
-    if (!issue || !occupyingStatuses.has(issue.status)) {
-      reservedAttempts.delete(issueId);
-    }
+function runnerStateForSession(sessionId: string): string | null {
+  // Mirrors readRunnerState's metadata keys (runner-spawn.ts) without an
+  // admission → runner-spawn import edge.
+  const session = getWorkerSession(sessionId);
+  if (!session?.metadataJson) return null;
+  try {
+    const meta = JSON.parse(session.metadataJson) as Record<string, unknown>;
+    return typeof meta.runnerState === "string" ? meta.runnerState : null;
+  } catch {
+    return null;
   }
 }
 
+/** True when the issue's current developer attempt already consumes weight in a fresh reading. */
+function developerAttemptReflected(issueId: string): boolean {
+  const instance = getActiveWorkflowInstance(issueId);
+  if (!instance) return true;
+  const items = listWorkItemsForIssue(issueId).filter(
+    (w) => w.workflowInstanceId === instance.id && w.kind === "developer"
+  );
+  const item = items[items.length - 1];
+  if (!item) return true;
+  if (item.status !== "pending" && item.status !== "leased") return true;
+  if (item.status === "pending" || !item.workerSessionId) return false;
+  if (runnerEnabledFromEnv()) {
+    const state = runnerStateForSession(item.workerSessionId);
+    // `queued` Runner jobs do not consume free weight yet; running (or a
+    // terminal status, whose weight is already freed) does.
+    return state !== null && state !== "queued";
+  }
+  return hasActiveSpawn(item.workerSessionId);
+}
+
+/** Occupying issues whose admitted developer attempt is not yet reflected in a fresh reading. */
+function pendingReservationIssueIds(activeIssues: ActiveIssueRef[]): Set<string> {
+  const pending = new Set<string>();
+  for (const ref of activeIssues) {
+    if (occupyingStatuses.has(ref.status) && !developerAttemptReflected(ref.id)) {
+      pending.add(ref.id);
+    }
+  }
+  return pending;
+}
+
 function recordReservation(issueId: string): void {
-  reservedAttempts.add(issueId);
+  admittedSinceReading.add(issueId);
 }
 
 /**
- * Free weight net of this process's still-unreflected admissions: raw
- * reading minus one attempt weight per outstanding reservation. Null when
- * the reading itself is unavailable. Prunes finished reservations first.
+ * Free weight net of still-unreflected admissions: raw reading minus one
+ * attempt weight per outstanding reservation. Null when the reading itself
+ * is unavailable. Covers attempts pending at the reading's capture,
+ * admitted since it, and pending right now — each still-occupying issue
+ * subtracted exactly once.
  */
 function reservationAdjustedFreeWeight(
-  reading: RunnerCapacityReading | null
+  reading: RunnerCapacityReading | null,
+  activeIssues: ActiveIssueRef[]
 ): number | null {
   if (!reading) return null;
   if (!Number.isFinite(reading.freeWeight)) return null;
-  pruneReservations();
+  const reserved = pendingReservationIssueIds(activeIssues);
+  for (const issueId of [...pendingAtReading, ...admittedSinceReading]) {
+    const ref = activeIssues.find((i) => i.id === issueId);
+    if (ref && occupyingStatuses.has(ref.status)) reserved.add(issueId);
+  }
   const weight =
     Number.isFinite(reading.attemptWeight) && reading.attemptWeight > 0
       ? reading.attemptWeight
       : 0;
-  return Math.max(0, reading.freeWeight - reservedAttempts.size * weight);
+  return Math.max(0, reading.freeWeight - reserved.size * weight);
 }
 
 /** Serializes admission entry points so walks cannot interleave eligibility awaits. */
@@ -368,13 +425,13 @@ export function incrementalBounds(
 ): IncrementalStartBounds {
   const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
   const reading = currentRunnerCapacity();
-  // Consume reservations for attempts admitted from a reading whose weight
-  // they may not be netted in yet (see reservedAttempts above). The
-  // reading's own free weight already nets running Runner jobs — only this
-  // process's post-reading admissions are subtracted, exactly once.
+  // Subtract still-unreflected admissions (see the reservation block
+  // above). The reading's own free weight already nets running jobs —
+  // only attempts not yet observably consuming weight are subtracted,
+  // exactly once.
   return {
     remainingOwnerWip: Math.max(0, getMaxActiveIssues() - occupying),
-    freeDealerWeight: reservationAdjustedFreeWeight(reading),
+    freeDealerWeight: reservationAdjustedFreeWeight(reading, activeIssues),
     attemptWeight: reading ? reading.attemptWeight : 1,
     uncappedEligibleRuntimes: countUncappedEligibleQueued() + Math.max(0, Math.floor(extraUncappedEligible)),
   };
@@ -457,7 +514,7 @@ export function getAdmissionStatus(): AdmissionStatus {
   const reading = currentRunnerCapacity();
   const adjustedFree =
     capacityPolicy === defaultCapacityPolicy
-      ? reservationAdjustedFreeWeight(reading)
+      ? reservationAdjustedFreeWeight(reading, listOccupyingIssues())
       : (reading?.freeWeight ?? null);
   const ceiling =
     active +

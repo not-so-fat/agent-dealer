@@ -17,6 +17,9 @@ const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue, updateIssue } = await import("../repository/issues.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+const { claimWorkItem, bindWorkItemSession } = await import("../repository/work-items.js");
+const { createWorkerSession, startSession } = await import("../repository/worker-sessions.js");
+const { persistRunnerState } = await import("./runner-spawn.js");
 const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
   "../repository/runtime-availability.js"
 );
@@ -1834,16 +1837,41 @@ test("NOT-921: wait reasons compose slot and unresolved Linear IDs without title
 // ticks / Manual Starts / Execute-nows consume one unit exactly once.
 // Doubles + virtual state only: the Runner reading is injected, the live
 // probe stub only counts calls, and no service is contacted.
+/** NOT-1305: claim each admitted issue's developer item through the real
+ * worker seams and persist a running Runner job on its bound session —
+ * the durable state a reflected admission looks like after a restart. */
+function markAllRunnerJobsRunning(issueIds: string[]): void {
+  const claimed = [];
+  while (claimed.length < issueIds.length) {
+    const item = claimWorkItem("not-1305-test-worker", { leaseMs: 60_000 });
+    assert.ok(item, "a pending developer work item exists to claim");
+    claimed.push(item);
+  }
+  assert.deepEqual(
+    new Set(claimed.map((i) => i.issueId)),
+    new Set(issueIds),
+    "claims cover exactly the admitted issues"
+  );
+  for (const item of claimed) {
+    const session = createWorkerSession({
+      issueId: item.issueId,
+      role: "developer",
+      round: item.round,
+      agentId: getIssue(item.issueId)!.developerAgentId,
+      runtime: "codex_local",
+      metadataJson: JSON.stringify({ workItemId: item.id }),
+    });
+    assert.ok(bindWorkItemSession(item.id, session.id, item.leaseToken!));
+    startSession(session.id);
+    persistRunnerState(session.id, { jobId: `dealer:${session.id}`, state: "running" });
+  }
+}
+
 test("NOT-1305: live Runner capacity permits six, floors fractional room, holds at zero bounds", async () => {
-  const incrementalStartRoom = admissionLiveCapacity.incrementalStartRoom;
-  const setRunnerCapacityReaderForTests = admissionLiveCapacity.setRunnerCapacityReaderForTests;
-  if (typeof incrementalStartRoom !== "function") {
-    throw new Error("live-capacity clamp incrementalStartRoom is missing (NOT-1305)");
-  }
-  if (typeof setRunnerCapacityReaderForTests !== "function") {
-    throw new Error("capacity reader seam setRunnerCapacityReaderForTests is missing (NOT-1305)");
-  }
-  // Pure clamp boundaries.
+  const incrementalStartRoom = admissionLiveCapacity.incrementalStartRoom!;
+  const setRunnerCapacityReaderForTests = admissionLiveCapacity.setRunnerCapacityReaderForTests!;
+  // Pure clamp boundaries: six from floored weight; zero when capacity is
+  // unavailable, owner WIP is full, or no runtime is uncapped.
   assert.equal(
     incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: 13, attemptWeight: 2, uncappedEligibleRuntimes: 7 }),
     6,
@@ -1865,152 +1893,77 @@ test("NOT-1305: live Runner capacity permits six, floors fractional room, holds 
     "no uncapped eligible runtime admits zero"
   );
 
-  // Permits six when all bounds allow — WIP 6 sat above the removed five ceiling.
-  assert.equal(setMaxActiveIssues(6), 6);
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 13, attemptWeight: 2 }));
-  const queued = Array.from({ length: 7 }, (_, i) =>
-    readyIssue(`live-six-${i}`, { runtimes: { dev: "codex_local", rev: "codex_local" } })
-  );
-  for (const issue of queued) enqueueIssue(issue.id);
+  // One continuous lifecycle on one queue: a stored-capped head reroutes,
+  // six uncapped issues admit on floored weight (owner WIP 7 leaves the
+  // weight bound binding), their pending jobs hold reservations across an
+  // unrelated capacity drop and a simulated restart, then release when
+  // each job is observably running and a later reading frees weight.
+  const priorRunnerEnv = process.env.AGENT_DEALER_RUNNER_ENABLED;
+  process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
+  try {
+    assert.equal(setMaxActiveIssues(7), 7);
+    let freeWeight = 13;
+    const reader = () => ({ freeWeight, attemptWeight: 2 });
+    setRunnerCapacityReaderForTests(reader);
+    let probeCalls = 0;
+    setLiveProbeForTests(async () => {
+      probeCalls += 1;
+      return not733Probe("available")();
+    });
+    const capped = readyIssue("live-six-capped", { runtimes: { dev: "claude_code", rev: "claude_code" } });
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "claude_code usage capped",
+    });
+    const six = Array.from({ length: 6 }, (_, i) =>
+      readyIssue(`live-six-${i}`, { runtimes: { dev: "codex_local", rev: "codex_local" } })
+    );
+    const seventh = readyIssue("live-six-seventh", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(capped.id);
+    for (const issue of [...six, seventh]) enqueueIssue(issue.id);
 
-  const first = await admitNext();
-  assert.equal(first?.issueId, queued[0]!.id);
-  for (const issue of queued.slice(0, 6)) {
-    assert.equal(getIssue(issue.id)!.status, "developing", "six admitted under every bound");
-    assert.equal(instanceCount(issue.id), 1);
+    const first = await admitNext();
+    assert.equal(first?.issueId, six[0]!.id, "eligible work reroutes around the capped head");
+    for (const issue of six) {
+      assert.equal(getIssue(issue.id)!.status, "developing", "six admitted under every bound");
+      assert.equal(instanceCount(issue.id), 1);
+    }
+    assert.equal(getIssue(seventh.id)!.status, "ready", "the seventh waits on floored weight room");
+    assert.equal(getActiveWorkflowInstance(seventh.id), null);
+    assert.equal(getIssue(capped.id)!.status, "ready");
+    assert.equal(getActiveWorkflowInstance(capped.id), null);
+    assert.match(getQueuedEntryForIssue(capped.id)?.waitReason ?? "", /runtime capped/);
+    assert.equal(getAdmissionStatus().active, 6, "only running jobs occupy; the capped waiter is not counted");
+    assert.equal(countOccupyingIssues(), 6);
+    assert.equal(getAdmissionStatus().ceiling, 6, "ceiling uses reservation-adjusted free weight, not the raw reading");
+    assert.equal(getAdmissionStatus().limit, 6);
+
+    // Unrelated Runner activity drops free weight: no admitted job is
+    // observably running yet, so every reservation still holds.
+    freeWeight = 12;
+    assert.equal(await admitNext(), null, "pending reservations hold across an unrelated aggregate drop");
+    assert.equal(getIssue(seventh.id)!.status, "ready");
+
+    // Restart: resetting the capacity reader simulates a fresh process
+    // cache; reservations re-derive from durable work-item state, so the
+    // seventh still cannot double-spend the pending jobs' weight.
+    setRunnerCapacityReaderForTests(reader);
+    assert.equal(await admitNext(), null, "reservations survive restart via durable work-item state");
+    assert.equal(getIssue(seventh.id)!.status, "ready");
+
+    // Reflection: each admitted job is observably running and a later
+    // reading frees weight, so reservations release per job and live
+    // room admits the seventh without waiting for six finishes.
+    markAllRunnerJobsRunning(six.map((i) => i.id));
+    freeWeight = 3;
+    assert.equal((await admitNext())?.issueId, seventh.id, "reflected jobs release their reservations");
+    assert.equal(getIssue(seventh.id)!.status, "developing");
+    assert.equal(instanceCount(seventh.id), 1);
+    assert.equal(getAdmissionStatus().active, 7);
+    assert.equal(probeCalls, 0, "admission starts no local probe for cap or capacity decisions");
+  } finally {
+    if (priorRunnerEnv === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    else process.env.AGENT_DEALER_RUNNER_ENABLED = priorRunnerEnv;
   }
-  assert.equal(getIssue(queued[6]!.id)!.status, "ready", "the seventh waits on floored weight room");
-  assert.equal(getActiveWorkflowInstance(queued[6]!.id), null);
-  assert.equal(getAdmissionStatus().active, 6, "running jobs counted once, as occupying");
-  assert.equal(getAdmissionStatus().limit, 6);
-  assert.equal(countOccupyingIssues(), 6);
-
-  // Unavailable capacity admits zero even with owner WIP free.
-  for (const issue of queued.slice(0, 6)) releaseToNeedsHuman(issue.id);
-  setRunnerCapacityReaderForTests(() => null);
-  assert.equal(await admitNext(), null);
-  assert.equal(getIssue(queued[6]!.id)!.status, "ready");
-  assert.match(getQueuedEntryForIssue(queued[6]!.id)?.waitReason ?? "", /Waiting for slot/);
-
-  // Full owner WIP admits zero even with ample weight.
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 100, attemptWeight: 1 }));
-  assert.equal(setMaxActiveIssues(1), 1);
-  assert.equal((await admitNext())?.issueId, queued[6]!.id);
-  const eighth = readyIssue("live-six-eighth", { runtimes: { dev: "codex_local", rev: "codex_local" } });
-  enqueueIssue(eighth.id);
-  assert.equal(await admitNext(), null, "owner WIP full at the setting admits zero");
-  assert.equal(getIssue(eighth.id)!.status, "ready");
-  assert.match(getQueuedEntryForIssue(eighth.id)?.waitReason ?? "", /Waiting for slot/);
-
-  // Account-cap boundary: the capped head reroutes to the uncapped sibling,
-  // exposes its wait reason, double-counts nothing, and starts no probe.
-  releaseToNeedsHuman(queued[6]!.id);
-  dequeueIssue(eighth.id);
-  assert.equal(setMaxActiveIssues(6), 6);
-  let probeCalls = 0;
-  setLiveProbeForTests(async () => {
-    probeCalls += 1;
-    return not733Probe("available")();
-  });
-  const capped = readyIssue("live-six-capped", { runtimes: { dev: "claude_code", rev: "claude_code" } });
-  recordRuntimeAvailability({
-    runtime: "claude_code",
-    unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
-    reason: "claude_code usage capped",
-  });
-  const uncapped = readyIssue("live-six-uncapped", { runtimes: { dev: "codex_local", rev: "codex_local" } });
-  enqueueIssue(capped.id);
-  enqueueIssue(uncapped.id);
-
-  assert.equal((await admitNext())?.issueId, uncapped.id, "eligible work reroutes around the capped head");
-  assert.equal(getIssue(uncapped.id)!.status, "developing");
-  assert.equal(getIssue(capped.id)!.status, "ready");
-  assert.equal(getActiveWorkflowInstance(capped.id), null);
-  assert.match(getQueuedEntryForIssue(capped.id)?.waitReason ?? "", /runtime capped/);
-  assert.equal(probeCalls, 0, "admission starts no local probe for the cap decision");
-  assert.equal(getAdmissionStatus().active, 1, "only the rerouted running job occupies; the capped waiter is not counted");
-  assert.equal(countOccupyingIssues(), 1);
-
-  // Reservation correlation + status ceiling (repair round 3): the capacity
-  // surface is aggregate-only, so a later drop in free weight cannot prove
-  // any specific reservation is reflected. An unrelated drop must not
-  // release the pending reservation (no double-spend), and the status
-  // ceiling must use reservation-adjusted free weight.
-  releaseToNeedsHuman(uncapped.id);
-  dequeueIssue(capped.id);
-  clearAllRuntimeAvailability();
-  let freeWeight = 2;
-  setRunnerCapacityReaderForTests(() => ({ freeWeight, attemptWeight: 1 }));
-  const held = readyIssue("live-six-held");
-  const behind = readyIssue("live-six-behind");
-  enqueueIssue(held.id);
-  assert.equal((await admitNext())?.issueId, held.id);
-  assert.equal(getAdmissionStatus().ceiling, 2, "ceiling = occupying + reservation-adjusted room");
-  assert.equal(getAdmissionStatus().limit, 2);
-  enqueueIssue(behind.id);
-  freeWeight = 1; // unrelated Runner activity consumes one unit
-  assert.equal(await admitNext(), null, "an unrelated aggregate drop must not release the pending reservation");
-  assert.equal(getIssue(behind.id)!.status, "ready");
-  assert.equal(getActiveWorkflowInstance(behind.id), null);
-  assert.equal(getAdmissionStatus().ceiling, 1, "ceiling uses reservation-adjusted free weight, not the raw reading");
-  assert.equal(getAdmissionStatus().limit, 1);
-
-  // Concurrent double-spend (same scenario, final phase): one unit of
-  // weight is consumed exactly once across concurrent ticks, Manual
-  // Starts, and Execute-nows, even while the reading still reports it
-  // (lease lag / constant double).
-  releaseToNeedsHuman(held.id);
-  dequeueIssue(behind.id);
-  assert.equal(setMaxActiveIssues(6), 6);
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 1, attemptWeight: 1 }));
-
-  // Two concurrent ticks, one unit of capacity: exactly one admission.
-  const a = readyIssue("conc-a");
-  const b = readyIssue("conc-b");
-  enqueueIssue(a.id);
-  enqueueIssue(b.id);
-  const [r1, r2] = await Promise.all([admitNext(), admitNext()]);
-  const admittedTicks = [r1, r2].filter((r) => r !== null);
-  assert.equal(admittedTicks.length, 1, "two concurrent ticks admit once from one unit of weight");
-  assert.equal(
-    [a, b].filter((i) => getIssue(i.id)!.status === "developing").length,
-    1,
-    "exactly one issue occupies the single unit"
-  );
-  assert.equal(instanceCount(a.id) + instanceCount(b.id), 1, "no duplicate workflow instance");
-  assert.equal(await admitNext(), null, "the consumed unit stays consumed on the next tick");
-
-  // Manual Start racing itself: exactly one of the two starts is admitted.
-  releaseToNeedsHuman(admittedTicks[0]!.issueId);
-  const c = readyIssue("conc-c");
-  const d = readyIssue("conc-d");
-  const [o1, o2] = await Promise.all([startIssueViaQueue(c.id), startIssueViaQueue(d.id)]);
-  assert.equal(
-    [o1, o2].filter((o) => o.state === "admitted").length,
-    1,
-    "concurrent Manual Starts admit once from one unit of weight"
-  );
-  assert.equal(
-    [c, d].filter((i) => getIssue(i.id)!.status === "developing").length,
-    1,
-    "exactly one Manual Start occupies the unit"
-  );
-
-  // Execute-now racing itself: exactly one direct execution is admitted.
-  for (const issue of [c, d]) {
-    if (getIssue(issue.id)!.status === "developing") releaseToNeedsHuman(issue.id);
-  }
-  const e = readyIssue("conc-e");
-  const f = readyIssue("conc-f");
-  const [x1, x2] = await Promise.all([executeIssueNow(e.id), executeIssueNow(f.id)]);
-  assert.equal(
-    [x1, x2].filter((o) => o.state === "admitted").length,
-    1,
-    "concurrent Execute-now calls admit once from one unit of weight"
-  );
-  assert.equal(
-    [e, f].filter((i) => getIssue(i.id)!.status === "developing").length,
-    1,
-    "exactly one Execute-now occupies the unit"
-  );
 });

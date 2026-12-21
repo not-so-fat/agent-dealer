@@ -57,6 +57,11 @@ export function unregisterChild(runId: string): void {
   activeLogPaths.delete(runId);
 }
 
+/** NOT-1305: whether a local spawn is registered (its slot is in the live count). */
+export function hasActiveSpawn(runId: string): boolean {
+  return activeChildren.has(runId);
+}
+
 export function getActiveLogPath(runId: string): string | undefined {
   return activeLogPaths.get(runId);
 }
