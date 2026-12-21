@@ -782,6 +782,13 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
     throw new Error(`unexpected deck channel call ${name}`);
   };
   const policy = roleCeiling("reviewer");
+  const spawnCliStructural = spawnCli as unknown as (
+    runId: string,
+    cmd: string,
+    args: string[],
+    cwd: string,
+    opts: Record<string, unknown>
+  ) => Promise<{ exitCode: number; transcript: string }>;
 
   // Deck double: line-delimited JSON-RPC over stdio. Validates the presented
   // grant headers against the AUTHORITY's registry file on every request
@@ -878,13 +885,13 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
   ) => {
     fs.writeFileSync(profilePath, JSON.stringify({ headers, doublePath, statePath: authorityStatePath }));
     const receiptPath = path.join(workspace, "receipt.json");
-    const res = await spawnCli(`t1300-${label}`, worker, [], workspace, {
+    const res = await spawnCliStructural(`t1300-${label}`, worker, [], workspace, {
       logPath: path.join(dir, `${label}.ndjson`),
       timeoutMs: 5000,
       runtime,
       sessionId,
       requireDeckGrant: true,
-      deckGrant: grant as never,
+      deckGrant: grant,
       env: { FIXTURE_DECK_PROFILE: profilePath },
     });
     assert.equal(res.exitCode, 0, `${runtime} fixture skill call failed: ${res.transcript}`);
@@ -907,7 +914,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
   // Absent grant prevents spawn: no child, no receipt, no log.
   const absentLog = path.join(dir, "absent.ndjson");
   await assert.rejects(
-    spawnCli("t1300-absent", worker, [], dir, {
+    spawnCliStructural("t1300-absent", worker, [], dir, {
       logPath: absentLog,
       timeoutMs: 5000,
       runtime: "claude_code",
@@ -956,13 +963,13 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
 
   // Terminal consumption prevents reuse of the claude grant.
   await assert.rejects(
-    spawnCli("t1300-reuse", worker, [], dir, {
+    spawnCliStructural("t1300-reuse", worker, [], dir, {
       logPath: path.join(dir, "reuse.ndjson"),
       timeoutMs: 5000,
       runtime: "claude_code",
       sessionId,
       requireDeckGrant: true,
-      deckGrant: preparedClaude.deckGrant as never,
+      deckGrant: preparedClaude.deckGrant,
     }),
     { code: "deck_grant_consumed" }
   );
@@ -1065,13 +1072,13 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
   await revokedGrant.revoke();
   assert.equal(readAuthority()[revokedGrant.token]?.state, "revoked", "revocation reached the grant authority");
   await assert.rejects(
-    spawnCli("t1300-revoked", worker, [], dir, {
+    spawnCliStructural("t1300-revoked", worker, [], dir, {
       logPath: path.join(dir, "revoked.ndjson"),
       timeoutMs: 5000,
       runtime: "claude_code",
       sessionId,
       requireDeckGrant: true,
-      deckGrant: revokedGrant as never,
+      deckGrant: revokedGrant,
     }),
     { code: "deck_grant_revoked" }
   );
@@ -1099,7 +1106,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
       statePath: authorityStatePath,
     })
   );
-  const direct = await spawnCli("t1300-direct-revoked", worker, [], dir, {
+  const direct = await spawnCliStructural("t1300-direct-revoked", worker, [], dir, {
     logPath: path.join(dir, "direct-revoked.ndjson"),
     timeoutMs: 5000,
     runtime: "claude_code",
