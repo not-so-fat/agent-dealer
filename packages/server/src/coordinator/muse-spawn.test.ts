@@ -23,6 +23,7 @@ import {
 } from "./session-timeouts.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
+import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
 import {
   museIdleMinutes,
   museStallMetadata,
@@ -356,6 +357,7 @@ async function runLingeringMuse(opts: {
     process.env.MUSE_TERMINAL_GRACE_MS = opts.graceMs;
     process.env.MUSE_IDLE_TIMEOUT_MS = "0";
     const result = await runMuseDeveloperSession({
+      grantIssuer: createFakeWorkerDeckGrantIssuer(),
       sessionId: opts.sessionId,
       runtime: "muse_code",
       policy: { worktreeWrite: true } as never,
@@ -503,6 +505,7 @@ async function runSelectedMuse(opts: {
     let error: Error | null = null;
     try {
       result = await runMuseDeveloperSession({
+        grantIssuer: createFakeWorkerDeckGrantIssuer(),
         sessionId: opts.sessionId,
         runtime: "muse_code",
         policy: { worktreeWrite: true } as never,

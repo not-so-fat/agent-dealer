@@ -18,6 +18,7 @@ const { migrate } = await import("../db/index.js");
 const { prepareWorkerDeckConnection, releaseWorkerDeckConnection, parseDeckToolResult, isDeckUnreachableError, verifyWorkerDeckConnection } =
   await import("./agent-deck-bind.js");
 const { codexScopedConfigDeniesSendGate } = await import("./codex-scoped-config.js");
+const { createFakeWorkerDeckGrantIssuer } = await import("../test-support/worker-grant-fake.js");
 const { roleCeiling } = await import("@agent-dealer/shared");
 
 /** Default worker policy: outboundMutation is false for BOTH roles (NOT-134). */
@@ -36,10 +37,14 @@ function errorResult(msg: string) {
   return { isError: true, content: [{ type: "text", text: msg }] };
 }
 
+/** NOT-1338: the test Deck issues scoped grants in-memory — Dealer never mints tokens. */
+const fakeGrants = createFakeWorkerDeckGrantIssuer();
+
 const BASE_OPTS = {
   deckId: DECK,
   worktreePath: WT,
   runtime: "claude_code" as const,
+  grantIssuer: fakeGrants,
 };
 
 test("parseDeckToolResult extracts and parses the text payload", () => {
@@ -67,8 +72,11 @@ test("prepareWorkerDeckConnection verifies and writes a claude MCP config with d
     assert.equal(headers["x-agent-deck-deck-id"], DECK);
     assert.equal(headers["x-agent-deck-workspace"], WT);
     assert.equal(headers.Authorization, undefined);
-    await releaseWorkerDeckConnection({ mcpConfigPath: result.mcpConfigPath });
+    // NOT-1338: the scoped grant rides the config (never Authorization/admin).
+    assert.equal(headers["x-agent-deck-grant"], result.deckGrant.token);
+    await releaseWorkerDeckConnection({ mcpConfigPath: result.mcpConfigPath, deckGrant: result.deckGrant });
     assert.equal(fs.existsSync(result.mcpConfigPath), false);
+    assert.ok(fakeGrants.cleanupIds.includes(result.deckGrant.id), "release revokes the attempt grant");
   }
 });
 
@@ -79,6 +87,7 @@ test("verifyWorkerDeckConnection preflights Muse without materializing any MCP c
   const result = await verifyWorkerDeckConnection({
     deckId: DECK,
     worktreePath: WT,
+    grantIssuer: fakeGrants,
     callTool: async (name, args) => {
       calls.push(name);
       if (name === "get_bound_deck") return textResult({ id: DECK, name: "personal-dev" });
@@ -93,6 +102,7 @@ test("verifyWorkerDeckConnection maps a wrong deck to infra_failure and silence 
   const wrong = await verifyWorkerDeckConnection({
     deckId: DECK,
     worktreePath: WT,
+    grantIssuer: fakeGrants,
     callTool: async () => textResult({ id: "some-other-deck-id" }),
   });
   assert.equal(wrong.ok, false);
@@ -103,6 +113,7 @@ test("verifyWorkerDeckConnection maps a wrong deck to infra_failure and silence 
   const silent = await verifyWorkerDeckConnection({
     deckId: DECK,
     worktreePath: WT,
+    grantIssuer: fakeGrants,
     callTool: async () => {
       throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1110"), { code: "ECONNREFUSED" });
     },
@@ -112,12 +123,17 @@ test("verifyWorkerDeckConnection maps a wrong deck to infra_failure and silence 
     assert.equal(silent.kind, "deck_unavailable");
     assert.match(silent.reason, /unreachable/);
   }
+  // NOT-1338: wrong-deck and transport-error paths both revoked their grants.
+  assert.ok(fakeGrants.cleanupIds.includes(fakeGrants.issuedIds.at(-2)!), "wrong-deck grant revoked");
+  assert.ok(fakeGrants.cleanupIds.includes(fakeGrants.issuedIds.at(-1)!), "transport-error grant revoked");
 });
 
 test("verifyWorkerDeckConnection maps a missing configured playbook to infra_failure (NOT-278)", async () => {
+  const flakyGrants = createFakeWorkerDeckGrantIssuer({ failRevoke: true });
   const missing = await verifyWorkerDeckConnection({
     deckId: DECK,
     worktreePath: WT,
+    grantIssuer: flakyGrants,
     playbookIds: ["pb-required"],
     callTool: async (name, args) => {
       if (name === "get_bound_deck") return textResult({ id: DECK, name: "personal-dev" });
@@ -128,7 +144,10 @@ test("verifyWorkerDeckConnection maps a missing configured playbook to infra_fai
   if (!missing.ok) {
     assert.equal(missing.kind, "infra_failure");
     assert.match(missing.reason, /preflight failed/);
+    // NOT-1338: revocation could not reach the authority — pending cleanup surfaces.
+    assert.match(missing.reason, /pending durable retry/);
   }
+  assert.deepEqual(flakyGrants.pendingIds, [flakyGrants.issuedIds[0]]);
 });
 
 test("prepareWorkerDeckConnection refuses Muse Code before writing any MCP config or verifying (NOT-278)", async () => {
@@ -229,6 +248,8 @@ test("prepareWorkerDeckConnection shares one timeout budget across all preflight
 
   assert.equal(result.ok, false, "the second playbook must not receive a fresh timeout budget");
   if (!result.ok) assert.match(result.reason, /40ms total preflight budget/);
+  // NOT-1338: the timeout path revoked its grant before losing ownership.
+  assert.ok(fakeGrants.cleanupIds.includes(fakeGrants.issuedIds.at(-1)!), "timeout grant revoked");
 });
 
 test("prepareWorkerDeckConnection for codex_local writes http_headers (no bearer) and CODEX_HOME env", async () => {
@@ -397,6 +418,7 @@ test("prepareWorkerDeckConnection for cursor_local writes mcp.json and excludes 
       deckId: DECK,
       worktreePath: repo,
       runtime: "cursor_local",
+    grantIssuer: fakeGrants,
       verifyCallTool: async () => textResult({ id: DECK }),
     });
     assert.equal(result.ok, true);
@@ -433,6 +455,7 @@ test("prepareWorkerDeckConnection refuses cursor_local when .cursor/mcp.json is 
       deckId: DECK,
       worktreePath: repo,
       runtime: "cursor_local",
+    grantIssuer: fakeGrants,
       verifyCallTool: async () => textResult({ id: DECK }),
     });
     assert.equal(result.ok, false);
@@ -1264,6 +1287,7 @@ test("prepareWorkerDeckConnection writes the exact correlation header for cursor
       deckId: DECK,
       worktreePath: repo,
       runtime: "cursor_local",
+    grantIssuer: fakeGrants,
       correlationId: CORRELATION_ID,
       verifyCallTool: async () => textResult({ id: DECK }),
     });

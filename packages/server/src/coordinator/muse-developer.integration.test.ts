@@ -212,8 +212,12 @@ function fakeGithub(): GithubFn {
 }
 
 /** Live deck preflight stub: the test deck answers as bound (same shape as the real MCP tool). */
+import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
+import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
 function museDeckCallTool(deckId: string = TEST_DECK_ID) {
-  return async (name: string, _args: Record<string, unknown>) => {
+  return async (name: string, args: Record<string, unknown>) => {
+    const grant = deckGrantChannelResult(name, args);
+    if (grant) return grant;
     if (name !== "get_bound_deck") throw new Error(`unexpected deck call ${name}`);
     return {
       content: [{ type: "text" as const, text: JSON.stringify({ id: deckId, name: "test-deck" }) }],
@@ -275,16 +279,28 @@ function expectDeckSettings(rec: ReturnType<typeof recorded>, issueId: string, d
   assert.ok(dev.deckCorrelationId, "the developer session persists a Deck correlation ID");
   // cwdReal was resolved by the fixture at spawn time: the coordinator removes the
   // worktree after the turn, so resolving rec.cwd here would race cleanup.
-  assert.deepEqual(server.headers, {
-    "x-agent-deck-deck-id": deckId,
-    "x-agent-deck-workspace": rec.cwdReal,
-    "x-agent-deck-correlation-id": dev.deckCorrelationId,
-  });
+  // NOT-1338: the scoped grant rides beside deck/workspace/correlation — never Authorization.
+  assert.match(server.headers["x-agent-deck-grant"] ?? "", /^adg_ag_[0-9a-f-]+_[0-9a-f]+$/, "settings carry the scoped grant");
+  assert.deepEqual(
+    { ...server.headers, "x-agent-deck-grant": "<scoped-grant>" },
+    {
+      "x-agent-deck-deck-id": deckId,
+      "x-agent-deck-workspace": rec.cwdReal,
+      "x-agent-deck-correlation-id": dev.deckCorrelationId,
+      "x-agent-deck-grant": "<scoped-grant>",
+    },
+  );
   assert.equal("enabled_tools" in server, false, "developers are unfiltered: no allowlist claim");
   assert.equal("disabled_tools" in server, false, "developers are unfiltered: no denylist claim");
   assertMuseSettings(
     settings,
-    { url: expectedMcpUrl(), deckId, workspace: rec.cwdReal, correlationId: dev.deckCorrelationId },
+    {
+      url: expectedMcpUrl(),
+      deckId,
+      workspace: rec.cwdReal,
+      correlationId: dev.deckCorrelationId,
+      grantToken: server.headers["x-agent-deck-grant"],
+    },
     "developer"
   );
   return settings;
@@ -635,6 +651,8 @@ function scratchWorktree(): string {
 /** Direct spawn input on a scratch worktree: the deck comes from the frozen profile value. */
 function directInput(wt: string, sessionId: string, extra: Record<string, unknown> = {}) {
   return {
+    // NOT-1338: direct sessions issue from the fake test Deck, never REST.
+    grantIssuer: createFakeWorkerDeckGrantIssuer(),
     sessionId,
     runtime: "muse_code",
     policy: { worktreeWrite: true } as never,

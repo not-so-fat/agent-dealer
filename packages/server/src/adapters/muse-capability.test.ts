@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
+import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 // NOT-1191: from dist/, tsc leaves no .mjs fixture next to the compiled test — fall back
@@ -1156,6 +1157,8 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         checkDeckHealth,
         listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
+        // NOT-1338: the test Deck issues the probe grant in-memory.
+        grantIssuer: createFakeWorkerDeckGrantIssuer(),
       };
       return opts.model !== undefined
         ? await defaultMuseCapabilityProbe(opts.version ?? NEW, opts.model, hooks)
@@ -1362,6 +1365,7 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
       const { execFileSync } = await import("node:child_process");
       execFileSync("git", ["init", "-q"], { cwd: dir });
       const run = await runMuseDeveloperSession({
+        grantIssuer: createFakeWorkerDeckGrantIssuer(),
         sessionId: randomUUID(),
         runtime: "muse_code",
         policy: {} as never,

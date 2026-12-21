@@ -199,7 +199,10 @@ function fakeGithub(): GithubFn {
 /** Tracks every get_bound_deck verify so the test can prove the profile's deckId reached
  * the launch deck-connection path, not just the profile snapshot. */
 const deckVerifyCalls: string[] = [];
-const fixtureDeckCallTool = async (name: string) => {
+import { deckGrantChannelResult } from "./test-support/deck-grant-channel.js";
+const fixtureDeckCallTool = async (name: string, args: Record<string, unknown> = {}) => {
+  const grant = deckGrantChannelResult(name, args);
+  if (grant) return grant;
   assert.equal(name, "get_bound_deck");
   deckVerifyCalls.push(name);
   return { content: [{ type: "text", text: JSON.stringify({ id: DECK_ID }) }] };
