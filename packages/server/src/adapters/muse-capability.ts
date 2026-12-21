@@ -1135,7 +1135,7 @@ export type MuseCapabilityProbeHooks = {
     | { ok: false; code: string; message: string }
   >;
   /** Tests: substitute the live `get_bound_deck` preflight (defaults to `verifyWorkerDeckConnection`). */
-  verifyDeck?: (args: { deckId: string; worktreePath: string }) => Promise<
+  verifyDeck?: (args: { deckId: string; worktreePath: string; sessionId: string }) => Promise<
     | { ok: true; deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant }
     | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
   >;
@@ -1178,7 +1178,7 @@ export async function defaultMuseCapabilityProbe(
   const listDecks = opts.listDecks ?? fetchDecks;
   const verifyDeck =
     opts.verifyDeck ??
-    ((args: { deckId: string; worktreePath: string }) =>
+    ((args: { deckId: string; worktreePath: string; sessionId: string }) =>
       // NOT-1300: the capability probe preflights under an issuer-requested
       // scoped grant, carried into the Muse spawn below (never bare headers).
       verifyWorkerDeckConnection({
@@ -1186,6 +1186,7 @@ export async function defaultMuseCapabilityProbe(
         worktreePath: args.worktreePath,
         playbookIds: [],
         runtime: "muse_code",
+        sessionId: args.sessionId,
         grantIssuer: opts.grantIssuer,
       }));
   // NOT-1191: the probe is a developer session, so it launches with the model resolved once
@@ -1211,6 +1212,9 @@ export async function defaultMuseCapabilityProbe(
   const scratchParent = path.join(getDataDir(), ".temporal");
   fs.mkdirSync(scratchParent, { recursive: true });
   const dir = fs.mkdtempSync(path.join(scratchParent, "muse-capability-"));
+  // NOT-1300: the preflight grant (when issued) is revoked in `finally` below
+  // on every exit path — the probe must never leave a live bearer behind.
+  let probeGrant: import("../runners/scoped-grant.js").ScopedDeckGrant | undefined;
   try {
     execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
     const nonce = randomUUID();
@@ -1237,7 +1241,8 @@ export async function defaultMuseCapabilityProbe(
         detail: `Agent Deck listed no decks — capability check for ${version} not run (no model session spent)`,
       };
     }
-    const verified = await verifyDeck({ deckId: probeDeckId, worktreePath: dir });
+    const probeSessionId = randomUUID();
+    const verified = await verifyDeck({ deckId: probeDeckId, worktreePath: dir, sessionId: probeSessionId });
     if (!verified.ok) {
       return {
         status: "error",
@@ -1247,8 +1252,9 @@ export async function defaultMuseCapabilityProbe(
             : `Agent Deck rejected probe deck ${probeDeckId} (${verified.reason}) — capability check for ${version} not run (no model session spent)`,
       };
     }
+    probeGrant = verified.deckGrant;
     const run = await runMuseDeveloperSession({
-      sessionId: randomUUID(),
+      sessionId: probeSessionId,
       runtime: "muse_code",
       policy: DEVELOPER_ROLE_CEILING,
       model: requestedModel,
@@ -1327,6 +1333,15 @@ export async function defaultMuseCapabilityProbe(
   } catch (err) {
     return { status: "error", detail: `probe could not run: ${err instanceof Error ? err.message : String(err)}` };
   } finally {
+    if (probeGrant) {
+      try {
+        await probeGrant.revoke();
+      } catch (err) {
+        console.error(
+          `[muse-capability] probe grant authority revocation failed; pending durable retry: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }

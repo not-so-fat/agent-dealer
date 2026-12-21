@@ -68,6 +68,31 @@ function fakeGrantIssuer(): InstanceType<typeof DeckGrantIssuer> {
     },
   });
 }
+
+/** NOT-1300: tracking fake authority — records every authority-side revocation token. */
+function trackingGrantIssuer(): {
+  issuer: InstanceType<typeof DeckGrantIssuer>;
+  revokedTokens: string[];
+} {
+  const revokedTokens: string[] = [];
+  const issuer = new DeckGrantIssuer({
+    authority: {
+      issue: async (scope: { deckId: string; workspace: string; runtime: string; sessionId?: string | null }) => ({
+        token: `dgr_test_${Math.random().toString(36).slice(2)}`,
+        deckId: scope.deckId,
+        workspace: scope.workspace,
+        runtime: scope.runtime,
+        sessionId: scope.sessionId ?? null,
+        binding: "worker" as const,
+        expiresAt: Date.now() + 3_600_000,
+      }),
+      revoke: async (token: string) => {
+        revokedTokens.push(token);
+      },
+    },
+  });
+  return { issuer, revokedTokens };
+}
 const { MUSE_CODE_CONTRIBUTOR_MODEL, MUSE_CODE_EMBER_MODEL } = await import("@agent-dealer/shared");
 const { migrate, getDb } = await import("../db/index.js");
 const { listHumanActionsByRequestId, resolveHumanAction } = await import(
@@ -1141,10 +1166,11 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         | { ok: true; decks: Array<{ id: string; name: string }> }
         | { ok: false; code: string; message: string }
       >;
-      verifyDeck?: (args: { deckId: string; worktreePath: string }) => Promise<
-        | { ok: true }
+      verifyDeck?: (args: { deckId: string; worktreePath: string; sessionId?: string }) => Promise<
+        | { ok: true; deckGrant?: Awaited<ReturnType<InstanceType<typeof DeckGrantIssuer>["issueLocal"]>> }
         | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
       >;
+      grantIssuer?: InstanceType<typeof DeckGrantIssuer>;
     } = {}
   ): Promise<ProbeResult> {
     const env: Record<string, string> = {
@@ -1175,7 +1201,7 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         checkDeckHealth,
         listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
-        grantIssuer: fakeGrantIssuer(),
+        grantIssuer: opts.grantIssuer ?? fakeGrantIssuer(),
       };
       return opts.model !== undefined
         ? await defaultMuseCapabilityProbe(opts.version ?? NEW, opts.model, hooks)
@@ -1227,8 +1253,35 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
 
   test("a session that runs its shell command is capable", async () => {
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
-    assert.deepEqual(await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }), { status: "capable" });
+    // NOT-1300: the preflight grant is session-bound to the probe session and
+    // revoked at the authority when the probe ends — no live bearer is left.
+    const tracker = trackingGrantIssuer();
+    let probeGrantToken: string | null = null;
+    const result = await probeWith(
+      "capability-shell",
+      { FAKE_MUSE_RECORD: record },
+      {
+        grantIssuer: tracker.issuer,
+        verifyDeck: async ({ deckId, worktreePath, sessionId }) => {
+          const deckGrant = await tracker.issuer.issueLocal({
+            deckId,
+            workspace: worktreePath,
+            runtime: "muse_code",
+            sessionId: sessionId ?? null,
+          });
+          probeGrantToken = deckGrant.token;
+          return { ok: true as const, deckGrant };
+        },
+      }
+    );
+    assert.deepEqual(result, { status: "capable" });
     assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
+    assert.ok(probeGrantToken, "probe preflight issued a scoped grant");
+    assert.deepEqual(
+      tracker.revokedTokens,
+      [probeGrantToken],
+      "probe grant revoked at the authority when the probe ended"
+    );
   });
 
   test("a session that completes without a shell call is missing shell/write", async () => {
