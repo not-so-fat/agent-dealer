@@ -22,6 +22,7 @@ import {
   startSession,
   heartbeatSession,
   completeSession,
+  stampRunnerRequiredPlacement,
 } from "../repository/worker-sessions.js";
 import {
   attemptCapReached,
@@ -267,6 +268,13 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
         throw new Error("lease lost before session setup");
       }
       startSession(s.id);
+      // NOT-1315 (repair): stamp the durable Runner-placement marker in this
+      // same transaction, before any await below (health checks, worktree /
+      // deck setup, the Runner submit in the effect). A crash in that window
+      // must not read as a drained legacy attempt at startup — the marker is
+      // what distinguishes a current pre-submit Runner-required attempt
+      // (lease-expiry reclaim) from a pre-marker legacy row (startup reject).
+      stampRunnerRequiredPlacement(s.id);
       // NOT-109: attribute start to the role (not system) so Issue Detail shows
       // "Developer started" / "Reviewer started" with a role badge, and carry runtime /
       // model / session id for ops debugging.

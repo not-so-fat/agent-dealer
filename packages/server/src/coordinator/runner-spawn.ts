@@ -46,6 +46,8 @@ import {
   type IssueRepoResolution,
 } from "../adapters/managed-repo.js";
 import {
+  RUNNER_PLACEMENT_METADATA_KEY,
+  RUNNER_REQUIRED_PLACEMENT,
   getWorkerSession,
   mergeSessionMetadata,
   recordRunnerQueuedAt,
@@ -267,7 +269,13 @@ export function persistRunnerState(
   patch: { jobId?: string; cursor?: number; state?: RunnerJobStatus }
 ): void {
   const fields: Record<string, unknown> = {};
-  if (patch.jobId !== undefined) fields.runnerJobId = patch.jobId;
+  if (patch.jobId !== undefined) {
+    fields.runnerJobId = patch.jobId;
+    // NOT-1315 (repair): a persisted job also carries the durable placement
+    // marker (worker-loop stamps it at session creation; this keeps the two
+    // in step for any session that reaches a job without that stamp).
+    fields[RUNNER_PLACEMENT_METADATA_KEY] = RUNNER_REQUIRED_PLACEMENT;
+  }
   if (patch.cursor !== undefined) fields.runnerCursor = patch.cursor;
   if (patch.state !== undefined) fields.runnerState = patch.state;
   if (Object.keys(fields).length === 0) return;
@@ -313,6 +321,11 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 export interface RemoteSpawnOpts {
   pollIntervalMs?: number;
+  /** NOT-1315 (repair): retry/poll scheduler seam (mirrors the verification
+   * runner's `pollSleep`). Production sleeps for real; tests inject a gate
+   * they open by hand so outage retries are driven deterministically with
+   * virtual time — no wall-clock waits, no scheduling dependence. */
+  pollSleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -376,6 +389,7 @@ export function createRemoteSpawn(
   opts: RemoteSpawnOpts = {}
 ): DeveloperSpawn {
   const pollIntervalMs = opts.pollIntervalMs ?? 250;
+  const pollSleep = opts.pollSleep ?? sleep;
   return async (input: DeveloperSpawnInput): Promise<DeveloperSpawnResult> => {
     const role: RunnerJobRole = input.role ?? "developer";
     assertRemoteProfile(input, role);
@@ -541,7 +555,7 @@ export function createRemoteSpawn(
             break;
           }
           if (err instanceof RunnerTransientError) {
-            await sleep(pollIntervalMs);
+            await pollSleep(pollIntervalMs);
             continue;
           }
           throw err;
@@ -579,7 +593,7 @@ export function createRemoteSpawn(
         view = await client.get(jobId, cursor);
       } catch (err) {
         if (err instanceof RunnerTransientError) {
-          await sleep(pollIntervalMs);
+          await pollSleep(pollIntervalMs);
           continue;
         }
         throw err;
@@ -590,7 +604,7 @@ export function createRemoteSpawn(
         // abort (lease loss upstream) or a Runner lease loss ends this wait.
         recordQueued(view.queuedAtRunner ?? new Date().toISOString());
         persistRunnerState(input.sessionId, { jobId, state: "queued" });
-        await sleep(pollIntervalMs);
+        await pollSleep(pollIntervalMs);
         continue;
       }
       // A running/terminal view that still carries the Runner's queue
@@ -601,7 +615,7 @@ export function createRemoteSpawn(
       persistRunnerState(input.sessionId, { jobId, cursor, state: view.status });
       if (view.status === "running") {
         if (sawQueued) recordRunning();
-        await sleep(pollIntervalMs);
+        await pollSleep(pollIntervalMs);
         continue;
       }
       // A queued job observed only at a terminal state still ran — emit

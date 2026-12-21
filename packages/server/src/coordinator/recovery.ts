@@ -45,7 +45,7 @@ import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/queue-entries.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
-import { completeSession, getWorkerSession } from "../repository/worker-sessions.js";
+import { completeSession, getWorkerSession, hasRunnerRequiredPlacement } from "../repository/worker-sessions.js";
 import { availabilityBlocksRouting, type ResolvedAvailability } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import {
@@ -407,11 +407,17 @@ function protectedByClockJump(item: WorkItem, grace: ClockJump | null): boolean 
 /**
  * NOT-1315 drained migration: fence every active legacy (local) attempt at
  * startup. After the drain, no local worker may legitimately be running, so
- * a leased item whose session has no Runner job is rejected visibly (dead +
+ * a leased item whose session is a pre-NOT-1315 legacy row — no Runner job
+ * AND no durable Runner-placement marker — is rejected visibly (dead +
  * human escalation) instead of being adopted, held, or pid-polled. Runner
  * attempts are untouched: their lease is the evidence, checked by
- * recoverCoordinator. The recorded legacy pid (when present) is preserved in
- * the escalation evidence for the operator, never probed or signalled.
+ * recoverCoordinator. That includes a current pre-submit attempt: the
+ * worker loop stamps the placement marker at session creation, before the
+ * health checks / worktree / deck setup and the eventual job submit, so a
+ * coordinator crash in that window leaves placement-but-no-job — recoverable
+ * by lease-expiry reclaim, never a legacy rejection. The recorded legacy
+ * pid (when present) is preserved in the escalation evidence for the
+ * operator, never probed or signalled.
  */
 export function rejectLegacyStartupWorkers(): void {
   for (const issue of listIssues(["developing", "reviewing", "repairing"])) {
@@ -421,8 +427,11 @@ export function rejectLegacyStartupWorkers(): void {
       const session = getWorkerSession(item.workerSessionId);
       if (session && session.status !== "running") continue;
       // A Runner attempt's lease is its liveness evidence — never a legacy
-      // rejection, whatever any stale local pid evidence says.
-      if (session && readRunnerState(session.id)?.jobId) continue;
+      // rejection, whatever any stale local pid evidence says. That holds
+      // for a persisted job AND for a placement-marked pre-submit session
+      // (crash between creation and submit): both are current attempts.
+      // Only a marker-less, job-less row is a drained legacy attempt.
+      if (session && (readRunnerState(session.id)?.jobId || hasRunnerRequiredPlacement(session))) continue;
 
       const reason =
         "legacy local worker attempt rejected at startup (NOT-1315): local execution was removed and the attempt has no Runner job, so it was not adopted. Verify the branch before resuming or closing.";
@@ -483,9 +492,11 @@ export async function recoverCoordinator(opts?: {
     // the hold). A lost/failed job (or an unreachable Runner) falls through
     // to the existing reclaim policy below, fenced by the same CAS; a
     // succeeded job is carried into the requeue payload so the next attempt
-    // adopts it instead of resubmitting. A legacy attempt (no Runner job)
-    // likewise falls through to reclaim here; at startup it is rejected
-    // earlier by rejectLegacyStartupWorkers.
+    // adopts it instead of resubmitting. A pre-submit attempt (placement
+    // marker stamped at creation, no job yet — a crash before submit)
+    // likewise falls through: lease-expiry reclaim re-runs it. Only a
+    // marker-less, job-less legacy row was rejected earlier at startup by
+    // rejectLegacyStartupWorkers.
     const runnerState = session ? readRunnerState(session.id) : null;
     let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null; sawQueued: boolean } | null = null;
     if (runnerState?.jobId) {
@@ -937,9 +948,10 @@ async function reconcileOne(snapshot: Issue): Promise<ReconcileEntry | null> {
   if (leased) {
     const session = leased.workerSessionId ? getWorkerSession(leased.workerSessionId) : null;
     // NOT-1315: no pid polling. A Runner job is the liveness evidence
-    // (held_worker); a legacy leased attempt without one awaits lease
-    // reclaim (startup normally rejects it first, see
-    // rejectLegacyStartupWorkers); no session at all is unclassifiable.
+    // (held_worker); a placement-marked pre-submit attempt without one
+    // awaits lease reclaim (startup leaves it leased, see
+    // rejectLegacyStartupWorkers — only marker-less legacy rows are
+    // rejected there); no session at all is unclassifiable.
     const runnerJobId = session ? readRunnerState(session.id)?.jobId : null;
     const verdict: ReconcileVerdict = runnerJobId
       ? "held_worker"

@@ -1017,24 +1017,28 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
 });
 
 // NOT-1315: local worker execution is removed. One boundary scenario over the
-// production dispatch seams (doubles + virtual poll intervals, no live
-// service): (1) with the Runner disabled, dispatch fails closed
-// `runner_required` — no Runner contact, no local child, no pid; (2) during a
-// Runner outage the attempt stays queued/recoverable on its persisted job id
-// (transient submit retries, cancel forwarded on abort, resume polls the same
-// job without resubmitting) still with no local child; (3) the drained startup
-// migration rejects an active legacy attempt visibly while a Runner-backed
-// leased attempt is untouched; (4) a Runner success imports through the
-// coordinator's fenced-ref path onto the real branch (the existing
-// push/PR path's precondition); (5) stale/lost lease completions cannot
-// publish — import rejects and the branch does not move; (6) a real
+// production dispatch seams (doubles + a gated virtual poll scheduler, no
+// live service, no wall-clock waits): (1) with the Runner disabled, dispatch
+// fails closed `runner_required` — no Runner contact, no local child, no
+// pid; (2) during a Runner outage the attempt stays queued/recoverable on
+// its persisted job id (transient submit retries driven step-by-step through
+// the injected `pollSleep` gate, cancel forwarded on abort, resume polls
+// the same job without resubmitting) still with no local child; (3) the
+// drained startup migration rejects an active legacy attempt visibly while
+// a Runner-backed leased attempt — and a pre-submit attempt whose durable
+// Runner-placement marker was stamped at session creation but which crashed
+// before any job was persisted — are untouched; (4) a Runner success
+// imports through the coordinator's fenced-ref path onto the real branch
+// AND drives the real developer effect through that import to branch push
+// and draft-PR creation (`clean_handoff`); (5) stale/lost lease completions
+// cannot publish — import rejects and the branch does not move; (6) a real
 // lease-loss drive over runDeveloperEffect: the item is requeued and
 // reclaimed under a successor token while the Runner job runs, and the
-// effect's publication fences (import, push, PR) stop the zombie. New exports are
-// accessed defensively so this compiles against the pre-fix base and fails
-// there behaviorally (local spawn / no legacy rejection), not with a
-// compile error.
-test("NOT-1315: Runner outage queues without a local child, drained migration rejects legacy attempts, Runner success imports and stale lease completion cannot publish", { timeout: 15_000 }, async (t) => {
+// effect's publication fences (import, push, PR) stop the zombie. New
+// exports are accessed defensively so this compiles against the pre-fix
+// base and fails there behaviorally (local spawn / no legacy rejection),
+// not with a compile error.
+test("NOT-1315: Runner outage queues without a local child, drained migration rejects legacy attempts, Runner success imports and stale lease completion cannot publish", async (t) => {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const runGit = promisify(execFile);
@@ -1053,7 +1057,9 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   migrate();
   const { createIssue } = await import("../repository/issues.js");
   const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID, roleCeiling } = await import("@agent-dealer/shared");
-  const { createWorkerSession, startSession, recordSessionProcess, getWorkerSession } = await import("../repository/worker-sessions.js");
+  const { createWorkerSession, startSession, recordSessionProcess, getWorkerSession, mergeSessionMetadata } = await import("../repository/worker-sessions.js");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const workerSessionsMod = (await import("../repository/worker-sessions.js")) as any;
   const { listWorkItemsForIssue, claimWorkItem, bindWorkItemSession, getWorkItem } = await import("../repository/work-items.js");
   const { startWorkflow } = await import("../coordinator/commands.js");
   const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
@@ -1117,22 +1123,66 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
   let outageSubmits = 0;
   let cancels = 0;
-  const outageClient = {
-    async submit() { outageSubmits += 1; throw new runnerMod.RunnerTransientError("runner outage"); },
+  // Virtual scheduler: the injected `pollSleep` is a gate this test opens by
+  // hand, so each outage retry is driven deterministically — no wall-clock
+  // waits and no scheduling dependence. The first retry races the gate
+  // against the third submit purely so a build without the seam fails fast
+  // (and settles via the abort below) instead of parking forever.
+  const sleepCalls: number[] = [];
+  const sleepReleases: Array<() => void> = [];
+  let sleepsSeen = 0;
+  let sleepWaiter: (() => void) | null = null;
+  const gatedSleep = (ms: number): Promise<void> => {
+    sleepCalls.push(ms);
+    const waiter = sleepWaiter;
+    sleepWaiter = null;
+    waiter?.();
+    return new Promise<void>((resolve) => { sleepReleases.push(resolve); });
+  };
+  const waitForNextSleep = async (): Promise<void> => {
+    const target = sleepsSeen + 1;
+    while (sleepCalls.length < target) {
+      await new Promise<void>((resolve) => { sleepWaiter = resolve; });
+    }
+    sleepsSeen = target;
+  };
+  let notifyThirdSubmit: (() => void) | null = null;
+  const thirdSubmit = new Promise<void>((resolve) => { notifyThirdSubmit = resolve; });
+  const gatedOutageClient = {
+    async submit() {
+      outageSubmits += 1;
+      if (outageSubmits === 3) notifyThirdSubmit?.();
+      throw new runnerMod.RunnerTransientError("runner outage");
+    },
     async get() { throw new runnerMod.RunnerTransientError("runner outage"); },
     async cancel() { cancels += 1; },
   };
   const controller = new AbortController();
-  const outagePromise = runnerMod.createRemoteSpawn(outageClient, { pollIntervalMs: 1 })({
+  const outagePromise = runnerMod.createRemoteSpawn(gatedOutageClient, { pollIntervalMs: 1, pollSleep: gatedSleep })({
     ...baseInput, signal: controller.signal,
   });
-  const deadline = Date.now() + 3_000;
-  while (outageSubmits < 3 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 5));
+  const firstWinner = await Promise.race([
+    waitForNextSleep().then(() => "sleep" as const),
+    thirdSubmit.then(() => "submit" as const),
+  ]);
+  const schedulerDriven = firstWinner === "sleep";
+  if (schedulerDriven) {
+    for (let expected = 1; expected <= 3; expected++) {
+      if (expected > 1) await waitForNextSleep();
+      assert.equal(outageSubmits, expected, `outage attempt ${expected} is parked in the gated retry sleep`);
+      assert.equal(sleepCalls[expected - 1], 1, "configured poll interval handed to the virtual scheduler");
+      if (expected < 3) {
+        const release = sleepReleases.shift();
+        assert.ok(release, "a parked retry sleep to release");
+        release();
+      }
+    }
   }
-  assert.ok(outageSubmits >= 3, `outage retries the same job instead of failing local (submits=${outageSubmits})`);
   controller.abort();
+  sleepReleases.shift()?.();
   const outageResult = await outagePromise;
+  assert.equal(schedulerDriven, true, "outage retries are driven by the injected pollSleep scheduler (virtual time, no wall-clock waits)");
+  assert.ok(outageSubmits >= 3, `outage retries the same job instead of failing local (submits=${outageSubmits})`);
   assert.equal(outageResult.runner?.cancelled, true, "abort reaches the Runner as a cancellation");
   assert.ok(cancels >= 1, "cancellation was forwarded");
   assert.equal(runnerMod.readRunnerState(session.id)?.jobId, `dealer:${session.id}`, "job id persisted before dispatch — recoverable");
@@ -1159,10 +1209,13 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   assert.match(fs.readFileSync(logPath, "utf8"), /recovered-output/);
 
   // (3) Drained migration rejects an active legacy attempt; a Runner-backed
-  // leased attempt at the same startup is untouched.
-  function leasedSession(withRunnerJob: boolean) {
+  // leased attempt at the same startup is untouched — and so is a current
+  // pre-submit attempt (placement marker stamped at session creation, crash
+  // before any Runner job was persisted), which lease recovery reclaims
+  // instead of the startup migration dead-lettering it as legacy.
+  function leasedSession(mode: "legacy" | "runner" | "preSubmit") {
     const i = createIssue({
-      title: withRunnerJob ? "Runner leased" : "Legacy leased",
+      title: mode === "runner" ? "Runner leased" : mode === "preSubmit" ? "Pre-submit leased" : "Legacy leased",
       acceptanceCriteria: "boundary",
       repo: "acme/app",
       developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
@@ -1180,15 +1233,31 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     });
     startSession(s.id);
     assert.equal(bindWorkItemSession(item.id, s.id, claimed.leaseToken!), true);
-    if (withRunnerJob) {
+    if (mode === "runner") {
       runnerMod.persistRunnerState(s.id, { jobId: `dealer:${s.id}`, cursor: 0, state: "running" });
-    } else {
+    } else if (mode === "legacy") {
+      // A pre-NOT-1315 row: a recorded local pid, no placement marker, no job.
       recordSessionProcess(s.id, 424242, "dead-host:999:deadbeef", "some start time");
+    } else {
+      // Simulate the worker-loop crash window: the session was created,
+      // bound, started and stamped with the durable Runner-placement
+      // marker, then the coordinator died before health checks / worktree
+      // setup / the Runner submit could persist any job id.
+      const stampPlacement = workerSessionsMod.stampRunnerRequiredPlacement
+        ?? ((id: string) => mergeSessionMetadata(id, { runnerPlacement: "required" }));
+      stampPlacement(s.id);
+      assert.equal(runnerMod.readRunnerState(s.id), null, "pre-submit crash window: placement stamped but no Runner job persisted yet");
+      assert.equal(
+        (JSON.parse(getWorkerSession(s.id)!.metadataJson!) as { runnerPlacement?: string }).runnerPlacement,
+        "required",
+        "durable Runner-placement marker stamped at session creation"
+      );
     }
     return { issueId: i.id, itemId: item.id, sessionId: s.id };
   }
-  const legacy = leasedSession(false);
-  const runnerBacked = leasedSession(true);
+  const legacy = leasedSession("legacy");
+  const runnerBacked = leasedSession("runner");
+  const preSubmit = leasedSession("preSubmit");
   const rejectLegacy = recoveryMod.rejectLegacyStartupWorkers;
   assert.equal(typeof rejectLegacy, "function", "drained migration entry point exists");
   rejectLegacy();
@@ -1199,6 +1268,11 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     "legacy rejection is visible as a human action with its reason"
   );
   assert.equal(getWorkItem(runnerBacked.itemId)!.status, "leased", "Runner-backed attempt survives the drain untouched");
+  assert.equal(getWorkItem(preSubmit.itemId)!.status, "leased", "crash-before-submit Runner-required attempt is not startup-rejected as legacy — lease recovery reclaims it instead");
+  assert.ok(
+    !listHumanActionsForIssue(preSubmit.issueId).some((a) => /legacy local worker attempt rejected/.test(a.reason)),
+    "no legacy escalation for the pre-submit attempt"
+  );
 
   // (4)+(5) Coordinator import boundary over real git: success advances the
   // real branch; stale/lost completions cannot publish.
@@ -1246,6 +1320,109 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   assert.equal(imported.ok, true, `verified Runner success imports (${JSON.stringify(imported)})`);
   assert.equal(await git(coordClone, "rev-parse", realBranch), attemptSha, "real branch advanced to the verified Runner head");
 
+  // (4b) The same Runner success through the REAL developer effect — the
+  // existing review/PR handoff boundary, not just the import helper: the
+  // effect must import the fenced Runner ref (temp ref cleaned up), push
+  // the real branch to origin at the verified head, open exactly one
+  // draft PR, and return `clean_handoff` naming that head/PR. Drives
+  // runDeveloperEffect end-to-end (worktree, deck double, fake GitHub)
+  // with a Runner-shaped spawn double, mirroring the lease-loss drive in
+  // (6) below but on the success path.
+  const { createAgent } = await import("../repository/agents.js");
+  const { getIssue: getIssue1315 } = await import("../repository/issues.js");
+  const { requeueWorkItem } = await import("../repository/work-items.js");
+  const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+  const { buildProfileSnapshot, serializeProfileSnapshot } = await import("../coordinator/profile-snapshot.js");
+  const { runDeveloperEffect } = await import("../coordinator/developer-effect.js");
+  const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
+  const succDeckId = "00000000-0000-4000-a000-000000001315";
+  const succAgent = createAgent({ name: "not1315-success-dev", runtime: "claude_code", deckId: succDeckId });
+  const succIssue = createIssue({
+    title: "NOT-1315 Runner success handoff",
+    description: "Runner success must reach the review/PR path.",
+    acceptanceCriteria: "Runner success reaches the existing review/PR path",
+    repo: coordClone,
+    developerAgentId: succAgent.id,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+  });
+  startWorkflow(succIssue.id);
+  const succClaimed = claimWorkItem("not1315-success", { leaseMs: 60_000 })!;
+  assert.equal(succClaimed.issueId, succIssue.id, "success drive claimed the new issue's developer item");
+  const succSession = createWorkerSession({
+    issueId: succIssue.id, role: "developer", round: succClaimed.round, agentId: succAgent.id, runtime: "claude_code",
+    profileSnapshotJson: serializeProfileSnapshot(buildProfileSnapshot(succAgent, "developer")),
+  });
+  assert.equal(bindWorkItemSession(succClaimed.id, succSession.id, succClaimed.leaseToken!), true);
+  startSession(succSession.id);
+  let succPrCreates = 0;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let succPrCreateArgs: any = null;
+  let succAttemptSha = "";
+  let succRunnerRef = "";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const succSpawn = async (input: any) => {
+    assert.ok(input.baseSha, "success spawn carries the attempt base SHA");
+    fs.writeFileSync(path.join(input.cwd, "success.txt"), "runner success attempt\n");
+    await git(input.cwd, "add", ".");
+    await git(input.cwd, "commit", "-m", "runner success attempt");
+    succAttemptSha = await git(input.cwd, "rev-parse", "HEAD");
+    succRunnerRef = `refs/heads/runner/${succIssue.id}/${succSession.id}`;
+    await git(input.cwd, "push", "origin", `HEAD:${succRunnerRef}`);
+    fs.writeFileSync(input.logPath, "runner success transcript\n");
+    return {
+      exitCode: 0, transcript: "runner success transcript\n", logPath: input.logPath, timedOut: false,
+      runner: { jobId: `dealer:${succSession.id}`, ref: succRunnerRef, headSha: succAttemptSha, baseSha: input.baseSha },
+    };
+  };
+  const succGithub = {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async viewPr({ branch }: any) {
+      if (succPrCreates === 0) return null;
+      return { number: 132, url: "https://github.com/o/r/pull/132", baseRefName: "main", headRefName: branch, headRefOid: succAttemptSha, isDraft: true };
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async createDraftPr(args: any) {
+      succPrCreates += 1;
+      succPrCreateArgs = args;
+      return { ok: true, number: 132, url: "https://github.com/o/r/pull/132" };
+    },
+    async checksSnapshot() { return "success" as const; },
+    async publishReview() { throw new Error("unused by the developer effect"); },
+  };
+  const succDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
+    content: [{ type: "text" as const, text: JSON.stringify({ id: succDeckId, name: "test-deck" }) }],
+  }));
+  const succCtx = {
+    workItem: { ...succClaimed, workerSessionId: succSession.id },
+    issue: getIssue1315(succIssue.id)!,
+    instance: getActiveWorkflowInstance(succIssue.id)!,
+    signal: new AbortController().signal,
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const succOutcome: any = await runDeveloperEffect(succCtx as any, { deckCallTool: succDeckCallTool as any, spawn: succSpawn as any, github: succGithub as any });
+  assert.equal(succOutcome.kind, "clean_handoff", `Runner success must reach the review/PR handoff (${JSON.stringify(succOutcome)})`);
+  assert.equal(succOutcome.headSha, succAttemptSha, "handoff names the verified Runner head");
+  assert.equal(succOutcome.prNumber, 132, "handoff names the PR the coordinator opened");
+  assert.equal(succOutcome.prUrl, "https://github.com/o/r/pull/132");
+  assert.equal(succOutcome.branch, `issue-${succIssue.id}`);
+  assert.equal(succPrCreates, 1, "coordinator opened exactly one draft PR");
+  assert.equal(succPrCreateArgs?.head, `issue-${succIssue.id}`, "draft PR head is the issue branch");
+  assert.equal(succPrCreateArgs?.base, "main", "draft PR base is the issue base branch");
+  assert.equal(
+    (await git(origin, "rev-parse", `refs/heads/issue-${succIssue.id}`)).trim(),
+    succAttemptSha,
+    "real branch was pushed to origin at the verified Runner head"
+  );
+  assert.equal(
+    (await git(origin, "rev-parse", succRunnerRef).catch(() => "")).trim(),
+    "",
+    "effect import cleaned the fenced temp ref up after importing"
+  );
+
   // Stale lease completion: the ref still carries attemptSha, but the stale
   // result claims the superseded base as its head — import must reject.
   await git(runnerClone, "push", "origin", `HEAD:${runnerRef}`);
@@ -1272,14 +1449,8 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   // no ref import onto the real branch, no push, no PR — even though the
   // completion CAS (which runs only after these effects) would reject the
   // outcome anyway. Drives runDeveloperEffect end-to-end (worktree, deck
-  // double, fake GitHub) with the lease loss injected mid-spawn.
-  const { createAgent } = await import("../repository/agents.js");
-  const { getIssue: getIssue1315 } = await import("../repository/issues.js");
-  const { requeueWorkItem } = await import("../repository/work-items.js");
-  const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
-  const { buildProfileSnapshot, serializeProfileSnapshot } = await import("../coordinator/profile-snapshot.js");
-  const { runDeveloperEffect } = await import("../coordinator/developer-effect.js");
-  const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
+  // double, fake GitHub) with the lease loss injected mid-spawn. (Effect
+  // imports hoisted to the (4b) success drive above.)
   const effDeckId = "00000000-0000-4000-a000-000000000131";
   const effAgent = createAgent({ name: "not1315-dev", runtime: "claude_code", deckId: effDeckId });
   const effIssue = createIssue({

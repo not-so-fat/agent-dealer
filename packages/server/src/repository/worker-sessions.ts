@@ -303,6 +303,40 @@ export function recordRunnerQueuedAt(id: string, atIso: string): void {
     .run(atIso, new Date().toISOString(), id);
 }
 
+/**
+ * NOT-1315 (repair): durable Runner-placement marker. `worker-loop` stamps
+ * it on the session in the same transaction that creates, binds and starts
+ * the session — BEFORE the health checks, worktree/deck setup and the
+ * eventual Runner submit (`persistRunnerState` in `createRemoteSpawn`).
+ * A coordinator crash in that window therefore leaves a session that is
+ * Runner-required but has no Runner job yet; startup recovery must tell
+ * that apart from a drained legacy local attempt (a pre-marker row with
+ * no placement and no job), which `rejectLegacyStartupWorkers` rejects.
+ * A placement-only session is left to lease-expiry reclaim
+ * (`recoverCoordinator`), never startup-killed. Sessions created outside
+ * the worker loop (tests, migrations) carry no marker unless stamped.
+ */
+export const RUNNER_PLACEMENT_METADATA_KEY = "runnerPlacement";
+export const RUNNER_REQUIRED_PLACEMENT = "required";
+
+/** Stamp the durable Runner-required placement marker on a session. */
+export function stampRunnerRequiredPlacement(id: string): void {
+  mergeSessionMetadata(id, { [RUNNER_PLACEMENT_METADATA_KEY]: RUNNER_REQUIRED_PLACEMENT });
+}
+
+/** True when the session carries the durable Runner-required placement marker. */
+export function hasRunnerRequiredPlacement(
+  session: Pick<WorkerSession, "metadataJson"> | null | undefined
+): boolean {
+  if (!session?.metadataJson) return false;
+  try {
+    const meta = JSON.parse(session.metadataJson) as Record<string, unknown>;
+    return meta[RUNNER_PLACEMENT_METADATA_KEY] === RUNNER_REQUIRED_PLACEMENT;
+  } catch {
+    return false;
+  }
+}
+
 /** Most recent still-running session for an issue — drives the Issue Detail live strip. */
 export function getActiveWorkerSessionForIssue(issueId: string): WorkerSession | null {
   const row = getDb()
