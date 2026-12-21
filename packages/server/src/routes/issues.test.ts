@@ -2080,3 +2080,90 @@ test("NOT-961: GET /api/issues rows expose operatorParentId and GET /api/issues/
   assert.equal(plainDetail.issue.operatorRound, null);
   await app.close();
 });
+
+test("NOT-1307: non-loopback callers need a valid Bearer token for reads and mutations (loopback exempt, gate fails closed, bearer never logged)", async () => {
+  const { assertBindingAuthorized, isLoopbackHost, registerRemoteAuth, resolveListenHost, API_AUTH_REDACT_PATHS } =
+    await import("../config/remote-auth.js");
+  const TOKEN = "not1307-test-token-do-not-log";
+  const REMOTE = "203.0.113.7";
+
+  // Startup gate: default host is loopback and needs no credential; a nonlocal
+  // bind without a credential fails before listen; with one it may proceed.
+  assert.equal(resolveListenHost({} as NodeJS.ProcessEnv), "127.0.0.1");
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("::1"), true);
+  assert.equal(isLoopbackHost("0.0.0.0"), false);
+  assert.doesNotThrow(() => assertBindingAuthorized("127.0.0.1", undefined));
+  assert.throws(() => assertBindingAuthorized("0.0.0.0", undefined), /AGENT_DEALER_API_TOKEN/);
+  assert.doesNotThrow(() => assertBindingAuthorized("0.0.0.0", TOKEN));
+
+  const logChunks: string[] = [];
+  const logStream = {
+    write: (chunk: string) => {
+      logChunks.push(String(chunk));
+      return true;
+    },
+  };
+  const app = Fastify({ logger: { stream: logStream, level: "info", redact: [...API_AUTH_REDACT_PATHS] } });
+  await registerRemoteAuth(app, { token: TOKEN });
+  await registerIssueRoutes(app);
+  const payload = {
+    title: "Remote gated",
+    repo: "acme/app",
+    baseBranch: "main",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    acceptanceCriteria: "It works",
+  };
+
+  // Loopback compatibility: this machine needs no credential.
+  const loopbackList = await app.inject({ method: "GET", url: "/api/issues" });
+  assert.equal(loopbackList.statusCode, 200);
+
+  // Remote read without a credential: denied, and the body echoes nothing secret.
+  const remoteNoAuth = await app.inject({ method: "GET", url: "/api/issues", remoteAddress: REMOTE });
+  assert.equal(remoteNoAuth.statusCode, 401);
+  assert.ok(!remoteNoAuth.body.includes(TOKEN));
+
+  // Remote read with an invalid credential: denied.
+  const remoteBadAuth = await app.inject({
+    method: "GET",
+    url: "/api/issues",
+    remoteAddress: REMOTE,
+    headers: { authorization: "Bearer wrong-token" },
+  });
+  assert.equal(remoteBadAuth.statusCode, 401);
+
+  // Remote mutation without a credential: denied and nothing persists.
+  const countIssues = () => (getDb().prepare("SELECT COUNT(*) AS n FROM issues").get() as { n: number }).n;
+  const before = countIssues();
+  const deniedCreate = await app.inject({ method: "POST", url: "/api/issues", remoteAddress: REMOTE, payload });
+  assert.equal(deniedCreate.statusCode, 401);
+  assert.equal(countIssues(), before, "denied remote mutation must not persist");
+
+  // Authorized remote identity reaches the permitted operations (mutation + read).
+  const remoteCreate = await app.inject({
+    method: "POST",
+    url: "/api/issues",
+    remoteAddress: REMOTE,
+    headers: { authorization: `Bearer ${TOKEN}` },
+    payload,
+  });
+  assert.equal(remoteCreate.statusCode, 200);
+  const createdId = (remoteCreate.json() as { id: string }).id;
+  const remoteList = await app.inject({
+    method: "GET",
+    url: "/api/issues",
+    remoteAddress: REMOTE,
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  assert.equal(remoteList.statusCode, 200);
+  assert.ok((remoteList.json() as Array<{ id: string }>).some((i) => i.id === createdId));
+  assert.ok(!remoteList.body.includes(TOKEN), "responses never echo the bearer");
+
+  await app.close();
+  const logs = logChunks.join("");
+  assert.ok(logs.length > 0, "request logs were captured");
+  assert.ok(!logs.includes(TOKEN), "logs contain no bearer");
+  assert.ok(!logs.includes("wrong-token"), "logs contain no presented credential");
+});
