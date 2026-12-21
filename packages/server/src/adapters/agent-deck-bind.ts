@@ -22,10 +22,42 @@ import { resolveAmbientCodexHome } from "../cli-env.js";
 import { codexMcpServersTable } from "./codex-scoped-config.js";
 import { ensureWorktreeExcluded } from "./worktree-exclude.js";
 import {
-  mintLocalDeckGrant,
+  adoptRemoteDeckGrant,
+  defaultDeckGrantIssuer,
+  requestLocalDeckGrant,
   workerDeckBindingHeaders,
+  type DeckGrantIssuer,
   type ScopedDeckGrant,
 } from "../runners/scoped-grant.js";
+
+/**
+ * NOT-1300: resolve the attempt's scoped grant fail-closed — an explicitly
+ * supplied grant wins, then a Runner-issued payload adopted through the
+ * issuer, otherwise a fresh grant *requested* from the issuer for this local
+ * attempt. Never a bare local fabrication outside the issuer registry.
+ */
+export function resolveAttemptDeckGrant(opts: {
+  deckId: string;
+  worktreePath: string;
+  runtime: string;
+  sessionId?: string | null;
+  deckGrant?: ScopedDeckGrant;
+  deckGrantPayload?: unknown;
+  grantIssuer?: DeckGrantIssuer;
+}): ScopedDeckGrant {
+  const issuer = opts.grantIssuer ?? defaultDeckGrantIssuer;
+  if (opts.deckGrant) return opts.deckGrant;
+  if (opts.deckGrantPayload !== undefined) return adoptRemoteDeckGrant(opts.deckGrantPayload, issuer);
+  return requestLocalDeckGrant(
+    {
+      deckId: opts.deckId,
+      workspace: opts.worktreePath,
+      runtime: opts.runtime,
+      sessionId: opts.sessionId ?? null,
+    },
+    issuer
+  );
+}
 
 const CODEX_HOME_ENV_VAR = "CODEX_HOME";
 
@@ -482,12 +514,12 @@ async function verifyDeckConnection(opts: {
 }
 
 export type WorkerDeckVerificationOutcome =
-  | { ok: true; deckGrant?: ScopedDeckGrant }
+  | { ok: true; deckGrant: ScopedDeckGrant }
   | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string };
 
 function toVerificationOutcome(
   verified: VerifyDeckResult,
-  deckGrant?: ScopedDeckGrant
+  deckGrant: ScopedDeckGrant
 ): WorkerDeckVerificationOutcome {
   if (verified.ok) return { ok: true, deckGrant };
   return verified.kind === "deck_unavailable"
@@ -509,22 +541,42 @@ export async function verifyWorkerDeckConnection(opts: {
   playbookIds?: string[];
   callTool?: DeckToolCaller;
   timeoutMs?: number;
+  /** NOT-1300: runtime scope for a requested/adopted grant (defaults to `muse_code` preflight scope when unset by callers that know it). */
+  runtime?: string;
+  sessionId?: string | null;
   /**
-   * NOT-1300: a Runner-issued (adopted) or locally minted grant for this
-   * attempt. When supplied it is validated fail-closed before any deck call
-   * and its token rides the preflight headers; on success it is returned so
-   * the spawn lane can consume it. Absent grants keep the legacy bare-header
-   * preflight (Muse integration path) — the materializing path below always
-   * carries one.
+   * NOT-1300: a Runner-issued (adopted) grant for this attempt. When supplied
+   * it is validated fail-closed before any deck call and its token rides the
+   * preflight headers; on success it is returned so the spawn lane can consume it.
    */
   deckGrant?: ScopedDeckGrant;
+  /** NOT-1300: Runner-issued grant wire payload, adopted through the issuer (remote path). */
+  deckGrantPayload?: unknown;
+  /** NOT-1300: issuer to request local grants from / adopt remote ones into (default: shared production issuer). */
+  grantIssuer?: DeckGrantIssuer;
 }): Promise<WorkerDeckVerificationOutcome> {
-  if (opts.deckGrant) {
-    try {
-      opts.deckGrant.assertUsable({ deckId: opts.deckId, workspace: opts.worktreePath });
-    } catch (err) {
-      return { ok: false, kind: "infra_failure", reason: `preflight failed: ${(err as Error).message}` };
-    }
+  // NOT-1300: every runtime — Muse included — preflights under a scoped grant.
+  // An absent grant is *requested* from the issuer for this local attempt (or
+  // adopted from the Runner payload); bare deck headers never authorize a
+  // worker spawn, and a revoked/consumed/mismatched grant fails closed here.
+  let deckGrant: ScopedDeckGrant;
+  try {
+    deckGrant = resolveAttemptDeckGrant({
+      deckId: opts.deckId,
+      worktreePath: opts.worktreePath,
+      runtime: opts.runtime ?? "muse_code",
+      sessionId: opts.sessionId,
+      deckGrant: opts.deckGrant,
+      deckGrantPayload: opts.deckGrantPayload,
+      grantIssuer: opts.grantIssuer,
+    });
+    deckGrant.assertUsable({
+      deckId: opts.deckId,
+      workspace: opts.worktreePath,
+      sessionId: opts.sessionId ?? undefined,
+    });
+  } catch (err) {
+    return { ok: false, kind: "infra_failure", reason: `preflight failed: ${(err as Error).message}` };
   }
   const timeoutMs = opts.timeoutMs ?? Number(process.env.DECK_BIND_TIMEOUT_MS ?? 30_000);
   const verified = await verifyDeckConnection({
@@ -533,9 +585,9 @@ export async function verifyWorkerDeckConnection(opts: {
     playbookIds: opts.playbookIds ?? [],
     callTool: opts.callTool,
     timeoutMs,
-    deckGrant: opts.deckGrant,
+    deckGrant,
   });
-  return toVerificationOutcome(verified, opts.deckGrant);
+  return toVerificationOutcome(verified, deckGrant);
 }
 
 /**
@@ -566,22 +618,32 @@ export async function prepareWorkerDeckConnection(opts: {
   timeoutMs?: number;
   /**
    * NOT-1300: the attempt's scoped grant. Supplied grants (e.g. Runner-issued
-   * ones adopted via `adoptRemoteDeckGrant`) are validated fail-closed; absent
-   * one is minted locally for this attempt. `sessionId` scopes a minted grant.
+   * ones adopted via `adoptRemoteDeckGrant`) are validated fail-closed;
+   * `deckGrantPayload` adopts a Runner-issued wire payload through the issuer;
+   * otherwise a grant is *requested* from the issuer for this local attempt.
+   * `sessionId` scopes a requested grant.
    */
   deckGrant?: ScopedDeckGrant;
+  deckGrantPayload?: unknown;
+  grantIssuer?: DeckGrantIssuer;
   sessionId?: string | null;
 }): Promise<WorkerDeckConnectionOutcome> {
   const timeoutMs = opts.timeoutMs ?? Number(process.env.DECK_BIND_TIMEOUT_MS ?? 30_000);
 
-  const deckGrant =
-    opts.deckGrant ??
-    mintLocalDeckGrant({
+  let deckGrant: ScopedDeckGrant;
+  try {
+    deckGrant = resolveAttemptDeckGrant({
       deckId: opts.deckId,
-      workspace: opts.worktreePath,
+      worktreePath: opts.worktreePath,
       runtime: opts.runtime,
-      sessionId: opts.sessionId ?? null,
+      sessionId: opts.sessionId,
+      deckGrant: opts.deckGrant,
+      deckGrantPayload: opts.deckGrantPayload,
+      grantIssuer: opts.grantIssuer,
     });
+  } catch (err) {
+    return { ok: false, kind: "infra_failure", reason: `preflight failed: ${(err as Error).message}` };
+  }
   try {
     deckGrant.assertUsable({
       deckId: opts.deckId,
@@ -604,6 +666,7 @@ export async function prepareWorkerDeckConnection(opts: {
       deckGrant,
     });
   } catch (err) {
+    deckGrant.revoke();
     return { ok: false, kind: "infra_failure", reason: `MCP materialization failed: ${(err as Error).message}` };
   }
 
@@ -616,6 +679,7 @@ export async function prepareWorkerDeckConnection(opts: {
     deckGrant,
   });
   if (!verified.ok) {
+    deckGrant.revoke();
     try {
       fs.rmSync(materialized.mcpConfigPath, { recursive: true, force: true });
     } catch {

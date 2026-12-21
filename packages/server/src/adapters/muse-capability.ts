@@ -1136,7 +1136,7 @@ export type MuseCapabilityProbeHooks = {
   >;
   /** Tests: substitute the live `get_bound_deck` preflight (defaults to `verifyWorkerDeckConnection`). */
   verifyDeck?: (args: { deckId: string; worktreePath: string }) => Promise<
-    | { ok: true }
+    | { ok: true; deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant }
     | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
   >;
   /**
@@ -1177,7 +1177,14 @@ export async function defaultMuseCapabilityProbe(
   const verifyDeck =
     opts.verifyDeck ??
     ((args: { deckId: string; worktreePath: string }) =>
-      verifyWorkerDeckConnection({ deckId: args.deckId, worktreePath: args.worktreePath, playbookIds: [] }));
+      // NOT-1300: the capability probe preflights under an issuer-requested
+      // scoped grant, carried into the Muse spawn below (never bare headers).
+      verifyWorkerDeckConnection({
+        deckId: args.deckId,
+        worktreePath: args.worktreePath,
+        playbookIds: [],
+        runtime: "muse_code",
+      }));
   // NOT-1191: the probe is a developer session, so it launches with the model resolved once
   // for this check — passed in by the check path (explicitModel), or by a direct caller via
   // hooks — never re-resolved from a profile here, so the launch can never diverge from the
@@ -1243,6 +1250,9 @@ export async function defaultMuseCapabilityProbe(
       policy: DEVELOPER_ROLE_CEILING,
       model: requestedModel,
       deckId: probeDeckId,
+      // NOT-1300: consume the preflight grant terminally at spawn.
+      deckGrant: verified.deckGrant,
+      requireDeckGrant: Boolean(verified.deckGrant),
       agentDeckUrl: `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`,
       maxModelSteps: PROBE_MAX_MODEL_STEPS,
       prompt:

@@ -1258,6 +1258,8 @@ export async function runDeveloperEffect(
     scopeDecisionNote?: string | null;
     conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown } | null;
     operatorRepairNote?: string | null;
+    /** NOT-1300: Runner-issued scoped Deck grant payload (remote attempts). */
+    deckGrant?: unknown;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
@@ -1568,6 +1570,10 @@ export async function runDeveloperEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
+        // NOT-1300: local attempts request a grant from the issuer; Runner
+        // payloads (remote attempts) are adopted through it fail-closed.
+        sessionId,
+        deckGrantPayload: payload.deckGrant,
       });
       if (!prepared.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -1593,6 +1599,12 @@ export async function runDeveloperEffect(
         deckId: snapshot.deckId,
         worktreePath,
         callTool: deps.deckCallTool,
+        // NOT-1300: Muse preflights under a scoped grant like every runtime —
+        // requested from the issuer locally, adopted from the Runner payload
+        // remotely. Bare deck headers never authorize a Muse spawn.
+        runtime,
+        sessionId,
+        deckGrantPayload: payload.deckGrant,
       });
       if (!verified.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -1600,7 +1612,9 @@ export async function runDeveloperEffect(
           ? { kind: "deck_unavailable", reason: verified.reason }
           : { kind: "deck_failure", reason: verified.reason };
       }
-      // NOT-1300: carry a supplied (Runner-issued) grant into the Muse spawn.
+      // NOT-1300: carry the preflight grant (issuer-requested locally or
+      // Runner-adopted remotely) into the Muse spawn, which consumes it
+      // terminally under `requireDeckGrant`.
       museDeckGrant = verified.deckGrant;
       milestone("deck.connected", `Developer · deck connected (round ${round})`, {
         deckId: snapshot.deckId,
@@ -1827,6 +1841,8 @@ export async function runDeveloperEffect(
         mcpEnv: workerAuthority?.mcpEnv,
         // NOT-1300: scoped grant — spawnCli validates + terminally consumes it.
         deckGrant: workerAuthority?.deckGrant ?? museDeckGrant,
+        deckGrantPayload: payload.deckGrant,
+        requireDeckGrant: true,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
@@ -2039,6 +2055,9 @@ export async function runDeveloperEffect(
       await releaseWorkerDeckConnection(workerAuthority);
       workerAuthority = null;
     }
+    // NOT-1300: the Muse grant was consumed by the spawn; revoke terminally
+    // so its token can never be re-presented (registry-keyed, cross-copy).
+    museDeckGrant?.revoke();
 
     // NOT-181: Muse cannot disable `cron_*`, so a session that touched any is failed and handed to
     // the operator before anything else is decided. Detection only — a scheduled job could already
@@ -2670,5 +2689,7 @@ export async function runDeveloperEffect(
     // The worker's own subprocess is done (or never started) by every path through this
     // try block — its per-attempt MCP config has no further legitimate use.
     if (workerAuthority) await releaseWorkerDeckConnection(workerAuthority);
+    // NOT-1300: terminally revoke any Muse grant that never reached a spawn.
+    museDeckGrant?.revoke();
   }
 }

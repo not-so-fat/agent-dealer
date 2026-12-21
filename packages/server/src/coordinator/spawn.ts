@@ -18,7 +18,7 @@ import { isMetaClaudeCodeSession } from "@agent-dealer/shared";
 import { getTemporalLogsDir, getWorkerMcpConfigDir } from "../paths.js";
 import { resolveClaudeBin, resolveCodexBin, resolveCursorBin, resolveMuseBin } from "../cli-env.js";
 import { spawnCli } from "../runners/spawn-cli.js";
-import type { ScopedDeckGrant } from "../runners/scoped-grant.js";
+import { adoptRemoteDeckGrant, type ScopedDeckGrant } from "../runners/scoped-grant.js";
 import { prepareEmberClaudeAttempt, type EmberClaudeAttempt } from "../runners/ember-claude.js";
 import { buildDeveloperArgs, buildReviewerArgs } from "./args.js";
 import { assertReviewerReadOnly } from "./permissions.js";
@@ -91,12 +91,16 @@ export interface DeveloperSpawnInput {
   /** Extra process env the spawned CLI needs to resolve mcpConfigPath (codex's bearer-token env var). */
   mcpEnv?: Record<string, string>;
   /**
-   * NOT-1300: the attempt's scoped Deck grant (minted by the deck preflight or
-   * adopted from the Runner). Forwarded to `spawnCli`, which validates and
-   * terminally consumes it before any child exists. Absent on infra/test
-   * callers that spawn without a deck profile.
+   * NOT-1300: the attempt's scoped Deck grant (requested by the deck preflight
+   * from the issuer, or adopted from the Runner). Forwarded to `spawnCli`,
+   * which validates and terminally consumes it before any child exists.
+   * Absent on infra/test callers that spawn without a deck profile.
    */
   deckGrant?: ScopedDeckGrant;
+  /** NOT-1300: Runner-issued grant wire payload, adopted fail-closed at spawn when no grant object was supplied. */
+  deckGrantPayload?: unknown;
+  /** NOT-1300: when true, an absent grant prevents the spawn entirely (production deck-bound attempts). */
+  requireDeckGrant?: boolean;
   /** When set, write the NDJSON stream here (NOT-109 live strip / activity sampler). */
   logPath?: string;
   /**
@@ -220,7 +224,13 @@ async function spawnWorker(
         // The Ember overlay wins over mcpEnv: deck MCP env never carries Anthropic routing.
         env: ember ? { ...mcpEnv, ...ember.env } : mcpEnv,
         // NOT-1300: consumed terminally by spawnCli before the child exists.
-        deckGrant: input.deckGrant,
+        // A Runner payload with no supplied grant object is adopted here
+        // (fail-closed); a deck-bound attempt (materialized config present)
+        // always requires a grant, as does an explicit requireDeckGrant.
+        deckGrant:
+          input.deckGrant ??
+          (input.deckGrantPayload !== undefined ? adoptRemoteDeckGrant(input.deckGrantPayload) : undefined),
+        requireDeckGrant: input.requireDeckGrant ?? Boolean(input.mcpConfigPath),
         redact: ember?.redact,
         signal,
         onSpawn,

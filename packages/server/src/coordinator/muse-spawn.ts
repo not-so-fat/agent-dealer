@@ -38,6 +38,12 @@ import {
   type MuseUsage,
 } from "../runners/muse-code-jsonl.js";
 import { spawnCli } from "../runners/spawn-cli.js";
+import {
+  adoptRemoteDeckGrant,
+  deckGrantError,
+  requestLocalDeckGrant,
+  type ScopedDeckGrant,
+} from "../runners/scoped-grant.js";
 import { museIdleTimeoutMs, museTerminalGraceMs } from "./session-timeouts.js";
 import type { DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 
@@ -301,6 +307,34 @@ export async function runMuseDeveloperSession(
       : `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
   assertDeckEndpointAllowedForTests(mcpUrl, "Muse agentDeck URL");
 
+  // NOT-1300: a Muse attempt always spawns under a scoped Deck grant — the
+  // caller-supplied (preflight) grant, a Runner payload adopted fail-closed,
+  // or (infra/test callers only, when a grant is not required) one requested
+  // locally from the issuer. When the caller requires a grant and none can be
+  // resolved, the spawn is prevented *here*, before any settings are written:
+  // the attempt can never fall back to bare deck headers. The resolved grant
+  // is validated before its token is written into the settings headers.
+  const deckGrant: ScopedDeckGrant =
+    input.deckGrant ??
+    (input.deckGrantPayload !== undefined
+      ? adoptRemoteDeckGrant(input.deckGrantPayload)
+      : input.requireDeckGrant
+        ? (() => {
+            throw deckGrantError("deck_grant_missing", "a scoped deck grant is required before Muse spawn");
+          })()
+        : requestLocalDeckGrant({
+            deckId,
+            workspace: input.cwd,
+            runtime: "muse_code",
+            sessionId: input.sessionId,
+          }));
+  deckGrant.assertUsable({
+    deckId,
+    workspace: input.cwd,
+    runtime: "muse_code",
+    sessionId: input.sessionId,
+  });
+
   // prepareMuseAttempt validates everything (role controls, deck identity, credential shape,
   // unsafe paths) and writes the per-attempt dir; it removes its own dir when setup fails.
   const attempt: MuseAttempt = prepareMuseAttempt({
@@ -309,13 +343,14 @@ export async function runMuseDeveloperSession(
     baseDir: getWorkerMcpConfigDir(),
     // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
     // NOT-1300: the attempt's scoped grant token rides the settings headers
-    // (approved worker binding; absent keeps legacy bare headers).
+    // (approved worker binding). Every deck-bound Muse attempt carries one —
+    // a grantless attempt was refused above, never written bare.
     agentDeck: {
       url: mcpUrl,
       deckId,
       workspace: input.cwd,
       correlationId: input.deckCorrelationId ?? null,
-      grantToken: input.deckGrant?.token ?? null,
+      grantToken: deckGrant.token,
     },
     credential: resolveMuseCredential(),
     sessionId: input.sessionId,
@@ -356,7 +391,10 @@ export async function runMuseDeveloperSession(
       env: { ...attempt.env },
       exactEnv: true,
       // NOT-1300: consumed terminally by spawnCli before the child exists.
-      deckGrant: input.deckGrant,
+      // requireDeckGrant is always set: the resolved grant above is the only
+      // authority under which this child may exist.
+      deckGrant,
+      requireDeckGrant: true,
       // NOT-728: the session scratch root as TMPDIR/TMP/TEMP on top of the approved
       // attempt.env (verify() above already pinned the approved env; the child gains
       // only these three vars, so no ambient credential can leak through them).

@@ -337,7 +337,7 @@ export async function runReviewerEffect(
       payload,
     });
 
-  let payload: { inputSha?: string | null } = {};
+  let payload: { inputSha?: string | null; deckGrant?: unknown } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
   } catch {
@@ -445,6 +445,9 @@ export async function runReviewerEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
+        // NOT-1300: requested from the issuer locally; Runner payload adopted remotely.
+        sessionId,
+        deckGrantPayload: payload.deckGrant,
       });
       if (!prepared.ok) {
         await bestEffortRemove(repoPath, worktreePath);
@@ -643,6 +646,8 @@ export async function runReviewerEffect(
         mcpEnv: workerAuthority?.mcpEnv,
         // NOT-1300: scoped grant — spawnCli validates + terminally consumes it.
         deckGrant: workerAuthority?.deckGrant,
+        deckGrantPayload: payload.deckGrant,
+        requireDeckGrant: true,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
