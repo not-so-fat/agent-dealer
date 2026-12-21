@@ -323,7 +323,18 @@ export function createRemoteSpawn(
     // from the predecessor's durably appended transcript (below) and polls
     // on from the cursor.
     const crossSession = resumeJobId !== null && resumeJobId !== persisted?.jobId;
-    let cursor = input.runnerCursor ?? persisted?.cursor ?? 0;
+    // Same-job re-entry (a second crash of an adopting successor): the cursor
+    // this session persisted after appending later chunks is durable and
+    // newer than the predecessor cursor recovery keeps re-carrying in the
+    // payload, so it wins. The carried cursor is only the initial seed for
+    // a first cross-session adoption (no persisted state for this job yet).
+    const sameJobPersisted =
+      resumeJobId !== null && persisted?.jobId === resumeJobId ? persisted : null;
+    let cursor = sameJobPersisted
+      ? sameJobPersisted.cursor
+      : resumeJobId
+        ? (input.runnerCursor ?? 0)
+        : 0;
     if (crossSession && input.runnerPriorLogPath && input.runnerPriorLogPath !== logPath) {
       try {
         const prior = fs.readFileSync(input.runnerPriorLogPath, "utf8");

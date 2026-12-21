@@ -345,6 +345,8 @@ export async function runReviewerEffect(
     inputSha?: string | null;
     /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
     deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
+    /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
+    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null } | null;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
@@ -668,6 +670,12 @@ export async function runReviewerEffect(
         issueId: issue.id,
         repo: issue.repo,
         baseSha: headSha ?? null,
+        // NOT-1302: a succeeded predecessor reviewer job is adopted from its
+        // durable cursor (transcript seeded from the prior log), never
+        // resubmitted — same recovery contract as the developer effect.
+        runnerJobId: payload.runnerResume?.jobId ?? null,
+        runnerCursor: payload.runnerResume?.cursor ?? null,
+        runnerPriorLogPath: payload.runnerResume?.priorLogPath ?? null,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
