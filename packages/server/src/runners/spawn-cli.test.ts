@@ -1034,7 +1034,9 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
 // cannot publish — import rejects and the branch does not move; (6) a real
 // lease-loss drive over runDeveloperEffect: the item is requeued and
 // reclaimed under a successor token while the Runner job runs, and the
-// effect's publication fences (import, push, PR) stop the zombie. New
+// effect's publication fences (import, push, PR) stop the zombie; (7) the
+// expired-before-reclaim window (same token, expiry already past) likewise
+// cannot publish and the refused fence never resurrects the lease. New
 // exports are accessed defensively so this compiles against the pre-fix
 // base and fails there behaviorally (local spawn / no legacy rejection),
 // not with a compile error.
@@ -1053,7 +1055,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     else process.env.AGENT_DEALER_RUNNER_ENABLED = savedRunner;
     fs.rmSync(home, { recursive: true, force: true });
   });
-  const { migrate } = await import("../db/index.js");
+  const { migrate, getDb } = await import("../db/index.js");
   migrate();
   const { createIssue } = await import("../repository/issues.js");
   const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID, roleCeiling } = await import("@agent-dealer/shared");
@@ -1545,4 +1547,95 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     "fenced temp ref preserved intact for inspection (import never ran)"
   );
   assert.ok(effBaseSha && effBaseSha !== effAttemptSha, "attempt advanced past its base in the worktree only");
+
+  // (7) Expired-before-reclaim boundary: the lease expires while the Runner
+  // job runs but recovery has not swept it yet — the item still sits
+  // `leased` under the SAME token. Status+token checks pass there; only an
+  // unexpired-lease fence (atomically extended by the reviewer publication
+  // pattern) stops this completion. The fence must also not resurrect the
+  // expired lease.
+  const expDeckId = "00000000-0000-4000-a000-000000000132";
+  const expAgent = createAgent({ name: "not1315-expired-dev", runtime: "claude_code", deckId: expDeckId });
+  const expIssue = createIssue({
+    title: "NOT-1315 expired-before-reclaim boundary",
+    description: "An expired-but-not-reclaimed lease must not publish.",
+    acceptanceCriteria: "Stale Runner completion cannot publish",
+    repo: coordClone,
+    developerAgentId: expAgent.id,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    source: "manual",
+  });
+  startWorkflow(expIssue.id);
+  const expClaimed = claimWorkItem("not1315-expired", { leaseMs: 60_000 })!;
+  assert.equal(expClaimed.issueId, expIssue.id, "expired drive claimed the new issue's developer item");
+  const expSession = createWorkerSession({
+    issueId: expIssue.id, role: "developer", round: expClaimed.round, agentId: expAgent.id, runtime: "claude_code",
+    profileSnapshotJson: serializeProfileSnapshot(buildProfileSnapshot(expAgent, "developer")),
+  });
+  assert.equal(bindWorkItemSession(expClaimed.id, expSession.id, expClaimed.leaseToken!), true);
+  startSession(expSession.id);
+  let expPrCreates = 0;
+  let expAttemptSha = "";
+  let expRunnerRef = "";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const expSpawn = async (input: any) => {
+    fs.writeFileSync(path.join(input.cwd, "expired.txt"), "expired attempt\n");
+    await git(input.cwd, "add", ".");
+    await git(input.cwd, "commit", "-m", "expired attempt");
+    expAttemptSha = await git(input.cwd, "rev-parse", "HEAD");
+    expRunnerRef = `refs/heads/runner/${expIssue.id}/${expSession.id}`;
+    await git(input.cwd, "push", "origin", `HEAD:${expRunnerRef}`);
+    // Lease expires mid-job WITHOUT recovery reclaiming it: status stays
+    // `leased` and the token is unchanged — only the expiry has passed.
+    const past = new Date(Date.now() - 1_000).toISOString();
+    getDb().prepare("UPDATE work_items SET lease_expires_at = ? WHERE id = ?").run(past, expClaimed.id);
+    const lapsed = getWorkItem(expClaimed.id)!;
+    assert.equal(lapsed.status, "leased", "expired window: still leased (recovery has not swept)");
+    assert.equal(lapsed.leaseToken, expClaimed.leaseToken, "expired window: token unchanged (not yet reclaimed)");
+    assert.ok(lapsed.leaseExpiresAt! < new Date().toISOString(), "expired window: expiry in the past");
+    fs.writeFileSync(input.logPath, "expired transcript\n");
+    return {
+      exitCode: 0, transcript: "expired transcript\n", logPath: input.logPath, timedOut: false,
+      runner: { jobId: `dealer:${expSession.id}`, ref: expRunnerRef, headSha: expAttemptSha, baseSha: input.baseSha },
+    };
+  };
+  const expGithub = {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    async viewPr({ branch }: any) {
+      if (expPrCreates === 0) return null;
+      return { number: 131, url: "https://github.com/o/r/pull/131", baseRefName: "main", headRefName: branch, headRefOid: expAttemptSha, isDraft: true };
+    },
+    async createDraftPr() {
+      expPrCreates += 1;
+      return { ok: true, number: 131, url: "https://github.com/o/r/pull/131" };
+    },
+    async checksSnapshot() { return "success" as const; },
+    async publishReview() { throw new Error("unused by the developer effect"); },
+  };
+  const expDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
+    content: [{ type: "text" as const, text: JSON.stringify({ id: expDeckId, name: "test-deck" }) }],
+  }));
+  const expCtx = {
+    workItem: { ...expClaimed, workerSessionId: expSession.id },
+    issue: getIssue1315(expIssue.id)!,
+    instance: getActiveWorkflowInstance(expIssue.id)!,
+    signal: new AbortController().signal,
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const expOutcome = await runDeveloperEffect(expCtx as any, { deckCallTool: expDeckCallTool as any, spawn: expSpawn as any, github: expGithub as any });
+  assert.equal(expOutcome.kind, "session_failed", `expired-before-reclaim completion must not reach handoff (${JSON.stringify(expOutcome)})`);
+  assert.match((expOutcome as { reason?: string }).reason ?? "", /lease/i, "rejection names the lost lease");
+  assert.equal(expPrCreates, 0, "expired-lease completion opened no PR");
+  assert.equal((await git(origin, "branch", "--list", `issue-${expIssue.id}`)).trim(), "", "expired-lease completion pushed nothing to origin");
+  assert.equal(
+    (await git(origin, "rev-parse", expRunnerRef).catch(() => "")).trim(),
+    expAttemptSha,
+    "fenced temp ref preserved intact for inspection (import never ran)"
+  );
+  const afterFence = getWorkItem(expClaimed.id)!;
+  assert.equal(afterFence.leaseToken, expClaimed.leaseToken, "failed fence did not resurrect or extend the expired lease");
+  assert.ok(afterFence.leaseExpiresAt! < new Date().toISOString(), "expiry still in the past after the refused fence");
 });

@@ -109,7 +109,7 @@ import { museIdleTimeoutMs } from "./session-timeouts.js";
 import { COORDINATOR_PROCESS_OWNER, readProcessStartTime } from "./process-liveness.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
 import { developerSessionTimeoutMs } from "./session-timeouts.js";
-import { getWorkItem, type WorkItem } from "../repository/work-items.js";
+import { fenceWorkItemLease, getWorkItem, type WorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { recordUsageEvent } from "../repository/usage-events.js";
@@ -303,6 +303,16 @@ export interface DeveloperEffectDeps {
 const defaultDeps: DeveloperEffectDeps = { spawn: developerSpawnDispatcher, github: realGithubAdapter };
 
 /**
+ * How long a passed publication fence guarantees the lease stays valid for —
+ * comfortably beyond a push / `gh` PR-create call, mirroring the reviewer
+ * publication fence (`review-publications.ts`). One-shot per fence, not
+ * heartbeat-refreshed.
+ */
+function publicationLeaseExtensionMs(): number {
+  return num("DEVELOPER_PUBLICATION_LEASE_EXTENSION_MS", 5 * 60_000);
+}
+
+/**
  * NOT-1315 repair: publication fence. A Runner attempt can reach its terminal
  * state after its Dealer lease was lost and the item reclaimed under a new
  * token — the heartbeat only trips `ctx.signal` on its next interval, and
@@ -312,13 +322,23 @@ const defaultDeps: DeveloperEffectDeps = { spawn: developerSpawnDispatcher, gith
  * though its outcome is later rejected. Re-read the live row and require it
  * still leased under the token this attempt claimed: status alone is not
  * enough, because a reclaimed item is `leased` again under a successor's
- * token. A work item carrying no token (legacy direct calls) defers to
- * the status check; worker-loop always carries the claimed token.
+ * token — and neither is token+status, because an expired-but-not-yet-
+ * reclaimed item sits `leased` under its old token for the whole window
+ * between expiry and recovery's next sweep. So the tokened path is the
+ * atomic fence (`fenceWorkItemLease`): one statement requires the lease
+ * unexpired AND extends it, so recovery cannot reclaim it out from under
+ * the import/push/PR operation that follows, and an already-expired lease
+ * is never resurrected. A work item carrying no token (legacy direct calls)
+ * defers to a read-only status+expiry check; worker-loop always carries
+ * the claimed token, so production always takes the atomic fence.
  */
 function leaseStillHeld(workItem: WorkItem): boolean {
+  if (workItem.leaseToken) {
+    return fenceWorkItemLease(workItem.id, workItem.leaseToken, publicationLeaseExtensionMs());
+  }
   const live = getWorkItem(workItem.id);
   if (!live || live.status !== "leased" || !live.leaseToken) return false;
-  return workItem.leaseToken == null || live.leaseToken === workItem.leaseToken;
+  return live.leaseExpiresAt != null && live.leaseExpiresAt > new Date().toISOString();
 }
 
 const LEASE_LOST_REASON =
