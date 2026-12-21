@@ -253,7 +253,7 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
       await waitFor(() => getWorkerSession(session.id)!.queuedAtRunner === QUEUED_AT),
       "queued_at_runner persisted on the running session"
     );
-    const queuedEvent = listWorkflowEventsForIssue(issueId).find((e) => e.type === "runner.queued");
+    const queuedEvent = listWorkflowEventsForIssue(issueId).find((e) => (e.type as string) === "runner.queued");
     assert.ok(queuedEvent, "durable runner.queued transition emitted");
     queuedCursor = eventCursor(queuedEvent!.id)!;
     assert.ok(eventCursor(workerStarted.id)! < queuedCursor, "worker.started precedes runner.queued in production order");
@@ -274,7 +274,7 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
   runnerStatus = "running";
   await checkAsync("criterion1 leaving the Runner queue emits a replayable running transition", async () => {
     assert.ok(
-      await waitFor(() => listWorkflowEventsForIssue(issueId).some((e) => e.type === "runner.started")),
+      await waitFor(() => listWorkflowEventsForIssue(issueId).some((e) => (e.type as string) === "runner.started")),
       "runner.started emitted after runner.queued"
     );
     assert.equal(
@@ -391,7 +391,7 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
   // Retention: pruning through the running transition expires the queued cursor.
   let resyncNextCursor = queuedCursor;
   check("criterion2 expired cursor requests resync with a snapshot after retention", () => {
-    const runnerStarted = listWorkflowEventsForIssue(issueId).find((e) => e.type === "runner.started");
+    const runnerStarted = listWorkflowEventsForIssue(issueId).find((e) => (e.type as string) === "runner.started");
     const upTo = runnerStarted ? eventCursor(runnerStarted.id)! : queuedCursor;
     pruneForTest(issueId, upTo);
     const resynced = feedForTest(issueId, { afterCursor: queuedCursor, authorized: true });
