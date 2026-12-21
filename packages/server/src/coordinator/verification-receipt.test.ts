@@ -1052,7 +1052,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
       ok: boolean;
       receipt?: { headSha: string; runner?: { jobId: string; cursor: number; artifacts: string[] } };
     };
-    assert.equal(isolatedOutcome.ok, true, "the production isolated Runner path produces an advancing receipt");
+    assert.equal(isolatedOutcome.ok, true, "the Runner-side isolated path produces an advancing receipt");
     assert.equal(isolatedOutcome.receipt!.headSha, realSha);
     assert.ok((isolatedOutcome.receipt!.runner?.cursor ?? 0) > 0, "the receipt returns the executor's final event cursor");
     assert.ok((isolatedOutcome.receipt!.runner?.artifacts.length ?? 0) >= 1, "the receipt returns the executor's artifacts");

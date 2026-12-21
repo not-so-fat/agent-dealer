@@ -32,11 +32,11 @@
 // (`parseVerificationJobWire`), weighted admission
 // (`WeightedVerificationScheduler`), a disposable-checkout command
 // executor (`executeVerificationJob`), and the result producer behind
-// `createIsolatedVerificationRunnerClient` — the production default
-// transport for verification jobs, exercised over the exact
-// `RunnerJobV1` JSON wire shape. The Deck HTTP client above remains
-// available for deployments where the Deck Runner grows native
-// `verification` role support.
+// `createIsolatedVerificationRunnerClient`, exercised over the exact
+// `RunnerJobV1` JSON wire shape. Production verification transport is
+// the shared Deck HTTP client (`getVerificationRunnerClient`) — never
+// the in-process executor, which spawns commands on the coordinator
+// host and belongs on the Runner side only.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -92,10 +92,9 @@ export type VerificationJobView = RunnerJobView;
 export type VerificationRunnerClient = RunnerJobClient;
 
 /**
- * Deck HTTP transport (NOT-1302's client). Retained for deployments
- * whose Runner implements the `verification` role natively; production
- * verification defaults to the isolated executor client below, because
- * the deployed `/api/runner/jobs` service cannot execute this role yet.
+ * Deck HTTP transport (NOT-1302's client) — the production verification
+ * transport. Jobs execute on the leased Runner service, never as a
+ * build spawn inside the coordinator process.
  */
 export const httpVerificationRunnerClient: VerificationRunnerClient = httpRunnerJobClient;
 
@@ -106,27 +105,27 @@ export function setVerificationRunnerClientForTests(client: VerificationRunnerCl
   verificationClientOverride = client;
 }
 
-const isolatedVerificationClients = new Map<string, VerificationRunnerClient>();
-
 /**
- * Production verification transport. With a repo checkout path (the
- * normal coordinator call), jobs run through the isolated Runner-side
- * executor over the exact `RunnerJobV1` wire shape, scheduled by
- * weight and executed in disposable checkouts; without one, falls back
- * to the shared NOT-1302 client (test overrides via
- * `setRunnerJobClientForTests` still win there).
+ * Production verification transport: the one shared NOT-1302 Runner
+ * client (HTTP Deck transport, honoring the NOT-1302 test override) for
+ * every worktree, so concurrent attempts contend against the Runner's
+ * single weighted capacity. Never an in-process executor client —
+ * `executeVerificationJob` spawns commands locally and belongs on the
+ * Runner side only (`createIsolatedVerificationRunnerClient` remains for
+ * Runner-side use and tests). `repoPath` is accepted for call-site
+ * compatibility and ignored.
  */
-export function getVerificationRunnerClient(repoPath?: string | null): VerificationRunnerClient {
+export function getVerificationRunnerClient(_repoPath?: string | null): VerificationRunnerClient {
   if (verificationClientOverride) return verificationClientOverride;
-  if (repoPath) {
-    let client = isolatedVerificationClients.get(repoPath);
-    if (!client) {
-      client = createIsolatedVerificationRunnerClient({ repoPath });
-      isolatedVerificationClients.set(repoPath, client);
-    }
-    return client;
-  }
   return getRunnerJobClient();
+}
+
+/** The one weighted scheduler isolated clients share by default. */
+let sharedVerificationScheduler: WeightedVerificationScheduler | null = null;
+
+function defaultVerificationScheduler(): WeightedVerificationScheduler {
+  sharedVerificationScheduler ??= new WeightedVerificationScheduler(4);
+  return sharedVerificationScheduler;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,18 +466,25 @@ interface IsolatedVerificationRecord {
 }
 
 /**
- * Production Runner-side transport for verification jobs: parses the
+ * Runner-side transport for verification jobs: parses the
  * exact `RunnerJobV1` JSON wire shape handed to `submit`, admits jobs
  * through the weighted scheduler, executes them in disposable
  * checkouts, and serves views with a monotonically advancing event
  * cursor (polled from the caller's cursor, never refetching delivered
  * events). Cancellation aborts the running commands. This is the
- * result producer `runVerificationCommands` consumes in production.
+ * Runner-side result producer (retained for Runner-side use and tests);
+ * the coordinator's production transport is the shared HTTP client from
+ * `getVerificationRunnerClient`, never this in-process executor.
+ * Clients without an explicit scheduler/capacity share the one
+ * module-level weighted scheduler, so their jobs contend against a
+ * single capacity instead of each getting a private one.
  */
 export function createIsolatedVerificationRunnerClient(
   deps: IsolatedVerificationRunnerDeps
 ): VerificationRunnerClient {
-  const scheduler = deps.scheduler ?? new WeightedVerificationScheduler(deps.capacity ?? 4);
+  const scheduler =
+    deps.scheduler ??
+    (deps.capacity !== undefined ? new WeightedVerificationScheduler(deps.capacity) : defaultVerificationScheduler());
   const records = new Map<string, IsolatedVerificationRecord>();
 
   const emit = (rec: IsolatedVerificationRecord, chunk: string): void => {
@@ -837,6 +843,17 @@ export interface RunVerificationCommandsOpts {
    * Runner a SHA it cannot fetch.
    */
   publishPin?: (job: VerificationJobV1) => Promise<void>;
+  /**
+   * Delete the pin ref `publishPin` exported, exactly once, after this
+   * invocation's job reaches any terminal outcome (success, failure,
+   * cancellation, transport failure, or a failed publish itself). The
+   * ref holds an unpublished commit, so leaving it behind leaks one
+   * remote ref per verification run; cleanup is best-effort — a cleanup
+   * failure never masks the job outcome (the next attempt import cleans
+   * the same ref). Only invoked when this invocation attempted the
+   * publish (never on the resume path, which published nothing).
+   */
+  cleanupPin?: (job: VerificationJobV1) => Promise<void>;
   /** Resume an already-submitted job from its cursor instead of resubmitting. */
   resume?: { jobId: string; cursor?: number } | null;
   /** Freshness bound applied when evaluating the produced receipt. */
@@ -1138,6 +1155,7 @@ export async function runVerificationCommands(
   };
 
   let consecutiveTransients = 0;
+  let pinAttempted = false;
   try {
     if (!opts.resume) {
       if (opts.signal?.aborted) {
@@ -1153,6 +1171,7 @@ export async function runVerificationCommands(
       // Export the pinned SHA to the job's temp ref first: without it a
       // disposable checkout cannot fetch a not-yet-pushed local tip.
       if (opts.publishPin) {
+        pinAttempted = true;
         try {
           await opts.publishPin(job);
         } catch (err) {
@@ -1247,5 +1266,13 @@ export async function runVerificationCommands(
       null,
       jobId
     );
+  } finally {
+    // Every exit above — terminal result, cancellation, transport
+    // failure, failed publish — leaves through here, so the temporary
+    // pin ref never outlives the run that exported it. Best-effort: a
+    // cleanup failure must not mask the job outcome.
+    if (pinAttempted && opts.cleanupPin) {
+      await opts.cleanupPin(job).catch(() => undefined);
+    }
   }
 }

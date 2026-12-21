@@ -68,6 +68,7 @@ import {
   branchExists,
   pushBranchRef,
   pushCommitToRef,
+  cleanupRunnerAttemptRef,
   revParseHead,
   revParseRef,
   fetchRef,
@@ -291,6 +292,10 @@ export interface DeveloperEffectDeps {
     /** Test seam for the pre-submit pin export; production pushes the pinned
      * SHA to the job's temp ref (see `persistVerificationReceiptIfAny`). */
     publishPin?: (job: { expectedSha?: string; ref: string }) => Promise<void>;
+    /** Test seam for the post-run pin-ref deletion; production deletes the
+     * job's temp ref after every terminal outcome (see
+     * `persistVerificationReceiptIfAny`). */
+    cleanupPin?: (job: { expectedSha?: string; ref: string }) => Promise<void>;
   };
 }
 
@@ -439,6 +444,16 @@ async function persistVerificationReceiptIfAny(opts: {
           ref: job.ref,
         });
         if (!pushed.ok) throw new Error(pushed.reason);
+      }),
+    // The pin ref holds an unpublished commit: delete it after every
+    // terminal outcome (success, failure, cancellation, transport) so
+    // enabled verification never leaks one remote ref per run. The
+    // runner treats cleanup as best-effort; a miss here is recovered by
+    // the next attempt import cleaning the same ref.
+    cleanupPin:
+      verification?.cleanupPin ??
+      (async (job) => {
+        await cleanupRunnerAttemptRef({ repo: opts.worktreePath, ref: job.ref });
       }),
   });
   if (!outcome.ok) {
