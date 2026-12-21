@@ -2471,8 +2471,8 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       assert.equal(publishCalls, 1, "adopted reviewer verdict publishes exactly once");
     }
 
-    // Flag off: the dispatcher stays on the local spawn (worktree guard fires,
-    // nothing is submitted to the Runner).
+    // NOT-1315: flag off fails closed — the dispatcher rejects runner_required
+    // before any spawn and submits nothing to the Runner (no local fallback).
     delete process.env.AGENT_DEALER_RUNNER_ENABLED;
     const submitsBefore = fake.submits.length;
     await assert.rejects(
@@ -2485,7 +2485,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         cwd: "/tmp/not-a-managed-worktree",
         timeoutMs: 1000,
       }),
-      /worktree/
+      /runner_required/
     );
     assert.equal(fake.submits.length, submitsBefore);
   } finally {
