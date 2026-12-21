@@ -1,15 +1,21 @@
 // NOT-1300: scoped Deck grants for worker spawns.
 //
 // A worker attempt may reach Agent Deck only under a grant scoped to one deck,
-// one workspace, one runtime and (when known) one session. Local attempts mint
-// their grant here (`mintLocalDeckGrant`); a Runner-issued grant arriving over
-// the wire is adopted through the same validation (`adoptRemoteDeckGrant`).
-// Either way the grant is single-use: spawning consumes it, and revocation is
-// terminal — a consumed or revoked grant can never authorize another spawn.
+// one workspace, one runtime and (when known) one session. Local attempts
+// *request* their grant from a `DeckGrantIssuer` (`requestLocalDeckGrant` /
+// `issuer.issueLocal`); a Runner-issued grant arriving over the wire is adopted
+// through the same validation (`adoptRemoteDeckGrant`). Either way the grant is
+// single-use: spawning consumes it, and revocation is terminal.
+//
+// Terminal state lives in the issuer's registry, keyed by token — not on one
+// JavaScript object. Re-adopting the same Runner payload (or constructing
+// another `ScopedDeckGrant` with the same token) therefore cannot resurrect a
+// consumed or revoked grant: every copy reads the registry's terminal state.
 //
 // The grant travels to the deck as the `x-agent-deck-grant` header alongside
 // the deck-id/workspace launch headers. The binding is always the approved
-// worker profile: no Authorization header and no admin binding is ever minted.
+// worker profile: no Authorization header and no admin binding is ever minted,
+// and a Runner payload without an explicit `binding: "worker"` is refused.
 import { randomBytes, randomUUID } from "node:crypto";
 
 /** Header carrying the scoped grant token to Agent Deck (NOT-1300). */
@@ -41,9 +47,100 @@ export interface DeckGrantScope {
 
 export type ScopedDeckGrantState = "active" | "consumed" | "revoked";
 
+interface GrantRecord {
+  state: ScopedDeckGrantState;
+}
+
 /**
- * One scoped, single-use Deck grant. `revoke()` and a successful spawn consume
- * are both terminal: every later use fails with a coded `deck_grant_*` error.
+ * The grant issuer: mints/requests local grants, adopts Runner-issued ones,
+ * and owns the terminal-state registry every grant object consults. The
+ * process-wide `defaultDeckGrantIssuer` is what production paths share, so a
+ * revocation issued anywhere is honoured by every re-adopted copy of the token.
+ */
+export class DeckGrantIssuer {
+  private records = new Map<string, GrantRecord>();
+
+  /** Register a token as active unless already known (terminal state sticks). */
+  registerToken(token: string): GrantRecord {
+    const existing = this.records.get(token);
+    if (existing) return existing;
+    const record: GrantRecord = { state: "active" };
+    this.records.set(token, record);
+    return record;
+  }
+
+  private register(token: string): GrantRecord {
+    return this.registerToken(token);
+  }
+
+  /** Terminal state for a token (`undefined` when never issued here). */
+  stateFor(token: string): ScopedDeckGrantState | undefined {
+    return this.records.get(token)?.state;
+  }
+
+  /** Terminally revoke a grant (object or bare token). Idempotent. */
+  revoke(grantOrToken: ScopedDeckGrant | string): void {
+    const token = typeof grantOrToken === "string" ? grantOrToken : grantOrToken.token;
+    const record = this.register(token);
+    if (record.state === "active") record.state = "revoked";
+  }
+
+  /** Terminally consume (single successful spawn gate). Only from active. */
+  consumeToken(token: string): void {
+    const record = this.register(token);
+    if (record.state === "active") record.state = "consumed";
+  }
+
+  /** Request a fresh local grant for one attempt (token is opaque, never logged). */
+  issueLocal(
+    scope: DeckGrantScope & { ttlMs?: number; nowMs?: number }
+  ): ScopedDeckGrant {
+    const nowMs = scope.nowMs ?? Date.now();
+    return new ScopedDeckGrant({
+      deckId: scope.deckId,
+      workspace: scope.workspace,
+      runtime: scope.runtime,
+      sessionId: scope.sessionId ?? null,
+      token: `dgr_${randomBytes(24).toString("base64url")}`,
+      expiresAt: nowMs + (scope.ttlMs ?? DEFAULT_DECK_GRANT_TTL_MS),
+      issuer: this,
+    });
+  }
+
+  /** Alias matching issuer vocabulary at call sites (`issuer.issue(scope)`). */
+  issue(scope: DeckGrantScope & { ttlMs?: number; nowMs?: number }): ScopedDeckGrant {
+    return this.issueLocal(scope);
+  }
+
+  /** Adopt a Runner-issued grant payload into this issuer's registry. */
+  adoptRemote(payload: unknown): ScopedDeckGrant {
+    return adoptRemoteDeckGrant(payload, this);
+  }
+}
+
+/** The shared production issuer — local requests and Runner adoptions alike. */
+export const defaultDeckGrantIssuer = new DeckGrantIssuer();
+
+/** Request a scoped grant from an issuer (default: the shared production issuer). */
+export function requestLocalDeckGrant(
+  scope: DeckGrantScope & { ttlMs?: number; nowMs?: number },
+  issuer: DeckGrantIssuer = defaultDeckGrantIssuer
+): ScopedDeckGrant {
+  return issuer.issueLocal(scope);
+}
+
+/** Terminally revoke a grant by object or token, in the given issuer's registry. */
+export function revokeDeckGrant(
+  grantOrToken: ScopedDeckGrant | string,
+  issuer: DeckGrantIssuer = defaultDeckGrantIssuer
+): void {
+  issuer.revoke(grantOrToken);
+}
+
+/**
+ * One scoped, single-use Deck grant. State is read from its issuer's registry
+ * (keyed by token), so `revoke()`/consumption on any copy is terminal for
+ * every copy — re-adopting the same token can never resurrect it.
  */
 export class ScopedDeckGrant {
   readonly id: string;
@@ -54,9 +151,17 @@ export class ScopedDeckGrant {
   readonly sessionId: string | null;
   readonly binding: typeof DECK_WORKER_BINDING = DECK_WORKER_BINDING;
   readonly expiresAt: number;
-  private state: ScopedDeckGrantState = "active";
+  readonly issuer: DeckGrantIssuer;
+  private fallbackState: ScopedDeckGrantState = "active";
 
-  constructor(opts: DeckGrantScope & { id?: string; token: string; expiresAt: number }) {
+  constructor(
+    opts: DeckGrantScope & {
+      id?: string;
+      token: string;
+      expiresAt: number;
+      issuer?: DeckGrantIssuer;
+    }
+  ) {
     this.id = opts.id ?? randomUUID();
     this.token = opts.token;
     this.deckId = opts.deckId;
@@ -64,15 +169,20 @@ export class ScopedDeckGrant {
     this.runtime = opts.runtime;
     this.sessionId = opts.sessionId ?? null;
     this.expiresAt = opts.expiresAt;
+    this.issuer = opts.issuer ?? defaultDeckGrantIssuer;
+    // Register with the issuer; a token already known keeps its (possibly
+    // terminal) registry state instead of silently restarting as active.
+    this.issuer.registerToken(this.token);
+    this.fallbackState = this.issuer.stateFor(this.token) ?? "active";
   }
 
   get grantState(): ScopedDeckGrantState {
-    return this.state;
+    return this.issuer.stateFor(this.token) ?? this.fallbackState;
   }
 
   /** Terminal revocation — prevents any later reuse, including a racing spawn. */
   revoke(): void {
-    if (this.state === "active") this.state = "revoked";
+    this.issuer.revoke(this.token);
   }
 
   /**
@@ -81,10 +191,11 @@ export class ScopedDeckGrant {
    * deck/workspace); a supplied field that disagrees is a scope mismatch.
    */
   assertUsable(expected: Partial<DeckGrantScope> = {}, nowMs: number = Date.now()): void {
-    if (this.state === "revoked") {
+    const state = this.grantState;
+    if (state === "revoked") {
       throw deckGrantError("deck_grant_revoked", `deck grant ${this.id} was revoked`);
     }
-    if (this.state === "consumed") {
+    if (state === "consumed") {
       throw deckGrantError("deck_grant_consumed", `deck grant ${this.id} was already consumed`);
     }
     if (nowMs >= this.expiresAt) {
@@ -107,31 +218,29 @@ export class ScopedDeckGrant {
   /** Validate and terminally consume — the single-spawn gate `spawnCli` applies. */
   consume(expected: Partial<DeckGrantScope> = {}, nowMs: number = Date.now()): void {
     this.assertUsable(expected, nowMs);
-    this.state = "consumed";
+    this.issuer.consumeToken(this.token);
+    this.fallbackState = "consumed";
   }
 }
 
 /** Mint a fresh local grant for one attempt (token is opaque, never logged). */
 export function mintLocalDeckGrant(
-  scope: DeckGrantScope & { ttlMs?: number; nowMs?: number }
+  scope: DeckGrantScope & { ttlMs?: number; nowMs?: number; issuer?: DeckGrantIssuer }
 ): ScopedDeckGrant {
-  const nowMs = scope.nowMs ?? Date.now();
-  return new ScopedDeckGrant({
-    deckId: scope.deckId,
-    workspace: scope.workspace,
-    runtime: scope.runtime,
-    sessionId: scope.sessionId ?? null,
-    token: `dgr_${randomBytes(24).toString("base64url")}`,
-    expiresAt: nowMs + (scope.ttlMs ?? DEFAULT_DECK_GRANT_TTL_MS),
-  });
+  return (scope.issuer ?? defaultDeckGrantIssuer).issueLocal(scope);
 }
 
 /**
  * Adopt a Runner-issued grant payload (the remote path). Validates the wire
- * shape fail-closed: a worker binding only, every scope field present, token
- * non-empty. Anything else is `deck_grant_missing` — no spawn under it.
+ * shape fail-closed: an explicit worker binding, every scope field present,
+ * token non-empty. Anything else is refused — no spawn under it. Adoption
+ * registers the token with the issuer, so a previously revoked/consumed token
+ * stays terminal even when its payload is re-presented.
  */
-export function adoptRemoteDeckGrant(payload: unknown): ScopedDeckGrant {
+export function adoptRemoteDeckGrant(
+  payload: unknown,
+  issuer: DeckGrantIssuer = defaultDeckGrantIssuer
+): ScopedDeckGrant {
   const p = payload as Record<string, unknown> | null;
   const str = (key: string): string | undefined =>
     typeof p?.[key] === "string" && (p[key] as string).trim() !== "" ? (p[key] as string) : undefined;
@@ -145,8 +254,14 @@ export function adoptRemoteDeckGrant(payload: unknown): ScopedDeckGrant {
       "Runner-issued deck grant payload is missing token/deckId/workspace/runtime"
     );
   }
-  if (p.binding !== undefined && p.binding !== DECK_WORKER_BINDING) {
-    throw deckGrantError("deck_grant_scope_mismatch", `deck grant binding ${String(p.binding)} is not the worker binding`);
+  // Fail-closed: the binding must be present and be the worker binding. A
+  // payload with no binding (or any other binding, admin included) is refused
+  // rather than silently represented as worker.
+  if (p.binding !== DECK_WORKER_BINDING) {
+    throw deckGrantError(
+      "deck_grant_scope_mismatch",
+      `deck grant binding ${p.binding === undefined ? "(missing)" : String(p.binding)} is not the worker binding`
+    );
   }
   const expiresAt = typeof p.expiresAt === "number" && Number.isFinite(p.expiresAt) ? p.expiresAt : NaN;
   if (!Number.isFinite(expiresAt)) {
@@ -160,6 +275,7 @@ export function adoptRemoteDeckGrant(payload: unknown): ScopedDeckGrant {
     runtime,
     sessionId: str("sessionId") ?? null,
     expiresAt,
+    issuer,
   });
 }
 

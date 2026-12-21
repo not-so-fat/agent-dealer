@@ -11,7 +11,14 @@ import {
   type ScopedDeckGrant,
 } from "./scoped-grant.js";
 
-export { mintLocalDeckGrant, adoptRemoteDeckGrant } from "./scoped-grant.js";
+export {
+  adoptRemoteDeckGrant,
+  DeckGrantIssuer,
+  defaultDeckGrantIssuer,
+  mintLocalDeckGrant,
+  requestLocalDeckGrant,
+  revokeDeckGrant,
+} from "./scoped-grant.js";
 export type { ScopedDeckGrant } from "./scoped-grant.js";
 
 /**
