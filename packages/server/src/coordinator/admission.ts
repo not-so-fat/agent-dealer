@@ -216,13 +216,113 @@ async function fetchRunnerCapacity(): Promise<RunnerCapacityReading | null> {
  * directly and runner mode reads as unavailable.
  */
 export async function refreshRunnerCapacity(): Promise<RunnerCapacityReading | null> {
-  cachedRunnerCapacity = await fetchRunnerCapacity();
+  const reading = await fetchRunnerCapacity();
+  reconcileReservations(reading);
+  cachedRunnerCapacity = reading;
   return cachedRunnerCapacity;
 }
 
 function currentRunnerCapacity(): RunnerCapacityReading | null {
   if (cachedRunnerCapacity !== undefined) return cachedRunnerCapacity;
   return runnerEnabledFromEnv() ? null : localRunnerCapacity();
+}
+
+/**
+ * NOT-1305 repair (concurrent double-spend): a cached reading's free weight
+ * is already net of *running Runner jobs*, but not of attempts this process
+ * admitted after the reading was taken and before their jobs lease/spawn.
+ * Re-reading capacity in a concurrent tick therefore re-grants the same
+ * weight. To consume it atomically, every default-policy admission records
+ * a reservation (issueId → attempt weight) against the reading generation;
+ * `incrementalBounds` subtracts still-outstanding reservations from the
+ * cached free weight, so the in-transaction re-check sees the weight spent.
+ *
+ * A reservation is released when its issue leaves occupancy (finished or
+ * parked), or when a later reading proves reflection: free weight lower
+ * than the generation baseline by some amount means that much weight is now
+ * netted in the reading itself, so reservations are released oldest-first
+ * by that amount and the baseline moves to the new reading. An equal or
+ * higher reading (lease lag, constant double) keeps reservations; an
+ * unavailable reading keeps them too (room is zero while unavailable).
+ */
+const reservedAttemptWeights = new Map<string, number>();
+let reservationBaseline: { freeWeight: number; attemptWeight: number } | null = null;
+
+function pruneReservations(): void {
+  for (const issueId of [...reservedAttemptWeights.keys()]) {
+    const issue = getIssue(issueId);
+    if (!issue || !occupyingStatuses.has(issue.status)) {
+      reservedAttemptWeights.delete(issueId);
+    }
+  }
+}
+
+function reservedWeightTotal(): number {
+  let total = 0;
+  for (const weight of reservedAttemptWeights.values()) total += weight;
+  return total;
+}
+
+function recordReservation(issueId: string): void {
+  const reading = currentRunnerCapacity();
+  const weight =
+    reading && Number.isFinite(reading.attemptWeight) && reading.attemptWeight > 0
+      ? reading.attemptWeight
+      : 1;
+  reservedAttemptWeights.set(issueId, weight);
+  if (!reservationBaseline && reading) {
+    reservationBaseline = { freeWeight: reading.freeWeight, attemptWeight: reading.attemptWeight };
+  }
+}
+
+function reconcileReservations(reading: RunnerCapacityReading | null): void {
+  if (!reading) return;
+  if (!reservationBaseline) {
+    reservationBaseline = { freeWeight: reading.freeWeight, attemptWeight: reading.attemptWeight };
+    return;
+  }
+  if (reading.attemptWeight !== reservationBaseline.attemptWeight) {
+    // Units changed: re-price outstanding reservations in the new weight.
+    for (const issueId of [...reservedAttemptWeights.keys()]) {
+      reservedAttemptWeights.set(issueId, reading.attemptWeight);
+    }
+    reservationBaseline = { freeWeight: reading.freeWeight, attemptWeight: reading.attemptWeight };
+    return;
+  }
+  if (reading.freeWeight < reservationBaseline.freeWeight) {
+    let reflected = reservationBaseline.freeWeight - reading.freeWeight;
+    for (const [issueId, weight] of [...reservedAttemptWeights.entries()]) {
+      if (reflected <= 0) break;
+      if (weight <= reflected) {
+        reservedAttemptWeights.delete(issueId);
+        reflected -= weight;
+      } else {
+        reservedAttemptWeights.set(issueId, weight - reflected);
+        reflected = 0;
+      }
+    }
+    reservationBaseline = { ...reservationBaseline, freeWeight: reading.freeWeight };
+  } else {
+    reservationBaseline = { ...reservationBaseline, freeWeight: reading.freeWeight };
+  }
+}
+
+/** Serializes admission entry points so walks cannot interleave eligibility awaits. */
+let admissionMutexTail: Promise<void> = Promise.resolve();
+
+async function withAdmissionLock<T>(fn: () => Promise<T>): Promise<T> {
+  let release!: () => void;
+  const acquired = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const waitFor = admissionMutexTail;
+  admissionMutexTail = waitFor.then(() => acquired);
+  await waitFor;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 /** The three live bounds on incremental starts this tick (NOT-1305). */
@@ -293,12 +393,26 @@ export function incrementalBounds(
 ): IncrementalStartBounds {
   const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
   const reading = currentRunnerCapacity();
+  // Consume reservations for attempts admitted from a reading whose weight
+  // they may not be netted in yet (see reservedAttemptWeights above). The
+  // reading's own free weight already nets running Runner jobs — only this
+  // process's post-reading admissions are subtracted, exactly once.
+  pruneReservations();
+  const reserved = reservedWeightTotal();
   return {
     remainingOwnerWip: Math.max(0, getMaxActiveIssues() - occupying),
-    freeDealerWeight: reading ? reading.freeWeight : null,
+    freeDealerWeight: reading ? Math.max(0, reading.freeWeight - reserved) : null,
     attemptWeight: reading ? reading.attemptWeight : 1,
     uncappedEligibleRuntimes: countUncappedEligibleQueued() + Math.max(0, Math.floor(extraUncappedEligible)),
   };
+}
+
+/** Whole attempts the (reservation-adjusted) bounds' free weight affords. */
+function boundsWeightRoom(bounds: IncrementalStartBounds): number {
+  if (bounds.freeDealerWeight === null) return 0;
+  if (!Number.isFinite(bounds.attemptWeight) || bounds.attemptWeight <= 0) return 0;
+  if (!Number.isFinite(bounds.freeDealerWeight) || bounds.freeDealerWeight < 0) return 0;
+  return Math.floor(bounds.freeDealerWeight / bounds.attemptWeight);
 }
 
 /** NOT-1305: the stored-cap refusal text for one issue, when capped. */
@@ -604,7 +718,16 @@ async function evaluateEligibility(issue: Issue, ctx: EligibilityContext): Promi
  */
 export type AdmittedIssue = { issueId: string; instance: WorkflowInstance; workItem: WorkItem };
 
+/**
+ * NOT-1305 repair: admission walks are serialized and every admission
+ * consumes a reservation against the cached reading (below), so concurrent
+ * ticks/Manual Starts cannot spend the same free weight twice.
+ */
 export async function admitNext(): Promise<AdmittedIssue | null> {
+  return withAdmissionLock(() => admitNextLocked());
+}
+
+async function admitNextLocked(): Promise<AdmittedIssue | null> {
   // NOT-1305: one live capacity reading per tick (default policy only — a
   // test-swapped policy owns its own bound and must not trigger a fetch).
   if (capacityPolicy === defaultCapacityPolicy) await refreshRunnerCapacity();
@@ -642,7 +765,7 @@ export async function admitNext(): Promise<AdmittedIssue | null> {
       const bounds = incrementalBounds(listOccupyingIssues());
       return (
         bounds.remainingOwnerWip > 0 &&
-        weightRoom(currentRunnerCapacity()) > 0 &&
+        boundsWeightRoom(bounds) > 0 &&
         bounds.uncappedEligibleRuntimes === 0 &&
         listQueuedEntries().length > 0
       );
@@ -723,12 +846,17 @@ export async function admitNext(): Promise<AdmittedIssue | null> {
         }
         // Re-check capacity inside the txn so a concurrent Manual Start cannot
         // double-admit. This tick's own admissions are already committed to the DB
-        // by startWorkflowCore, so the live occupying count includes them.
+        // by startWorkflowCore, so the live occupying count includes them. Under
+        // the default policy the re-check is reservation-adjusted: the cached
+        // free weight is spent by every admission since the reading, not
+        // re-granted per caller.
         if (capacityPolicy(listOccupyingIssues()) <= 0) {
           throw new StartPreconditionError(409, "no free admission slots");
         }
         // Force-admit lives inside startWorkflowCore — single owner for start-path-queue-sync.
-        return startWorkflowCore(entry.issueId);
+        const started = startWorkflowCore(entry.issueId);
+        if (capacityPolicy === defaultCapacityPolicy) recordReservation(entry.issueId);
+        return started;
       })();
       admitted.push({ issueId: entry.issueId, ...started });
     } catch (err) {
@@ -758,7 +886,7 @@ export function slotWaitReason(): string | null {
     // all-capped queue has room but no uncapped runtime — its persisted cap
     // reason must surface instead of a slot overlay.
     const bounds = incrementalBounds(listOccupyingIssues());
-    const room = Math.min(bounds.remainingOwnerWip, weightRoom(currentRunnerCapacity()));
+    const room = Math.min(bounds.remainingOwnerWip, boundsWeightRoom(bounds));
     return room > 0 ? null : SLOT_WAIT_REASON;
   }
   if (capacityPolicy(listOccupyingIssues()) > 0) return null;
@@ -771,7 +899,7 @@ function onlyCappedBoundExhausted(extraUncappedEligible = 0): boolean {
   const bounds = incrementalBounds(listOccupyingIssues(), extraUncappedEligible);
   return (
     bounds.remainingOwnerWip > 0 &&
-    weightRoom(currentRunnerCapacity()) > 0 &&
+    boundsWeightRoom(bounds) > 0 &&
     bounds.uncappedEligibleRuntimes === 0
   );
 }
@@ -918,6 +1046,10 @@ export async function startIssueViaQueue(issueId: string): Promise<StartIssueOut
  * Run next (no enqueue, no move).
  */
 export async function executeIssueNow(issueId: string): Promise<ExecuteIssueOutcome> {
+  return withAdmissionLock(() => executeIssueNowLocked(issueId));
+}
+
+async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutcome> {
   const issue = getIssue(issueId);
   if (!issue) return { state: "error", code: 404, error: "Issue not found" };
   if (getActiveWorkflowInstance(issueId)) {
@@ -991,7 +1123,9 @@ export async function executeIssueNow(issueId: string): Promise<ExecuteIssueOutc
             : (slotWaitReason() ?? SLOT_WAIT_REASON)
         );
       }
-      return startWorkflowCore(issueId);
+      const startedCore = startWorkflowCore(issueId);
+      if (capacityPolicy === defaultCapacityPolicy) recordReservation(issueId);
+      return startedCore;
     })();
     return { state: "admitted", ...started };
   } catch (err) {

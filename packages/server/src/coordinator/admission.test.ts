@@ -44,7 +44,9 @@ const {
   setAdmissionHealthCheckerForTests,
   setCapacityPolicyForTests,
   resetCapacityPolicyForTests,
-  resetEligibilityRulesForTests} = await import("./admission.js");
+  resetEligibilityRulesForTests,
+  startIssueViaQueue,
+  executeIssueNow} = await import("./admission.js");
 // NOT-1305 exports accessed defensively so this fixture compiles against the
 // pre-fix base and fails behaviorally there (no live-ceiling behavior), like
 // the NOT-1302 golden fixture.
@@ -1922,4 +1924,69 @@ test("NOT-1305: live Runner capacity permits six, floors fractional room, holds 
   assert.equal(probeCalls, 0, "admission starts no local probe for the cap decision");
   assert.equal(getAdmissionStatus().active, 1, "only the rerouted running job occupies; the capped waiter is not counted");
   assert.equal(countOccupyingIssues(), 1);
+});
+
+// NOT-1305 repair: one cached reading of one unit of free weight must not be
+// spent twice by concurrent callers. Serialized admission plus a reservation
+// per admitted attempt (released once the attempt leaves occupancy or a later
+// reading reflects it) means a second concurrent admitNext / Manual Start /
+// Execute-now sees the unit consumed — even though its refreshed reading
+// still reports the same free weight (lease lag / constant double).
+test("NOT-1305: concurrent admissions consume one unit of Runner capacity once", async () => {
+  const setRunnerCapacityReaderForTests = admissionLiveCapacity.setRunnerCapacityReaderForTests;
+  if (typeof setRunnerCapacityReaderForTests !== "function") {
+    throw new Error("capacity reader seam setRunnerCapacityReaderForTests is missing (NOT-1305)");
+  }
+  assert.equal(setMaxActiveIssues(6), 6);
+  setRunnerCapacityReaderForTests(() => ({ freeWeight: 1, attemptWeight: 1 }));
+
+  // Two concurrent ticks, one unit of capacity: exactly one admission.
+  const a = readyIssue("conc-a");
+  const b = readyIssue("conc-b");
+  enqueueIssue(a.id);
+  enqueueIssue(b.id);
+  const [r1, r2] = await Promise.all([admitNext(), admitNext()]);
+  const admittedTicks = [r1, r2].filter((r) => r !== null);
+  assert.equal(admittedTicks.length, 1, "two concurrent ticks admit once from one unit of weight");
+  assert.equal(
+    [a, b].filter((i) => getIssue(i.id)!.status === "developing").length,
+    1,
+    "exactly one issue occupies the single unit"
+  );
+  assert.equal(instanceCount(a.id) + instanceCount(b.id), 1, "no duplicate workflow instance");
+  assert.equal(await admitNext(), null, "the consumed unit stays consumed on the next tick");
+
+  // Manual Start racing itself: exactly one of the two starts is admitted.
+  releaseToNeedsHuman(admittedTicks[0]!.issueId);
+  const c = readyIssue("conc-c");
+  const d = readyIssue("conc-d");
+  const [o1, o2] = await Promise.all([startIssueViaQueue(c.id), startIssueViaQueue(d.id)]);
+  assert.equal(
+    [o1, o2].filter((o) => o.state === "admitted").length,
+    1,
+    "concurrent Manual Starts admit once from one unit of weight"
+  );
+  assert.equal(
+    [c, d].filter((i) => getIssue(i.id)!.status === "developing").length,
+    1,
+    "exactly one Manual Start occupies the unit"
+  );
+
+  // Execute-now racing itself: exactly one direct execution is admitted.
+  for (const issue of [c, d]) {
+    if (getIssue(issue.id)!.status === "developing") releaseToNeedsHuman(issue.id);
+  }
+  const e = readyIssue("conc-e");
+  const f = readyIssue("conc-f");
+  const [x1, x2] = await Promise.all([executeIssueNow(e.id), executeIssueNow(f.id)]);
+  assert.equal(
+    [x1, x2].filter((o) => o.state === "admitted").length,
+    1,
+    "concurrent Execute-now calls admit once from one unit of weight"
+  );
+  assert.equal(
+    [e, f].filter((i) => getIssue(i.id)!.status === "developing").length,
+    1,
+    "exactly one Execute-now occupies the unit"
+  );
 });

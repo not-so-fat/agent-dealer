@@ -159,12 +159,10 @@ test("NOT-215: the persisted limit survives a server restart (fresh app, same DB
   await restarted.close();
 });
 
-test("NOT-215: PUT /api/queue/settings rejects values outside 1..5", async () => {
+test("NOT-1305: PUT /api/queue/settings rejects non-positive/non-integer values but accepts values above the old five ceiling", async () => {
   const f = await app();
   for (const payload of [
     { maxActiveIssues: 0 },
-    { maxActiveIssues: 6 },
-    { maxActiveIssues: 99 },
     { maxActiveIssues: 1.5 },
     { maxActiveIssues: "x" },
     {},
@@ -176,25 +174,47 @@ test("NOT-215: PUT /api/queue/settings rejects values outside 1..5", async () =>
   // A rejected write leaves the stored value alone.
   const status = await f.inject({ method: "GET", url: "/api/queue/status" });
   assert.equal(status.json().maxActiveIssues, 1);
+
+  // NOT-1305: the five-issue ceiling is gone — any positive integer persists
+  // as the owner WIP bound; the effective limit clamps to live capacity
+  // (the local five-process room in this fixture).
+  for (const value of [6, 99]) {
+    const put = await f.inject({
+      method: "PUT",
+      url: "/api/queue/settings",
+      payload: { maxActiveIssues: value },
+    });
+    assert.equal(put.statusCode, 200, `accepts ${value}`);
+    assert.equal(put.json().maxActiveIssues, value);
+    assert.equal(put.json().limit, 5, `limit clamps to live capacity for ${value}`);
+  }
+  const after = await f.inject({ method: "GET", url: "/api/queue/status" });
+  assert.equal(after.json().maxActiveIssues, 99);
+  assert.equal(after.json().limit, 5);
   await f.close();
 });
 
-test("NOT-378: PUT /api/queue/settings rejects a value above the effective ceiling", async () => {
+test("NOT-1305: PUT above live capacity persists owner WIP; the effective limit clamps to live capacity", async () => {
+  // Local-mode live capacity derives from the spawn bound admission reads.
   process.env.MAX_COORDINATOR_CONCURRENCY = "3";
+  process.env.MAX_CONCURRENT_RUNS = "3";
   const f = await app();
   const res = await f.inject({
     method: "PUT",
     url: "/api/queue/settings",
     payload: { maxActiveIssues: 4 },
   });
-  assert.equal(res.statusCode, 400);
-  assert.equal(
-    res.json().error,
-    "maxActiveIssues 4 exceeds the effective worker/spawn ceiling of 3"
-  );
+  // NOT-1305 supersedes NOT-378's rejection: the setting persists, and the
+  // status limit — not the write — reflects today's live ceiling.
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.json().maxActiveIssues, 4);
+  assert.equal(res.json().limit, 3);
+  assert.equal(res.json().ceiling, 3);
+  assert.deepEqual(res.json().options, [1, 2, 3]);
 
   const status = await f.inject({ method: "GET", url: "/api/queue/status" });
-  assert.equal(status.json().maxActiveIssues, 1, "a rejected write leaves the stored value alone");
+  assert.equal(status.json().maxActiveIssues, 4);
+  assert.equal(status.json().limit, 3);
   assert.equal(status.json().ceiling, 3);
   assert.deepEqual(status.json().options, [1, 2, 3]);
   await f.close();
