@@ -383,6 +383,10 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
       const remoteDenied = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed`, remoteAddress: REMOTE });
       assert.equal(remoteDenied.statusCode, 401);
       assertNoSecrets("remote denied response", remoteDenied.body);
+      const remoteDeniedMissing = await app.inject({ method: "GET", url: `/api/issues/no-such-issue/workflow-feed`, remoteAddress: REMOTE });
+      assert.equal(remoteDeniedMissing.statusCode, 401, "unauthorized miss must be indistinguishable from an existing issue");
+      const remoteOkMissing = await app.inject({ method: "GET", url: `/api/issues/no-such-issue/workflow-feed`, remoteAddress: REMOTE, headers: { authorization: `Bearer ${TOKEN}` } });
+      assert.equal(remoteOkMissing.statusCode, 404);
       const remoteBad = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed`, remoteAddress: REMOTE, headers: { authorization: "Bearer [REDACTED]" } });
       assert.equal(remoteBad.statusCode, 401);
       const remoteOk = await app.inject({ method: "GET", url: `/api/issues/${issueId}/workflow-feed?afterCursor=${queuedCursor}`, remoteAddress: REMOTE, headers: { authorization: `Bearer ${TOKEN}` } });

@@ -425,6 +425,7 @@ export function deleteDealerIssue(issueId: string): DeleteIssueResult {
         `DELETE FROM review_publications WHERE work_item_id IN (SELECT id FROM work_items WHERE issue_id = ?)`
       ).run(issueId);
       db.prepare(`DELETE FROM workflow_events WHERE issue_id = ?`).run(issueId);
+      db.prepare(`DELETE FROM workflow_feed_retention WHERE issue_id = ?`).run(issueId);
       db.prepare(`DELETE FROM usage_events WHERE issue_id = ?`).run(issueId);
       db.prepare(`DELETE FROM work_items WHERE issue_id = ?`).run(issueId);
       db.prepare(`DELETE FROM human_actions WHERE issue_id = ?`).run(issueId);
