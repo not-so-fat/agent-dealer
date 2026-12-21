@@ -81,8 +81,8 @@ jobs:
 
     steps:
       # NOT-1085 r3: first step records the job start so the final step can
-      # enforce (and print) the whole-job 189s budget from docs/TESTING.md.
-      # A green verify therefore proves job <= 189s without anyone having
+      # enforce (and print) the whole-job 224s budget from docs/TESTING.md.
+      # A green verify therefore proves job <= 224s without anyone having
       # to transcribe `gh run view` durations into the PR body.
       - name: Record job start
         run: date +%s > "$RUNNER_TEMP/verify-job-start.txt"
@@ -119,14 +119,18 @@ jobs:
         env:
           AGENT_DEALER_SKIP_SHARED_BUILD: "1"
           AGENT_DEALER_SKIP_SERVER_BUILD: "1"
-        # NOT-1085: enforce the Unit step budget (docs/TESTING.md: ≤149s;
+        # NOT-1085: enforce the Unit step budget (docs/TESTING.md: ≤182s;
         # baseline median 183.5s on 2026-12-15, 144s measured on CI run
         # 49759399903 after NOT-1085). NOT-1117 lowered it 150s -> 149s
         # after sharing fixtures in the five heaviest files. 140s failed
-        # on a slow runner (main run 49902495378: 141s, all tests green),
-        # and slow runners measured 141s/144s Unit while typical ones
-        # measured 90-103s, so runner variance sets the headroom
-        # (docs/TESTING.md). The runners print per-file
+        # on a slow runner (main run 49902495378: 141s, all tests green).
+        # 2026-12-20 budget-margin: 149s no longer held — pooled nearest-
+        # rank p90 across 16 recent runs (50710423169 excluded: actual
+        # test failure) is 151s Unit, so 149s had -2s headroom and PR
+        # #337 failed green-but-over-budget at 165s then 151s (fail=0
+        # both). Limit is now ceil(1.20 x p90) = 182s, the smallest
+        # integer restoring 20% margin; runner variance sets the
+        # headroom (docs/TESTING.md full distribution). The runners print per-file
         # durations and the spec reporter prints tests/pass/fail counts, so
         # this log is the timing/count evidence; a green-but-over-budget
         # run fails here instead of passing silently. Test-failure exit
@@ -142,7 +146,7 @@ jobs:
           status=${PIPESTATUS[0]}
           set -e
           elapsed=$(( $(date +%s) - start ))
-          echo "Unit tests step duration: ${elapsed}s (budget 149s)"
+          echo "Unit tests step duration: ${elapsed}s (budget 182s)"
           if [ "$status" -ne 0 ]; then
             echo "tests_failed=true" >> "$GITHUB_OUTPUT"
           fi
@@ -171,8 +175,8 @@ jobs:
             *) if [ "$web_tests" -lt 347 ]; then counts_ok=0; fi ;;
           esac
           if [ "$status" -eq 0 ]; then
-            if [ "$elapsed" -gt 149 ]; then
-              echo "::error::Unit tests exceeded the 149s budget (${elapsed}s). See docs/TESTING.md."
+            if [ "$elapsed" -gt 182 ]; then
+              echo "::error::Unit tests exceeded the 182s budget (${elapsed}s). See docs/TESTING.md."
               status=1
             fi
             if [ "$counts_ok" -ne 1 ]; then
@@ -227,10 +231,15 @@ jobs:
           fi
 
       # NOT-1085 r3: enforce and print the whole-job budget (docs/TESTING.md:
-      # verify <= 189s, baseline median 233s; 177s expected from CI run
-      # 49759399903 = 32s before Unit + 144s Unit + ~1s boot gate, so the
-      # budget is the 149s Unit budget + ~35s fixed overhead, capped below 190s).
+      # verify <= 224s, baseline median 233s; 177s expected from CI run
+      # 49759399903 = 32s before Unit + 144s Unit + ~1s boot gate).
       # NOT-1117 lowered it 190s -> 189s (slow runners measured 174s/178s).
+      # 2026-12-20 budget-margin: pooled p90 Verify is 186s (same 16 runs
+      # as the Unit step), so 189s kept only +3s headroom and PR #337
+      # failed at 202s (fail=0). Limit is now ceil(1.20 x p90) = 224s;
+      # the 42s gap over the 182s Unit limit covers the observed
+      # Verify-minus-Unit overhead (24-39s, median 30.5s: checkout +
+      # install + version check + build before Unit, boot gate after).
       # Measured from the Record job start step to here; the echoed line
       # is the duration evidence in the log, and a green verify proves the
       # budget held.
@@ -239,12 +248,12 @@ jobs:
         run: |
           start_file="$RUNNER_TEMP/verify-job-start.txt"
           if [ ! -f "$start_file" ]; then
-            echo "::error::Verify job start timestamp missing; cannot prove the 189s job budget."
+            echo "::error::Verify job start timestamp missing; cannot prove the 224s job budget."
             exit 1
           fi
           elapsed=$(( $(date +%s) - $(cat "$start_file") ))
-          echo "Verify job duration: ${elapsed}s (budget 189s)"
-          if [ "$elapsed" -gt 189 ]; then
-            echo "::error::Verify job exceeded the 189s budget (${elapsed}s). See docs/TESTING.md."
+          echo "Verify job duration: ${elapsed}s (budget 224s)"
+          if [ "$elapsed" -gt 224 ]; then
+            echo "::error::Verify job exceeded the 224s budget (${elapsed}s). See docs/TESTING.md."
             exit 1
           fi

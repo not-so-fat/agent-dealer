@@ -61,9 +61,9 @@ Worker-bin shims import `../dist`; without a build they fail fast.
 - **Ready end-to-end ≤ 4 minutes**: from a PR becoming ready to all
   required checks reporting. This is the budget the merge path waits on,
   so suite growth is visible there immediately.
-- **Unit tests step target ≤ 149s** in the `verify` job (server +
+- **Unit tests step target ≤ 182s** in the `verify` job (server +
   ci-visual + web), enforced by the step itself: it prints the elapsed
-  seconds and fails a green run that exceeds 149s. Baseline when the
+  seconds and fails a green run that exceeds 182s. Baseline when the
   budget work started (2026-12-15): median 183.5s across the last 12
   green PR runs. NOT-1085 (timer-leak fixes, native TS loader, one more
   concurrent file) brought it to 144s on CI (run 49759399903), and the
@@ -77,19 +77,78 @@ Worker-bin shims import `../dist`; without a build they fail fast.
   the fixture saving. The step fails loudly (and still prints the per-file
   profile) when a slow runner exceeds it. Raise the budget only with
   a new measurement.
-- **Whole `verify` job ≤ 189s** (install + version check + build + unit
+- **Whole `verify` job ≤ 224s** (install + version check + build + unit
   + boot gate), enforced by the job's final step: it prints
-  `Verify job duration: <seconds>s (budget 189s)` measured from its
+  `Verify job duration: <seconds>s (budget 224s)` measured from its
   first step and fails a green run over budget. Baseline median was
-  233s; after NOT-1085 the job is about 177s (32s before the Unit step
-  + 144s Unit + ~1s boot gate), so 189s is the 149s Unit budget plus
+  233s; after NOT-1085 the job was about 177s (32s before the Unit step
+  + 144s Unit + ~1s boot gate), so 189s was the 149s Unit budget plus
   that fixed (~35s) overhead, capped below the former 190s (NOT-1117
-  timing table below).
+  timing table below). Both limits were restored to a 20% margin over
+  the measured p90 on 2026-12-20 (next paragraph).
   There is no separate Type check
   step in CI: every workspace build already runs `tsc` over the same
   program (and fails on type errors), so a second typecheck pass was
   pure re-checking (~12s on CI; `npm run typecheck` remains the local
   entry point).
+  **2026-12-20 margin restoration (ledger
+  `2026-12-20-dealer-ci-budget-margin`).** The 149s/189s limits stopped
+  holding: PR [#337](https://github.com/not-so-fat/agent-dealer/pull/337)
+  (NOT-1336) failed green-but-over-budget twice (Unit 165s then 151s vs
+  149s; Verify 202s then 185s vs 189s; `fail=0` both attempts). The
+  sample below is the most recent 16 success/timing-failure CI runs
+  through 50714303831 (Unit = "Unit tests step duration", Verify = job
+  duration), pooled across main (7) and PR (9) events.
+  [50710423169](https://github.com/not-so-fat/agent-dealer/actions/runs/50710423169)
+  is excluded: it is an actual test failure with baseline work, not a
+  timing sample (a failed Unit may also omit the boot gate, so its
+  Verify duration is not comparable). Nearest-rank p90 is the 15th of
+  16 sorted values: **151s Unit / 186s Verify**, leaving −2s/+3s under
+  the old limits. New limits are the smallest integers at ≥20% over
+  p90: `ceil(1.20 × 151) = 182s` Unit and `ceil(1.20 × 186) = 224s`
+  Verify (+31s/+38s over p90). Both PR #337 attempts fit the new
+  limits (165s/202s and 151s/185s), as does every sample run (maxima
+  165s/202s). Verify-minus-Unit overhead across the 16 runs is
+  24–39s (median 30.5s, mean 31.2s): checkout/setup, `npm ci`, version
+  check and build before Unit, plus the `/health` boot gate after —
+  so the 224s − 182s = 42s gap covers the largest observed overhead.
+  Medians are 126s Unit / 156s Verify; typical runs still finish far
+  under the limits, and the limits bind only slow-runner tails.
+
+  | Run | Event | Unit | Verify |
+  | --- | --- | --- | --- |
+  | [50588305307](https://github.com/not-so-fat/agent-dealer/actions/runs/50588305307) | main | 127s | 158s |
+  | [50611436644](https://github.com/not-so-fat/agent-dealer/actions/runs/50611436644) | main | 147s | 186s |
+  | [50623518889](https://github.com/not-so-fat/agent-dealer/actions/runs/50623518889) | main | 91s | 118s |
+  | [50631760463](https://github.com/not-so-fat/agent-dealer/actions/runs/50631760463) | main | 110s | 134s |
+  | [50704249280](https://github.com/not-so-fat/agent-dealer/actions/runs/50704249280) | main | 144s | 180s |
+  | [50706005203](https://github.com/not-so-fat/agent-dealer/actions/runs/50706005203) | main | 113s | 140s |
+  | [50712243112](https://github.com/not-so-fat/agent-dealer/actions/runs/50712243112) | main | 90s | 118s |
+  | [50587313538](https://github.com/not-so-fat/agent-dealer/actions/runs/50587313538) | PR | 145s | 178s |
+  | [50611095533](https://github.com/not-so-fat/agent-dealer/actions/runs/50611095533) | PR | 115s | 143s |
+  | [50623197277](https://github.com/not-so-fat/agent-dealer/actions/runs/50623197277) | PR | 116s | 143s |
+  | [50631368138](https://github.com/not-so-fat/agent-dealer/actions/runs/50631368138) | PR | 143s | 176s |
+  | [50703950749](https://github.com/not-so-fat/agent-dealer/actions/runs/50703950749) | PR | 94s | 124s |
+  | [50705585077](https://github.com/not-so-fat/agent-dealer/actions/runs/50705585077) | PR | 147s | 183s |
+  | [50711597575](https://github.com/not-so-fat/agent-dealer/actions/runs/50711597575) | PR (#337) | 165s | 202s |
+  | [50711859720](https://github.com/not-so-fat/agent-dealer/actions/runs/50711859720) | PR | 125s | 154s |
+  | [50714303831](https://github.com/not-so-fat/agent-dealer/actions/runs/50714303831) | PR (#337) | 151s | 185s |
+
+  Performance work considered before raising the limits: file
+  concurrency already defaults to `os.availableParallelism()` (4 on
+  the CI runner) and the suite is CPU-bound (summed per-file wall ÷ 4
+  ≈ step wall), so more concurrency cannot help and less would slow
+  it; the native transform-types loader, build reuse
+  (`AGENT_DEALER_SKIP_*_BUILD`, no separate typecheck step) and the
+  NOT-1117 fixture sharing in the five heaviest files are already in,
+  with small CI savings (summed five files 163.5s → 154.2s on slow
+  runners) dwarfed by the 90s → 165s runner spread above. Running the
+  server and web suites concurrently was rejected: each runner
+  already expands to 4 files, so overlap would oversubscribe the
+  4 cores and contend on the port sentinels/scratch roots. No lower
+  limit is claimed without optimized measurements showing the same
+  20% margin, so the finite 182s/224s limits stand until a paired
+  before/after profile proves a saving.
 - A budget- or count-only failure of the Unit step does **not** run
   "Verify baseline failures" (that step re-runs failing tests against
   the merge-base, which is meaningless when every test passed).
@@ -182,10 +241,12 @@ SQLite migrate, git fixture repos). Rules, in order:
    summed server time reaches 509–521s against 325–378s on typical
    runners. On CI the fixture saving is small: the five files went
    from 88.6–89.6s summed to 85.7s on quiet runners, and from 163.5s
-   to 154.2s on slow ones. The variance between runners is far larger than that saving. The 149s/189s
-   budgets are the highest values the ticket allows (below
-   150s/190s), and they keep 5s/11s of headroom over the slowest runner observed.
-   140s/175s was tried first and failed on the 141s run.
+   to 154.2s on slow ones. The variance between runners is far larger than that saving. The budgets then
+   set (149s/189s, the highest values that ticket allowed, below
+   150s/190s) kept 5s/11s of headroom over the slowest runner observed
+   at the time; they were superseded by the 182s/224s limits in the
+   2026-12-20 margin restoration above. 140s/175s was tried first and
+   failed on the 141s run.
 
    Local full `npm run test:unit`, base `main` 35649db vs head (main
    merged in). Both were built first as in CI and ran back to back
