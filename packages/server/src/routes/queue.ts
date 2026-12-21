@@ -28,10 +28,11 @@ export async function registerQueueRoutes(app: FastifyInstance): Promise<void> {
   });
 
   /**
-   * NOT-215: operator-chosen active-issue limit (1–5, never above the effective
-   * worker/spawn ceiling). Persisted in the DB — survives page reload and server
-   * restart. Raising fills free slots on the next tick; lowering only pauses new
-   * admissions, never interrupts running work.
+   * NOT-215/NOT-1305: operator-chosen owner WIP bound (any positive integer;
+   * the former five-issue ceiling is gone). Persisted in the DB — survives
+   * page reload and server restart. Live Runner capacity clamps the effective
+   * limit in the status read model; raising fills free slots on the next
+   * tick, lowering only pauses new admissions, never interrupts running work.
    */
   app.put("/api/queue/settings", async (req, reply) => {
     const parsed = AdmissionSettingsInput.safeParse(req.body);

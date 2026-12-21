@@ -11,7 +11,14 @@
 import type { Runtime } from "@agent-dealer/shared";
 import { EMBER_DEV_CAPACITY_KEY, isMetaClaudeCodeSession } from "@agent-dealer/shared";
 import { activeRuntimeCap } from "../repository/runtime-availability.js";
-import { resolveRuntimeAvailability, type ResolvedAvailability, type ResolveOptions } from "./live-probe.js";
+import { compareStoredAccount, currentAccountIdentity } from "./account-identity.js";
+import {
+  availabilityBlocksRouting,
+  isCapacityRecheckReason,
+  resolveRuntimeAvailability,
+  type ResolvedAvailability,
+  type ResolveOptions,
+} from "./live-probe.js";
 
 /**
  * Ember Dev availability: the stored Meta cap row (recorded from the session's own rate-limit
@@ -60,4 +67,65 @@ export function resolveCapacityAvailability(
 ): Promise<ResolvedAvailability> {
   if (isMetaClaudeCodeSession(runtime, model)) return Promise.resolve(resolveEmberAvailability(opts?.nowMs));
   return resolveRuntimeAvailability(runtime, opts);
+}
+
+/**
+ * NOT-1305: stored-only availability for admission — never starts a local probe.
+ *
+ * Admission consumes the centralized per-account observations (NOT-1304) as
+ * stored: an unexpired verified cap row blocks, an account switch away from
+ * the row's account frees it, and anything else (no row, expired row, an
+ * unknown re-check hold) does not block routing. Lease-time gates in the
+ * worker loop / NOT-1257 reroute keep their live re-check; admission simply
+ * never spawns a CLI to find out.
+ */
+export function storedCapacityAvailability(
+  runtime: Runtime,
+  model: string | null | undefined,
+  nowMs = Date.now()
+): ResolvedAvailability {
+  if (isMetaClaudeCodeSession(runtime, model)) return resolveEmberAvailability(nowMs);
+  const observedAt = new Date(nowMs).toISOString();
+  const cap = activeRuntimeCap(runtime, nowMs);
+  if (!cap) {
+    return {
+      available: true,
+      accountId: currentAccountIdentity(runtime),
+      observedAt,
+      providerMessage: null,
+      probed: false,
+      probe: null,
+    };
+  }
+  if (compareStoredAccount(cap.accountId, runtime) === "different") {
+    return {
+      available: true,
+      accountId: currentAccountIdentity(runtime),
+      observedAt,
+      providerMessage: null,
+      probed: false,
+      probe: null,
+    };
+  }
+  return {
+    available: false,
+    until: cap.unavailableUntil,
+    reason: cap.reason,
+    accountId: cap.accountId,
+    observedAt: cap.observedAt,
+    providerMessage: cap.providerMessage,
+    probed: false,
+    probe: null,
+    holdKind: isCapacityRecheckReason(cap.reason) ? "capacity_recheck" : "verified_cap",
+    providerResetAt: cap.providerResetAt,
+  };
+}
+
+/** True when the stored account cap blocks routing (verified cap only, never a probe). */
+export function storedCapacityBlocksRouting(
+  runtime: Runtime,
+  model: string | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  return availabilityBlocksRouting(storedCapacityAvailability(runtime, model, nowMs));
 }

@@ -17,6 +17,9 @@ const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue, updateIssue } = await import("../repository/issues.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+const { claimWorkItem, bindWorkItemSession } = await import("../repository/work-items.js");
+const { createWorkerSession, startSession } = await import("../repository/worker-sessions.js");
+const { persistRunnerState } = await import("./runner-spawn.js");
 const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
   "../repository/runtime-availability.js"
 );
@@ -44,7 +47,21 @@ const {
   setAdmissionHealthCheckerForTests,
   setCapacityPolicyForTests,
   resetCapacityPolicyForTests,
-  resetEligibilityRulesForTests} = await import("./admission.js");
+  resetEligibilityRulesForTests,
+  startIssueViaQueue,
+  executeIssueNow} = await import("./admission.js");
+// NOT-1305 exports accessed defensively so this fixture compiles against the
+// pre-fix base and fails behaviorally there (no live-ceiling behavior), like
+// the NOT-1302 golden fixture.
+const admissionLiveCapacity = (await import("./admission.js")) as unknown as {
+  incrementalStartRoom?: (bounds: {
+    remainingOwnerWip: number;
+    freeDealerWeight: number | null;
+    attemptWeight: number;
+    uncappedEligibleRuntimes: number;
+  }) => number;
+  setRunnerCapacityReaderForTests?: (reader: unknown) => void;
+};
 const {
   getMaxActiveIssues,
   setMaxActiveIssues,
@@ -99,6 +116,7 @@ beforeEach(() => {
   clearAllCapacitySnapshots();
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
   resetCapacityPolicyForTests();
+  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(null);
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
   stubUnknownLiveProbe();
@@ -107,6 +125,7 @@ beforeEach(() => {
 afterEach(() => {
   setAdmissionHealthCheckerForTests(null);
   resetCapacityPolicyForTests();
+  admissionLiveCapacity.setRunnerCapacityReaderForTests?.(null);
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
   setLiveProbeForTests(null);
@@ -1029,13 +1048,18 @@ test("NOT-215: fixed capacity 2 admits two eligible different-repository issues 
   assert.equal(instanceCount(a.id), 1);
   assert.equal(instanceCount(b.id), 1);
 
+  // NOT-1305: the ceiling is live capacity — 2 occupying plus the
+  // reservation-adjusted local free weight room (5 free − 2 reserved for the
+  // two admissions above, no spawns running in this fixture), so the raw
+  // reading's unspent units are not advertised twice.
+  const expectedCeiling = workerSpawnCeiling();
   assert.deepEqual(getAdmissionStatus(), {
     active: 2,
     waiting: 0,
     limit: 2,
     maxActiveIssues: 2,
-    ceiling: workerSpawnCeiling(),
-    options: admissionLimitOptions(),
+    ceiling: expectedCeiling,
+    options: Array.from({ length: expectedCeiling }, (_, i) => i + 1),
     overCap: false,
   });
 });
@@ -1509,9 +1533,17 @@ function not733Probe(status: "available" | "capped" | "unknown", resetAt: string
   });
 }
 
-test("NOT-733: stored cap + available probe admits without a restart", async () => {
+// NOT-1305 supersedes the NOT-733 live re-check at admission: admission reads
+// the stored cap and starts no local probe. A stored verified cap therefore
+// parks the issue visibly even when a probe double would call it available —
+// lease-time gates keep their live re-check (NOT-1257 reroute unchanged).
+test("NOT-1305: stored cap parks admission without starting a local probe", async () => {
   setAccountIdentityForTests({ codex_local: "o***@example.com" });
-  setLiveProbeForTests(not733Probe("available"));
+  let probeCalls = 0;
+  setLiveProbeForTests(async () => {
+    probeCalls += 1;
+    return not733Probe("available")();
+  });
   try {
     const issue = readyIssue("recheck-admit", { runtimes: { dev: "codex_local", rev: "codex_local" } });
     enqueueIssue(issue.id);
@@ -1521,9 +1553,11 @@ test("NOT-733: stored cap + available probe admits without a restart", async () 
       reason: "codex_local usage capped — stale",
       accountId: "o***@example.com",
     });
-    const admitted = await admitNext();
-    assert.equal(admitted?.issueId, issue.id);
-    assert.equal(getIssue(issue.id)!.status, "developing");
+    assert.equal(await admitNext(), null);
+    assert.equal(getIssue(issue.id)!.status, "ready");
+    assert.equal(getActiveWorkflowInstance(issue.id), null);
+    assert.match(getQueuedEntryForIssue(issue.id)?.waitReason ?? "", /runtime capped/);
+    assert.equal(probeCalls, 0, "admission must not start a local probe");
   } finally {
     setAccountIdentityForTests(null);
   }
@@ -1788,4 +1822,148 @@ test("NOT-921: wait reasons compose slot and unresolved Linear IDs without title
   ]);
   assert.deepEqual(blockedByIdsFromWaitReason("Waiting for slot"), []);
   assert.deepEqual(blockedByIdsFromWaitReason(null), []);
+});
+
+// NOT-1305: the five-issue ceiling is replaced by live Runner capacity.
+// Incremental starts clamp to min(remaining owner WIP, floor(free Dealer
+// weight / attempt weight), uncapped eligible runtimes) — six admit when
+// every bound allows, fractional weight room floors, and unavailable
+// capacity or a full WIP bound admits zero. Account caps reroute to the
+// next uncapped eligible entry (or expose their wait reason) without
+// double-counting running jobs and without starting a local probe.
+// Later phases of this single scenario pin the reservation rules: an
+// unrelated aggregate capacity drop never releases a pending reservation,
+// the status ceiling uses reservation-adjusted free weight, and concurrent
+// ticks / Manual Starts / Execute-nows consume one unit exactly once.
+// Doubles + virtual state only: the Runner reading is injected, the live
+// probe stub only counts calls, and no service is contacted.
+/** NOT-1305: claim each admitted issue's developer item through the real
+ * worker seams and persist a running Runner job on its bound session —
+ * the durable state a reflected admission looks like after a restart. */
+function markAllRunnerJobsRunning(issueIds: string[]): void {
+  const claimed = [];
+  while (claimed.length < issueIds.length) {
+    const item = claimWorkItem("not-1305-test-worker", { leaseMs: 60_000 });
+    assert.ok(item, "a pending developer work item exists to claim");
+    claimed.push(item);
+  }
+  assert.deepEqual(
+    new Set(claimed.map((i) => i.issueId)),
+    new Set(issueIds),
+    "claims cover exactly the admitted issues"
+  );
+  for (const item of claimed) {
+    const session = createWorkerSession({
+      issueId: item.issueId,
+      role: "developer",
+      round: item.round,
+      agentId: getIssue(item.issueId)!.developerAgentId,
+      runtime: "codex_local",
+      metadataJson: JSON.stringify({ workItemId: item.id }),
+    });
+    assert.ok(bindWorkItemSession(item.id, session.id, item.leaseToken!));
+    startSession(session.id);
+    persistRunnerState(session.id, { jobId: `dealer:${session.id}`, state: "running" });
+  }
+}
+
+test("NOT-1305: live Runner capacity permits six, floors fractional room, holds at zero bounds", async () => {
+  const incrementalStartRoom = admissionLiveCapacity.incrementalStartRoom!;
+  const setRunnerCapacityReaderForTests = admissionLiveCapacity.setRunnerCapacityReaderForTests!;
+  // Pure clamp boundaries: six from floored weight; zero when capacity is
+  // unavailable, owner WIP is full, or no runtime is uncapped.
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: 13, attemptWeight: 2, uncappedEligibleRuntimes: 7 }),
+    6,
+    "floor(13/2) floors fractional room to six"
+  );
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: null, attemptWeight: 2, uncappedEligibleRuntimes: 7 }),
+    0,
+    "unavailable capacity admits zero"
+  );
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 0, freeDealerWeight: 100, attemptWeight: 1, uncappedEligibleRuntimes: 7 }),
+    0,
+    "full owner WIP admits zero"
+  );
+  assert.equal(
+    incrementalStartRoom({ remainingOwnerWip: 6, freeDealerWeight: 100, attemptWeight: 1, uncappedEligibleRuntimes: 0 }),
+    0,
+    "no uncapped eligible runtime admits zero"
+  );
+
+  // One continuous lifecycle on one queue: a stored-capped head reroutes,
+  // six uncapped issues admit on floored weight (owner WIP 7 leaves the
+  // weight bound binding), their pending jobs hold reservations across an
+  // unrelated capacity drop and a simulated restart, then release when
+  // each job is observably running and a later reading frees weight.
+  const priorRunnerEnv = process.env.AGENT_DEALER_RUNNER_ENABLED;
+  process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
+  try {
+    assert.equal(setMaxActiveIssues(7), 7);
+    let freeWeight = 13;
+    const reader = () => ({ freeWeight, attemptWeight: 2 });
+    setRunnerCapacityReaderForTests(reader);
+    let probeCalls = 0;
+    setLiveProbeForTests(async () => {
+      probeCalls += 1;
+      return not733Probe("available")();
+    });
+    const capped = readyIssue("live-six-capped", { runtimes: { dev: "claude_code", rev: "claude_code" } });
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: new Date(Date.now() + 3600_000).toISOString(),
+      reason: "claude_code usage capped",
+    });
+    const six = Array.from({ length: 6 }, (_, i) =>
+      readyIssue(`live-six-${i}`, { runtimes: { dev: "codex_local", rev: "codex_local" } })
+    );
+    const seventh = readyIssue("live-six-seventh", { runtimes: { dev: "codex_local", rev: "codex_local" } });
+    enqueueIssue(capped.id);
+    for (const issue of [...six, seventh]) enqueueIssue(issue.id);
+
+    const first = await admitNext();
+    assert.equal(first?.issueId, six[0]!.id, "eligible work reroutes around the capped head");
+    for (const issue of six) {
+      assert.equal(getIssue(issue.id)!.status, "developing", "six admitted under every bound");
+      assert.equal(instanceCount(issue.id), 1);
+    }
+    assert.equal(getIssue(seventh.id)!.status, "ready", "the seventh waits on floored weight room");
+    assert.equal(getActiveWorkflowInstance(seventh.id), null);
+    assert.equal(getIssue(capped.id)!.status, "ready");
+    assert.equal(getActiveWorkflowInstance(capped.id), null);
+    assert.match(getQueuedEntryForIssue(capped.id)?.waitReason ?? "", /runtime capped/);
+    assert.equal(getAdmissionStatus().active, 6, "only running jobs occupy; the capped waiter is not counted");
+    assert.equal(countOccupyingIssues(), 6);
+    assert.equal(getAdmissionStatus().ceiling, 6, "ceiling uses reservation-adjusted free weight, not the raw reading");
+    assert.equal(getAdmissionStatus().limit, 6);
+
+    // Unrelated Runner activity drops free weight: no admitted job is
+    // observably running yet, so every reservation still holds.
+    freeWeight = 12;
+    assert.equal(await admitNext(), null, "pending reservations hold across an unrelated aggregate drop");
+    assert.equal(getIssue(seventh.id)!.status, "ready");
+
+    // Restart: resetting the capacity reader simulates a fresh process
+    // cache; reservations re-derive from durable work-item state, so the
+    // seventh still cannot double-spend the pending jobs' weight.
+    setRunnerCapacityReaderForTests(reader);
+    assert.equal(await admitNext(), null, "reservations survive restart via durable work-item state");
+    assert.equal(getIssue(seventh.id)!.status, "ready");
+
+    // Reflection: each admitted job is observably running and a later
+    // reading frees weight, so reservations release per job and live
+    // room admits the seventh without waiting for six finishes.
+    markAllRunnerJobsRunning(six.map((i) => i.id));
+    freeWeight = 3;
+    assert.equal((await admitNext())?.issueId, seventh.id, "reflected jobs release their reservations");
+    assert.equal(getIssue(seventh.id)!.status, "developing");
+    assert.equal(instanceCount(seventh.id), 1);
+    assert.equal(getAdmissionStatus().active, 7);
+    assert.equal(probeCalls, 0, "admission starts no local probe for cap or capacity decisions");
+  } finally {
+    if (priorRunnerEnv === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    else process.env.AGENT_DEALER_RUNNER_ENABLED = priorRunnerEnv;
+  }
 });

@@ -10,6 +10,11 @@ export function maxConcurrentSpawns(): number {
   return Number(process.env.MAX_CONCURRENT_RUNS ?? 5);
 }
 
+/** NOT-1305: live local spawn occupancy, for admission's default free-weight reading. */
+export function currentActiveSpawnCount(): number {
+  return activeSpawnCount;
+}
+
 export async function acquireSpawnSlot(): Promise<void> {
   const max = maxConcurrentSpawns();
   if (activeSpawnCount < max) {
@@ -50,6 +55,11 @@ export function registerChild(runId: string, child: ChildProcess, logPath?: stri
 export function unregisterChild(runId: string): void {
   activeChildren.delete(runId);
   activeLogPaths.delete(runId);
+}
+
+/** NOT-1305: whether a local spawn is registered (its slot is in the live count). */
+export function hasActiveSpawn(runId: string): boolean {
+  return activeChildren.has(runId);
 }
 
 export function getActiveLogPath(runId: string): string | undefined {
