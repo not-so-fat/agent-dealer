@@ -838,6 +838,32 @@ test("NOT-1336 Deck job-grant adapter issues, validates and revokes by issued ID
   );
   await assert.rejects(() => revokeDeckJobGrant(GRANT_ID, { fetchFn: bareRevoke({ success: false, data: { id: GRANT_ID, revoked: true } }), ...AUTH }), /revoke/i);
 
+  // Trusted-local transport only: a non-loopback Deck endpoint must fail
+  // before any authenticated fetch, so the box admin secret is never sent
+  // off-box. The endpoint is registered test-owned so the test-isolation
+  // guard admits the resolver — the grant transport's own loopback check
+  // is what must refuse it (in production no test guard is active).
+  const { registerTestOwnedDeckUrl } = await import("../test-support/deck-isolation.js");
+  const REMOTE_DECK_URL = "https://deck.remote.example:9999";
+  registerTestOwnedDeckUrl(REMOTE_DECK_URL);
+  const callsBeforeRemote = calls.length;
+  const savedApiUrl = process.env.AGENT_DECK_API_URL;
+  process.env.AGENT_DECK_API_URL = REMOTE_DECK_URL;
+  try {
+    const assertLocalOnly = (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.match(msg, /local/i, "non-local endpoint rejection names the trusted-local requirement");
+      assert.equal(msg.includes(ADMIN_SECRET), false, "non-local rejection never echoes the admin secret");
+      return true;
+    };
+    await assert.rejects(() => issueDeckJobGrant(request, { fetchFn: okFetch, nowMs: NOW, ...AUTH }), assertLocalOnly, "issue to a non-local Deck endpoint fails closed");
+    await assert.rejects(() => revokeDeckJobGrant(GRANT_ID, { fetchFn: revokeFetch, ...AUTH }), assertLocalOnly, "revoke to a non-local Deck endpoint fails closed");
+  } finally {
+    if (savedApiUrl !== undefined) process.env.AGENT_DECK_API_URL = savedApiUrl;
+    else delete process.env.AGENT_DECK_API_URL;
+  }
+  assert.equal(calls.length, callsBeforeRemote, "non-local endpoint calls never reach the transport");
+
   // Denied calls fail closed and never surface either secret they were handed.
   const logged: string[] = [];
   const origError = console.error;

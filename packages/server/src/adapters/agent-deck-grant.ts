@@ -14,8 +14,13 @@
 // authenticate as the trusted dispatcher: the box admin secret rides as an
 // `Authorization: Bearer` header and the caller identifies itself with
 // `x-agent-deck-dispatcher-id`. (The `x-agent-deck-client: dealer` header is
-// not authentication and is never sent here.) The wire body is exactly Deck's
-// Runner-grant shape — `label`, `defaultDeck`, `runId`, `workspaceRoot`,
+// not authentication and is never sent here.) Because that secret is
+// box-wide authority, the transport is trusted-local only: the resolved
+// Deck endpoint must be loopback, checked before any authenticated request
+// is constructed or sent — a remote `AGENT_DECK_API_URL`/configured host
+// fails closed and the secret never leaves the box. The wire body is
+// exactly Deck's Runner-grant shape — `label`, `defaultDeck`, `runId`,
+// `workspaceRoot`,
 // `profile` (`readonly`|`edit`), `submitter` — with no `expiresAt`: Deck
 // fixes Runner expiry at five minutes. The validator reads Deck's persisted
 // `workspaceRoot`/`profile`/`defaultDeck` shape back.
@@ -287,13 +292,53 @@ function transportFetch(opts?: DeckJobGrantTransportOptions): DeckJobGrantFetch 
   return opts?.fetchFn ?? ((url, init) => fetchDeckAllowed(url, init));
 }
 
+/**
+ * Strict loopback test for URL hostnames. Unlike a prefix check, DNS names
+ * that merely start with `127.` (e.g. `127.0.0.1.evil.com`) are not local,
+ * and neither is the ambiguous `0.0.0.0`. URL parsing already normalizes
+ * numeric IPv4 forms and IPv4-mapped IPv6 (`::ffff:127.0.0.1` arrives as
+ * `::ffff:7f00:1`), so the mapped form is matched in its parsed shape.
+ */
+function isTrustedLocalDeckHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/\.$/, "").replace(/^\[(.*)\]$/, "$1");
+  if (h === "localhost" || h === "::1") return true;
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h)) return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return ipv4 !== null && ipv4[1] === "127" && ipv4.slice(2).every((octet) => Number(octet) <= 255);
+}
+
+/**
+ * Resolve the Deck API base URL for the authenticated grant transport and
+ * refuse anything but a trusted local (loopback, http/https) endpoint.
+ * Runs before dispatcher credentials are resolved or any authenticated
+ * request is constructed, so a remote `AGENT_DECK_API_URL` or configured
+ * host can never receive the box admin secret. (Under the test guard,
+ * `getAgentDeckApiUrl` additionally refuses undeclared endpoints; this
+ * check is the production control and applies even with an injected
+ * transport double.) The rejection names no URL and no secret.
+ */
+function resolveTrustedLocalDeckApiUrl(): string {
+  const base = getAgentDeckApiUrl();
+  let parsed: URL;
+  try {
+    parsed = new URL(base);
+  } catch {
+    throw grantError("deck_job_grant_denied", "Agent Deck job grant endpoint is not a trusted local Deck endpoint");
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !isTrustedLocalDeckHost(parsed.hostname)) {
+    throw grantError("deck_job_grant_denied", "Agent Deck job grant endpoint is not a trusted local Deck endpoint");
+  }
+  return base;
+}
+
 async function postGrant(
   pathSuffix: string,
   body: string | undefined,
   opts?: DeckJobGrantTransportOptions,
 ): Promise<unknown> {
+  const baseUrl = resolveTrustedLocalDeckApiUrl();
   const auth = resolveDispatcherAuth(opts);
-  const res = await transportFetch(opts)(`${getAgentDeckApiUrl()}${pathSuffix}`, {
+  const res = await transportFetch(opts)(`${baseUrl}${pathSuffix}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${auth.adminSecret}`,
