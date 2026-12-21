@@ -1539,7 +1539,14 @@ export async function runDeveloperEffect(
 
   // NOT-278: every runtime, Muse included, is fail-closed without a deck — nothing spawns.
   const isMuse = runtime === "muse_code";
-  let workerAuthority: { mcpConfigPath: string; mcpEnv?: Record<string, string> } | null = null;
+  let workerAuthority: {
+    mcpConfigPath: string;
+    mcpEnv?: Record<string, string>;
+    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  } | null = null;
+  // NOT-1300: Muse-branch grant (Runner-issued when supplied to the preflight);
+  // the materializing branch carries its grant on `workerAuthority` instead.
+  let museDeckGrant: import("../runners/scoped-grant.js").ScopedDeckGrant | undefined;
   // NOT-225: marks the setup/spawn boundary for the outer catch below. Only a throw
   // before the worker's process exists is a "could not start" — anything after a
   // successful spawn (push, PR verify, checks poll) keeps the pre-existing
@@ -1572,6 +1579,8 @@ export async function runDeveloperEffect(
       workerAuthority = {
         mcpConfigPath: prepared.mcpConfigPath,
         mcpEnv: prepared.mcpEnv,
+        // NOT-1300: scoped grant — headers carry it, spawn consumes it, release revokes it.
+        deckGrant: prepared.deckGrant,
       };
       milestone("deck.connected", `Developer · deck connected (round ${round})`, {
         deckId: snapshot.deckId,
@@ -1591,6 +1600,8 @@ export async function runDeveloperEffect(
           ? { kind: "deck_unavailable", reason: verified.reason }
           : { kind: "deck_failure", reason: verified.reason };
       }
+      // NOT-1300: carry a supplied (Runner-issued) grant into the Muse spawn.
+      museDeckGrant = verified.deckGrant;
       milestone("deck.connected", `Developer · deck connected (round ${round})`, {
         deckId: snapshot.deckId,
       });
@@ -1814,6 +1825,8 @@ export async function runDeveloperEffect(
         timeoutMs: developerEffectConfig.sessionTimeoutMs,
         mcpConfigPath: workerAuthority?.mcpConfigPath,
         mcpEnv: workerAuthority?.mcpEnv,
+        // NOT-1300: scoped grant — spawnCli validates + terminally consumes it.
+        deckGrant: workerAuthority?.deckGrant ?? museDeckGrant,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.

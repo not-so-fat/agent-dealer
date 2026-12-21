@@ -352,7 +352,11 @@ export async function runReviewerEffect(
   let result: ReviewerResult;
   let truncationFinalReviewReason: string | undefined;
   let truncationOmittedPaths: string[] | undefined;
-  let workerAuthority: { mcpConfigPath: string; mcpEnv?: Record<string, string> } | null = null;
+  let workerAuthority: {
+    mcpConfigPath: string;
+    mcpEnv?: Record<string, string>;
+    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  } | null = null;
   let repoPath: string;
   let baseBranch: string;
   // NOT-1087 operator round: this attempt's evidence resolution, lifted out
@@ -452,6 +456,8 @@ export async function runReviewerEffect(
       workerAuthority = {
         mcpConfigPath: prepared.mcpConfigPath,
         mcpEnv: prepared.mcpEnv,
+        // NOT-1300: scoped grant — headers carry it, spawn consumes it, release revokes it.
+        deckGrant: prepared.deckGrant,
       };
       milestone("deck.connected", `Reviewer · deck connected (round ${round})`, {
         deckId: snapshot.deckId,
@@ -635,6 +641,8 @@ export async function runReviewerEffect(
         timeoutMs: reviewerEffectConfig.sessionTimeoutMs,
         mcpConfigPath: workerAuthority?.mcpConfigPath,
         mcpEnv: workerAuthority?.mcpEnv,
+        // NOT-1300: scoped grant — spawnCli validates + terminally consumes it.
+        deckGrant: workerAuthority?.deckGrant,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.

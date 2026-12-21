@@ -308,7 +308,15 @@ export async function runMuseDeveloperSession(
     worktreePath: input.cwd,
     baseDir: getWorkerMcpConfigDir(),
     // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
-    agentDeck: { url: mcpUrl, deckId, workspace: input.cwd, correlationId: input.deckCorrelationId ?? null },
+    // NOT-1300: the attempt's scoped grant token rides the settings headers
+    // (approved worker binding; absent keeps legacy bare headers).
+    agentDeck: {
+      url: mcpUrl,
+      deckId,
+      workspace: input.cwd,
+      correlationId: input.deckCorrelationId ?? null,
+      grantToken: input.deckGrant?.token ?? null,
+    },
     credential: resolveMuseCredential(),
     sessionId: input.sessionId,
     prompt: input.prompt,
@@ -347,6 +355,8 @@ export async function runMuseDeveloperSession(
       timeoutMs: input.timeoutMs,
       env: { ...attempt.env },
       exactEnv: true,
+      // NOT-1300: consumed terminally by spawnCli before the child exists.
+      deckGrant: input.deckGrant,
       // NOT-728: the session scratch root as TMPDIR/TMP/TEMP on top of the approved
       // attempt.env (verify() above already pinned the approved env; the child gains
       // only these three vars, so no ambient credential can leak through them).
