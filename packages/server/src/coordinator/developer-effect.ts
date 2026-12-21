@@ -412,7 +412,7 @@ async function persistVerificationReceiptIfAny(opts: {
   const commands =
     verification?.commands ?? (minedCommands.length ? minedCommands : ["npm run typecheck", "npm test"]);
   const outcome = await runVerificationCommands({
-    client: verification?.client ?? getVerificationRunnerClient(),
+    client: verification?.client ?? getVerificationRunnerClient(opts.worktreePath),
     localBuild: verification?.localBuild ?? execLocalVerificationCommands,
     placement: "runner",
     issueId: opts.issueId,
