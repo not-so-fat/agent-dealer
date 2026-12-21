@@ -1552,6 +1552,27 @@ export async function importRunnerAttemptRef(opts: {
       );
     }
     if (tip.status === "absent") {
+      // NOT-1302 idempotent re-import: a crash after a durable import +
+      // temp-ref cleanup but before attempt completion leaves the real
+      // branch exactly at the verified head with the temp ref gone. A
+      // successor adopting the succeeded job re-imports; recognize that
+      // durable advance (fence already validated above; base-ancestry
+      // re-verified against the local objects the branch points at) and
+      // succeed as a no-op instead of rejecting the absent ref forever.
+      const currentRealSha = await revParseRef(opts.repo, `refs/heads/${opts.realBranch}`).catch(() => null);
+      if (
+        currentRealSha !== null &&
+        currentRealSha.toLowerCase() === expectedHeadSha &&
+        (await isAncestor(opts.repo, opts.expectedBaseSha.toLowerCase(), expectedHeadSha))
+      ) {
+        return {
+          ok: true,
+          sha: expectedHeadSha,
+          ref: opts.ref,
+          realBranch: opts.realBranch,
+          previousRealBranchSha: currentRealSha.toLowerCase(),
+        };
+      }
       return reject(
         "fetch_failed",
         `temporary ref ${opts.ref} does not resolve on remote ${remote} — the worker export never landed or was already cleaned up`,

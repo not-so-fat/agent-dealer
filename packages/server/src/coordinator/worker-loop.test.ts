@@ -4,6 +4,47 @@
 // scenarios: crash before effect, crash after effect / duplicate completion, lease expiry,
 // restart recovery, and duplicate dispatch.
 import { test, before, beforeEach, afterEach } from "node:test";
+// NOT-1302 repair: the Runner job shapes are declared locally (not imported
+// from ./runner-spawn.js) so this fixture still compiles against the
+// pre-feature base — there it fails on the behavioral assertions below
+// (queued lease held, durable cursor carried, queuedAtRunner exposed),
+// not on a missing-module import error.
+type RunnerJobStatus = "queued" | "running" | "succeeded" | "failed" | "timed_out" | "lost" | "cancelled";
+interface RunnerJobV1 {
+  version: 1;
+  jobId: string;
+  issueId: string;
+  attemptId: string;
+  role: string;
+  repo: string;
+  baseSha: string | null;
+  ref: string;
+  realBranch: string | null;
+  runtime: string;
+  model: string | null;
+  effort: unknown;
+  permissionPolicy: unknown;
+  deckId: string | null;
+  deckCorrelationId: string | null;
+  deckGrantProfile: string;
+  prompt: string;
+  timeoutMs: number;
+}
+interface RunnerJobView {
+  jobId: string;
+  status: RunnerJobStatus;
+  cursor: number;
+  events: { seq: number; chunk: string }[];
+  queuedAtRunner: string | null;
+  result: { ref: string; headSha: string; baseSha: string | null; exitCode: number } | null;
+  error: string | null;
+}
+interface RunnerJobClient {
+  submit(job: RunnerJobV1): Promise<RunnerJobView>;
+  get(jobId: string, cursor: number): Promise<RunnerJobView>;
+  cancel(jobId: string): Promise<void>;
+}
+import type { DeveloperSpawn, DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
@@ -1606,4 +1647,843 @@ test("Linear follow-up retries title assignment before storing the Dealer draft"
   assert.equal(getIssue(child.id)!.title, expected);
   assert.equal(creates, 1);
   assert.equal(updates, 2);
+});
+
+// NOT-1302 golden: a leased Runner job behind the flag. Queued at the Runner the
+// attempt waits without a timeout even though its local pid evidence is dead;
+// a restart resumes the stream from the persisted cursor (no resubmit, no
+// replay) and resolves once after the coordinator imports the verified fenced
+// ref. The cross-session path is exercised for real: recoverCoordinator carries
+// job id + durable cursor + prior transcript into the requeue payload, a
+// successor session adopts the job from that cursor (never seq 0) with its
+// base at the reused branch tip, and imports under the job's fence. A lost
+// Runner lease recovers exactly once through Dealer policy, and cancellation
+// reaches the Runner. The coordinator keeps branch/PR authority: the worker
+// pushes only the temporary ref, the import advances the real branch.
+test("NOT-1302: remote Runner job queues without timeout as dead pid, restart resumes from cursor, imports verified ref once; lost recovers once; cancel reaches Runner", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  const git = async (cwd: string, args: string[]) =>
+    (await run("git", args, { cwd, encoding: "utf8" })).stdout.trim();
+  // Non-literal specifier + catch: against the pre-feature base the
+  // runner-spawn module does not exist, and this fixture must fail on the
+  // behavioral probe below — never on an import/module-resolution error.
+  const runnerSpawnSpecifier = "./runner-spawn.js";
+  const runnerSpawnModule = (await import(runnerSpawnSpecifier).catch(() => null)) as unknown as {
+    createRemoteSpawn?: (client: RunnerJobClient, opts?: { pollIntervalMs?: number }) => DeveloperSpawn;
+    developerSpawnDispatcher?: DeveloperSpawn;
+    importSpawnedRunnerRef?: (...args: never[]) => Promise<never>;
+    isRemoteRunnerEnabled?: (env?: NodeJS.ProcessEnv) => boolean;
+    persistRunnerState?: (sessionId: string, patch: { jobId?: string; cursor?: number; state?: RunnerJobStatus }) => void;
+    setRunnerJobClientForTests?: (client: RunnerJobClient | null) => void;
+    resolveRunnerBaseSha?: (tipSha: string | null, fallbackSha: string | null) => string | null;
+    RunnerTransientError?: new (message: string) => Error;
+  } | null;
+  if (!runnerSpawnModule?.createRemoteSpawn) {
+    // Pre-feature behavior probe (base APIs only): a leased attempt whose
+    // Runner job is queued, with dead local pid evidence, must be held —
+    // not reclaimed as a dead pid — and its durable cursor must ride the
+    // recovery requeue so a restart resumes instead of refetching.
+    const probeProblems: string[] = [];
+    const { mergeSessionMetadata, recordSessionProcess } = await import("../repository/worker-sessions.js");
+    const probeIssueId = newIssue();
+    startWorkflow(probeIssueId);
+    const probeItem = listWorkItemsForIssue(probeIssueId)[0]!;
+    const probeClaim = claimWorkItem("not1302-probe", { leaseMs: 60_000 })!;
+    const probeSession = createWorkerSession({
+      issueId: probeIssueId,
+      role: "developer",
+      round: 1,
+      agentId: BUILTIN_AGENT_CLAUDE_ID,
+      runtime: null,
+    });
+    startSession(probeSession.id);
+    if (!bindWorkItemSession(probeItem.id, probeSession.id, probeClaim.leaseToken!)) {
+      probeProblems.push("probe setup: could not bind the leased probe session");
+    }
+    recordSessionProcess(probeSession.id, 999999, "deadhost:999999:deadbeef", "some start");
+    mergeSessionMetadata(probeSession.id, { runnerJobId: "dealer:probe", runnerCursor: 2, runnerState: "queued" });
+    if ((getWorkerSession(probeSession.id) as unknown as { queuedAtRunner?: string | null }).queuedAtRunner === undefined) {
+      probeProblems.push("worker session state exposes no queuedAtRunner, so queued-at-runner capacity waits are invisible");
+    }
+    getDb()
+      .prepare("UPDATE work_items SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1000).toISOString(), probeItem.id);
+    const probeRecovery = await recoverCoordinator({ now: Date.now() + 120_000 });
+    if (!probeRecovery.heldAlive.includes(probeItem.id)) {
+      probeProblems.push("queued remote lease with dead local pid was reclaimed instead of held — a capacity wait times out as a dead pid");
+    }
+    const probePayload = JSON.parse(getWorkItem(probeItem.id)?.payloadJson ?? "{}") as {
+      runnerResume?: { jobId?: string; cursor?: number } | null;
+    };
+    if (probePayload.runnerResume?.jobId !== "dealer:probe" || probePayload.runnerResume?.cursor !== 2) {
+      probeProblems.push(
+        `recovery requeue carries no durable runner cursor (runnerResume=${JSON.stringify(probePayload.runnerResume ?? null)}), so a restart cannot resume the stream`
+      );
+    }
+    probeProblems.push("cancellation cannot reach a Runner job: no flag-gated dispatch forwards the abort signal to a Runner cancel");
+    assert.deepEqual(probeProblems, [], `NOT-1302 pre-fix behavior: ${probeProblems.join("; ")}`);
+  }
+  const createRemoteSpawn = runnerSpawnModule!.createRemoteSpawn!;
+  const developerSpawnDispatcher: DeveloperSpawn = runnerSpawnModule!.developerSpawnDispatcher!;
+  const importSpawnedRunnerRef = runnerSpawnModule!.importSpawnedRunnerRef! as unknown as (opts: {
+    checkout: unknown;
+    spawned: DeveloperSpawnResult;
+    issueId: string;
+    sessionId: string;
+    realBranch: string;
+    worktreePath?: string;
+    remote?: string;
+  }) => Promise<{ ok: true; sha: string; ref: string; cleanupError: string | null } | { ok: false; reason: string }>;
+  const isRemoteRunnerEnabled = runnerSpawnModule!.isRemoteRunnerEnabled!;
+  const persistRunnerState = runnerSpawnModule!.persistRunnerState!;
+  const setRunnerJobClientForTests = runnerSpawnModule!.setRunnerJobClientForTests!;
+  const resolveRunnerBaseSha = runnerSpawnModule!.resolveRunnerBaseSha;
+  const RunnerTransientErrorCtor = runnerSpawnModule!.RunnerTransientError;
+  // The `runner` outcome rides on the spawn result only for remote jobs;
+  // read it through a cast so this fixture compiles against a spawn result
+  // without the field (pre-feature base) and fails behaviorally instead.
+  const runnerOf = (spawned: DeveloperSpawnResult) =>
+    (spawned as DeveloperSpawnResult & {
+      runner?: { jobId: string; ref: string | null; headSha: string | null; baseSha: string | null; lost?: boolean; cancelled?: boolean };
+    }).runner;
+  const { recordSessionProcess } = await import("../repository/worker-sessions.js");
+  const { inspectWorkerProcess } = await import("./process-liveness.js");
+  const { roleCeiling } = await import("@agent-dealer/shared");
+
+  interface FakeJob {
+    job: RunnerJobV1;
+    status: RunnerJobStatus;
+    events: { seq: number; chunk: string }[];
+    result: RunnerJobView["result"];
+  }
+  class FakeRunner implements RunnerJobClient {
+    jobs = new Map<string, FakeJob>();
+    submits: RunnerJobV1[] = [];
+    cancels: string[] = [];
+    gets: { jobId: string; cursor: number }[] = [];
+    failNextGet = false;
+    /** Job ids whose first submit response is "lost" after acceptance. */
+    dropSubmitResponseFor = new Set<string>();
+    /** Whether the session row already carried the job id at dispatch time. */
+    jobIdPersistedAtSubmit = new Map<string, boolean>();
+    async submit(job: RunnerJobV1): Promise<RunnerJobView> {
+      this.submits.push(job);
+      try {
+        const meta = JSON.parse(getWorkerSession(job.attemptId)?.metadataJson ?? "{}") as { runnerJobId?: string };
+        this.jobIdPersistedAtSubmit.set(job.jobId, meta.runnerJobId === job.jobId);
+      } catch {
+        this.jobIdPersistedAtSubmit.set(job.jobId, false);
+      }
+      const existing = this.jobs.get(job.jobId);
+      if (existing) return this.view(existing, 0);
+      const created: FakeJob = { job, status: "queued", events: [], result: null };
+      this.jobs.set(job.jobId, created);
+      if (this.dropSubmitResponseFor.has(job.jobId)) {
+        this.dropSubmitResponseFor.delete(job.jobId);
+        throw new (RunnerTransientErrorCtor ?? Error)(
+          "runner accepted the job but the submit response was lost (simulated crash)"
+        );
+      }
+      return this.view(created, 0);
+    }
+    async get(jobId: string, cursor: number): Promise<RunnerJobView> {
+      this.gets.push({ jobId, cursor });
+      if (this.failNextGet) {
+        this.failNextGet = false;
+        throw new Error("runner connection reset (simulated restart)");
+      }
+      const job = this.jobs.get(jobId);
+      if (!job) throw new Error(`unknown runner job ${jobId}`);
+      return this.view(job, cursor);
+    }
+    async cancel(jobId: string): Promise<void> {
+      this.cancels.push(jobId);
+      const job = this.jobs.get(jobId);
+      if (job && job.status === "queued") job.status = "cancelled";
+    }
+    view(job: FakeJob, cursor: number): RunnerJobView {
+      const events = job.events.filter((e) => e.seq > cursor);
+      return {
+        jobId: job.job.jobId,
+        status: job.status,
+        cursor: events.length ? events[events.length - 1]!.seq : cursor,
+        events,
+        queuedAtRunner: job.status === "queued" ? new Date().toISOString() : null,
+        result: job.result,
+        error: null,
+      };
+    }
+    emit(jobId: string, chunk: string): void {
+      const job = this.jobs.get(jobId)!;
+      job.events.push({ seq: job.events.length + 1, chunk });
+    }
+  }
+
+  // Disposable worker + coordinator checkout over one local bare remote.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1302-"));
+  const bare = path.join(root, "remote.git");
+  await git(root, ["init", "--bare", "-b", "main", bare]);
+  const seed = path.join(root, "seed");
+  await git(root, ["clone", bare, seed]);
+  await git(seed, ["config", "user.email", "t@example.com"]);
+  await git(seed, ["config", "user.name", "T"]);
+  fs.writeFileSync(path.join(seed, "a.txt"), "base\n");
+  await git(seed, ["add", "."]);
+  await git(seed, ["commit", "-m", "base"]);
+  await git(seed, ["push", "origin", "HEAD:main"]);
+  const baseSha = await git(seed, ["rev-parse", "HEAD"]);
+  const managed = path.join(root, "managed");
+  await git(root, ["clone", bare, managed]);
+  await git(managed, ["config", "user.email", "t@example.com"]);
+  await git(managed, ["config", "user.name", "T"]);
+  const worker = path.join(root, "worker");
+  await git(root, ["clone", bare, worker]);
+  await git(worker, ["config", "user.email", "t@example.com"]);
+  await git(worker, ["config", "user.name", "T"]);
+  fs.writeFileSync(path.join(worker, "a.txt"), "work\n");
+  await git(worker, ["add", "."]);
+  await git(worker, ["commit", "-m", "worker work"]);
+  const headSha = await git(worker, ["rev-parse", "HEAD"]);
+  const checkout = { kind: "legacy_local" as const, repoPath: managed, identity: null };
+  const realBranch = "issue-1302";
+
+  const fake = new FakeRunner();
+  setRunnerJobClientForTests(fake);
+  const remoteSpawn = createRemoteSpawn(fake, { pollIntervalMs: 2 });
+  const waitFor = async (cond: () => boolean, label: string, timeoutMs = 1500): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  const prevFlag = process.env.AGENT_DEALER_RUNNER_ENABLED;
+  process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
+  try {
+    assert.equal(isRemoteRunnerEnabled({}), false, "remote access stays off by default");
+    assert.equal(isRemoteRunnerEnabled({ AGENT_DEALER_RUNNER_ENABLED: "1" }), true);
+
+    const issueId = newIssue();
+    let firstSpawnError: unknown = null;
+    let importedSha = headSha;
+    let devInvocations = 0;
+    registerEffectHandler("developer", async (ctx) => {
+      // Fail fast instead of hanging the suite on an unexpected retry: a
+      // second invocation would submit a fresh job nobody drives to terminal.
+      if (++devInvocations > 1) return { kind: "session_failed" as const, reason: "unexpected retry in NOT-1302 golden" };
+      const sessionId = ctx.workItem.workerSessionId!;
+      const input = {
+        sessionId,
+        runtime: "claude_code" as const,
+        policy: roleCeiling("developer"),
+        model: "m-test",
+        role: "developer" as const,
+        issueId,
+        repo: "acme/app",
+        baseSha,
+        realBranch,
+        prompt: "do the work",
+        cwd: worker,
+        timeoutMs: 60_000,
+        logPath: path.join(root, `${sessionId}.ndjson`),
+        signal: ctx.signal,
+        deckGrantProfile: "edit" as const,
+      };
+      let spawned;
+      try {
+        spawned = await remoteSpawn(input);
+      } catch (err) {
+        // Simulated coordinator restart: re-enter the spawn for the same session;
+        // the persisted job id + cursor must resume, never resubmit or replay.
+        firstSpawnError = err;
+        spawned = await remoteSpawn(input);
+      }
+      if (runnerOf(spawned)?.lost) return { kind: "session_failed" as const, reason: "runner job lost" };
+      if (spawned.exitCode !== 0) return { kind: "session_failed" as const, reason: "runner job failed" };
+      const imported = await importSpawnedRunnerRef({ checkout, spawned, issueId, sessionId, realBranch });
+      assert.equal(imported.ok, true, imported.ok ? "" : imported.reason);
+      importedSha = imported.ok ? imported.sha : headSha;
+      // Crash-after-cleanup restart: the temp ref is already deleted and the
+      // real branch already sits at the verified head — a successor's
+      // re-import must recognize the durable advance and succeed
+      // idempotently, never reject the now-absent ref.
+      const reimported = await importSpawnedRunnerRef({ checkout, spawned, issueId, sessionId, realBranch });
+      assert.equal(
+        reimported.ok,
+        true,
+        reimported.ok ? "" : `re-import after cleanup rejected: ${reimported.reason}`
+      );
+      return cleanHandoff(importedSha);
+    });
+    registerEffectHandler("reviewer", async () => ({
+      kind: "verdict" as const,
+      result: ReviewerResult.parse({
+        verdict: "approved",
+        baseSha: "base1",
+        headSha: importedSha,
+        acceptanceCriteriaAssessment: "ok",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+      }),
+    }));
+    startWorkflow(issueId);
+    await runCoordinatorTick({ leaseOwner: "not1302" });
+
+    await waitFor(() => fake.submits.length === 1, "runner submit", 5000);
+    const job = fake.submits[0]!;
+    assert.equal(job.version, 1);
+    assert.equal(job.repo, "acme/app", "credentials are restricted to the attempt repo");
+    assert.equal(job.runtime, "claude_code");
+    assert.equal(job.deckGrantProfile, "edit");
+    assert.match(job.ref, /^refs\/heads\/runner\//);
+    assert.equal((job as unknown as Record<string, unknown>).deckGrant, undefined, "no local bearer is sent to the Runner");
+    const devItem = listWorkItemsForIssue(issueId).find((w) => w.kind === "developer")!;
+    const sessionId = devItem.workerSessionId!;
+    const queuedSession = getWorkerSession(sessionId)!;
+    assert.ok(
+      (queuedSession as unknown as { queuedAtRunner?: string | null }).queuedAtRunner,
+      "queued_at_runner is exposed on session state"
+    );
+    await waitFor(() => {
+      const s = getWorkerSession(sessionId)!;
+      return (s as unknown as { queuedAtRunner?: string | null }).queuedAtRunner != null;
+    }, "queued_at_runner persisted");
+
+    // Dead local pid evidence (another host, no corroboration) must not time the
+    // attempt out while the Runner still holds it queued.
+    const deadOwner = "deadhost:999999:deadbeef";
+    assert.equal(inspectWorkerProcess(999999, deadOwner, "some start").verdict, "unknown");
+    recordSessionProcess(sessionId, 999999, deadOwner, "some start");
+    getDb()
+      .prepare("UPDATE work_items SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1000).toISOString(), devItem.id);
+    const held = await recoverCoordinator({ now: Date.now() + 120_000 });
+    assert.ok(held.heldAlive.includes(devItem.id), "queued remote lease is held, not reclaimed as a dead pid");
+    assert.equal(getWorkItem(devItem.id)!.status, "leased");
+    assert.equal(getWorkerSession(sessionId)!.status, "running");
+
+    const fakeJob = fake.jobs.get(job.jobId)!;
+    fakeJob.status = "running";
+    fake.emit(job.jobId, "chunk-1\n");
+    fake.emit(job.jobId, "chunk-2\n");
+    await waitFor(() => {
+      const meta = JSON.parse(getWorkerSession(sessionId)!.metadataJson ?? "{}") as { runnerCursor?: number };
+      return meta.runnerCursor === 2;
+    }, "stream cursor persisted at 2");
+    fake.failNextGet = true;
+    fake.emit(job.jobId, "chunk-3\n");
+    // Push BEFORE flipping to succeeded: the resumed spawn may poll ahead of
+    // this await, and the import must only ever observe a landed ref.
+    await git(worker, ["push", "origin", `HEAD:${job.ref}`]);
+    fakeJob.status = "succeeded";
+    fakeJob.result = { ref: job.ref, headSha, baseSha, exitCode: 0 };
+    await drainCoordinator();
+    await pump();
+
+    assert.ok(firstSpawnError instanceof Error, "first spawn was interrupted by the simulated restart");
+    assert.equal(fake.submits.length, 1, "restart resumes the same job instead of resubmitting");
+    assert.ok(fake.gets.some((g) => g.cursor === 2), "resume polls from the persisted cursor");
+    const logText = fs.readFileSync(path.join(root, `${sessionId}.ndjson`), "utf8");
+    assert.equal((logText.match(/chunk-1/g) ?? []).length, 1, "streamed chunks are never replayed after resume");
+    assert.match(logText, /chunk-3/);
+    assert.equal(getIssue(issueId)!.status, "final_review");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((w) => w.kind === "reviewer").length,
+      1,
+      "the imported ref resolves the attempt exactly once"
+    );
+    assert.equal(await git(managed, ["rev-parse", `refs/heads/${realBranch}`]), headSha);
+    assert.equal(await git(managed, ["ls-remote", "origin", job.ref]).catch(() => ""), "", "temporary ref is cleaned after durable import");
+
+    // Cross-session recovery (the real restart path): a predecessor session's
+    // succeeded job is carried by recoverCoordinator into the requeue payload;
+    // a SUCCESSOR session adopts it from the durable cursor — no refetch from
+    // seq 0, transcript seeded from the predecessor log, import resolves once
+    // under the job's fence. The job base is the reused branch tip A2 (above
+    // base B), never the merge base, so the import fast-forwards A2 -> C2.
+    {
+      const problems: string[] = [];
+      const { patchRunningSession } = await import("../repository/worker-sessions.js");
+      const retryBranch = "issue-1302-retry";
+      await git(managed, ["checkout", "-q", "-b", retryBranch, headSha]);
+      fs.writeFileSync(path.join(managed, "a2.txt"), "a2\n");
+      await git(managed, ["add", "."]);
+      await git(managed, ["commit", "-q", "-m", "attempt A2"]);
+      const a2Sha = await git(managed, ["rev-parse", "HEAD"]);
+      await git(managed, ["push", "-q", "origin", retryBranch]);
+      await git(managed, ["checkout", "-q", "main"]);
+      const worker2 = path.join(root, "worker2");
+      await git(root, ["clone", "-q", bare, worker2]);
+      await git(worker2, ["config", "user.email", "t@example.com"]);
+      await git(worker2, ["config", "user.name", "T"]);
+      await git(worker2, ["checkout", "-q", retryBranch]);
+      fs.writeFileSync(path.join(worker2, "c2.txt"), "c2\n");
+      await git(worker2, ["add", "."]);
+      await git(worker2, ["commit", "-q", "-m", "attempt C2"]);
+      const c2Sha = await git(worker2, ["rev-parse", "HEAD"]);
+      const mergeBaseSha = await git(worker2, ["merge-base", "origin/main", "HEAD"]);
+
+      const issue2 = newIssue();
+      startWorkflow(issue2);
+      const item2 = listWorkItemsForIssue(issue2)[0]!;
+      const claim2 = claimWorkItem("not1302-retry", { leaseMs: 60_000 })!;
+      const predSession = createWorkerSession({
+        issueId: issue2,
+        role: "developer",
+        round: 1,
+        agentId: BUILTIN_AGENT_CLAUDE_ID,
+        runtime: null,
+      });
+      startSession(predSession.id);
+      assert.equal(bindWorkItemSession(item2.id, predSession.id, claim2.leaseToken!), true);
+      const predLog = path.join(root, `${predSession.id}.ndjson`);
+      patchRunningSession(predSession.id, { logPath: predLog });
+      const resolvedBase =
+        typeof resolveRunnerBaseSha === "function" ? resolveRunnerBaseSha(a2Sha, mergeBaseSha) : null;
+      if (resolvedBase !== a2Sha) {
+        problems.push(
+          `runner base must be current branch tip ${a2Sha}, got ${resolvedBase} (merge base ${mergeBaseSha})`
+        );
+      }
+      const predInput = {
+        sessionId: predSession.id,
+        runtime: "claude_code" as const,
+        policy: roleCeiling("developer"),
+        model: "m-test",
+        role: "developer" as const,
+        issueId: issue2,
+        repo: "acme/app",
+        baseSha: resolvedBase ?? a2Sha,
+        realBranch: retryBranch,
+        prompt: "retry work",
+        cwd: worker2,
+        timeoutMs: 60_000,
+        logPath: predLog,
+        deckGrantProfile: "edit" as const,
+      };
+      const predSpawn = remoteSpawn(predInput);
+      await waitFor(() => fake.submits.some((j) => j.jobId === `dealer:${predSession.id}`), "predecessor submit", 5000);
+      const predJobId = `dealer:${predSession.id}`;
+      const predFake = fake.jobs.get(predJobId)!;
+      predFake.status = "running";
+      fake.emit(predJobId, "chunk-1\n");
+      fake.emit(predJobId, "chunk-2\n");
+      await waitFor(() => {
+        const meta = JSON.parse(getWorkerSession(predSession.id)!.metadataJson ?? "{}") as { runnerCursor?: number };
+        return meta.runnerCursor === 2;
+      }, "predecessor cursor persisted at 2");
+      await git(worker2, ["push", "-q", "origin", `HEAD:${predFake.job.ref}`]);
+      predFake.status = "succeeded";
+      predFake.result = { ref: predFake.job.ref, headSha: c2Sha, baseSha: a2Sha, exitCode: 0 };
+      const predDone = await predSpawn;
+      if (predDone.exitCode !== 0) problems.push(`predecessor spawn exit ${predDone.exitCode}`);
+
+      getDb()
+        .prepare("UPDATE work_items SET lease_expires_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - 1000).toISOString(), item2.id);
+      const rec = await recoverCoordinator({ now: Date.now() + 120_000 });
+      if (!(rec.reclaimed.includes(item2.id) || rec.deadLettered.includes(item2.id))) {
+        problems.push("recovery did not reclaim the crashed predecessor item");
+      }
+      const payload2 = JSON.parse(getWorkItem(item2.id)?.payloadJson ?? "{}") as {
+        runnerResume?: { jobId?: string; cursor?: number; priorLogPath?: string | null };
+      };
+      if (payload2.runnerResume?.jobId !== predJobId) {
+        problems.push(`recovery payload runnerResume.jobId=${payload2.runnerResume?.jobId}, want ${predJobId}`);
+      }
+      if (payload2.runnerResume?.cursor !== 2) {
+        problems.push(`recovery payload runnerResume.cursor=${payload2.runnerResume?.cursor}, want durable cursor 2`);
+      }
+      if (payload2.runnerResume?.priorLogPath !== predLog) {
+        problems.push(`recovery payload runnerResume.priorLogPath=${payload2.runnerResume?.priorLogPath}, want ${predLog}`);
+      }
+
+      const succSession = createWorkerSession({
+        issueId: issue2,
+        role: "developer",
+        round: 1,
+        agentId: BUILTIN_AGENT_CLAUDE_ID,
+        runtime: null,
+      });
+      startSession(succSession.id);
+      const succLog = path.join(root, `${succSession.id}.ndjson`);
+      fake.emit(predJobId, "chunk-3\n");
+      const getsBefore = fake.gets.length;
+      // Left unannotated (inferred) so the fixture still compiles against a
+      // spawn input without the runner resume fields (pre-fix they are
+      // simply ignored and the cursor assertions below fail behaviorally).
+      const succInput = {
+        sessionId: succSession.id,
+        runtime: "claude_code" as const,
+        policy: roleCeiling("developer"),
+        model: "m-test",
+        role: "developer" as const,
+        issueId: issue2,
+        repo: "acme/app",
+        baseSha: a2Sha,
+        realBranch: retryBranch,
+        prompt: "retry work",
+        cwd: worker2,
+        timeoutMs: 60_000,
+        logPath: succLog,
+        deckGrantProfile: "edit" as const,
+        runnerJobId: payload2.runnerResume?.jobId ?? predJobId,
+        runnerCursor: payload2.runnerResume?.cursor ?? 2,
+        runnerPriorLogPath: payload2.runnerResume?.priorLogPath ?? predLog,
+      };
+      const succSpawned = await remoteSpawn(succInput);
+      const succGets = fake.gets.slice(getsBefore);
+      if (succGets.length === 0 || succGets.some((g) => g.cursor < 2)) {
+        problems.push(
+          `successor refetched stream from cursor ${succGets.length ? Math.min(...succGets.map((g) => g.cursor)) : "none"} instead of resuming at durable cursor 2`
+        );
+      }
+      if (succSpawned.exitCode !== 0) problems.push(`successor spawn exit ${succSpawned.exitCode}`);
+      if (runnerOf(succSpawned)?.headSha !== c2Sha) {
+        problems.push(`successor head ${runnerOf(succSpawned)?.headSha}, want ${c2Sha}`);
+      }
+      const succLogText = fs.existsSync(succLog) ? fs.readFileSync(succLog, "utf8") : "";
+      for (const chunk of ["chunk-1", "chunk-2", "chunk-3"]) {
+        if ((succLogText.match(new RegExp(chunk, "g")) ?? []).length !== 1) {
+          problems.push(`successor transcript must contain ${chunk} exactly once, got ${JSON.stringify(succLogText)}`);
+        }
+      }
+      const imported2 = await importSpawnedRunnerRef({
+        checkout,
+        spawned: succSpawned,
+        issueId: issue2,
+        sessionId: succSession.id,
+        realBranch: retryBranch,
+      });
+      if (!imported2.ok) {
+        problems.push(`successor import rejected: ${imported2.reason}`);
+      } else {
+        const localTip = await git(managed, ["rev-parse", `refs/heads/${retryBranch}`]);
+        if (localTip !== c2Sha) problems.push(`retry branch did not fast-forward A2 -> C2 on successor import (tip ${localTip})`);
+      }
+      // Second crash of the successor: recovery keeps re-carrying the
+      // predecessor cursor (2) in the payload, but the successor already
+      // persisted a newer durable cursor (3, after chunk-3). Re-entry with
+      // that stale carried cursor must resume at the persisted 3 — never
+      // regress to 2 and replay chunk-3.
+      fake.emit(predJobId, "chunk-4\n");
+      const getsBeforeSecond = fake.gets.length;
+      const secondInput = {
+        ...succInput,
+        runnerCursor: payload2.runnerResume?.cursor ?? 2,
+      };
+      const secondSpawned = await remoteSpawn(secondInput);
+      const secondGets = fake.gets.slice(getsBeforeSecond);
+      if (secondGets.length === 0 || secondGets.some((g) => g.cursor < 3)) {
+        problems.push(
+          `second restart regressed cursor: polls from ${secondGets.length ? Math.min(...secondGets.map((g) => g.cursor)) : "none"} instead of durable successor cursor 3`
+        );
+      }
+      if (secondSpawned.exitCode !== 0) problems.push(`second-restart spawn exit ${secondSpawned.exitCode}`);
+      const secondLogText = fs.existsSync(succLog) ? fs.readFileSync(succLog, "utf8") : "";
+      for (const chunk of ["chunk-3", "chunk-4"]) {
+        if ((secondLogText.match(new RegExp(chunk, "g")) ?? []).length !== 1) {
+          problems.push(`second restart must contain ${chunk} exactly once, got ${JSON.stringify(secondLogText)}`);
+        }
+      }
+      assert.deepEqual(problems, [], `cross-session recovery: ${problems.join("; ")}`);
+      // The requeued item is spent (successor adopted + imported above);
+      // remove it so the lost-lease phase's global claim sees only its item.
+      getDb().prepare("DELETE FROM work_items WHERE id = ?").run(item2.id);
+    }
+
+    // Lost Runner lease: exactly one fenced recovery decision, via Dealer policy.
+    const lostIssueId = newIssue();
+    startWorkflow(lostIssueId);
+    const lostItem = listWorkItemsForIssue(lostIssueId)[0]!;
+    const lostClaim = claimWorkItem("not1302-lost", { leaseMs: 60_000 })!;
+    const lostSession = createWorkerSession({
+      issueId: lostIssueId,
+      role: "developer",
+      round: 1,
+      agentId: BUILTIN_AGENT_CLAUDE_ID,
+      runtime: null,
+    });
+    startSession(lostSession.id);
+    assert.equal(bindWorkItemSession(lostItem.id, lostSession.id, lostClaim.leaseToken!), true);
+    persistRunnerState(lostSession.id, { jobId: "dealer:lost", cursor: 0, state: "running" });
+    const lostFake = fake.jobs.get("dealer:lost");
+    assert.equal(lostFake, undefined);
+    fake.jobs.set("dealer:lost", {
+      job: { ...job, jobId: "dealer:lost" },
+      status: "lost",
+      events: [],
+      result: null,
+    });
+    const infraBefore = getIssue(lostIssueId)!.infraAttempts;
+    getDb()
+      .prepare("UPDATE work_items SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1000).toISOString(), lostItem.id);
+    const lostNow = Date.now() + 120_000;
+    const firstRecovery = await recoverCoordinator({ now: lostNow });
+    assert.ok(firstRecovery.reclaimed.includes(lostItem.id) || firstRecovery.deadLettered.includes(lostItem.id));
+    assert.equal(getIssue(lostIssueId)!.infraAttempts, infraBefore + 1, "lost lease spends infra budget exactly once");
+    const secondRecovery = await recoverCoordinator({ now: lostNow + 120_000 });
+    assert.equal(secondRecovery.reclaimed.includes(lostItem.id), false);
+    assert.equal(secondRecovery.deadLettered.includes(lostItem.id), false);
+    assert.equal(getIssue(lostIssueId)!.infraAttempts, infraBefore + 1, "second recovery pass is a no-op");
+
+    // Cancellation reaches the Runner; reviewer/operator jobs carry their profiles.
+    const submitsBeforeCancel = fake.submits.length;
+    const cancelController = new AbortController();
+    const cancelInput = {
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      runtime: "claude_code" as const,
+      policy: roleCeiling("developer"),
+      model: "m-test",
+      role: "operator" as const,
+      issueId,
+      repo: "acme/app",
+      baseSha,
+      prompt: "operate",
+      cwd: worker,
+      timeoutMs: 60_000,
+      logPath: path.join(root, "cancel.ndjson"),
+      signal: cancelController.signal,
+      deckGrantProfile: "edit" as const,
+    };
+    const cancelSpawn = remoteSpawn(cancelInput);
+    await waitFor(() => fake.submits.length === submitsBeforeCancel + 1, "operator submit");
+    assert.equal(fake.submits[submitsBeforeCancel]!.role, "operator");
+    assert.equal(fake.submits[submitsBeforeCancel]!.deckGrantProfile, "edit");
+    cancelController.abort();
+    const cancelled = await cancelSpawn;
+    assert.equal(runnerOf(cancelled)?.cancelled, true);
+    assert.ok(fake.cancels.includes(fake.submits[submitsBeforeCancel]!.jobId), "abort cancels the Runner job");
+
+    const submitsBeforeReviewer = fake.submits.length;
+    const reviewerInput = {
+      sessionId: "22222222-2222-4222-8222-222222222222",
+      runtime: "cursor_local" as const,
+      policy: roleCeiling("reviewer"),
+      model: null,
+      role: "reviewer" as const,
+      issueId,
+      repo: "acme/app",
+      baseSha,
+      prompt: "review",
+      cwd: worker,
+      timeoutMs: 60_000,
+      logPath: path.join(root, "review.ndjson"),
+      deckGrantProfile: "readonly" as const,
+    };
+    const reviewerPromise = remoteSpawn(reviewerInput);
+    await waitFor(() => fake.submits.length === submitsBeforeReviewer + 1, "reviewer submit");
+    assert.equal(fake.submits[submitsBeforeReviewer]!.deckGrantProfile, "readonly");
+    const reviewerJob = fake.jobs.get(fake.submits[submitsBeforeReviewer]!.jobId)!;
+    reviewerJob.status = "succeeded";
+    reviewerJob.result = { ref: reviewerJob.job.ref, headSha, baseSha, exitCode: 0 };
+    const reviewerDone = await reviewerPromise;
+    assert.equal(reviewerDone.exitCode, 0);
+
+    // Ambiguous submit outcome: the Runner accepted the job but the response
+    // was lost (crash/timeout between dispatch and any later persist). The job
+    // id must already be durable at dispatch time, and the spawn must adopt
+    // that same job — never resubmit under a fresh identity.
+    {
+      const dropSession = createWorkerSession({
+        issueId,
+        role: "developer",
+        round: 1,
+        agentId: BUILTIN_AGENT_CLAUDE_ID,
+        runtime: null,
+      });
+      startSession(dropSession.id);
+      const dropJobId = `dealer:${dropSession.id}`;
+      fake.dropSubmitResponseFor.add(dropJobId);
+      const dropPromise = remoteSpawn({
+        sessionId: dropSession.id,
+        runtime: "claude_code" as const,
+        policy: roleCeiling("developer"),
+        model: "m-test",
+        role: "developer" as const,
+        issueId,
+        repo: "acme/app",
+        baseSha,
+        realBranch,
+        prompt: "dropped response work",
+        cwd: worker,
+        timeoutMs: 60_000,
+        logPath: path.join(root, "drop.ndjson"),
+        deckGrantProfile: "edit" as const,
+      });
+      void dropPromise.catch(() => undefined);
+      await waitFor(() => fake.jobs.has(dropJobId), "dropped-response job accepted at runner", 5000);
+      assert.equal(
+        fake.jobIdPersistedAtSubmit.get(dropJobId),
+        true,
+        "runner job id must be persisted before dispatch so a crash after acceptance can adopt the job"
+      );
+      const dropFake = fake.jobs.get(dropJobId)!;
+      dropFake.status = "succeeded";
+      dropFake.result = { ref: dropFake.job.ref, headSha, baseSha, exitCode: 0 };
+      const dropDone = await dropPromise;
+      assert.equal(dropDone.exitCode, 0, "adopted job resolves after ambiguous submit");
+      assert.equal(
+        fake.submits.filter((j) => j.jobId === dropJobId).length,
+        1,
+        "ambiguous submit adopts the same idempotent job instead of resubmitting"
+      );
+    }
+
+    // Reviewer adoption boundary (folded into this golden per the NOT-1302
+    // one-scenario budget): a recovered reviewer attempt whose predecessor
+    // Runner job already succeeded adopts that job from its durable cursor —
+    // the real reviewer effect forwards payload.runnerResume into the spawn
+    // input — instead of resubmitting, and still resolves/publishes once.
+    {
+      const { createAgent } = await import("../repository/agents.js");
+      const { queuedProfileSnapshot } = (await import("./commands.js")) as unknown as {
+        queuedProfileSnapshot: (issue: unknown, kind: string) => string | null;
+      };
+      const { runReviewerEffect } = await import("./reviewer-effect.js");
+      const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
+      const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
+      const okDeckCallTool = withDeckGrantChannel(async () => ({
+        content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
+      }));
+      const revAgent = createAgent({ name: `rev-not1302-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+      const devAgent = createAgent({ name: `dev-not1302-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+      const revIssueId = createIssue({
+        title: "Review via adopted runner job",
+        description: "Build the widget.",
+        acceptanceCriteria: "Widget renders.",
+        repo: managed,
+        baseBranch: "main",
+        developerAgentId: devAgent.id,
+        reviewerAgentId: revAgent.id,
+        maxReviewRounds: 3,
+        maxInfraAttempts: 3,
+        autoMerge: false,
+        source: "manual",
+      }).id;
+      startWorkflow(revIssueId);
+      const revItem = listWorkItemsForIssue(revIssueId)[0]!;
+      const revSession = createWorkerSession({
+        issueId: revIssueId,
+        role: "reviewer",
+        round: revItem.round,
+        agentId: revAgent.id,
+        runtime: "claude_code",
+        profileSnapshotJson: queuedProfileSnapshot(getIssue(revIssueId), "reviewer"),
+      });
+      startSession(revSession.id);
+      const revPriorLogPath = path.join(root, "rev-prior.ndjson");
+      fs.writeFileSync(revPriorLogPath, "prior chunk\n");
+      const revPayload = JSON.parse(revItem.payloadJson ?? "{}") as Record<string, unknown>;
+      const revLeaseToken = "not1302-rev-adopt-token";
+      getDb()
+        .prepare(
+          "UPDATE work_items SET status = 'leased', lease_token = ?, lease_expires_at = ?, worker_session_id = ?, payload_json = ? WHERE id = ?"
+        )
+        .run(
+          revLeaseToken,
+          new Date(Date.now() + 60_000).toISOString(),
+          revSession.id,
+          JSON.stringify({
+            ...revPayload,
+            inputSha: baseSha,
+            runnerResume: { jobId: "dealer:rev-pred", cursor: 2, priorLogPath: revPriorLogPath },
+          }),
+          revItem.id
+        );
+      getDb().prepare("UPDATE issues SET pr_number = 7 WHERE id = ?").run(revIssueId);
+      const seenResume: Array<{ runnerJobId: string | null; runnerCursor: number | null; runnerPriorLogPath: string | null }> = [];
+      let publishCalls = 0;
+      const outcome = await runReviewerEffect(
+        {
+          workItem: getWorkItem(revItem.id)!,
+          issue: getIssue(revIssueId)!,
+          instance: getActiveWorkflowInstance(revIssueId)!,
+          signal: new AbortController().signal,
+        },
+        {
+          spawn: (async (input: unknown) => {
+            const resume = input as {
+              runnerJobId?: string | null;
+              runnerCursor?: number | null;
+              runnerPriorLogPath?: string | null;
+              prompt: string;
+            };
+            seenResume.push({
+              runnerJobId: resume.runnerJobId ?? null,
+              runnerCursor: resume.runnerCursor ?? null,
+              runnerPriorLogPath: resume.runnerPriorLogPath ?? null,
+            });
+            const body = {
+              verdict: "approved",
+              baseSha: resume.prompt.match(/"baseSha" to exactly "([0-9a-f]+)"/)?.[1],
+              headSha: resume.prompt.match(/"headSha" to exactly "([0-9a-f]+)"/)?.[1],
+              acceptanceCriteriaAssessment: "Assessed.",
+              evidenceAssessment: "Evidence checked.",
+              findings: [],
+              risks: [],
+            };
+            return {
+              exitCode: 0,
+              transcript: `preamble\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`,
+              logPath: "/dev/null",
+              timedOut: false,
+            };
+          }) as never,
+          github: {
+            viewPr: async () => ({
+              number: 7,
+              url: "https://gh/pr/7",
+              baseRefName: "main",
+              headRefName: "issue-rev",
+              headRefOid: baseSha,
+              isDraft: true,
+            }),
+            createDraftPr: async () => ({ ok: true, number: 7, url: "https://gh/pr/7" }),
+            checksSnapshot: async () => "success",
+            publishReview: async ({ event }: { event: string }) => {
+              publishCalls++;
+              return { ok: true, event, usedCommentFallback: false };
+            },
+          } as never,
+          deckCallTool: okDeckCallTool,
+        }
+      );
+      assert.deepEqual(
+        seenResume,
+        [{ runnerJobId: "dealer:rev-pred", runnerCursor: 2, runnerPriorLogPath: revPriorLogPath }],
+        "reviewer effect forwards runnerResume into the spawn input (adopt, never resubmit)"
+      );
+      assert.equal(outcome.kind, "verdict", "adopted reviewer job still resolves the attempt once");
+      assert.equal(publishCalls, 1, "adopted reviewer verdict publishes exactly once");
+    }
+
+    // Flag off: the dispatcher stays on the local spawn (worktree guard fires,
+    // nothing is submitted to the Runner).
+    delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    const submitsBefore = fake.submits.length;
+    await assert.rejects(
+      developerSpawnDispatcher({
+        sessionId: "33333333-3333-4333-8333-333333333333",
+        runtime: "claude_code",
+        policy: roleCeiling("developer"),
+        model: null,
+        prompt: "local",
+        cwd: "/tmp/not-a-managed-worktree",
+        timeoutMs: 1000,
+      }),
+      /worktree/
+    );
+    assert.equal(fake.submits.length, submitsBefore);
+  } finally {
+    setRunnerJobClientForTests(null);
+    if (prevFlag === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    else process.env.AGENT_DEALER_RUNNER_ENABLED = prevFlag;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

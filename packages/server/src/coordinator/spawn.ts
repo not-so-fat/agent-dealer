@@ -52,6 +52,15 @@ export interface DeveloperSpawnResult {
    * exit code and transcript — confirmed model, nullable usage, failure kind, `cron_*` activity.
    */
   muse?: MuseSessionSummary;
+  /**
+   * NOT-1302: set only for a remote leased Runner job (flag-gated). Carries the
+   * fenced temporary ref + exact head the coordinator must import/verify before
+   * publishing — the worker itself never advances the real branch or a PR.
+   * `lost` means the Runner lease was lost (existing Dealer recovery policy
+   * decides the retry); `cancelled` means the attempt's abort signal reached
+   * the Runner as a cancellation.
+   */
+  runner?: { jobId: string; ref: string | null; headSha: string | null; baseSha: string | null; lost?: boolean; cancelled?: boolean };
 }
 
 export interface DeveloperSpawnInput {
@@ -126,6 +135,28 @@ export interface DeveloperSpawnInput {
    * with no pid, which recovery reads as "no evidence" and handles exactly as before.
    */
   onSpawn?: (pid: number) => void;
+  /**
+   * NOT-1302: remote leased Runner job context (flag-gated; ignored by the
+   * local spawn). `role` distinguishes developer / reviewer / operator-round
+   * attempts for the per-job profile; `issueId` + `repo` fence the job to the
+   * attempt's repo (credentials restricted to it); `baseSha` + `realBranch`
+   * carry the temp-ref contract the coordinator verifies on import.
+   * `runnerJobId`/`runnerCursor` resume a job a predecessor session submitted
+   * (recovery requeue after a restart) instead of submitting a duplicate.
+   */
+  role?: "developer" | "reviewer" | "operator";
+  issueId?: string | null;
+  repo?: string | null;
+  baseSha?: string | null;
+  realBranch?: string | null;
+  runnerJobId?: string | null;
+  runnerCursor?: number | null;
+  /**
+   * NOT-1302: predecessor session's transcript file, carried by recovery so a
+   * successor session adopting the same Runner job seeds its own log from the
+   * durably appended chunks instead of refetching the stream from seq 0.
+   */
+  runnerPriorLogPath?: string | null;
 }
 
 export function developerSessionLogPath(sessionId: string): string {

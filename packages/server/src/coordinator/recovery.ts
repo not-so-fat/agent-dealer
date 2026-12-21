@@ -55,6 +55,7 @@ import {
 import { infraAttemptsRemain } from "./routing.js";
 import { activeClockJumpGrace, type ClockJump } from "./clock-jump.js";
 import { COORDINATOR_PROCESS_OWNER, inspectWorkerProcess, terminateWorkerProcess } from "./process-liveness.js";
+import { getRunnerJobClient, queryRunnerJob, readRunnerState } from "./runner-spawn.js";
 import { maxAliveHoldMsFor } from "./session-timeouts.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
 import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
@@ -293,7 +294,16 @@ async function republishTargetFor(item: WorkItem): Promise<PublishableBranch | n
  * execution-profile snapshot the original enqueue put on the payload is preserved — a
  * publishOnly item still opens a worker_session, so it still needs one.
  */
-function reclaimPayloadJson(item: WorkItem, reason: string, republish: PublishableBranch | null): string {
+function reclaimPayloadJson(
+  item: WorkItem,
+  reason: string,
+  republish: PublishableBranch | null,
+  // NOT-1302: a succeeded Runner job is adopted by the next attempt (poll
+  // from cursor, import the verified ref) instead of resubmitted.
+  // `priorLogPath` carries the predecessor session's durably appended
+  // transcript so the successor composes it without refetching from seq 0.
+  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null } | null
+): string {
   let payload: Record<string, unknown> = {};
   try {
     if (item.payloadJson) payload = JSON.parse(item.payloadJson) as Record<string, unknown>;
@@ -316,6 +326,7 @@ function reclaimPayloadJson(item: WorkItem, reason: string, republish: Publishab
           redFirstProofSessionId: item.workerSessionId ?? null,
         }
       : {}),
+    ...(runnerResume ? { runnerResume } : {}),
   });
 }
 
@@ -426,6 +437,9 @@ export function parkUnverifiableStartupWorkers(): void {
       if (item.status !== "leased" || !leaseToken || !item.workerSessionId) continue;
       const session = getWorkerSession(item.workerSessionId);
       if (session && session.status !== "running") continue;
+      // NOT-1302: a remote attempt has no local pid evidence to verify — its
+      // Runner lease is the liveness evidence, checked by recoverCoordinator.
+      if (session && readRunnerState(session.id)?.jobId) continue;
       if (inspectWorkerProcess(
         session?.processPid ?? null,
         session?.processOwner ?? null,
@@ -486,6 +500,38 @@ export async function recoverCoordinator(opts?: {
     // identifies the pid rather than merely naming it. That is what stops a restart from
     // reclaiming every live worker — and it is also why the hold below must be bounded.
     const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
+    // NOT-1302: a remote attempt's liveness is its Runner lease, not a local
+    // pid. Queued (waiting for capacity) or running at the Runner holds the
+    // Dealer lease exactly like a verified-alive local CLI — including when
+    // local pid evidence is dead/absent — and is never bounded by the local
+    // alive-hold ceiling (the Runner lease bounds it). A lost/failed job (or
+    // an unreachable Runner) falls through to the existing reclaim policy
+    // below, fenced by the same CAS; a succeeded job is carried into the
+    // requeue payload so the next attempt adopts it instead of resubmitting.
+    const runnerState = session ? readRunnerState(session.id) : null;
+    let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null } | null = null;
+    if (runnerState?.jobId) {
+      const view = await queryRunnerJob(getRunnerJobClient(), runnerState.jobId, runnerState.cursor);
+      if (view?.status === "queued" || view?.status === "running") {
+        if (refreshHeartbeat(item.id, token, { leaseMs })) {
+          heldAlive.push(item.id);
+          console.warn("[coordinator] lease expired but Runner job is leased — extending", {
+            workItemId: item.id,
+            workerSessionId: item.workerSessionId,
+            runnerJobId: runnerState.jobId,
+            runnerStatus: view.status,
+          });
+        }
+        continue;
+      }
+      if (view?.status === "succeeded") {
+        runnerResume = {
+          jobId: runnerState.jobId,
+          cursor: runnerState.cursor,
+          priorLogPath: session?.logPath ?? null,
+        };
+      }
+    }
     let aliveButCapped = false;
     // One probe, reused for both the hold decision and the kill authorization below — two
     // separate probes could disagree, and a `ps` hiccup between them would kill a healthy
@@ -579,7 +625,7 @@ export async function recoverCoordinator(opts?: {
     // A pid this probe did not positively identify is never signalled — a wrong verdict
     // costs one redundant attempt, a wrong kill takes out an unrelated program on the
     // developer's machine.
-    if (session?.processPid) {
+    if (session?.processPid && !runnerState?.jobId) {
       const stopped = await terminateWorkerProcess(session.processPid, probe.signalable).catch((err) => {
         console.error("[coordinator] terminateWorkerProcess", item.id, err);
         return "failed" as const;
@@ -633,7 +679,7 @@ export async function recoverCoordinator(opts?: {
               backoffMs,
               onlyIfExpiredBefore: nowIso,
               revertAttemptCount: true,
-              payloadJson: reclaimPayloadJson(item, reason, republish),
+              payloadJson: reclaimPayloadJson(item, reason, republish, runnerResume),
             }
           );
           if (!ok) return "lost"; // completed or heartbeated concurrently

@@ -30,6 +30,7 @@ interface WorkerSessionRow {
   process_owner: string | null;
   process_started_at: string | null;
   deck_correlation_id: string | null;
+  queued_at_runner: string | null;
   created_at: string;
   started_at: string | null;
   heartbeat_at: string | null;
@@ -60,6 +61,7 @@ function rowToSession(row: WorkerSessionRow): WorkerSession {
     processOwner: row.process_owner,
     processStartedAt: row.process_started_at,
     deckCorrelationId: row.deck_correlation_id ?? null,
+    queuedAtRunner: row.queued_at_runner ?? null,
     createdAt: row.created_at,
     startedAt: row.started_at,
     heartbeatAt: row.heartbeat_at,
@@ -95,6 +97,7 @@ export function createWorkerSession(input: CreateWorkerSessionInput): WorkerSess
     // NOT-305: one opaque Deck correlation UUID per session, persisted before spawn so
     // every runtime launch config can carry it as observability metadata.
     deck_correlation_id: uuid(),
+    queued_at_runner: null,
     created_at: now,
     started_at: null,
     heartbeat_at: null,
@@ -105,12 +108,12 @@ export function createWorkerSession(input: CreateWorkerSessionInput): WorkerSess
     INSERT INTO worker_sessions (
       id, issue_id, role, round, agent_id, runtime, model, budget_json, worktree_path,
       input_sha, status, session_ref, log_path, exit_code, error_json, metadata_json,
-      profile_snapshot_json, process_pid, process_owner, process_started_at, deck_correlation_id, created_at, started_at, heartbeat_at,
+      profile_snapshot_json, process_pid, process_owner, process_started_at, deck_correlation_id, queued_at_runner, created_at, started_at, heartbeat_at,
       completed_at, updated_at
     ) VALUES (
       @id, @issue_id, @role, @round, @agent_id, @runtime, @model, @budget_json, @worktree_path,
       @input_sha, @status, @session_ref, @log_path, @exit_code, @error_json, @metadata_json,
-      @profile_snapshot_json, @process_pid, @process_owner, @process_started_at, @deck_correlation_id, @created_at, @started_at, @heartbeat_at,
+      @profile_snapshot_json, @process_pid, @process_owner, @process_started_at, @deck_correlation_id, @queued_at_runner, @created_at, @started_at, @heartbeat_at,
       @completed_at, @updated_at
     )
   `).run(row);
@@ -284,6 +287,20 @@ export function mergeSessionMetadata(id: string, patch: Record<string, unknown>)
   getDb()
     .prepare("UPDATE worker_sessions SET metadata_json = ?, updated_at = ? WHERE id = ?")
     .run(JSON.stringify({ ...base, ...patch }), new Date().toISOString(), id);
+}
+
+/**
+ * NOT-1302: stamp the first time a remote leased attempt was observed queued
+ * at the Runner. Set-once (`WHERE queued_at_runner IS NULL`) so later polls
+ * and restarts keep the original capacity-wait start. Best-effort evidence:
+ * an unknown session id is a no-op, never a throw into the spawn loop.
+ */
+export function recordRunnerQueuedAt(id: string, atIso: string): void {
+  getDb()
+    .prepare(
+      "UPDATE worker_sessions SET queued_at_runner = ?, updated_at = ? WHERE id = ? AND queued_at_runner IS NULL"
+    )
+    .run(atIso, new Date().toISOString(), id);
 }
 
 /** Most recent still-running session for an issue — drives the Issue Detail live strip. */

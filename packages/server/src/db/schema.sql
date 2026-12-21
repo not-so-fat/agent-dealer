@@ -160,6 +160,9 @@ CREATE TABLE IF NOT EXISTS worker_sessions (
   -- NOT-305: opaque Agent Deck correlation UUID, one per session, generated before
   -- spawn and passed as observability metadata in every runtime's Deck launch config.
   deck_correlation_id TEXT,
+  -- NOT-1302: first time this attempt's leased Runner job was observed queued
+  -- at the Runner. NULL for local attempts / before any remote queueing.
+  queued_at_runner TEXT,
   created_at TEXT NOT NULL,
   started_at TEXT,
   heartbeat_at TEXT,

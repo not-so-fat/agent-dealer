@@ -44,7 +44,13 @@ import type { OperatorReportEnvelope } from "./routing.js";
 import { VISUAL_QA_EXCLUDE_LINE, collectDeveloperVisualQa } from "./visual-qa.js";
 import { SANDBOX_MOUNTPOINT_EXCLUDE_LINE, ensureWorktreeExcluded } from "../adapters/worktree-exclude.js";
 import { guidanceForNextSession } from "./guidance.js";
-import { realDeveloperSpawn, developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult } from "./spawn.js";
+import { developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult } from "./spawn.js";
+import {
+  developerSpawnDispatcher,
+  importSpawnedRunnerRef,
+  isRemoteRunnerEnabled,
+  resolveRunnerBaseSha,
+} from "./runner-spawn.js";
 import {
   ensureWorktreeDeps,
   worktreeDepsTimeoutMs,
@@ -79,6 +85,7 @@ import {
   ensureIssueRepoCheckout,
   roleWorktreePathForResolution,
   resolveCheckoutBaseBranch,
+  type IssueRepoResolution,
 } from "../adapters/managed-repo.js";
 import { baseRefCandidates, inspectBranchProgress } from "./branch-progress.js";
 import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, verifyWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
@@ -256,7 +263,9 @@ export interface DeveloperEffectDeps {
   probeGitExec?: ProbeGitExec;
 }
 
-const defaultDeps: DeveloperEffectDeps = { spawn: realDeveloperSpawn, github: realGithubAdapter };
+// NOT-1302: the default spawn dispatches to a leased Runner job when the
+// operator opted in (`AGENT_DEALER_RUNNER_ENABLED`), else the local spawn.
+const defaultDeps: DeveloperEffectDeps = { spawn: developerSpawnDispatcher, github: realGithubAdapter };
 
 /** Best-effort: the worker's session has already ended and the checkout is known-clean-and-pushed. */
 async function bestEffortRemove(repo: string, worktreePath: string): Promise<void> {
@@ -1263,6 +1272,8 @@ export async function runDeveloperEffect(
     operatorRepairNote?: string | null;
     /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
     deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
+    /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
+    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null } | null;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);
@@ -1321,8 +1332,11 @@ export async function runDeveloperEffect(
   let repoPath: string;
   let desiredWorktreePath: string;
   let baseBranch: string;
+  // NOT-1302: retained for the post-spawn Runner ref import below.
+  let checkoutResolution: IssueRepoResolution | null = null;
   try {
     const checkout = await ensureIssueRepoCheckout(issue.repo);
+    checkoutResolution = checkout;
     repoPath = checkout.repoPath;
     desiredWorktreePath = roleWorktreePathForResolution(checkout, sessionId, "developer");
     baseBranch = resolveCheckoutBaseBranch(issue.baseBranch, checkout);
@@ -1857,6 +1871,18 @@ export async function runDeveloperEffect(
     // login — the snapshot travels into cap persistence below.
     const workerAccountKey = currentAccountKey(runtime);
     const agentModel = snapshot?.model ?? null;
+    // NOT-1302: the temp-ref contract's base for a remote job is the
+    // attempt's current input tip (samplerInputSha/HEAD — including commits
+    // a reused issue branch already carries), never the merge base against
+    // the base branch: a merge-base job would drop those commits and its
+    // head could not fast-forward the real branch on import. Only computed
+    // when remote placement is on; the local spawn never reads it.
+    const runnerBaseSha = isRemoteRunnerEnabled()
+      ? resolveRunnerBaseSha(
+          samplerInputSha ?? (await revParseHead(worktreePath).catch(() => null)),
+          issue.baseSha ?? null
+        )
+      : (issue.baseSha ?? samplerInputSha);
     let agentPid: number | null = null;
     let spawned;
     try {
@@ -1885,6 +1911,17 @@ export async function runDeveloperEffect(
         grantIssuer: deps.grantIssuer,
         requireDeckGrant: true,
         deckGrantProfile: "edit",
+        // NOT-1302: remote leased-job context (ignored by the local spawn).
+        // Operator rounds are developer items; the job role names them so the
+        // Runner applies the operator per-job profile.
+        role: operatorRound ? "operator" : "developer",
+        issueId: issue.id,
+        repo: issue.repo,
+        baseSha: runnerBaseSha,
+        realBranch: branchName,
+        runnerJobId: payload.runnerResume?.jobId ?? null,
+        runnerCursor: payload.runnerResume?.cursor ?? null,
+        runnerPriorLogPath: payload.runnerResume?.priorLogPath ?? null,
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
@@ -1947,6 +1984,31 @@ export async function runDeveloperEffect(
     // here on (usage, receipt, push, PR verify, checks poll) is post-spawn and must
     // not be mislabeled as a session that could not start.
     sessionStarted = true;
+    // NOT-1302: a remote attempt's work lands only on its fenced temporary
+    // ref. Import + verify it here (coordinator-side, NOT-1301) and converge
+    // the worktree onto it, so every check below — clean tree, push, PR
+    // identity, CI — runs exactly as for a local session. A rejection is a
+    // session failure: the real branch never moved and the temp ref is
+    // preserved for inspection. PR authority stays with the coordinator.
+    if (spawned.runner?.ref) {
+      if (!checkoutResolution) {
+        return { kind: "session_failed", reason: "runner attempt import failed: no resolved checkout" };
+      }
+      const imported = await importSpawnedRunnerRef({
+        checkout: checkoutResolution,
+        spawned,
+        issueId: issue.id,
+        sessionId,
+        realBranch: branchName,
+        worktreePath,
+      });
+      if (!imported.ok) {
+        return { kind: "session_failed", reason: imported.reason };
+      }
+      if (imported.cleanupError) {
+        console.warn(`[dealer] runner temp-ref cleanup pending for ${issue.id}: ${imported.cleanupError}`);
+      }
+    }
     // NOT-307: stall evidence for every Muse session (timed out or not) — merged
     // into metadata_json while the row is still running, so the classifier and the
     // operator can read last-activity evidence whatever the outcome. Best-effort:
