@@ -1,9 +1,11 @@
 // packages/server/src/coordinator/verification-receipt.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   extractVerificationReceiptFromLog,
   formatVerificationReceiptSection,
@@ -464,10 +466,12 @@ class FakeVerificationRunner implements VRunnerClient {
   gets: { jobId: string; cursor: number }[] = [];
   cancels: string[] = [];
   steps = new Map<string, number>();
+  submitHook: (() => void) | null = null;
   constructor(
     private settle: (job: VJob) => { status: VRunnerStatus; result: VJobResult | null; error: string | null }
   ) {}
   async submit(job: VJob): Promise<VJobView> {
+    this.submitHook?.();
     this.submits.push(job);
     this.steps.set(job.jobId, 0);
     return { jobId: job.jobId, status: "queued", cursor: 0, events: [], result: null, error: null };
@@ -527,8 +531,30 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
       expectedCommands?: string[];
     }) => { advance: boolean; code: string; reason: string; key: string | null };
     isVerificationRunnerEnabled?: (env?: NodeJS.ProcessEnv) => boolean;
+    buildVerificationJob?: (opts: Record<string, unknown>) => Record<string, unknown>;
+    parseVerificationJobWire?: (raw: unknown) => Record<string, unknown> | null;
+    executeVerificationJob?: (
+      job: Record<string, unknown>,
+      deps: Record<string, unknown>
+    ) => Promise<Record<string, unknown>>;
+    createIsolatedVerificationRunnerClient?: (deps: Record<string, unknown>) => unknown;
+    WeightedVerificationScheduler?: new (capacity?: number) => {
+      acquire: (weight: number) => Promise<() => void>;
+      snapshot: () => { capacity: number; activeWeight: number; queued: number };
+    };
   } | null;
-  const probes: string[] = [];
+  // Red-first probes, grouped per acceptance criterion so each
+  // criterion's pre-fix defect is demonstrated distinctly (a single
+  // shared failure cannot prove both):
+  //  - criterion 1 (no local build spawn; matching receipt advances
+  //    once): pre-fix there is no offload at all — commands can only run
+  //    as a local build spawn, receipts carry no job/cursor evidence,
+  //    and no Runner-side executor exists to run a pinned job.
+  //  - criterion 2 (wrong SHA / failed / missing / stale never advance,
+  //    diagnostics preserved): pre-fix there is no receipt gate, so
+  //    nothing rejects a bad receipt before PR advancement.
+  const c1Defects: string[] = [];
+  const c2Defects: string[] = [];
   const parsedRunner = (
     parseVerificationReceipt({
       headSha: SHA,
@@ -538,12 +564,22 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     }) as unknown as { runner?: { jobId?: string; cursor?: number; artifacts?: string[] } } | null
   )?.runner;
   if (parsedRunner?.jobId !== "dealer-verify:probe" || parsedRunner?.cursor !== 3) {
-    probes.push("verification receipts carry no Runner job/cursor evidence, so an offloaded run cannot be audited or resumed");
+    c1Defects.push("verification receipts carry no Runner job/cursor evidence, so an offloaded run cannot be audited or resumed");
   }
-  if (!mod?.runVerificationCommands || !mod?.evaluateVerificationReceipt || !mod?.advanceVerificationOnce) {
-    probes.push("no verification Runner offload exists: coordinator build/test commands cannot move to isolated weighted jobs");
-    assert.deepEqual(probes, [], `NOT-1303 pre-fix behavior: ${probes.join("; ")}`);
+  if (!mod?.runVerificationCommands) {
+    c1Defects.push("no verification Runner offload exists: coordinator build/test commands can only run as a local build spawn, never as isolated weighted jobs pinned to the expected SHA");
   }
+  if (!mod?.parseVerificationJobWire || !mod?.executeVerificationJob || !mod?.createIsolatedVerificationRunnerClient) {
+    c1Defects.push("no Runner-side verification executor exists (wire parser / weighted scheduler / disposable-checkout executor / result producer), so the client-side job shape cannot prove production compatibility");
+  }
+  if (!mod?.evaluateVerificationReceipt || !mod?.advanceVerificationOnce) {
+    c2Defects.push("no verification receipt gate exists: a wrong-SHA, failed-command, missing, or stale receipt has nothing to reject it before PR advancement");
+  }
+  assert.deepEqual(
+    { criterion1: c1Defects, criterion2: c2Defects },
+    { criterion1: [], criterion2: [] },
+    `NOT-1303 pre-fix defects — criterion 1 (no local spawn, matching receipt advances once): ${c1Defects.join("; ") || "(none)"} | criterion 2 (wrong/failed/missing/stale rejection): ${c2Defects.join("; ") || "(none)"}`
+  );
   const runVerificationCommands = mod!.runVerificationCommands!;
   const evaluateVerificationReceipt = mod!.evaluateVerificationReceipt!;
   const advanceVerificationOnce = mod!.advanceVerificationOnce!;
@@ -560,7 +596,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   // Virtual time: the injected poll scheduler resolves immediately and records
   // every requested delay — the fixture never waits on a real timer.
   const virtualSleeps: number[] = [];
-  const runOpts = (client: VRunnerClient) => ({
+  const runOpts = (client: VRunnerClient, extra: Record<string, unknown> = {}) => ({
     client: client as unknown as never,
     localBuild: localBuild as unknown as never,
     placement: "runner",
@@ -576,6 +612,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     },
     timeoutMs: 60_000,
     now: () => NOW,
+    ...extra,
   });
 
   // Matching success: pinned, weighted, cursor-resumed, artifacts returned.
@@ -734,6 +771,264 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(exitLieOutcome.ok, false, "a nonzero Runner exit code never passes verification");
   assert.equal(exitLieOutcome.code, "failed_command");
   assert.equal(advanceVerificationOnce({ previousKey: null, receipt: exitLieOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
+
+  // Unrecognized outcome ("skipped") with a zero exit code: the wire
+  // value is not "passed", so it can never advance — only an explicit
+  // proven pass counts.
+  const skippedRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: job.commands.map((command) => ({ command, outcome: "skipped" })),
+      artifacts: [],
+      exitCode: 0,
+    } as unknown as VJobResult,
+    error: null,
+  }));
+  const skippedOutcome = (await runVerificationCommands(runOpts(skippedRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+    receipt?: unknown;
+  };
+  assert.equal(skippedOutcome.ok, false, "an unrecognized (skipped) outcome never passes verification, even with exit code 0");
+  assert.equal(skippedOutcome.code, "unknown_outcome");
+  assert.equal(skippedOutcome.diagnostics?.jobId, skippedRunner.submits[0]!.jobId, "skipped-outcome diagnostics are preserved");
+  assert.equal(advanceVerificationOnce({ previousKey: null, receipt: skippedOutcome.receipt ?? null, expectedSha: SHA, now: NOW }).advance, false);
+
+  // Missing outcome on the wire: a malformed result is rejected before
+  // any receipt is constructed from it.
+  const missingOutcomeRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: job.commands.map((command) => ({ command })),
+      artifacts: [],
+      exitCode: 0,
+    } as unknown as VJobResult,
+    error: null,
+  }));
+  const missingOutcomeOutcome = (await runVerificationCommands(runOpts(missingOutcomeRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+  };
+  assert.equal(missingOutcomeOutcome.ok, false, "a result command without an outcome never passes verification");
+  assert.equal(missingOutcomeOutcome.code, "incomplete_result");
+  assert.match(String(missingOutcomeOutcome.diagnostics?.error ?? ""), /outcome/, "the malformed-outcome diagnostic is preserved");
+
+  // Missing exit code on the wire: however green the outcomes claim to
+  // be, a job that reports no finite exit code proves nothing.
+  const missingExitRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: {
+      headSha: job.expectedSha,
+      commands: job.commands.map((command) => ({ command, outcome: "passed" })),
+      artifacts: [],
+    } as unknown as VJobResult,
+    error: null,
+  }));
+  const missingExitOutcome = (await runVerificationCommands(runOpts(missingExitRunner))) as unknown as {
+    ok: boolean;
+    code: string;
+    diagnostics?: Record<string, unknown>;
+  };
+  assert.equal(missingExitOutcome.ok, false, "a result without a finite exit code never passes verification");
+  assert.equal(missingExitOutcome.code, "incomplete_result");
+  assert.match(String(missingExitOutcome.diagnostics?.error ?? ""), /exitCode/, "the missing-exit-code diagnostic is preserved");
+
+  // Receipt-level strictness: a "cancelled" outcome, or a runner block
+  // whose exit code was dropped, never advances when fed straight to
+  // the gate (receipts are plain JSON; the declared union is not trusted).
+  const cancelledEval = evaluateVerificationReceipt(
+    { ...receipt, commands: receipt.commands.map((c) => ({ ...c, outcome: "cancelled" })) } as never,
+    SHA,
+    { now: NOW }
+  );
+  assert.equal(cancelledEval.ok, false);
+  assert.equal(cancelledEval.code, "unknown_outcome");
+  const noExitReceipt = JSON.parse(JSON.stringify(receipt)) as { runner: Record<string, unknown> };
+  delete noExitReceipt.runner.exitCode;
+  const noExitEval = evaluateVerificationReceipt(noExitReceipt as never, SHA, { now: NOW });
+  assert.equal(noExitEval.ok, false);
+  assert.equal(noExitEval.code, "failed_command", "a runner receipt without a finite zero exit code never advances");
+
+  // Pin publish: the expected SHA is exported to the job's temp ref
+  // before submission (verification precedes the real-branch push, so
+  // an unexported local tip would be unfetchable); a publish failure
+  // blocks submission entirely, diagnostics preserved.
+  const order: string[] = [];
+  const publishedPins: Array<{ expectedSha?: string; ref?: string }> = [];
+  const pinRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: { headSha: job.expectedSha, commands: job.commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [], exitCode: 0 },
+    error: null,
+  }));
+  pinRunner.submitHook = () => order.push("submit");
+  const pinOutcome = (await runVerificationCommands(
+    runOpts(pinRunner, {
+      publishPin: async (job: { expectedSha?: string; ref: string }) => {
+        order.push("publish");
+        publishedPins.push({ expectedSha: job.expectedSha, ref: job.ref });
+      },
+    })
+  )) as unknown as { ok: boolean };
+  assert.equal(pinOutcome.ok, true);
+  assert.deepEqual(order, ["publish", "submit"], "the pinned SHA is exported to the temp ref before the job is submitted");
+  assert.equal(publishedPins[0]!.expectedSha, SHA);
+  assert.match(publishedPins[0]!.ref ?? "", /^refs\/heads\/runner\/issue-1303\//);
+
+  const pinFailRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: { headSha: job.expectedSha, commands: job.commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [], exitCode: 0 },
+    error: null,
+  }));
+  const pinFailOutcome = (await runVerificationCommands(
+    runOpts(pinFailRunner, {
+      publishPin: async () => {
+        throw new Error("origin unreachable");
+      },
+    })
+  )) as unknown as { ok: boolean; code: string; diagnostics?: Record<string, unknown> };
+  assert.equal(pinFailOutcome.ok, false, "a failed pin publish never submits the job");
+  assert.equal(pinFailOutcome.code, "job_failed");
+  assert.equal(pinFailRunner.submits.length, 0, "no job is submitted against an unfetchable SHA");
+  assert.match(String(pinFailOutcome.diagnostics?.error ?? ""), /origin unreachable/, "the publish failure is preserved as diagnostics");
+
+  // Cancellation: aborting the attempt while a verification job is
+  // queued/running forwards a Runner cancel instead of polling forever.
+  const abortController = new AbortController();
+  let abortSleeps = 0;
+  const abortRunner = new FakeVerificationRunner((job) => ({
+    status: "succeeded",
+    result: { headSha: job.expectedSha, commands: job.commands.map((command) => ({ command, outcome: "passed" as const })), artifacts: [], exitCode: 0 },
+    error: null,
+  }));
+  const abortOutcome = (await runVerificationCommands(
+    runOpts(abortRunner, {
+      signal: abortController.signal,
+      pollSleep: async () => {
+        abortSleeps += 1;
+        if (abortSleeps >= 2) abortController.abort();
+      },
+    })
+  )) as unknown as { ok: boolean; code: string };
+  assert.equal(abortOutcome.ok, false, "an aborted verification never advances");
+  assert.deepEqual(abortRunner.cancels, [abortRunner.submits[0]!.jobId], "coordinator cancellation reaches the Runner cancel endpoint");
+
+  // Runner-side production path over the exact wire shape: a real temp
+  // repo, the runtime parser, the weighted scheduler, and the
+  // disposable-checkout executor behind the isolated client — no
+  // scripted outcomes, no local build spawn.
+  const execGit = promisify(execFile);
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-verify-exec-"));
+  try {
+    await execGit("git", ["init", "-q"], { cwd: repoDir });
+    await execGit("git", ["config", "user.email", "agent@test"], { cwd: repoDir });
+    await execGit("git", ["config", "user.name", "Agent"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "marker.txt"), "seed\n");
+    await execGit("git", ["add", "marker.txt"], { cwd: repoDir });
+    await execGit("git", ["commit", "-q", "-m", "seed"], { cwd: repoDir });
+    const realSha = (await execGit("git", ["rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim().toLowerCase();
+    assert.match(realSha, /^[0-9a-f]{40}$/);
+
+    const buildVerificationJob = mod!.buildVerificationJob!;
+    const parseVerificationJobWire = mod!.parseVerificationJobWire!;
+    const executeVerificationJob = mod!.executeVerificationJob!;
+    const wireJob = buildVerificationJob({
+      issueId: "issue-1303",
+      sessionId: "session-exec",
+      repo: "acme/app",
+      expectedSha: realSha,
+      commands: ["true", "test -f marker.txt"],
+    });
+    const wire = JSON.parse(JSON.stringify(wireJob)) as Record<string, unknown>;
+    const parsed = parseVerificationJobWire(wire);
+    assert.ok(parsed, "the Runner-side parser accepts the exact wire shape the client submits");
+    assert.equal(parsed!.role, "verification");
+    assert.equal(parsed!.expectedSha, realSha);
+    assert.equal(parseVerificationJobWire({ ...wire, role: "developer" }), null, "an attempt job is not a verification job");
+    assert.equal(parseVerificationJobWire({ ...wire, runtime: "Muse" }), null, "a verification job carries no agent runtime");
+    assert.equal(parseVerificationJobWire({ ...wire, weight: 0 }), null, "a zero-weight job is malformed");
+    assert.equal(parseVerificationJobWire({ ...wire, commands: [] }), null, "an empty command list is malformed");
+    assert.equal(parseVerificationJobWire({ ...wire, expectedSha: SHA }), null, "expectedSha must match the pinned baseSha");
+
+    const scheduler = new mod!.WeightedVerificationScheduler!(2);
+    const releaseFirst = await scheduler.acquire(2);
+    let secondAdmitted = false;
+    const secondPromise = scheduler.acquire(1).then((release) => {
+      secondAdmitted = true;
+      return release;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(secondAdmitted, false, "weighted admission waits when capacity is exhausted");
+    assert.equal(scheduler.snapshot().queued, 1);
+    releaseFirst();
+    const releaseSecond = await secondPromise;
+    assert.equal(secondAdmitted, true, "weighted admission proceeds once capacity frees");
+    releaseSecond();
+
+    const execResult = (await executeVerificationJob(parsed!, { repoPath: repoDir })) as unknown as {
+      headSha: string;
+      exitCode: number;
+      commands: Array<{ command: string; outcome: string }>;
+      artifacts: string[];
+    };
+    assert.equal(execResult.headSha, realSha, "the executor reports the pinned SHA it checked out");
+    assert.equal(execResult.exitCode, 0);
+    assert.deepEqual(execResult.commands.map((c) => c.outcome), ["passed", "passed"]);
+    assert.ok(execResult.artifacts.length >= 1 && fs.existsSync(execResult.artifacts[0]!), "the executor returns its log artifact");
+
+    const failJob = buildVerificationJob({
+      issueId: "issue-1303",
+      sessionId: "session-exec",
+      repo: "acme/app",
+      expectedSha: realSha,
+      commands: ["false"],
+    });
+    const failResult = (await executeVerificationJob(failJob as never, { repoPath: repoDir })) as unknown as {
+      exitCode: number;
+      commands: Array<{ outcome: string }>;
+    };
+    assert.equal(failResult.exitCode, 1);
+    assert.deepEqual(failResult.commands.map((c) => c.outcome), ["failed"], "a failing command is reported as a failed outcome, not thrown");
+
+    const isolatedClient = mod!.createIsolatedVerificationRunnerClient!({ repoPath: repoDir });
+    const isolatedOutcome = (await runVerificationCommands({
+      client: isolatedClient as never,
+      localBuild: localBuild as unknown as never,
+      placement: "runner",
+      issueId: "issue-1303",
+      sessionId: "session-exec2",
+      repo: "acme/app",
+      expectedSha: realSha,
+      commands: ["true", "test -f marker.txt"],
+      cwd: repoDir,
+      pollIntervalMs: 5,
+      pollSleep: async (ms: number) => {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10)));
+      },
+      timeoutMs: 60_000,
+      now: () => NOW,
+    })) as unknown as {
+      ok: boolean;
+      receipt?: { headSha: string; runner?: { jobId: string; cursor: number; artifacts: string[] } };
+    };
+    assert.equal(isolatedOutcome.ok, true, "the production isolated Runner path produces an advancing receipt");
+    assert.equal(isolatedOutcome.receipt!.headSha, realSha);
+    assert.ok((isolatedOutcome.receipt!.runner?.cursor ?? 0) > 0, "the receipt returns the executor's final event cursor");
+    assert.ok((isolatedOutcome.receipt!.runner?.artifacts.length ?? 0) >= 1, "the receipt returns the executor's artifacts");
+    const isolatedAdvance = advanceVerificationOnce({ previousKey: null, receipt: isolatedOutcome.receipt ?? null, expectedSha: realSha, now: NOW });
+    assert.equal(isolatedAdvance.advance, true);
+    assert.equal(
+      advanceVerificationOnce({ previousKey: isolatedAdvance.key, receipt: isolatedOutcome.receipt ?? null, expectedSha: realSha, now: NOW }).advance,
+      false,
+      "the executor-produced receipt advances exactly once"
+    );
+    assert.equal(localBuildCalls.length, 0, "the Runner-side executor path never spawns a local build");
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 
   // Stale: a once-green receipt older than the freshness bound never advances.
   const stale = evaluateVerificationReceipt(receipt, SHA, { now: "2026-12-20T02:00:00.000Z", maxAgeMs: 3_600_000 });
