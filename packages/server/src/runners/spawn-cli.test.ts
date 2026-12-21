@@ -662,21 +662,58 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
   t.after(() => removeSessionScratchDir(sessionId));
   execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
 
-  // Real production materializers (dynamic imports: at the issue base these
-  // entry points exist but mint bare headers / no scoped grants, so the
-  // assertions below fail behaviorally there instead of on a missing module).
-  const { prepareWorkerDeckConnection, releaseWorkerDeckConnection, verifyWorkerDeckConnection } =
-    await import("../adapters/agent-deck-bind.js");
-  const { roleCeiling } = await import("@agent-dealer/shared");
-  const { prepareMuseAttempt } = await import("./muse-config.js");
-  const { parse: parseToml } = await import("smol-toml");
-  let grantModule: typeof import("./scoped-grant.js") | undefined;
-  try {
-    grantModule = await import("./scoped-grant.js");
-  } catch {
-    grantModule = undefined;
-  }
-  const { DeckGrantIssuer, adoptRemoteDeckGrant } = grantModule ?? {};
+  // Real production materializers, loaded through indirect specifiers with
+  // local structural types: at the issue base the scoped-grant module and the
+  // grant-carrying materializer surface do not exist (bare headers only), so
+  // a literal typed import would fail the base `tsc` build before any
+  // assertion ran. Indirect loading keeps the pre-fix run behavioral: the
+  // first profile assertion fails because no authority-issued grant exists.
+  type GrantLike = {
+    token: string;
+    expiresAt: number;
+    revoke: () => Promise<void>;
+    assertUsable: (expected?: unknown) => void;
+  };
+  type IssuerLike = {
+    issueLocal: (scope: { deckId: string; workspace: string; runtime: string; sessionId?: string | null }) => Promise<GrantLike>;
+  };
+  type PreparedLike =
+    | { ok: true; mcpConfigPath: string; mcpEnv?: Record<string, string>; deckGrant?: GrantLike }
+    | { ok: false; kind: string; reason: string };
+  type VerifiedLike =
+    | { ok: true; deckGrant?: GrantLike }
+    | { ok: false; kind: string; reason: string };
+  type DeckGrantIssuerCtor = new (opts: { authority?: unknown; tombstoneDir?: string }) => IssuerLike;
+  const bindSpecifier: string = "../adapters/agent-deck-bind.js";
+  const bindMod = (await import(bindSpecifier)) as unknown as {
+    prepareWorkerDeckConnection: (opts: Record<string, unknown>) => Promise<PreparedLike>;
+    releaseWorkerDeckConnection: (opts: { mcpConfigPath: string; deckGrant?: GrantLike }) => Promise<void>;
+    verifyWorkerDeckConnection: (opts: Record<string, unknown>) => Promise<VerifiedLike>;
+  };
+  const { prepareWorkerDeckConnection, releaseWorkerDeckConnection, verifyWorkerDeckConnection } = bindMod;
+  const sharedSpecifier: string = "@agent-dealer/shared";
+  const { roleCeiling } = (await import(sharedSpecifier)) as unknown as {
+    roleCeiling: (role: string) => Record<string, unknown>;
+  };
+  const museSpecifier: string = "./muse-config.js";
+  const { prepareMuseAttempt } = (await import(museSpecifier)) as unknown as {
+    prepareMuseAttempt: (input: Record<string, unknown>) => {
+      settings: { mcpServers: Record<string, { headers: Record<string, string> }> };
+      settingsPath: string;
+      cleanup: () => void;
+    };
+  };
+  const tomlSpecifier: string = "smol-toml";
+  const { parse: parseToml } = (await import(tomlSpecifier)) as unknown as {
+    parse: (text: string) => unknown;
+  };
+  const grantSpecifier: string = "./scoped-grant.js";
+  const grantModule = (await import(grantSpecifier).catch(() => null)) as unknown as {
+    DeckGrantIssuer?: DeckGrantIssuerCtor;
+    adoptRemoteDeckGrant?: (payload: Record<string, unknown>, issuer: IssuerLike) => GrantLike;
+  } | null;
+  const DeckGrantIssuer = grantModule?.DeckGrantIssuer;
+  const adoptRemoteDeckGrant = grantModule?.adoptRemoteDeckGrant;
 
   // Grant authority double: owns the token registry (file-backed, like Deck's
   // own store). It *issues* tokens and records revocations; the Deck double
@@ -815,7 +852,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
 
   const assertWorkerHeaders = (
     headers: Record<string, string>,
-    grant: { token: string },
+    grant: GrantLike | undefined,
     workspace: string,
     runtime: string
   ) => {
@@ -836,7 +873,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
     runtime: string,
     workspace: string,
     headers: Record<string, string>,
-    grant: Parameters<typeof spawnCli>[4]["deckGrant"],
+    grant: GrantLike | undefined,
     label: string
   ) => {
     fs.writeFileSync(profilePath, JSON.stringify({ headers, doublePath, statePath: authorityStatePath }));
@@ -847,7 +884,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
       runtime,
       sessionId,
       requireDeckGrant: true,
-      deckGrant: grant,
+      deckGrant: grant as never,
       env: { FIXTURE_DECK_PROFILE: profilePath },
     });
     assert.equal(res.exitCode, 0, `${runtime} fixture skill call failed: ${res.transcript}`);
@@ -925,7 +962,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
       runtime: "claude_code",
       sessionId,
       requireDeckGrant: true,
-      deckGrant: preparedClaude.deckGrant,
+      deckGrant: preparedClaude.deckGrant as never,
     }),
     { code: "deck_grant_consumed" }
   );
@@ -990,6 +1027,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
   });
   assert.equal(verifiedMuse.ok, true, verifiedMuse.ok ? "" : verifiedMuse.reason);
   if (!verifiedMuse.ok) throw new Error("unreachable");
+  assert.ok(verifiedMuse.deckGrant?.token, "muse_code: preflight returns an authority-issued grant");
   const museAttempt = prepareMuseAttempt({
     role: "developer",
     worktreePath: museWt,
@@ -1033,7 +1071,7 @@ test("NOT-1300 allowlisted env + scoped grant gate: real runtime profiles carry 
       runtime: "claude_code",
       sessionId,
       requireDeckGrant: true,
-      deckGrant: revokedGrant,
+      deckGrant: revokedGrant as never,
     }),
     { code: "deck_grant_revoked" }
   );
