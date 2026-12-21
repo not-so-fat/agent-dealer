@@ -1739,6 +1739,13 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
   const persistRunnerState = runnerSpawnModule!.persistRunnerState!;
   const setRunnerJobClientForTests = runnerSpawnModule!.setRunnerJobClientForTests!;
   const resolveRunnerBaseSha = runnerSpawnModule!.resolveRunnerBaseSha;
+  // The `runner` outcome rides on the spawn result only for remote jobs;
+  // read it through a cast so this fixture compiles against a spawn result
+  // without the field (pre-feature base) and fails behaviorally instead.
+  const runnerOf = (spawned: DeveloperSpawnResult) =>
+    (spawned as DeveloperSpawnResult & {
+      runner?: { jobId: string; ref: string | null; headSha: string | null; baseSha: string | null; lost?: boolean; cancelled?: boolean };
+    }).runner;
   const { recordSessionProcess } = await import("../repository/worker-sessions.js");
   const { inspectWorkerProcess } = await import("./process-liveness.js");
   const { roleCeiling } = await import("@agent-dealer/shared");
@@ -1876,7 +1883,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         firstSpawnError = err;
         spawned = await remoteSpawn(input);
       }
-      if (spawned.runner?.lost) return { kind: "session_failed" as const, reason: "runner job lost" };
+      if (runnerOf(spawned)?.lost) return { kind: "session_failed" as const, reason: "runner job lost" };
       if (spawned.exitCode !== 0) return { kind: "session_failed" as const, reason: "runner job failed" };
       const imported = await importSpawnedRunnerRef({ checkout, spawned, issueId, sessionId, realBranch });
       assert.equal(imported.ok, true, imported.ok ? "" : imported.reason);
@@ -2078,19 +2085,15 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       const succLog = path.join(root, `${succSession.id}.ndjson`);
       fake.emit(predJobId, "chunk-3\n");
       const getsBefore = fake.gets.length;
-      // Typed through an intersection so the fixture still compiles against a
-      // spawn input without runnerPriorLogPath (pre-fix it is simply ignored
-      // and the cursor assertions below fail behaviorally).
-      const succInput: DeveloperSpawnInput & {
-        runnerPriorLogPath?: string | null;
-        runnerJobId?: string | null;
-        runnerCursor?: number | null;
-      } = {
+      // Left unannotated (inferred) so the fixture still compiles against a
+      // spawn input without the runner resume fields (pre-fix they are
+      // simply ignored and the cursor assertions below fail behaviorally).
+      const succInput = {
         sessionId: succSession.id,
-        runtime: "claude_code",
+        runtime: "claude_code" as const,
         policy: roleCeiling("developer"),
         model: "m-test",
-        role: "developer",
+        role: "developer" as const,
         issueId: issue2,
         repo: "acme/app",
         baseSha: a2Sha,
@@ -2099,7 +2102,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         cwd: worker2,
         timeoutMs: 60_000,
         logPath: succLog,
-        deckGrantProfile: "edit",
+        deckGrantProfile: "edit" as const,
         runnerJobId: payload2.runnerResume?.jobId ?? predJobId,
         runnerCursor: payload2.runnerResume?.cursor ?? 2,
         runnerPriorLogPath: payload2.runnerResume?.priorLogPath ?? predLog,
@@ -2112,8 +2115,8 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         );
       }
       if (succSpawned.exitCode !== 0) problems.push(`successor spawn exit ${succSpawned.exitCode}`);
-      if (succSpawned.runner?.headSha !== c2Sha) {
-        problems.push(`successor head ${succSpawned.runner?.headSha}, want ${c2Sha}`);
+      if (runnerOf(succSpawned)?.headSha !== c2Sha) {
+        problems.push(`successor head ${runnerOf(succSpawned)?.headSha}, want ${c2Sha}`);
       }
       const succLogText = fs.existsSync(succLog) ? fs.readFileSync(succLog, "utf8") : "";
       for (const chunk of ["chunk-1", "chunk-2", "chunk-3"]) {
@@ -2141,10 +2144,11 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       // regress to 2 and replay chunk-3.
       fake.emit(predJobId, "chunk-4\n");
       const getsBeforeSecond = fake.gets.length;
-      const secondSpawned = await remoteSpawn({
+      const secondInput = {
         ...succInput,
         runnerCursor: payload2.runnerResume?.cursor ?? 2,
-      });
+      };
+      const secondSpawned = await remoteSpawn(secondInput);
       const secondGets = fake.gets.slice(getsBeforeSecond);
       if (secondGets.length === 0 || secondGets.some((g) => g.cursor < 3)) {
         problems.push(
@@ -2225,7 +2229,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
     assert.equal(fake.submits[submitsBeforeCancel]!.deckGrantProfile, "edit");
     cancelController.abort();
     const cancelled = await cancelSpawn;
-    assert.equal(cancelled.runner?.cancelled, true);
+    assert.equal(runnerOf(cancelled)?.cancelled, true);
     assert.ok(fake.cancels.includes(fake.submits[submitsBeforeCancel]!.jobId), "abort cancels the Runner job");
 
     const submitsBeforeReviewer = fake.submits.length;
