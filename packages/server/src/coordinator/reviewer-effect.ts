@@ -88,7 +88,7 @@ import {
   emitSessionMilestone,
   setLiveIntent,
   shortWorktreePath,
-  startActivitySampler,
+  flushSessionActivity,
   taskBriefIsComplete,
 } from "./session-progress.js";
 import { syncIssueBaseBranch } from "./sync-issue-base-branch.js";
@@ -633,7 +633,8 @@ export async function runReviewerEffect(
     const logPath = reviewerSessionLogPath(sessionId);
     patchRunningSession(sessionId, { logPath, worktreePath });
     setLiveIntent(issue.id, `Reviewer · session running (round ${round})`);
-    const sampler = startActivitySampler({ issueId: issue.id, role: "reviewer", round, logPath, workerSessionId: sessionId });
+    // NOT-1315: no activity sampler polls the session log while this Runner
+    // attempt runs; the transcript is consumed once in the spawn finally.
 
     const spawnStartedAt = Date.now();
     // NOT-733 round 7: the login this worker session runs as. An operator
@@ -731,7 +732,9 @@ export async function runReviewerEffect(
       }
       throw err;
     } finally {
-      sampler.stop();
+      // NOT-1315: one-shot consumption of the settled attempt's transcript —
+      // intent refresh + structured activity persistence, no polling loop.
+      flushSessionActivity({ issueId: issue.id, role: "reviewer", round, logPath, workerSessionId: sessionId });
     }
     // NOT-169: exactly one agent.completed per spawned process, at child exit and before
     // any usage extraction or validation. Raw outcome only — no failure classification.

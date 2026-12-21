@@ -178,19 +178,6 @@ function commitFile(cwd: string, file: string, message = "implement"): void {
   git(cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", message);
 }
 
-/** NOT-1085: hold a fake session open until the sampler's mid-session commit
- * checkpoint lands (poll every 10ms), instead of a fixed 3.5s sleep that
- * approximated "open past the sampler's first 2s tick" (session-progress.ts).
- * Fails loudly if the sampler never observes — same condition, no wall wait. */
-async function waitForSamplerCommit(issueId: string): Promise<void> {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    if (checkpointPayloads(issueId, "commit").some((c) => c.origin === "sampler")) return;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error("sampler did not observe the commit mid-session within 30s");
-}
-
 function checkpointPayloads(issueId: string, kind: string): Record<string, unknown>[] {
   return listWorkflowEventsForIssue(issueId)
     .filter((e) => e.type === "checkpoint.observed")
@@ -296,14 +283,12 @@ test("NOT-172: salvage tip records a salvage-origin commit checkpoint", async ()
   assert.equal(commits[0]!.observedSha, tip, "the checkpoint vouches for the salvaged tip");
 });
 
-// An agent that commits, then crashes dirty, leaves both the sampler
+// An agent that commits, then crashes dirty, leaves both the session-end
 // observation and the salvage tip as distinct durable evidence.
 test("NOT-172: salvage after an observed commit keeps both commit evidences", async () => {
   const issueId = await makeIssue();
   const commitThenCrashDirtySpawn: SpawnFn = async (input) => {
     commitFile(input.cwd, "feature.txt");
-    // Hold the session open until the sampler observes the commit mid-session.
-    await waitForSamplerCommit(issueId);
     fs.writeFileSync(path.join(input.cwd, "half-done.txt"), "oops\n");
     return { exitCode: 1, transcript: "boom", logPath: "/dev/null", timedOut: false };
   };
@@ -317,7 +302,7 @@ test("NOT-172: salvage after an observed commit keeps both commit evidences", as
   assert.equal(commits.length, 2, "first observation plus salvage tip");
   assert.deepEqual(
     commits.map((c) => c.origin).sort(),
-    ["salvage", "sampler"]
+    ["salvage", "session_end"]
   );
   const branch = `issue-${issueId}`;
   const tip = git(repo, "rev-parse", branch);
@@ -362,18 +347,15 @@ test("NOT-172: clean handoff records commit, receipt, and branch-pushed checkpoi
   assert.equal(git(repo, "rev-parse", `issue-${issueId}`), issue.headSha);
 });
 
-// The 10-second sampler observes the first commit mid-session: the session
-// carries a real input-SHA baseline (captured read-only at session start), the
-// sampler tick fires while the agent is still running, and the later
-// session_end re-emit is a no-op — one commit checkpoint, sampler origin.
-test("NOT-172: sampler observes the first commit mid-session with sampling precision", async () => {
+// NOT-1315: with the polling sampler deleted, the session-end fallback
+// observes the first commit: the session carries a real input-SHA baseline
+// (captured read-only at session start) and one commit checkpoint lands at
+// session end, session_end origin.
+test("NOT-172: session-end fallback observes the first commit against the input-SHA baseline", async () => {
   const issueId = await makeIssue();
   const mainTip = git(repo, "rev-parse", "main");
   const slowSpawn: SpawnFn = async (input) => {
     commitFile(input.cwd, "feature.txt");
-    // Hold the session open until the sampler's first tick observes the commit
-    // mid-session (polls the real checkpoint), not at session end.
-    await waitForSamplerCommit(issueId);
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
@@ -388,9 +370,8 @@ test("NOT-172: sampler observes the first commit mid-session with sampling preci
   assert.equal(stored.inputSha, mainTip, "the session baselines at the pre-spawn worktree HEAD");
 
   const commits = checkpointPayloads(issueId, "commit");
-  assert.equal(commits.length, 1, "sampler + session_end collapse to one first-commit observation");
-  assert.equal(commits[0]!.origin, "sampler", "the mid-session observation wins");
-  assert.equal(commits[0]!.samplingPrecisionMs, 10_000, "sampling precision is reported, not an invented Git time");
+  assert.equal(commits.length, 1, "one first-commit observation at session end");
+  assert.equal(commits[0]!.origin, "session_end", "the session-end fallback observation");
   assert.equal(commits[0]!.inputSha, mainTip);
   assert.notEqual(commits[0]!.observedSha, mainTip, "the observed SHA is the new tip");
   assert.ok(Date.parse(String(commits[0]!.observedAt)) > 0);

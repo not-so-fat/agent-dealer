@@ -124,7 +124,7 @@ import {
   emitSessionMilestone,
   setLiveIntent,
   shortWorktreePath,
-  startActivitySampler,
+  flushSessionActivity,
   taskBriefIsComplete,
 } from "./session-progress.js";
 import {
@@ -1730,7 +1730,7 @@ export async function runDeveloperEffect(
 
   // NOT-172: capture the worktree HEAD as this session's input-SHA baseline before
   // the agent spawns — developer work items are never enqueued with an input SHA,
-  // so without this the sampler's HEAD diff (and the session_end fallback) have
+  // so without this the session_end fallback has
   // nothing per-session to compare against. Read-only `rev-parse`; a retry on a
   // reused branch baselines at the inherited tip, so only commits this session
   // adds count as its evidence. Persisted set-once: a restart re-entrant into the
@@ -2029,40 +2029,11 @@ export async function runDeveloperEffect(
       }
     }
 
-    // NOT-172: the sampler also watches HEAD read-only and records the `commit`
-    // checkpoint once when HEAD first differs from the session input SHA
-    // (captured at worktree-ready above and persisted on the session).
-    const sampler = startActivitySampler({
-      issueId: issue.id,
-      role: "developer",
-      round,
-      logPath,
-      workerSessionId: sessionId,
-      headCheck: {
-        inputSha: samplerInputSha,
-        readHead: () => revParseHead(worktreePath).catch(() => null),
-        onCommit: ({ observedSha, observedAt }) => {
-          try {
-            emitCheckpointObserved({
-              issueId: issue.id,
-              workflowInstanceId: instance.id,
-              workerSessionId: sessionId,
-              role: "developer",
-              stage,
-              round,
-              kind: "commit",
-              observedSha,
-              observedAt,
-              origin: "sampler",
-              inputSha: samplerInputSha,
-              samplingPrecisionMs: 10_000,
-            });
-          } catch {
-            // checkpoint evidence must never fail the attempt itself
-          }
-        },
-      },
-    });
+    // NOT-1315: no activity sampler polls the session log while this Runner
+    // attempt runs. The transcript is consumed once, in the spawn finally
+    // below (`flushSessionActivity`); first-commit evidence comes from the
+    // session-end fallback at the post-session checkpoints (NOT-172),
+    // against the input-SHA baseline captured above.
 
     const spawnStartedAt = Date.now();
     // NOT-733 round 7: the login this worker session runs as. An operator
@@ -2175,7 +2146,9 @@ export async function runDeveloperEffect(
       }
       throw err;
     } finally {
-      sampler.stop();
+      // NOT-1315: one-shot consumption of the settled attempt's transcript —
+      // intent refresh + structured activity persistence, no polling loop.
+      flushSessionActivity({ issueId: issue.id, role: "developer", round, logPath, workerSessionId: sessionId });
     }
     // NOT-225: deps.spawn resolved — the worker's process existed. Every throw from
     // here on (usage, receipt, push, PR verify, checks poll) is post-spawn and must
@@ -2293,8 +2266,8 @@ export async function runDeveloperEffect(
       });
 
     // NOT-172: durable checkpoints at the existing post-session success points.
-    // All read-only and idempotent per (session, kind): when the sampler already
-    // recorded the commit, the session_end re-emit is a no-op.
+    // All read-only and idempotent per (session, kind); NOT-1315 removed the
+    // mid-session sampler, so the session_end commit emit below is primary.
     try {
       if (verificationReceipt) {
         emitCheckpointObserved({

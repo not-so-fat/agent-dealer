@@ -1056,6 +1056,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     fs.rmSync(home, { recursive: true, force: true });
   });
   const { migrate, getDb } = await import("../db/index.js");
+  const { listSessionActivityEvents } = await import("../repository/session-activity.js");
   migrate();
   const { createIssue } = await import("../repository/issues.js");
   const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID, roleCeiling } = await import("@agent-dealer/shared");
@@ -1396,7 +1397,12 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     succAttemptSha = await git(input.cwd, "rev-parse", "HEAD");
     succRunnerRef = `refs/heads/runner/${succIssue.id}/${succSession.id}`;
     await git(input.cwd, "push", "origin", `HEAD:${succRunnerRef}`);
-    fs.writeFileSync(input.logPath, "runner success transcript\n");
+    // NDJSON tool event in the transcript: the one-shot post-spawn flush must
+    // persist it as structured activity with no polling loop involved.
+    fs.writeFileSync(
+      input.logPath,
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "tu_succ", name: "Bash", input: { command: "npm test" } }] } }) + "\n"
+    );
     return {
       exitCode: 0, transcript: "runner success transcript\n", logPath: input.logPath, timedOut: false,
       runner: { jobId: `dealer:${succSession.id}`, ref: succRunnerRef, headSha: succAttemptSha, baseSha: input.baseSha },
@@ -1426,8 +1432,21 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     instance: getActiveWorkflowInstance(succIssue.id)!,
     signal: new AbortController().signal,
   };
+  // Count polling intervals installed during the drive: the deleted legacy
+  // log sampler installed a recurring interval per attempt; a Runner-backed
+  // attempt must install none (transcript consumed once, after spawn).
+  const realSetInterval = globalThis.setInterval;
+  let intervalsCreated = 0;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const succOutcome: any = await runDeveloperEffect(succCtx as any, { deckCallTool: succDeckCallTool as any, spawn: succSpawn as any, github: succGithub as any });
+  globalThis.setInterval = ((...args: any[]) => { intervalsCreated += 1; return (realSetInterval as any)(...args); }) as typeof setInterval;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let succOutcome: any;
+  try {
+    succOutcome = await runDeveloperEffect(succCtx as any, { deckCallTool: succDeckCallTool as any, spawn: succSpawn as any, github: succGithub as any });
+  } finally {
+    globalThis.setInterval = realSetInterval;
+  }
+  assert.equal(intervalsCreated, 0, "developer effect installed no polling interval for the Runner attempt");
   assert.equal(succOutcome.kind, "clean_handoff", `Runner success must reach the review/PR handoff (${JSON.stringify(succOutcome)})`);
   assert.equal(succOutcome.headSha, succAttemptSha, "handoff names the verified Runner head");
   assert.equal(succOutcome.prNumber, 132, "handoff names the PR the coordinator opened");
@@ -1447,6 +1466,10 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     "effect import cleaned the fenced temp ref up after importing"
   );
   assert.equal(getWorkerSession(succSession.id)?.processPid ?? null, null, "effect recorded no local pid for the Runner attempt");
+  assert.ok(
+    listSessionActivityEvents(succSession.id).some((r) => r.callId === "tu_succ"),
+    "Runner transcript activity persisted by the one-shot flush (no polling loop)"
+  );
 
   // Stale lease completion: the ref still carries attemptSha, but the stale
   // result claims the superseded base as its head — import must reject.
