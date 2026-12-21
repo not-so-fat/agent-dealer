@@ -204,6 +204,10 @@ export const ReviewerBrowserProbeCleanup = z.object({
   childProcessesRemaining: z.number().int().nonnegative(),
   previewServerStopped: z.boolean(),
   detail: z.string(),
+  // NOT-1338: set when the prepared grant's revocation threw (storage
+  // failure — no durable pending row). Persisted in the manifest so a
+  // still-live bearer is never silently discarded; fails the probe.
+  grantRevocationError: z.string().optional(),
 });
 export type ReviewerBrowserProbeCleanup = z.infer<typeof ReviewerBrowserProbeCleanup>;
 
@@ -457,6 +461,9 @@ export function computeProbeStatus(opts: {
   if (!cleanup.tempDirRemoved) {
     return { status: "fail", reason: "cleanup left the disposable temp directory behind" };
   }
+  if (cleanup.grantRevocationError) {
+    return { status: "fail", reason: `cleanup failed to revoke the scoped grant: ${cleanup.grantRevocationError}` };
+  }
   const viewports = new Map(report.viewports.map((v) => [`${v.width}x${v.height}`, v]));
   const missingViewport = REVIEWER_BROWSER_VIEWPORTS.find((v) => !viewports.has(`${v.width}x${v.height}`));
   if (missingViewport) {
@@ -582,6 +589,15 @@ export function sanitizeProbeManifest(
 export interface ProbeDeckPreparation {
   mcpConfigPath: string;
   mcpEnv?: Record<string, string>;
+  /** NOT-1338: the prepared scoped grant — forwarded to the reviewer spawn (which consumes it) and revoked on release. */
+  deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  /**
+   * NOT-1338: the original preparation path displaced when the Playwright
+   * overlay replaces `mcpConfigPath` with its temp copy. Cleanup releases
+   * (revokes + deletes) this original and deletes the overlay separately,
+   * so the token-bearing prepared config is never abandoned.
+   */
+  originalMcpConfigPath?: string;
 }
 
 export interface ReviewerBrowserProbeDeps {
@@ -592,11 +608,20 @@ export interface ReviewerBrowserProbeDeps {
     runtime: Runtime;
     policy: PermissionPolicy;
     correlationId: string;
+    sessionId?: string | null;
   }) => Promise<
-    | { ok: true; mcpConfigPath: string; mcpEnv?: Record<string, string> }
+    | {
+        ok: true;
+        mcpConfigPath: string;
+        mcpEnv?: Record<string, string>;
+        deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+      }
     | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
   >;
-  releaseDeck: (opts: { mcpConfigPath: string }) => Promise<void>;
+  releaseDeck: (opts: {
+    mcpConfigPath: string;
+    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
+  }) => Promise<void>;
   createWorktree: typeof createRoleWorktree;
   removeWorktree: typeof safeRemoveWorktree;
   readHead: typeof revParseHead;
@@ -626,6 +651,9 @@ const defaultDeps: ReviewerBrowserProbeDeps = {
       runtime: opts.runtime,
       policy: opts.policy,
       correlationId: opts.correlationId,
+      // NOT-1338: scope the Deck-requested grant to this probe session (readonly reviewer profile).
+      profile: "readonly",
+      sessionId: opts.sessionId,
     }),
   releaseDeck: (opts) => releaseWorkerDeckConnection(opts),
   createWorktree: createRoleWorktree,
@@ -823,11 +851,34 @@ export async function runReviewerBrowserProbe(
   const logPath = reviewerSessionLogPath(`probe-${probeId}`);
 
   const finishCleanup = async (): Promise<ReviewerBrowserProbeCleanup> => {
+    // NOT-1338: a release failure (revocation storage failure — no durable
+    // pending row, grant still live at Deck) is recorded on the cleanup
+    // facts persisted in the manifest and fails the probe, instead of
+    // being swallowed best-effort while ownership of the bearer is lost.
+    // Remaining cleanup still runs.
+    let grantRevocationError: string | undefined;
     if (deck) {
+      // NOT-1338: when the Playwright overlay displaced the prepared config,
+      // release the ORIGINAL path (revoke + delete the bearer-bearing file)
+      // and delete the temp overlay separately — even if release throws.
+      const releasePath = deck.originalMcpConfigPath ?? deck.mcpConfigPath;
+      const overlayPath = deck.originalMcpConfigPath ? deck.mcpConfigPath : null;
       try {
-        await d.releaseDeck({ mcpConfigPath: deck.mcpConfigPath });
-      } catch {
-        // best-effort
+        // NOT-1338: release revokes the prepared grant terminally.
+        await d.releaseDeck({ mcpConfigPath: releasePath, deckGrant: deck.deckGrant });
+      } catch (err) {
+        grantRevocationError =
+          `grant ${deck.deckGrant?.id ?? "unknown"} revocation failed — no durable pending row persisted; ` +
+          `remains live at Deck until expiry, revoke by id: ${err instanceof Error ? err.message : String(err)}`;
+        console.error(`[reviewer-browser-probe] ${grantRevocationError}`);
+      } finally {
+        if (overlayPath) {
+          try {
+            fs.rmSync(overlayPath, { recursive: true, force: true });
+          } catch {
+            // best-effort; the overlay also lives under the temp dir removed below
+          }
+        }
       }
     }
     if (worktreePath) {
@@ -853,7 +904,9 @@ export async function runReviewerBrowserProbe(
       previewServerStopped: true,
       detail:
         "probe v1 starts no harness-owned preview server (preview ownership is defined " +
-        "in the evaluation doc); child-process check covers the spawned reviewer CLI",
+        "in the evaluation doc); child-process check covers the spawned reviewer CLI" +
+        (grantRevocationError ? ` Grant revocation FAILED: ${grantRevocationError}` : ""),
+      ...(grantRevocationError ? { grantRevocationError } : {}),
     };
   };
 
@@ -873,6 +926,7 @@ export async function runReviewerBrowserProbe(
       runtime: opts.runtime,
       policy,
       correlationId: probeId,
+      sessionId: probeId,
     });
     if (!prepared.ok) {
       const cleanup = await finishCleanup();
@@ -905,7 +959,9 @@ export async function runReviewerBrowserProbe(
         reason: `deck preflight ${prepared.kind}: ${prepared.reason}`,
       });
     }
-    deck = { mcpConfigPath: prepared.mcpConfigPath, mcpEnv: prepared.mcpEnv };
+    // NOT-1338: retain the prepared grant — the reviewer spawn consumes it
+    // and cleanup revokes it (never discarded here).
+    deck = { mcpConfigPath: prepared.mcpConfigPath, mcpEnv: prepared.mcpEnv, deckGrant: prepared.deckGrant };
 
     // Evaluation-only Playwright overlay (NOT production config): copy the
     // materialized deck config into the probe temp dir and add one stdio
@@ -944,7 +1000,9 @@ export async function runReviewerBrowserProbe(
         server: opts.playwrightServer,
       });
       if (overlaid.ok) {
-        deck = { mcpConfigPath: overlaid.mcpConfigPath, mcpEnv: overlaid.mcpEnv ?? deck.mcpEnv };
+        // NOT-1338: retain the original preparation path — cleanup releases
+        // it (and the grant) while deleting this temp overlay separately.
+        deck = { mcpConfigPath: overlaid.mcpConfigPath, mcpEnv: overlaid.mcpEnv ?? deck.mcpEnv, deckGrant: deck.deckGrant, originalMcpConfigPath: deck.mcpConfigPath };
       } else {
         const cleanup = await finishCleanup();
         return unexecutedProbeManifest({
@@ -1006,6 +1064,11 @@ export async function runReviewerBrowserProbe(
       timeoutMs,
       mcpConfigPath: deck.mcpConfigPath,
       mcpEnv: deck.mcpEnv,
+      // NOT-1338: the spawn consumes the prepared grant terminally.
+      deckId: opts.deckId,
+      deckGrant: deck.deckGrant,
+      requireDeckGrant: Boolean(deck.deckGrant),
+      deckGrantProfile: "readonly",
       logPath,
       signal: opts.signal,
       onSpawn: (pid) => {

@@ -609,6 +609,7 @@ test("playwright overlay extends a scoped codex home without touching the origin
 
 test("runner uses injected seams and appends lifecycle controls (no real spawn)", async () => {
   const report = validReport();
+  let expectedDeck: string | null | undefined;
   const manifest = await runReviewerBrowserProbe(
     {
       runtime: "claude_code",
@@ -627,7 +628,8 @@ test("runner uses injected seams and appends lifecycle controls (no real spawn)"
       readHead: (async () => HEAD) as never,
       readRuntimeVersion: async () => "claude 9.9.9",
       now: () => new Date("2026-10-08T00:00:00.000Z"),
-      spawn: (async (input: { runtime: string; policy: { worktreeWrite: boolean; outboundMutation: boolean }; prompt: string; mcpConfigPath?: string }) => {
+      spawn: (async (input: { deckId?: string | null; runtime: string; policy: { worktreeWrite: boolean; outboundMutation: boolean }; prompt: string; mcpConfigPath?: string }) => {
+        expectedDeck = input.deckId;
         // The runner drives the REAL reviewer spawn SHAPE: reviewer policy, the
         // probe prompt, the detached worktree cwd, and the deck config.
         assert.equal(input.runtime, "claude_code");
@@ -644,6 +646,7 @@ test("runner uses injected seams and appends lifecycle controls (no real spawn)"
       }) as never,
     }
   );
+  assert.equal(expectedDeck, "deck-1");
   assert.equal(manifest.status, "pass");
   assert.equal(manifest.headSha, HEAD);
   assert.equal(manifest.verdictBinding.headShaVerified, true);
@@ -652,6 +655,111 @@ test("runner uses injected seams and appends lifecycle controls (no real spawn)"
   for (const id of REVIEWER_NEGATIVE_CONTROL_IDS) assert.ok(ids.includes(id), `manifest covers ${id}`);
   assert.equal(manifest.cleanup.tempDirRemoved, true);
   assert.equal(manifest.cleanup.childProcessesRemaining, 0);
+
+  // NOT-1338 repair r3: a grant revocation storage failure during release
+  // (no durable pending row) must fail the probe with the failure recorded
+  // in the persisted cleanup facts — not a swallowed best-effort catch
+  // leaving a live bearer unowned while the probe passes.
+  const storageManifest = await runReviewerBrowserProbe(
+    {
+      runtime: "claude_code",
+      contract: "direct",
+      repoPath: "/tmp/fake-repo",
+      headSha: HEAD,
+      deckId: "deck-1",
+      probeId: "probe-runner-storage-1",
+      timeoutMs: 60_000,
+    },
+    {
+      createWorktree: (async () => ({ path: "/tmp/fake-repo-wt", role: "reviewer", ref: HEAD, detached: true })) as never,
+      removeWorktree: (async () => ({ removed: true })) as never,
+      prepareDeck: (async () => ({
+        ok: true,
+        mcpConfigPath: "/tmp/fake-deck.json",
+        deckGrant: { id: "ag_probe_storage_1" },
+      })) as never,
+      releaseDeck: async () => {
+        throw new Error("deck_job_grant_storage_error: revocation state could not be persisted");
+      },
+      readHead: (async () => HEAD) as never,
+      readRuntimeVersion: async () => "claude 9.9.9",
+      now: () => new Date("2026-10-08T00:00:00.000Z"),
+      spawn: (async () => ({
+        exitCode: 0,
+        transcript: `preamble\n\`\`\`json\n${JSON.stringify(report)}\n\`\`\`\n`,
+        logPath: "/tmp/fake.ndjson",
+        timedOut: false,
+      })) as never,
+    }
+  );
+  assert.equal(storageManifest.status, "fail", "probe must not pass over a live, unowned grant");
+  assert.match(storageManifest.statusReason, /revoke the scoped grant/);
+  assert.match(storageManifest.cleanup.grantRevocationError ?? "", /ag_probe_storage_1/);
+  assert.match(storageManifest.cleanup.grantRevocationError ?? "", /revoke by id/);
+});
+
+// NOT-1338 repair: a successful Playwright overlay replaces deck.mcpConfigPath
+// with the temp overlay; cleanup must still release (revoke + delete) the
+// ORIGINAL preparation path that carries the scoped bearer, and delete the
+// overlay separately — never abandon the original.
+test("playwright-mcp overlay releases the original prepared config (NOT-1338)", async () => {
+  const origDir = fs.mkdtempSync(path.join(os.tmpdir(), "probe-overlay-orig-"));
+  const originalPath = path.join(origDir, "claude.json");
+  const releasedPaths: string[] = [];
+  try {
+    fs.writeFileSync(
+      originalPath,
+      JSON.stringify({ mcpServers: { "agent-deck": { url: "http://127.0.0.1:42220/mcp" } } })
+    );
+    const report = validReport();
+    const manifest = await runReviewerBrowserProbe(
+      {
+        runtime: "claude_code",
+        contract: "playwright-mcp",
+        repoPath: "/tmp/fake-repo",
+        headSha: HEAD,
+        deckId: "deck-1",
+        probeId: "probe-overlay-release-1",
+        timeoutMs: 60_000,
+        playwrightServer: { command: "npx", args: ["@playwright/mcp@1.2.3"] },
+      },
+      {
+        createWorktree: (async () => ({ path: "/tmp/fake-repo-wt", role: "reviewer", ref: HEAD, detached: true })) as never,
+        removeWorktree: (async () => ({ removed: true })) as never,
+        prepareDeck: (async () => ({
+          ok: true,
+          mcpConfigPath: originalPath,
+          deckGrant: { id: "ag_probe_overlay_1" },
+        })) as never,
+        // Mirror the real release: delete exactly the path handed to it.
+        releaseDeck: async (opts: { mcpConfigPath: string }) => {
+          releasedPaths.push(opts.mcpConfigPath);
+          fs.rmSync(opts.mcpConfigPath, { recursive: true, force: true });
+        },
+        readHead: (async () => HEAD) as never,
+        readRuntimeVersion: async () => "claude 9.9.9",
+        now: () => new Date("2026-10-08T00:00:00.000Z"),
+        spawn: (async (input: { mcpConfigPath?: string }) => {
+          assert.ok(input.mcpConfigPath && input.mcpConfigPath !== originalPath, "spawn uses the overlay path");
+          assert.ok(fs.existsSync(input.mcpConfigPath), "overlay exists during spawn");
+          return {
+            exitCode: 0,
+            transcript: `preamble\n\`\`\`json\n${JSON.stringify(report)}\n\`\`\`\n`,
+            logPath: "/tmp/fake.ndjson",
+            timedOut: false,
+          };
+        }) as never,
+      }
+    );
+    assert.equal(manifest.status, "pass");
+    assert.deepEqual(releasedPaths, [originalPath], "release handed the original preparation path");
+    assert.equal(fs.existsSync(originalPath), false, "original token-bearing config deleted");
+    const overlayPath = manifest.launch.mcpConfigPath;
+    assert.ok(overlayPath && overlayPath !== originalPath, "launch recorded the overlay path");
+    assert.equal(fs.existsSync(overlayPath), false, "temporary overlay deleted");
+  } finally {
+    fs.rmSync(origDir, { recursive: true, force: true });
+  }
 });
 
 test("runner records not_run when the transcript carries no report", async () => {

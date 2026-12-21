@@ -51,9 +51,10 @@ after(() => resetEffectHandlers());
 
 /** NOT-149: agents always carry a deckId; hermetic effect tests stub get_bound_deck. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-const okDeckCallTool = async (_name: string, _args: Record<string, unknown>) => ({
+import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
+const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
   content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-});
+}));
 
 let repo: string;
 let remote: string;

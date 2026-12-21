@@ -88,9 +88,10 @@ after(() => {
 });
 
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-const okDeckCallTool = async (_name: string, _args: Record<string, unknown>) => ({
+import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
+const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
   content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-});
+}));
 
 async function makeIssue(): Promise<string> {
   const dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });

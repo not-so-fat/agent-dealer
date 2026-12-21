@@ -23,6 +23,7 @@ import {
 } from "./session-timeouts.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
+import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
 import {
   museIdleMinutes,
   museStallMetadata,
@@ -356,6 +357,7 @@ async function runLingeringMuse(opts: {
     process.env.MUSE_TERMINAL_GRACE_MS = opts.graceMs;
     process.env.MUSE_IDLE_TIMEOUT_MS = "0";
     const result = await runMuseDeveloperSession({
+      grantIssuer: createFakeWorkerDeckGrantIssuer(),
       sessionId: opts.sessionId,
       runtime: "muse_code",
       policy: { worktreeWrite: true } as never,
@@ -450,6 +452,66 @@ test(
   }
 );
 
+// NOT-1338 repair: work after the child exits (raw-log read, parse, normalized
+// log write) must not discard a locally issued grant. A logPath in a missing
+// directory makes writeMuseNormalizedLog throw ENOENT after a successful
+// spawn; the grant must still be revoked exactly once and the primary
+// processing error must surface.
+test(
+  "a post-spawn processing failure still revokes a locally issued grant (NOT-1338)",
+  { timeout: 15_000 },
+  async () => {
+    const keys = [
+      "MUSE_CLI",
+      "FAKE_MUSE_SCENARIO",
+      "META_API_KEY",
+      "AGENT_DEALER_HOME",
+      "MUSE_TERMINAL_GRACE_MS",
+      "MUSE_IDLE_TIMEOUT_MS",
+    ] as const;
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const wt = lingerScratchWorktree();
+    const dealerHome = fs.mkdtempSync(path.join(LINGER_HOME, "home-"));
+    const issuer = createFakeWorkerDeckGrantIssuer();
+    try {
+      process.env.MUSE_CLI = FAKE_MUSE;
+      process.env.FAKE_MUSE_SCENARIO = "success";
+      process.env.META_API_KEY = "mk-test-postprocess-key";
+      process.env.AGENT_DEALER_HOME = dealerHome;
+      process.env.MUSE_TERMINAL_GRACE_MS = "0";
+      process.env.MUSE_IDLE_TIMEOUT_MS = "0";
+      await assert.rejects(
+        runMuseDeveloperSession({
+          grantIssuer: issuer,
+          sessionId: "00000000-0000-4000-8000-000000000346",
+          runtime: "muse_code",
+          policy: { worktreeWrite: true } as never,
+          model: MUSE_CODE_CONTRIBUTOR_MODEL,
+          deckId: "00000000-0000-4000-a000-000000000099",
+          agentDeckUrl: TEST_DECK_MCP_URL,
+          prompt: "Implement it",
+          cwd: wt,
+          timeoutMs: 20_000,
+          // Parent directory never created: spawnCli logs the stream error
+          // and still returns the transcript, then the normalized-log write
+          // throws ENOENT in post-processing.
+          logPath: path.join(dealerHome, "missing-dir", "muse-postprocess.ndjson"),
+        }),
+        /ENOENT/,
+      );
+      assert.equal(issuer.issuedIds.length, 1, "one locally issued grant");
+      assert.deepEqual(issuer.cleanupIds, issuer.issuedIds, "grant revoked despite the post-spawn failure");
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k];
+      }
+      fs.rmSync(wt, { recursive: true, force: true });
+      fs.rmSync(dealerHome, { recursive: true, force: true });
+    }
+  },
+);
+
 test("createMusePrimaryTerminalMatcher is what Muse wires for terminalGrace", () => {
   // Sanity: the factory exists and matches the shape spawnCli expects.
   const m = createMusePrimaryTerminalMatcher();
@@ -503,6 +565,7 @@ async function runSelectedMuse(opts: {
     let error: Error | null = null;
     try {
       result = await runMuseDeveloperSession({
+        grantIssuer: createFakeWorkerDeckGrantIssuer(),
         sessionId: opts.sessionId,
         runtime: "muse_code",
         policy: { worktreeWrite: true } as never,

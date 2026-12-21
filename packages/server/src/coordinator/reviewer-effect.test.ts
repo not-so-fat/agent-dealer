@@ -59,6 +59,7 @@ function stubUnknownLiveProbe(): void {
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
+const { ScopedDeckGrant } = await import("../runners/scoped-grant.js");
 const { realDeveloperSpawn, realReviewerSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
 type SpawnFn = typeof realDeveloperSpawn;
@@ -131,14 +132,15 @@ function issueBranchName(issueId: string): string {
 /** NOT-149: agents always carry a deckId; effect tests that do not exercise Deck failures
  * inject a get_bound_deck stub that reports the test deck as bound. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-const okDeckCallTool = async (name: string, _args: Record<string, unknown>) => ({
+import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
+const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
   content: [
     {
       type: "text" as const,
       text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
     },
   ],
-});
+}));
 
 /** NOT-1117: one shared dev/reviewer agent pair for the plain makeIssue path
  * (created once, reused by every test — agents are read-only during a run).
@@ -363,8 +365,22 @@ test("approved: the coordinator verifies the pinned SHA, publishes the review, a
   const issueId = await makeIssue();
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  let gateError: unknown;
+  const spawn: ReviewerSpawnFn = async (input) => {
+    const grant = input.deckGrant!;
+    const wrongDeck = new ScopedDeckGrant({ ...grant.grant, defaultDeck: "another-deck" }, grant.issuer);
+    // Stop before any child even if the real adapter accidentally accepts the wrong deck.
+    wrongDeck.consume = () => { throw new Error("wrong deck reached consumption"); };
+    try {
+      await realReviewerSpawn({ ...input, deckGrant: wrongDeck });
+    } catch (error) {
+      gateError = error;
+    }
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
   await pump(1);
+  assert.match(String(gateError), /defaultDeck does not match the requested scope/);
 
   const issue = getIssue(issueId)!;
   assert.equal(issue.status, "final_review");
@@ -654,10 +670,14 @@ test("deck_failure: reviewer preflight preserves and routes the failing deck bin
       return verdictSpawn({ verdict: "approved" })(input);
     },
     github,
-    deckCallTool: async () => ({
-      isError: true,
-      content: [{ type: "text", text: "deck bind refused" }],
-    }),
+    deckCallTool: async (name, args) => {
+      const grant = deckGrantChannelResult(name, args);
+      if (grant) return grant;
+      return {
+        isError: true,
+        content: [{ type: "text", text: "deck bind refused" }],
+      };
+    },
   });
 
   assert.equal(spawnCalled, false, "failed deck preflight must stop before reviewer spawn");

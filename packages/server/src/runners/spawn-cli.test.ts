@@ -821,3 +821,196 @@ test("spawnCli without sessionId leaves the child environment unchanged", async 
   // contains "agent-dealer-session" (sandbox scratch roots do).
   assert.ok(result.transcript.includes(`TMPDIR=${process.env.TMPDIR ?? ""}`));
 });
+
+// NOT-1338: one boundary scenario over the REAL runtime profile materializers
+// and the spawnCli gate. Absent/mismatched grants prevent spawn (no child, no
+// log); every runtime config (claude `--mcp-config`, codex `CODEX_HOME`
+// config.toml, cursor `.cursor/mcp.json`, Muse settings.json) carries the
+// authority-issued scoped grant and omits Authorization/admin; a scoped grant
+// spawns exactly once with no admin/unrelated env reaching the child;
+// terminal reuse (consumed, then revoked) fails. Structural casts keep the
+// pre-fix run failing on assertions, not types/imports.
+test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-1338)", async (t) => {
+  const fakeMod = await import("../test-support/worker-grant-fake.js").catch((err) => {
+    assert.fail(`worker grant fake must exist for the NOT-1338 boundary: ${(err as Error).message}`);
+  });
+  const { createFakeWorkerDeckGrantIssuer } = fakeMod as unknown as {
+    createFakeWorkerDeckGrantIssuer: (opts?: { failRevoke?: boolean }) => Record<string, never>;
+  };
+  const loose = (v: unknown): never => v as never;
+  const grants = createFakeWorkerDeckGrantIssuer() as unknown as {
+    issueLocal: (scope: Record<string, unknown>) => Promise<{
+      id: string; token: string; expiresAtMs: number; grant: { id: string; token: string };
+      revoke: () => Promise<unknown>;
+    }>;
+    cleanupIds: string[];
+    issuedIds: string[];
+  };
+  const { prepareWorkerDeckConnection, releaseWorkerDeckConnection } = await import("../adapters/agent-deck-bind.js");
+  const { prepareMuseAttempt } = await import("./muse-config.js");
+  const { createMuseFixtureScratchDir } = await import("../test-support/muse-fixture-scratch.js");
+  const { execFileSync } = await import("node:child_process");
+  const { roleCeiling } = await import("@agent-dealer/shared");
+
+  const DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+  const SESSION = "11111111-2222-4333-8444-555555555555";
+  const OTHER_SESSION = "22222222-3333-4444-8555-666666666666";
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-grant-1338-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sentinels = ["LINEAR_API_KEY", "AGENT_DEALER_API_TOKEN", "META_API_KEY"] as const;
+  const saved = new Map(sentinels.map((k) => [k, process.env[k]]));
+  for (const k of sentinels) process.env[k] = `${k.toLowerCase()}-sentinel-1338`;
+  t.after(() => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const okTool = async (name: string) =>
+    name === "get_bound_deck"
+      ? { content: [{ type: "text", text: JSON.stringify({ id: DECK }) }] }
+      : { content: [{ type: "text", text: JSON.stringify({ id: "pb-1" }) }] };
+
+  // (a) Absent grant prevents spawn: no child, no log file.
+  const absentLog = path.join(dir, "absent.ndjson");
+  await assert.rejects(
+    spawnCli("grant-absent", process.execPath, ["-e", "process.exit(0)"], process.cwd(),
+      loose({ logPath: absentLog, timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION, requireDeckGrant: true })),
+    /deck_job_grant_missing/,
+    "absent grant must prevent spawn",
+  );
+  assert.equal(fs.existsSync(absentLog), false, "absent grant: no log/child was created");
+
+  // (b) Real runtime configs carry the scoped grant, never Authorization/admin.
+  const claudePrepared = await prepareWorkerDeckConnection(loose({
+    deckId: DECK, worktreePath: dir, runtime: "claude_code", policy: roleCeiling("developer"),
+    profile: "edit", sessionId: SESSION, grantIssuer: grants, verifyCallTool: okTool,
+  }));
+  assert.equal(claudePrepared.ok, true, "claude prepare succeeds under a scoped grant");
+  if (claudePrepared.ok) {
+    const headers = JSON.parse(fs.readFileSync(claudePrepared.mcpConfigPath, "utf8")).mcpServers["agent-deck"].headers;
+    assert.equal(headers["x-agent-deck-grant"], claudePrepared.deckGrant.token, "claude config carries the grant");
+    assert.equal(headers.Authorization, undefined, "claude config carries no Authorization");
+    await releaseWorkerDeckConnection({ mcpConfigPath: claudePrepared.mcpConfigPath, deckGrant: claudePrepared.deckGrant });
+    assert.ok(grants.cleanupIds.includes(claudePrepared.deckGrant.id), "claude release revokes");
+  }
+  const codexPrepared = await prepareWorkerDeckConnection(loose({
+    deckId: DECK, worktreePath: dir, runtime: "codex_local", policy: roleCeiling("developer"),
+    profile: "edit", sessionId: SESSION, grantIssuer: grants, verifyCallTool: okTool,
+  }));
+  assert.equal(codexPrepared.ok, true, "codex prepare succeeds under a scoped grant");
+  if (codexPrepared.ok) {
+    const toml = fs.readFileSync(path.join(codexPrepared.mcpConfigPath, "config.toml"), "utf8");
+    assert.match(toml, /x-agent-deck-grant = "adg_/, "codex config carries the grant");
+    assert.doesNotMatch(toml, /Authorization/, "codex config carries no Authorization");
+    await releaseWorkerDeckConnection({ mcpConfigPath: codexPrepared.mcpConfigPath, deckGrant: codexPrepared.deckGrant });
+  }
+  const cursorRepo = path.join(dir, "cursor-wt");
+  fs.mkdirSync(cursorRepo, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: cursorRepo });
+  const cursorPrepared = await prepareWorkerDeckConnection(loose({
+    deckId: DECK, worktreePath: cursorRepo, runtime: "cursor_local", policy: roleCeiling("reviewer"),
+    profile: "readonly", sessionId: SESSION, grantIssuer: grants, verifyCallTool: okTool,
+  }));
+  assert.equal(cursorPrepared.ok, true, "cursor prepare succeeds under a scoped grant");
+  if (cursorPrepared.ok) {
+    const headers = JSON.parse(fs.readFileSync(cursorPrepared.mcpConfigPath, "utf8")).mcpServers["agent-deck"].headers;
+    assert.equal(headers["x-agent-deck-grant"], cursorPrepared.deckGrant.token, "cursor config carries the grant");
+    assert.equal(headers.Authorization, undefined, "cursor config carries no Authorization");
+    await releaseWorkerDeckConnection({ mcpConfigPath: cursorPrepared.mcpConfigPath, deckGrant: cursorPrepared.deckGrant });
+  }
+  const museRoot = createMuseFixtureScratchDir(path.resolve(import.meta.dirname, "../../.."), ".dealer-grant-muse-");
+  t.after(() => fs.rmSync(museRoot, { recursive: true, force: true }));
+  const museWt = path.join(museRoot, "wt");
+  fs.mkdirSync(museWt, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: museWt });
+  const museBase = path.join(museRoot, "attempt-base");
+  fs.mkdirSync(museBase, { recursive: true });
+  const museGrant = await grants.issueLocal({
+    deckId: DECK, workspaceRoot: museWt, runtime: "muse_code", sessionId: SESSION, profile: "edit",
+  });
+  const attempt = prepareMuseAttempt(loose({
+    role: "developer", worktreePath: museWt, baseDir: museBase,
+    agentDeck: { url: "http://127.0.0.1:42220/mcp", deckId: DECK, workspace: museWt, grantToken: museGrant.token },
+    credential: { kind: "api-key", apiKey: "mk-grant-fixture-key-0123456789" },
+    sessionId: SESSION, prompt: "grant boundary fixture", maxModelSteps: 5, model: "muse-spark-1.3-contributor",
+  }));
+  try {
+    const mcp = (attempt.settings as { mcpServers: Record<string, { headers: Record<string, string> }> }).mcpServers["agent-deck"]!;
+    assert.equal(mcp.headers["x-agent-deck-grant"], museGrant.token, "Muse settings carry the grant");
+    assert.equal(mcp.headers.Authorization, undefined, "Muse settings carry no Authorization");
+  } finally {
+    attempt.cleanup();
+    await museGrant.revoke();
+  }
+  assert.ok(grants.cleanupIds.includes(museGrant.id), "Muse grant revoked after probe settings");
+
+  // (c) A scoped grant spawns exactly once; no admin/unrelated env reaches the child.
+  // Advance time across the await in acquireSpawnSlot, before its continuation runs.
+  const expiring = await grants.issueLocal({
+    deckId: DECK, workspaceRoot: process.cwd(), runtime: "claude_code", sessionId: SESSION, profile: "edit",
+  });
+  const expiredLog = path.join(dir, "expired.ndjson");
+  const pending = spawnCli("grant-expiring", process.execPath, ["-e", "process.exit(0)"], process.cwd(),
+    loose({ logPath: expiredLog, timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION,
+      deckGrant: expiring, requireDeckGrant: true }));
+  const clock = t.mock.method(Date, "now", () => expiring.expiresAtMs);
+  try {
+    await assert.rejects(pending, /expired/, "grant expiring during slot acquisition must prevent spawn");
+    assert.equal(fs.existsSync(expiredLog), false, "expired grant must not open a log");
+  } finally {
+    clock.mock.restore();
+    await expiring.revoke();
+  }
+
+  const spawnGrant = await grants.issueLocal({
+    deckId: DECK, workspaceRoot: process.cwd(), runtime: "claude_code", sessionId: SESSION, profile: "edit",
+  });
+  const ok = await spawnCli("grant-ok", process.execPath,
+    ["-e", "console.log(JSON.stringify(process.env))"], process.cwd(),
+    loose({
+      logPath: path.join(dir, "ok.ndjson"), timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION,
+      deckGrant: spawnGrant, requireDeckGrant: true,
+      deckGrantExpected: { deckId: DECK, workspaceRoot: process.cwd(), profile: "edit" },
+    }));
+  assert.equal(ok.exitCode, 0, "scoped grant spawns");
+  const childEnv = JSON.parse(ok.transcript) as Record<string, string>;
+  for (const k of sentinels) assert.equal(k in childEnv, false, `${k} must not reach the child`);
+  assert.equal(JSON.stringify(childEnv).includes(spawnGrant.token), false, "grant token stays in config headers, never env/log env dump");
+
+  // (d) Terminal reuse fails: consumed grant, then revoked grant.
+  await assert.rejects(
+    spawnCli("grant-reuse", process.execPath, ["-e", "process.exit(0)"], process.cwd(),
+      loose({
+        logPath: path.join(dir, "reuse.ndjson"), timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION,
+        deckGrant: spawnGrant, requireDeckGrant: true,
+        deckGrantExpected: { deckId: DECK, workspaceRoot: process.cwd(), profile: "edit" },
+      })),
+    /already consumed/, "consumed grant cannot authorize a second spawn",
+  );
+  await spawnGrant.revoke();
+  await assert.rejects(
+    spawnCli("grant-revoked", process.execPath, ["-e", "process.exit(0)"], process.cwd(),
+      loose({
+        logPath: path.join(dir, "revoked.ndjson"), timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION,
+        deckGrant: spawnGrant, requireDeckGrant: true,
+        deckGrantExpected: { deckId: DECK, workspaceRoot: process.cwd(), profile: "edit" },
+      })),
+    /revoked/, "revoked grant cannot authorize a spawn",
+  );
+
+  // (e) Mismatched grant (other session) prevents spawn.
+  const wrongGrant = await grants.issueLocal({
+    deckId: DECK, workspaceRoot: process.cwd(), runtime: "claude_code", sessionId: OTHER_SESSION, profile: "edit",
+  });
+  await assert.rejects(
+    spawnCli("grant-mismatch", process.execPath, ["-e", "process.exit(0)"], process.cwd(),
+      loose({
+        logPath: path.join(dir, "mismatch.ndjson"), timeoutMs: 5000, runtime: "claude_code", sessionId: SESSION,
+        deckGrant: wrongGrant, requireDeckGrant: true,
+        deckGrantExpected: { deckId: DECK, workspaceRoot: process.cwd(), profile: "edit" },
+      })),
+    /does not match/, "mismatched grant must prevent spawn",
+  );
+  await wrongGrant.revoke();
+});

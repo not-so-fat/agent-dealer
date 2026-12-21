@@ -13,8 +13,14 @@ import {
   releaseSpawnSlot,
   unregisterChild,
 } from "./process-registry.js";
+import {
+  requireUsableDeckGrant,
+  type ScopedDeckGrant,
+  type WorkerDeckGrantExpected,
+} from "./scoped-grant.js";
 
 export { getActiveLogPath, killRunProcess } from "./process-registry.js";
+export type { RunnerDeckGrantPayload, ScopedDeckGrant, WorkerDeckGrantIssuer } from "./scoped-grant.js";
 
 /**
  * NOT-1335: the only ambient variables a spawned worker CLI inherits by default.
@@ -159,6 +165,17 @@ export async function spawnCli(
      */
     exactEnv?: boolean;
     /**
+     * NOT-1338: the attempt's scoped Deck grant. When supplied it is validated
+     * fail-closed and consumed terminally before any child exists — a revoked,
+     * consumed, expired or out-of-scope grant (or, with `requireDeckGrant`, an
+     * absent one) throws a coded `deck_job_grant_*` error instead of spawning.
+     */
+    deckGrant?: ScopedDeckGrant;
+    /** NOT-1338: when true, an absent `deckGrant` prevents the spawn entirely. */
+    requireDeckGrant?: boolean;
+    /** NOT-1338: explicit scope expectations for the grant gate (merged over runtime/sessionId). */
+    deckGrantExpected?: WorkerDeckGrantExpected;
+    /**
      * NOT-278: payload written once to the child's stdin, then closed. Carries the Muse
      * API key (`--api-key-stdin`) or a worker prompt without putting it in argv.
      * Never logged or echoed; defaults to no stdin payload (`stdio: ["ignore", ...]`).
@@ -271,6 +288,16 @@ export async function spawnCli(
   }
   await acquireSpawnSlot();
   try {
+    // A queued grant can expire or be revoked while waiting for capacity.
+    // Consume it after the wait, before opening the log or spawning a child.
+    if (opts.deckGrant !== undefined || opts.requireDeckGrant) {
+      const expected: WorkerDeckGrantExpected = {
+        runtime: opts.runtime,
+        sessionId: opts.sessionId,
+        ...opts.deckGrantExpected,
+      };
+      requireUsableDeckGrant(opts.deckGrant, expected).consume(expected);
+    }
     return await new Promise<SpawnCliResult>((resolve, reject) => {
       const stdoutChunks: string[] = [];
       const stderrChunks: string[] = [];

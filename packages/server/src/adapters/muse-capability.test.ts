@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMuseFixtureScratchDir } from "../test-support/muse-fixture-scratch.js";
+import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 // NOT-1191: from dist/, tsc leaves no .mjs fixture next to the compiled test — fall back
@@ -1126,6 +1127,8 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         | { ok: true }
         | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
       >;
+      /** NOT-1338 repair: named issuer so probe-grant cleanup is assertable. */
+      grantIssuer?: ReturnType<typeof createFakeWorkerDeckGrantIssuer>;
     } = {}
   ): Promise<ProbeResult> {
     const env: Record<string, string> = {
@@ -1156,6 +1159,8 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         checkDeckHealth,
         listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
+        // NOT-1338: the test Deck issues the probe grant in-memory.
+        grantIssuer: opts.grantIssuer ?? createFakeWorkerDeckGrantIssuer(),
       };
       return opts.model !== undefined
         ? await defaultMuseCapabilityProbe(opts.version ?? NEW, opts.model, hooks)
@@ -1207,8 +1212,41 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
 
   test("a session that runs its shell command is capable", async () => {
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
-    assert.deepEqual(await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }), { status: "capable" });
+    // NOT-1338 repair: the default verify hook returns ok without a grant,
+    // so the probe session issues locally inside runMuseDeveloperSession —
+    // a successful probe must still revoke that grant (named issuer).
+    const probeGrants = createFakeWorkerDeckGrantIssuer();
+    assert.deepEqual(
+      await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { grantIssuer: probeGrants }),
+      { status: "capable" }
+    );
     assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
+    assert.deepEqual(probeGrants.issuedIds.length, 1, "probe issued exactly one local grant");
+    assert.deepEqual(probeGrants.cleanupIds, probeGrants.issuedIds, "successful probe revokes its locally issued grant");
+    assert.deepEqual(probeGrants.pendingIds, [], "successful probe leaves no pending cleanup");
+    // NOT-1338 repair r3: a revocation storage failure (no durable pending
+    // row) must override the capable verdict — never report capable over a
+    // still-live grant whose ownership was just discarded.
+    const storageGrants = createFakeWorkerDeckGrantIssuer({ failRevokeStorage: true });
+    const storageResult = await probeWith("capability-shell", {}, {
+      grantIssuer: storageGrants,
+      verifyDeck: (async (args: { deckId: string; worktreePath: string; sessionId: string }) => ({
+        ok: true as const,
+        deckGrant: await storageGrants.issueLocal({
+          deckId: args.deckId,
+          workspaceRoot: args.worktreePath,
+          runtime: "muse_code",
+          sessionId: args.sessionId,
+          profile: "edit",
+        }),
+      })) as never,
+    });
+    assert.equal(storageResult.status, "error", "capable must not stand over a live, unowned grant");
+    const storageDetail = (storageResult as { detail?: string }).detail ?? "";
+    assert.match(storageDetail, /revocation failed/, "cleanup failure surfaces in the probe result");
+    assert.ok(storageDetail.includes(storageGrants.issuedIds[0]!), "result names the live grant for by-id revocation");
+    assert.match(storageDetail, /probe result was capable/, "the overridden verdict is preserved for diagnosis");
+    assert.deepEqual(storageGrants.cleanupIds, [], "storage failure persisted no cleanup record");
   });
 
   test("a session that completes without a shell call is missing shell/write", async () => {
@@ -1362,6 +1400,7 @@ describe("deck-enabled developer sessions always use the isolated exec lane", { 
       const { execFileSync } = await import("node:child_process");
       execFileSync("git", ["init", "-q"], { cwd: dir });
       const run = await runMuseDeveloperSession({
+        grantIssuer: createFakeWorkerDeckGrantIssuer(),
         sessionId: randomUUID(),
         runtime: "muse_code",
         policy: {} as never,
