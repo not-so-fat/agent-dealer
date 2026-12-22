@@ -115,8 +115,12 @@ export type RunnerPlacement = "host:mac" | "host:vps";
 /** Capabilities a portable (`host:mac`) attempt may declare. Anything else is
  * unsafe portable input: a node advertises a fixed capability set, and an
  * undeclared/unknown requirement would either never fit or silently widen
- * the job beyond a disposable coding attempt. */
-export const PORTABLE_RUNNER_CAPABILITIES: readonly string[] = ["agent", "shell", "read", "write"];
+ * the job beyond a disposable coding attempt. The production node service
+ * enrolls with exactly `read`/`write` (agent-runner `service.js`), and the
+ * Runner placement evaluator rejects a job when any requested capability
+ * is absent — so `agent`/`shell` here would make a portable attempt
+ * unclaimable on every real node. */
+export const PORTABLE_RUNNER_CAPABILITIES: readonly string[] = ["read", "write"];
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
@@ -353,9 +357,30 @@ export class RunnerConfigError extends Error {
   }
 }
 
+/**
+ * Terminal refusal to submit a verification job over the agent-runner CLI:
+ * the Runner node has no trusted command-executor role — it ignores
+ * `dealerJob` and launches an agent from `job.prompt`, so per-command
+ * outcomes could only ever be whatever the agent voluntarily reported.
+ * Trusted `VerificationJobV1` execution requires a Runner-side executor
+ * (`createIsolatedVerificationRunnerClient` in verification-runner.ts);
+ * until the Runner ships one, verification over this transport fails
+ * closed (blocked outcome, no receipt) instead of fabricating a pass.
+ */
+export class RunnerVerificationUnsupportedError extends Error {
+  readonly code = "runner_verification_unsupported";
+  constructor(
+    message = "runner_verification_unsupported: verification jobs require a trusted Runner-side command executor; the agent-runner CLI launches agents from the prompt and cannot execute dealerJob.commands"
+  ) {
+    super(message);
+    this.name = "RunnerVerificationUnsupportedError";
+  }
+}
+
 export const RUNNER_BIN_ENV = "AGENT_DEALER_RUNNER_BIN";
 const RUNNER_OWNER_ENV = "AGENT_RUNNER_OWNER_ID";
 const RUNNER_GRANT_ID_ENV = "AGENT_RUNNER_GRANT_ID";
+const RUNNER_GRANT_REFERENCE_ENV = "AGENT_RUNNER_GRANT_REFERENCE";
 
 export interface RunnerDispatcherConfig {
   bin: string;
@@ -379,6 +404,14 @@ export function resolveRunnerDispatcherConfig(env: NodeJS.ProcessEnv = process.e
   if (!ownerId) {
     throw new RunnerConfigError(
       `runner dispatcher authentication is not configured: set ${RUNNER_OWNER_ENV} (and the grant credential env) — see docs/RUNNER_DISPATCHER.md`
+    );
+  }
+  // The CLI authenticates with the grant *reference* credential; without
+  // it every submission is rejected as owner_unauthorized by the CLI, so
+  // fail closed here naming the missing variable (value never echoed).
+  if (!env[RUNNER_GRANT_REFERENCE_ENV]?.trim()) {
+    throw new RunnerConfigError(
+      `runner dispatcher authentication is not configured: set ${RUNNER_GRANT_REFERENCE_ENV} — see docs/RUNNER_DISPATCHER.md`
     );
   }
   let grantId = env[RUNNER_GRANT_ID_ENV]?.trim() || null;
@@ -441,24 +474,31 @@ interface RunnerWireJobLike {
   [key: string]: unknown;
 }
 
-/** Log-line prefix a verification node emits once per executed command. */
-export const VERIFICATION_RESULT_MARKER = "DEALER_VERIFICATION_RESULT ";
+/**
+ * Dealer runtime -> agent-runner launch runtime. The Runner node selects
+ * its launch adapter from `job.clientId` (service.js: a clientId naming a
+ * launch runtime wins, anything else uses the node default), so the wire
+ * `clientId` MUST carry this mapped value — a constant `dealer` clientId
+ * would run every attempt (Codex, Cursor, …) through the node default.
+ */
+export const RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME: Readonly<Record<string, string>> = {
+  claude_code: "claude",
+  codex_local: "codex",
+  cursor_local: "cursor",
+  muse_code: "muse",
+};
+
+export function runnerLaunchRuntimeFor(runtime: string | null | undefined): string | null {
+  if (!runtime) return null;
+  return RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME[runtime] ?? null;
+}
 
 function runnerTempRefContract(job: RunnerJobV1): string {
   const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
   if (job.role === "verification") {
-    const pinned = job.expectedSha ?? job.baseSha ?? "(pinned SHA)";
-    const lines = [
-      "",
-      "---",
-      "Runner verification contract:",
-      `- This is a disposable checkout pinned to ${pinned}; run commands there only.`,
-      "- Run exactly these commands, in order:",
-      ...(job.commands ?? []).map((command, index) => `  ${index + 1}. ${command}`),
-      `- After each command, emit exactly one result line: ${VERIFICATION_RESULT_MARKER}{"command":"<exact command>","outcome":"passed"|"failed"|"unknown","detail":"<short detail, no secrets>"}`,
-      "- Publish nothing and modify no files; never push or write any ref.",
-    ];
-    return lines.join("\n");
+    // Unreachable via the production client (submit refuses verification
+    // jobs); kept fail-closed so no wire job can claim otherwise.
+    throw new RunnerVerificationUnsupportedError();
   }
   if (job.deckGrantProfile === "edit") {
     return [
@@ -489,6 +529,19 @@ function runnerTempRefContract(job: RunnerJobV1): string {
  * Exported for fixture inspection of the production mapping.
  */
 export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig): RunnerWireJobLike {
+  // agent-runner has no trusted command-executor role: its nodes ignore
+  // dealerJob and launch an agent from job.prompt. A verification job
+  // submitted here could therefore never produce trusted per-command
+  // outcomes — refuse it before any wire job exists (fail closed; the
+  // coordinator's verification gate blocks instead of advancing on an
+  // agent's say-so). See RunnerVerificationUnsupportedError.
+  if (job.role === "verification") throw new RunnerVerificationUnsupportedError();
+  const launchRuntime = runnerLaunchRuntimeFor(job.runtime);
+  if (!launchRuntime) {
+    throw new Error(
+      `unsupported runtime ${JSON.stringify(job.runtime ?? null)}: cannot map to a Runner launch runtime (clientId)`
+    );
+  }
   const placement: RunnerPlacement = job.placement ?? "host:vps";
   if (placement === "host:mac" && job.role !== "developer") {
     throw new Error(`unsafe portable runner placement: only developer coding attempts may target host:mac, got role ${job.role}`);
@@ -500,14 +553,13 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
   const pinnedShaRaw = job.expectedSha ?? job.baseSha;
   const pinnedSha = pinnedShaRaw && SHA40_RE.test(pinnedShaRaw) ? pinnedShaRaw.toLowerCase() : null;
   // Real workspace contract: workspace.ref is the exact credential/publish
-  // scope and workspace.sha pins the checkout. Edit jobs (and verification
-  // jobs, whose coordinator pin publishes the temp branch first) therefore
+  // scope and workspace.sha pins the checkout. Edit jobs therefore
   // authorize the temp BRANCH and pin the base SHA; a SHA-valued ref would
   // be a detached checkout with no branch the fenced push may publish to.
   // Readonly reviewer jobs publish nothing, so their scope is the exact
   // detached base SHA checkout.
   const workspace: Record<string, unknown> = {
-    ref: mode === "edit" || job.role === "verification" ? tempBranch : (pinnedSha ?? tempBranch),
+    ref: mode === "edit" ? tempBranch : (pinnedSha ?? tempBranch),
   };
   if (repository) workspace.repository = repository;
   if (pinnedSha) workspace.sha = pinnedSha;
@@ -522,7 +574,10 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     id: job.jobId,
     idempotencyKey: job.jobId,
     owner: { kind: config.ownerId.startsWith("leader:") ? "leader" : "dealer", id: config.ownerId },
-    clientId: "dealer",
+    // The node selects its launch adapter from clientId (see
+    // RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME) and reads job.model for the
+    // model pin; effort has no wire pin on the node today.
+    clientId: launchRuntime,
     accountId: config.accountId,
     prompt: job.prompt + runnerTempRefContract(job),
     mode,
@@ -537,13 +592,12 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     requiredScopes: [mode === "edit" ? "job.edit" : "job.readonly"],
     grantId: config.grantId,
     createdAt: Date.now(),
-    // Lossless Dealer job fields for the node: role/runtime/model/effort,
-    // the permission policy, and — for verification jobs — the pinned
-    // expectedSha + exact commands + weight. The dispatcher stores the job
-    // verbatim; the node executes verification commands from these fields
-    // and reports outcomes via the marker protocol in the prompt contract.
+    // Lossless Dealer job fields, carried for dispatcher storage/audit.
+    // The node does NOT select behavior from these (runtime selection is
+    // clientId above; the model pin is job.model) — and verification jobs
+    // never reach the wire at all (see the refusal at the top). Effort is
+    // preserved here for audit; the node has no effort pin today.
     // (realBranch is coordinator-only and deliberately not sent.)
-    runtime: job.runtime,
     model: job.model,
     dealerJob: {
       role: job.role,
@@ -758,57 +812,6 @@ function parseCliJson(stdout: string, command: string): Record<string, unknown> 
   throw new Error(`runner ${command} returned malformed output`);
 }
 
-interface VerificationMarkerOutcome {
-  outcome: "passed" | "failed" | "unknown";
-  detail?: string;
-  artifacts?: string[];
-}
-
-/** Parse `DEALER_VERIFICATION_RESULT {…}` log lines (the verification
- * node's reporting protocol) into per-command outcomes. Lines that do not
- * parse cleanly are ignored — a missing marker becomes `unknown` below,
- * never a fabricated pass. */
-function parseVerificationMarkers(text: string): Map<string, VerificationMarkerOutcome> {
-  const outcomes = new Map<string, VerificationMarkerOutcome>();
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith(VERIFICATION_RESULT_MARKER)) continue;
-    try {
-      const parsed = JSON.parse(trimmed.slice(VERIFICATION_RESULT_MARKER.length)) as Record<string, unknown>;
-      if (typeof parsed.command !== "string" || !parsed.command.trim()) continue;
-      if (parsed.outcome !== "passed" && parsed.outcome !== "failed" && parsed.outcome !== "unknown") continue;
-      outcomes.set(parsed.command, {
-        outcome: parsed.outcome,
-        ...(typeof parsed.detail === "string" && parsed.detail ? { detail: parsed.detail } : {}),
-        ...(Array.isArray(parsed.artifacts)
-          ? { artifacts: parsed.artifacts.filter((a): a is string => typeof a === "string") }
-          : {}),
-      });
-    } catch {
-      // Malformed marker line: contributes nothing (command stays unknown).
-    }
-  }
-  return outcomes;
-}
-
-function verificationCommandsFromMarkers(
-  submittedCommands: string[],
-  markers: Map<string, VerificationMarkerOutcome>
-): NonNullable<RunnerJobResult["commands"]> {
-  return submittedCommands.map((command) => {
-    const hit = markers.get(command) ?? markers.get(command.trim());
-    if (!hit) {
-      return { command, outcome: "unknown" as const, detail: "no result reported by runner" };
-    }
-    return {
-      command,
-      outcome: hit.outcome,
-      ...(hit.detail ? { detail: hit.detail } : {}),
-      ...(hit.artifacts && hit.artifacts.length ? { artifacts: hit.artifacts } : {}),
-    };
-  });
-}
-
 const TERMINAL_RUNNER_STATUSES: ReadonlySet<RunnerJobStatus> = new Set([
   "succeeded",
   "failed",
@@ -871,11 +874,16 @@ function viewFromWire(
     }
     let commands: RunnerJobResult["commands"];
     if (submitted?.role === "verification" && submitted.commands && submitted.commands.length > 0) {
-      const markers = parseVerificationMarkers(mappedEvents.map((e) => e.chunk).join(""));
-      commands = verificationCommandsFromMarkers(submitted.commands, markers);
-      if (markers.size > 0) {
-        exitCode = status === "succeeded" && commands.every((c) => c.outcome === "passed") ? 0 : 1;
-      }
+      // The agent-runner node has no trusted command executor, so no log
+      // text (agent-emitted markers included) can ever prove a command
+      // passed. A resumed/legacy verification view reports every command
+      // unknown and a nonzero exit — the receipt gate blocks on it.
+      commands = submitted.commands.map((command) => ({
+        command,
+        outcome: "unknown" as const,
+        detail: "runner_verification_unsupported: no trusted command executor on agent-runner",
+      }));
+      exitCode = 1;
     }
     result = {
       ref: submitted?.ref ?? "",
@@ -947,44 +955,18 @@ async function resolvePushedRunnerHeadSha(context: SubmittedRunnerJobContext): P
 }
 
 /**
- * Async result reconstruction the synchronous wire mapping cannot do:
- * verification command outcomes/artifacts are rebuilt from the FULL event
- * stream (one `status --cursor 0` refetch at terminal, so markers that
- * landed in earlier poll windows — or before a coordinator restart — are
- * never lost), and an edit attempt's head is resolved from the remote
- * temp ref the node pushed. Events/cursor returned to the caller are
- * untouched; only `result` is enriched.
+ * Async result reconstruction the synchronous wire mapping cannot do: an
+ * edit attempt's head is resolved from the remote temp ref the node
+ * pushed. (Verification results are never reconstructed from log text —
+ * see viewFromWire.) Events/cursor returned to the caller are untouched;
+ * only `result` is enriched.
  */
 async function enrichRunnerView(
-  config: RunnerDispatcherConfig,
   view: RunnerJobView,
   context: SubmittedRunnerJobContext | null
 ): Promise<RunnerJobView> {
   if (!view.result || !context) return view;
   let result = view.result;
-  if (context.role === "verification" && TERMINAL_RUNNER_STATUSES.has(view.status)) {
-    try {
-      const { stdout } = await runRunnerCli(config, [
-        "status",
-        view.jobId,
-        "--cursor",
-        encodeRunnerCursor(view.jobId, 0),
-      ]);
-      const full = viewFromWire(view.jobId, parseCliJson(stdout, "status"), 0, context);
-      if (full.result) {
-        result = {
-          ...result,
-          commands: full.result.commands ?? result.commands,
-          artifacts: full.result.artifacts ?? result.artifacts,
-          exitCode: full.result.exitCode,
-          headSha: full.result.headSha,
-        };
-      }
-    } catch {
-      // Keep the window-local reconstruction; the receipt gate fails
-      // closed on any command without a proven pass.
-    }
-  }
   if (
     (context.role === "developer" || context.role === "operator") &&
     view.status === "succeeded" &&
@@ -1018,7 +1000,7 @@ export const runnerCliJobClient: RunnerJobClient = {
       fs.writeFileSync(jobPath, JSON.stringify(wire), { mode: 0o600 });
       const { stdout } = await runRunnerCli(config, ["submit", "--job", jobPath]);
       const payload = parseCliJson(stdout, "submit");
-      return enrichRunnerView(config, viewFromWire(job.jobId, payload, 0, submittedContextOf(job)), submittedContextOf(job));
+      return enrichRunnerView(viewFromWire(job.jobId, payload, 0, submittedContextOf(job)), submittedContextOf(job));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -1033,7 +1015,7 @@ export const runnerCliJobClient: RunnerJobClient = {
       encodeRunnerCursor(jobId, cursor),
     ]);
     const payload = parseCliJson(stdout, "status");
-    return enrichRunnerView(config, viewFromWire(jobId, payload, cursor, context), context);
+    return enrichRunnerView(viewFromWire(jobId, payload, cursor, context), context);
   },
   async cancel(jobId) {
     try {

@@ -36,9 +36,14 @@
 // executor (`executeVerificationJob`), and the result producer behind
 // `createIsolatedVerificationRunnerClient`, exercised over the exact
 // `RunnerJobV1` JSON wire shape. Production verification transport is
-// the shared Deck HTTP client (`getVerificationRunnerClient`) — never
-// the in-process executor, which spawns commands on the coordinator
-// host and belongs on the Runner side only.
+// the shared client (`getVerificationRunnerClient`) — never the
+// in-process executor, which spawns commands on the coordinator host and
+// belongs on the Runner side only. NOTE: the agent-runner CLI transport
+// (`runnerCliJobClient`) has no trusted command-executor role — its nodes
+// ignore `dealerJob` and launch an agent from the prompt — so it refuses
+// verification jobs fail-closed (`runner_verification_unsupported`) and
+// `runVerificationCommands` blocks rather than fabricating a receipt,
+// until the Runner ships a trusted executor role.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";

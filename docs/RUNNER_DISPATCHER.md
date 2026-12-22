@@ -60,7 +60,9 @@ input are rejected before submission:
   repository plus an exact 40-hex base SHA (no coordinator local path rides
   the job);
 - compatible capabilities are declared (`runnerCapabilities`, subset of
-  `agent`, `shell`, `read`, `write`);
+  `read`/`write` — exactly what production nodes advertise; requesting
+  `agent`/`shell` or anything else is unsafe input, rejected pre-submit,
+  because the placement evaluator would leave the job unclaimable);
 - the runtime runs as a node CLI attempt (`muse_code` is deck-bound and is
   not portable).
 
@@ -107,21 +109,37 @@ that ref into the real branch (fence, exact head, descendant-of-base) and
 pushes/opens PRs. `main` and the real branch are never written by the
 worker.
 
+## Runtime selection
+
+The Runner node selects its launch adapter from `job.clientId` (a value
+naming `claude`/`codex`/`cursor`/`muse` wins; anything else uses the
+node default) and reads `job.model` for the model pin. The wire mapping
+therefore sets `clientId` from the Dealer runtime —
+`claude_code→claude`, `codex_local→codex`, `cursor_local→cursor`,
+`muse_code→muse` — and fails closed for an unmappable runtime instead of
+silently running the attempt through the node default adapter. The
+Dealer runtime/effort/permission policy still ride losslessly in
+`dealerJob` for dispatcher storage/audit; the node does not select
+behavior from them (effort has no node pin today).
+
 ## Verification jobs
 
-Verification aliases the same client, so its Dealer fields ride the wire
-losslessly: `dealerJob` carries role/runtime/model/effort, the
-permission policy, `expectedSha`, the exact `commands`, and the weighted
-job carries `weight`. The node executes the commands in the pinned
-disposable checkout and reports one
-`DEALER_VERIFICATION_RESULT {"command":…,"outcome":"passed"|"failed"|"unknown"}`
-log line per command, plus artifact events. At terminal the adapter
-refetches the full event stream (`status --cursor` from seq 0) and
-reconstructs the `VerificationJobV1` result — per-command outcomes
-(missing markers become `unknown`, never a fabricated pass), artifacts,
-pinned head, and an exit code that is 0 only when the job succeeded and
-every command passed — so the existing receipt gate
-(`evaluateVerificationReceipt`) judges it unchanged.
+The agent-runner node has **no trusted command-executor role**: it
+ignores `dealerJob` and launches an agent from `job.prompt`. Trusted
+`VerificationJobV1` execution therefore cannot ride this transport —
+per-command outcomes derived from an agent's log text (markers included)
+would be the agent grading its own homework. The production CLI client
+refuses verification submissions before any CLI invocation with a coded
+`runner_verification_unsupported` terminal error;
+`runVerificationCommands` surfaces that as a blocked outcome (no receipt,
+no advancement) and a resumed/legacy verification view reports every
+command `unknown`. Trusted verification resumes when the Runner ships a
+command-executor role (the Runner-side
+`createIsolatedVerificationRunnerClient` executor in
+`verification-runner.ts` is that contract's reference producer). Until
+then, enable verification offload only with a client that provides a
+trusted executor; the transcript-mined receipt path (verification runner
+disabled) is unchanged.
 
 ## Known follow-up
 

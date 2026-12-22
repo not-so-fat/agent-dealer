@@ -4220,5 +4220,5 @@ test("production developer spawn supplies portable placement fields for a manage
   }
   assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
   assert.equal(capturedWorkspace, "disposable-repo");
-  assert.deepEqual(capturedCapabilities, ["agent", "shell", "read", "write"]);
+  assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");
 });

@@ -174,7 +174,8 @@ export interface DeveloperSpawnInput {
    * explicit opt-in to `host:mac` placement, honored only for a developer
    * coding attempt with a disposable repo workspace (canonical
    * `owner/repo` + exact base SHA) and compatible declared capabilities
-   * (`runnerCapabilities`, subset of agent/shell/read/write); unsafe
+   * (`runnerCapabilities`, subset of the read/write capabilities production
+   * nodes advertise); unsafe
    * portable inputs are rejected before submission. Absent/false keeps the
    * attempt pinned to `host:vps` (control, queue/stall, reviewer/operator,
    * verification and local-path work). See runner-spawn.ts.
