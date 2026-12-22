@@ -179,6 +179,8 @@ for (const runtime of RUNTIMES) {
         jobId: captured.jobs[0]!.jobId,
         cursor: 1,
         state: "succeeded",
+        ref: captured.jobs[0]!.ref,
+        baseSha: "a".repeat(40),
       });
     });
   }

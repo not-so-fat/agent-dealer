@@ -169,6 +169,19 @@ export interface DeveloperSpawnInput {
    * rows keyed by the job id's attempt segment.
    */
   runnerSawQueued?: boolean | null;
+  /**
+   * Runner-dispatcher placement (portable attempts): `portable: true` is an
+   * explicit opt-in to `host:mac` placement, honored only for a developer
+   * coding attempt with a disposable repo workspace (canonical
+   * `owner/repo` + exact base SHA) and compatible declared capabilities
+   * (`runnerCapabilities`, subset of agent/shell/read/write); unsafe
+   * portable inputs are rejected before submission. Absent/false keeps the
+   * attempt pinned to `host:vps` (control, queue/stall, reviewer/operator,
+   * verification and local-path work). See runner-spawn.ts.
+   */
+  portable?: boolean;
+  runnerWorkspace?: "disposable-repo" | "local-path";
+  runnerCapabilities?: string[];
 }
 
 export function developerSessionLogPath(sessionId: string): string {
