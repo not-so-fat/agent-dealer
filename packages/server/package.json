@@ -1,6 +1,6 @@
 {
   "name": "@agent-dealer/server",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "type": "module",
   "main": "dist/index.js",
   "files": [
@@ -24,7 +24,7 @@
     "test": "{ [ -n \"$AGENT_DEALER_SKIP_SHARED_BUILD\" ] || AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/shared; } && { [ -n \"$AGENT_DEALER_SKIP_SERVER_BUILD\" ] || AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/server; } && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 node ../../scripts/run-workspace-tests.mjs"
   },
   "dependencies": {
-    "@agent-dealer/shared": "1.6.0",
+    "@agent-dealer/shared": "1.6.1",
     "@fastify/cors": "^11.0.1",
     "@fastify/static": "^8.2.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
