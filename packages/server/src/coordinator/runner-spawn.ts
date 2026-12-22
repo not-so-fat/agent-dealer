@@ -23,8 +23,10 @@
 // matches `host:mac` (see `resolveRunnerPlacement`).
 //
 // The job carries the temp-ref contract from NOT-1301: the disposable worker
-// may write only `refs/heads/runner/<issue>/<attempt>` and return its exact
-// HEAD; the coordinator imports and verifies that ref (fence, exact head,
+// may write only `refs/heads/runner/<issue>/<attempt>` — the Runner node's
+// fenced push publishes HEAD there (the wire terminal event carries no head
+// SHA, so the adapter resolves it from the remote temp ref) — and the
+// coordinator imports and verifies that ref (fence, exact head,
 // descendant-of-base) before advancing the real branch, and only the
 // coordinator pushes/opens PRs. There is no local pid to poll (`onSpawn`
 // never fires remotely) and no local log to tail: liveness is the Runner
@@ -50,7 +52,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
-import { runnerAttemptRef } from "../adapters/git-worktree.js";
+import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import {
   cleanupRunnerAttemptForCheckout,
   importRunnerAttemptForCheckout,
@@ -199,6 +201,49 @@ export function resolveRunnerPlacement(input: RunnerPlacementInput): RunnerPlace
   if (!input.runtime || input.runtime === "muse_code") unsafe(`runtime ${input.runtime ?? "null"} does not run as a portable node CLI attempt`);
   assertRunnerCapabilities(input.runnerCapabilities, true);
   return "host:mac";
+}
+
+export const RUNNER_PORTABLE_ENV = "AGENT_DEALER_RUNNER_PORTABLE";
+
+/** Portable (`host:mac`) placement is an explicit operator opt-in. */
+export function isPortableRunnerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[RUNNER_PORTABLE_ENV]?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+export interface PortableCodingAttemptInput {
+  /** Operator rounds are control work and stay pinned to host:vps. */
+  operatorRound?: boolean | null;
+  /** Coordinator checkout class: only a managed (disposable repo) checkout is portable. */
+  checkoutKind?: "managed" | "legacy_local" | null;
+  repo?: string | null;
+  baseSha?: string | null;
+  runtime?: Runtime | string | null;
+}
+
+/**
+ * Production portable opt-in for the developer effect: returns the spawn
+ * fields that explicitly request `host:mac` placement only when the
+ * operator enabled portable attempts AND this attempt is an eligible
+ * developer coding attempt (managed disposable-repo checkout, canonical
+ * repo, exact base SHA, node-runnable runtime). Anything else returns no
+ * fields, so the attempt stays pinned to `host:vps` — portable fields are
+ * never supplied for reviewer/operator/control or local-path work.
+ */
+export function portableCodingAttemptFields(
+  input: PortableCodingAttemptInput,
+  env: NodeJS.ProcessEnv = process.env
+): { portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
+  if (!isPortableRunnerEnabled(env) || input.operatorRound === true) return {};
+  if (input.checkoutKind !== "managed") return {};
+  if (!canonicalRunnerRepository(input.repo ?? null)) return {};
+  if (!input.baseSha || !SHA40_RE.test(input.baseSha)) return {};
+  if (!input.runtime || input.runtime === "muse_code") return {};
+  return {
+    portable: true,
+    runnerWorkspace: "disposable-repo",
+    runnerCapabilities: [...PORTABLE_RUNNER_CAPABILITIES],
+  };
 }
 export type RunnerJobStatus =
   | "queued"
@@ -396,17 +441,42 @@ interface RunnerWireJobLike {
   [key: string]: unknown;
 }
 
+/** Log-line prefix a verification node emits once per executed command. */
+export const VERIFICATION_RESULT_MARKER = "DEALER_VERIFICATION_RESULT ";
+
 function runnerTempRefContract(job: RunnerJobV1): string {
+  const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
+  if (job.role === "verification") {
+    const pinned = job.expectedSha ?? job.baseSha ?? "(pinned SHA)";
+    const lines = [
+      "",
+      "---",
+      "Runner verification contract:",
+      `- This is a disposable checkout pinned to ${pinned}; run commands there only.`,
+      "- Run exactly these commands, in order:",
+      ...(job.commands ?? []).map((command, index) => `  ${index + 1}. ${command}`),
+      `- After each command, emit exactly one result line: ${VERIFICATION_RESULT_MARKER}{"command":"<exact command>","outcome":"passed"|"failed"|"unknown","detail":"<short detail, no secrets>"}`,
+      "- Publish nothing and modify no files; never push or write any ref.",
+    ];
+    return lines.join("\n");
+  }
+  if (job.deckGrantProfile === "edit") {
+    return [
+      "",
+      "---",
+      "Runner attempt contract:",
+      `- This is a disposable checkout of ${job.baseSha ?? "(base)"} on branch ${tempBranch}; commit your work there.`,
+      `- On successful completion the Runner node publishes your HEAD to exactly ${job.ref} through its fenced credential; do not push any ref yourself.`,
+      "- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.",
+      "- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
+    ].join("\n");
+  }
   return [
     "",
     "---",
     "Runner attempt contract:",
-    `- This is a disposable checkout at ${job.baseSha ?? "(base)"}; work only there.`,
-    `- Your only permitted publish ref is ${job.ref}: push HEAD to exactly that ref (git push origin HEAD:${job.ref}) and report the full resulting HEAD SHA.`,
-    "- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.",
-    job.role === "verification"
-      ? "- Verification jobs publish nothing; report only the requested outcomes."
-      : "- If you cannot publish the temp ref, fail the attempt instead of writing any other ref.",
+    `- This is a disposable checkout of ${job.baseSha ?? "(base)"}; work only there.`,
+    "- Publish nothing: never push, merge or otherwise write the real branch, main, or any other ref.",
   ].join("\n");
 }
 
@@ -427,11 +497,20 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
   const mode: "edit" | "readonly" = job.deckGrantProfile === "edit" ? "edit" : "readonly";
   const repository = canonicalRunnerRepository(job.repo);
   const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
+  const pinnedShaRaw = job.expectedSha ?? job.baseSha;
+  const pinnedSha = pinnedShaRaw && SHA40_RE.test(pinnedShaRaw) ? pinnedShaRaw.toLowerCase() : null;
+  // Real workspace contract: workspace.ref is the exact credential/publish
+  // scope and workspace.sha pins the checkout. Edit jobs (and verification
+  // jobs, whose coordinator pin publishes the temp branch first) therefore
+  // authorize the temp BRANCH and pin the base SHA; a SHA-valued ref would
+  // be a detached checkout with no branch the fenced push may publish to.
+  // Readonly reviewer jobs publish nothing, so their scope is the exact
+  // detached base SHA checkout.
   const workspace: Record<string, unknown> = {
-    ref: job.baseSha && SHA40_RE.test(job.baseSha) ? job.baseSha.toLowerCase() : tempBranch,
+    ref: mode === "edit" || job.role === "verification" ? tempBranch : (pinnedSha ?? tempBranch),
   };
   if (repository) workspace.repository = repository;
-  if (job.baseSha && SHA40_RE.test(job.baseSha)) workspace.sha = job.baseSha.toLowerCase();
+  if (pinnedSha) workspace.sha = pinnedSha;
   const constraints: Record<string, unknown> = {
     capabilities,
     maxDurationMs: job.timeoutMs,
@@ -458,6 +537,26 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     requiredScopes: [mode === "edit" ? "job.edit" : "job.readonly"],
     grantId: config.grantId,
     createdAt: Date.now(),
+    // Lossless Dealer job fields for the node: role/runtime/model/effort,
+    // the permission policy, and — for verification jobs — the pinned
+    // expectedSha + exact commands + weight. The dispatcher stores the job
+    // verbatim; the node executes verification commands from these fields
+    // and reports outcomes via the marker protocol in the prompt contract.
+    // (realBranch is coordinator-only and deliberately not sent.)
+    runtime: job.runtime,
+    model: job.model,
+    dealerJob: {
+      role: job.role,
+      runtime: job.runtime,
+      model: job.model,
+      effort: job.effort,
+      permissionPolicy: job.permissionPolicy,
+      issueId: job.issueId,
+      attemptId: job.attemptId,
+      deckCorrelationId: job.deckCorrelationId,
+      ...(job.expectedSha !== undefined ? { expectedSha: job.expectedSha } : {}),
+      ...(job.commands !== undefined ? { commands: [...job.commands] } : {}),
+    },
   };
 }
 
@@ -497,13 +596,106 @@ function terminalEventOf(events: RunnerWireEvent[]): RunnerWireEvent | null {
   return null;
 }
 
+interface SubmittedRunnerJobContext {
+  jobId: string;
+  role: RunnerJobRole;
+  repo: string;
+  ref: string;
+  baseSha: string | null;
+  expectedSha?: string;
+  commands?: string[];
+}
+
+function submittedContextOf(job: RunnerJobV1): SubmittedRunnerJobContext {
+  return {
+    jobId: job.jobId,
+    role: job.role,
+    repo: job.repo,
+    ref: job.ref,
+    baseSha: job.baseSha ?? null,
+    ...(job.expectedSha !== undefined ? { expectedSha: job.expectedSha } : {}),
+    ...(job.commands !== undefined ? { commands: [...job.commands] } : {}),
+  };
+}
+
 const submittedWireJobs = new Map<string, RunnerJobV1>();
+
+/** Durable (session-metadata) copy of a submitted job's identity fields,
+ * keyed by job id on the attempt session. A coordinator restart loses the
+ * in-memory map above; this record is what lets a resumed poll still
+ * reconstruct the result (temp ref, pinned SHA, verification commands)
+ * and resolve the pushed head — never by guessing from wire events. */
+function submittedJobRecordKey(jobId: string): string {
+  return `runnerSubmittedJob:${jobId}`;
+}
+
+function persistSubmittedJobRecord(job: RunnerJobV1): void {
+  try {
+    mergeSessionMetadata(job.attemptId, {
+      [submittedJobRecordKey(job.jobId)]: JSON.stringify(submittedContextOf(job)),
+    });
+  } catch {
+    // Best-effort durability: the in-memory map still serves this process;
+    // a missing session row (direct client use) has nowhere to persist.
+  }
+}
+
+function sessionIdFromRunnerJobId(jobId: string): string | null {
+  if (jobId.startsWith("dealer-verify:")) {
+    const rest = jobId.slice("dealer-verify:".length);
+    const idx = rest.lastIndexOf(":");
+    return idx > 0 ? rest.slice(0, idx) : null;
+  }
+  if (jobId.startsWith("dealer:")) return jobId.slice("dealer:".length) || null;
+  return null;
+}
+
+function readSubmittedJobRecord(jobId: string): SubmittedRunnerJobContext | null {
+  const sessionId = sessionIdFromRunnerJobId(jobId);
+  if (!sessionId) return null;
+  const session = getWorkerSession(sessionId);
+  if (!session?.metadataJson) return null;
+  try {
+    const meta = JSON.parse(session.metadataJson) as Record<string, unknown>;
+    const raw = meta[submittedJobRecordKey(jobId)];
+    if (typeof raw !== "string") return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.jobId !== jobId) return null;
+    if (typeof parsed.role !== "string" || typeof parsed.repo !== "string" || typeof parsed.ref !== "string") return null;
+    return {
+      jobId,
+      role: parsed.role as RunnerJobRole,
+      repo: parsed.repo,
+      ref: parsed.ref,
+      baseSha: typeof parsed.baseSha === "string" ? parsed.baseSha : null,
+      ...(typeof parsed.expectedSha === "string" ? { expectedSha: parsed.expectedSha } : {}),
+      ...(Array.isArray(parsed.commands)
+        ? { commands: parsed.commands.filter((c): c is string => typeof c === "string") }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function rememberSubmittedJob(job: RunnerJobV1): void {
   submittedWireJobs.set(job.jobId, job);
+  persistSubmittedJobRecord(job);
   if (submittedWireJobs.size > 256) {
     const oldest = submittedWireJobs.keys().next().value;
     if (oldest) submittedWireJobs.delete(oldest);
   }
+}
+
+/** Test seam: drop the in-memory submitted-job map (records persist). */
+export function clearSubmittedRunnerJobsForTests(): void {
+  submittedWireJobs.clear();
+}
+
+function submittedContextFor(jobId: string): SubmittedRunnerJobContext | null {
+  const inMemory = submittedWireJobs.get(jobId);
+  if (inMemory) return submittedContextOf(inMemory);
+  return readSubmittedJobRecord(jobId);
 }
 
 interface CliResult {
@@ -566,11 +758,70 @@ function parseCliJson(stdout: string, command: string): Record<string, unknown> 
   throw new Error(`runner ${command} returned malformed output`);
 }
 
+interface VerificationMarkerOutcome {
+  outcome: "passed" | "failed" | "unknown";
+  detail?: string;
+  artifacts?: string[];
+}
+
+/** Parse `DEALER_VERIFICATION_RESULT {…}` log lines (the verification
+ * node's reporting protocol) into per-command outcomes. Lines that do not
+ * parse cleanly are ignored — a missing marker becomes `unknown` below,
+ * never a fabricated pass. */
+function parseVerificationMarkers(text: string): Map<string, VerificationMarkerOutcome> {
+  const outcomes = new Map<string, VerificationMarkerOutcome>();
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith(VERIFICATION_RESULT_MARKER)) continue;
+    try {
+      const parsed = JSON.parse(trimmed.slice(VERIFICATION_RESULT_MARKER.length)) as Record<string, unknown>;
+      if (typeof parsed.command !== "string" || !parsed.command.trim()) continue;
+      if (parsed.outcome !== "passed" && parsed.outcome !== "failed" && parsed.outcome !== "unknown") continue;
+      outcomes.set(parsed.command, {
+        outcome: parsed.outcome,
+        ...(typeof parsed.detail === "string" && parsed.detail ? { detail: parsed.detail } : {}),
+        ...(Array.isArray(parsed.artifacts)
+          ? { artifacts: parsed.artifacts.filter((a): a is string => typeof a === "string") }
+          : {}),
+      });
+    } catch {
+      // Malformed marker line: contributes nothing (command stays unknown).
+    }
+  }
+  return outcomes;
+}
+
+function verificationCommandsFromMarkers(
+  submittedCommands: string[],
+  markers: Map<string, VerificationMarkerOutcome>
+): NonNullable<RunnerJobResult["commands"]> {
+  return submittedCommands.map((command) => {
+    const hit = markers.get(command) ?? markers.get(command.trim());
+    if (!hit) {
+      return { command, outcome: "unknown" as const, detail: "no result reported by runner" };
+    }
+    return {
+      command,
+      outcome: hit.outcome,
+      ...(hit.detail ? { detail: hit.detail } : {}),
+      ...(hit.artifacts && hit.artifacts.length ? { artifacts: hit.artifacts } : {}),
+    };
+  });
+}
+
+const TERMINAL_RUNNER_STATUSES: ReadonlySet<RunnerJobStatus> = new Set([
+  "succeeded",
+  "failed",
+  "timed_out",
+  "lost",
+  "cancelled",
+]);
+
 function viewFromWire(
   jobId: string,
   payload: Record<string, unknown>,
   fallbackCursor: number,
-  submitted: RunnerJobV1 | null
+  submitted: SubmittedRunnerJobContext | null
 ): RunnerJobView {
   const events = wireEventsOf(payload);
   const mappedEvents = events
@@ -590,18 +841,49 @@ function viewFromWire(
   const queuedEvent = events.find((e) => e.kind === "status" && e.payload?.status === "queued");
   const queuedTs = typeof queuedEvent?.ts === "number" ? new Date(queuedEvent.ts).toISOString() : null;
   const snapshotTs = typeof payload.ts === "number" ? new Date(payload.ts).toISOString() : null;
+  // Artifact events carry only an artifactRef (mediaType/sizeBytes) — they
+  // are evidence pointers for the result, never a head SHA source.
+  const artifacts: string[] = [];
+  for (const e of events) {
+    if (e.kind === "artifact" && typeof e.payload?.artifactRef === "string" && e.payload.artifactRef) {
+      if (!artifacts.includes(e.payload.artifactRef)) artifacts.push(e.payload.artifactRef);
+    }
+  }
   let result: RunnerJobResult | null = null;
-  if (terminal) {
-    const tp = (terminal.payload ?? {}) as Record<string, unknown>;
-    const exitCode =
-      typeof tp.exitCode === "number" ? tp.exitCode : status === "succeeded" ? 0 : 1;
+  if (terminal || TERMINAL_RUNNER_STATUSES.has(status)) {
+    const tp = (terminal?.payload ?? {}) as Record<string, unknown>;
+    let exitCode = typeof tp.exitCode === "number" ? tp.exitCode : status === "succeeded" ? 0 : 1;
+    // The terminal contract carries ONLY status/reason/exitCode — ref and
+    // head are reconstructed from the submitted job, never the terminal
+    // payload: ref is the fenced temp ref we submitted; head is the pinned
+    // SHA for verification, the reviewed tip for readonly reviewers, and
+    // (for edit attempts) resolved async from the pushed temp ref by the
+    // CLI client below. Anything unresolvable stays null and the import
+    // fence fails closed downstream.
+    let headSha: string | null = null;
+    if (submitted) {
+      if (submitted.role === "verification") {
+        const pinned = submitted.expectedSha ?? submitted.baseSha;
+        headSha = pinned && SHA40_RE.test(pinned) ? pinned.toLowerCase() : null;
+      } else if (submitted.role === "reviewer") {
+        headSha = submitted.baseSha && SHA40_RE.test(submitted.baseSha) ? submitted.baseSha.toLowerCase() : null;
+      }
+    }
+    let commands: RunnerJobResult["commands"];
+    if (submitted?.role === "verification" && submitted.commands && submitted.commands.length > 0) {
+      const markers = parseVerificationMarkers(mappedEvents.map((e) => e.chunk).join(""));
+      commands = verificationCommandsFromMarkers(submitted.commands, markers);
+      if (markers.size > 0) {
+        exitCode = status === "succeeded" && commands.every((c) => c.outcome === "passed") ? 0 : 1;
+      }
+    }
     result = {
-      ref: typeof tp.ref === "string" ? tp.ref : (submitted?.ref ?? ""),
-      // The import fence requires an exact head; a terminal event without a
-      // 40-hex head fails closed downstream (no import), never guesses.
-      headSha: (typeof tp.headSha === "string" && SHA40_RE.test(tp.headSha) ? tp.headSha.toLowerCase() : null) as unknown as string,
+      ref: submitted?.ref ?? "",
+      headSha: headSha as unknown as string,
       baseSha: submitted?.baseSha ?? null,
       exitCode,
+      ...(commands ? { commands } : {}),
+      ...(artifacts.length ? { artifacts } : {}),
     };
   }
   return {
@@ -618,6 +900,100 @@ function viewFromWire(
           ? (terminal.payload.reason as string)
           : null,
   };
+}
+
+export const RUNNER_REMOTE_URL_ENV = "AGENT_DEALER_RUNNER_REMOTE_URL";
+
+/**
+ * Remote URL whose temp ref the coordinator resolves the pushed head from:
+ * an explicit operator override (fixtures / non-GitHub remotes), else the
+ * canonical `https://github.com/<owner>/<repo>.git` for the job's repo.
+ * Overrides are operator configuration, never job-supplied data.
+ */
+function resolveRunnerRemoteUrl(repo: string): string | null {
+  const override = process.env[RUNNER_REMOTE_URL_ENV]?.trim();
+  if (override) {
+    if (override.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(override)) return null;
+    return override;
+  }
+  const canonical = canonicalRunnerRepository(repo);
+  return canonical ? `https://github.com/${canonical}.git` : null;
+}
+
+/**
+ * Resolve the head the Runner node fenced-pushed to the attempt's temp ref
+ * (`git ls-remote <url> <ref>`, argv array — no shell). The wire terminal
+ * event never carries this SHA; the remote temp ref is the ground truth
+ * the coordinator's import fence verifies anyway. Any failure returns
+ * null (fail closed: no import), and error detail is never surfaced.
+ */
+async function resolvePushedRunnerHeadSha(context: SubmittedRunnerJobContext): Promise<string | null> {
+  const url = resolveRunnerRemoteUrl(context.repo);
+  if (!url) return null;
+  try {
+    const { stdout } = await runGit("git", ["ls-remote", url, context.ref], {
+      encoding: "utf8",
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+    });
+    for (const line of String(stdout).split("\n")) {
+      const match = /^([0-9a-f]{40})\t(\S+)\s*$/.exec(line.trim());
+      if (match && match[2] === context.ref) return match[1]!.toLowerCase();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Async result reconstruction the synchronous wire mapping cannot do:
+ * verification command outcomes/artifacts are rebuilt from the FULL event
+ * stream (one `status --cursor 0` refetch at terminal, so markers that
+ * landed in earlier poll windows — or before a coordinator restart — are
+ * never lost), and an edit attempt's head is resolved from the remote
+ * temp ref the node pushed. Events/cursor returned to the caller are
+ * untouched; only `result` is enriched.
+ */
+async function enrichRunnerView(
+  config: RunnerDispatcherConfig,
+  view: RunnerJobView,
+  context: SubmittedRunnerJobContext | null
+): Promise<RunnerJobView> {
+  if (!view.result || !context) return view;
+  let result = view.result;
+  if (context.role === "verification" && TERMINAL_RUNNER_STATUSES.has(view.status)) {
+    try {
+      const { stdout } = await runRunnerCli(config, [
+        "status",
+        view.jobId,
+        "--cursor",
+        encodeRunnerCursor(view.jobId, 0),
+      ]);
+      const full = viewFromWire(view.jobId, parseCliJson(stdout, "status"), 0, context);
+      if (full.result) {
+        result = {
+          ...result,
+          commands: full.result.commands ?? result.commands,
+          artifacts: full.result.artifacts ?? result.artifacts,
+          exitCode: full.result.exitCode,
+          headSha: full.result.headSha,
+        };
+      }
+    } catch {
+      // Keep the window-local reconstruction; the receipt gate fails
+      // closed on any command without a proven pass.
+    }
+  }
+  if (
+    (context.role === "developer" || context.role === "operator") &&
+    view.status === "succeeded" &&
+    !result.headSha
+  ) {
+    const head = await resolvePushedRunnerHeadSha(context);
+    if (head) result = { ...result, headSha: head };
+  }
+  return result === view.result ? view : { ...view, result };
 }
 
 /**
@@ -642,14 +1018,14 @@ export const runnerCliJobClient: RunnerJobClient = {
       fs.writeFileSync(jobPath, JSON.stringify(wire), { mode: 0o600 });
       const { stdout } = await runRunnerCli(config, ["submit", "--job", jobPath]);
       const payload = parseCliJson(stdout, "submit");
-      return viewFromWire(job.jobId, payload, 0, job);
+      return enrichRunnerView(config, viewFromWire(job.jobId, payload, 0, submittedContextOf(job)), submittedContextOf(job));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   },
   async get(jobId, cursor) {
     const config = resolveRunnerDispatcherConfig();
-    const submitted = submittedWireJobs.get(jobId) ?? null;
+    const context = submittedContextFor(jobId);
     const { stdout } = await runRunnerCli(config, [
       "status",
       jobId,
@@ -657,7 +1033,7 @@ export const runnerCliJobClient: RunnerJobClient = {
       encodeRunnerCursor(jobId, cursor),
     ]);
     const payload = parseCliJson(stdout, "status");
-    return viewFromWire(jobId, payload, cursor, submitted);
+    return enrichRunnerView(config, viewFromWire(jobId, payload, cursor, context), context);
   },
   async cancel(jobId) {
     try {
@@ -783,6 +1159,36 @@ export interface RemoteSpawnOpts {
    * they open by hand so outage retries are driven deterministically with
    * virtual time — no wall-clock waits, no scheduling dependence. */
   pollSleep?: (ms: number) => Promise<void>;
+  /**
+   * Export the job's base SHA to its fenced temp ref before first submit
+   * (production wiring in `developerSpawnDispatcher`): the Runner node's
+   * authorized-branch checkout clones `workspace.ref` and verifies it
+   * against `workspace.sha`, so the temp branch must exist at the base SHA
+   * on the remote first — exactly like verification's publishPin.
+   */
+  publishBasePin?: (job: RunnerJobV1, input: DeveloperSpawnInput) => Promise<void>;
+}
+
+/**
+ * Publish `<baseSha>:<tempRef>` from a coordinator checkout to origin
+ * (argv-array git via `pushCommitToRef` — the same helper verification's
+ * pin uses). Only the fenced attempt temp ref is ever written; the real
+ * branch and main are never touched. Failures surface as a fixed message
+ * naming the ref only — git/credential detail is never echoed.
+ */
+export async function publishRunnerBasePin(
+  job: Pick<RunnerJobV1, "baseSha" | "ref">,
+  cwd: string
+): Promise<void> {
+  const baseSha = (job.baseSha ?? "").trim().toLowerCase();
+  if (!SHA40_RE.test(baseSha)) {
+    throw new Error("runner base pin publish requires an exact 40-hex base SHA");
+  }
+  if (!job.ref.startsWith("refs/heads/runner/")) {
+    throw new Error(`runner base pin ref is not a fenced temp ref: ${job.ref}`);
+  }
+  const pushed = await pushCommitToRef({ cwd, sha: baseSha, ref: job.ref });
+  if (!pushed.ok) throw new Error(`runner base pin publish failed for ${job.ref}`);
 }
 
 /**
@@ -995,6 +1401,12 @@ export function createRemoteSpawn(
       // can poll or carry the accepted job instead of orphaning it and
       // resubmitting the attempt under a fresh identity.
       persistRunnerState(input.sessionId, { jobId, cursor, ref: newJob.ref, baseSha: newJob.baseSha });
+      // Export the base SHA to the fenced temp ref before first submit so
+      // the node's authorized workspace branch exists at the pinned SHA.
+      // Edit roles only (developer/operator); reviewers publish nothing.
+      if (opts.publishBasePin && (role === "developer" || role === "operator")) {
+        await opts.publishBasePin(newJob, input);
+      }
       let submitted: RunnerJobView | null = null;
       while (submitted === null) {
         if (input.signal?.aborted) {
@@ -1120,7 +1532,15 @@ export function createRemoteSpawn(
  */
 export const developerSpawnDispatcher: DeveloperSpawn = async (input) => {
   assertRemoteRunnerEnabled();
-  return createRemoteSpawn(getRunnerJobClient())(input);
+  const client = getRunnerJobClient();
+  // The base-pin export is production CLI-client wiring only: injected test
+  // doubles receive jobs directly and must not trigger coordinator git work.
+  return createRemoteSpawn(
+    client,
+    client === runnerCliJobClient
+      ? { publishBasePin: (job, inp) => publishRunnerBasePin(job, inp.cwd) }
+      : {}
+  )(input);
 };
 
 export const reviewerSpawnDispatcher: ReviewerSpawn = async (input) => {

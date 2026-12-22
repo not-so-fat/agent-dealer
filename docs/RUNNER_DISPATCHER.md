@@ -32,6 +32,8 @@ reads the same environment to stamp owner isolation onto the v1 job:
 | `AGENT_RUNNER_ACCOUNT_ID` | no | `job.accountId`; defaults to the owner id. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
+| `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
+| `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
 
 Missing owner/grant configuration **fails closed before any submission**
 with a coded `runner_auth_not_configured` error naming the missing variable
@@ -41,10 +43,16 @@ ambient coordinator secrets are never forwarded.
 
 ## Placement
 
-Attempts are pinned to `host:vps` by default. An attempt may explicitly opt
-into portable placement (`portable: true` on the spawn input) and matches
-`host:mac` only when **all** of the following hold; unsafe portable inputs
-are rejected before submission:
+Attempts are pinned to `host:vps` by default. Portable placement is an
+explicit operator opt-in (`AGENT_DEALER_RUNNER_PORTABLE=1`): the production
+developer effect supplies the portable spawn fields
+(`portableCodingAttemptFields`) only for a developer coding attempt whose
+coordinator checkout is a managed disposable repo — operator rounds, the
+reviewer effect (control work, explicitly `portable: false`), local-path
+checkouts, and the deck-bound `muse_code` runtime never receive them and
+stay on `host:vps`. A portable attempt matches `host:mac` only when **all**
+of the following hold; unsafe portable inputs supplied directly on a spawn
+input are rejected before submission:
 
 - role is `developer` (coding attempt) — reviewer/operator/verification
   (control, queue and stall work) stays on `host:vps`;
@@ -75,13 +83,45 @@ included in error messages.
 
 ## Temp-ref return contract
 
-The wire job's prompt contract authorizes exactly one publish target:
-`refs/heads/runner/<issue>/<attempt>`, at the exact base SHA checkout. The
-worker reports the resulting head; the coordinator alone imports/verifies
+The wire job's workspace follows the Runner contract exactly:
+`workspace.ref` is the exact credential/publish scope and `workspace.sha`
+pins the checkout. Edit attempts therefore authorize the temp **branch**
+`runner/<issue>/<attempt>` and pin `workspace.sha` to the base SHA; before
+first submit the coordinator exports the base SHA to that fenced temp ref
+(`<baseSha>:refs/heads/runner/<issue>/<attempt>` — the same pin pattern
+verification uses) so the node's authorized-branch checkout can clone it.
+On successful completion the node fenced-pushes HEAD to exactly that
+branch; the agent itself pushes nothing. Readonly reviewer jobs authorize
+the exact detached base-SHA checkout and publish nothing.
+
+The wire terminal event carries only `status`/`reason`/`exitCode` (and
+artifact events only an `artifactRef`) — never a head SHA or ref. The
+adapter therefore reconstructs the result from the submitted job
+(persisted on the attempt session, so it survives coordinator restarts):
+the ref is the fenced temp ref submitted, verification's head is its
+pinned SHA, a reviewer's head is the reviewed tip, and an edit attempt's
+head is resolved from the remote temp ref itself (`git ls-remote`, argv
+array). An unresolvable head stays null and the coordinator import fails
+closed — no import, no guessed SHA. The coordinator alone imports/verifies
 that ref into the real branch (fence, exact head, descendant-of-base) and
 pushes/opens PRs. `main` and the real branch are never written by the
-worker, and a terminal event without an exact 40-hex head fails closed (no
-import).
+worker.
+
+## Verification jobs
+
+Verification aliases the same client, so its Dealer fields ride the wire
+losslessly: `dealerJob` carries role/runtime/model/effort, the
+permission policy, `expectedSha`, the exact `commands`, and the weighted
+job carries `weight`. The node executes the commands in the pinned
+disposable checkout and reports one
+`DEALER_VERIFICATION_RESULT {"command":…,"outcome":"passed"|"failed"|"unknown"}`
+log line per command, plus artifact events. At terminal the adapter
+refetches the full event stream (`status --cursor` from seq 0) and
+reconstructs the `VerificationJobV1` result — per-command outcomes
+(missing markers become `unknown`, never a fabricated pass), artifacts,
+pinned head, and an exit code that is 0 only when the job succeeded and
+every command passed — so the existing receipt gate
+(`evaluateVerificationReceipt`) judges it unchanged.
 
 ## Known follow-up
 

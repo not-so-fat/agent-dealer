@@ -5,9 +5,19 @@
 // test override) drives `createRemoteSpawn` against a fake `agent-runner`
 // executable that speaks the real Runner wire contract — the v1 job shape
 // (protocol SCHEMAS.job required fields), the `v1.<base64url>` cursor
-// encoding, sequenced events with log/status/terminal kinds, and the
+// encoding, sequenced events with log/status/artifact/terminal kinds, and the
 // SubmitClient result shapes the CLI prints for submit / status --cursor /
-// cancel. The real dispatcher binary and any live service are never used:
+// cancel. Terminal events carry ONLY status/reason/exitCode (the protocol's
+// validateEventPayload contract); artifact events carry only artifactRef —
+// never a head SHA or ref. The fake node therefore simulates the real
+// workspace contract against a real local bare remote: it clones the
+// authorized `workspace.ref` branch at the pinned `workspace.sha`, commits
+// as the agent, and fenced-pushes HEAD only to that authorized branch, so
+// the adapter can only learn the pushed head by resolving the temp ref on
+// the remote, exactly as in production. Verification jobs are executed by
+// the fake node from the lossless `dealerJob` wire fields and reported via
+// the structured `DEALER_VERIFICATION_RESULT` log marker protocol. The
+// real dispatcher binary and any live service are never used:
 // the fake is a short Node script in a temp dir, selected through
 // AGENT_DEALER_RUNNER_BIN exactly like a production install would select
 // the installed CLI.
@@ -39,16 +49,20 @@ const { migrate } = await import("../db/index.js");
 const { createIssue } = await import("../repository/issues.js");
 const { createWorkerSession, getWorkerSession } = await import("../repository/worker-sessions.js");
 const {
+  PORTABLE_RUNNER_CAPABILITIES,
   RunnerConfigError,
   RunnerTransientError,
+  clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   getRunnerJobClient,
+  portableCodingAttemptFields,
+  publishRunnerBasePin,
   readRunnerState,
   resolveRunnerPlacement,
 } = await import("./runner-spawn.js");
+const { runVerificationCommands, evaluateVerificationReceipt } = await import("./verification-runner.js");
 
-const FAKE_HEAD = "d".repeat(40);
-const BASE_SHA = "a".repeat(40);
+let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
 const GRANT_ID = "grant-dealer-fixture-1";
 const GRANT_REFERENCE = "fixture-grant-reference-do-not-log";
@@ -56,6 +70,8 @@ const SENTINEL_SECRET = "fixture-ambient-secret-do-not-forward";
 
 const RUNNER_ENV_KEYS = [
   "AGENT_DEALER_RUNNER_BIN",
+  "AGENT_DEALER_RUNNER_PORTABLE",
+  "AGENT_DEALER_RUNNER_REMOTE_URL",
   "AGENT_RUNNER_OWNER_ID",
   "AGENT_RUNNER_GRANT_ID",
   "AGENT_RUNNER_GRANT_REFERENCE",
@@ -69,6 +85,17 @@ let savedEnv: Record<string, string | undefined> = {};
 let stateDir: string;
 let fakeBin: string;
 let scratch: string;
+/** Local bare remote standing in for github.com/<repo> in the fixture. */
+let remoteGit: string;
+/** Clone of the fixture remote used as the attempt cwd (pin pushes). */
+let cloneCwd: string;
+
+function gitOut(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+function remoteRefSha(ref: string): string {
+  return gitOut(remoteGit, "rev-parse", ref);
+}
 
 function readState(): any {
   return JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
@@ -89,7 +116,32 @@ function writeFakeCli(): string {
 const fs = require("node:fs");
 const path = require("node:path");
 const STATE_DIR = ${JSON.stringify(stateDir)};
-const HEAD = ${JSON.stringify(FAKE_HEAD)};
+const REMOTE = ${JSON.stringify(remoteGit)};
+const { execFileSync: xe } = require("node:child_process");
+function xgit(args, cwd) { return xe("git", args, { cwd, encoding: "utf8" }).trim(); }
+function isSha40(v) { return /^[0-9a-f]{40}$/i.test(v || ""); }
+// Simulate the Runner node's workspace preparer + fenced push against the
+// fixture bare remote: workspace.ref is the exact credential/publish scope
+// (a branch checks out that branch; a SHA is a detached checkout with NO
+// authorized branch) and workspace.sha pins the checkout.
+function nodePrepare(job) {
+  const ws = job.workspace || {};
+  const dir = fs.mkdtempSync(path.join(STATE_DIR, "node-ws-"));
+  const checkout = path.join(dir, "checkout");
+  if (isSha40(ws.ref)) {
+    xgit(["clone", "-q", REMOTE, checkout]);
+    xgit(["checkout", "-q", "--detach", ws.ref], checkout);
+  } else {
+    xgit(["clone", "-q", "--single-branch", "--branch", ws.ref, REMOTE, checkout]);
+  }
+  const head = xgit(["rev-parse", "HEAD"], checkout);
+  if (ws.sha && head.toLowerCase() !== String(ws.sha).toLowerCase()) throw new Error("workspace_ref_drift: checkout " + head + " != pinned " + ws.sha);
+  return { checkout, branch: isSha40(ws.ref) ? null : ws.ref, head };
+}
+function nodePush(prep) {
+  if (!prep.branch) throw new Error("workspace_push_denied: detached workspace has no authorized branch");
+  xgit(["push", "-q", "origin", "HEAD:refs/heads/" + prep.branch], prep.checkout);
+}
 const REQUIRED_JOB_FIELDS = ["contractVersion","id","idempotencyKey","owner","clientId","accountId","prompt","mode","deckId","profileId","workspace","weight","constraints","resumeAffinity","outbox","callback","requiredScopes","grantId","createdAt"];
 function load(name, fallback) { try { return JSON.parse(fs.readFileSync(path.join(STATE_DIR, name), "utf8")); } catch { return fallback; } }
 function save(state) { fs.writeFileSync(path.join(STATE_DIR, "state.json"), JSON.stringify(state, null, 2)); }
@@ -107,14 +159,48 @@ function snapshot(jobId, run, visible) {
   return { contractVersion: "1.0.0", jobId, status: status ?? "queued", reason: status === "queued" ? (reason ?? "awaiting-capacity") : reason, seq: last ? last.seq : 1, ts: last ? last.ts : 1700000000000, cursor: encodeCursor(jobId, last ? last.seq : 0) };
 }
 function eventsFor(job, script) {
-  const refMatch = /refs\\/heads\\/runner\\/[^\\s"'():]+/.exec(job.prompt);
-  const ref = refMatch ? refMatch[0] : job.workspace.ref;
   const mk = (seq, kind, payload) => ({ contractVersion: "1.0.0", eventId: "evt-" + job.id + "-" + seq, jobId: job.id, attemptId: "attempt-fixture-1", nodeId: "node-fixture-1", seq, ts: 1700000000000 + seq * 1000, fencingToken: 1, kind, payload });
   const queued = mk(1, "status", { status: "queued", reason: "awaiting-capacity" });
   const running = mk(2, "status", { status: "running" });
+  // Real terminal contract: status/reason/exitCode ONLY. No headSha, no ref.
   if (script === "lost") return [queued, running, mk(3, "terminal", { status: "lost", reason: "node heartbeat expired" })];
   if (script === "failed") return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1 })];
-  return [queued, running, mk(3, "log", { stream: "stdout", text: "hello from runner\\n" }), mk(4, "log", { stream: "stdout", text: "second chunk\\n" }), mk(5, "terminal", { status: "completed", exitCode: 0, headSha: HEAD, ref })];
+  const role = job.dealerJob && job.dealerJob.role;
+  if (role === "verification") {
+    let prep;
+    try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+    const ev = [queued, running];
+    let seq = 3;
+    for (const command of (job.dealerJob.commands || [])) {
+      let outcome = "passed"; let detail = "";
+      try {
+        const out = xe("sh", ["-c", command], { cwd: prep.checkout, encoding: "utf8" });
+        if (out) ev.push(mk(seq++, "log", { stream: "stdout", text: out.endsWith("\\n") ? out : out + "\\n" }));
+      } catch (e) {
+        outcome = "failed"; detail = "exit " + (e.status ?? 1);
+        const out = String(e.stdout || "") + String(e.stderr || "");
+        if (out) ev.push(mk(seq++, "log", { stream: "stdout", text: out }));
+      }
+      ev.push(mk(seq++, "log", { stream: "stdout", text: "DEALER_VERIFICATION_RESULT " + JSON.stringify({ command, outcome, ...(detail ? { detail } : {}) }) + "\\n" }));
+    }
+    ev.push(mk(seq++, "artifact", { artifactRef: "dealer-verification.log", mediaType: "text/plain", sizeBytes: 128 }));
+    ev.push(mk(seq, "terminal", { status: "completed", exitCode: 0 }));
+    return ev;
+  }
+  if (job.mode === "edit") {
+    let prep;
+    try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+    fs.writeFileSync(path.join(prep.checkout, "runner-output.txt"), job.id + "\\n");
+    xgit(["add", "."], prep.checkout);
+    xgit(["-c", "user.email=node@fixture", "-c", "user.name=Node", "commit", "-q", "-m", "runner attempt"], prep.checkout);
+    const ev = [queued, running, mk(3, "log", { stream: "stdout", text: "hello from runner\\n" }), mk(4, "log", { stream: "stdout", text: "second chunk\\n" })];
+    try { nodePush(prep); } catch (e) { ev.push(mk(5, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })); return ev; }
+    ev.push(mk(5, "terminal", { status: "completed", exitCode: 0 }));
+    return ev;
+  }
+  // readonly (reviewer): detached/pinned checkout, publishes nothing.
+  try { nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+  return [queued, running, mk(3, "log", { stream: "stdout", text: "reviewed\\n" }), mk(4, "terminal", { status: "completed", exitCode: 0 })];
 }
 const state = load("state.json", { runs: {}, calls: [] });
 const argv = process.argv.slice(2);
@@ -128,6 +214,7 @@ if (command === "submit") {
   const job = JSON.parse(fs.readFileSync(jobPath, "utf8"));
   for (const field of REQUIRED_JOB_FIELDS) { if (!(field in job)) fail("invalid_job", "job missing field " + field); }
   if (job.contractVersion !== "1.0.0") fail("invalid_job", "contractVersion must be 1.0.0");
+  if (!job.dealerJob || typeof job.dealerJob.role !== "string") fail("invalid_job", "job missing lossless dealerJob.role");
   if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
   const scripts = load("scripts.json", {});
@@ -189,6 +276,23 @@ before(() => {
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-dispatcher-case-"));
   stateDir = path.join(scratch, "fake-dispatcher");
   fs.mkdirSync(stateDir, { recursive: true });
+  // Fixture bare remote with one seed commit on main; BASE_SHA is that real
+  // commit (the adapter pins temp refs to it and the fake node clones it).
+  remoteGit = path.join(stateDir, "remote.git");
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", remoteGit]);
+  const seed = path.join(scratch, "seed");
+  fs.mkdirSync(seed, { recursive: true });
+  gitOut(seed, "init", "-q", "-b", "main");
+  gitOut(seed, "config", "user.email", "fixture@example.com");
+  gitOut(seed, "config", "user.name", "Fixture");
+  fs.writeFileSync(path.join(seed, "README.md"), "hello\n");
+  gitOut(seed, "add", ".");
+  gitOut(seed, "commit", "-q", "-m", "seed");
+  gitOut(seed, "remote", "add", "origin", remoteGit);
+  gitOut(seed, "push", "-q", "origin", "main");
+  BASE_SHA = gitOut(seed, "rev-parse", "HEAD");
+  cloneCwd = path.join(scratch, "attempt-clone");
+  execFileSync("git", ["clone", "-q", remoteGit, cloneCwd]);
   writeFakeCli();
 });
 
@@ -198,6 +302,8 @@ beforeEach(() => {
   writeScripts({});
   setDown(false);
   process.env.AGENT_DEALER_RUNNER_BIN = fakeBin;
+  process.env.AGENT_DEALER_RUNNER_REMOTE_URL = remoteGit;
+  delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
   process.env.AGENT_RUNNER_OWNER_ID = OWNER_ID;
   process.env.AGENT_RUNNER_GRANT_ID = GRANT_ID;
   process.env.AGENT_RUNNER_GRANT_REFERENCE = GRANT_REFERENCE;
@@ -250,7 +356,7 @@ function spawnInputFor(
     policy: roleCeiling("developer"),
     model: null,
     prompt: "Implement the fixture change. $(touch pwned) `touch pwned2` ; rm -rf /\n",
-    cwd: dir,
+    cwd: cloneCwd,
     timeoutMs: 5000,
     deckId: "deck-fixture-1",
     deckGrantProfile: "edit",
@@ -264,15 +370,28 @@ function spawnInputFor(
   };
 }
 
+/** Production adapter spawn with the production base-pin publish (as
+ * `developerSpawnDispatcher` wires it for the CLI client): the base SHA is
+ * exported to the fenced temp ref before submission so the node's
+ * authorized-branch checkout can clone it. */
+function remoteSpawn(opts: Record<string, unknown> = {}) {
+  return createRemoteSpawn(getRunnerJobClient(), {
+    pollIntervalMs: 1,
+    publishBasePin: (job: any) => publishRunnerBasePin(job, cloneCwd),
+    ...opts,
+  } as any);
+}
+
 test("submit, cursor poll and success drive the production adapter with stable identity", async () => {
   const { issue, session } = attemptSession();
   const input = spawnInputFor(session.id, issue.id);
-  const result = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(input);
+  const result = await remoteSpawn()(input);
 
   assert.equal(result.exitCode, 0);
   assert.equal(result.runner?.jobId, `dealer:${session.id}`);
   assert.equal(result.runner?.ref, `refs/heads/runner/${issue.id}/${session.id}`);
-  assert.equal(result.runner?.headSha, FAKE_HEAD);
+  assert.equal(result.runner?.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`));
+  assert.notEqual(result.runner?.headSha, BASE_SHA, "the fake node's fenced push advanced the temp ref past the base");
   assert.equal(result.runner?.baseSha, BASE_SHA);
   assert.match(result.transcript, /hello from runner\nsecond chunk\n/);
 
@@ -288,7 +407,14 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal(wire.mode, "edit");
   assert.deepEqual(wire.requiredScopes, ["job.edit"]);
   assert.equal(wire.workspace.repository, "acme/app");
-  assert.equal(wire.workspace.ref, BASE_SHA);
+  // Real workspace contract: ref is the credential/publish scope (the temp
+  // branch the node may push to); sha pins the checkout. Never both=base SHA.
+  assert.equal(wire.workspace.ref, `runner/${issue.id}/${session.id}`);
+  assert.equal(wire.workspace.sha, BASE_SHA);
+  // Lossless Dealer fields ride the wire for the node (role/runtime/…).
+  assert.equal(wire.dealerJob.role, "developer");
+  assert.equal(wire.dealerJob.runtime, "claude_code");
+  assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, true);
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal(wire.constraints.labels.host, "vps", "default attempts stay pinned to host:vps");
   assert.equal(wire.constraints.remote, undefined);
@@ -320,8 +446,7 @@ test("restart resumes from the persisted cursor without duplicate submission or 
   writeScripts({ [`dealer:${session.id}`]: "staged" });
   const input = spawnInputFor(session.id, issue.id);
   let sleeps = 0;
-  const crashingSpawn = createRemoteSpawn(getRunnerJobClient(), {
-    pollIntervalMs: 1,
+  const crashingSpawn = remoteSpawn({
     pollSleep: async () => {
       sleeps += 1;
       if (sleeps >= 2) throw new Error("simulated coordinator restart");
@@ -331,10 +456,13 @@ test("restart resumes from the persisted cursor without duplicate submission or 
   const mid = readRunnerState(session.id);
   assert.equal(mid?.jobId, `dealer:${session.id}`);
   assert.ok((mid?.cursor ?? 0) >= 2, "cursor persisted before the crash");
+  // Simulate a real coordinator restart: in-memory adapter state is gone;
+  // only the persisted session metadata (job record + cursor) survives.
+  clearSubmittedRunnerJobsForTests();
 
-  const resumed = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(input);
+  const resumed = await remoteSpawn()(input);
   assert.equal(resumed.exitCode, 0);
-  assert.equal(resumed.runner?.headSha, FAKE_HEAD);
+  assert.equal(resumed.runner?.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`));
   const run = readState().runs[`dealer:${session.id}`];
   assert.equal(run.submitAttempts, 1, "restart adopted the persisted job instead of resubmitting");
   // Log chunks appended exactly once across both invocations.
@@ -348,8 +476,7 @@ test("abort forwards cancel to the dispatcher and persists cancelled state", asy
   const input = spawnInputFor(session.id, issue.id);
   const controller = new AbortController();
   input.signal = controller.signal;
-  const spawn = createRemoteSpawn(getRunnerJobClient(), {
-    pollIntervalMs: 1,
+  const spawn = remoteSpawn({
     pollSleep: async () => controller.abort(),
   });
   const result = await spawn(input);
@@ -362,7 +489,7 @@ test("abort forwards cancel to the dispatcher and persists cancelled state", asy
 test("lost lease and terminal failure are bounded: one submit, terminal result, no resubmit loop", async () => {
   const lost = attemptSession();
   writeScripts({ [`dealer:${lost.session.id}`]: "lost" });
-  const lostResult = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(
+  const lostResult = await remoteSpawn()(
     spawnInputFor(lost.session.id, lost.issue.id)
   );
   assert.equal(lostResult.exitCode, 1);
@@ -371,7 +498,7 @@ test("lost lease and terminal failure are bounded: one submit, terminal result, 
 
   const failed = attemptSession();
   writeScripts({ [`dealer:${failed.session.id}`]: "failed" });
-  const failedResult = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(
+  const failedResult = await remoteSpawn()(
     spawnInputFor(failed.session.id, failed.issue.id)
   );
   assert.equal(failedResult.exitCode, 1);
@@ -386,8 +513,7 @@ test("unavailable dispatcher: transient submit retry on the persisted job id, ab
   const input = spawnInputFor(session.id, issue.id);
   input.signal = controller.signal;
   let sleeps = 0;
-  const spawn = createRemoteSpawn(getRunnerJobClient(), {
-    pollIntervalMs: 1,
+  const spawn = remoteSpawn({
     pollSleep: async () => {
       sleeps += 1;
       if (sleeps >= 3) controller.abort();
@@ -475,10 +601,11 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
 
   // Wire-level: a portable developer attempt carries host:mac + remote opt-in.
   const portable = attemptSession();
-  const portableResult = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(
+  const portableResult = await remoteSpawn()(
     spawnInputFor(portable.session.id, portable.issue.id, { portable: true, runnerCapabilities: ["agent"] })
   );
   assert.equal(portableResult.exitCode, 0);
+  assert.equal(portableResult.runner?.headSha, remoteRefSha(`refs/heads/runner/${portable.issue.id}/${portable.session.id}`));
   const portableWire = readState().runs[`dealer:${portable.session.id}`].job;
   assert.equal(portableWire.constraints.labels.host, "mac");
   assert.equal(portableWire.constraints.remote, true);
@@ -489,7 +616,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   // covered as rejection below. Operator (queue/stall control) defaults to vps.
   const operator = attemptSession("operator");
   const opInput = spawnInputFor(operator.session.id, operator.issue.id, { role: "operator", deckGrantProfile: "edit" });
-  const opResult = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(opInput);
+  const opResult = await remoteSpawn()(opInput);
   assert.equal(opResult.exitCode, 0);
   assert.equal(readState().runs[`dealer:${operator.session.id}`].job.constraints.labels.host, "vps");
 });
@@ -508,12 +635,82 @@ test("unsafe portable inputs are rejected before any submission", async () => {
     const { issue, session } = attemptSession();
     const input = spawnInputFor(session.id, issue.id, c.input);
     await assert.rejects(
-      createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 1 })(input),
+      remoteSpawn()(input),
       /unsafe portable/,
       c.name
     );
     assert.equal(readState().runs[`dealer:${session.id}`], undefined, `${c.name}: nothing submitted`);
   }
+});
+
+test("verification job over the production CLI client reconstructs command outcomes, artifacts and the receipt gate", async () => {
+  const { issue, session } = attemptSession();
+  const commands = ["test -f README.md", "grep -q hello README.md"];
+  const outcome = await runVerificationCommands({
+    client: getRunnerJobClient(),
+    issueId: issue.id,
+    sessionId: session.id,
+    repo: "github.com/acme/app",
+    expectedSha: BASE_SHA,
+    commands,
+    cwd: cloneCwd,
+    pollIntervalMs: 1,
+    publishPin: (job: any) => publishRunnerBasePin(job, cloneCwd),
+  });
+  assert.ok(outcome.ok, outcome.ok ? "" : `${outcome.code}: ${outcome.reason}`);
+  assert.equal(outcome.receipt.headSha, BASE_SHA);
+  assert.deepEqual(outcome.receipt.commands.map((c: any) => c.outcome), ["passed", "passed"]);
+  assert.ok(outcome.receipt.runner?.artifacts.includes("dealer-verification.log"), "artifact event refs are reconstructed");
+  assert.equal(evaluateVerificationReceipt(outcome.receipt, BASE_SHA, { expectedCommands: commands }).ok, true);
+
+  const wire = readState().runs[`dealer-verify:${session.id}:${BASE_SHA.slice(0, 12)}`]?.job;
+  assert.ok(wire, "fake dispatcher received the verification job");
+  assert.equal(wire.mode, "readonly");
+  assert.equal(wire.dealerJob.role, "verification");
+  assert.equal(wire.dealerJob.runtime, null);
+  assert.equal(wire.dealerJob.expectedSha, BASE_SHA);
+  assert.deepEqual(wire.dealerJob.commands, commands);
+  assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, false);
+  assert.equal(wire.workspace.ref, `runner/${issue.id}/${session.id}`);
+  assert.equal(wire.workspace.sha, BASE_SHA);
+  assert.equal(wire.weight, 2);
+
+  // A failing command is reported as failed (never fabricated passed) and
+  // the existing receipt gate blocks advancement on it.
+  const failedSession = attemptSession();
+  const failedOutcome = await runVerificationCommands({
+    client: getRunnerJobClient(),
+    issueId: failedSession.issue.id,
+    sessionId: failedSession.session.id,
+    repo: "github.com/acme/app",
+    expectedSha: BASE_SHA,
+    commands: ["false"],
+    cwd: cloneCwd,
+    pollIntervalMs: 1,
+    publishPin: (job: any) => publishRunnerBasePin(job, cloneCwd),
+  });
+  assert.equal(failedOutcome.ok, false);
+  assert.equal(failedOutcome.receipt?.commands[0]?.outcome, "failed");
+});
+
+test("production portable opt-in helper supplies fields only for eligible managed developer attempts", () => {
+  const eligible = {
+    checkoutKind: "managed" as const,
+    repo: "github.com/acme/app",
+    baseSha: BASE_SHA,
+    runtime: "claude_code",
+  };
+  const on = { AGENT_DEALER_RUNNER_PORTABLE: "1" } as NodeJS.ProcessEnv;
+  assert.deepEqual(portableCodingAttemptFields(eligible, on), {
+    portable: true,
+    runnerWorkspace: "disposable-repo",
+    runnerCapabilities: [...PORTABLE_RUNNER_CAPABILITIES],
+  });
+  assert.deepEqual(portableCodingAttemptFields(eligible, {}), {}, "env opt-in off keeps host:vps");
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, operatorRound: true }, on), {}, "operator/control rounds stay pinned");
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, checkoutKind: "legacy_local" as const }, on), {}, "local-path work stays pinned");
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, runtime: "muse_code" }, on), {}, "deck-bound muse runtime is not portable");
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, baseSha: null }, on), {}, "no exact base SHA, no portable placement");
 });
 
 test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", () => {
