@@ -68,6 +68,8 @@ STUB
 # real reporter format (scripts/test/per-file-timing-reporter.mjs).
 cat > "$WORK/bin/npm" <<'STUB'
 #!/usr/bin/env bash
+echo "[agent-dealer] per-file 1.000s fast.test.ts tests=1 pass=1 fail=0"
+echo "[agent-dealer] per-file 9.000s slow.test.ts tests=1 pass=1 fail=0"
 echo "[agent-dealer] suite-summary files=1 tests=${PROBE_SERVER_TESTS:-2963} pass=${PROBE_SERVER_TESTS:-2963} fail=0 summed=1.0s"
 echo "[agent-dealer] suite-summary files=1 tests=${PROBE_WEB_TESTS:-347} pass=${PROBE_WEB_TESTS:-347} fail=0 summed=1.0s"
 exit "${PROBE_NPM_STATUS:-0}"
@@ -107,6 +109,7 @@ PASS=0
 FAIL=0
 OUT_FILE="$WORK/out.txt"
 GH_OUT="$WORK/github-output.txt"
+SUMMARY_FILE="$WORK/step-summary.md"
 CASE_EXIT=0
 
 reset_case() {
@@ -114,6 +117,7 @@ reset_case() {
         "$WORK/runner-temp/verify-job-start.txt" \
         "$WORK/runner-temp/unit-tests.log"
   : > "$GH_OUT"
+  : > "$SUMMARY_FILE"
   : > "$OUT_FILE"
   PROBE_T0=1000000
   PROBE_ELAPSED=0
@@ -140,6 +144,7 @@ run_block() { # $1 = block file; sets CASE_EXIT, captures stdout+stderr
     PROBE_CHANGED_FILES="$PROBE_CHANGED_FILES" \
     RUNNER_TEMP="$WORK/runner-temp" \
     GITHUB_OUTPUT="$GH_OUT" \
+    GITHUB_STEP_SUMMARY="$SUMMARY_FILE" \
     EVENT_NAME="${EVENT_NAME:-pull_request}" \
     BASE_SHA="base000000000000000000000000000000000000" \
     HEAD_SHA="head000000000000000000000000000000000000" \
@@ -192,8 +197,8 @@ expect_nonzero() { # $1 = case name, rest = required substrings in OUT_FILE
 # --- cases -------------------------------------------------------------------
 case_limits_pin() {
   local unit_limit verify_limit ok=1 detail=""
-  unit_limit=$(grep -o 'Unit tests exceeded the [0-9]*s budget' "$CI_YML" | grep -o '[0-9]*' | head -1)
-  verify_limit=$(grep -o 'Verify job exceeded the [0-9]*s budget' "$CI_YML" | grep -o '[0-9]*' | head -1)
+  unit_limit=$(grep -o 'Unit tests took ${elapsed}s, over the [0-9]*s budget' "$CI_YML" | head -1 | grep -o 'the [0-9]*s' | grep -o '[0-9]*')
+  verify_limit=$(grep -o 'Verify job took ${elapsed}s, over the [0-9]*s budget' "$CI_YML" | head -1 | grep -o 'the [0-9]*s' | grep -o '[0-9]*')
   [ "$unit_limit" = "$EXPECTED_UNIT_LIMIT" ] || { ok=0; detail="$detail unit-limit=$unit_limit want=$EXPECTED_UNIT_LIMIT"; }
   [ "$verify_limit" = "$EXPECTED_VERIFY_LIMIT" ] || { ok=0; detail="$detail verify-limit=$verify_limit want=$EXPECTED_VERIFY_LIMIT"; }
   report limits-pin "$ok" "$detail (docs/TESTING.md must agree; update EXPECTED_* and docs together)"
@@ -208,13 +213,28 @@ case_unit_limit() {
     "Server suite summary:" "Web suite summary:"
 }
 
+# 2026-12-22 (owner): budgets are warn-only. A green run over the limit
+# exits 0 with a ::warning:: naming the slowest files and a job-summary note.
 case_unit_over() {
   reset_case
   PROBE_ELAPSED=$((EXPECTED_UNIT_LIMIT + 1))
   run_block "$UNIT_BLOCK"
-  FORBID_TESTS_FAILED=1 expect_nonzero unit-limit-plus-1 \
+  expect_zero unit-limit-plus-1-warns \
     "Unit tests step duration: $((EXPECTED_UNIT_LIMIT + 1))s (budget ${EXPECTED_UNIT_LIMIT}s)" \
-    "::error::Unit tests exceeded the ${EXPECTED_UNIT_LIMIT}s budget ($((EXPECTED_UNIT_LIMIT + 1))s)"
+    "::warning title=Unit tests over budget::Unit tests took $((EXPECTED_UNIT_LIMIT + 1))s, over the ${EXPECTED_UNIT_LIMIT}s budget (not a failure). Slowest: slow.test.ts (9.000s), fast.test.ts (1.000s)"
+  local ok=1 detail=""
+  grep -qF "Budget warning:** Unit tests took $((EXPECTED_UNIT_LIMIT + 1))s" "$SUMMARY_FILE" || { ok=0; detail="job summary missing the budget warning"; }
+  ! grep -qx 'tests_failed=true' "$GH_OUT" || { ok=0; detail="$detail tests_failed=true-exported"; }
+  report unit-over-summary "$ok" "$detail"
+}
+
+case_unit_over_and_failing() {
+  reset_case
+  PROBE_ELAPSED=$((EXPECTED_UNIT_LIMIT + 1))
+  PROBE_NPM_STATUS=1
+  run_block "$UNIT_BLOCK"
+  expect_nonzero unit-over-and-failing \
+    "::warning title=Unit tests over budget::"
 }
 
 case_unit_failure() {
@@ -261,17 +281,20 @@ case_verify_over() {
   PROBE_ELAPSED=$((EXPECTED_VERIFY_LIMIT + 1))
   PROBE_DATE_FIRST_ELAPSED=1
   run_block "$VERIFY_BLOCK"
-  expect_nonzero verify-limit-plus-1 \
+  expect_zero verify-limit-plus-1-warns \
     "Verify job duration: $((EXPECTED_VERIFY_LIMIT + 1))s (budget ${EXPECTED_VERIFY_LIMIT}s)" \
-    "::error::Verify job exceeded the ${EXPECTED_VERIFY_LIMIT}s budget ($((EXPECTED_VERIFY_LIMIT + 1))s)"
+    "::warning title=Verify job over budget::Verify job took $((EXPECTED_VERIFY_LIMIT + 1))s, over the ${EXPECTED_VERIFY_LIMIT}s budget (not a failure)."
+  local ok=1
+  grep -qF "Budget warning:** Verify job took $((EXPECTED_VERIFY_LIMIT + 1))s" "$SUMMARY_FILE" || ok=0
+  report verify-over-summary "$ok" "job summary missing the budget warning"
 }
 
 case_verify_missing_start() {
   reset_case
   PROBE_DATE_FIRST_ELAPSED=1
   run_block "$VERIFY_BLOCK"
-  expect_nonzero verify-missing-start \
-    "::error::Verify job start timestamp missing; cannot prove the ${EXPECTED_VERIFY_LIMIT}s job budget."
+  expect_zero verify-missing-start-warns \
+    "::warning title=Verify duration unknown::Verify job start timestamp missing; cannot measure the ${EXPECTED_VERIFY_LIMIT}s job budget (not a failure)."
 }
 
 case_changes_workflow() {
@@ -303,13 +326,14 @@ scripts/probe-ci-budgets.sh'
 }
 
 # --- main ----------------------------------------------------------------------
-ALL_CASES="limits-pin unit-limit unit-over unit-failure unit-count-floor verify-limit verify-over verify-missing-start changes-workflow"
+ALL_CASES="limits-pin unit-limit unit-over unit-over-and-failing unit-failure unit-count-floor verify-limit verify-over verify-missing-start changes-workflow"
 SELECTED="${*:-$ALL_CASES}"
 for c in $SELECTED; do
   case "$c" in
     limits-pin) case_limits_pin ;;
     unit-limit) case_unit_limit ;;
     unit-over) case_unit_over ;;
+    unit-over-and-failing) case_unit_over_and_failing ;;
     unit-failure) case_unit_failure ;;
     unit-count-floor) case_unit_count_floor ;;
     verify-limit) case_verify_limit ;;
