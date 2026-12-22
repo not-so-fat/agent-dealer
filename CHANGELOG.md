@@ -4,6 +4,17 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.6.0 — 2026-12-22
+
+Runner-dispatched portable coding attempts for Mac worker nodes
+
+### Changes
+
+- agent-dealer: Submit portable coding attempts directly to the Runner dispatcher (#353)
+- Default operator follow-ups and replacements to Ember Dev (#352)
+- NOT-1315: Remove Dealer local worker execution (#351)
+- NOT-1168: Keep the worker kill guard active in Node-spawned bash (#350)
+
 ## 1.5.1 — 2026-12-21
 
 reviewer git diff 64 MiB buffer (NOT-1310)
