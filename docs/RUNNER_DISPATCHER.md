@@ -147,9 +147,12 @@ then, enable verification offload only with a client that provides a
 trusted executor; the transcript-mined receipt path (verification runner
 disabled) is unchanged.
 
-## Known follow-up
+## Admission has no Runner capacity gate
 
-Live capacity admission (`coordinator/admission.ts`) still probes Deck's
-`/api/runner/capacity`, which has the same missing-route problem; attempts
-can be admission-blocked until that probe reads `agent-runner capacity`
-directly. That change is intentionally outside this transport slice.
+Admission (`coordinator/admission.ts`) no longer reads Runner capacity at
+all. In 1.6.0 it probed Deck's `/api/runner/capacity`, a route no Deck
+serves, so every reading was "unavailable", admission admitted zero and
+queued issues sat on `Waiting for slot` with no `leader:dealer` job ever
+submitted. Model runs are cloud-side and the Runner queues its own jobs,
+so admission is bounded only by the owner WIP setting and by developer
+accounts that are actually out of usage (stored caps).

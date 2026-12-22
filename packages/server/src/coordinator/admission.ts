@@ -16,9 +16,8 @@ import type {
   WorkflowInstance,
 } from "@agent-dealer/shared";
 import { capacityAccountKey, resolveProfileModel, reviewerIneligibilityReason } from "@agent-dealer/shared";
-import { getMaxActiveIssues } from "../repository/admission-settings.js";
-import { checkAgentDeckHealth, getAgentDeckApiUrl } from "../adapters/agent-deck.js";
-import { fetchDeckAllowed } from "../test-support/deck-isolation.js";
+import { admissionLimitOptions, getMaxActiveIssues } from "../repository/admission-settings.js";
+import { checkAgentDeckHealth } from "../adapters/agent-deck.js";
 import { healthForAgent } from "../adapters/agent-health.js";
 import { ensureMuseCapabilityEscalation } from "../adapters/muse-capability.js";
 import { getDb } from "../db/index.js";
@@ -40,7 +39,6 @@ import {
   storedCapacityBlocksRouting,
 } from "../capacity/capacity-account.js";
 import { getActiveWorkflowInstance } from "../repository/workflow-events.js";
-import { getWorkerSession } from "../repository/worker-sessions.js";
 import { listWorkItemsForIssue, type WorkItem } from "../repository/work-items.js";
 import {
   activeWorkflowConflictMessage,
@@ -149,197 +147,14 @@ export function fixedCapacityPolicy(limit: number): CapacityPolicy {
 }
 
 /**
- * NOT-1305: live Runner capacity reading. `freeWeight` is the Dealer owner's
- * currently free Runner weight (already net of running jobs — admission must
- * never subtract them again); `attemptWeight` is the weight one new attempt
- * costs. `null` means capacity is unavailable, which admits zero.
+ * No Runner capacity gate: model runs are cloud-side and Agent Runner
+ * queues its own jobs, so admission never reads, reserves or waits on
+ * Runner weight. (Dealer 1.6.0 probed Deck's `/api/runner/capacity`,
+ * a route no Deck version serves; every probe read "unavailable" and
+ * admitted zero, so queued issues sat on `Waiting for slot` forever.)
+ * Admission is bounded only by the owner's WIP setting and by developer
+ * accounts that are actually out of usage (stored caps).
  */
-export interface RunnerCapacityReading {
-  freeWeight: number;
-  attemptWeight: number;
-}
-
-/** Test wiring — inject a capacity double so admission never needs a live Runner. */
-export type RunnerCapacityReader = () => RunnerCapacityReading | null | Promise<RunnerCapacityReading | null>;
-
-let runnerCapacityReader: RunnerCapacityReader | null = null;
-let cachedRunnerCapacity: RunnerCapacityReading | null | undefined = undefined;
-/** Issue ids unreflected at the moment the cached reading was taken (see below). */
-const pendingAtReading = new Set<string>();
-/** Issue ids admitted since the cached reading was taken. */
-const admittedSinceReading = new Set<string>();
-
-export function setRunnerCapacityReaderForTests(reader: RunnerCapacityReader | null): void {
-  runnerCapacityReader = reader;
-  cachedRunnerCapacity = undefined;
-  // A fresh reader simulates a fresh process's capacity cache: durable
-  // pending attempts re-derive from the DB on the next refresh.
-  pendingAtReading.clear();
-  admittedSinceReading.clear();
-}
-
-function runnerEnabledFromEnv(): boolean {
-  // Same opt-in posture as runner-spawn's RUNNER_ENABLED_ENV (kept local to
-  // avoid an admission → runner-spawn import edge).
-  const raw = process.env.AGENT_DEALER_RUNNER_ENABLED?.trim().toLowerCase();
-  return raw === "1" || raw === "true" || raw === "yes";
-}
-
-/**
- * NOT-1315: live Runner capacity only — there is no local spawn room to
- * read. With the Runner disabled (or unreachable) the reading is
- * unavailable (null), which admits zero: attempts wait visibly instead of
- * falling back to local execution. Any Deck failure is likewise null,
- * never a guessed number.
- */
-async function fetchRunnerCapacity(): Promise<RunnerCapacityReading | null> {
-  if (runnerCapacityReader) return runnerCapacityReader();
-  if (!runnerEnabledFromEnv()) return null;
-  try {
-    const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/runner/capacity`, {
-      headers: { "x-agent-deck-client": "dealer" },
-      signal: AbortSignal.timeout(2_000),
-    });
-    if (!res.ok) return null;
-    const body = (await res.json()) as { freeWeight?: unknown; attemptWeight?: unknown };
-    const freeWeight = typeof body.freeWeight === "number" ? body.freeWeight : Number.NaN;
-    const attemptWeight =
-      typeof body.attemptWeight === "number" ? body.attemptWeight : Number.NaN;
-    if (!Number.isFinite(freeWeight) || freeWeight < 0) return null;
-    if (!Number.isFinite(attemptWeight) || attemptWeight <= 0) return null;
-    return { freeWeight, attemptWeight };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Refresh the cached live reading before a tick evaluates capacity. Sync
- * read paths (queue list, admission status) use the last refreshed value;
- * before the first refresh capacity reads as unavailable (NOT-1315: no
- * local spawn-room derivation).
- */
-export async function refreshRunnerCapacity(): Promise<RunnerCapacityReading | null> {
-  // Snapshot unreflected attempts BEFORE the fetch: a reading taken during
-  // the fetch nets every job submitted before it, so only attempts pending
-  // at this capture (or admitted after it) may still be missing from it.
-  pendingAtReading.clear();
-  for (const issueId of pendingReservationIssueIds(listOccupyingIssues())) {
-    pendingAtReading.add(issueId);
-  }
-  admittedSinceReading.clear();
-  const reading = await fetchRunnerCapacity();
-  cachedRunnerCapacity = reading;
-  return cachedRunnerCapacity;
-}
-
-/**
- * NOT-1315: sync read paths (queue status) ensure one live reading exists
- * before deriving bounds from the cache — before the first tick, capacity
- * would otherwise read unavailable even with a healthy Runner.
- */
-export async function ensureRunnerCapacity(): Promise<RunnerCapacityReading | null> {
-  if (cachedRunnerCapacity !== undefined) return cachedRunnerCapacity;
-  return refreshRunnerCapacity();
-}
-
-function currentRunnerCapacity(): RunnerCapacityReading | null {
-  if (cachedRunnerCapacity !== undefined) return cachedRunnerCapacity;
-  return null;
-}
-
-/**
- * NOT-1305 repair (concurrent double-spend): a cached reading's free weight
- * is already net of *running Runner jobs*, but not of attempts admitted
- * after the reading was taken and before their jobs lease/spawn. Bounds
- * therefore subtract one attempt weight per still-unreflected admission
- * from the cached free weight, so the in-transaction re-check sees the
- * weight spent exactly once.
- *
- * "Unreflected" is derived from durable state, per issue, never from an
- * aggregate drop (an unrelated job produces the same drop): an occupying
- * issue reserves while its active instance's latest developer attempt has
- * no job observably consuming weight yet — its work item is still
- * `pending`, or `leased` without a submitted/running job (the session's
- * persisted Runner state is absent/`queued`). Once that attempt's own job is
- * running, the next reading taken after it nets the job and the
- * reservation releases — the reading's own snapshot ordering guarantees
- * this via the capture in `refreshRunnerCapacity`, plus admissions since
- * that reading. Because derivation reads work items/sessions from the DB,
- * a coordinator restart reconstructs every outstanding reservation on its
- * first tick; only the capture/admitted-since sets are process-local, and
- * they merely widen the derived set until the next refresh.
- */
-function runnerStateForSession(sessionId: string): string | null {
-  // Mirrors readRunnerState's metadata keys (runner-spawn.ts) without an
-  // admission → runner-spawn import edge.
-  const session = getWorkerSession(sessionId);
-  if (!session?.metadataJson) return null;
-  try {
-    const meta = JSON.parse(session.metadataJson) as Record<string, unknown>;
-    return typeof meta.runnerState === "string" ? meta.runnerState : null;
-  } catch {
-    return null;
-  }
-}
-
-/** True when the issue's current developer attempt already consumes weight in a fresh reading. */
-function developerAttemptReflected(issueId: string): boolean {
-  const instance = getActiveWorkflowInstance(issueId);
-  if (!instance) return true;
-  const items = listWorkItemsForIssue(issueId).filter(
-    (w) => w.workflowInstanceId === instance.id && w.kind === "developer"
-  );
-  const item = items[items.length - 1];
-  if (!item) return true;
-  if (item.status !== "pending" && item.status !== "leased") return true;
-  if (item.status === "pending" || !item.workerSessionId) return false;
-  // NOT-1315: attempts are Runner jobs — reflection is Runner state only
-  // (no local spawn registry). `queued` jobs do not consume free weight
-  // yet; running (or a terminal status, whose weight is already freed) does.
-  const state = runnerStateForSession(item.workerSessionId);
-  return state !== null && state !== "queued";
-}
-
-/** Occupying issues whose admitted developer attempt is not yet reflected in a fresh reading. */
-function pendingReservationIssueIds(activeIssues: ActiveIssueRef[]): Set<string> {
-  const pending = new Set<string>();
-  for (const ref of activeIssues) {
-    if (occupyingStatuses.has(ref.status) && !developerAttemptReflected(ref.id)) {
-      pending.add(ref.id);
-    }
-  }
-  return pending;
-}
-
-function recordReservation(issueId: string): void {
-  admittedSinceReading.add(issueId);
-}
-
-/**
- * Free weight net of still-unreflected admissions: raw reading minus one
- * attempt weight per outstanding reservation. Null when the reading itself
- * is unavailable. Covers attempts pending at the reading's capture,
- * admitted since it, and pending right now — each still-occupying issue
- * subtracted exactly once.
- */
-function reservationAdjustedFreeWeight(
-  reading: RunnerCapacityReading | null,
-  activeIssues: ActiveIssueRef[]
-): number | null {
-  if (!reading) return null;
-  if (!Number.isFinite(reading.freeWeight)) return null;
-  const reserved = pendingReservationIssueIds(activeIssues);
-  for (const issueId of [...pendingAtReading, ...admittedSinceReading]) {
-    const ref = activeIssues.find((i) => i.id === issueId);
-    if (ref && occupyingStatuses.has(ref.status)) reserved.add(issueId);
-  }
-  const weight =
-    Number.isFinite(reading.attemptWeight) && reading.attemptWeight > 0
-      ? reading.attemptWeight
-      : 0;
-  return Math.max(0, reading.freeWeight - reserved.size * weight);
-}
 
 /** Serializes admission entry points so walks cannot interleave eligibility awaits. */
 let admissionMutexTail: Promise<void> = Promise.resolve();
@@ -359,40 +174,22 @@ async function withAdmissionLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The three live bounds on incremental starts this tick (NOT-1305). */
+/** The live bounds on incremental starts this tick. */
 export interface IncrementalStartBounds {
   /** Owner WIP setting minus occupying issues, floored at 0. */
   remainingOwnerWip: number;
-  /** Free Dealer weight from the live reading; null when capacity is unavailable. */
-  freeDealerWeight: number | null;
-  /** Weight one new attempt costs (> 0 in any usable reading). */
-  attemptWeight: number;
   /** Queued entries whose developer capacity account is not stored-capped. */
   uncappedEligibleRuntimes: number;
 }
 
 /**
- * NOT-1305 clamp: incremental starts = min(remaining owner WIP,
- * floor(free Dealer weight / attempt weight), uncapped eligible runtimes).
- * Unavailable capacity (null free weight, or a non-positive attempt weight)
- * and a full owner WIP both return zero. Fractional room floors — a partial
- * attempt never starts.
+ * Incremental starts = min(remaining owner WIP, uncapped eligible
+ * runtimes). A full owner WIP or an all-capped queue returns zero; there
+ * is no Runner weight term.
  */
 export function incrementalStartRoom(bounds: IncrementalStartBounds): number {
-  if (bounds.freeDealerWeight === null) return 0;
-  if (!Number.isFinite(bounds.attemptWeight) || bounds.attemptWeight <= 0) return 0;
-  if (!Number.isFinite(bounds.freeDealerWeight) || bounds.freeDealerWeight < 0) return 0;
-  const byWeight = Math.floor(bounds.freeDealerWeight / bounds.attemptWeight);
   const uncapped = Math.max(0, Math.floor(bounds.uncappedEligibleRuntimes));
-  return Math.max(0, Math.min(Math.max(0, Math.floor(bounds.remainingOwnerWip)), byWeight, uncapped));
-}
-
-/** Whole attempts the live free weight affords (0 when unavailable) — the weight term alone. */
-export function weightRoom(reading: RunnerCapacityReading | null): number {
-  if (!reading) return 0;
-  if (!Number.isFinite(reading.attemptWeight) || reading.attemptWeight <= 0) return 0;
-  if (!Number.isFinite(reading.freeWeight) || reading.freeWeight < 0) return 0;
-  return Math.floor(reading.freeWeight / reading.attemptWeight);
+  return Math.max(0, Math.min(Math.max(0, Math.floor(bounds.remainingOwnerWip)), uncapped));
 }
 
 /** Queued entries whose developer account is not stored-capped (no probe is started). */
@@ -417,34 +214,19 @@ function countUncappedEligibleQueued(): number {
 }
 
 /**
- * Live bounds for one tick from the persisted setting, cached reading, and
- * queue. `extraUncappedEligible` counts one executing issue that is not in
- * the queue (direct execute) so the uncapped term never reads zero for it.
+ * Live bounds for one tick from the persisted setting and the queue.
+ * `extraUncappedEligible` counts one executing issue that is not in the
+ * queue (direct execute) so the uncapped term never reads zero for it.
  */
 export function incrementalBounds(
   activeIssues: ActiveIssueRef[],
   extraUncappedEligible = 0
 ): IncrementalStartBounds {
   const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
-  const reading = currentRunnerCapacity();
-  // Subtract still-unreflected admissions (see the reservation block
-  // above). The reading's own free weight already nets running jobs —
-  // only attempts not yet observably consuming weight are subtracted,
-  // exactly once.
   return {
     remainingOwnerWip: Math.max(0, getMaxActiveIssues() - occupying),
-    freeDealerWeight: reservationAdjustedFreeWeight(reading, activeIssues),
-    attemptWeight: reading ? reading.attemptWeight : 1,
     uncappedEligibleRuntimes: countUncappedEligibleQueued() + Math.max(0, Math.floor(extraUncappedEligible)),
   };
-}
-
-/** Whole attempts the (reservation-adjusted) bounds' free weight affords. */
-function boundsWeightRoom(bounds: IncrementalStartBounds): number {
-  if (bounds.freeDealerWeight === null) return 0;
-  if (!Number.isFinite(bounds.attemptWeight) || bounds.attemptWeight <= 0) return 0;
-  if (!Number.isFinite(bounds.freeDealerWeight) || bounds.freeDealerWeight < 0) return 0;
-  return Math.floor(bounds.freeDealerWeight / bounds.attemptWeight);
 }
 
 /** NOT-1305: the stored-cap refusal text for one issue, when capped. */
@@ -469,11 +251,10 @@ function developerStoredCapped(issue: Issue): boolean {
 }
 
 /**
- * Shipping policy (NOT-1305): free slots are the live clamp above — owner
- * WIP read fresh from the persisted setting on every call, free Runner
- * weight, and uncapped eligible runtimes. Lowering any bound never
- * preempts; free slots just go to 0. Equals sequential when the setting
- * is 1 and capacity affords an attempt.
+ * Shipping policy: free slots are the clamp above — owner WIP read fresh
+ * from the persisted setting on every call, and uncapped eligible
+ * runtimes. Lowering any bound never preempts; free slots just go to 0.
+ * Equals sequential when the setting is 1.
  */
 export const defaultCapacityPolicy: CapacityPolicy = (activeIssues) =>
   incrementalStartRoom(incrementalBounds(activeIssues));
@@ -507,25 +288,11 @@ export function getAdmissionStatus(): AdmissionStatus {
   const active = countOccupyingIssues();
   const waiting = listQueuedEntries().length;
   const maxActiveIssues = getMaxActiveIssues();
-  // NOT-1305: the ceiling is live Runner capacity — occupying issues plus the
-  // whole attempts the free Dealer weight affords (unavailable capacity adds
-  // nothing). Under the default policy the free weight is reservation-
-  // adjusted, so an attempt admitted during lease lag is not advertised
-  // twice (once as occupying, once as still-free raw weight). The limit is
-  // the owner WIP setting clamped to that ceiling.
-  const reading = currentRunnerCapacity();
-  const adjustedFree =
-    capacityPolicy === defaultCapacityPolicy
-      ? reservationAdjustedFreeWeight(reading, listOccupyingIssues())
-      : (reading?.freeWeight ?? null);
-  const ceiling =
-    active +
-    weightRoom(
-      reading && adjustedFree !== null
-        ? { freeWeight: adjustedFree, attemptWeight: reading.attemptWeight }
-        : null
-    );
-  const limit = Math.min(maxActiveIssues, ceiling);
+  // No Runner capacity ceiling: the limit is the owner WIP setting. The
+  // ceiling is only the UI offer range (the local offer range, widened to
+  // the current setting and occupancy) and never gates admission.
+  const limit = maxActiveIssues;
+  const ceiling = Math.max(admissionLimitOptions().length, maxActiveIssues, active);
   const options: number[] = [];
   for (let v = 1; v <= ceiling; v++) options.push(v);
   return {
@@ -765,18 +532,15 @@ async function evaluateEligibility(issue: Issue, ctx: EligibilityContext): Promi
 export type AdmittedIssue = { issueId: string; instance: WorkflowInstance; workItem: WorkItem };
 
 /**
- * NOT-1305 repair: admission walks are serialized and every admission
- * consumes a reservation against the cached reading (below), so concurrent
- * ticks/Manual Starts cannot spend the same free weight twice.
+ * Admission walks are serialized, and every admission re-checks the
+ * owner WIP bound inside its transaction, so concurrent ticks/Manual
+ * Starts cannot over-admit.
  */
 export async function admitNext(): Promise<AdmittedIssue | null> {
   return withAdmissionLock(() => admitNextLocked());
 }
 
 async function admitNextLocked(): Promise<AdmittedIssue | null> {
-  // NOT-1305: one live capacity reading per tick (default policy only — a
-  // test-swapped policy owns its own bound and must not trigger a fetch).
-  if (capacityPolicy === defaultCapacityPolicy) await refreshRunnerCapacity();
   const freeSlots = capacityPolicy(listOccupyingIssues());
   const entries = listQueuedEntries();
 
@@ -800,7 +564,7 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
   // refreshes independently: clearing blockers persists slot-only, freeing a slot lets
   // the next tick persist the blocker-only reason. Other gates (health, readiness,
   // unavailable data) stay masked until a slot frees, as before.
-  // NOT-1305: when owner WIP and live weight both have room but every queued
+  // NOT-1305: when owner WIP has room but every queued
   // developer account is stored-capped, this is not a slot wait — fall
   // through to the walk so each entry records its cap reason (and a later
   // uncapped entry can never be masked by the all-capped head).
@@ -811,7 +575,6 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       const bounds = incrementalBounds(listOccupyingIssues());
       return (
         bounds.remainingOwnerWip > 0 &&
-        boundsWeightRoom(bounds) > 0 &&
         bounds.uncappedEligibleRuntimes === 0 &&
         listQueuedEntries().length > 0
       );
@@ -892,16 +655,12 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
         }
         // Re-check capacity inside the txn so a concurrent Manual Start cannot
         // double-admit. This tick's own admissions are already committed to the DB
-        // by startWorkflowCore, so the live occupying count includes them. Under
-        // the default policy the re-check is reservation-adjusted: the cached
-        // free weight is spent by every admission since the reading, not
-        // re-granted per caller.
+        // by startWorkflowCore, so the live occupying count includes them.
         if (capacityPolicy(listOccupyingIssues()) <= 0) {
           throw new StartPreconditionError(409, "no free admission slots");
         }
         // Force-admit lives inside startWorkflowCore — single owner for start-path-queue-sync.
         const started = startWorkflowCore(entry.issueId);
-        if (capacityPolicy === defaultCapacityPolicy) recordReservation(entry.issueId);
         return started;
       })();
       admitted.push({ issueId: entry.issueId, ...started });
@@ -928,12 +687,11 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
  */
 export function slotWaitReason(): string | null {
   if (capacityPolicy === defaultCapacityPolicy) {
-    // NOT-1305: a slot wait means owner WIP or live weight is exhausted. An
-    // all-capped queue has room but no uncapped runtime — its persisted cap
-    // reason must surface instead of a slot overlay.
+    // A slot wait means owner WIP is exhausted. An all-capped queue has
+    // room but no uncapped runtime — its persisted cap reason must surface
+    // instead of a slot overlay.
     const bounds = incrementalBounds(listOccupyingIssues());
-    const room = Math.min(bounds.remainingOwnerWip, boundsWeightRoom(bounds));
-    return room > 0 ? null : SLOT_WAIT_REASON;
+    return bounds.remainingOwnerWip > 0 ? null : SLOT_WAIT_REASON;
   }
   if (capacityPolicy(listOccupyingIssues()) > 0) return null;
   return SLOT_WAIT_REASON;
@@ -945,7 +703,6 @@ function onlyCappedBoundExhausted(extraUncappedEligible = 0): boolean {
   const bounds = incrementalBounds(listOccupyingIssues(), extraUncappedEligible);
   return (
     bounds.remainingOwnerWip > 0 &&
-    boundsWeightRoom(bounds) > 0 &&
     bounds.uncappedEligibleRuntimes === 0
   );
 }
@@ -1105,7 +862,6 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
     return { state: "error", code: 409, error: `Issue is ${issue.status} — not startable` };
   }
 
-  if (capacityPolicy === defaultCapacityPolicy) await refreshRunnerCapacity();
 
   // Fail-closed pre-checks, same order as the admitNext walk: global capacity, then
   // the shared eligibility rules. Read-only — the queue is never written on any path
@@ -1170,7 +926,6 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
         );
       }
       const startedCore = startWorkflowCore(issueId);
-      if (capacityPolicy === defaultCapacityPolicy) recordReservation(issueId);
       return startedCore;
     })();
     return { state: "admitted", ...started };
@@ -1200,7 +955,6 @@ export async function refreshQueueWaitReasonForIssue(
   if (!entry) return null;
   const issue = getIssue(issueId);
   if (!issue) return null;
-  if (capacityPolicy === defaultCapacityPolicy) await refreshRunnerCapacity();
   // NOT-1305: all-capped queues refresh to their cap reason via eligibility
   // below, not the slot composition.
   if (capacityPolicy(listOccupyingIssues()) <= 0 && !onlyCappedBoundExhausted()) {

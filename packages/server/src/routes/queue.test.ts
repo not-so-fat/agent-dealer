@@ -13,8 +13,6 @@ const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agen
 const { createIssue } = await import("../repository/issues.js");
 const { registerQueueRoutes } = await import("./queue.js");
 const { startWorkflow } = await import("../coordinator/commands.js");
-// NOT-1315: live Runner capacity double (no local spawn-room derivation).
-const { setRunnerCapacityReaderForTests } = await import("../coordinator/admission.js");
 
 before(() => migrate());
 
@@ -38,13 +36,9 @@ beforeEach(() => {
   // NOT-378: ceiling assertions assume no environment overrides.
   delete process.env.MAX_COORDINATOR_CONCURRENCY;
   delete process.env.MAX_CONCURRENT_RUNS;
-  // NOT-1315: inject the Runner capacity reading (5 free weight, weight 1)
-  // the old local spawn-room derivation provided.
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
 });
 
 afterEach(() => {
-  setRunnerCapacityReaderForTests(null);
 });
 
 afterEach(() => {
@@ -183,10 +177,9 @@ test("NOT-1305: PUT /api/queue/settings rejects non-positive/non-integer values 
   // A rejected write leaves the stored value alone.
   const status = await f.inject({ method: "GET", url: "/api/queue/status" });
   assert.equal(status.json().maxActiveIssues, 1);
-
   // NOT-1305: the five-issue ceiling is gone — any positive integer persists
-  // as the owner WIP bound; the effective limit clamps to live capacity
-  // (the injected Runner reading: free weight 5 in this fixture).
+  // as the owner WIP bound, and it is the effective limit (no Runner
+  // capacity clamp); the UI offer range widens to include it.
   for (const value of [6, 99]) {
     const put = await f.inject({
       method: "PUT",
@@ -195,35 +188,37 @@ test("NOT-1305: PUT /api/queue/settings rejects non-positive/non-integer values 
     });
     assert.equal(put.statusCode, 200, `accepts ${value}`);
     assert.equal(put.json().maxActiveIssues, value);
-    assert.equal(put.json().limit, 5, `limit clamps to live capacity for ${value}`);
+    assert.equal(put.json().limit, value, `limit is the owner WIP setting for ${value}`);
+    assert.equal(put.json().ceiling, value);
   }
   const after = await f.inject({ method: "GET", url: "/api/queue/status" });
   assert.equal(after.json().maxActiveIssues, 99);
-  assert.equal(after.json().limit, 5);
+  assert.equal(after.json().limit, 99);
   await f.close();
 });
 
-test("NOT-1305: PUT above live capacity persists owner WIP; the effective limit clamps to live capacity", async () => {
-  // NOT-1315: live capacity is the Runner reading — pin it to 3 free weight.
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 3, attemptWeight: 1 }));
-  const f = await app();
-  const res = await f.inject({
-    method: "PUT",
-    url: "/api/queue/settings",
-    payload: { maxActiveIssues: 4 },
-  });
-  // NOT-1305 supersedes NOT-378's rejection: the setting persists, and the
-  // status limit — not the write — reflects today's live ceiling.
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.json().maxActiveIssues, 4);
-  assert.equal(res.json().limit, 3);
-  assert.equal(res.json().ceiling, 3);
-  assert.deepEqual(res.json().options, [1, 2, 3]);
+test("no Runner capacity clamp: with the Runner enabled and no capacity reading, the limit is the owner WIP setting", async () => {
+  const prior = process.env.AGENT_DEALER_RUNNER_ENABLED;
+  process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
+  try {
+    const f = await app();
+    const res = await f.inject({
+      method: "PUT",
+      url: "/api/queue/settings",
+      payload: { maxActiveIssues: 4 },
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().maxActiveIssues, 4);
+    assert.equal(res.json().limit, 4);
+    assert.equal(res.json().ceiling, 5);
+    assert.deepEqual(res.json().options, [1, 2, 3, 4, 5]);
 
-  const status = await f.inject({ method: "GET", url: "/api/queue/status" });
-  assert.equal(status.json().maxActiveIssues, 4);
-  assert.equal(status.json().limit, 3);
-  assert.equal(status.json().ceiling, 3);
-  assert.deepEqual(status.json().options, [1, 2, 3]);
-  await f.close();
+    const status = await f.inject({ method: "GET", url: "/api/queue/status" });
+    assert.equal(status.json().limit, 4);
+    assert.equal(status.json().overCap, false);
+    await f.close();
+  } finally {
+    if (prior === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    else process.env.AGENT_DEALER_RUNNER_ENABLED = prior;
+  }
 });

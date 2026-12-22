@@ -30,7 +30,6 @@ const { resolveHumanActionAndAdvance } = await import("./commands.js");
 const {
   admitNext,
   setAdmissionHealthCheckerForTests,
-  setRunnerCapacityReaderForTests,
   resetCapacityPolicyForTests,
   resetEligibilityRulesForTests} = await import("./admission.js");
 const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
@@ -57,14 +56,10 @@ beforeEach(() => {
   setBlockersProviderForTests(async (issues) => new Map(issues.map((i) => [i.externalId!, []])));
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
-  // NOT-1315: admission capacity is a live Runner reading only — inject the
-  // double (5 free weight, weight 1) the removed local spawn room provided.
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
 });
 
 after(() => {
   setAdmissionHealthCheckerForTests(null);
-  setRunnerCapacityReaderForTests(null);
   resetDependenciesForTests();
 });
 

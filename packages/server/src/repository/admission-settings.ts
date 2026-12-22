@@ -7,9 +7,9 @@
 //
 // NOT-1305: this setting is the owner's WIP bound only — any positive
 // integer. The former five-issue hard maximum and the worker/spawn-ceiling
-// rejection are gone; live Runner capacity (coordinator admission) clamps
-// how many incremental starts a tick may make, so a selected value above
-// today's capacity simply admits up to capacity and waits for the rest.
+// rejection are gone, and there is no Runner capacity clamp: this setting
+// (with stored developer-account caps) is the only bound on admission;
+// Agent Runner queues its own jobs.
 
 import { DEFAULT_MAX_ACTIVE_ISSUES } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
@@ -26,8 +26,8 @@ const num = (name: string, dflt: number): number => Number(process.env[name] ?? 
  * bound (process-registry `maxConcurrentSpawns`). Retained for the
  * coordinator-local spawn lanes only (browser probe / reflect, whose slots
  * `spawnCli` still bounds). NOT an admission ceiling (NOT-1305) and no
- * longer a capacity source at all (NOT-1315): admission reads live Runner
- * capacity only, and unavailable capacity admits zero.
+ * longer a capacity source at all (NOT-1315); it only seeds the UI offer
+ * range.
  */
 export function workerSpawnCeiling(): number {
   const coordinator = num("MAX_COORDINATOR_CONCURRENCY", 5);
@@ -64,9 +64,8 @@ export function getMaxActiveIssues(): number {
 }
 
 /**
- * Owner WIP bound admission starts from. Live Runner capacity clamps the
- * incremental starts tick by tick in coordinator admission; this value
- * alone never preempts or interrupts running work.
+ * Owner WIP bound: the effective admission limit (no Runner capacity
+ * clamp). Lowering it never preempts or interrupts running work.
  */
 export function getEffectiveMaxActiveIssues(): number {
   return getMaxActiveIssues();
@@ -74,8 +73,8 @@ export function getEffectiveMaxActiveIssues(): number {
 
 /**
  * Persist a new operator WIP bound. Rejects only non-integers and values
- * below 1; there is no hard maximum (NOT-1305) — live capacity, not this
- * setting, is the executable bound. Throws `{ code: 400 }` for routes.
+ * below 1; there is no hard maximum (NOT-1305) — this setting is the
+ * executable bound. Throws `{ code: 400 }` for routes.
  */
 export function setMaxActiveIssues(value: unknown): number {
   const parsed =
