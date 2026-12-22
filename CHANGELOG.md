@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.6.1 — 2026-12-22
+
+admission drops the Runner capacity gate; warn-only CI budgets
+
+### Changes
+
+- agent-dealer: drop the Runner capacity gate from admission (#356)
+- ci: make Unit/Verify time budgets warn-only (#355)
+
 ## 1.6.0 — 2026-12-22
 
 Runner-dispatched portable coding attempts for Mac worker nodes
