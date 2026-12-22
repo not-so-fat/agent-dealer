@@ -48,9 +48,8 @@ export type MoveQueueEntryInput = z.infer<typeof MoveQueueEntryInput>;
 /**
  * NOT-215: operator-chosen active-issue admission limit (the owner's WIP bound).
  * NOT-1305 replaces the former five-issue hard ceiling: the setting itself is
- * any positive integer, and live Runner capacity clamps how many incremental
- * starts a tick may actually make (see coordinator admission). There is no
- * fixed numeric ceiling — unavailable capacity admits zero, never "unlimited".
+ * any positive integer and is the effective admission limit. There is no
+ * Runner capacity clamp — Agent Runner queues its own jobs.
  */
 export const DEFAULT_MAX_ACTIVE_ISSUES = 1;
 
@@ -63,13 +62,13 @@ export type AdmissionSettingsInput = z.infer<typeof AdmissionSettingsInput>;
 export const AdmissionStatus = z.object({
   active: z.number().int().min(0),
   waiting: z.number().int().min(0),
-  /** Effective admission limit (owner WIP setting clamped to live Runner capacity). */
+  /** Effective admission limit: the owner WIP setting. */
   limit: z.number().int().min(0),
-  /** Persisted operator setting (may exceed `limit` when live capacity is tighter). */
+  /** Persisted operator setting (equals `limit`). */
   maxActiveIssues: z.number().int().min(1),
-  /** Live capacity ceiling: occupying issues plus whole attempts the free Dealer weight affords. */
+  /** Top of the UI offer range (local offer range widened to the setting and occupancy); never gates admission. */
   ceiling: z.number().int().min(0),
-  /** Values the UI may offer — never above the live ceiling. */
+  /** Values the UI may offer — 1..ceiling. */
   options: z.array(z.number().int().min(1)),
   /** True when occupancy exceeds the limit (e.g. a human resume over capacity). */
   overCap: z.boolean(),

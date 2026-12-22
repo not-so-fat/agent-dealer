@@ -27,7 +27,7 @@ const { listHumanActionsForIssue } = await import("../repository/human-actions.j
 const { applyCompletion, resolveHumanActionAndAdvance, getTaskSnapshot, startWorkflow } = await import("../coordinator/commands.js");
 const { ReviewerResult } = await import("../coordinator/reviewer-result.js");
 const { getQueuedEntryForIssue, listQueuedEntries } = await import("../repository/queue-entries.js");
-const { admitNext, setAdmissionHealthCheckerForTests, setRunnerCapacityReaderForTests, queueStatusForIssue } = await import(
+const { admitNext, setAdmissionHealthCheckerForTests, queueStatusForIssue } = await import(
   "../coordinator/admission.js"
 );
 const { listWorkflowInstancesForIssue } = await import("../repository/workflow-events.js");
@@ -42,14 +42,10 @@ before(() => {
   // Admission runs a real CLI/deck/gh health probe per agent — these route tests assert
   // routing and response shape, not agent health.
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
-  // NOT-1315: admission capacity is a live Runner reading only — inject the
-  // double (5 free weight, weight 1) the removed local spawn room provided.
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
 });
 
 after(() => {
   setAdmissionHealthCheckerForTests(null);
-  setRunnerCapacityReaderForTests(null);
 });
 
 // Start is admission-gated (NOT-118) and capacity is sequential, so a `developing` issue

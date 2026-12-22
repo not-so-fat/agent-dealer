@@ -24,7 +24,6 @@ const { registerQueueRoutes } = await import("./queue.js");
 const {
   admitNext,
   setAdmissionHealthCheckerForTests,
-  setRunnerCapacityReaderForTests,
   resetCapacityPolicyForTests,
   resetEligibilityRulesForTests,
 } = await import("../coordinator/admission.js");
@@ -46,8 +45,6 @@ beforeEach(() => {
     DELETE FROM issues;
   `);
   setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
-  // NOT-1315: live Runner capacity double (no local spawn-room default).
-  setRunnerCapacityReaderForTests(() => ({ freeWeight: 5, attemptWeight: 1 }));
   setBlockersProviderForTests(async (issues) => new Map(issues.map((i) => [i.externalId!, []])));
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
@@ -55,7 +52,6 @@ beforeEach(() => {
 
 after(() => {
   setAdmissionHealthCheckerForTests(null);
-  setRunnerCapacityReaderForTests(null);
   resetDependenciesForTests();
 });
 
