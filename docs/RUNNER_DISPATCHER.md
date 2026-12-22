@@ -75,13 +75,19 @@ explicit label otherwise.
 There is **no local spawn fallback**. With the dispatcher unreachable
 (binary missing, endpoint down, CLI transport failure), submit/poll surface
 as transient errors and the existing attempt state machine keeps retrying
-the *same* deterministic job id — identity and cursor are persisted before
-dispatch, so a restart resumes by cursor without resubmitting or replaying
-chunks. The wait ends only on abort (which forwards a best-effort `cancel`),
-a terminal dispatcher state, or Dealer's existing attempt policy.
-Recognized service errors (owner unauthorized, invalid job, job not found)
-are terminal and surface by code only — prompts and credentials are never
-included in error messages.
+the *same* deterministic job id — identity, cursor, and the full
+deterministic job are persisted before dispatch, so a restart resumes by
+cursor without resubmitting or replaying chunks. The wait ends only on
+abort (which forwards a best-effort `cancel`), a terminal dispatcher
+state, or Dealer's existing attempt policy.
+Recognized service errors (owner unauthorized, invalid job, …) are
+terminal and surface by code only — prompts and credentials are never
+included in error messages. The one recoverable exception is
+`job_not_found` on a resumed, persisted job: the dispatcher never accepted
+that job (a coordinator exit or outage between the pre-dispatch persist and
+acceptance), so the resume path resubmits the identical deterministic job
+once — the dispatcher dedupes on its idempotency key — and then polls by
+cursor as usual. A job the dispatcher did accept never reaches that path.
 
 ## Temp-ref return contract
 

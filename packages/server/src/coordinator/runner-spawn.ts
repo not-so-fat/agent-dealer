@@ -199,7 +199,11 @@ export function resolveRunnerPlacement(input: RunnerPlacementInput): RunnerPlace
     throw new Error(`unsafe portable runner placement: ${reason}`);
   };
   if (input.role !== "developer") unsafe(`only developer coding attempts may be portable, got role ${input.role}`);
-  if (input.runnerWorkspace === "local-path") unsafe("local-path work stays pinned to host:vps");
+  if (input.runnerWorkspace !== "disposable-repo") {
+    unsafe(
+      `portable attempts require runnerWorkspace="disposable-repo" (got ${input.runnerWorkspace ?? "missing"}); local-path work stays pinned to host:vps`
+    );
+  }
   if (!canonicalRunnerRepository(input.repo ?? null)) unsafe("portable attempts require a disposable repo workspace (canonical owner/repo)");
   if (!input.baseSha || !SHA40_RE.test(input.baseSha)) unsafe("portable attempts require an exact 40-hex base SHA for the disposable checkout");
   if (!input.runtime || input.runtime === "muse_code") unsafe(`runtime ${input.runtime ?? "null"} does not run as a portable node CLI attempt`);
@@ -341,6 +345,29 @@ export class RunnerTransientError extends Error {
     super(message);
     this.name = "RunnerTransientError";
   }
+}
+
+/**
+ * The dispatcher has no record of the job id (`job_not_found`). For a job
+ * that was persisted before dispatch but never accepted (coordinator exit
+ * or an outage in that window) this is recoverable: the resume path
+ * idempotently resubmits the same deterministic job. Carries the job id
+ * only — never prompt or credential material.
+ */
+export class RunnerJobNotFoundError extends Error {
+  readonly code = "job_not_found";
+  readonly jobId: string | null;
+  constructor(message = "runner job failed: job_not_found", jobId: string | null = null) {
+    super(message);
+    this.name = "RunnerJobNotFoundError";
+    this.jobId = jobId;
+  }
+}
+
+/** True for a dispatcher `job_not_found` failure, including plain coded errors from injected clients. */
+export function isRunnerJobNotFoundError(err: unknown): boolean {
+  if (err instanceof RunnerJobNotFoundError) return true;
+  return err instanceof Error && !(err instanceof RunnerTransientError) && /job_not_found/.test(err.message);
 }
 
 /**
@@ -658,6 +685,10 @@ interface SubmittedRunnerJobContext {
   baseSha: string | null;
   expectedSha?: string;
   commands?: string[];
+  /** Full deterministic job, durably persisted before dispatch so a
+   * restart before dispatcher acceptance can resubmit the identical job
+   * (same id/ref/prompt) instead of stranding on `job_not_found`. */
+  job?: RunnerJobV1;
 }
 
 function submittedContextOf(job: RunnerJobV1): SubmittedRunnerJobContext {
@@ -686,7 +717,10 @@ function submittedJobRecordKey(jobId: string): string {
 function persistSubmittedJobRecord(job: RunnerJobV1): void {
   try {
     mergeSessionMetadata(job.attemptId, {
-      [submittedJobRecordKey(job.jobId)]: JSON.stringify(submittedContextOf(job)),
+      // Identity fields plus the full deterministic job: the full copy is
+      // what a pre-acceptance restart resubmits (session metadata only —
+      // never logged, never sent anywhere but the dispatcher submit).
+      [submittedJobRecordKey(job.jobId)]: JSON.stringify({ ...submittedContextOf(job), job }),
     });
   } catch {
     // Best-effort durability: the in-memory map still serves this process;
@@ -716,6 +750,16 @@ function readSubmittedJobRecord(jobId: string): SubmittedRunnerJobContext | null
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (parsed.jobId !== jobId) return null;
     if (typeof parsed.role !== "string" || typeof parsed.repo !== "string" || typeof parsed.ref !== "string") return null;
+    const rawJob = parsed.job;
+    const job =
+      rawJob && typeof rawJob === "object" && !Array.isArray(rawJob)
+        ? (rawJob as Record<string, unknown>)
+        : null;
+    const validJob =
+      job && job.jobId === jobId && typeof job.prompt === "string" && typeof job.role === "string" &&
+      typeof job.repo === "string" && typeof job.ref === "string" && typeof job.attemptId === "string"
+        ? (job as unknown as RunnerJobV1)
+        : null;
     return {
       jobId,
       role: parsed.role as RunnerJobRole,
@@ -726,6 +770,7 @@ function readSubmittedJobRecord(jobId: string): SubmittedRunnerJobContext | null
       ...(Array.isArray(parsed.commands)
         ? { commands: parsed.commands.filter((c): c is string => typeof c === "string") }
         : {}),
+      ...(validJob ? { job: validJob } : {}),
     };
   } catch {
     return null;
@@ -796,6 +841,12 @@ async function runRunnerCli(
             ? "runner CLI timed out"
             : "runner dispatcher unreachable";
       throw new RunnerTransientError(`${detail} while running agent-runner ${args[0] ?? ""}`.trim());
+    }
+    if (code === "job_not_found") {
+      throw new RunnerJobNotFoundError(
+        `runner ${args[0] ?? "job"} failed: job_not_found`,
+        args[0] === "status" || args[0] === "cancel" ? (args[1] ?? null) : null
+      );
     }
     throw new Error(`runner ${args[0] ?? "job"} failed: ${code}`);
   }
@@ -1286,6 +1337,28 @@ export function createRemoteSpawn(
       // crash recovers from the successor's own metadata, not the dead one.
       persistRunnerState(input.sessionId, { jobId: resumeJobId, cursor });
     }
+    // The full deterministic job behind a resumed id, when recoverable:
+    // in-memory (same process), the durable pre-dispatch record (restart /
+    // cross-session — its attemptId is the submitting session, so it is
+    // read from there, not assumed to be this session), or — for a legacy
+    // same-session persist that predates the durable full job — a rebuild
+    // from this invocation's input when it reproduces the exact job id.
+    // This is what lets a pre-acceptance restart resubmit instead of
+    // stranding on `job_not_found`.
+    let resumableJob: RunnerJobV1 | null = null;
+    if (resumeJobId) {
+      resumableJob =
+        submittedWireJobs.get(resumeJobId) ?? readSubmittedJobRecord(resumeJobId)?.job ?? null;
+      if (!resumableJob) {
+        try {
+          const built = buildJob(input, role);
+          if (built.jobId === resumeJobId) resumableJob = built;
+        } catch {
+          resumableJob = null;
+        }
+      }
+    }
+    let resubmitAttempted = false;
     let jobId: string;
     let job: RunnerJobV1 | null = null;
 
@@ -1373,6 +1446,7 @@ export function createRemoteSpawn(
 
     if (resumeJobId) {
       jobId = resumeJobId;
+      job = resumableJob;
     } else {
       const newJob = buildJob(input, role);
       job = newJob;
@@ -1383,6 +1457,12 @@ export function createRemoteSpawn(
       // can poll or carry the accepted job instead of orphaning it and
       // resubmitting the attempt under a fresh identity.
       persistRunnerState(input.sessionId, { jobId, cursor, ref: newJob.ref, baseSha: newJob.baseSha });
+      // Persist the full deterministic job with the same pre-dispatch
+      // durability: if the coordinator exits after the identity persist
+      // but before the dispatcher accepts, the resume path can resubmit
+      // this exact job (same id/ref/prompt) on `job_not_found` — including
+      // from a successor session, whose own input must not rewrite it.
+      persistSubmittedJobRecord(newJob);
       // Export the base SHA to the fenced temp ref before first submit so
       // the node's authorized workspace branch exists at the pinned SHA.
       // Edit roles only (developer/operator); reviewers publish nothing.
@@ -1456,6 +1536,69 @@ export function createRemoteSpawn(
       } catch (err) {
         if (err instanceof RunnerTransientError) {
           await pollSleep(pollIntervalMs);
+          continue;
+        }
+        if (!resubmitAttempted && resumableJob && isRunnerJobNotFoundError(err)) {
+          // Pre-acceptance restart: the job id was persisted before
+          // dispatch, but the dispatcher never accepted the job (exit or
+          // outage in that window), so polling can only ever answer
+          // `job_not_found`. Resubmit the SAME deterministic job once —
+          // the dispatcher dedupes on its idempotency key, so this cannot
+          // double-run an accepted job — then resume polling by cursor.
+          // Bounded: a second `job_not_found` after resubmission is a
+          // terminal error, not a resubmit loop.
+          resubmitAttempted = true;
+          if (
+            opts.publishBasePin &&
+            (resumableJob.role === "developer" || resumableJob.role === "operator")
+          ) {
+            await opts.publishBasePin(resumableJob, input);
+          }
+          let resubmitted: RunnerJobView | null = null;
+          while (resubmitted === null) {
+            if (input.signal?.aborted) {
+              await client.cancel(jobId).catch(() => undefined);
+              persistRunnerState(input.sessionId, { state: "cancelled" });
+              return {
+                exitCode: 1,
+                transcript: transcript(),
+                logPath,
+                timedOut: false,
+                runner: { jobId, ref: resumableJob.ref, headSha: null, baseSha: resumableJob.baseSha, cancelled: true },
+              };
+            }
+            try {
+              resubmitted = await client.submit(resumableJob);
+            } catch (submitErr) {
+              const adopted = await queryRunnerJob(client, jobId, cursor);
+              if (adopted) {
+                resubmitted = adopted;
+                break;
+              }
+              if (submitErr instanceof RunnerTransientError) {
+                await pollSleep(pollIntervalMs);
+                continue;
+              }
+              throw submitErr;
+            }
+          }
+          appendEvents(resubmitted.events);
+          persistRunnerState(input.sessionId, { jobId, cursor, state: resubmitted.status });
+          if (resubmitted.queuedAtRunner != null) sawQueued = true;
+          if (resubmitted.status === "queued") {
+            recordQueued(resubmitted.queuedAtRunner ?? new Date().toISOString());
+          } else if (sawQueued) {
+            recordRunning();
+          }
+          if (
+            resubmitted.status === "succeeded" ||
+            resubmitted.status === "failed" ||
+            resubmitted.status === "timed_out" ||
+            resubmitted.status === "lost" ||
+            resubmitted.status === "cancelled"
+          ) {
+            return terminalResult(resubmitted, job);
+          }
           continue;
         }
         throw err;

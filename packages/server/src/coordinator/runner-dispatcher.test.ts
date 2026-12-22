@@ -535,6 +535,57 @@ test("restart resumes from the persisted cursor without duplicate submission or 
   assert.equal(readRunnerState(session.id)?.cursor, 5);
 });
 
+test("restart before dispatcher acceptance resubmits the same deterministic job instead of stranding on job_not_found", async () => {
+  const { issue, session: predecessor } = attemptSession();
+  const predInput = spawnInputFor(predecessor.id, issue.id);
+  const realClient = getRunnerJobClient();
+  // Crash *before* the dispatcher is contacted: the job id is persisted
+  // (durable-before-dispatch) but the fake dispatcher never accepted a job.
+  const crashingClient = {
+    submit: async () => {
+      throw new Error("simulated coordinator crash before dispatcher acceptance");
+    },
+    get: (jobId: string, cursor: number) => realClient.get(jobId, cursor),
+    cancel: (jobId: string) => realClient.cancel(jobId),
+  };
+  const crashingSpawn = createRemoteSpawn(crashingClient as any, {
+    pollIntervalMs: 1,
+    pollSleep: async () => {},
+    publishBasePin: (job: any) => publishRunnerBasePin(job, cloneCwd),
+  } as any);
+  await assert.rejects(crashingSpawn(predInput), /simulated coordinator crash before dispatcher acceptance/);
+  assert.equal(readRunnerState(predecessor.id)?.jobId, `dealer:${predecessor.id}`, "job identity persisted before dispatch");
+  assert.equal(readState().runs[`dealer:${predecessor.id}`], undefined, "dispatcher never accepted the job before the crash");
+  // Restart: in-memory adapter state is gone; only persisted session
+  // metadata survives. A cross-session successor adopts the job by id.
+  clearSubmittedRunnerJobsForTests();
+  const successor = createWorkerSession({
+    issueId: issue.id,
+    role: "developer",
+    round: 2,
+    agentId: BUILTIN_AGENT_CLAUDE_ID,
+    runtime: null,
+  });
+  const resumeInput = spawnInputFor(successor.id, issue.id, {
+    prompt: "successor prompt must not replace the submitted job",
+    runnerJobId: `dealer:${predecessor.id}`,
+    runnerCursor: 0,
+    runnerPriorLogPath: predInput.logPath,
+  });
+  const resumed = await remoteSpawn()(resumeInput);
+  assert.equal(resumed.exitCode, 0, "pre-accept restart resubmits instead of stranding on job_not_found");
+  assert.equal(resumed.runner?.jobId, `dealer:${predecessor.id}`, "stable attempt identity across the restart");
+  assert.equal(resumed.runner?.ref, `refs/heads/runner/${issue.id}/${predecessor.id}`);
+  assert.equal(resumed.runner?.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${predecessor.id}`));
+  assert.equal(readState().runs[`dealer:${successor.id}`], undefined, "no fresh-identity submission for the successor");
+  const run = readState().runs[`dealer:${predecessor.id}`];
+  assert.ok(run, "fake dispatcher received the resubmitted job");
+  assert.equal(run.submitAttempts, 1, "exactly one accepted submission, under the original deterministic id");
+  assert.ok(run.job.prompt.includes("Implement the fixture change"), "the originally persisted job is resubmitted verbatim");
+  assert.ok(!run.job.prompt.includes("successor prompt must not replace"), "successor input does not rewrite the submitted job");
+  assert.equal(readRunnerState(successor.id)?.jobId, `dealer:${predecessor.id}`);
+});
+
 test("abort forwards cancel to the dispatcher and persists cancelled state", async () => {
   const { issue, session } = attemptSession();
   writeScripts({ [`dealer:${session.id}`]: "staged" });
@@ -691,6 +742,13 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   assert.equal(resolveRunnerPlacement({ ...base, role: "operator" }), "host:vps");
   assert.equal(resolveRunnerPlacement({ ...base, role: "verification" }), "host:vps");
   assert.equal(resolveRunnerPlacement({ ...base, runnerWorkspace: "local-path" }), "host:vps");
+  // Portable placement requires the explicit disposable-repo marker: an
+  // omitted (null) workspace must not pass on repo/SHA/capabilities alone.
+  assert.throws(
+    () => resolveRunnerPlacement({ ...base, portable: true, runnerWorkspace: null }),
+    /unsafe portable/,
+    "missing disposable-repo workspace marker is rejected"
+  );
 
   // Production wire-level: the fields the production portable opt-in
   // supplies drive a real spawn that the fake placement evaluator claims
@@ -731,13 +789,14 @@ test("unsafe portable inputs are rejected before any submission", async () => {
   const cases: Array<{ name: string; input: Record<string, unknown> }> = [
     { name: "reviewer control work", input: { role: "reviewer", deckGrantProfile: "readonly", portable: true, runnerCapabilities: ["read", "write"] } },
     { name: "local-path workspace", input: { portable: true, runnerWorkspace: "local-path", runnerCapabilities: ["read", "write"] } },
-    { name: "unknown capability", input: { portable: true, runnerCapabilities: ["gpu"] } },
-    { name: "capability no node advertises (agent)", input: { portable: true, runnerCapabilities: ["agent"] } },
-    { name: "capability no node advertises (shell)", input: { portable: true, runnerCapabilities: ["read", "shell"] } },
-    { name: "missing capabilities", input: { portable: true } },
-    { name: "non-repo workspace", input: { portable: true, runnerCapabilities: ["read", "write"], repo: "/srv/local/checkout" } },
-    { name: "missing base sha", input: { portable: true, runnerCapabilities: ["read", "write"], baseSha: null } },
-    { name: "deck-bound muse runtime", input: { portable: true, runnerCapabilities: ["read", "write"], runtime: "muse_code" } },
+    { name: "missing disposable-repo workspace marker", input: { portable: true, runnerCapabilities: ["read", "write"] } },
+    { name: "unknown capability", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["gpu"] } },
+    { name: "capability no node advertises (agent)", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["agent"] } },
+    { name: "capability no node advertises (shell)", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "shell"] } },
+    { name: "missing capabilities", input: { portable: true, runnerWorkspace: "disposable-repo" } },
+    { name: "non-repo workspace", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], repo: "/srv/local/checkout" } },
+    { name: "missing base sha", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], baseSha: null } },
+    { name: "deck-bound muse runtime", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], runtime: "muse_code" } },
   ];
   for (const c of cases) {
     const { issue, session } = attemptSession();
