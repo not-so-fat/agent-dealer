@@ -48,6 +48,7 @@ import { developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult
 import {
   developerSpawnDispatcher,
   importSpawnedRunnerRef,
+  portableCodingAttemptFields,
   resolveRunnerBaseSha,
 } from "./runner-spawn.js";
 import {
@@ -2086,6 +2087,17 @@ export async function runDeveloperEffect(
         issueId: issue.id,
         repo: issue.repo,
         baseSha: runnerBaseSha,
+        // Runner-dispatcher placement: explicitly portable only for an
+        // eligible managed disposable-repo developer coding attempt when
+        // AGENT_DEALER_RUNNER_PORTABLE is on; every other attempt (operator
+        // rounds, local-path checkouts, muse runtime) stays host:vps.
+        ...portableCodingAttemptFields({
+          operatorRound: Boolean(operatorRound),
+          checkoutKind: checkoutResolution?.kind ?? null,
+          repo: issue.repo,
+          baseSha: runnerBaseSha,
+          runtime,
+        }),
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,
         runnerCursor: payload.runnerResume?.cursor ?? null,

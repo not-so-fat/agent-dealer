@@ -4171,3 +4171,54 @@ test("NOT-975: developer-worktree preparation excludes sandbox mountpoint marker
   assert.match(tree, /feature\.txt/);
   assert.doesNotMatch(tree, /tbh-sandbox-mountpoint/, "the pushed branch never carries the marker");
 });
+
+test("production developer spawn supplies portable placement fields for a managed disposable-repo attempt when opted in", async () => {
+  const { managedRepoPath } = await import("../adapters/managed-repo.js");
+  const { isoRemote } = freshIsoPair("dealer-portable-");
+  const dest = managedRepoPath("github.com/acme/widget");
+  if (!fs.existsSync(path.join(dest, ".git"))) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    execFileSync("git", ["clone", "-q", isoRemote, dest]);
+    git(dest, "remote", "set-url", "origin", isoRemote);
+  }
+  const dev = createAgent({ name: `dev-portable-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+  const rev = createAgent({ name: `rev-portable-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+  const issueId = createIssue({
+    title: "Portable placement capture",
+    description: "Capture the production spawn input.",
+    acceptanceCriteria: "Portable fields are supplied for a managed attempt.",
+    repo: "github.com/acme/widget",
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    autoMerge: false,
+    source: "manual",
+  }).id;
+  let capturedPortable: unknown;
+  let capturedWorkspace: unknown;
+  let capturedCapabilities: unknown;
+  const spawn: SpawnFn = async (input) => {
+    capturedPortable = input.portable;
+    capturedWorkspace = input.runnerWorkspace;
+    capturedCapabilities = input.runnerCapabilities;
+    fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  startWorkflow(issueId);
+  const previous = process.env.AGENT_DEALER_RUNNER_PORTABLE;
+  process.env.AGENT_DEALER_RUNNER_PORTABLE = "1";
+  try {
+    await pump(2);
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+    else process.env.AGENT_DEALER_RUNNER_PORTABLE = previous;
+  }
+  assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
+  assert.equal(capturedWorkspace, "disposable-repo");
+  assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");
+});
