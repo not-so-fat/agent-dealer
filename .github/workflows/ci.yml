@@ -86,9 +86,8 @@ jobs:
 
     steps:
       # NOT-1085 r3: first step records the job start so the final step can
-      # enforce (and print) the whole-job 224s budget from docs/TESTING.md.
-      # A green verify therefore proves job <= 224s without anyone having
-      # to transcribe `gh run view` durations into the PR body.
+      # print (and, since 2026-12-22, only warn on) the whole-job 224s
+      # budget from docs/TESTING.md.
       - name: Record job start
         run: date +%s > "$RUNNER_TEMP/verify-job-start.txt"
 
@@ -138,7 +137,8 @@ jobs:
         # headroom (docs/TESTING.md full distribution). The runners print per-file
         # durations and the spec reporter prints tests/pass/fail counts, so
         # this log is the timing/count evidence; a green-but-over-budget
-        # run fails here instead of passing silently. Test-failure exit
+        # run warns here (2026-12-22: budgets are warn-only, never a
+        # failure) instead of passing silently. Test-failure exit
         # codes pass through unchanged. The step exports
         # tests_failed=true only when the test command itself failed, so
         # the baseline-failure step below does not run (and burn minutes
@@ -182,11 +182,17 @@ jobs:
             ''|*[!0-9]*) counts_ok=0 ;;
             *) if [ "$web_tests" -lt 347 ]; then counts_ok=0; fi ;;
           esac
-          if [ "$status" -eq 0 ]; then
-            if [ "$elapsed" -gt 182 ]; then
-              echo "::error::Unit tests exceeded the 182s budget (${elapsed}s). See docs/TESTING.md."
-              status=1
+          # 2026-12-22 (owner): the time budget is a speed target, not a
+          # gate. An overrun warns (annotation + job summary naming the
+          # slowest files) and never fails a run whose tests passed.
+          if [ "$elapsed" -gt 182 ]; then
+            slowest=$(grep '^\[agent-dealer\] per-file ' "$unit_log" | sort -t' ' -k3,3 -rn | head -5 | awk '{printf "%s%s (%s)", (NR>1?", ":""), $4, $3}' || true)
+            echo "::warning title=Unit tests over budget::Unit tests took ${elapsed}s, over the 182s budget (not a failure). Slowest: ${slowest:-unknown}. See docs/TESTING.md."
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "**Budget warning:** Unit tests took ${elapsed}s, over the 182s budget (not a failure). Slowest: ${slowest:-unknown}" >> "$GITHUB_STEP_SUMMARY"
             fi
+          fi
+          if [ "$status" -eq 0 ]; then
             if [ "$counts_ok" -ne 1 ]; then
               echo "::error::Unit test counts below floors (server tests=${server_tests} floor 2963; web tests=${web_tests} floor 347). See docs/TESTING.md."
               status=1
@@ -238,7 +244,10 @@ jobs:
             tail -n 50 server.log || true
           fi
 
-      # NOT-1085 r3: enforce and print the whole-job budget (docs/TESTING.md:
+      # 2026-12-22 (owner): warn-only. An overrun or a missing start stamp
+      # emits a ::warning:: and job-summary note and exits 0; a duration
+      # never fails a run whose tests passed. History of the number:
+      # NOT-1085 r3: print the whole-job budget (docs/TESTING.md:
       # verify <= 224s, baseline median 233s; 177s expected from CI run
       # 49759399903 = 32s before Unit + 144s Unit + ~1s boot gate).
       # NOT-1117 lowered it 190s -> 189s (slow runners measured 174s/178s).
@@ -249,19 +258,21 @@ jobs:
       # Verify-minus-Unit overhead (24-39s, median 30.5s: checkout +
       # install + version check + build before Unit, boot gate after).
       # Measured from the Record job start step to here; the echoed line
-      # is the duration evidence in the log, and a green verify proves the
-      # budget held. Boundary probes: bash scripts/probe-ci-budgets.sh.
+      # is the duration evidence in the log (an overrun is a warning, not
+      # a failure). Boundary probes: bash scripts/probe-ci-budgets.sh.
       - name: Verify job duration budget
         if: always()
         run: |
           start_file="$RUNNER_TEMP/verify-job-start.txt"
           if [ ! -f "$start_file" ]; then
-            echo "::error::Verify job start timestamp missing; cannot prove the 224s job budget."
-            exit 1
+            echo "::warning title=Verify duration unknown::Verify job start timestamp missing; cannot measure the 224s job budget (not a failure)."
+            exit 0
           fi
           elapsed=$(( $(date +%s) - $(cat "$start_file") ))
           echo "Verify job duration: ${elapsed}s (budget 224s)"
           if [ "$elapsed" -gt 224 ]; then
-            echo "::error::Verify job exceeded the 224s budget (${elapsed}s). See docs/TESTING.md."
-            exit 1
+            echo "::warning title=Verify job over budget::Verify job took ${elapsed}s, over the 224s budget (not a failure). The Unit tests step summary names the slowest files. See docs/TESTING.md."
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "**Budget warning:** Verify job took ${elapsed}s, over the 224s budget (not a failure)." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi

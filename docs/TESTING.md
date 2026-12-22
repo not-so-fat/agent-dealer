@@ -58,12 +58,19 @@ Worker-bin shims import `../dist`; without a build they fail fast.
 
 ## Time budgets
 
+**Budgets are speed targets, not gates (owner, 2026-12-22).** An overrun
+emits a GitHub `::warning::` annotation and a job-summary note (the Unit
+step names its five slowest files) and never fails a run whose tests
+passed. Only failing tests, the test-count floors, the boot gate or the
+job `timeout-minutes: 30` hang guard turn `verify` red. Where the history
+below says "fails" or "enforced", read "warns" from 2026-12-22 on.
+
 - **Ready end-to-end ≤ 4 minutes**: from a PR becoming ready to all
   required checks reporting. This is the budget the merge path waits on,
   so suite growth is visible there immediately.
 - **Unit tests step target ≤ 182s** in the `verify` job (server +
-  ci-visual + web), enforced by the step itself: it prints the elapsed
-  seconds and fails a green run that exceeds 182s. Baseline when the
+  ci-visual + web), reported by the step itself: it prints the elapsed
+  seconds and warns (never fails) when a run exceeds 182s. Baseline when the
   budget work started (2026-12-15): median 183.5s across the last 12
   green PR runs. NOT-1085 (timer-leak fixes, native TS loader, one more
   concurrent file) brought it to 144s on CI (run 49759399903), and the
@@ -74,13 +81,13 @@ Worker-bin shims import `../dist`; without a build they fail fast.
   lowered it to 149s. A first cut to 140s failed on a slow runner
   (main run 49902495378: 141s, all tests green). The measured runner
   variance in the NOT-1117 timing table below sets the headroom, not
-  the fixture saving. The step fails loudly (and still prints the per-file
-  profile) when a slow runner exceeds it. Raise the budget only with
+  the fixture saving. The step warns loudly (and still prints the per-file
+  profile) when a slow runner exceeds it. Change the budget only with
   a new measurement.
 - **Whole `verify` job ≤ 224s** (install + version check + build + unit
-  + boot gate), enforced by the job's final step: it prints
+  + boot gate), reported by the job's final step: it prints
   `Verify job duration: <seconds>s (budget 224s)` measured from its
-  first step and fails a green run over budget. Baseline median was
+  first step and warns (never fails) when over budget. Baseline median was
   233s; after NOT-1085 the job was about 177s (32s before the Unit step
   + 144s Unit + ~1s boot gate), so 189s was the 149s Unit budget plus
   that fixed (~35s) overhead, capped below the former 190s (NOT-1117
@@ -149,7 +156,7 @@ Worker-bin shims import `../dist`; without a build they fail fast.
   limit is claimed without optimized measurements showing the same
   20% margin, so the finite 182s/224s limits stand until a paired
   before/after profile proves a saving.
-- **Boundary probes for the 182s/224s gates** (replayable, no network,
+- **Boundary probes for the 182s/224s budgets** (replayable, no network,
   no servers, no sleeps; ~0.3s total). `scripts/probe-ci-budgets.sh`
   extracts the actual `run:` blocks from `ci.yml` and executes them
   with stubbed `date`/`npm`/`git`, so the assertions exercise the
@@ -158,15 +165,20 @@ Worker-bin shims import `../dist`; without a build they fail fast.
   ```bash
   bash scripts/probe-ci-budgets.sh limits-pin          # ci.yml limits == 182/224
   bash scripts/probe-ci-budgets.sh unit-limit          # 182s green -> exit 0
-  bash scripts/probe-ci-budgets.sh unit-over           # 183s green -> nonzero, names 182s limit
+  bash scripts/probe-ci-budgets.sh unit-over           # 183s green -> exit 0, ::warning:: names 182s limit + slowest files, summary note
+  bash scripts/probe-ci-budgets.sh unit-over-and-failing # 183s + npm exit 1 -> nonzero (tests still gate)
   bash scripts/probe-ci-budgets.sh unit-failure        # npm exit 1 -> nonzero + tests_failed=true
   bash scripts/probe-ci-budgets.sh unit-count-floor    # 2962 server / 346 web -> nonzero
   bash scripts/probe-ci-budgets.sh verify-limit        # 224s -> exit 0
-  bash scripts/probe-ci-budgets.sh verify-over         # 225s -> nonzero, names 224s limit
-  bash scripts/probe-ci-budgets.sh verify-missing-start # no start file -> nonzero
+  bash scripts/probe-ci-budgets.sh verify-over         # 225s -> exit 0, ::warning:: names 224s limit, summary note
+  bash scripts/probe-ci-budgets.sh verify-missing-start # no start file -> exit 0 with a warning
   bash scripts/probe-ci-budgets.sh changes-workflow    # .github/* -> code=true; docs-only -> false
-  bash scripts/probe-ci-budgets.sh                     # all cases (11 assertions)
+  bash scripts/probe-ci-budgets.sh                     # all cases (14 assertions)
   ```
+
+  2026-12-22 warn-only change: all 14 assertions PASS. Before it,
+  `unit-over`, `verify-over` and `verify-missing-start` asserted a
+  nonzero exit on a green run.
 
   Observed in the NOT-1336 repair: all 11 assertions PASS (exit 0) at
   the 182s/224s limits; run against the pre-margin workflow
@@ -176,11 +188,11 @@ Worker-bin shims import `../dist`; without a build they fail fast.
   The genuine-failure case proves `tests_failed=true` is exported
   only when the test command itself fails, so baseline reruns still
   happen for actual test failures and still do not run for
-  budget-/count-only failures. Draft PRs skip `verify` by design;
+  count-only failures. Draft PRs skip `verify` by design;
   `ready_for_review` re-runs it, so a workflow-touching PR must be
   marked ready at its head to produce a verify log there — and
   `.github/*` paths always classify as `code=true`, never docs-only.
-- A budget- or count-only failure of the Unit step does **not** run
+- A count-only failure of the Unit step does **not** run
   "Verify baseline failures" (that step re-runs failing tests against
   the merge-base, which is meaningless when every test passed).
 
