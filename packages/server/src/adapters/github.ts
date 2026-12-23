@@ -12,6 +12,7 @@
 // "controlled GitHub adapter fixture" the NOT-61 acceptance criteria asks for.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { parse } from "yaml";
 
 const run = promisify(execFile);
 
@@ -585,6 +586,7 @@ export interface GithubAdapter {
   /** Looks up an existing PR by an explicit selector (see `PrSelector`); null if none exists yet for it. */
   viewPr(opts: { cwd: string } & PrSelector): Promise<PrView | null>;
   /**
+   * Draft by default. Open ready when base CI would skip draft PRs.
    * `head` is always the coordinator-owned issue branch, passed explicitly as `--head` —
    * `gh pr create` refuses to infer it from the current branch when that branch has no
    * configured upstream, even though it was just pushed (NOT-82).
@@ -939,8 +941,11 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
 
     async createDraftPr({ cwd, base, head, title, bodyFilePath }) {
       try {
+        // The developer has finished publishing. Open ready in one step when
+        // draft jobs would skip, so the poll cannot consume a stale draft run.
+        const ready = await baseWorkflowMatches(cwd, base, skipsDraftPullRequests);
         const { stdout } = await exec(
-          ["pr", "create", "--draft", "--base", base, "--head", head, "--title", title, "--body-file", bodyFilePath],
+          ["pr", "create", ...(ready ? [] : ["--draft"]), "--base", base, "--head", head, "--title", title, "--body-file", bodyFilePath],
           { cwd }
         );
         // Re-verified by the same explicit branch — a bare `gh pr view` right after this
@@ -1161,6 +1166,37 @@ export async function fetchChecksFailureEvidence(
  * be read (unknown base ref, unparsable git output) so the caller waits fail-closed.
  */
 export async function baseRefHasPullRequestWorkflow(cwd: string, baseRef: string): Promise<boolean | null> {
+  return baseWorkflowMatches(cwd, baseRef, workflowHasPullRequestTrigger);
+}
+
+// Only the trusted base can opt a repository into ready publication.
+// Parse job conditions so comments, scripts and draft-only jobs don't opt in.
+function skipsDraftPullRequests(content: string): boolean {
+  const workflow = parse(content) as {
+    on?: unknown;
+    jobs?: Record<string, { if?: unknown }>;
+  } | null;
+  const trigger = workflow?.on;
+  if (trigger && typeof trigger === "object" && !Array.isArray(trigger)) {
+    if (!Object.hasOwn(trigger, "pull_request")) return false;
+    // A ready_for_review-only workflow needs the draft → ready transition.
+    const pr = (trigger as { pull_request?: { types?: unknown } }).pull_request;
+    if (Array.isArray(pr?.types) && !pr.types.includes("opened")) return false;
+  } else if (Array.isArray(trigger) ? !trigger.includes("pull_request") : trigger !== "pull_request") {
+    return false;
+  }
+  return Object.values(workflow?.jobs ?? {}).some((job) => {
+    if (typeof job?.if !== "string") return false;
+    const condition = job.if.replace(/'[^']*'/g, "");
+    return /!\s*github\.event\.pull_request\.draft\b|\bgithub\.event\.pull_request\.draft\s*(?:!=\s*true|==\s*false)\b/i.test(condition);
+  });
+}
+
+async function baseWorkflowMatches(
+  cwd: string,
+  baseRef: string,
+  matches: (content: string) => boolean
+): Promise<boolean | null> {
   let listing: string;
   try {
     // `-r`: without it ls-tree prints the workflows *directory* entry itself rather
@@ -1175,13 +1211,12 @@ export async function baseRefHasPullRequestWorkflow(cwd: string, baseRef: string
     .filter((f) => f && /\.(ya?ml)$/i.test(f));
   if (files.length === 0) return false;
   for (const file of files) {
-    let content: string;
     try {
-      content = (await run("git", ["show", `origin/${baseRef}:${file}`], { cwd })).stdout;
+      const content = (await run("git", ["show", `origin/${baseRef}:${file}`], { cwd })).stdout;
+      if (matches(content)) return true;
     } catch {
       return null;
     }
-    if (workflowHasPullRequestTrigger(content)) return true;
   }
   return false;
 }
