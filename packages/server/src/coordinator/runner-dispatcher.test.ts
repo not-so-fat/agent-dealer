@@ -761,6 +761,15 @@ test("missing grant reference fails closed with runner_auth_not_configured namin
   assert.equal(readState().calls.length, before2, "no CLI invocation without a grant id");
 });
 
+const portableEnv = {
+  AGENT_DEALER_RUNNER_PORTABLE: "1",
+  AGENT_DEALER_RUNNER_MAC_MODELS: JSON.stringify([
+    { nodeId: "node-mac-1", account: "claude_code", model: null },
+    { nodeId: "wrong-provider", account: "claude_code", model: "muse-ember-1.1" },
+    { nodeId: "ember-node", account: "claude_code_meta", model: "muse-ember-1.1" },
+  ]),
+} as NodeJS.ProcessEnv;
+
 test("placement matrix: portable coding attempt matches host:mac; control and local-path work stay host:vps", async () => {
   // Pure resolution matrix. Compatible capabilities are exactly what the
   // production nodes advertise (read/write).
@@ -793,9 +802,9 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   const portable = attemptSession();
   const fields = portableCodingAttemptFields(
     { checkoutKind: "managed", repo: "github.com/acme/app", baseSha: BASE_SHA, runtime: "claude_code" },
-    { AGENT_DEALER_RUNNER_PORTABLE: "1" } as NodeJS.ProcessEnv
+    portableEnv
   );
-  assert.deepEqual(fields, { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
+  assert.deepEqual(fields, { runnerNodeId: "node-mac-1", portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
   const portableResult = await remoteSpawn()(
     spawnInputFor(portable.session.id, portable.issue.id, { ...fields })
   );
@@ -805,6 +814,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   const portableWire = portableRun.job;
   assert.equal(portableWire.constraints.labels.host, "mac");
   assert.equal(portableWire.constraints.remote, true);
+  assert.equal(portableWire.constraints.affinityNodeId, "node-mac-1");
   assert.deepEqual(portableWire.constraints.capabilities, ["read", "write"]);
   assert.equal(portableRun.placedNodeId, "node-mac-1", "placement evaluator claimed the portable job on the Mac node");
   assert.equal(portableRun.adapterRuntime, "claude");
@@ -919,10 +929,15 @@ test("production portable opt-in helper supplies fields only for eligible manage
     baseSha: BASE_SHA,
     runtime: "claude_code",
   };
-  const on = { AGENT_DEALER_RUNNER_PORTABLE: "1" } as NodeJS.ProcessEnv;
+  const on = portableEnv;
   // Exactly the capabilities production nodes advertise (read/write):
   // requesting more would leave the job unclaimable on every node.
+  assert.deepEqual(portableCodingAttemptFields(eligible, { AGENT_DEALER_RUNNER_PORTABLE: "1" }), {});
+  assert.deepEqual(portableCodingAttemptFields(eligible, { ...on, AGENT_DEALER_RUNNER_MAC_MODELS: "bad" }), {});
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "unknown" }, on), {});
+  assert.equal(portableCodingAttemptFields({ ...eligible, model: "muse-ember-1.1" }, on).runnerNodeId, "ember-node");
   assert.deepEqual(portableCodingAttemptFields(eligible, on), {
+    runnerNodeId: "node-mac-1",
     portable: true,
     runnerWorkspace: "disposable-repo",
     runnerCapabilities: ["read", "write"],
