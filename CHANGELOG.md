@@ -4,6 +4,20 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.7.0 — 2026-12-23
+
+Dealer omits unset model and effort in Runner jobs, marks PRs ready before final review, and polls Runner every 2s
+
+### Changes
+
+- NOT-1403: agent-dealer: mark the PR ready before final review so required CI runs on the reviewed head (#372)
+- Omit unset dealerJob.effort instead of sending null (#377)
+- Omit unset model from Runner jobs so Claude Dev reviews launch (#375)
+- NOT-1384: agent-dealer: Pin conflict repairs to a two-parent merge commit (#371)
+- NOT-1391: default Runner CLI polling to 2s and make it configurable (#373)
+- Pin portable Dealer attempts to model-capable Macs and back off Runner setup retries (#370)
+- Open Dealer PRs ready when base CI skips drafts so reviewers see checks (#369)
+
 ## 1.6.5 — 2026-12-23
 
 Dealer on Runner imports developer, operator and reviewer session reports again and classifies Runner terminal states (caps, lost nodes) before import.
