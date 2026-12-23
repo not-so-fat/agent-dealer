@@ -446,7 +446,8 @@ test("submit, cursor poll and success drive the production adapter with stable i
   // NOT-1389: the wire job carries the attempt's real deck (never a
   // hard-coded fallback) and a top-level effort field.
   assert.equal(wire.deckId, "deck-fixture-1");
-  assert.equal(wire.effort, null, "top-level effort is sent (null = runtime default)");
+  assert.equal("effort" in wire, false, "unset effort is omitted from the wire job (agent-runner rejects effort:null)");
+  assert.equal(wire.dealerJob.effort, null, "unset effort still rides losslessly in dealerJob audit data");
   assert.equal(run.placedNodeId, "node-vps-1", "placement evaluator claimed the job on the VPS node");
   assert.deepEqual(wire.requiredScopes, ["job.edit"]);
   assert.equal(wire.workspace.repository, "acme/app");
@@ -1089,6 +1090,15 @@ if (argv[0] === "submit") {
     const wire = toRunnerWireJob(baseJob, config);
     assert.equal(wire.effort, "high", "top-level effort on the wire job");
     assert.equal(wire.deckId, "deck-fixture-1");
+    // Unset/blank effort is omitted entirely: agent-runner requires effort
+    // to be a non-empty string whenever the property is present, so
+    // serializing effort:null would turn a valid submission into an
+    // invalid_job failure. dealerJob still carries the lossless null.
+    const nullEffortWire = toRunnerWireJob({ ...baseJob, effort: null }, config);
+    assert.equal("effort" in nullEffortWire, false, "null effort is omitted, not sent as effort:null");
+    assert.equal((nullEffortWire.dealerJob as any).effort, null, "null effort still rides in dealerJob audit data");
+    const blankEffortWire = toRunnerWireJob({ ...baseJob, effort: "" }, config);
+    assert.equal("effort" in blankEffortWire, false, "blank effort is omitted, not sent as an empty string");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");
     await assert.rejects(

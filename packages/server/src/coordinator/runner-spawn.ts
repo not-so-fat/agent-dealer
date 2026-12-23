@@ -676,12 +676,17 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     // RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME) and reads job.model /
     // job.effort for the model and reasoning-effort pins (NOT-1389: effort
     // is a top-level wire field now, not only audit data in dealerJob).
+    // Effort is included ONLY when set to a non-empty string: agent-runner
+    // requires a non-empty string whenever the property is present, so
+    // serializing effort:null would turn a valid submission into an
+    // invalid_job failure. Unset effort is omitted (runtime default); the
+    // lossless null still rides in dealerJob below.
     clientId: launchRuntime,
     accountId: config.accountId,
     prompt: job.prompt + runnerTempRefContract(job),
     mode,
     deckId,
-    effort: job.effort ?? null,
+    ...(typeof job.effort === "string" && job.effort.trim() ? { effort: job.effort } : {}),
     profileId: `dealer-${job.role}-${mode}`,
     workspace,
     constraints,

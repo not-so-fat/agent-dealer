@@ -169,13 +169,19 @@ worker.
 The Runner node selects its launch adapter from `job.clientId` (a value
 naming `claude`/`codex`/`cursor`/`muse` wins; anything else uses the
 node default) and reads `job.model` for the model pin and the top-level
-`job.effort` for the reasoning-effort pin (NOT-1389; `null` effort means
-the runtime default). The wire mapping therefore sets `clientId` from
-the Dealer runtime — `claude_code→claude`, `codex_local→codex`,
-`cursor_local→cursor`, `muse_code→muse` — and fails closed for an
-unmappable runtime instead of silently running the attempt through the
-node default adapter. The Dealer runtime/effort/permission policy still
-ride losslessly in `dealerJob` for dispatcher storage/audit.
+`job.effort` for the reasoning-effort pin (NOT-1389). Top-level `effort`
+is sent **only when set to a non-empty string**: agent-runner requires
+effort to be a non-empty string whenever the property is present, so
+serializing `effort: null` (or `""`) would turn an otherwise valid
+submission into an `invalid_job` failure. Unset effort is therefore
+**omitted** from the wire job — the node then applies its runtime
+default — while the lossless unset value (`null`) still rides in
+`dealerJob` for dispatcher storage/audit. The wire mapping therefore
+sets `clientId` from the Dealer runtime — `claude_code→claude`,
+`codex_local→codex`, `cursor_local→cursor`, `muse_code→muse` — and fails
+closed for an unmappable runtime instead of silently running the attempt
+through the node default adapter. The Dealer runtime/effort/permission
+policy still ride losslessly in `dealerJob` for dispatcher storage/audit.
 
 The wire `deckId` is the attempt's frozen-profile deck, sent as-is. A
 missing or blank deck is a **submit error** (`runner_missing_deck`,
