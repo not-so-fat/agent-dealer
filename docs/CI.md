@@ -48,6 +48,32 @@ verification on visual grounds. Any other lookup failure (auth, network, 5xx,
 rate limit) still records `missing` and holds, so the gate keeps failing
 closed in repositories that do have the workflow.
 
+The visual-evidence gate holds a PR only when **both** conditions hold — the
+head changes UI files **and** the repository has a Visual workflow
+(NOT-1404):
+
+- A head in a repository with no Visual workflow (the 404 above) resolves to
+  `not_applicable` and merges without an `operator_verification` hold, even
+  when the NOT-1087 desktop/375 review requirement would otherwise mark it
+  required (e.g. backend-only `src/*.js` changes in a repo with no web UI).
+- A head that touches no UI files — no Visual-workflow path and no front-end
+  visual path — resolves to `not_applicable` and is never held, even in a
+  repository that does have a Visual workflow, and even when the acceptance
+  criteria mention screenshots.
+- A UI-affecting head in a repository with a Visual workflow whose evidence
+  is missing or failed still holds for `operator_verification` until the
+  operator verifies, waives, or repairs it (unchanged behavior).
+
+The reviewer prompt uses the same applicability result: the mandatory
+desktop/375 visual-review section and its verdict gate are derived from the
+effective requirement gated by evidence resolution
+(`effectiveReviewerVisualReviewRequirement`), so a head released as
+`not_applicable` — no UI files, or no Visual workflow — never asks the
+reviewer to judge screenshots, even when its acceptance criteria mention
+screenshots, and no post-verdict screenshot hold is recorded for its
+approval. Only a UI-affecting head in a repository with a Visual workflow
+carries the desktop/375 obligation in the prompt.
+
 ### Tagging a visual AC `[ci]`
 
 Write the AC so the route and viewport are explicit, e.g.
@@ -84,6 +110,35 @@ summary — no browser is ever required inside the builder sandbox.
    them, not the Playwright spec, when config semantics change. Viewports are
    explicit `{ "width", "height" }` objects; the legacy `widths` key is
    rejected with a migration hint.
+
+## `verify` check: draft PRs report `skipped`, and `skipped` is not evidence
+
+The `CI` workflow's `changes` job is skipped while a pull request is a draft,
+so the required `verify` check reports `skipped` at a draft head. That is the
+intended cheap path for drafts — it is **not** a passing result, and a
+`[ci]`-tagged acceptance criterion (or the frozen CI exit predicate) cannot be
+judged from it. The gate that counts runs on a ready PR: marking the PR ready
+(`ready_for_review`) or pushing to an already-ready PR (`synchronize`) runs
+`changes` + `verify` at that exact head. Docs-only ready PRs are the one
+exception: `changes` detects them and `verify` is skipped, reported as
+success under the same check name, by design (see the comments in
+`.github/workflows/ci.yml`).
+
+Builders never trigger Actions themselves; each session end publishes one
+head and starts CI on it. Before that final commit, run the same steps
+`verify` runs, locally and on that exact tree, and quote the results in the
+PR description:
+
+1. `npm run release:check` (version consistency)
+2. `npm run build` (every workspace, `tsc` included)
+3. `npm run test:unit` — or, when host contention makes the full suite
+   impractical in the builder sandbox, the affected test files via
+   `npm test -w @agent-dealer/server -- <token>`, saying so explicitly
+4. The boot gate: start `node packages/server/dist/index.js` with a scratch
+   `AGENT_DEALER_HOME` and require `GET /health` to answer within ~30s
+
+A head whose newest check status is `skipped` still needs the ready/merge-time
+run above; do not approve or merge `[ci]` criteria against a skipped status.
 
 ## Baseline-failure gate (NOT-274)
 

@@ -31,6 +31,7 @@ import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operato
 import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
+  effectiveReviewerVisualReviewRequirement,
   evidenceAssessmentRecordsVisualNotRun,
   persistVisualReviewHold,
   persistVisualReviewJudged,
@@ -553,6 +554,11 @@ export async function runReviewerEffect(
   // winner's record as latest; see the loser branch below).
   const reconcileVisualReviewForPublished = (published: ReviewerResult): void => {
     if (!visualReview?.required || published.verdict !== "approved" || !resolvedVisualEvidence) return;
+    // NOT-1404: a `not_applicable` resolution (head touches no UI files, or
+    // the repository has no Visual workflow) never holds for screenshots —
+    // persisting the pair hold here would resurrect the false gate the
+    // resolution just released.
+    if (resolvedVisualEvidence.state === "not_applicable") return;
     const pair = visualPairFromNames([
       ...(resolvedVisualEvidence.files?.["ui-screenshots"]?.files ?? []),
       ...(developerVisualScreenshots?.files ?? []),
@@ -669,11 +675,16 @@ export async function runReviewerEffect(
       const message = err instanceof Error ? err.message : String(err);
       return { kind: "session_failed", reason: `reviewer change set could not be computed: ${message}` };
     }
-    // NOT-1087 repair round 3: the visual-review requirement is computed here
-    // (changed files plus the screenshots-mention trigger) and
-    // handed to evidence resolution, so a criteria-only or non-workflow-path
-    // UI change records a pair hold instead of legacy `not_applicable`, and
-    // a 1440px+390px CI capture set cannot read as the desktop/375 pair.
+    // NOT-1087 repair round 3: the raw visual-review requirement is computed
+    // here (changed files plus the screenshots-mention trigger) and handed
+    // to evidence resolution. NOT-1404 repair round 2: that raw requirement
+    // is preliminary — immediately after resolution it is gated by the
+    // resolution's applicability result (`effectiveReviewerVisualReview-
+    // Requirement`: UI files changed AND a Visual workflow present), and the
+    // gated value is the one shared by the reviewer prompt below and both
+    // post-publication reconciliations, so a released head (`not_applicable`)
+    // never receives mandatory desktop/375 instructions even when its
+    // criteria mention screenshots.
     // The verified developer receipt's shot names/viewports count toward the
     // pair alongside CI captures (its copies are staged after CI staging).
     // NOT-1403: a draft that reaches review is promoted and its ready-head
@@ -745,6 +756,14 @@ export async function runReviewerEffect(
       repoHasWebSurface,
       additionalScreenshotNames: developerScreenshotNames,
     });
+    // NOT-1404 repair round 2: replace the raw requirement with the effective
+    // one from this resolution (see the compute-site comment above). Every
+    // later consumer reads `visualReview` — the prompt input, the winner
+    // reconciliation, and the loser republish check — so all three agree
+    // with the merge gate by construction.
+    if (visualReview) {
+      visualReview = effectiveReviewerVisualReviewRequirement(visualReview, resolvedVisualEvidence);
+    }
     const visualEvidence = toReviewerVisualEvidenceInput(resolvedVisualEvidence);
 
     const openFindings = listFindingsForIssue(issue.id).filter(
@@ -811,6 +830,10 @@ export async function runReviewerEffect(
       guidance: guidance.length ? guidance : undefined,
       operatorCriteria: operatorCriteria.length > 0 ? operatorCriteria : undefined,
       visualEvidence,
+      // NOT-1404 repair round 2: the effective (applicability-gated)
+      // requirement, not the raw trigger — a `not_applicable` head gets no
+      // mandatory desktop/375 section or Visual-review verdict gate.
+      visualReviewRequirement: visualReview,
       changedFiles,
       repoHasWebSurface,
       developerVisualScreenshots,
