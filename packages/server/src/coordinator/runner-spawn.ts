@@ -319,6 +319,8 @@ export interface RunnerJobResult {
 }
 
 export interface RunnerJobView {
+  nodeId?: string;
+  failure?: Record<string, unknown>;
   jobId: string;
   status: RunnerJobStatus;
   /** Last delivered event seq (the resume cursor). */
@@ -657,6 +659,7 @@ function mapRunnerStatus(status: unknown): RunnerJobStatus | null {
 }
 
 interface RunnerWireEvent {
+  nodeId?: unknown;
   seq?: unknown;
   kind?: unknown;
   ts?: unknown;
@@ -904,7 +907,7 @@ function viewFromWire(
   if (terminal || TERMINAL_RUNNER_STATUSES.has(status)) {
     const tp = (terminal?.payload ?? {}) as Record<string, unknown>;
     let exitCode = typeof tp.exitCode === "number" ? tp.exitCode : status === "succeeded" ? 0 : 1;
-    // The terminal contract carries ONLY status/reason/exitCode — ref and
+    // Terminal diagnostics are not publication evidence — ref and
     // head are reconstructed from the submitted job, never the terminal
     // payload: ref is the fenced temp ref we submitted; head is the pinned
     // SHA for verification, the reviewed tip for readonly reviewers, and
@@ -942,7 +945,12 @@ function viewFromWire(
       ...(artifacts.length ? { artifacts } : {}),
     };
   }
+  const nodeId = terminal?.nodeId ?? payload.nodeId;
+  const failure = terminal?.payload?.failure ?? payload.failure;
   return {
+    ...(typeof nodeId === "string" ? { nodeId } : {}),
+    ...(failure && typeof failure === "object" && !Array.isArray(failure)
+      ? { failure: failure as Record<string, unknown> } : {}),
     jobId: typeof payload.jobId === "string" ? payload.jobId : jobId,
     status,
     cursor,
@@ -1437,6 +1445,10 @@ export function createRemoteSpawn(
       timedOut: patch.timedOut ?? false,
       runner: {
         jobId: view.jobId,
+        status: view.status,
+        nodeId: view.nodeId,
+        reason: view.error,
+        failure: view.failure,
         ref: view.result?.ref || job?.ref || persisted?.ref || null,
         headSha: view.result?.headSha ?? null,
         baseSha: view.result?.baseSha ?? job?.baseSha ?? persisted?.baseSha ?? null,

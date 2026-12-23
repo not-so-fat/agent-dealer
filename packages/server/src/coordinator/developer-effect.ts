@@ -30,7 +30,7 @@ import {
   pendingDeferredBaseSync,
   runMergeConflictSync,
 } from "./merge-conflict-sync.js";
-import { getTaskSnapshot } from "./commands.js";
+import { abortIssue, getTaskSnapshot } from "./commands.js";
 import {
   materializeSourceAttachments,
   SourceAttachmentError,
@@ -2171,13 +2171,24 @@ export async function runDeveloperEffect(
     if (!leaseStillHeld(workItem)) {
       return { kind: "session_failed", reason: LEASE_LOST_REASON };
     }
+    const runner = spawned.runner;
+    if (runner?.cancelled || runner?.status === "cancelled") {
+      // The lease fence above prevents an obsolete attempt aborting its successor.
+      const reason = "Runner job cancelled";
+      abortIssue(issue.id, "system", undefined, { systemReason: reason });
+      return { kind: "session_failed", reason }; // completion CAS sees the cancelled item
+    }
+    if (runner?.lost || runner?.status === "lost") {
+      return { kind: "session_failed", reason: `Runner job lost on node ${runner.nodeId ?? "unknown"}` };
+    }
     // NOT-1302: a remote attempt's work lands only on its fenced temporary
     // ref. Import + verify it here (coordinator-side, NOT-1301) and converge
     // the worktree onto it, so every check below — clean tree, push, PR
     // identity, CI — runs exactly as for a local session. A rejection is a
     // session failure: the real branch never moved and the temp ref is
     // preserved for inspection. PR authority stays with the coordinator.
-    if (spawned.runner?.ref) {
+    if (runner?.ref && (runner.status === "succeeded" ||
+        (runner.status == null && !spawned.timedOut && spawned.exitCode === 0))) {
       if (!checkoutResolution) {
         return { kind: "session_failed", reason: "runner attempt import failed: no resolved checkout" };
       }
@@ -2444,6 +2455,14 @@ export async function runDeveloperEffect(
     }
 
     if (spawned.timedOut || spawned.exitCode !== 0) {
+      const stderr = runner?.failure?.stderrTail;
+      const diagnostic = [runner?.reason, typeof stderr === "string" ? stderr.trim() : null].filter(Boolean).join(": ");
+      const crashReason = diagnostic ? redactSensitive(diagnostic).slice(0, 1000) : reasonForSessionCrash({
+        timedOut: Boolean(spawned.timedOut),
+        logPath: spawned.logPath,
+        runtime,
+        idle: idleCrashInfoFor(spawned),
+      });
       // NOT-145: on infra death, never wipe uncommitted WIP. Prefer a salvage tip on the
       // issue branch (durable checkpoint — parent NOT-143) so retry_developer can continue;
       // only when auto-commit fails do we preserve the dirty checkout and escalate with
@@ -2477,12 +2496,6 @@ export async function runDeveloperEffect(
           }
           // Measure progress while the worktree still exists (same rule as the clean
           // timeout/crash path below), then remove. Salvage always lands ≥1 tip commit.
-          const crashReason = reasonForSessionCrash({
-            timedOut: Boolean(spawned.timedOut),
-            logPath: spawned.logPath,
-            runtime,
-            idle: idleCrashInfoFor(spawned),
-          });
           const salvageNote = `Salvaged uncommitted work as ${salvaged.message} (${salvaged.commitSha.slice(0, 7)}).`;
           const crashOutcome = await crashOrTimeoutOutcome({
             timedOut: Boolean(spawned.timedOut),
@@ -2531,12 +2544,7 @@ export async function runDeveloperEffect(
       }
       const crashOutcome = await crashOrTimeoutOutcome({
         timedOut: Boolean(spawned.timedOut),
-        reason: reasonForSessionCrash({
-          timedOut: Boolean(spawned.timedOut),
-          logPath: spawned.logPath,
-          runtime,
-          idle: idleCrashInfoFor(spawned),
-        }),
+        reason: crashReason,
         worktreePath,
         logPath: spawned.logPath,
         repoPath,
