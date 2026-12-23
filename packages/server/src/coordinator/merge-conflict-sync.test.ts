@@ -645,7 +645,15 @@ test("NOT-976: a deferred sync that actually conflicts keeps the bound — repai
         assert.deepEqual(result.evidence.conflictingFiles, ["shared.txt"]);
       }
       assert.equal(calls.filter((a) => a[0] === "push").length, 0, "a conflicted merge is never pushed");
-      assert.equal(contains(origin, baseMovedSha, "issue-1"), false, "the merge was aborted");
+      assert.equal(contains(origin, baseMovedSha, "issue-1"), false, "the abandoned merge never reached origin");
+      // NOT-1384: no round will run in this spent path, so no marked merge is
+      // committed either — the local branch stays at the pre-sync tip.
+      assert.equal(calls.some((a) => a[0] === "commit"), false, "the spent path commits no marked merge");
+      assert.equal(
+        execFileSync("git", ["rev-parse", "refs/heads/issue-1"], { cwd: local, encoding: "utf8" }).trim(),
+        headSha,
+        "the local branch is not pinned to a marked merge no round will resolve"
+      );
       assert.equal(getIssue(issueId)!.currentRound, 1, "no review round spent");
     } finally {
       setConflictSyncGitExecForTests(null);
