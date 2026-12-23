@@ -177,7 +177,7 @@ function evaluatePlacement(job) {
 // Node adapter selection (service.js): the launch runtime named by
 // job.clientId wins; anything else falls back to the node default.
 function adapterRuntimeFor(job) { return LAUNCH_RUNTIMES.includes(job.clientId) ? job.clientId : "claude"; }
-const REQUIRED_JOB_FIELDS = ["contractVersion","id","idempotencyKey","owner","clientId","accountId","prompt","mode","deckId","profileId","workspace","weight","constraints","resumeAffinity","outbox","callback","requiredScopes","grantId","createdAt"];
+const REQUIRED_JOB_FIELDS = ["contractVersion","id","idempotencyKey","owner","clientId","accountId","prompt","mode","deckId","profileId","workspace","constraints","resumeAffinity","outbox","callback","requiredScopes","grantId","createdAt"];
 function load(name, fallback) { try { return JSON.parse(fs.readFileSync(path.join(STATE_DIR, name), "utf8")); } catch { return fallback; } }
 function save(state) { fs.writeFileSync(path.join(STATE_DIR, "state.json"), JSON.stringify(state, null, 2)); }
 function fail(code, message) { process.stderr.write(JSON.stringify({ error: { code, message } }) + "\\n"); process.exit(1); }
@@ -448,6 +448,8 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal(wire.dealerJob.runtime, "claude_code");
   assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, true);
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
+  assert.equal("weight" in wire, false);
+  assert.equal("maxDurationMs" in wire.constraints, false);
   assert.equal(wire.constraints.labels.host, "vps", "default attempts stay pinned to host:vps");
   assert.equal(wire.constraints.remote, undefined);
   // Only the fenced temp ref is an authorized publish target in the prompt contract.
@@ -584,6 +586,37 @@ test("restart before dispatcher acceptance resubmits the same deterministic job 
   assert.ok(run.job.prompt.includes("Implement the fixture change"), "the originally persisted job is resubmitted verbatim");
   assert.ok(!run.job.prompt.includes("successor prompt must not replace"), "successor input does not rewrite the submitted job");
   assert.equal(readRunnerState(successor.id)?.jobId, `dealer:${predecessor.id}`);
+});
+
+test("queue time is free, fresh logs renew the idle window and silence cancels once", async (t) => {
+  const { issue, session } = attemptSession();
+  const jobId = `dealer:${session.id}`;
+  const input = spawnInputFor(session.id, issue.id, { timeoutMs: 100 });
+  const queued = { jobId, status: "queued" as const, cursor: 0, events: [], queuedAtRunner: null, result: null, error: null };
+  let polls = 0;
+  let cancels = 0;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const spawn = createRemoteSpawn({
+    submit: async () => queued,
+    get: async () => {
+      polls++;
+      if (polls > 5) throw new Error("silence never cancelled");
+      if (polls === 1) return queued;
+      const events = polls === 3 ? [{ seq: 1, chunk: "progress" }] : [];
+      return { ...queued, status: "running", cursor: polls >= 3 ? 1 : 0, events };
+    },
+    cancel: async () => { cancels++; },
+  }, {
+    pollSleep: async () => t.mock.timers.tick(polls === 1 ? 5000 : 75),
+    publishBasePin: (job) => publishRunnerBasePin(job, cloneCwd),
+  });
+  const result = await spawn(input);
+  assert.equal(polls, 5);
+  assert.equal(cancels, 1);
+  assert.equal(result.idleTimedOut, true);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.runner?.headSha, BASE_SHA);
+  assert.equal(readRunnerState(session.id)?.state, "timed_out");
 });
 
 test("abort forwards cancel to the dispatcher and persists cancelled state", async () => {
@@ -871,7 +904,6 @@ test("verification over the production CLI client fails closed: agent-runner has
       timeoutMs: 5000,
       expectedSha: BASE_SHA,
       commands,
-      weight: commands.length,
     } as any),
     (err: any) => /runner_verification_unsupported/.test(String(err?.message ?? err)) && !(err instanceof RunnerTransientError)
   );

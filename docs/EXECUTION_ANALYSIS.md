@@ -132,7 +132,7 @@ State as of this contract. "Derivable today" means computable from existing rows
 
 `usage_events` rows (developer and reviewer effects) are written once per spawn, and `duration_ms` is measured by the coordinator, not by the CLI. What it actually spans:
 
-1. **Start** — `Date.now()` immediately *before* `deps.spawn(...)`. Production `spawnCli` then awaits `acquireSpawnSlot()`, which blocks while `MAX_CONCURRENT_RUNS` children are already running, *before* creating the child. Slot wait is admission-like queueing, not agent work, and is included in `duration_ms`.
+1. **Start** — `Date.now()` immediately *before* `deps.spawn(...)`. Local CLI launches have no spawn queue (historically, `acquireSpawnSlot` included queue time).
 2. **Middle** — the CLI child's lifetime, including its timeout/abort kill escalation.
 3. **End** — `Date.now()` after `deps.spawn` resolves, after (developer only) `persistVerificationReceiptIfAny` (git status/rev-parse, log parsing, artifact write) and after `extractSpawnUsage` (log parsing) — all coordinator work following the child's exit. `usage_events.ts` is stamped at the same point.
 

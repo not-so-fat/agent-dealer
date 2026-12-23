@@ -19,7 +19,6 @@ import path from "node:path";
 import {
   capacityAccountKey,
   isMetaClaudeCodeSession,
-  parsePhaseBudget,
   parseProfileSnapshot,
   roleCeiling,
 } from "@agent-dealer/shared";
@@ -106,9 +105,8 @@ import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-ca
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
 import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, setSessionInputSha } from "../repository/worker-sessions.js";
 import { museIdleMinutes, museStallMetadata } from "./muse-spawn.js";
-import { museIdleTimeoutMs } from "./session-timeouts.js";
+import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
-import { developerSessionTimeoutMs } from "./session-timeouts.js";
 import { fenceWorkItemLease, getWorkItem, type WorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
@@ -210,7 +208,7 @@ async function crashOrTimeoutOutcome(opts: {
 
 /**
  * NOT-307: idle-kill description for the timeout reason, or null for anything else
- * (wall-clock timeout, crash, success). Minutes prefer the measured last-activity
+ * (crash or success). Minutes prefer the measured last-activity
  * time and fall back to the configured bound; the last tool name rides along so the
  * recorded reason — and the `muse_no_progress` classifier — names the stall point.
  */
@@ -221,7 +219,7 @@ function idleCrashInfoFor(
   return {
     minutes: museIdleMinutes({
       lastActivityAt: spawned.muse?.lastActivityAt ?? null,
-      idleTimeoutMs: museIdleTimeoutMs(),
+      idleTimeoutMs: sessionIdleTimeoutMs(),
     }),
     lastToolName: spawned.muse?.lastToolName ?? null,
   };
@@ -229,7 +227,7 @@ function idleCrashInfoFor(
 
 export const developerEffectConfig = {
   get sessionTimeoutMs(): number {
-    return developerSessionTimeoutMs();
+    return sessionIdleTimeoutMs() ?? 0;
   },
   get checksPollTimeoutMs(): number {
     return num("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);
@@ -275,7 +273,7 @@ export interface DeveloperEffectDeps {
   /** NOT-355: test seam for the pre-publish `git merge-tree` probe; production
    * execFiles real git. */
   probeGitExec?: ProbeGitExec;
-  /** NOT-1303/NOT-1315: weighted Runner verification offload seam (only
+  /** NOT-1303/NOT-1315: Runner verification offload seam (only
    * consulted when `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on;
    * production defaults to the HTTP Runner client — verification commands
    * never execute on the coordinator host). `localBuild` is a legacy
@@ -413,7 +411,7 @@ async function bestEffortUpdatePrBody(opts: {
  * Returns the persisted receipt so the caller can record its checkpoint.
  *
  * NOT-1303: when verification offload is enabled, the commands run as an
- * isolated weighted Runner job pinned to HEAD instead of being trusted from
+ * isolated Runner job pinned to HEAD instead of being trusted from
  * the session log — no local build spawn happens on this path. A matching
  * successful receipt persists (once per advance key) and is returned; a
  * rejected run persists its diagnostics and returns `blocked` so the push
@@ -2061,8 +2059,6 @@ export async function runDeveloperEffect(
         policy,
         model: agentModel,
         effort: snapshot?.effort ?? null,
-        // Frozen profile budget → Muse's `--max-model-steps`; the other runtimes ignore it.
-        maxModelSteps: parsePhaseBudget(snapshot?.budgetJson)?.maxTurns ?? null,
         // NOT-278: frozen profile deck → the Muse exec attempt (deck headers + pre-spawn
         // verify). Other runtimes carry their deck via mcpConfigPath/mcpEnv and ignore this.
         deckId: snapshot?.deckId ?? null,

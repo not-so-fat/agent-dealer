@@ -1,7 +1,3 @@
-// 2026-12-22 owner rule: no hidden concurrency caps and no session wall clock
-// that kills healthy runs. With the env knobs unset, the coordinator and the
-// local spawn bound are unlimited and the session wall clocks are a 6-hour
-// hang guard; the admission UI still offers a finite range.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -14,39 +10,33 @@ for (const name of [
   "MAX_CONCURRENT_RUNS",
   "DEVELOPER_TIMEOUT_MS",
   "REVIEWER_TIMEOUT_MS",
-  "COORDINATOR_MAX_ALIVE_HOLD_MS",
+  "SESSION_IDLE_TIMEOUT_MS",
+  "MUSE_IDLE_TIMEOUT_MS",
 ]) {
   delete process.env[name];
 }
 
-const {
-  developerSessionTimeoutMs,
-  reviewerSessionTimeoutMs,
-  maxAliveHoldMsFor,
-  DEFAULT_SESSION_HANG_GUARD_MS,
-} = await import("./session-timeouts.js");
-const { maxConcurrentSpawns, acquireSpawnSlot, releaseSpawnSlot, currentActiveSpawnCount } = await import(
+const { sessionIdleTimeoutMs, RunnerSilence } = await import("./session-timeouts.js");
+const { acquireSpawnSlot, releaseSpawnSlot, currentActiveSpawnCount } = await import(
   "../runners/process-registry.js"
 );
 const { workerSpawnCeiling, admissionLimitOptions, DEFAULT_ADMISSION_OFFER_MAX } = await import(
   "../repository/admission-settings.js"
 );
 
-test("session wall clocks default to a 6-hour hang guard, not a work limit", () => {
-  assert.equal(DEFAULT_SESSION_HANG_GUARD_MS, 6 * 60 * 60_000);
-  assert.equal(developerSessionTimeoutMs(), 6 * 60 * 60_000);
-  assert.equal(reviewerSessionTimeoutMs(), 6 * 60 * 60_000);
-  assert.equal(maxAliveHoldMsFor("developer"), 12 * 60 * 60_000);
-  process.env.DEVELOPER_TIMEOUT_MS = "120000";
-  try {
-    assert.equal(developerSessionTimeoutMs(), 120_000, "an explicit env value still opts in");
-  } finally {
-    delete process.env.DEVELOPER_TIMEOUT_MS;
-  }
+test("Runner recovery counts silence from fresh output, ignoring replay and status", () => {
+  assert.equal(sessionIdleTimeoutMs(), 30 * 60_000);
+  const guard = new RunnerSilence();
+  const log = [{ seq: 1, chunk: "progress" }];
+  assert.equal(guard.expired([], 100, 0), false);
+  assert.equal(guard.expired(log, 100, 90), false);
+  assert.equal(guard.expired(log, 100, 180), false);
+  assert.equal(guard.expired([...log, { seq: 2, chunk: "" }], 100, 190), true);
+  assert.equal(guard.expired([], 0, 999999), false);
 });
 
 test("local spawns have no default cap", async () => {
-  assert.equal(maxConcurrentSpawns(), Infinity);
+  process.env.MAX_CONCURRENT_RUNS = "1";
   for (let i = 0; i < 12; i += 1) await acquireSpawnSlot();
   assert.equal(currentActiveSpawnCount(), 12, "twelve spawns run at once without waiting");
   for (let i = 0; i < 12; i += 1) releaseSpawnSlot();
@@ -58,7 +48,7 @@ test("admission UI offers a finite range when no local bound is set", () => {
   assert.equal(admissionLimitOptions().length, DEFAULT_ADMISSION_OFFER_MAX);
   process.env.MAX_CONCURRENT_RUNS = "3";
   try {
-    assert.equal(workerSpawnCeiling(), 3, "an explicit bound still narrows the offer range");
+    assert.equal(workerSpawnCeiling(), 10, "legacy settings are ignored");
   } finally {
     delete process.env.MAX_CONCURRENT_RUNS;
   }

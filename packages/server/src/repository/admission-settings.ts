@@ -18,31 +18,14 @@ export const ADMISSION_MAX_ACTIVE_ISSUES_KEY = "admission.maxActiveIssues";
 
 export { DEFAULT_MAX_ACTIVE_ISSUES };
 
-const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
-
-/**
- * UI offer range when neither local spawn bound is set (both are unlimited
- * by default since 2026-12-22). Display only: the setting itself accepts
- * any positive integer.
- */
+/** Display range only. The owner may set any positive integer. */
 export const DEFAULT_ADMISSION_OFFER_MAX = 10;
 
 /**
- * Local spawn bound: the lower of the coordinator dispatcher bound
- * (worker-loop `coordinatorConfig.maxConcurrency`) and the process-spawn
- * bound (process-registry `maxConcurrentSpawns`). Retained for the
- * coordinator-local spawn lanes only (browser probe / reflect, whose slots
- * `spawnCli` still bounds). NOT an admission ceiling (NOT-1305) and no
- * longer a capacity source at all (NOT-1315); it only seeds the UI offer
- * range.
+ * Fixed UI range independent of dispatch.
  */
 export function workerSpawnCeiling(): number {
-  const coordinator = num("MAX_COORDINATOR_CONCURRENCY", Infinity);
-  const spawns = num("MAX_CONCURRENT_RUNS", Infinity);
-  const safe = (n: number): number =>
-    n === Infinity ? Infinity : Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
-  const ceiling = Math.min(safe(coordinator), safe(spawns));
-  return Number.isFinite(ceiling) ? ceiling : DEFAULT_ADMISSION_OFFER_MAX;
+  return DEFAULT_ADMISSION_OFFER_MAX;
 }
 
 /** Local-mode UI offer range (1..local spawn bound); live status options come from admission. */

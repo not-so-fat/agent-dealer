@@ -2,6 +2,10 @@
 
 How agent-dealer binds execution context to saved agents and separates durable artifacts from disposable filesystem scratch.
 
+## Session progress
+
+Dealer watches developer, reviewer, reflection and verification output across runtimes. Set `SESSION_IDLE_TIMEOUT_MS` to change the 30-minute silence window or use `0` to disable it. If unset, the previous `MUSE_IDLE_TIMEOUT_MS` setting applies across runtimes. Local stdout and stderr, Muse session log activity and fresh Runner log chunks count as progress. Queue time is excluded. Recovery grants a fresh window when it first observes a running job.
+
 ## Treasure vs temporal
 
 **Treasure** lives in SQLite (`artifacts` table). This is the source of truth for UI and review:
@@ -58,7 +62,7 @@ NOT-181 lets an issue whose **developer** profile is `muse_code` run the ordinar
 What a Muse session is, and is not:
 
 - **No MCP, no Agent Deck.** The prompt says so; nothing is materialized or verified against a deck, and a deck outage does not park a Muse developer (health skips deck checks for `muse_code`). The reviewer stays on its own profile — Muse cannot be a reviewer.
-- **Pinned posture** (`muse-code-args.ts`): explicit model, approvals `never`, sandbox on with network `restricted`, web tools off, foreign personal context off, `--max-model-steps` from the profile's *Max turns* (default 300; the developer wall-clock timeout is the real limit), `MUSE_NO_AUTO_UPDATE=1`.
+- **Pinned posture** (`muse-config-core.ts`): explicit model, approvals `never`, sandbox on with network `restricted`, web tools off, foreign personal context off, no Dealer model-step cap, `MUSE_NO_AUTO_UPDATE=1`.
 - **Per-attempt config under the worktree.** Each attempt writes `<worktree>/.dealer-muse/<uuid>/{config,data}` (`0700`, kept out of git through `info/exclude`) holding `settings.json` (workflows, subagents and reminders off, no `mcpServers`) and a symlink to the operator's `auth.json` (never read or copied). `XDG_CONFIG_HOME`/`XDG_DATA_HOME` point there. The directory is removed after every attempt, including failed, timed-out and refused-to-start ones, once the session log has been read.
 - **Usage and cost.** Tokens and the server-confirmed model exist only in Muse's on-disk session log; the spawn parses it. `usage_events` records `runtime = muse_code`, the model that actually ran (`usage_events.model`), wall-clock duration and the token counts — **null when Muse did not report them**. Cost is always null (Muse reports none). A run whose confirmed model differs from the pinned one is a failed session.
 - **Logs.** The session log (`…-developer-<ts>.ndjson`) holds Claude/Cursor-shaped events derived from Muse's stream, so the usage extraction, result text and auth classifier read it unchanged (the usage cap comes from the parsed failure kind instead). Muse's untouched stdout is archived beside it as `….muse-raw.jsonl`.

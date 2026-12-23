@@ -63,7 +63,7 @@ import {
   revParseHead,
   safeRemoveWorktree,
 } from "../adapters/git-worktree.js";
-import { reviewerSessionTimeoutMs } from "./session-timeouts.js";
+import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 
 /** Manifest schema version. Bump only with a migration note in the evaluation doc. */
 export const REVIEWER_BROWSER_PROBE_SCHEMA_VERSION = 1;
@@ -742,7 +742,7 @@ export async function runReviewerBrowserProbe(
   const policy = roleCeiling("reviewer");
   const appRoute = opts.appRoute ?? "/issues";
   const appInteraction = opts.appInteraction ?? "open the first issue and expand its timeline";
-  const timeoutMs = opts.timeoutMs ?? reviewerSessionTimeoutMs();
+  const timeoutMs = opts.timeoutMs ?? sessionIdleTimeoutMs() ?? 0;
   const spawnSettleGraceMs = opts.spawnSettleGraceMs ?? 10_000;
 
   if (!SHA_HEX_RE.test(opts.headSha)) {
@@ -1092,7 +1092,7 @@ export async function runReviewerBrowserProbe(
     const probeTimeout = new Promise<{ kind: "timeout" }>((resolve) => {
       // Deliberately NOT unref'd: the deadline must hold the event loop even
       // when the spawn left no live handles behind.
-      probeTimer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+      if (opts.timeoutMs) probeTimer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
     });
     let onProbeAbort: (() => void) | undefined;
     const probeAborted = new Promise<{ kind: "aborted" }>((resolve) => {

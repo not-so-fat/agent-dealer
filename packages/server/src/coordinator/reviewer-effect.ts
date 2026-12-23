@@ -73,7 +73,7 @@ import {
 import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
 import { realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
 import { getOrAssignSessionCorrelationId, getWorkerSession, patchRunningSession } from "../repository/worker-sessions.js";
-import { reviewerSessionTimeoutMs } from "./session-timeouts.js";
+import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 import { getWorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
@@ -105,7 +105,7 @@ const num = (name: string, dflt: number): number => Number(process.env[name] ?? 
 
 export const reviewerEffectConfig = {
   get sessionTimeoutMs(): number {
-    return reviewerSessionTimeoutMs();
+    return sessionIdleTimeoutMs() ?? 0;
   },
   /** How long a loser waits for an in-flight claimant before giving up as `publish_failed`. */
   get publicationWaitAttempts(): number {

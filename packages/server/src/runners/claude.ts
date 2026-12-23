@@ -1,3 +1,4 @@
+import { sessionIdleTimeoutMs } from "../coordinator/session-timeouts.js";
 // packages/server/src/runners/claude.ts
 //
 // The legacy `Run` runner, reduced to its one surviving caller after NOT-71: the playbook
@@ -12,7 +13,7 @@ import { resolveClaudeBin } from "../cli-env.js";
 import { resolveBudgetForPhase } from "../repository/runs.js";
 import { budgetCliArgs } from "@agent-dealer/shared";
 import { buildClaudeReflectArgs } from "./claude-args.js";
-import { logPathFor, spawnCli, timeoutMsForMode, type RunnerResult } from "./spawn-cli.js";
+import { logPathFor, spawnCli, type RunnerResult } from "./spawn-cli.js";
 
 /** Runs the reflect phase for a finished legacy run. `promptOverride` is what reflect.ts
  * passes; the fallback keeps the prompt source next to the args that permit it. */
@@ -43,7 +44,7 @@ export async function runClaudeReflect(
     resolveClaudeBin(),
     args,
     workspaceForRun(run),
-    { logPath, timeoutMs: timeoutMsForMode("reflect") }
+    { logPath, timeoutMs: sessionIdleTimeoutMs() ?? 0 }
   );
   return { exitCode, transcript, logPath, timedOut };
 }

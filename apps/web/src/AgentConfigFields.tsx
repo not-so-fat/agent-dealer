@@ -185,20 +185,6 @@ export default function AgentConfigFields({ value, onChange, agentDeckOnline, di
         )}
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-xs text-[#A8C4C0] uppercase">Max turns</span>
-            <input
-              className="field text-sm"
-              type="number"
-              min={1}
-              placeholder="none"
-              disabled={disabled}
-              value={value.defaultBudget.maxTurns}
-              onChange={(e) =>
-                set({ defaultBudget: { ...value.defaultBudget, maxTurns: e.target.value } })
-              }
-            />
-          </label>
-          <label className="space-y-1">
             <span className="text-xs text-[#A8C4C0] uppercase">Max $ / session</span>
             <input
               className="field text-sm"

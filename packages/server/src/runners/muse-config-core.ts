@@ -156,7 +156,7 @@ export interface MuseAttemptInput {
   credential: MuseCredential;
   sessionId: string;
   prompt: string;
-  maxModelSteps: number;
+  maxModelSteps?: number;
   /**
    * NOT-919: the `--model` to launch with; defaults to `MUSE_MODEL` (Spark). Must be one of
    * `allowedMuseModels(role)` — anything else fails before anything is written.
@@ -326,7 +326,7 @@ function sortKeys(value: unknown): unknown {
 export function buildMuseArgv(input: {
   role: MuseRole;
   sessionId: string;
-  maxModelSteps: number;
+  maxModelSteps?: number;
   promptFile: string;
   apiKeyStdin?: boolean;
   /** NOT-919: defaults to `MUSE_MODEL`; validated against `allowedMuseModels(role)`. */
@@ -349,8 +349,7 @@ export function buildMuseArgv(input: {
     "--disable-web-tools",
     "--session-id",
     input.sessionId,
-    "--max-model-steps",
-    String(input.maxModelSteps),
+    ...(input.maxModelSteps === undefined ? [] : ["--max-model-steps", String(input.maxModelSteps)]),
   ];
   if (input.role === "reviewer") argv.push("--disable-write", "--disable-shell");
   argv.push("--prompt-file", input.promptFile);
@@ -533,7 +532,7 @@ function validateInput(input: MuseAttemptInput): { worktree: string; baseDir: st
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.sessionId ?? "")) {
     throw new MuseIsolationError("invalid_input", "sessionId must be a UUID");
   }
-  if (!Number.isInteger(input.maxModelSteps) || input.maxModelSteps < 1) {
+  if (input.maxModelSteps !== undefined && (!Number.isInteger(input.maxModelSteps) || input.maxModelSteps < 1)) {
     throw new MuseIsolationError("invalid_input", "maxModelSteps must be a positive integer");
   }
   if (input.model !== undefined && !allowedMuseModels(input.role).includes(input.model)) {

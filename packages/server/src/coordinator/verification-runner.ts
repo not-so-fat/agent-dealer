@@ -1,6 +1,6 @@
 // packages/server/src/coordinator/verification-runner.ts
 //
-// NOT-1303: offload coordinator verification commands to weighted Runner
+// NOT-1303: offload coordinator verification commands to Runner
 // jobs pinned to the expected SHA.
 //
 // The coordinator decides *what* must be green (the command list) and *at
@@ -22,7 +22,7 @@
 // with it off the coordinator mines the attempt transcript instead of
 // executing anything locally (see developer-effect). The submission is the shared NOT-1302
 // `RunnerJobV1` contract with role `verification` (extended in
-// runner-spawn.ts: expectedSha/commands/weight on the job, per-command
+// runner-spawn.ts: expectedSha/commands on the job, per-command
 // outcomes + artifacts on the result), with NOT-1302's transient-error
 // discipline and cursor-resume rule (poll from the last delivered
 // cursor, never refetch delivered events, never resubmit a job recovery
@@ -31,8 +31,7 @@
 // Runner side: extending the client-side declaration alone cannot make
 // an external `/api/runner/jobs` service execute a new role, so the
 // Runner-side pieces ship in this repo (below): a runtime wire parser
-// (`parseVerificationJobWire`), weighted admission
-// (`WeightedVerificationScheduler`), a disposable-checkout command
+// (`parseVerificationJobWire`), a disposable-checkout command
 // executor (`executeVerificationJob`), and the result producer behind
 // `createIsolatedVerificationRunnerClient`, exercised over the exact
 // `RunnerJobV1` JSON wire shape. Production verification transport is
@@ -44,7 +43,7 @@
 // verification jobs fail-closed (`runner_verification_unsupported`) and
 // `runVerificationCommands` blocks rather than fabricating a receipt,
 // until the Runner ships a trusted executor role.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,7 +64,7 @@ import type {
   VerificationReceipt,
 } from "./verification-receipt.js";
 
-const runShell = promisify(execFile);
+import { RunnerSilence, sessionIdleTimeoutMs } from "./session-timeouts.js";
 
 export const VERIFICATION_RUNNER_ENABLED_ENV = "AGENT_DEALER_VERIFICATION_RUNNER_ENABLED";
 
@@ -78,14 +77,12 @@ export function isVerificationRunnerEnabled(env: NodeJS.ProcessEnv = process.env
 /** Artifact kind for a rejected offload's preserved diagnostics. */
 export const VERIFICATION_DIAGNOSTICS_KIND = "verification_diagnostics";
 
-/** Runner-side bound for one verification job when the caller sets none. */
-export const DEFAULT_VERIFICATION_TIMEOUT_MS = 600_000;
 /** A receipt older than this (when a bound is supplied) is stale, never advancement. */
 export const DEFAULT_VERIFICATION_MAX_AGE_MS = 30 * 60_000;
 
 /**
  * The verification job is the shared NOT-1302 `RunnerJobV1` contract with
- * role `verification` — pinned (expectedSha/baseSha), weighted, and
+ * role `verification` — pinned (expectedSha/baseSha), and
  * command-only (runtime null, all-false permission policy, readonly grant).
  * Aliases keep the verification vocabulary at call sites without inventing
  * a second wire shape the production Runner cannot execute.
@@ -115,8 +112,7 @@ export function setVerificationRunnerClientForTests(client: VerificationRunnerCl
 /**
  * Production verification transport: the one shared NOT-1302 Runner
  * client (HTTP Deck transport, honoring the NOT-1302 test override) for
- * every worktree, so concurrent attempts contend against the Runner's
- * single weighted capacity. Never an in-process executor client —
+ * every worktree. Never an in-process executor client —
  * `executeVerificationJob` spawns commands locally and belongs on the
  * Runner side only (`createIsolatedVerificationRunnerClient` remains for
  * Runner-side use and tests). `repoPath` is accepted for call-site
@@ -125,14 +121,6 @@ export function setVerificationRunnerClientForTests(client: VerificationRunnerCl
 export function getVerificationRunnerClient(_repoPath?: string | null): VerificationRunnerClient {
   if (verificationClientOverride) return verificationClientOverride;
   return getRunnerJobClient();
-}
-
-/** The one weighted scheduler isolated clients share by default. */
-let sharedVerificationScheduler: WeightedVerificationScheduler | null = null;
-
-function defaultVerificationScheduler(): WeightedVerificationScheduler {
-  sharedVerificationScheduler ??= new WeightedVerificationScheduler(4);
-  return sharedVerificationScheduler;
 }
 
 // ---------------------------------------------------------------------------
@@ -153,11 +141,6 @@ export type LocalBuildRunner = (
   opts: { cwd: string; expectedSha: string }
 ) => Promise<LocalVerificationResult>;
 
-/** One scheduling-weight unit per command, at least one for an empty list. */
-export function verificationJobWeight(commands: string[]): number {
-  return Math.max(1, commands.length);
-}
-
 /** Verification may not write the worktree or publish anything. */
 const VERIFICATION_PERMISSION_POLICY: PermissionPolicy = {
   worktreeWrite: false,
@@ -170,7 +153,7 @@ const VERIFICATION_PERMISSION_POLICY: PermissionPolicy = {
  * Build the shared-contract verification job: a `RunnerJobV1` with role
  * `verification`, the attempt fence (attemptId + temp ref) and pinned base
  * NOT-1302 requires, runtime null (commands run directly, no agent CLI),
- * and the verification-only expectedSha/commands/weight fields. The jobId
+ * and the verification-only expectedSha/commands fields. The jobId
  * is deterministic per (session, expected SHA) — `dealer-verify:<session>:<sha12>`
  * — so a resubmit for the same pin dedupes, while a post-salvage rerun
  * pinned to the salvaged SHA is a distinct job, never a collision.
@@ -205,16 +188,15 @@ export function buildVerificationJob(opts: {
     prompt:
       `Run this verification job: execute each command in a disposable checkout of ${expectedSha} ` +
       `and report one outcome per command.\n${commands.join("\n")}`,
-    timeoutMs: opts.timeoutMs ?? DEFAULT_VERIFICATION_TIMEOUT_MS,
+    timeoutMs: opts.timeoutMs ?? sessionIdleTimeoutMs() ?? 0,
     expectedSha,
     commands,
-    weight: verificationJobWeight(commands),
   };
 }
 
 // ---------------------------------------------------------------------------
 // Runner side (NOT-1303): the pieces that execute a verification job —
-// wire parser, weighted scheduler, disposable-checkout executor, result
+// wire parser, disposable-checkout executor, result
 // producer. These are what the deployed Runner needs to run role
 // `verification`; shipping only the client-side type extension proved
 // nothing about production compatibility, so they live here and the
@@ -228,7 +210,7 @@ const VERIFICATION_JOB_SHA_RE = /^[0-9a-f]{40}$/i;
  * Runtime parser for a verification job arriving on the wire. Accepts
  * only the exact shared-contract shape `buildVerificationJob` produces
  * (role `verification`, runtime null, command-only readonly policy,
- * expectedSha === baseSha, non-empty commands, positive weight/timeout);
+ * expectedSha === baseSha, non-empty commands, nonnegative idle window);
  * anything else — an attempt job, a spoofed runtime, a missing pin — is
  * rejected rather than executed.
  */
@@ -255,14 +237,13 @@ export function parseVerificationJobWire(raw: unknown): VerificationJobV1 | null
     return null;
   }
   if (typeof j.prompt !== "string") return null;
-  if (typeof j.timeoutMs !== "number" || !Number.isFinite(j.timeoutMs) || j.timeoutMs <= 0) return null;
+  if (typeof j.timeoutMs !== "number" || !Number.isFinite(j.timeoutMs) || j.timeoutMs < 0) return null;
   if (!Array.isArray(j.commands) || j.commands.length === 0) return null;
   const commands: string[] = [];
   for (const c of j.commands) {
     if (typeof c !== "string" || !c.trim()) return null;
     commands.push(c.trim());
   }
-  if (typeof j.weight !== "number" || !Number.isFinite(j.weight) || j.weight <= 0) return null;
   return {
     version: 1,
     jobId: j.jobId.trim(),
@@ -284,59 +265,45 @@ export function parseVerificationJobWire(raw: unknown): VerificationJobV1 | null
     timeoutMs: j.timeoutMs,
     expectedSha,
     commands,
-    weight: j.weight,
   };
 }
 
-/**
- * Weighted admission for verification jobs: a FIFO queue against a
- * fixed capacity measured in job-weight units (one unit per submitted
- * command, see `verificationJobWeight`). A job whose weight exceeds
- * total capacity still runs — alone — so admission can never deadlock.
- */
-export class WeightedVerificationScheduler {
-  readonly capacity: number;
-  private activeWeight = 0;
-  private waiters: Array<{ weight: number; grant: () => void }> = [];
-
-  constructor(capacity = 4) {
-    this.capacity = Math.max(1, Math.floor(capacity) || 1);
-  }
-
-  acquire(weight: number): Promise<() => void> {
-    const w = Math.max(1, Math.floor(weight) || 1);
-    return new Promise((resolve) => {
-      let released = false;
-      const grant = () => {
-        this.activeWeight += w;
-        resolve(() => {
-          if (released) return;
-          released = true;
-          this.releaseWeight(w);
-        });
-      };
-      if (this.waiters.length === 0 && this.canAdmit(w)) grant();
-      else this.waiters.push({ weight: w, grant });
-    });
-  }
-
-  private canAdmit(weight: number): boolean {
-    return this.activeWeight === 0 || this.activeWeight + weight <= this.capacity;
-  }
-
-  private releaseWeight(weight: number): void {
-    this.activeWeight = Math.max(0, this.activeWeight - weight);
-    while (this.waiters.length > 0 && this.canAdmit(this.waiters[0]!.weight)) {
-      this.waiters.shift()!.grant();
-    }
-  }
-
-  snapshot(): { capacity: number; activeWeight: number; queued: number } {
-    return { capacity: this.capacity, activeWeight: this.activeWeight, queued: this.waiters.length };
-  }
-}
-
 const runGitFile = promisify(execFile);
+
+/** Stream both pipes so quiet time is measured while the command runs.
+ * On POSIX stop the whole shell group, including children holding pipes. */
+function runVerificationCommand(
+  command: string, cwd: string, idleMs: number, emit: (text: string) => void, signal?: AbortSignal
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const grouped = process.platform !== "win32";
+    const child = spawn("sh", ["-c", command], { cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] });
+    let killed = false;
+    const stop = () => {
+      killed = true;
+      try {
+        if (grouped && child.pid) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch { /* already exited */ }
+    };
+    const timer = idleMs > 0 ? setTimeout(stop, idleMs) : undefined;
+    signal?.addEventListener("abort", stop, { once: true });
+    for (const pipe of [child.stdout, child.stderr]) {
+      pipe.setEncoding("utf8").on("data", (text: string) => {
+        if (!killed) timer?.refresh();
+        emit(text);
+      });
+    }
+    child.once("error", reject);
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      if (code === 0 && !killed) resolve();
+      else reject(Object.assign(new Error("verification failed"), { code, killed }));
+    });
+  });
+}
 
 export interface ExecuteVerificationJobDeps {
   /** Any checkout of the target repository (objects are read from it). */
@@ -393,18 +360,9 @@ export async function executeVerificationJob(
       let outcome: "passed" | "failed" = "passed";
       let detail: string | undefined;
       try {
-        const out = await runShell("sh", ["-c", command], {
-          cwd: checkoutDir,
-          encoding: "utf8",
-          timeout: job.timeoutMs,
-          signal: deps.signal,
-        });
-        if (out.stdout) emit(out.stdout.endsWith("\n") ? out.stdout : `${out.stdout}\n`);
-        if (out.stderr) emit(out.stderr.endsWith("\n") ? out.stderr : `${out.stderr}\n`);
+        await runVerificationCommand(command, checkoutDir, job.timeoutMs, emit, deps.signal);
       } catch (err) {
-        const e = err as { stdout?: unknown; stderr?: unknown; code?: unknown; killed?: boolean; signal?: unknown };
-        if (typeof e.stdout === "string" && e.stdout) emit(e.stdout.endsWith("\n") ? e.stdout : `${e.stdout}\n`);
-        if (typeof e.stderr === "string" && e.stderr) emit(e.stderr.endsWith("\n") ? e.stderr : `${e.stderr}\n`);
+        const e = err as { code?: number; killed?: boolean; signal?: string };
         if (deps.signal?.aborted || e.killed === true) {
           outcome = "failed";
           detail = deps.signal?.aborted ? "cancelled" : `killed (${String(e.signal ?? "timeout")})`;
@@ -441,10 +399,7 @@ export async function executeVerificationJob(
 export interface IsolatedVerificationRunnerDeps {
   /** Checkout whose object store the disposable worktrees are cut from. */
   repoPath: string;
-  /** Weighted-scheduler capacity in job-weight units (default 4). */
-  capacity?: number;
   logDir?: string;
-  scheduler?: WeightedVerificationScheduler;
 }
 
 interface IsolatedVerificationRecord {
@@ -459,24 +414,17 @@ interface IsolatedVerificationRecord {
 
 /**
  * Runner-side transport for verification jobs: parses the
- * exact `RunnerJobV1` JSON wire shape handed to `submit`, admits jobs
- * through the weighted scheduler, executes them in disposable
+ * exact `RunnerJobV1` JSON wire shape handed to `submit`, executes jobs in disposable
  * checkouts, and serves views with a monotonically advancing event
  * cursor (polled from the caller's cursor, never refetching delivered
  * events). Cancellation aborts the running commands. This is the
  * Runner-side result producer (retained for Runner-side use and tests);
  * the coordinator's production transport is the shared HTTP client from
  * `getVerificationRunnerClient`, never this in-process executor.
- * Clients without an explicit scheduler/capacity share the one
- * module-level weighted scheduler, so their jobs contend against a
- * single capacity instead of each getting a private one.
  */
 export function createIsolatedVerificationRunnerClient(
   deps: IsolatedVerificationRunnerDeps
 ): VerificationRunnerClient {
-  const scheduler =
-    deps.scheduler ??
-    (deps.capacity !== undefined ? new WeightedVerificationScheduler(deps.capacity) : defaultVerificationScheduler());
   const records = new Map<string, IsolatedVerificationRecord>();
 
   const emit = (rec: IsolatedVerificationRecord, chunk: string): void => {
@@ -504,7 +452,6 @@ export function createIsolatedVerificationRunnerClient(
   };
 
   const run = async (rec: IsolatedVerificationRecord): Promise<void> => {
-    const release = await scheduler.acquire(rec.job.weight ?? verificationJobWeight(rec.job.commands ?? []));
     try {
       if (rec.controller.signal.aborted) {
         rec.status = "cancelled";
@@ -513,7 +460,7 @@ export function createIsolatedVerificationRunnerClient(
         return;
       }
       rec.status = "running";
-      emit(rec, `running verification job ${rec.job.jobId} (weight ${rec.job.weight ?? "?"})\n`);
+      emit(rec, `running verification job ${rec.job.jobId}\n`);
       try {
         rec.result = await executeVerificationJob(rec.job, {
           repoPath: deps.repoPath,
@@ -539,7 +486,6 @@ export function createIsolatedVerificationRunnerClient(
         emit(rec, `${rec.status}: ${rec.error}\n`);
       }
     } finally {
-      release();
       evictTerminalOverflow();
     }
   };
@@ -562,7 +508,7 @@ export function createIsolatedVerificationRunnerClient(
         queuedAtRunner: new Date().toISOString(),
         controller: new AbortController(),
       };
-      emit(rec, `queued verification job ${parsed.jobId} weight=${parsed.weight ?? "?"} pinned=${parsed.expectedSha}\n`);
+      emit(rec, `queued verification job ${parsed.jobId} pinned=${parsed.expectedSha}\n`);
       records.set(parsed.jobId, rec);
       void run(rec);
       return view(rec, 0);
@@ -786,7 +732,7 @@ export function advanceVerificationOnce(opts: {
 }
 
 // ---------------------------------------------------------------------------
-// Execution: submit/poll one weighted job pinned to the expected SHA and
+// Execution: submit/poll one job pinned to the expected SHA and
 // fold its result into a receipt carrying command statuses, the final
 // event cursor, and artifacts. `placement: "local"` is rejected (NOT-1315):
 // it never calls the Runner client and never executes commands locally.
@@ -1014,7 +960,7 @@ function receiptFromResult(
     headSha: result.headSha.trim().toLowerCase(),
     commands,
     recordedAt: now(),
-    runner: { jobId: view.jobId, cursor: view.cursor, weight: job.weight ?? verificationJobWeight(job.commands ?? []), artifacts, exitCode: result.exitCode },
+    runner: { jobId: view.jobId, cursor: view.cursor, artifacts, exitCode: result.exitCode },
   };
 }
 
@@ -1138,6 +1084,7 @@ export async function runVerificationCommands(
     return { ok: true, receipt, cursor: view.cursor, jobId };
   };
 
+  let silence = new RunnerSilence();
   let consecutiveTransients = 0;
   let pinAttempted = false;
   try {
@@ -1236,6 +1183,11 @@ export async function runVerificationCommands(
         throw err;
       }
       cursor = view.cursor;
+      if (view.status === "queued") silence = new RunnerSilence();
+      if (view.status === "running" && silence.expired(view.events, job.timeoutMs)) {
+        await client.cancel(jobId);
+        return blockedOutcome("job_failed", "verification stopped producing output", diagnosticsFor(view), null, jobId);
+      }
       if (view.status === "queued" || view.status === "running") {
         await pollSleep(pollIntervalMs);
         continue;

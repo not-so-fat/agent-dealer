@@ -8,7 +8,6 @@ import { ensureSessionScratchDir, sessionScratchEnvVars } from "../session-scrat
 import { workerSandboxEnvVars } from "../worker/production-deck-guard.js";
 import {
   acquireSpawnSlot,
-  killRunProcess,
   registerChild,
   releaseSpawnSlot,
   unregisterChild,
@@ -71,11 +70,8 @@ export interface RunnerResult {
 
 /**
  * NOT-307: what `spawnCli` reports about the child besides its exit.
- * `idleTimedOut` is true only when the idle watchdog (not the wall clock) killed the
- * child; `timedOut` is true for either kill so downstream timeout handling (salvage,
- * infra-retry accounting) treats both identically. `firstOutputMs` is spawn → first
- * stdout bytes (null when the child never wrote any); `lastActivityAt` is the last
- * observed progress (stdout bytes, or `progressSource` when the caller supplies one).
+ * Both timeout flags mark an idle kill for salvage and retry. Output on either
+ * pipe or an external progress source advances the activity timestamp.
  */
 export interface SpawnCliResult {
   exitCode: number;
@@ -108,25 +104,6 @@ export function sanitizeArgv(args: string[]): string[] {
   return args.map((arg) => (arg.includes("\0") ? arg.split("\0").join("\\u0000") : arg));
 }
 
-export function timeoutMsForMode(mode: "plan" | "execute" | "reflect" | "qa"): number {
-  const envKey =
-    mode === "plan"
-      ? "PLAN_TIMEOUT_MS"
-      : mode === "execute"
-        ? "EXECUTE_TIMEOUT_MS"
-        : mode === "reflect"
-          ? "REFLECT_TIMEOUT_MS"
-          : "QA_TIMEOUT_MS";
-  const defaults: Record<typeof mode, number> = {
-    plan: 15 * 60_000,
-    execute: 60 * 60_000,
-    reflect: 10 * 60_000,
-    qa: 5 * 60_000,
-  };
-  const raw = process.env[envKey];
-  if (raw !== undefined && raw !== "") return Number(raw);
-  return defaults[mode];
-}
 
 /**
  * Grace period between the SIGTERM an abort sends and the SIGKILL that follows it. The
@@ -146,6 +123,7 @@ export async function spawnCli(
   cwd: string,
   opts: {
     logPath: string;
+    /** Maximum silence between output events, zero disables. */
     timeoutMs: number;
     /** Worker runtime name for the pre-spawn argument size diagnostic. */
     runtime?: string;
@@ -196,11 +174,7 @@ export async function spawnCli(
      */
     onSpawn?: (pid: number) => void;
     /**
-     * NOT-307: silent-child watchdog, Muse lane only for now (Codex/Claude/Cursor pass
-     * nothing and are unaffected). When set to a positive finite number of milliseconds,
-     * the child is killed exactly like a wall-clock timeout (SIGTERM via killRunProcess,
-     * `finish(124)` 500ms later) if neither stdout bytes nor `progressSource` report
-     * progress for that long. Undefined, non-numeric, or non-positive disables it.
+     * Optional override for the silence window. Zero disables it.
      */
     idleTimeoutMs?: number;
     /**
@@ -314,7 +288,7 @@ export async function spawnCli(
       let lastActivityMs = spawnStartMs;
       let idleTimedOut = false;
       let aborted = false;
-      const idleMs = opts.idleTimeoutMs;
+      const idleMs = opts.idleTimeoutMs ?? opts.timeoutMs;
       const idleEnabled =
         typeof idleMs === "number" && Number.isFinite(idleMs) && idleMs > 0;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -341,7 +315,7 @@ export async function spawnCli(
         lingerSettleTimer = undefined;
       };
       const rescheduleIdle = () => {
-        if (!idleEnabled || settled || aborted || lingeredAfterTerminal) return;
+        if (!idleEnabled || timedOut || settled || aborted || lingeredAfterTerminal) return;
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(fireIdle, idleMs as number);
         idleTimer.unref?.();
@@ -356,15 +330,19 @@ export async function spawnCli(
         lastActivityMs = now;
         rescheduleIdle();
       };
-      // Mirror the wall-clock timeout path exactly (same SIGTERM, same finish(124) 500ms
-      // later) so salvage and infra-retry accounting treat an idle kill as a timeout.
-      // Never fires after an abort: a lost lease is not idleness.
       function fireIdle() {
         if (settled || aborted || lingeredAfterTerminal) return;
         idleTimedOut = true;
         timedOut = true;
-        killRunProcess(runId);
-        setTimeout(() => finish(124), 500);
+        clearIdle();
+        clearTerminalGrace();
+        requestKill();
+        lingerSettleTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(124);
+        }, abortKillGraceMs() + 500);
+        lingerSettleTimer.unref?.();
       }
       // Same polite SIGTERM → SIGKILL backstop the abort path uses: the CLI should
       // reap its own children on SIGTERM. Does not settle the promise — `close` does.
@@ -391,7 +369,7 @@ export async function spawnCli(
         requestKill();
         // If a grandchild holds the stdout pipe open after SIGKILL, Node never
         // emits 'close' — settle as lingered so the spawn slot and lease cannot
-        // leak until the wall clock. Close still wins when it arrives first.
+        // leak indefinitely. Close still wins when it arrives first.
         if (lingerSettleTimer) clearTimeout(lingerSettleTimer);
         lingerSettleTimer = setTimeout(() => {
           if (settled || aborted) return;
@@ -400,7 +378,7 @@ export async function spawnCli(
         lingerSettleTimer.unref?.();
       }
       const maybeArmTerminalGrace = (line: string) => {
-        if (!terminalGraceEnabled || settled || aborted || terminalGraceArmed) return;
+        if (!terminalGraceEnabled || timedOut || settled || aborted || terminalGraceArmed) return;
         let match = false;
         try {
           match = opts.terminalGrace!.isTerminalLine(line) === true;
@@ -519,7 +497,6 @@ export async function spawnCli(
           lineTail = "";
           emitLine(tail);
         }
-        clearTimeout(timer);
         clearIdle();
         clearTerminalGrace();
         cleanupAbort();
@@ -585,18 +562,6 @@ export async function spawnCli(
         }
       };
 
-      const timer = setTimeout(() => {
-        if (settled) return;
-        // A terminal-grace kill already requested: settle as lingered (not timedOut)
-        // if 'close' still has not arrived — same backstop role as lingerSettleTimer.
-        if (lingeredAfterTerminal) {
-          finish(1);
-          return;
-        }
-        timedOut = true;
-        killRunProcess(runId);
-        setTimeout(() => finish(124), 500);
-      }, opts.timeoutMs);
 
       // NOT-307: arm the idle watchdog once the child exists. The first deadline is one
       // full idle window after spawn (lastActivityMs starts at spawn), so a child that
@@ -645,8 +610,6 @@ export async function spawnCli(
           stdoutChunks.push(chunk);
           logStream.write(buf);
         }
-        // NOT-307: any stdout bytes are progress. (stderr deliberately does not count:
-        // the contract defines progress as stdout bytes or the external source.)
         noteActivity();
         if (opts.onStdoutLine || terminalGraceEnabled) {
           lineTail += chunk;
@@ -660,12 +623,12 @@ export async function spawnCli(
         }
       });
       child.stderr?.on("data", (buf: Buffer) => {
+        noteActivity();
         stderrChunks.push(buf.toString());
       });
       child.on("error", (err) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
         clearIdle();
         clearTerminalGrace();
         cleanupAbort();

@@ -3,7 +3,7 @@
 // The leased effect worker + its poll loop. A dispatcher claims a queued work item with a
 // compare-and-set (so concurrent dispatchers never run one twice), records a running
 // worker_session, keeps a token-fenced heartbeat while the effect handler runs, then
-// applies the structured completion transactionally. Bounded concurrency; non-overlapping
+// applies the structured completion transactionally. Concurrent dispatch; non-overlapping
 // polling.
 //
 // NOT-59 exports startCoordinatorLoop/stopCoordinatorLoop but does NOT wire them into the
@@ -57,11 +57,6 @@ import { checkAgentDeckHealth } from "../adapters/agent-deck.js";
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
 
 export const coordinatorConfig = {
-  // No default cap (2026-12-22): every claimable work item runs; the owner's
-  // `admission.maxActiveIssues` is the one bound. Set the env var to opt in.
-  get maxConcurrency(): number {
-    return num("MAX_COORDINATOR_CONCURRENCY", Infinity);
-  },
   get leaseMs(): number {
     // Default 60s — coordinator Node-worker liveness, not Cursor think time. See
     // docs/TROUBLESHOOTING.md#coordinator-lease--heartbeat-not-113 (NOT-113 decision).
@@ -85,8 +80,8 @@ const roleFor: Record<WorkItemKind, "developer" | "reviewer"> = {
 
 // Keyed by lease token, not work-item id: recovery can requeue an expired item while its
 // zombie handler is still unwinding, and a later tick may re-claim the same id. Keying by
-// the per-attempt token keeps the two tracked separately, so the concurrency bound holds
-// and drainCoordinator awaits both.
+// the per-attempt token keeps the two tracked separately, so shutdown
+// awaits both via drainCoordinator.
 const active = new Map<string, Promise<void>>();
 
 /** Visible for tests — the number of effect attempts this process is running. */
@@ -103,7 +98,7 @@ function isFailureOutcome(outcome: DeveloperOutcome | ReviewerOutcome): boolean 
   );
 }
 
-/** `timed_out` is the only outcome meaning the agent process itself hit its wall clock —
+/** `timed_out` is the only outcome meaning the agent process itself hit its idle timeout —
  * every other kind (no_pr, dirty_worktree, checks_failed, ...) is a session that ran to
  * completion and handed off a (possibly unwanted) verified result. */
 function isTimedOutOutcome(outcome: DeveloperOutcome | ReviewerOutcome): boolean {
@@ -409,7 +404,7 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
 }
 
 /**
- * Claims and starts as many work items as free concurrency slots allow, then returns the
+ * Claims and starts all eligible work items, then returns the
  * count started. Not awaited internally — each item runs to completion in the background
  * and is tracked in `active`.
  *
@@ -439,7 +434,7 @@ export async function runCoordinatorTick(opts?: {
   }
   const leaseOwner = opts?.leaseOwner ?? `loop-${process.pid}-${uuid().slice(0, 8)}`;
   let started = 0;
-  while (active.size < coordinatorConfig.maxConcurrency) {
+  while (true) {
     const item = claimWorkItem(leaseOwner, { leaseMs: coordinatorConfig.leaseMs });
     if (!item || !item.leaseToken) break;
     const key = item.leaseToken;

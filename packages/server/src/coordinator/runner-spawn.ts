@@ -1,3 +1,4 @@
+import { RunnerSilence } from "./session-timeouts.js";
 // packages/server/src/coordinator/runner-spawn.ts
 //
 // NOT-1302: run Dealer attempts via leased Runner jobs behind a flag.
@@ -279,7 +280,7 @@ export interface RunnerJobV1 {
   /** Coordinator-only publish target, carried for verification context. */
   realBranch: string | null;
   /** Agent runtime for attempt jobs; null for `verification` jobs, which run
-   * shell commands directly (expectedSha/commands/weight below) — no CLI. */
+   * shell commands directly (expectedSha/commands below) — no CLI. */
   runtime: Runtime | null;
   model: string | null;
   effort: ReasoningEffort | null;
@@ -295,8 +296,6 @@ export interface RunnerJobV1 {
   expectedSha?: string;
   /** Verification jobs only: the coordinator-decided command list. */
   commands?: string[];
-  /** Verification jobs only: scheduling weight (one unit per command). */
-  weight?: number;
   /** Dispatcher placement label resolved at build time (default host:vps). */
   placement?: RunnerPlacement;
   /** Declared Runner capabilities (required for host:mac placement). */
@@ -592,7 +591,6 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
   if (pinnedSha) workspace.sha = pinnedSha;
   const constraints: Record<string, unknown> = {
     capabilities,
-    maxDurationMs: job.timeoutMs,
     labels: { host: placement === "host:mac" ? "mac" : "vps" },
   };
   if (placement === "host:mac") constraints.remote = true;
@@ -611,7 +609,6 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     deckId: job.deckId ?? "dealer",
     profileId: `dealer-${job.role}-${mode}`,
     workspace,
-    weight: job.weight ?? 1,
     constraints,
     resumeAffinity: null,
     outbox: [`job-events:${job.jobId}`],
@@ -1359,6 +1356,7 @@ export function createRemoteSpawn(
       }
     }
     let resubmitAttempted = false;
+    let silence = new RunnerSilence();
     let jobId: string;
     let job: RunnerJobV1 | null = null;
 
@@ -1605,6 +1603,7 @@ export function createRemoteSpawn(
       }
       appendEvents(view.events);
       if (view.status === "queued") {
+        silence = new RunnerSilence();
         // Waiting for Runner capacity: no Dealer-side timeout, ever. Only an
         // abort (lease loss upstream) or a Runner lease loss ends this wait.
         recordQueued(view.queuedAtRunner ?? new Date().toISOString());
@@ -1619,6 +1618,19 @@ export function createRemoteSpawn(
       if (view.queuedAtRunner != null) sawQueued = true;
       persistRunnerState(input.sessionId, { jobId, cursor, state: view.status });
       if (view.status === "running") {
+        if (silence.expired(view.events, input.timeoutMs)) {
+          await client.cancel(jobId);
+          persistRunnerState(input.sessionId, { state: "timed_out" });
+          const result = finish(view, { exitCode: 124, timedOut: true });
+          // Running views need not have a result. Salvage only a pushed,
+          // fenced tip. With no tip the normal empty-timeout retry applies.
+          if (role === "developer" && result.runner && !result.runner.headSha) {
+            const context = job ? submittedContextOf(job) : submittedContextFor(jobId);
+            result.runner.headSha = context ? await resolvePushedRunnerHeadSha(context) : null;
+            if (!result.runner.headSha) result.runner.ref = null;
+          }
+          return { ...result, idleTimedOut: true };
+        }
         if (sawQueued) recordRunning();
         await pollSleep(pollIntervalMs);
         continue;

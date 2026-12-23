@@ -512,8 +512,7 @@ test("spawnCli does not idle-kill while the progress source reports activity", a
     const controller = new AbortController();
     const promise = spawnCli("test-run-idle-source", cmd, args, process.cwd(), {
       logPath,
-      timeoutMs: 3_600_000,
-      idleTimeoutMs: 250,
+      timeoutMs: 250,
       progressSource: () => Date.now(),
       signal: controller.signal,
     });
@@ -590,9 +589,7 @@ test("spawnCli onStdoutLine reports every line with arrival times", async () => 
   assert.ok(seen[1].atMs - seen[0].atMs >= 50, `the 120ms gap is visible, got ${seen[1].atMs - seen[0].atMs}ms`);
 });
 
-// NOT-307: with idleTimeoutMs unset the watchdog is disabled — a silent child runs to
-// the wall clock exactly as before, and idleTimedOut reads false.
-test("spawnCli without idleTimeoutMs times out on the wall clock with idleTimedOut false", async () => {
+test("spawnCli treats timeoutMs as a silence window for every runtime", async () => {
   const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "dealer-spawn-cli-")), "out.ndjson");
   const { cmd, args } = nodeChild("setInterval(() => {}, 1000);");
   const result = await spawnCli("test-run-no-idle", cmd, args, process.cwd(), {
@@ -600,7 +597,7 @@ test("spawnCli without idleTimeoutMs times out on the wall clock with idleTimedO
     timeoutMs: 400,
   });
   assert.equal(result.timedOut, true);
-  assert.equal(result.idleTimedOut, false);
+  assert.equal(result.idleTimedOut, true);
   assert.equal(result.lingeredAfterTerminal, false);
 });
 
