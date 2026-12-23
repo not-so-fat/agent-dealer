@@ -1108,6 +1108,7 @@ export function getRunnerJobClient(): RunnerJobClient {
 // ---------------------------------------------------------------------------
 
 export interface RunnerSessionState {
+  importedSha?: string;
   jobId: string;
   cursor: number;
   state: RunnerJobStatus | null;
@@ -1127,7 +1128,10 @@ export function readRunnerState(sessionId: string): RunnerSessionState | null {
     const state = typeof meta.runnerState === "string" ? (meta.runnerState as RunnerJobStatus) : null;
     const ref = typeof meta.runnerRef === "string" && meta.runnerRef ? meta.runnerRef : null;
     const baseSha = typeof meta.runnerBaseSha === "string" && meta.runnerBaseSha ? meta.runnerBaseSha : null;
-    return { jobId, cursor, state, ref, baseSha };
+    const sha = meta.runnerImportedSha;
+    return { jobId, cursor, state, ref, baseSha,
+      ...(typeof sha === "string" && SHA40_RE.test(sha) ? { importedSha: sha } : {}),
+    };
   } catch {
     return null;
   }
@@ -1760,6 +1764,9 @@ export async function importSpawnedRunnerRef(opts: {
       };
     }
   }
+  // Record the verified branch advance before deleting the only remote
+  // evidence of this job. A successor can now publish without the temp ref.
+  mergeSessionMetadata(opts.sessionId, { runnerJobId: runner.jobId, runnerImportedSha: imported.sha });
   const cleanup = await cleanupRunnerAttemptForCheckout({
     checkout: opts.checkout,
     remote: opts.remote,

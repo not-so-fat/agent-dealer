@@ -298,7 +298,8 @@ function reclaimPayloadJson(
   // from cursor, import the verified ref) instead of resubmitted.
   // `priorLogPath` carries the predecessor session's durably appended
   // transcript so the successor composes it without refetching from seq 0.
-  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null; sawQueued?: boolean } | null
+  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null; sawQueued?: boolean } | null,
+  imported = false
 ): string {
   let payload: Record<string, unknown> = {};
   try {
@@ -309,10 +310,10 @@ function reclaimPayloadJson(
   return JSON.stringify({
     ...payload,
     retryReason: reason,
-    ...(republish
+    ...(republish || imported
       ? {
           publishOnly: true,
-          branch: republish.branch,
+          branch: republish?.branch ?? payload.branch,
           // NOT-1250: the reclaimed attempt is the only session whose proof
           // this republish may bind. It died before any conclusion-time
           // record in the presumed-dead case, so the scoped rebind finds
@@ -503,7 +504,10 @@ export async function recoverCoordinator(opts?: {
     const runnerState = session ? readRunnerState(session.id) : null;
     let idleJobId: string | undefined;
     let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null; sawQueued: boolean } | null = null;
-    if (runnerState?.jobId) {
+    // After a fenced import the branch is authoritative, even when the
+    // Runner job or its temporary ref is no longer available.
+    const imported = item.kind === "developer" && !!runnerState?.importedSha;
+    if (runnerState?.jobId && !imported) {
       const view = await queryRunnerJob(getRunnerJobClient(), runnerState.jobId, runnerState.cursor);
       // Recovery reads the same cursor repeatedly. Only new log bytes renew
       // liveness, and only while running. Leave the adoption cursor untouched.
@@ -606,7 +610,7 @@ export async function recoverCoordinator(opts?: {
               backoffMs,
               onlyIfExpiredBefore: nowIso,
               revertAttemptCount: true,
-              payloadJson: reclaimPayloadJson(item, reason, republish, runnerResume),
+              payloadJson: reclaimPayloadJson(item, reason, republish, runnerResume, imported),
             }
           );
           if (!ok) return "lost"; // completed or heartbeated concurrently
