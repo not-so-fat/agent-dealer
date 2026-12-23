@@ -43,12 +43,12 @@ test("NOT-80: create/update agent inputs only accept role-neutral model/budget f
     runtime: "claude_code",
     deckId,
     defaultModel: "claude-sonnet-5",
-    defaultBudget: { maxTurns: 40, maxBudgetUsd: 5 },
+    defaultBudget: { maxBudgetUsd: 5 },
     // Legacy plan/execute keys must not be writable through the agent API.
     defaultPlanModel: "should-be-stripped",
     defaultExecuteModel: "should-be-stripped",
-    defaultPlanBudget: { maxTurns: 1 },
-    defaultExecuteBudget: { maxTurns: 1 },
+    defaultPlanBudget: { maxBudgetUsd: 1 },
+    defaultExecuteBudget: { maxBudgetUsd: 1 },
   } as unknown);
   assert.equal(created.defaultModel, "claude-sonnet-5");
   assert.equal("defaultPlanModel" in created, false);
@@ -89,24 +89,24 @@ test("NOT-80: resolveProfileBudgetJson uses the same fallback order", () => {
   assert.equal(
     resolveProfileBudgetJson(
       profile({
-        defaultBudgetJson: JSON.stringify({ maxTurns: 9 }),
-        defaultExecuteBudgetJson: JSON.stringify({ maxTurns: 2 }),
-        defaultPlanBudgetJson: JSON.stringify({ maxTurns: 1 }),
+        defaultBudgetJson: JSON.stringify({ maxBudgetUsd: 9 }),
+        defaultExecuteBudgetJson: JSON.stringify({ maxBudgetUsd: 2 }),
+        defaultPlanBudgetJson: JSON.stringify({ maxBudgetUsd: 1 }),
       })
     ),
-    JSON.stringify({ maxTurns: 9 })
+    JSON.stringify({ maxBudgetUsd: 9 })
   );
   assert.equal(
     resolveProfileBudgetJson(
       profile({
-        defaultExecuteBudgetJson: JSON.stringify({ maxTurns: 2 }),
-        defaultPlanBudgetJson: JSON.stringify({ maxTurns: 1 }),
+        defaultExecuteBudgetJson: JSON.stringify({ maxBudgetUsd: 2 }),
+        defaultPlanBudgetJson: JSON.stringify({ maxBudgetUsd: 1 }),
       })
     ),
-    JSON.stringify({ maxTurns: 2 })
+    JSON.stringify({ maxBudgetUsd: 2 })
   );
   assert.equal(
-    resolveProfileBudgetJson(profile({ defaultPlanBudgetJson: JSON.stringify({ maxTurns: 1 }) })),
-    JSON.stringify({ maxTurns: 1 })
+    resolveProfileBudgetJson(profile({ defaultPlanBudgetJson: JSON.stringify({ maxBudgetUsd: 1 }) })),
+    JSON.stringify({ maxBudgetUsd: 1 })
   );
 });

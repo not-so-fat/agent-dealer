@@ -2,7 +2,6 @@ import { z } from "zod";
 
 /** Per-phase CLI caps. null field = omit flag (runtime default). */
 export const PhaseBudget = z.object({
-  maxTurns: z.number().positive().nullable().optional(),
   maxBudgetUsd: z.number().positive().nullable().optional(),
 });
 export type PhaseBudget = z.infer<typeof PhaseBudget>;
@@ -17,22 +16,21 @@ export type RunBudget = z.infer<typeof RunBudget>;
 export type BudgetPhase = "plan" | "execute" | "reflect";
 
 export type ResolvedPhaseBudget = {
-  maxTurns?: number;
   maxBudgetUsd?: number;
 };
 
 /** Tight caps for flow:verify and other automated gates. */
 export const TEST_PHASE_BUDGET: Record<BudgetPhase, Required<PhaseBudget>> = {
-  plan: { maxTurns: 5, maxBudgetUsd: 0.5 },
-  execute: { maxTurns: 30, maxBudgetUsd: 5 },
-  reflect: { maxTurns: 3, maxBudgetUsd: 0.25 },
+  plan: { maxBudgetUsd: 0.5 },
+  execute: { maxBudgetUsd: 5 },
+  reflect: { maxBudgetUsd: 0.25 },
 };
 
 export function parsePhaseBudget(json: string | null | undefined): PhaseBudget | null {
   if (!json?.trim()) return null;
   try {
     const parsed = PhaseBudget.parse(JSON.parse(json));
-    if (parsed.maxTurns == null && parsed.maxBudgetUsd == null) return null;
+    if (parsed.maxBudgetUsd == null) return null;
     return parsed;
   } catch {
     return null;
@@ -49,11 +47,10 @@ export function parseRunBudget(json: string | null | undefined): RunBudget {
       !("plan" in raw) &&
       !("execute" in raw) &&
       !("reflect" in raw) &&
-      ("maxTurns" in raw || "maxBudgetUsd" in raw)
+      ("maxBudgetUsd" in raw)
     ) {
       return {
         execute: PhaseBudget.parse({
-          maxTurns: raw.maxTurns ?? null,
           maxBudgetUsd: raw.maxBudgetUsd ?? null,
         }),
       };
@@ -66,7 +63,7 @@ export function parseRunBudget(json: string | null | undefined): RunBudget {
 
 export function serializePhaseBudget(budget: PhaseBudget | null | undefined): string | null {
   if (!budget) return null;
-  if (budget.maxTurns == null && budget.maxBudgetUsd == null) return null;
+  if (budget.maxBudgetUsd == null) return null;
   return JSON.stringify(budget);
 }
 
@@ -96,7 +93,6 @@ export function resolvePhaseBudget(opts: {
   if (opts.testMode) {
     const test = TEST_PHASE_BUDGET[opts.phase];
     return {
-      maxTurns: test.maxTurns ?? undefined,
       maxBudgetUsd: test.maxBudgetUsd ?? undefined,
     };
   }
@@ -109,13 +105,11 @@ export function resolvePhaseBudget(opts: {
         ? opts.agentExecuteBudget
         : null;
 
-  const maxTurns = runPhase?.maxTurns ?? agentPhase?.maxTurns ?? null;
   const maxBudgetUsd = runPhase?.maxBudgetUsd ?? agentPhase?.maxBudgetUsd ?? null;
 
-  if (maxTurns == null && maxBudgetUsd == null) return null;
+  if (maxBudgetUsd == null) return null;
 
   const resolved: ResolvedPhaseBudget = {};
-  if (maxTurns != null) resolved.maxTurns = maxTurns;
   if (maxBudgetUsd != null) resolved.maxBudgetUsd = maxBudgetUsd;
   return resolved;
 }
@@ -123,7 +117,6 @@ export function resolvePhaseBudget(opts: {
 export function budgetCliArgs(budget: ResolvedPhaseBudget | null): string[] {
   if (!budget) return [];
   const args: string[] = [];
-  if (budget.maxTurns != null) args.push("--max-turns", String(budget.maxTurns));
   if (budget.maxBudgetUsd != null) args.push("--max-budget-usd", String(budget.maxBudgetUsd));
   return args;
 }

@@ -72,8 +72,6 @@ export interface DeveloperSpawnInput {
   model: string | null;
   /** Frozen profile reasoning effort (NOT-81); null = runtime default. */
   effort?: ReasoningEffort | null;
-  /** Frozen profile `maxTurns`; Muse's `--max-model-steps` (NOT-181). Other runtimes do not read it. */
-  maxModelSteps?: number | null;
   /**
    * NOT-278: frozen profile `deckId` for the Muse exec attempt — `prepareMuseAttempt` headers
    * plus the pre-spawn `verify()`. Other runtimes carry their deck via `mcpConfigPath`/`mcpEnv`

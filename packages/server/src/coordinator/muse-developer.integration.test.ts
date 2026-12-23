@@ -83,7 +83,6 @@ const { runMuseDeveloperSession } = await import("./muse-spawn.js");
 const museLaneSpawn: typeof realDeveloperSpawn = (input) =>
   runMuseDeveloperSession({
     ...input,
-    maxModelSteps: input.maxModelSteps ?? undefined,
     logPath: input.logPath ?? developerSessionLogPath(input.sessionId),
   });
 const { getAgentDeckMcpUrl } = await import("../adapters/agent-deck.js");
@@ -357,7 +356,7 @@ test("the turn runs the isolated exec lane (never serve) with the required agent
   assert.equal(rec.argv[rec.argv.indexOf("--model") + 1], MUSE_CODE_CONTRIBUTOR_MODEL);
   assert.equal(rec.argv[rec.argv.indexOf("--approval-mode") + 1], "never");
   assert.equal(rec.argv[rec.argv.indexOf("--sandbox-network") + 1], "restricted");
-  assert.equal(rec.argv[rec.argv.indexOf("--max-model-steps") + 1], "300");
+  assert.equal(rec.argv.includes("--max-model-steps"), false);
   for (const forbidden of ["--yolo", "--disable-sandbox", "--trust-workspace", "--mcp-config", "--agents"]) {
     assert.ok(!rec.argv.includes(forbidden), forbidden);
   }

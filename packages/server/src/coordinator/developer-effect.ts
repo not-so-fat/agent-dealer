@@ -19,7 +19,6 @@ import path from "node:path";
 import {
   capacityAccountKey,
   isMetaClaudeCodeSession,
-  parsePhaseBudget,
   parseProfileSnapshot,
   roleCeiling,
 } from "@agent-dealer/shared";
@@ -2060,8 +2059,6 @@ export async function runDeveloperEffect(
         policy,
         model: agentModel,
         effort: snapshot?.effort ?? null,
-        // Frozen profile budget → Muse's `--max-model-steps`; the other runtimes ignore it.
-        maxModelSteps: parsePhaseBudget(snapshot?.budgetJson)?.maxTurns ?? null,
         // NOT-278: frozen profile deck → the Muse exec attempt (deck headers + pre-spawn
         // verify). Other runtimes carry their deck via mcpConfigPath/mcpEnv and ignore this.
         deckId: snapshot?.deckId ?? null,

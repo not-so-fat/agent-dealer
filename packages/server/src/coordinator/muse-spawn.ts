@@ -47,11 +47,6 @@ import { DeckJobGrantError } from "../adapters/agent-deck-grant.js";
 import { museTerminalGraceMs } from "./session-timeouts.js";
 import type { DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 
-/**
- * Step cap when the profile sets no `maxTurns`. High on purpose (the PoC's value): the developer
- * wall-clock timeout is the real limit, the cap only stops a runaway loop.
- */
-export const DEFAULT_MUSE_MAX_MODEL_STEPS = 300;
 
 /** Muse cannot disable these; any call in a session's tool activity fails it as `muse_cron_used`. */
 const CRON_TOOL_RE = /^cron_(create|list|delete)$/;
@@ -285,7 +280,6 @@ function refreshMuseCapacityAfterSession(): void {
 export async function runMuseDeveloperSession(
   input: DeveloperSpawnInput & {
     logPath: string;
-    maxModelSteps?: number;
   }
 ): Promise<DeveloperSpawnResult> {
   const deckId = typeof input.deckId === "string" && input.deckId.trim() !== "" ? input.deckId : null;
@@ -407,7 +401,6 @@ export async function runMuseDeveloperSession(
       credential: resolveMuseCredential(),
       sessionId: input.sessionId,
       prompt: input.prompt,
-      maxModelSteps: input.maxModelSteps ?? DEFAULT_MUSE_MAX_MODEL_STEPS,
       model,
     });
   } catch (err) {
