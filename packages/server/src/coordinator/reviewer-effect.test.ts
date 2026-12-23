@@ -792,6 +792,44 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     0,
     "waiting for ready-head CI never raises an operator_verification action"
   );
+
+  // Readable, already-ready PR with an unpinned legacy success artifact as
+  // the latest evidence: the summary path must not present that artifact as
+  // this head's CI, and the gate must not wave it through — it re-polls the
+  // ready PR and only then spawns, with checks pinned to the reviewed head.
+  draft = false;
+  github.checksSnapshot = async () => "success";
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "success", prNumber: getIssue(issueId)!.prNumber },
+  });
+  const evidenceCountBeforeReadyPoll = listArtifactsForIssue(issueId).filter((a) => a.kind === "checks_evidence").length;
+  let capturedReady = "";
+  const capturingReady: ReviewerSpawnFn = async (input) => {
+    capturedReady = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const readyOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: capturingReady,
+    github,
+  });
+  assert.equal(readyOutcome.kind, "verdict", "already-ready PR reviews only after a fresh ready-head poll replaces unpinned evidence");
+  assert.ok(
+    !capturedReady.includes("## CI checks\nsuccess\n"),
+    "unpinned legacy success is never presented as the reviewed head's CI"
+  );
+  assert.ok(
+    capturedReady.includes(`success (at ${headSha.slice(0, 8)})`),
+    "final review receives checks pinned to the reviewed head"
+  );
+  assert.equal(
+    listArtifactsForIssue(issueId).filter((a) => a.kind === "checks_evidence").length,
+    evidenceCountBeforeReadyPoll + 1,
+    "the ready-head poll persists fresh pinned evidence"
+  );
 });
 
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {
