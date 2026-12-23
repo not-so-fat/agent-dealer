@@ -177,7 +177,7 @@ function evaluatePlacement(job) {
 // Node adapter selection (service.js): the launch runtime named by
 // job.clientId wins; anything else falls back to the node default.
 function adapterRuntimeFor(job) { return LAUNCH_RUNTIMES.includes(job.clientId) ? job.clientId : "claude"; }
-const REQUIRED_JOB_FIELDS = ["contractVersion","id","idempotencyKey","owner","clientId","accountId","prompt","mode","deckId","profileId","workspace","weight","constraints","resumeAffinity","outbox","callback","requiredScopes","grantId","createdAt"];
+const REQUIRED_JOB_FIELDS = ["contractVersion","id","idempotencyKey","owner","clientId","accountId","prompt","mode","deckId","profileId","workspace","constraints","resumeAffinity","outbox","callback","requiredScopes","grantId","createdAt"];
 function load(name, fallback) { try { return JSON.parse(fs.readFileSync(path.join(STATE_DIR, name), "utf8")); } catch { return fallback; } }
 function save(state) { fs.writeFileSync(path.join(STATE_DIR, "state.json"), JSON.stringify(state, null, 2)); }
 function fail(code, message) { process.stderr.write(JSON.stringify({ error: { code, message } }) + "\\n"); process.exit(1); }
@@ -448,6 +448,8 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal(wire.dealerJob.runtime, "claude_code");
   assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, true);
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
+  assert.equal("weight" in wire, false);
+  assert.equal("maxDurationMs" in wire.constraints, false);
   assert.equal(wire.constraints.labels.host, "vps", "default attempts stay pinned to host:vps");
   assert.equal(wire.constraints.remote, undefined);
   // Only the fenced temp ref is an authorized publish target in the prompt contract.
@@ -902,7 +904,6 @@ test("verification over the production CLI client fails closed: agent-runner has
       timeoutMs: 5000,
       expectedSha: BASE_SHA,
       commands,
-      weight: commands.length,
     } as any),
     (err: any) => /runner_verification_unsupported/.test(String(err?.message ?? err)) && !(err instanceof RunnerTransientError)
   );

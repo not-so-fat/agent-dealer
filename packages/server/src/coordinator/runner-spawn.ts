@@ -280,7 +280,7 @@ export interface RunnerJobV1 {
   /** Coordinator-only publish target, carried for verification context. */
   realBranch: string | null;
   /** Agent runtime for attempt jobs; null for `verification` jobs, which run
-   * shell commands directly (expectedSha/commands/weight below) — no CLI. */
+   * shell commands directly (expectedSha/commands below) — no CLI. */
   runtime: Runtime | null;
   model: string | null;
   effort: ReasoningEffort | null;
@@ -296,8 +296,6 @@ export interface RunnerJobV1 {
   expectedSha?: string;
   /** Verification jobs only: the coordinator-decided command list. */
   commands?: string[];
-  /** Verification jobs only: scheduling weight (one unit per command). */
-  weight?: number;
   /** Dispatcher placement label resolved at build time (default host:vps). */
   placement?: RunnerPlacement;
   /** Declared Runner capabilities (required for host:mac placement). */
@@ -611,7 +609,6 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     deckId: job.deckId ?? "dealer",
     profileId: `dealer-${job.role}-${mode}`,
     workspace,
-    weight: job.weight ?? 1,
     constraints,
     resumeAffinity: null,
     outbox: [`job-events:${job.jobId}`],
