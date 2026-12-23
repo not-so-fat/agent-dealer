@@ -91,12 +91,46 @@ Notes on the table:
   `operator_verification:verified`/`waive` all park for the same
   undraft+merge finalize, which re-checks its gates (including the operator
   gate) against the then-current head before merging — new commits re-block.
+- Draft PRs are promoted by the coordinator, never by asking a human to
+  click ready (NOT-1403): a PR opened as a draft is marked ready at publish
+  time (and, as a backstop, before review), the checks poll discards the
+  stale skipped-on-draft snapshot and waits for the ready-head run on the
+  exact final head SHA, and only that completed result is recorded as
+  `checks_evidence` for the reviewer/`[ci]` judgement and the merge gate.
+  Required checks skipped on a draft therefore never raise an
+  `operator_verification` action and never pass a gate; if ready alone
+  starts no run, the wait defers under the normal CI-wait ceiling instead
+  of handing skipped evidence to review. That deferral also covers the
+  pre-review backstop: when a draft promoted before final review still
+  shows no completed ready-head result (persistent skipped snapshot,
+  poll timeout/abort/read failure, or a failed `gh pr ready`), the
+  reviewer item defers as `checks_pending` and re-polls on retry rather
+  than spawning a review on stale or absent evidence — only a completed
+  success/failure poll for the pinned head lets final review start.
+  Terminal evidence with no `headSha` pin (a legacy artifact) counts as
+  absent for this gate: it never proves checks ran on the reviewed head,
+  is never presented to final review as this head's CI status (only an
+  exact `headSha` match to the reviewed head is ever rendered), and on an
+  already-ready PR the pre-review backstop re-polls the ready head and
+  persists fresh pinned evidence before review proceeds — deferring as
+  `checks_pending` without spawning if that poll never completes. The same
+  re-poll applies when the pinned evidence is non-terminal (`skipped`/`none`
+  for the reviewed head): a head pin alone never substitutes for a completed
+  success/failure run.
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.
 - `sync_base` (pure stale-base merge-failure holds, NOT-1167) likewise runs
   git — the coordinator post-approval base sync — through the async resolver
-  only; the sync entry point answers `409`. (NOT-1323: at merge finalize the
+  only; the sync entry point answers `409`. (NOT-1384: a textual conflict now
+  stages the merge (`git add -A`) and commits it with both parents and its
+  markers intact instead of aborting; that marked merge is never pushed — it
+  pins the one conflict-repair round, whose prompt tells the worker to
+  resolve the markers in the listed files, run the suite and commit, with no
+  fetch or re-merge of its own. A head still carrying markers is rejected
+  before publishing (Runner import and the developer push both run
+  `git diff --check` plus a changed-file scan), so only a marker-free
+  resolution — with the base as its ancestor — can publish.) (NOT-1323: at merge finalize the
   same sync now runs automatically when the base moved after approval —
   including after an operator round, whose clean synced head merges without a
   re-review round and whose conflicting sync queues a conflict-repair round;

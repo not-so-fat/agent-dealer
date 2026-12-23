@@ -185,12 +185,14 @@ export interface DeveloperSpawnInput {
    * nodes advertise); unsafe
    * portable inputs are rejected before submission. Absent/false keeps the
    * attempt pinned to `host:vps` (control, queue/stall, reviewer/operator,
-   * verification and local-path work). See runner-spawn.ts.
+   * verification and local-path work). NOT-1401: no node pin is carried —
+   * Runner enforces each node's live client/model capabilities (NOT-1400)
+   * against the job's `host:mac` label, client and model. See
+   * runner-spawn.ts.
    */
   portable?: boolean;
   runnerWorkspace?: "disposable-repo" | "local-path";
   runnerCapabilities?: string[];
-  runnerNodeId?: string;
 }
 
 export function developerSessionLogPath(sessionId: string): string {

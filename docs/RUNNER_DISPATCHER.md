@@ -32,7 +32,6 @@ reads the same environment to stamp owner isolation onto the v1 job:
 | `AGENT_RUNNER_ACCOUNT_ID` | no | `job.accountId`; defaults to the owner id. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
-| `AGENT_DEALER_RUNNER_MAC_MODELS` | no | JSON list of verified Mac node, provider account and model combinations. Missing or invalid inventory disables portable placement. |
 | `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
 | `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS` | no | Runner CLI poll cadence in milliseconds, per active attempt (see Polling cadence). Default `2000`; invalid (non-numeric, non-finite, or non-positive) values fall back to the default. |
 | `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
@@ -77,8 +76,6 @@ stay on `host:vps`. A portable attempt matches `host:mac` only when **all**
 of the following hold; unsafe portable inputs supplied directly on a spawn
 input are rejected before submission:
 
-- the frozen profile matches a configured Mac entry by provider account
-  and exact model. An explicit JSON `null` model matches only the CLI default.
 - role is `developer` (coding attempt) — reviewer/operator/verification
   (control, queue and stall work) stays on `host:vps`;
 - the workspace is a disposable repo workspace: canonical `owner/repo`
@@ -91,22 +88,26 @@ input are rejected before submission:
 - the runtime runs as a node CLI attempt (`muse_code` is deck-bound and is
   not portable).
 
-Runner advertises read/write capabilities without a provider inventory.
-Set `AGENT_DEALER_RUNNER_MAC_MODELS` on Dealer only for combinations
-verified on each Mac. For example,
-
-```json
-[
-  {"nodeId":"mac-a","account":"claude_code","model":null},
-  {"nodeId":"mac-b","account":"claude_code_meta","model":"muse-ember-1.1"}
-]
-```
-
-Use Dealer capacity account keys (`claude_code`, `claude_code_meta`,
-`codex_local`, `cursor_local`). Keep credentials on the node. Update this
-list when model access changes. The first match sets the hard
-`constraints.affinityNodeId` pin. If that node is offline the job waits
-for it. With no match the attempt stays on the VPS.
+Dealer holds **no static Mac/model list** (NOT-1401 removed
+`AGENT_DEALER_RUNNER_MAC_MODELS`; setting it now has no effect). Which
+clients and models a node can run is Runner's live capability contract
+(NOT-1400): each node reports the clients/models it can actually run —
+credentials stay on the node — and Runner's placement evaluator enforces
+that eligibility against the job's launch client (`clientId`) and model
+pin. So a Mac without Meta credentials never claims an Ember
+(`muse-ember-*`) job but remains eligible for supported work, Ember jobs
+go to a capable eligible Mac, and a capability refresh on a node (for
+example Meta credentials appearing on a Mac) enables Ember there with no
+Dealer config change. Dealer sends no node pin:
+`AGENT_DEALER_RUNNER_PORTABLE=1` on an eligible managed developer attempt
+supplies only the portable fields (`portable: true`, disposable-repo
+workspace, read/write capabilities), the `host:mac` label, and the remote
+opt-in. Explicit host labels are never broadened — a `host:mac` job is
+never placed on a VPS node (even a model-capable one), and control,
+reviewer, operator, verification, and local-path work stays on
+`host:vps` exactly as above. If no live node currently advertises a
+job's client/model, Runner leaves it queued; Dealer does not retry it
+onto an incapable node.
 
 `host:mac` jobs carry `constraints.labels.host=mac` and the remote opt-in
 flag the dispatcher requires for tailnet Mac nodes; `host:vps` is the
@@ -162,7 +163,14 @@ array). An unresolvable head stays null and the coordinator import fails
 closed — no import, no guessed SHA. The coordinator alone imports/verifies
 that ref into the real branch (fence, exact head, descendant-of-base) and
 pushes/opens PRs. `main` and the real branch are never written by the
-worker.
+worker. NOT-1384: the import also rejects a head still carrying unresolved
+conflict markers (`git diff --check` plus a changed-file scan against the
+expected base, including the change a merge-commit base itself introduced)
+before the real branch moves — a conflict-repair round pinned to the
+coordinator's marked merge imports only once its resolution is marker-free.
+The absent-temp-ref idempotent re-import (real branch already at the expected
+head after a crash) runs the same marker verification before accepting, so a
+real branch pinned at the marked merge can never be accepted unverified.
 
 ## Runtime selection
 
@@ -176,6 +184,10 @@ silently running the attempt through the node default adapter. The
 Dealer runtime/effort/permission policy still ride losslessly in
 `dealerJob` for dispatcher storage/audit; the node does not select
 behavior from them (effort has no node pin today).
+
+Runner validates `dealerJob` against a closed, typed schema
+(agent-runner `SCHEMAS.dealerJob`): an unset effort is therefore omitted
+from `dealerJob`, never sent as `null`, which Runner refuses at submit.
 
 ## Verification jobs
 
