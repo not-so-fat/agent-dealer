@@ -48,6 +48,22 @@ verification on visual grounds. Any other lookup failure (auth, network, 5xx,
 rate limit) still records `missing` and holds, so the gate keeps failing
 closed in repositories that do have the workflow.
 
+The visual-evidence gate holds a PR only when **both** conditions hold — the
+head changes UI files **and** the repository has a Visual workflow
+(NOT-1404):
+
+- A head in a repository with no Visual workflow (the 404 above) resolves to
+  `not_applicable` and merges without an `operator_verification` hold, even
+  when the NOT-1087 desktop/375 review requirement would otherwise mark it
+  required (e.g. backend-only `src/*.js` changes in a repo with no web UI).
+- A head that touches no UI files — no Visual-workflow path and no front-end
+  visual path — resolves to `not_applicable` and is never held, even in a
+  repository that does have a Visual workflow, and even when the acceptance
+  criteria mention screenshots.
+- A UI-affecting head in a repository with a Visual workflow whose evidence
+  is missing or failed still holds for `operator_verification` until the
+  operator verifies, waives, or repairs it (unchanged behavior).
+
 ### Tagging a visual AC `[ci]`
 
 Write the AC so the route and viewport are explicit, e.g.

@@ -361,6 +361,11 @@ export async function runReviewerEffect(
   // winner's record as latest; see the loser branch below).
   const reconcileVisualReviewForPublished = (published: ReviewerResult): void => {
     if (!visualReview?.required || published.verdict !== "approved" || !resolvedVisualEvidence) return;
+    // NOT-1404: a `not_applicable` resolution (head touches no UI files, or
+    // the repository has no Visual workflow) never holds for screenshots —
+    // persisting the pair hold here would resurrect the false gate the
+    // resolution just released.
+    if (resolvedVisualEvidence.state === "not_applicable") return;
     const pair = visualPairFromNames([
       ...(resolvedVisualEvidence.files?.["ui-screenshots"]?.files ?? []),
       ...(developerVisualScreenshots?.files ?? []),
