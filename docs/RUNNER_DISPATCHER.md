@@ -113,7 +113,11 @@ array). An unresolvable head stays null and the coordinator import fails
 closed — no import, no guessed SHA. The coordinator alone imports/verifies
 that ref into the real branch (fence, exact head, descendant-of-base) and
 pushes/opens PRs. `main` and the real branch are never written by the
-worker.
+worker. NOT-1384: the import also rejects a head still carrying unresolved
+conflict markers (`git diff --check` plus a changed-file scan against the
+expected base, including the change a merge-commit base itself introduced)
+before the real branch moves — a conflict-repair round pinned to the
+coordinator's marked merge imports only once its resolution is marker-free.
 
 ## Runtime selection
 
