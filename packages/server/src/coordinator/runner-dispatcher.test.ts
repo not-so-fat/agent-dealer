@@ -236,6 +236,10 @@ if (command === "submit") {
   for (const field of REQUIRED_JOB_FIELDS) { if (!(field in job)) fail("invalid_job", "job missing field " + field); }
   if (job.contractVersion !== "1.0.0") fail("invalid_job", "contractVersion must be 1.0.0");
   if (!job.dealerJob || typeof job.dealerJob.role !== "string") fail("invalid_job", "job missing lossless dealerJob.role");
+  // Runner's published job contract (agent-runner protocol.js validateJob;
+  // the node's launch validator enforces the same rule): an optional top-level
+  // model must be a non-empty string when present. null is "present".
+  if (job.model !== undefined && (typeof job.model !== "string" || job.model.length === 0)) fail("invalid_job", "model must be a non-empty string when present");
   if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
@@ -452,6 +456,9 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal(wire.dealerJob.role, "developer");
   assert.equal(wire.dealerJob.runtime, "claude_code");
   assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, true);
+  // An agent with no model (Claude Dev: CLI default) sends no top-level
+  // model at all; Runner rejects a present-but-null model.
+  assert.equal("model" in wire, false, "unset model is omitted, never sent as null");
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal("weight" in wire, false);
   assert.equal("maxDurationMs" in wire.constraints, false);
@@ -495,6 +502,15 @@ test("runtime mapping: codex, cursor and muse attempts select their node launch 
     assert.equal(run.adapterRuntime, c.launch, `node selected the ${c.launch} adapter`);
     assert.equal(run.job.dealerJob.runtime, c.runtime, "Dealer runtime preserved losslessly in dealerJob");
     assert.equal(run.placedNodeId, "node-vps-1");
+  }
+  // A pinned model rides the wire as the node's model pin.
+  {
+    const { issue, session } = attemptSession();
+    const result = await remoteSpawn()(spawnInputFor(session.id, issue.id, { runtime: "codex_local", model: "gpt-5.6-sol" }));
+    assert.equal(result.exitCode, 0);
+    const run = readState().runs[`dealer:${session.id}`];
+    assert.equal(run.job.model, "gpt-5.6-sol", "pinned model is the top-level wire model");
+    assert.equal(run.job.dealerJob.model, "gpt-5.6-sol");
   }
   // An unknown runtime fails closed before submission instead of silently
   // falling through to the node default adapter.
