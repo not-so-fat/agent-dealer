@@ -3440,6 +3440,28 @@ test("NOT-225: a developer setup/spawn throw surfaces as session_failed with a '
   assert.match(reason, /boom/, "the reason carries the underlying error");
 });
 
+test("Runner setup failure backs off on durable infra retries and stops at the issue cap", async () => {
+  const issueId = await makeIssue({ maxInfraAttempts: 2 });
+  const spawn: SpawnFn = async (input) => ({
+    ...await crashingSpawn(input),
+    runner: { jobId: "job", status: "failed", ref: null, headSha: null, baseSha: null,
+      reason: "run setup failed: missing provider key" },
+  });
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  startWorkflow(issueId);
+  for (const delay of [15_000, 30_000]) {
+    await pump(1);
+    const pending = listWorkItemsForIssue(issueId).find(i => i.status === "pending")!;
+    assert.match(pending.payloadJson!, /run setup failed/);
+    assert.equal(Date.parse(pending.availableAt) - Date.parse(pending.createdAt), delay);
+    getDb().prepare("UPDATE work_items SET available_at = ? WHERE id = ?").run(new Date(0).toISOString(), pending.id);
+  }
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.equal(getIssue(issueId)!.infraAttempts, 2);
+  assert.ok(!listWorkItemsForIssue(issueId).some(i => i.status === "pending"));
+});
+
 test("NOT-225: the worker.failed timeline event for a developer spawn throw carries the 'could not start' reason", async () => {
   const issueId = await makeIssue();
   const throwingSpawn: SpawnFn = async () => {
@@ -4210,7 +4232,7 @@ test("production developer spawn supplies portable placement fields for a manage
     execFileSync("git", ["clone", "-q", isoRemote, dest]);
     git(dest, "remote", "set-url", "origin", isoRemote);
   }
-  const dev = createAgent({ name: `dev-portable-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+  const dev = createAgent({ name: `dev-portable-${Math.random()}`, runtime: "claude_code", defaultModel: "muse-ember-1.1", deckId: TEST_DECK_ID });
   const rev = createAgent({ name: `rev-portable-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
   const issueId = createIssue({
     title: "Portable placement capture",
@@ -4225,10 +4247,12 @@ test("production developer spawn supplies portable placement fields for a manage
     autoMerge: false,
     source: "manual",
   }).id;
+  let capturedNode: unknown;
   let capturedPortable: unknown;
   let capturedWorkspace: unknown;
   let capturedCapabilities: unknown;
   const spawn: SpawnFn = async (input) => {
+    capturedNode = input.runnerNodeId;
     capturedPortable = input.portable;
     capturedWorkspace = input.runnerWorkspace;
     capturedCapabilities = input.runnerCapabilities;
@@ -4239,14 +4263,21 @@ test("production developer spawn supplies portable placement fields for a manage
   };
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
   startWorkflow(issueId);
+  const priorModels = process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
+  process.env.AGENT_DEALER_RUNNER_MAC_MODELS = JSON.stringify([
+    { nodeId: "ember-mac", account: "claude_code_meta", model: "muse-ember-1.1" },
+  ]);
   const previous = process.env.AGENT_DEALER_RUNNER_PORTABLE;
   process.env.AGENT_DEALER_RUNNER_PORTABLE = "1";
   try {
     await pump(2);
   } finally {
+    if (priorModels === undefined) delete process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
+    else process.env.AGENT_DEALER_RUNNER_MAC_MODELS = priorModels;
     if (previous === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
     else process.env.AGENT_DEALER_RUNNER_PORTABLE = previous;
   }
+  assert.equal(capturedNode, "ember-mac");
   assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
   assert.equal(capturedWorkspace, "disposable-repo");
   assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");

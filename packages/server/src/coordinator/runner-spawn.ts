@@ -52,6 +52,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { capacityAccountKey } from "@agent-dealer/shared";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import {
@@ -221,6 +222,7 @@ export function isPortableRunnerEnabled(env: NodeJS.ProcessEnv = process.env): b
 }
 
 export interface PortableCodingAttemptInput {
+  model?: string | null;
   /** Operator rounds are control work and stay pinned to host:vps. */
   operatorRound?: boolean | null;
   /** Coordinator checkout class: only a managed (disposable repo) checkout is portable. */
@@ -242,13 +244,32 @@ export interface PortableCodingAttemptInput {
 export function portableCodingAttemptFields(
   input: PortableCodingAttemptInput,
   env: NodeJS.ProcessEnv = process.env
-): { portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
+): { runnerNodeId: string; portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
   if (!isPortableRunnerEnabled(env) || input.operatorRound === true) return {};
   if (input.checkoutKind !== "managed") return {};
   if (!canonicalRunnerRepository(input.repo ?? null)) return {};
   if (!input.baseSha || !SHA40_RE.test(input.baseSha)) return {};
-  if (!input.runtime || input.runtime === "muse_code") return {};
+  const { runtime, model = null } = input;
+  if (runtime !== "claude_code" && runtime !== "codex_local" && runtime !== "cursor_local") return {};
+
+  // Runner advertises read/write, not provider credentials. Match the frozen
+  // account and exact model together on one operator-attested Mac. A null
+  // model explicitly permits the CLI default, never an arbitrary model pin.
+  let inventory: unknown;
+  try {
+    inventory = JSON.parse(env.AGENT_DEALER_RUNNER_MAC_MODELS ?? "[]");
+  } catch {
+    return {};
+  }
+  if (!Array.isArray(inventory)) return {};
+  const account = capacityAccountKey(runtime, model);
+  const match = inventory.find(entry =>
+    entry?.account === account && entry.model === model &&
+    typeof entry.nodeId === "string" && entry.nodeId.trim() !== ""
+  );
+  if (!match) return {};
   return {
+    runnerNodeId: match.nodeId.trim(),
     portable: true,
     runnerWorkspace: "disposable-repo",
     runnerCapabilities: [...PORTABLE_RUNNER_CAPABILITIES],
@@ -300,6 +321,7 @@ export interface RunnerJobV1 {
   placement?: RunnerPlacement;
   /** Declared Runner capabilities (required for host:mac placement). */
   capabilities?: string[];
+  affinityNodeId?: string;
 }
 
 export interface RunnerJobResult {
@@ -595,7 +617,11 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     capabilities,
     labels: { host: placement === "host:mac" ? "mac" : "vps" },
   };
-  if (placement === "host:mac") constraints.remote = true;
+  if (placement === "host:mac") {
+    if (!job.affinityNodeId?.trim()) throw new Error("unsafe portable runner placement: missing compatible node");
+    constraints.remote = true;
+    constraints.affinityNodeId = job.affinityNodeId;
+  }
   return {
     contractVersion: "1.0.0",
     id: job.jobId,
@@ -1291,6 +1317,7 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
     placement,
+    ...(placement === "host:mac" ? { affinityNodeId: input.runnerNodeId } : {}),
     capabilities: [...(input.runnerCapabilities ?? [])],
   };
 }

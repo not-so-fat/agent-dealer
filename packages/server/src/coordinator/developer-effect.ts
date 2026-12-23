@@ -2092,6 +2092,7 @@ export async function runDeveloperEffect(
           repo: issue.repo,
           baseSha: runnerBaseSha,
           runtime,
+          model: agentModel,
         }),
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,
@@ -2180,6 +2181,12 @@ export async function runDeveloperEffect(
     }
     if (runner?.lost || runner?.status === "lost") {
       return { kind: "session_failed", reason: `Runner job lost on node ${runner.nodeId ?? "unknown"}` };
+    }
+    // No agent ran. Charge the infra budget without treating an empty
+    // checkout as evidence that an agent made no coding progress.
+    if (runner?.status === "failed" && runner.reason?.startsWith("run setup failed:")) {
+      await bestEffortRemove(repoPath, worktreePath);
+      return { kind: "session_failed", reason: redactSensitive(runner.reason).slice(0, 1000) };
     }
     // NOT-1302: a remote attempt's work lands only on its fenced temporary
     // ref. Import + verify it here (coordinator-side, NOT-1301) and converge

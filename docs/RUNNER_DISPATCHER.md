@@ -32,6 +32,7 @@ reads the same environment to stamp owner isolation onto the v1 job:
 | `AGENT_RUNNER_ACCOUNT_ID` | no | `job.accountId`; defaults to the owner id. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
+| `AGENT_DEALER_RUNNER_MAC_MODELS` | no | JSON list of verified Mac node, provider account and model combinations. Missing or invalid inventory disables portable placement. |
 | `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
 | `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
 
@@ -54,6 +55,8 @@ stay on `host:vps`. A portable attempt matches `host:mac` only when **all**
 of the following hold; unsafe portable inputs supplied directly on a spawn
 input are rejected before submission:
 
+- the frozen profile matches a configured Mac entry by provider account
+  and exact model. An explicit JSON `null` model matches only the CLI default.
 - role is `developer` (coding attempt) — reviewer/operator/verification
   (control, queue and stall work) stays on `host:vps`;
 - the workspace is a disposable repo workspace: canonical `owner/repo`
@@ -66,9 +69,33 @@ input are rejected before submission:
 - the runtime runs as a node CLI attempt (`muse_code` is deck-bound and is
   not portable).
 
+Runner advertises read/write capabilities without a provider inventory.
+Set `AGENT_DEALER_RUNNER_MAC_MODELS` on Dealer only for combinations
+verified on each Mac. For example,
+
+```json
+[
+  {"nodeId":"mac-a","account":"claude_code","model":null},
+  {"nodeId":"mac-b","account":"claude_code_meta","model":"muse-ember-1.1"}
+]
+```
+
+Use Dealer capacity account keys (`claude_code`, `claude_code_meta`,
+`codex_local`, `cursor_local`). Keep credentials on the node. Update this
+list when model access changes. The first match sets the hard
+`constraints.affinityNodeId` pin. If that node is offline the job waits
+for it. With no match the attempt stays on the VPS.
+
 `host:mac` jobs carry `constraints.labels.host=mac` and the remote opt-in
 flag the dispatcher requires for tailnet Mac nodes; `host:vps` is the
 explicit label otherwise.
+
+## Runner setup failures
+
+A terminal `run setup failed:` reason spends the issue's infrastructure
+retry budget. The successor waits 15 seconds, doubling per prior infra
+retry up to 10 minutes. The queue persists that wait across restarts.
+Exhausting `maxInfraAttempts` routes the issue to human action.
 
 ## Unavailable-dispatcher behavior
 
