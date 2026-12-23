@@ -402,6 +402,24 @@ test("NOT-354: checks_wait textual conflict commits a marked merge without pushi
     if (!rejected.ok) assert.equal(rejected.code, "conflict_markers");
     assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), mergeCommitSha, "rejection never advances the real branch");
 
+    // Absent temp ref must not bypass marker rejection via the NOT-1302
+    // idempotent path: the real branch already sits at the marked merge
+    // (pinned by the coordinator), so expectedHeadSha == real tip would
+    // otherwise succeed without any verified import.
+    git(local, "push", "-q", origin, `:${runnerRef}`);
+    const absentRejected = await importRunnerAttemptForCheckout({
+      checkout: { kind: "legacy_local", repoPath: local, identity: null },
+      ref: runnerRef,
+      expectedIssueId: issueId,
+      expectedAttemptId: "attempt-1",
+      expectedBaseSha: mergeCommitSha!,
+      expectedHeadSha: mergeCommitSha!,
+      realBranch: "issue-1",
+    });
+    assert.equal(absentRejected.ok, false, "absent-ref idempotency must not accept the marked merge");
+    if (!absentRejected.ok) assert.equal(absentRejected.code, "conflict_markers");
+    assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), mergeCommitSha, "absent-ref rejection never advances the real branch");
+
     const worker = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1384-worker-"));
     fs.rmSync(worker, { recursive: true, force: true });
     execFileSync("git", ["clone", "-q", local, worker]);

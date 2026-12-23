@@ -1671,6 +1671,33 @@ export async function importRunnerAttemptRef(opts: {
         currentRealSha.toLowerCase() === expectedHeadSha &&
         (await isAncestor(opts.repo, opts.expectedBaseSha.toLowerCase(), expectedHeadSha))
       ) {
+        // NOT-1384: idempotency is not a bypass. The coordinator may have
+        // pinned the real branch to its marked merge before the worker ran,
+        // so equality with expectedHeadSha alone can describe that unverified
+        // marked merge — run the same conflict-marker verification as the
+        // present-ref path before accepting, failing closed on any error.
+        let markerFiles: string[];
+        try {
+          markerFiles = await findUnresolvedConflictMarkers({
+            repo: opts.repo,
+            baseSha: opts.expectedBaseSha,
+            headSha: expectedHeadSha,
+            timeoutMs: opts.timeoutMs,
+          });
+        } catch (err) {
+          return reject(
+            "conflict_markers",
+            `could not verify ${shortSha(expectedHeadSha)} is free of conflict markers before accepting the idempotent re-import: ${(err as Error).message}`,
+            expectedHeadSha
+          );
+        }
+        if (markerFiles.length > 0) {
+          return reject(
+            "conflict_markers",
+            `unresolved conflict markers in ${markerFiles.slice(0, 20).join(", ")}${markerFiles.length > 20 ? ` (and ${markerFiles.length - 20} more)` : ""} at ${shortSha(expectedHeadSha)} (${opts.ref}); refusing to accept the absent-ref re-import`,
+            expectedHeadSha
+          );
+        }
         return {
           ok: true,
           sha: expectedHeadSha,

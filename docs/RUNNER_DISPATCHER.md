@@ -167,6 +167,9 @@ conflict markers (`git diff --check` plus a changed-file scan against the
 expected base, including the change a merge-commit base itself introduced)
 before the real branch moves — a conflict-repair round pinned to the
 coordinator's marked merge imports only once its resolution is marker-free.
+The absent-temp-ref idempotent re-import (real branch already at the expected
+head after a crash) runs the same marker verification before accepting, so a
+real branch pinned at the marked merge can never be accepted unverified.
 
 ## Runtime selection
 
