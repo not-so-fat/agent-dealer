@@ -177,8 +177,10 @@ The Runner node selects its launch adapter from `job.clientId` (a value
 naming `claude`/`codex`/`cursor`/`muse` wins; anything else uses the
 node default) and reads `job.model` for the model pin and the top-level
 `job.effort` for the reasoning-effort pin (NOT-1389). Top-level `effort`
-is sent **only when set to a non-empty string**: agent-runner requires
-effort to be a non-empty string whenever the property is present, so
+is sent **only when set to a non-empty string** (after trimming; a
+blank/whitespace-only value counts as unset, and a set value is sent
+trimmed): agent-runner requires effort to be a non-empty string whenever
+the property is present, so
 serializing `effort: null` (or `""`) would turn an otherwise valid
 submission into an `invalid_job` failure. Unset effort is therefore
 **omitted** from the wire job — the node then applies its runtime

@@ -242,6 +242,11 @@ if (command === "submit") {
   // the node's launch validator enforces the same rule): an optional top-level
   // model must be a non-empty string when present. null is "present".
   if (job.model !== undefined && (typeof job.model !== "string" || job.model.length === 0)) fail("invalid_job", "model must be a non-empty string when present");
+  // Same contract for effort (agent-runner #70): whenever present — top-level
+  // or inside dealerJob — effort must be a non-empty string; null/blank is
+  // invalid_job, so an unset effort must be omitted, never serialized.
+  if (job.effort !== undefined && (typeof job.effort !== "string" || !job.effort.trim())) fail("invalid_job", "effort must be a non-empty string when present");
+  if (job.dealerJob && job.dealerJob.effort !== undefined && (typeof job.dealerJob.effort !== "string" || !job.dealerJob.effort.trim())) fail("invalid_job", "dealerJob.effort must be a non-empty string when present");
   if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
@@ -1114,6 +1119,7 @@ if (argv[0] === "submit") {
     // deck is the attempt's real deck, never a hard-coded fallback.
     const wire = toRunnerWireJob(baseJob, config);
     assert.equal(wire.effort, "high", "top-level effort on the wire job");
+    assert.equal((wire.dealerJob as any).effort, "high", "set effort also rides dealerJob.effort");
     assert.equal(wire.deckId, "deck-fixture-1");
     // Unset/blank effort is omitted entirely: agent-runner requires effort
     // to be a non-empty string whenever the property is present, so
@@ -1125,6 +1131,14 @@ if (argv[0] === "submit") {
     assert.equal("effort" in (nullEffortWire.dealerJob as object), false, "null effort is omitted from dealerJob too");
     const blankEffortWire = toRunnerWireJob({ ...baseJob, effort: "" }, config);
     assert.equal("effort" in blankEffortWire, false, "blank effort is omitted, not sent as an empty string");
+    assert.equal("effort" in (blankEffortWire.dealerJob as object), false, "blank effort is omitted from dealerJob too");
+    // Whitespace-only is unset in both positions: the fake dispatcher
+    // rejects a present-but-blank effort in either spot as invalid_job, so
+    // shipping "   " there would fail an otherwise valid submission.
+    const spaceEffortWire = toRunnerWireJob({ ...baseJob, effort: "   " }, config);
+    assert.equal("effort" in spaceEffortWire, false, "whitespace-only effort is omitted from the wire job");
+    assert.equal("effort" in (spaceEffortWire.dealerJob as object), false, "whitespace-only effort is omitted from dealerJob too");
+    assert.ok(!JSON.stringify(nullEffortWire).includes('"effort"'), "serialized wire job carries no effort key at all for null effort");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");
     await assert.rejects(

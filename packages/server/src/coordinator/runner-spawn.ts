@@ -667,6 +667,12 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     constraints.remote = true;
     constraints.affinityNodeId = job.affinityNodeId;
   }
+  // One predicate for both effort positions (top-level and dealerJob):
+  // effort rides the wire only as a non-empty string. Null, "" and
+  // whitespace-only all count as unset — Runner refuses a present-but-null
+  // (or blank) effort as invalid_job — so they are omitted entirely and
+  // the node applies its runtime default. A set value is sent trimmed.
+  const wireEffort = typeof job.effort === "string" && job.effort.trim() ? job.effort.trim() : null;
   return {
     contractVersion: "1.0.0",
     id: job.jobId,
@@ -686,7 +692,7 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     prompt: job.prompt + runnerTempRefContract(job),
     mode,
     deckId,
-    ...(typeof job.effort === "string" && job.effort.trim() ? { effort: job.effort } : {}),
+    ...(wireEffort ? { effort: wireEffort } : {}),
     profileId: `dealer-${job.role}-${mode}`,
     workspace,
     constraints,
@@ -712,8 +718,9 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
       runtime: job.runtime,
       model: job.model,
       // Runner's dealerJob contract (SCHEMAS.dealerJob): effort is an
-      // effort pin, omitted when unset — a null effort is refused at submit.
-      ...(typeof job.effort === "string" && job.effort ? { effort: job.effort } : {}),
+      // effort pin, omitted when unset (null/blank) — a null effort is
+      // refused at submit, exactly like the top-level field above.
+      ...(wireEffort ? { effort: wireEffort } : {}),
       permissionPolicy: job.permissionPolicy,
       issueId: job.issueId,
       attemptId: job.attemptId,
