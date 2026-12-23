@@ -592,6 +592,14 @@ export interface GithubAdapter {
    * configured upstream, even though it was just pushed (NOT-82).
    */
   createDraftPr(opts: { cwd: string; base: string; head: string; title: string; bodyFilePath: string }): Promise<CreatePrResult>;
+  /**
+   * NOT-1403: mark an existing draft PR ready (`gh pr ready`) — the
+   * coordinator-only promotion an already-draft PR needs before review when
+   * its base workflows skip draft PRs. Throws on any `gh` failure. Optional
+   * so existing fakes keep compiling — a missing implementation means the
+   * coordinator cannot promote and keeps today's skipped-evidence path.
+   */
+  markPrReady?(opts: { cwd: string; number: number }): Promise<void>;
   /** Replaces the complete coordinator-owned PR body from a file. */
   updatePrBody?(opts: { cwd: string; number: number; bodyFilePath: string }): Promise<void>;
   /**
@@ -962,6 +970,10 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       }
     },
 
+    async markPrReady({ cwd, number }) {
+      await exec(["pr", "ready", String(number)], { cwd });
+    },
+
     async updatePrBody({ cwd, number, bodyFilePath }) {
       await exec(["pr", "edit", String(number), "--body-file", bodyFilePath], { cwd });
     },
@@ -1188,7 +1200,7 @@ function skipsDraftPullRequests(content: string): boolean {
   return Object.values(workflow?.jobs ?? {}).some((job) => {
     if (typeof job?.if !== "string") return false;
     const condition = job.if.replace(/'[^']*'/g, "");
-    return /!\s*github\.event\.pull_request\.draft\b|\bgithub\.event\.pull_request\.draft\s*(?:!=\s*true|==\s*false)\b/i.test(condition);
+    return /!\s*\(?\s*github\.event\.pull_request\.draft\b|\bgithub\.event\.pull_request\.draft\s*(?:!=\s*true|==\s*false)\b/i.test(condition);
   });
 }
 
@@ -1321,7 +1333,7 @@ export async function pollPrChecks(
   // NOT-310: narrowed to what the poll actually calls — the merge-conflict sync
   // passes only a checks reader, and full adapters still satisfy this shape.
   adapter: Pick<GithubAdapter, "checksSnapshot">,
-  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string }
+  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean }
 ): Promise<PollChecksResult> {
   return (await pollPrChecksDetailed(adapter, opts)).result;
 }
@@ -1330,10 +1342,17 @@ export async function pollPrChecks(
  * NOT-311: same bounded poll as {@link pollPrChecks}, but reporting what was last
  * seen and whether an abort cut the wait short. `pollPrChecks` keeps the collapsed
  * contract for callers that only branch on the result.
+ *
+ * NOT-1403: `acceptSkipped: false` makes a `skipped` snapshot non-terminal.
+ * After a draft→ready promotion the rollup can still show the stale skipped
+ * draft run until the ready-head run registers; accepting it would hand that
+ * stale evidence to review as if CI had run. Polling continues (like
+ * `pending`) until a real verdict or the deadline, where the detail reports
+ * `lastSnapshot: "skipped"` so the caller waits instead of passing.
  */
 export async function pollPrChecksDetailed(
   adapter: Pick<GithubAdapter, "checksSnapshot">,
-  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string }
+  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean }
 ): Promise<PollChecksDetail> {
   const deadline = Date.now() + opts.timeoutMs;
   let noneStreak = 0;
@@ -1342,7 +1361,7 @@ export async function pollPrChecksDetailed(
     if (opts.signal?.aborted) return { result: "timeout", lastSnapshot, aborted: true };
     const snapshot = await adapter.checksSnapshot({ cwd: opts.cwd, number: opts.number, branch: opts.branch });
     lastSnapshot = snapshot;
-    if (snapshot === "failure" || snapshot === "success" || snapshot === "skipped")
+    if (snapshot === "failure" || snapshot === "success" || (snapshot === "skipped" && opts.acceptSkipped !== false))
       return { result: snapshot, lastSnapshot, aborted: false };
     if (snapshot === "none") {
       noneStreak++;

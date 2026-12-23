@@ -91,6 +91,16 @@ Notes on the table:
   `operator_verification:verified`/`waive` all park for the same
   undraft+merge finalize, which re-checks its gates (including the operator
   gate) against the then-current head before merging — new commits re-block.
+- Draft PRs are promoted by the coordinator, never by asking a human to
+  click ready (NOT-1403): a PR opened as a draft is marked ready at publish
+  time (and, as a backstop, before review), the checks poll discards the
+  stale skipped-on-draft snapshot and waits for the ready-head run on the
+  exact final head SHA, and only that completed result is recorded as
+  `checks_evidence` for the reviewer/`[ci]` judgement and the merge gate.
+  Required checks skipped on a draft therefore never raise an
+  `operator_verification` action and never pass a gate; if ready alone
+  starts no run, the wait defers under the normal CI-wait ceiling instead
+  of handing skipped evidence to review.
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.

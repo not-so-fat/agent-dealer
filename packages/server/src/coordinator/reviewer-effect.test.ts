@@ -621,6 +621,62 @@ test("draft-skip CI runs before review and the reviewer sees the result for the 
   assert.equal(getIssue(issueId)!.status, "final_review");
 });
 
+test("NOT-1403: an existing draft PR is marked ready before review and the reviewer sees completed checks for the final head", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  // Existing-draft fixture: unlike the create-time path above, this PR was
+  // opened as a draft (fakeGithub always drafts) and its checks read
+  // "skipped" while draft. The coordinator must mark it ready itself and
+  // wait for the ready-head run — never hand skipped evidence to review,
+  // and never raise an operator_verification action asking a human to.
+  let draft = true;
+  let markReadyCalls = 0;
+  const view = github.viewPr;
+  github.viewPr = async (input) => {
+    const pr = await view(input);
+    return pr && { ...pr, isDraft: draft };
+  };
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    draft = false;
+  };
+  github.checksSnapshot = async () => (draft ? "skipped" : "success");
+  await advanceToReviewing(issueId, github);
+
+  assert.equal(markReadyCalls, 1, "coordinator marked the existing draft ready at publish");
+  assert.equal(draft, false);
+  const headSha = getIssue(issueId)!.headSha!;
+  const evidence = listArtifactsForIssue(issueId).find((a) => a.kind === "checks_evidence");
+  assert.ok(evidence, "the ready-head poll persists checks_evidence");
+  assert.equal(JSON.parse(evidence!.contentJson!).snapshot, "success");
+  assert.equal(JSON.parse(evidence!.contentJson!).headSha, headSha, "evidence is pinned to the final head");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "operator_verification").length,
+    0,
+    "skipped-on-draft CI raises no operator_verification action"
+  );
+
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+
+  assert.ok(
+    captured.includes(`success (at ${headSha.slice(0, 8)})`),
+    `expected completed CI for the final head in the reviewer prompt, draft=${draft}`
+  );
+  assert.ok(!captured.includes("skipped (at"), "the reviewer never receives the stale skipped draft snapshot");
+  assert.equal(markReadyCalls, 1, "promotion happens once, before review");
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "operator_verification").length,
+    0
+  );
+});
+
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub({ checks: "skipped" });
@@ -649,7 +705,7 @@ test("NOT-1106: a skipped-on-draft checks poll hands off to review and the revie
   assert.match(
     captured,
     new RegExp(
-      `skipped \\(at ${headSha.slice(0, 8)}\\) — CI did not run on this draft head; the merge-time ready gate runs it`
+      `skipped \\(at ${headSha.slice(0, 8)}\\) — CI did not run on this head; a skipped check never satisfies \\[ci\\] criteria`
     )
   );
   assert.equal(getIssue(issueId)!.status, "final_review");

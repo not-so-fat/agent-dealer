@@ -71,7 +71,7 @@ import {
   resolveCheckoutBaseBranch,
 } from "../adapters/managed-repo.js";
 import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
-import { realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
+import { pollPrChecksDetailed, realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
 import { getOrAssignSessionCorrelationId, getWorkerSession, patchRunningSession } from "../repository/worker-sessions.js";
 import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 import { getWorkItem } from "../repository/work-items.js";
@@ -113,6 +113,13 @@ export const reviewerEffectConfig = {
   },
   get publicationWaitIntervalMs(): number {
     return num("REVIEWER_PUBLISH_WAIT_INTERVAL_MS", 200);
+  },
+  /** NOT-1403: bounds for the pre-review draft→ready checks wait (same knobs/defaults as the developer poll). */
+  get checksPollTimeoutMs(): number {
+    return num("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);
+  },
+  get checksPollIntervalMs(): number {
+    return num("CHECKS_POLL_INTERVAL_MS", 15_000);
   },
 };
 
@@ -201,17 +208,23 @@ function readImplementationConclusion(issueId: string): string | null {
   }
 }
 
-function readChecksSummary(issueId: string): string | null {
+function readChecksSummary(issueId: string, pinnedHeadSha?: string): string | null {
   const artifact = latestIssueArtifact(issueId, "checks_evidence");
   if (!artifact?.contentJson) return null;
   try {
     const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string };
     if (!data.snapshot) return null;
+    // NOT-1403: evidence recorded for any other head is stale — discard it
+    // rather than presenting another commit's checks as this head's. The
+    // post-spawn stale check still guards the verdict itself; this guard is
+    // about what the prompt claims before the reviewer ever runs.
+    if (pinnedHeadSha && data.headSha && data.headSha !== pinnedHeadSha) return null;
     const label = `${data.snapshot}${data.headSha ? ` (at ${data.headSha.slice(0, 8)})` : ""}`;
-    // NOT-1106: a skipped-on-draft head never ran CI — say so plainly so the
-    // reviewer does not read it as green; the ready gate runs CI at merge time.
+    // NOT-1106/NOT-1403: a skipped snapshot never ran CI — say so plainly so
+    // the reviewer does not read it as green, and never as [ci] evidence.
+    // (Promotion before review normally replaces it with the ready-head run.)
     if (data.snapshot === "skipped")
-      return `${label} — CI did not run on this draft head; the merge-time ready gate runs it`;
+      return `${label} — CI did not run on this head; a skipped check never satisfies [ci] criteria`;
     return label;
   } catch {
     return null;
@@ -234,6 +247,65 @@ export async function readPrBodyForReview(
   } catch {
     return null;
   }
+}
+
+/**
+ * NOT-1403: backstop promotion before final review. The developer poll
+ * normally promotes an existing draft at publish; a draft that still reaches
+ * review (a head pushed by a repair/sync path, a PR re-drafted by hand, an
+ * issue parked in `reviewing` across an upgrade) is marked ready here — by
+ * the coordinator, never by asking a human — and the ready-head checks are
+ * waited out before visual evidence resolves and the prompt is built, so
+ * the reviewer and the `[ci]` criteria judge real CI for the pinned head.
+ *
+ * Best-effort by design: any failure (adapter without `markPrReady`, an
+ * unreadable or moved PR, a poll that never leaves the stale skipped
+ * snapshot) leaves the recorded evidence untouched and the review proceeds
+ * on it — the prompt renders a skipped snapshot honestly as never passing,
+ * and the merge-time ready gate remains the fail-closed backstop. A
+ * completed poll (success or failure) is persisted as fresh
+ * `checks_evidence` pinned to the reviewed head, replacing the stale one.
+ */
+async function promoteDraftPrForReview(opts: {
+  github: GithubAdapter;
+  cwd: string;
+  prNumber: number | null;
+  headSha: string;
+  issueId: string;
+  sessionId: string;
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  if (opts.prNumber == null || !opts.github.markPrReady) return false;
+  let view;
+  try {
+    view = await opts.github.viewPr({ cwd: opts.cwd, number: opts.prNumber });
+  } catch {
+    return false;
+  }
+  if (!view || !view.isDraft || view.headRefOid !== opts.headSha) return false;
+  try {
+    await opts.github.markPrReady({ cwd: opts.cwd, number: opts.prNumber });
+  } catch {
+    return false;
+  }
+  const poll = await pollPrChecksDetailed(opts.github, {
+    cwd: opts.cwd,
+    timeoutMs: reviewerEffectConfig.checksPollTimeoutMs,
+    intervalMs: reviewerEffectConfig.checksPollIntervalMs,
+    signal: opts.signal,
+    number: opts.prNumber,
+    acceptSkipped: false,
+  }).catch(() => null);
+  if (poll && (poll.result === "success" || poll.result === "failure")) {
+    createIssueArtifact({
+      issueId: opts.issueId,
+      workerSessionId: opts.sessionId,
+      kind: "checks_evidence",
+      author: "system",
+      content: { snapshot: poll.result, prNumber: opts.prNumber, headSha: opts.headSha },
+    });
+  }
+  return true;
 }
 
 /**
@@ -485,6 +557,27 @@ export async function runReviewerEffect(
     // a 1440px+390px CI capture set cannot read as the desktop/375 pair.
     // The verified developer receipt's shot names/viewports count toward the
     // pair alongside CI captures (its copies are staged after CI staging).
+    // NOT-1403: a draft that reaches review is promoted and its ready-head
+    // checks waited out BEFORE visual evidence resolves (a ready-triggered
+    // Visual run is then visible to resolution) and before the prompt is
+    // built, so final review receives completed checks for the pinned head.
+    if (
+      await promoteDraftPrForReview({
+        github: deps.github,
+        cwd: worktreePath,
+        prNumber: issue.prNumber,
+        headSha,
+        issueId: issue.id,
+        sessionId,
+        signal: ctx.signal,
+      })
+    ) {
+      milestone("checks.started", `Reviewer · marked draft PR ready; waiting on ready-head checks (round ${round})`, {
+        prNumber: issue.prNumber,
+        headSha: headSha.slice(0, 8),
+        promotedFromDraft: true,
+      });
+    }
     const visualQaRecordEarly = readLatestVisualQa(issue.id);
     // A conventional entry name alone (`src/index.js`) requires visual review
     // only when the checked-out repository has a web/visual surface.
@@ -575,7 +668,7 @@ export async function runReviewerEffect(
       headSha,
       shortstat,
       implementationConclusion: readImplementationConclusion(issue.id),
-      checksSummary: readChecksSummary(issue.id),
+      checksSummary: readChecksSummary(issue.id, headSha),
       findings: openFindings.length ? openFindings : undefined,
       worktreePath,
       deckId: snapshot?.deckId ?? null,

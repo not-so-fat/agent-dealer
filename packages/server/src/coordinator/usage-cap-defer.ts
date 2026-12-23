@@ -83,7 +83,9 @@ export type ChecksCompletedWaitReason =
   | "none_with_workflow"
   | "none_no_workflow"
   /** NOT-354: no checks because the PR conflicts with its base — never a queued wait. */
-  | "conflicting";
+  | "conflicting"
+  /** NOT-1403: promoted draft→ready but no ready-head run started (still only the skipped draft snapshot). */
+  | "skipped_after_ready";
 
 const roleFor: Record<WorkItemKind, "developer" | "reviewer"> = {
   developer: "developer",
