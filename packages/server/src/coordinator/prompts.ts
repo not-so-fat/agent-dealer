@@ -716,6 +716,16 @@ export interface ReviewerPromptInput {
   operatorAttestations?: OperatorAttestation[];
   /** Name-status paths for the pinned change, including both sides of renames. */
   changedFiles: readonly string[];
+  /** NOT-1404 repair round 2: the coordinator-derived effective visual-review
+   * requirement, already gated on the same applicability result evidence
+   * resolution and the merge hold use (the head changes UI files AND the
+   * repository has a Visual workflow, via
+   * `effectiveReviewerVisualReviewRequirement`). When supplied it is
+   * authoritative — the builder does not recompute the raw NOT-1087 trigger
+   * (front-end path or screenshots mention), which alone would re-impose the
+   * mandatory desktop/375 judgment on heads the gate released. Absent keeps
+   * the raw recomputation below, for callers that never resolved evidence. */
+  visualReviewRequirement?: ReviewerVisualReviewRequirement;
   /** Whether the reviewed repository has a web/visual surface; `false` stops
    * conventional entry names alone (`src/index.js`) from requiring visual
    * review. Absent keeps the conservative default (`true`). */
@@ -1404,11 +1414,17 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   // NOT-1087: the UI visual-review obligation in the common path, rendered
   // every round alongside the verdict rules and independent of optional CI
   // evidence, receipts, PR-body evidence, and Deck availability.
-  const visualReview = reviewerVisualReviewRequirement({
-    acceptanceCriteria: input.taskSnapshot.acceptanceCriteria,
-    changedFiles: input.changedFiles,
-    repoHasWebSurface: input.repoHasWebSurface,
-  });
+  // NOT-1404 repair round 2: the coordinator's effective requirement (already
+  // gated on UI files changed AND a Visual workflow in the repository) wins
+  // when supplied; the raw NOT-1087 recomputation is only the fallback for
+  // callers that never resolved evidence.
+  const visualReview =
+    input.visualReviewRequirement ??
+    reviewerVisualReviewRequirement({
+      acceptanceCriteria: input.taskSnapshot.acceptanceCriteria,
+      changedFiles: input.changedFiles,
+      repoHasWebSurface: input.repoHasWebSurface,
+    });
   parts.push(...visualReviewRequiredSection(visualReview, input));
   // NOT-728: same session scratch root as the developer lane.
   parts.push(SESSION_SCRATCH_PROMPT_LINE);

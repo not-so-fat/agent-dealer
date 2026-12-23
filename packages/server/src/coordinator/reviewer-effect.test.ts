@@ -170,6 +170,7 @@ async function makeIssue(opts: {
   reviewerDeck?: { deckId: string; playbookIds?: string[] };
   autoMerge?: boolean;
   description?: string;
+  acceptanceCriteria?: string;
 } = {}): Promise<string> {
   let dev: { id: string };
   let rev: { id: string };
@@ -193,7 +194,7 @@ async function makeIssue(opts: {
   return createIssue({
     title: "Add widget",
     description: opts.description ?? "Build the widget.",
-    acceptanceCriteria: "Widget renders.",
+    acceptanceCriteria: opts.acceptanceCriteria ?? "Widget renders.",
     repo,
     baseBranch: "main",
     developerAgentId: dev.id,
@@ -1770,4 +1771,67 @@ test("NOT-1087 operator round: a losing attempt cannot overwrite the winner's un
     readVisualEvidenceHold(issueId, headSha),
     "loser pair-complete resolution record must not overwrite the winner's hold"
   );
+});
+
+// NOT-1404 repair round 2: the reviewer prompt and the post-verdict
+// reconciliation must derive their visual-review requirement from the same
+// UI-files-and-Visual-workflow applicability result as evidence resolution
+// and the merge gate. A backend-only head (`src/index.js`) whose acceptance
+// criteria mention screenshots still triggers the raw NOT-1087 requirement,
+// but resolution is `not_applicable` (no UI files), so the spawned reviewer
+// must receive NO mandatory desktop/375 instructions, no post-verdict hold
+// record is persisted for its approval, and the merge gate does not hold.
+test("NOT-1404: backend-only head with screenshots mention gets no visual-review prompt or hold", async () => {
+  const { readVisualEvidenceHold } = await import("./reviewer-visual-evidence.js");
+  const issueId = await makeIssue({
+    acceptanceCriteria: "Runner retries on failure. Attach screenshots if the UI changes.",
+  });
+  const github = fakeGithub();
+  const backendSpawn: SpawnFn = async (input) => {
+    fs.mkdirSync(path.join(input.cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(input.cwd, "src", "index.js"), "export const retry = async () => {};\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "backend change");
+    return { exitCode: 0, transcript: "Implementation conclusion: backend-only retry change.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: backendSpawn, github }));
+  startWorkflow(issueId);
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: backend change did not reach reviewing");
+  const headSha = getIssue(issueId)!.headSha!;
+
+  let seenPrompt = "";
+  const capturingSpawn: ReviewerSpawnFn = async (input) => {
+    seenPrompt = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const fetcher = {
+    async findRunForHead(): Promise<never> {
+      throw new Error("gh run list failed: HTTP 404: workflow visual.yml not found on the default branch");
+    },
+    async downloadArtifact(): Promise<void> {},
+  };
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+  );
+  await pump(1);
+
+  // The prompt carries no mandatory desktop/375 visual-review obligation:
+  // neither the required-judgment section nor the verdict-contract gate.
+  assert.doesNotMatch(seenPrompt, /## Visual review required/);
+  assert.doesNotMatch(seenPrompt, /Visual-review gate/);
+  assert.doesNotMatch(seenPrompt, /pb_ui_principle/);
+  // The approval stands with no operator hold: the only visual record is the
+  // `not_applicable` resolution (required=false, never judged/unjudged), and
+  // the merge-gate reader releases it.
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  const visualRecords = listArtifactsForIssue(issueId).filter((a) => a.kind === "visual_evidence");
+  assert.ok(visualRecords.length >= 1, "expected the resolution record");
+  for (const record of visualRecords) {
+    const content = JSON.parse(record.contentJson!);
+    assert.equal(content.state, "not_applicable");
+    assert.equal(content.visualReviewRequired, false);
+    assert.equal(content.visualReviewJudged, undefined, "no post-verdict visual hold/judged record may be persisted");
+  }
+  assert.equal(readVisualEvidenceHold(issueId, headSha), null);
 });

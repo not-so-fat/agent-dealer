@@ -778,11 +778,12 @@ test("NOT-538: gate reader releases workflow-absent not_applicable, holds missin
   assert.equal(readVisualEvidenceHold(failedIssue, HEAD)!.state, "failed");
 });
 
-// NOT-1087 repair round 3: a required review whose trigger is only the
-// acceptance-criteria screenshots mention (backend changed files, no Visual
-// workflow path) must record `missing` with a hold — never legacy
-// `not_applicable`, which produced no hold and let auto-merge proceed.
-test("NOT-1087: criteria-only screenshots trigger records missing and holds, never not_applicable", async () => {
+// NOT-1404: a head that touches no UI files is never held for visual
+// evidence — even when the acceptance criteria mention screenshots (the
+// NOT-1087 criteria-only trigger) and even in a repository that does have a
+// Visual workflow. The gate needs BOTH UI files changed and a Visual
+// workflow; the criteria mention alone satisfies neither.
+test("NOT-1404: criteria-only screenshots mention with no UI files records not_applicable and never holds", async () => {
   const issueId = makeIssue();
   const worktree = initRepo();
   try {
@@ -796,13 +797,67 @@ test("NOT-1087: criteria-only screenshots trigger records missing and holds, nev
       github: {} as never,
       fetcher: fixtureFetcher({ run: null }),
     });
-    assert.equal(resolved.state, "missing");
-    assert.equal(resolved.visualReviewRequired, true);
-    assert.equal(resolved.has375Screenshot, false);
-    const hold = readVisualEvidenceHold(issueId, HEAD);
-    assert.ok(hold, "criteria-only required review must hold for the operator");
-    assert.equal(hold!.state, "missing");
-    assert.ok(hold!.missingArtifacts.includes("375px-screenshots"));
+    assert.equal(resolved.state, "not_applicable");
+    assert.equal(resolved.uiAffecting, false);
+    assert.equal(resolved.visualReviewRequired, false);
+    assert.equal(readVisualEvidenceHold(issueId, HEAD), null);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// NOT-1404: a repository with no Visual workflow (lookup 404) resolves to
+// `not_applicable` and never holds — even when the NOT-1087 requirement
+// marks the review required (entry-file change in a repo reported as having
+// a web surface, as on agent-runner #68). The merge-gate reader agrees,
+// including for records written before this fix (`missing` with the
+// workflow-absent reason and `visualReviewRequired: true`).
+test("NOT-1404: workflow-not-found 404 resolves not_applicable and releases the gate even when required", async () => {
+  const issueId = makeIssue();
+  const worktree = initRepo();
+  try {
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["src/index.js", "src/retry.js"],
+      acceptanceCriteria: "Runner retries on 429; attach screenshots if the UI changes.",
+      repoHasWebSurface: true,
+      github: {} as never,
+      fetcher: fixtureFetcher({
+        failLookupError:
+          "gh run list failed: HTTP 404: workflow visual.yml not found on the default branch",
+      }),
+    });
+    assert.equal(resolved.state, "not_applicable");
+    assert.equal(resolved.reason, VISUAL_WORKFLOW_ABSENT_REASON);
+    assert.equal(resolved.visualReviewRequired, false);
+    assert.equal(toReviewerVisualEvidenceInput(resolved), undefined);
+    const content = JSON.parse(listArtifactsForIssueByKind(issueId, VISUAL_EVIDENCE_ARTIFACT_KIND)[0]!.contentJson!);
+    assert.equal(content.state, "not_applicable");
+    assert.equal(content.visualReviewRequired, false);
+    assert.equal(readVisualEvidenceHold(issueId, HEAD), null);
+    // A pre-fix record for the same shape (required, pair unavailable,
+    // workflow-absent reason) must also release the gate.
+    const legacyIssue = makeIssue();
+    createIssueArtifact({
+      issueId: legacyIssue,
+      kind: VISUAL_EVIDENCE_ARTIFACT_KIND,
+      content: {
+        headSha: HEAD,
+        uiAffecting: true,
+        state: "missing",
+        reason: `${VISUAL_WORKFLOW_ABSENT_REASON}; required desktop/375 pair unavailable — no current-head screenshots to judge`,
+        runId: null,
+        artifactNames: [],
+        visualReviewRequired: true,
+        hasDesktopScreenshot: false,
+        has375Screenshot: false,
+      },
+      author: "system",
+    });
+    assert.equal(readVisualEvidenceHold(legacyIssue, HEAD), null);
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
   }

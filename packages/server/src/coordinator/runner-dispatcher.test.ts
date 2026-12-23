@@ -157,23 +157,46 @@ function nodePush(prep) {
   if (!prep.branch) throw new Error("workspace_push_denied: detached workspace has no authorized branch");
   xgit(["push", "-q", "origin", "HEAD:refs/heads/" + prep.branch], prep.checkout);
 }
-// Advertised fleet, mirroring the production node service enrolment:
-// capabilities read+write only; the Mac node is a tailnet node.
+// Advertised fleet, mirroring the production node service enrolment plus
+// the NOT-1400 live capability contract: capabilities read+write only, the
+// Mac nodes are tailnet nodes, and each node advertises the launch clients
+// and models it can actually run (models: [null] = CLI default only).
+// node-mac-1 has no Meta credentials, so it can run supported (default
+// model) work but never an Ember-pinned job; node-mac-meta can. The VPS
+// node advertises Ember too, but its host label keeps it out of host:mac
+// placement. A test may drop a fleet.json beside the fake to simulate a
+// live capability refresh (same nodes, new advertisements) with no Dealer
+// config change.
 const FLEET_NODES = [
-  { nodeId: "node-mac-1", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true },
-  { nodeId: "node-vps-1", capabilities: ["read", "write"], labels: { host: "vps" }, tailnet: false },
+  { nodeId: "node-mac-1", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true, clients: ["claude", "codex", "cursor", "muse"], models: [null] },
+  { nodeId: "node-mac-meta", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1"] },
+  { nodeId: "node-vps-1", capabilities: ["read", "write"], labels: { host: "vps" }, tailnet: false, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1", "gpt-5.6-sol"] },
 ];
+function fleetNodes() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(STATE_DIR, "fleet.json"), "utf8"));
+    if (Array.isArray(raw) && raw.length) return raw;
+  } catch { /* default fleet */ }
+  return FLEET_NODES;
+}
 const LAUNCH_RUNTIMES = ["claude", "codex", "cursor", "muse"];
 // Runner placement evaluator (jobs.js claim): a node may claim a job only
-// when it advertises every requested capability; tailnet nodes also
-// require the remote opt-in and an exact effective-label match (job labels
-// over the host:vps default). Returns the claiming node id or null.
+// when it advertises every requested capability AND the job's launch
+// client + model (NOT-1400 live capabilities; an absent job model is the
+// CLI default, advertised as null); tailnet nodes also require the remote
+// opt-in and an exact effective-label match (job labels over the
+// host:vps default) — explicit host labels are never broadened, so a
+// model-capable VPS node never claims a host:mac job. Returns the claiming
+// node id or null.
 function evaluatePlacement(job) {
   const required = (job.constraints && job.constraints.capabilities) || [];
   const jobLabels = (job.constraints && job.constraints.labels) || {};
   const effectiveLabels = { host: "vps", ...jobLabels };
-  for (const node of FLEET_NODES) {
+  const jobModel = job.model === undefined ? null : job.model;
+  for (const node of fleetNodes()) {
     if (!required.every((cap) => node.capabilities.includes(cap))) continue;
+    if (node.clients && !node.clients.includes(job.clientId)) continue;
+    if (node.models && !node.models.includes(jobModel)) continue;
     if (node.tailnet && !(job.constraints && job.constraints.remote === true)) continue;
     if (!Object.entries(effectiveLabels).every(([k, v]) => node.labels[k] === v)) continue;
     return node.nodeId;
@@ -334,6 +357,7 @@ before(() => {
 beforeEach(() => {
   savedEnv = Object.fromEntries(RUNNER_ENV_KEYS.map((k) => [k, process.env[k]]));
   fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ runs: {}, calls: [] }));
+  fs.rmSync(path.join(stateDir, "fleet.json"), { force: true });
   writeScripts({});
   setDown(false);
   process.env.AGENT_DEALER_RUNNER_BIN = fakeBin;
@@ -805,9 +829,12 @@ test("missing grant reference fails closed with runner_auth_not_configured namin
 
 const portableEnv = {
   AGENT_DEALER_RUNNER_PORTABLE: "1",
+} as NodeJS.ProcessEnv;
+// NOT-1401: the former static inventory must have no effect on placement.
+const bogusMacModelsEnv = {
+  AGENT_DEALER_RUNNER_PORTABLE: "1",
   AGENT_DEALER_RUNNER_MAC_MODELS: JSON.stringify([
     { nodeId: "node-mac-1", account: "claude_code", model: null },
-    { nodeId: "wrong-provider", account: "claude_code", model: "muse-ember-1.1" },
     { nodeId: "ember-node", account: "claude_code_meta", model: "muse-ember-1.1" },
   ]),
 } as NodeJS.ProcessEnv;
@@ -839,14 +866,14 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
 
   // Production wire-level: the fields the production portable opt-in
   // supplies drive a real spawn that the fake placement evaluator claims
-  // on the Mac node — capabilities are a subset of what that node
-  // advertises, labels match, and the remote opt-in is present.
+  // on a Mac node — capabilities are a subset of what that node
+  // advertises, labels match, and the remote opt-in is present. No node
+  // is pinned by Dealer (NOT-1401): Runner routes by the host label and
+  // each node's live client/model capabilities (NOT-1400).
   const portable = attemptSession();
-  const fields = portableCodingAttemptFields(
-    { checkoutKind: "managed", repo: "github.com/acme/app", baseSha: BASE_SHA, runtime: "claude_code" },
-    portableEnv
-  );
-  assert.deepEqual(fields, { runnerNodeId: "node-mac-1", portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
+  const portableInput = { checkoutKind: "managed", repo: "github.com/acme/app", baseSha: BASE_SHA, runtime: "claude_code" } as const;
+  const fields = portableCodingAttemptFields(portableInput, portableEnv);
+  assert.deepEqual(fields, { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
   const portableResult = await remoteSpawn()(
     spawnInputFor(portable.session.id, portable.issue.id, { ...fields })
   );
@@ -856,10 +883,44 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   const portableWire = portableRun.job;
   assert.equal(portableWire.constraints.labels.host, "mac");
   assert.equal(portableWire.constraints.remote, true);
-  assert.equal(portableWire.constraints.affinityNodeId, "node-mac-1");
+  assert.equal(portableWire.constraints.affinityNodeId, undefined, "Dealer sends no static node pin");
   assert.deepEqual(portableWire.constraints.capabilities, ["read", "write"]);
-  assert.equal(portableRun.placedNodeId, "node-mac-1", "placement evaluator claimed the portable job on the Mac node");
+  assert.equal(portableRun.placedNodeId, "node-mac-1", "the Mac without Meta remains eligible for supported (default-model) work");
   assert.equal(portableRun.adapterRuntime, "claude");
+
+  // Ember work routes to the capable Mac (node-mac-meta), never to the
+  // Mac without Meta credentials and never broadened onto the
+  // model-capable VPS node its host label excludes.
+  const ember = attemptSession();
+  const emberResult = await remoteSpawn()(
+    spawnInputFor(ember.session.id, ember.issue.id, { ...fields, model: "muse-ember-1.1" })
+  );
+  assert.equal(emberResult.exitCode, 0);
+  const emberRun = readState().runs[`dealer:${ember.session.id}`];
+  assert.equal(emberRun.job.constraints.labels.host, "mac");
+  assert.equal(emberRun.job.model, "muse-ember-1.1");
+  assert.equal(emberRun.placedNodeId, "node-mac-meta", "Runner placed Ember on the eligible Meta-capable Mac");
+
+  // A live capability refresh (node-mac-1 now advertises Ember) enables
+  // Ember on that Mac with no Dealer config change: same fields, same
+  // env — only the node's advertised capabilities moved.
+  fs.writeFileSync(path.join(stateDir, "fleet.json"), JSON.stringify([
+    { nodeId: "node-mac-1", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1"] },
+    { nodeId: "node-mac-meta", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1"] },
+    { nodeId: "node-vps-1", capabilities: ["read", "write"], labels: { host: "vps" }, tailnet: false, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1", "gpt-5.6-sol"] },
+  ]));
+  assert.deepEqual(portableCodingAttemptFields(portableInput, portableEnv), fields, "refresh needed no Dealer config change");
+  const refreshed = attemptSession();
+  const refreshedResult = await remoteSpawn()(
+    spawnInputFor(refreshed.session.id, refreshed.issue.id, { ...fields, model: "muse-ember-1.1" })
+  );
+  assert.equal(refreshedResult.exitCode, 0);
+  assert.equal(
+    readState().runs[`dealer:${refreshed.session.id}`].placedNodeId,
+    "node-mac-1",
+    "after the capability refresh the first Mac claims Ember work"
+  );
+  fs.rmSync(path.join(stateDir, "fleet.json"), { force: true });
 
   // Wire-level: reviewer (control) work stays pinned even if portable is requested
   // through the pure resolver default path — no, portable reviewer is unsafe:
@@ -974,16 +1035,22 @@ test("production portable opt-in helper supplies fields only for eligible manage
   const on = portableEnv;
   // Exactly the capabilities production nodes advertise (read/write):
   // requesting more would leave the job unclaimable on every node.
-  assert.deepEqual(portableCodingAttemptFields(eligible, { AGENT_DEALER_RUNNER_PORTABLE: "1" }), {});
-  assert.deepEqual(portableCodingAttemptFields(eligible, { ...on, AGENT_DEALER_RUNNER_MAC_MODELS: "bad" }), {});
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "unknown" }, on), {});
-  assert.equal(portableCodingAttemptFields({ ...eligible, model: "muse-ember-1.1" }, on).runnerNodeId, "ember-node");
-  assert.deepEqual(portableCodingAttemptFields(eligible, on), {
-    runnerNodeId: "node-mac-1",
-    portable: true,
-    runnerWorkspace: "disposable-repo",
+  // NOT-1401: no static Mac/model inventory gates portable placement —
+  // the former AGENT_DEALER_RUNNER_MAC_MODELS variable has no effect
+  // (valid, invalid, or pinning values all yield the same fields, with
+  // no node pin), and Dealer does not gate on the model at all: Runner
+  // enforces live client/model eligibility (NOT-1400).
+  const expectedFields = {
+    portable: true as const,
+    runnerWorkspace: "disposable-repo" as const,
     runnerCapabilities: ["read", "write"],
-  });
+  };
+  assert.deepEqual(portableCodingAttemptFields(eligible, { AGENT_DEALER_RUNNER_PORTABLE: "1" }), expectedFields);
+  assert.deepEqual(portableCodingAttemptFields(eligible, { ...on, AGENT_DEALER_RUNNER_MAC_MODELS: "bad" }), expectedFields, "former MAC_MODELS var (invalid) has no effect");
+  assert.deepEqual(portableCodingAttemptFields(eligible, bogusMacModelsEnv), expectedFields, "former MAC_MODELS var (pinning list) has no effect");
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "muse-ember-1.1" } as any, on), expectedFields, "Ember is routed by Runner capabilities, not a Dealer list");
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "unknown" } as any, on), expectedFields, "Dealer does not second-guess Runner eligibility");
+  assert.deepEqual(portableCodingAttemptFields(eligible, on), expectedFields);
   assert.deepEqual([...PORTABLE_RUNNER_CAPABILITIES].sort(), ["read", "write"]);
   assert.deepEqual(portableCodingAttemptFields(eligible, {}), {}, "env opt-in off keeps host:vps");
   assert.deepEqual(portableCodingAttemptFields({ ...eligible, operatorRound: true }, on), {}, "operator/control rounds stay pinned");

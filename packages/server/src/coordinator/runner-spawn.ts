@@ -52,7 +52,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { capacityAccountKey } from "@agent-dealer/shared";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import {
@@ -222,7 +221,6 @@ export function isPortableRunnerEnabled(env: NodeJS.ProcessEnv = process.env): b
 }
 
 export interface PortableCodingAttemptInput {
-  model?: string | null;
   /** Operator rounds are control work and stay pinned to host:vps. */
   operatorRound?: boolean | null;
   /** Coordinator checkout class: only a managed (disposable repo) checkout is portable. */
@@ -240,36 +238,27 @@ export interface PortableCodingAttemptInput {
  * repo, exact base SHA, node-runnable runtime). Anything else returns no
  * fields, so the attempt stays pinned to `host:vps` — portable fields are
  * never supplied for reviewer/operator/control or local-path work.
+ *
+ * NOT-1401: Dealer carries no per-node model inventory. Which Macs can run
+ * which client/model is Runner's live advertised capability contract
+ * (NOT-1400): nodes report the clients/models they can actually run and
+ * the Runner placement evaluator enforces eligibility, so a Mac without
+ * Meta credentials simply never claims an Ember job but stays eligible
+ * for supported work, and a capability refresh on that Mac enables Ember
+ * there with no Dealer config change. Dealer therefore sends no node pin;
+ * the `host:mac` label plus the job's client/model are the routing inputs.
  */
 export function portableCodingAttemptFields(
   input: PortableCodingAttemptInput,
   env: NodeJS.ProcessEnv = process.env
-): { runnerNodeId: string; portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
+): { portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
   if (!isPortableRunnerEnabled(env) || input.operatorRound === true) return {};
   if (input.checkoutKind !== "managed") return {};
   if (!canonicalRunnerRepository(input.repo ?? null)) return {};
   if (!input.baseSha || !SHA40_RE.test(input.baseSha)) return {};
-  const { runtime, model = null } = input;
+  const { runtime } = input;
   if (runtime !== "claude_code" && runtime !== "codex_local" && runtime !== "cursor_local") return {};
-
-  // Runner advertises read/write, not provider credentials. Match the frozen
-  // account and exact model together on one operator-attested Mac. A null
-  // model explicitly permits the CLI default, never an arbitrary model pin.
-  let inventory: unknown;
-  try {
-    inventory = JSON.parse(env.AGENT_DEALER_RUNNER_MAC_MODELS ?? "[]");
-  } catch {
-    return {};
-  }
-  if (!Array.isArray(inventory)) return {};
-  const account = capacityAccountKey(runtime, model);
-  const match = inventory.find(entry =>
-    entry?.account === account && entry.model === model &&
-    typeof entry.nodeId === "string" && entry.nodeId.trim() !== ""
-  );
-  if (!match) return {};
   return {
-    runnerNodeId: match.nodeId.trim(),
     portable: true,
     runnerWorkspace: "disposable-repo",
     runnerCapabilities: [...PORTABLE_RUNNER_CAPABILITIES],
@@ -321,7 +310,6 @@ export interface RunnerJobV1 {
   placement?: RunnerPlacement;
   /** Declared Runner capabilities (required for host:mac placement). */
   capabilities?: string[];
-  affinityNodeId?: string;
 }
 
 export interface RunnerJobResult {
@@ -663,9 +651,10 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     labels: { host: placement === "host:mac" ? "mac" : "vps" },
   };
   if (placement === "host:mac") {
-    if (!job.affinityNodeId?.trim()) throw new Error("unsafe portable runner placement: missing compatible node");
+    // No node pin (NOT-1401): the host label routes to Macs and Runner's
+    // placement evaluator enforces each node's live client/model
+    // capabilities (NOT-1400) — Dealer holds no static Mac/model list.
     constraints.remote = true;
-    constraints.affinityNodeId = job.affinityNodeId;
   }
   // One predicate for both effort positions (top-level and dealerJob):
   // effort rides the wire only as a non-empty string. Null, "" and
@@ -1439,7 +1428,6 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
     placement,
-    ...(placement === "host:mac" ? { affinityNodeId: input.runnerNodeId } : {}),
     capabilities: [...(input.runnerCapabilities ?? [])],
   };
 }
