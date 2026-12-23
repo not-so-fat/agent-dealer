@@ -290,7 +290,7 @@ test("NOT-354: checks_wait clean sync merges the base and plain-pushes, then nev
   }
 });
 
-test("NOT-354: checks_wait textual conflict aborts without pushing, one repair round queues on the leased item, then escalates once with the files", async () => {
+test("NOT-354: checks_wait textual conflict commits a marked merge without pushing, one pinned repair round queues on the leased item, then escalates once with the files", async () => {
   const { origin, local, baseMovedSha } = initChecksWaitRepos(true);
   const { issueId, instanceId } = developingIssueIn(local);
   const calls = recordGit();
