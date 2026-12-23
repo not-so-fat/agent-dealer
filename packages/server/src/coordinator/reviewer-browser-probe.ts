@@ -32,6 +32,7 @@
 //   viewport plus (browser launched OR coordinator-preview artifacts present);
 // - executed cleanly but the capability is unavailable → `blocked` (a
 //   verification-routing state, never a coding defect).
+import { sessionReport } from "../runners/session-report.js";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -377,19 +378,8 @@ export function buildReviewerBrowserProbePrompt(opts: ProbePromptOptions): strin
  * the harness then records `not_run`, never a partial pass.
  */
 export function parseReviewerBrowserProbeReport(transcript: string): ReviewerBrowserProbeReport | null {
-  const trimmed = transcript.trim();
-  if (!trimmed) return null;
-  const fenceMatch = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/);
-  const candidates = fenceMatch?.[1] ? [fenceMatch[1], trimmed] : [trimmed];
-  for (const candidate of candidates) {
-    try {
-      const parsed = ReviewerBrowserProbeReport.safeParse(JSON.parse(candidate));
-      if (parsed.success) return parsed.data;
-    } catch {
-      // try next candidate
-    }
-  }
-  return null;
+  const parsed = ReviewerBrowserProbeReport.safeParse(sessionReport(transcript));
+  return parsed.success ? parsed.data : null;
 }
 
 /** Canonical JSON: recursively sorted keys, 2-space indent, trailing newline. */

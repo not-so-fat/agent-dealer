@@ -1,3 +1,4 @@
+import { sessionReport } from "../runners/session-report.js";
 import { z } from "zod";
 
 export const ReviewerVerdict = z.enum(["approved", "changes_requested", "escalated"]);
@@ -107,45 +108,11 @@ export function normalizeReviewerResult(raw: ReviewerResult): ReviewerResult {
   return withoutQuestion;
 }
 
-/** Runner sends normalized events. Older Dealer logs joined them without
- * newlines. Match the next object's unescaped key so braces inside message
- * or tool strings cannot split a record. Never take a verdict from a tool. */
-function reviewerText(text: string): string {
-  if (!text.startsWith("{")) return text;
-  let answer: string | undefined;
-  for (const record of text.split(/(?<=})\s*(?=\{"(?:runtime|kind)":)/)) {
-    try {
-      const event = JSON.parse(record);
-      if (!event.kind) return text;
-      // Codex ends with a textless result. Other adapters can put the
-      // final answer on the result itself. Only use the latest answer.
-      if (event.kind === "message" || (event.kind === "result" && event.text)) {
-        answer = typeof event.text === "string" ? event.text : "";
-      }
-    } catch {
-      return text;
-    }
-  }
-  return answer?.trim() ?? text;
-}
-
-/** Mirrors the plan-triage/reflect JSON-fence parsing pattern already used elsewhere. */
 export function parseReviewerResult(
   text: string,
   options: { normalize?: boolean } = {}
 ): ReviewerResult | null {
-  const trimmed = reviewerText(text.trim());
-  const fenceMatch = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/);
-  const candidates = [fenceMatch?.[1] ?? trimmed, trimmed];
-  for (const candidate of candidates) {
-    try {
-      const parsed = ReviewerResult.safeParse(JSON.parse(candidate));
-      if (parsed.success) {
-        return options.normalize === false ? parsed.data : normalizeReviewerResult(parsed.data);
-      }
-    } catch {
-      // try next candidate
-    }
-  }
-  return null;
+  const parsed = ReviewerResult.safeParse(sessionReport(text));
+  if (!parsed.success) return null;
+  return options.normalize === false ? parsed.data : normalizeReviewerResult(parsed.data);
 }

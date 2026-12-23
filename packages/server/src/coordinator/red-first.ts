@@ -1,11 +1,12 @@
 // packages/server/src/coordinator/red-first.ts
 //
 // NOT-1250: record-only handling of the developer's ````red-first proof
-// block. Extraction follows the pr-description pattern (last four-backtick
+// block. Extraction follows the pr-description pattern (last fenced
 // block wins); the parsed outcome is stored as a `red_first_proof` issue
 // artifact bound to the head the round published. A missing or malformed
 // block never fails, retries or escalates the round — it is only recorded
 // here for the reviewer follow-up ticket to enforce.
+import { namedBlock, sessionReport } from "../runners/session-report.js";
 import { z } from "zod";
 import {
   RedFirstProofArtifact,
@@ -20,12 +21,9 @@ import {
 
 export const RED_FIRST_PROOF_KIND = "red_first_proof";
 
-/** Raw contents of the last four-backtick `red-first` block, or null when absent. */
+/** Raw contents of the last fenced `red-first` block, or null when absent. */
 export function extractRedFirstBlock(transcript: string): string | null {
-  const blocks = transcript.matchAll(/^````red-first[ \t]*\r?\n([\s\S]*?)^````[ \t]*(?:\r?\n|$)/gm);
-  let last: string | null = null;
-  for (const block of blocks) last = (block[1] ?? "").replace(/\r?\n$/, "");
-  return last;
+  return namedBlock(transcript, "red-first");
 }
 
 /** Payload-free one-line rendering of a schema issue: field path + types only. */
@@ -64,12 +62,8 @@ type ParsedRedFirstBlock =
 
 function parseRedFirstBlock(block: string | null): ParsedRedFirstBlock {
   if (block === null) return { state: "missing" };
-  let json: unknown;
-  try {
-    json = JSON.parse(block);
-  } catch {
-    return { state: "malformed", error: "the red-first block is not valid JSON" };
-  }
+  const json = sessionReport(block);
+  if (json === undefined) return { state: "malformed", error: "the red-first block is not valid JSON" };
   const parsed = RedFirstProofSchema.safeParse(json);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];

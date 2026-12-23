@@ -1,3 +1,4 @@
+import { sessionReport } from "./session-report.js";
 import { ReflectProposalSchema, type PlaybookPatchContent, type PlaybookPatchTrigger, type Run } from "@agent-dealer/shared";
 import { addArtifact } from "../repository/runs.js";
 import {
@@ -16,18 +17,8 @@ export interface ReflectOpts {
 }
 
 function parseReflectProposal(text: string) {
-  const trimmed = text.trim();
-  const jsonFence = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/);
-  const candidates = [jsonFence?.[1] ?? trimmed, trimmed];
-  for (const candidate of candidates) {
-    try {
-      const parsed = ReflectProposalSchema.safeParse(JSON.parse(candidate));
-      if (parsed.success) return parsed.data;
-    } catch {
-      // try next
-    }
-  }
-  return null;
+  const parsed = ReflectProposalSchema.safeParse(sessionReport(text));
+  return parsed.success ? parsed.data : null;
 }
 
 export async function runReflect(run: Run, opts: ReflectOpts): Promise<void> {

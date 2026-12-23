@@ -13,6 +13,7 @@
 // Deps are an injectable seam so tests exercise real git/verification logic against a
 // temp repo while faking the two pieces that would otherwise cost money or need network:
 // the agent session itself (`spawn`) and GitHub (`github`).
+import { namedBlock, sessionAnswer } from "../runners/session-report.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -376,11 +377,9 @@ function extractConclusion(transcript: string): string {
   return trimmed.length > 4000 ? trimmed.slice(-4000) : trimmed;
 }
 
-/** Full contents of the last valid four-backtick `pr-description` block. */
+/** Full contents of the last valid fenced `pr-description` block. */
 export function extractPrDescription(transcript: string): string | null {
-  const blocks = transcript.matchAll(/^````pr-description[ \t]*\r?\n([\s\S]*?)^````[ \t]*(?:\r?\n|$)/gm);
-  let last: string | null = null;
-  for (const block of blocks) last = (block[1] ?? "").replace(/\r?\n$/, "");
+  const last = namedBlock(transcript, "pr-description");
   return last?.trim() ? last : null;
 }
 
@@ -2556,7 +2555,8 @@ export async function runDeveloperEffect(
     // NOT-961: operator rounds publish only redacted text on every evidence surface;
     // the structured report below is still parsed from the raw transcript (and
     // redacted itself before persistence), since redaction may alter its JSON.
-    const evidenceTranscript = operatorRound ? redactSensitive(spawned.transcript) : spawned.transcript;
+    const answer = sessionAnswer(spawned.transcript);
+    const evidenceTranscript = operatorRound ? redactSensitive(answer) : answer;
     const prDescription = extractPrDescription(evidenceTranscript);
     if (operatorRound) {
       // Persisted as soon as the session completes, so a publish-only retry of this
