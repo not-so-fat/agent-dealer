@@ -118,9 +118,9 @@ test("NOT-215: GET /api/queue/status reports the truthful admission read model",
     waiting: 0,
     limit: 1,
     maxActiveIssues: 1,
-    // NOT-378: default five-process ceiling, options 1–5.
-    ceiling: 5,
-    options: [1, 2, 3, 4, 5],
+    // 2026-12-22: no local spawn bound by default; the UI offers 1–10.
+    ceiling: 10,
+    options: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     overCap: false,
   });
   await f.close();
@@ -189,7 +189,7 @@ test("NOT-1305: PUT /api/queue/settings rejects non-positive/non-integer values 
     assert.equal(put.statusCode, 200, `accepts ${value}`);
     assert.equal(put.json().maxActiveIssues, value);
     assert.equal(put.json().limit, value, `limit is the owner WIP setting for ${value}`);
-    assert.equal(put.json().ceiling, value);
+    assert.equal(put.json().ceiling, Math.max(10, value));
   }
   const after = await f.inject({ method: "GET", url: "/api/queue/status" });
   assert.equal(after.json().maxActiveIssues, 99);
@@ -210,8 +210,8 @@ test("no Runner capacity clamp: with the Runner enabled and no capacity reading,
     assert.equal(res.statusCode, 200);
     assert.equal(res.json().maxActiveIssues, 4);
     assert.equal(res.json().limit, 4);
-    assert.equal(res.json().ceiling, 5);
-    assert.deepEqual(res.json().options, [1, 2, 3, 4, 5]);
+    assert.equal(res.json().ceiling, 10);
+    assert.deepEqual(res.json().options, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
     const status = await f.inject({ method: "GET", url: "/api/queue/status" });
     assert.equal(status.json().limit, 4);
