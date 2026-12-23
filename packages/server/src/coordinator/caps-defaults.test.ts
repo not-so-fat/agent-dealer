@@ -25,7 +25,7 @@ const {
   maxAliveHoldMsFor,
   DEFAULT_SESSION_HANG_GUARD_MS,
 } = await import("./session-timeouts.js");
-const { maxConcurrentSpawns, acquireSpawnSlot, releaseSpawnSlot, currentActiveSpawnCount } = await import(
+const { acquireSpawnSlot, releaseSpawnSlot, currentActiveSpawnCount } = await import(
   "../runners/process-registry.js"
 );
 const { workerSpawnCeiling, admissionLimitOptions, DEFAULT_ADMISSION_OFFER_MAX } = await import(
@@ -46,7 +46,7 @@ test("session wall clocks default to a 6-hour hang guard, not a work limit", () 
 });
 
 test("local spawns have no default cap", async () => {
-  assert.equal(maxConcurrentSpawns(), Infinity);
+  process.env.MAX_CONCURRENT_RUNS = "1";
   for (let i = 0; i < 12; i += 1) await acquireSpawnSlot();
   assert.equal(currentActiveSpawnCount(), 12, "twelve spawns run at once without waiting");
   for (let i = 0; i < 12; i += 1) releaseSpawnSlot();
@@ -58,7 +58,7 @@ test("admission UI offers a finite range when no local bound is set", () => {
   assert.equal(admissionLimitOptions().length, DEFAULT_ADMISSION_OFFER_MAX);
   process.env.MAX_CONCURRENT_RUNS = "3";
   try {
-    assert.equal(workerSpawnCeiling(), 3, "an explicit bound still narrows the offer range");
+    assert.equal(workerSpawnCeiling(), 10, "legacy settings are ignored");
   } finally {
     delete process.env.MAX_CONCURRENT_RUNS;
   }

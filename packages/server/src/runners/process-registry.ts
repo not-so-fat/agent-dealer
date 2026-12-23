@@ -4,32 +4,17 @@ const activeChildren = new Map<string, ChildProcess>();
 const activeLogPaths = new Map<string, string>();
 
 let activeSpawnCount = 0;
-const spawnWaiters: Array<() => void> = [];
-
-/** Local CLI spawn bound: none by default (2026-12-22); `MAX_CONCURRENT_RUNS` opts in. */
-export function maxConcurrentSpawns(): number {
-  return Number(process.env.MAX_CONCURRENT_RUNS ?? Infinity);
-}
-
-/** NOT-1305: live local spawn occupancy, for admission's default free-weight reading. */
+/** Live local spawn occupancy for diagnostics only. */
 export function currentActiveSpawnCount(): number {
   return activeSpawnCount;
 }
 
 export async function acquireSpawnSlot(): Promise<void> {
-  const max = maxConcurrentSpawns();
-  if (activeSpawnCount < max) {
-    activeSpawnCount++;
-    return;
-  }
-  await new Promise<void>((resolve) => spawnWaiters.push(resolve));
   activeSpawnCount++;
 }
 
 export function releaseSpawnSlot(): void {
   activeSpawnCount = Math.max(0, activeSpawnCount - 1);
-  const next = spawnWaiters.shift();
-  if (next) next();
 }
 
 // Per-repository serialization for `git worktree add/remove/prune`. Two coordinator

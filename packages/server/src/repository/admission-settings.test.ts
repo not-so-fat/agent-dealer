@@ -23,7 +23,7 @@ const {
   workerSpawnCeiling,
 } = await import("./admission-settings.js");
 const { coordinatorConfig } = await import("../coordinator/worker-loop.js");
-const { maxConcurrentSpawns } = await import("../runners/process-registry.js");
+const registry = await import("../runners/process-registry.js");
 
 before(() => migrate());
 
@@ -114,10 +114,10 @@ test("range rejection names the lower bound only; six is valid WIP now", () => {
   );
 });
 
-test("NOT-1305: values above the local spawn bound persist; live capacity clamps at admission", () => {
+test("NOT-1305: values above the local spawn bound persist; legacy settings are ignored", () => {
   process.env.MAX_COORDINATOR_CONCURRENCY = "1";
-  assert.equal(workerSpawnCeiling(), 1);
-  assert.deepEqual(admissionLimitOptions(), [1]);
+  assert.equal(workerSpawnCeiling(), 10);
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   assert.equal(setMaxActiveIssues(2), 2, "owner WIP is not rejected against the local bound");
   assert.equal(getMaxActiveIssues(), 2);
 });
@@ -127,34 +127,34 @@ test("2026-12-22: with no overrides the local bounds are unlimited and the UI of
   assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 });
 
-test("NOT-1305: a lower coordinator bound clamps the local bound and options to 3, not the WIP setting", () => {
+test("NOT-1305: legacy coordinator setting does not change the menu or WIP", () => {
   process.env.MAX_COORDINATOR_CONCURRENCY = "3";
-  assert.equal(workerSpawnCeiling(), 3);
-  assert.deepEqual(admissionLimitOptions(), [1, 2, 3]);
+  assert.equal(workerSpawnCeiling(), 10);
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   assert.equal(setMaxActiveIssues(3), 3);
-  assert.equal(setMaxActiveIssues(4), 4, "WIP above the local bound persists; admission clamps live");
+  assert.equal(setMaxActiveIssues(4), 4, "WIP above the local bound persists");
   assert.equal(getMaxActiveIssues(), 4);
 });
 
-test("NOT-1305: a lower spawn bound clamps the local bound and options to 2, not the WIP setting", () => {
+test("NOT-1305: legacy spawn setting does not change the menu or WIP", () => {
   process.env.MAX_CONCURRENT_RUNS = "2";
-  assert.equal(workerSpawnCeiling(), 2);
-  assert.deepEqual(admissionLimitOptions(), [1, 2]);
+  assert.equal(workerSpawnCeiling(), 10);
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   assert.equal(setMaxActiveIssues(2), 2);
-  assert.equal(setMaxActiveIssues(3), 3, "WIP above the local bound persists; admission clamps live");
+  assert.equal(setMaxActiveIssues(3), 3, "WIP above the local bound persists");
   assert.equal(getMaxActiveIssues(), 3);
 });
 
-test("the ceiling is the lower of the coordinator and spawn bounds", () => {
+test("combined legacy settings cannot narrow the menu", () => {
   assert.equal(workerSpawnCeiling(), 10, "no bound set: the UI offer default");
   assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   process.env.MAX_COORDINATOR_CONCURRENCY = "3";
   process.env.MAX_CONCURRENT_RUNS = "2";
-  assert.equal(workerSpawnCeiling(), 2, "the minimum of the two bounds wins");
-  assert.deepEqual(admissionLimitOptions(), [1, 2]);
+  assert.equal(workerSpawnCeiling(), 10, "obsolete bounds are ignored");
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   process.env.MAX_CONCURRENT_RUNS = "4";
-  assert.equal(workerSpawnCeiling(), 3);
-  assert.deepEqual(admissionLimitOptions(), [1, 2, 3]);
+  assert.equal(workerSpawnCeiling(), 10);
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 });
 
 test("NOT-1305: the effective WIP bound is the persisted setting even when the local bound drops", () => {
@@ -166,6 +166,6 @@ test("NOT-1305: the effective WIP bound is the persisted setting even when the l
 
 test("2026-12-22: authoritative local runtime defaults carry no coordinator or spawn cap", () => {
   assert.equal(workerSpawnCeiling(), 10, "UI offer range only");
-  assert.equal(coordinatorConfig.maxConcurrency, Infinity);
-  assert.equal(maxConcurrentSpawns(), Infinity);
+  assert.equal("maxConcurrency" in coordinatorConfig, false);
+  assert.equal("maxConcurrentSpawns" in registry, false);
 });
