@@ -635,6 +635,11 @@ async function reconcilePrHead(
 
 /**
  * NOT-1403: promotion of an existing draft PR before its checks poll.
+ * (This also satisfies the NOT-1401 repair round that first added a
+ * conditional variant of this promotion on the placement branch: the
+ * merge with main kept this fail-closed form as the single mechanism —
+ * re-read + identity validation + `acceptSkipped: false` — instead of
+ * running both promotions.)
  *
  * PR creation opens ready only when the trusted base is *recognized* as
  * draft-skipping; a PR opened as a draft before that detection existed (or
@@ -2211,7 +2216,6 @@ export async function runDeveloperEffect(
           repo: issue.repo,
           baseSha: runnerBaseSha,
           runtime,
-          model: agentModel,
         }),
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,
