@@ -63,6 +63,7 @@ const {
   RUNNER_POLL_INTERVAL_ENV,
   RunnerConfigError,
   RunnerTransientError,
+  RunnerUnknownStatusError,
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   getRunnerJobClient,
@@ -71,6 +72,7 @@ const {
   readRunnerState,
   resolveRunnerPlacement,
   resolveRunnerPollIntervalMs,
+  toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
 
@@ -441,6 +443,10 @@ test("submit, cursor poll and success drive the production adapter with stable i
   // must name the claude launch runtime there, not a Dealer catch-all.
   assert.equal(wire.clientId, "claude");
   assert.equal(run.adapterRuntime, "claude", "fake node selected the claude adapter from clientId");
+  // NOT-1389: the wire job carries the attempt's real deck (never a
+  // hard-coded fallback) and a top-level effort field.
+  assert.equal(wire.deckId, "deck-fixture-1");
+  assert.equal(wire.effort, null, "top-level effort is sent (null = runtime default)");
   assert.equal(run.placedNodeId, "node-vps-1", "placement evaluator claimed the job on the VPS node");
   assert.deepEqual(wire.requiredScopes, ["job.edit"]);
   assert.equal(wire.workspace.repository, "acme/app");
@@ -1002,6 +1008,82 @@ test("NOT-1391: Runner poll interval defaults to at least 2s and is configurable
   assert.equal(result.exitCode, 0);
   assert.deepEqual(sleeps, [DEFAULT_RUNNER_POLL_INTERVAL_MS]);
   assert.equal(readRunnerState(session.id)?.cursor, 1);
+});
+
+test("NOT-1389: queued reason exposed, unknown status is a named error, wire effort is top-level and deck is required", async () => {
+  const { issue, session } = attemptSession();
+  const config = { bin: fakeBin, ownerId: OWNER_ID, grantId: GRANT_ID, accountId: OWNER_ID };
+  const baseJob: any = {
+    version: 1,
+    jobId: `dealer:${session.id}`,
+    issueId: issue.id,
+    attemptId: session.id,
+    role: "developer",
+    repo: "github.com/acme/app",
+    baseSha: BASE_SHA,
+    ref: `refs/heads/runner/${issue.id}/${session.id}`,
+    realBranch: null,
+    runtime: "claude_code",
+    model: null,
+    effort: "high",
+    permissionPolicy: roleCeiling("developer"),
+    deckId: "deck-fixture-1",
+    deckCorrelationId: null,
+    deckGrantProfile: "edit",
+    prompt: "direct",
+    timeoutMs: 5000,
+  };
+  // Wire mapping: top-level effort carries the frozen profile effort; the
+  // deck is the attempt's real deck, never a hard-coded fallback.
+  const wire = toRunnerWireJob(baseJob, config);
+  assert.equal(wire.effort, "high", "top-level effort on the wire job");
+  assert.equal(wire.deckId, "deck-fixture-1");
+  assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
+  assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");
+
+  // Minimal fake CLI speaking just enough of the wire contract: submit
+  // answers queued with the wait reason ONLY on the queued status event
+  // (no top-level reason); status answers an unknown status string.
+  const dir = fs.mkdtempSync(path.join(scratch, "wire-fake-"));
+  const bin = path.join(dir, "agent-runner-wire-fake");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+function enc(jobId, afterSeq) { return "v1." + Buffer.from(JSON.stringify({ jobId, afterSeq }), "utf8").toString("base64url"); }
+const argv = process.argv.slice(2);
+if (argv[0] === "submit") {
+  const job = JSON.parse(fs.readFileSync(argv[argv.indexOf("--job") + 1], "utf8"));
+  const body = { jobId: job.id, status: "queued", seq: 1, ts: 1700000001000, cursor: enc(job.id, 1), events: [{ contractVersion: "1.0.0", eventId: "evt-wire-1", jobId: job.id, attemptId: "attempt-fixture-1", nodeId: "node-fixture-1", seq: 1, ts: 1700000001000, fencingToken: 1, kind: "status", payload: { status: "queued", reason: "awaiting-node-capacity" } }] };
+  process.stdout.write(JSON.stringify(body) + "\\n");
+} else if (argv[0] === "status") {
+  const jobId = argv[1];
+  process.stdout.write(JSON.stringify({ jobId, status: "mystery-status", seq: 1, ts: 1700000001000, cursor: enc(jobId, 0), events: [] }) + "\\n");
+} else {
+  process.exit(1);
+}
+`;
+  fs.writeFileSync(bin, script, { mode: 0o755 });
+  process.env.AGENT_DEALER_RUNNER_BIN = bin;
+  const client = getRunnerJobClient();
+
+  const view = await client.submit(baseJob);
+  assert.equal(view.status, "queued");
+  assert.equal((view as any).queuedReason, "awaiting-node-capacity", "queued status event reason is exposed");
+  assert.equal(view.error, "awaiting-node-capacity");
+
+  await assert.rejects(
+    client.get(baseJob.jobId, 0),
+    (err: any) =>
+      err instanceof RunnerUnknownStatusError &&
+      err.name === "RunnerUnknownStatusError" &&
+      /runner_unknown_status/.test(err.message) &&
+      /mystery-status/.test(err.message),
+    "unknown status throws a named error instead of mapping to queued"
+  );
+  await assert.rejects(
+    client.submit({ ...baseJob, jobId: "dealer:missing-deck", deckId: null }),
+    /deck/,
+    "submitting without a deck fails before any CLI invocation"
+  );
 });
 
 test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", () => {
