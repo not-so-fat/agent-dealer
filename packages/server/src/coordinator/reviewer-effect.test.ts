@@ -621,6 +621,328 @@ test("draft-skip CI runs before review and the reviewer sees the result for the 
   assert.equal(getIssue(issueId)!.status, "final_review");
 });
 
+test("NOT-1403: an existing draft PR is marked ready before review and the reviewer sees completed checks for the final head", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  // Existing-draft fixture: unlike the create-time path above, this PR was
+  // opened as a draft (fakeGithub always drafts) and its checks read
+  // "skipped" while draft. The coordinator must mark it ready itself and
+  // wait for the ready-head run — never hand skipped evidence to review,
+  // and never raise an operator_verification action asking a human to.
+  let draft = true;
+  let markReadyCalls = 0;
+  const view = github.viewPr;
+  github.viewPr = async (input) => {
+    const pr = await view(input);
+    return pr && { ...pr, isDraft: draft };
+  };
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    draft = false;
+  };
+  github.checksSnapshot = async () => (draft ? "skipped" : "success");
+  await advanceToReviewing(issueId, github);
+
+  assert.equal(markReadyCalls, 1, "coordinator marked the existing draft ready at publish");
+  assert.equal(draft, false);
+  const headSha = getIssue(issueId)!.headSha!;
+  const evidence = listArtifactsForIssue(issueId).find((a) => a.kind === "checks_evidence");
+  assert.ok(evidence, "the ready-head poll persists checks_evidence");
+  assert.equal(JSON.parse(evidence!.contentJson!).snapshot, "success");
+  assert.equal(JSON.parse(evidence!.contentJson!).headSha, headSha, "evidence is pinned to the final head");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "operator_verification").length,
+    0,
+    "skipped-on-draft CI raises no operator_verification action"
+  );
+
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+
+  assert.ok(
+    captured.includes(`success (at ${headSha.slice(0, 8)})`),
+    `expected completed CI for the final head in the reviewer prompt, draft=${draft}`
+  );
+  assert.ok(!captured.includes("skipped (at"), "the reviewer never receives the stale skipped draft snapshot");
+  assert.equal(markReadyCalls, 1, "promotion happens once, before review");
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "operator_verification").length,
+    0
+  );
+});
+
+test("NOT-1403 repair: ready-head checks that never complete defer review instead of spawning on stale evidence", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  let draft = false;
+  let markReadyCalls = 0;
+  const view = github.viewPr;
+  github.viewPr = async (input) => {
+    const pr = await view(input);
+    return pr && { ...pr, isDraft: draft };
+  };
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    draft = false;
+  };
+  await advanceToReviewing(issueId, github);
+  const headSha = getIssue(issueId)!.headSha!;
+  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxFactory = reviewerCtxFactory(issueId);
+  setWorkItemLease(item.id, "token-checks-wait");
+
+  let spawnCalls = 0;
+  const spySpawn: ReviewerSpawnFn = async (input) => {
+    spawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+
+  // The PR was re-drafted by hand after the developer handoff, and marking
+  // it ready itself fails: review must wait (checks_pending deferral),
+  // never spawn on the previously recorded evidence.
+  draft = true;
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    throw new Error("gh pr ready failed");
+  };
+  const failedReady = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spySpawn,
+    github,
+  });
+  assert.equal(failedReady.kind, "checks_pending", "a failed ready operation defers review");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn when ready-head checks are unproven");
+  if (failedReady.kind === "checks_pending") {
+    assert.deepEqual(
+      routeReviewerOutcome(failedReady, { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3 }, headSha),
+      { next: "defer_work", reason: failedReady.reason }
+    );
+  }
+
+  // Ready promotion succeeds but no ready-head run ever starts (the rollup
+  // keeps showing the stale skipped draft snapshot): still no spawn.
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    draft = false;
+  };
+  github.checksSnapshot = async () => "skipped";
+  const skippedWait = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spySpawn,
+    github,
+  });
+  assert.equal(skippedWait.kind, "checks_pending", "a persistent skipped snapshot after ready defers review");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn on a stale skipped snapshot");
+  assert.ok(markReadyCalls >= 2, "coordinator attempted the draft→ready promotion");
+
+  // Unpinned terminal evidence (a legacy/malformed artifact with no headSha)
+  // is not proof for the pinned head: if the live PR read then fails, review
+  // must defer instead of proceeding to final review on that evidence.
+  const wrappedView = github.viewPr;
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "success", prNumber: getIssue(issueId)!.prNumber },
+  });
+  github.viewPr = async () => {
+    throw new Error("gh pr view failed");
+  };
+  const unpinnedWait = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spySpawn,
+    github,
+  });
+  assert.equal(unpinnedWait.kind, "checks_pending", "unpinned terminal evidence defers review when the PR cannot be read");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn on unpinned terminal evidence");
+  github.viewPr = wrappedView;
+
+  // The deferred retry (payload carries checksWaitStartedAt) re-polls the
+  // now-ready PR and only then spawns, with completed checks for the
+  // pinned head in the prompt.
+  github.checksSnapshot = async () => "success";
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const retryCtx = ctxFactory("token-checks-wait");
+  const waitStartedAt = skippedWait.kind === "checks_pending" ? skippedWait.waitStartedAt : new Date().toISOString();
+  retryCtx.workItem = {
+    ...retryCtx.workItem,
+    payloadJson: JSON.stringify({
+      ...(JSON.parse(retryCtx.workItem.payloadJson ?? "{}") as Record<string, unknown>),
+      checksWaitStartedAt: waitStartedAt,
+    }),
+  };
+  const retried = await runReviewerEffect(retryCtx, { deckCallTool: okDeckCallTool, spawn: capturing, github });
+  assert.equal(retried.kind, "verdict");
+  assert.ok(
+    captured.includes(`success (at ${headSha.slice(0, 8)})`),
+    "the deferred retry reviews only with completed checks for the pinned head"
+  );
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "operator_verification").length,
+    0,
+    "waiting for ready-head CI never raises an operator_verification action"
+  );
+
+  // Readable, already-ready PR with an unpinned legacy success artifact as
+  // the latest evidence: the summary path must not present that artifact as
+  // this head's CI, and the gate must not wave it through — it re-polls the
+  // ready PR and only then spawns, with checks pinned to the reviewed head.
+  draft = false;
+  github.checksSnapshot = async () => "success";
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "success", prNumber: getIssue(issueId)!.prNumber },
+  });
+  const evidenceCountBeforeReadyPoll = listArtifactsForIssue(issueId).filter((a) => a.kind === "checks_evidence").length;
+  let capturedReady = "";
+  const capturingReady: ReviewerSpawnFn = async (input) => {
+    capturedReady = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const readyOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: capturingReady,
+    github,
+  });
+  assert.equal(readyOutcome.kind, "verdict", "already-ready PR reviews only after a fresh ready-head poll replaces unpinned evidence");
+  assert.ok(
+    !capturedReady.includes("## CI checks\nsuccess\n"),
+    "unpinned legacy success is never presented as the reviewed head's CI"
+  );
+  assert.ok(
+    capturedReady.includes(`success (at ${headSha.slice(0, 8)})`),
+    "final review receives checks pinned to the reviewed head"
+  );
+  assert.equal(
+    listArtifactsForIssue(issueId).filter((a) => a.kind === "checks_evidence").length,
+    evidenceCountBeforeReadyPoll + 1,
+    "the ready-head poll persists fresh pinned evidence"
+  );
+
+  // NOT-1403 repair round 4: the same readable, already-ready PR with an
+  // unpinned legacy success artifact, but now the ready-head poll never
+  // completes (the rollup stays "skipped"). The gate must NOT proceed on
+  // the unpinned artifact — review defers as checks_pending without ever
+  // spawning, so the bare `{snapshot: "success"}` artifact can never reach
+  // the reviewer prompt as this head's CI proof. (On the pre-repair gate
+  // this segment spawned immediately with a plain "success" summary.)
+  draft = false;
+  github.checksSnapshot = async () => "skipped";
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "success", prNumber: getIssue(issueId)!.prNumber },
+  });
+  let readySpawnCalls = 0;
+  const spyReadySpawn: ReviewerSpawnFn = async (input) => {
+    readySpawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const unpinnedReadyOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spyReadySpawn,
+    github,
+  });
+  assert.equal(
+    unpinnedReadyOutcome.kind,
+    "checks_pending",
+    "already-ready PR with only unpinned evidence and an incomplete ready-head poll defers review"
+  );
+  assert.equal(
+    readySpawnCalls,
+    0,
+    "reviewer must not spawn on unpinned evidence presented as this head's CI"
+  );
+
+  // Once the ready-head poll completes, the deferred retry spawns only
+  // with checks pinned by exact headSha to the reviewed head — never the
+  // bare unpinned "success".
+  github.checksSnapshot = async () => "success";
+  let capturedReadyRetry = "";
+  const capturingReadyRetry: ReviewerSpawnFn = async (input) => {
+    capturedReadyRetry = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const readyRetryOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: capturingReadyRetry,
+    github,
+  });
+  assert.equal(readyRetryOutcome.kind, "verdict", "already-ready PR reviews after the ready-head poll completes");
+  assert.ok(
+    !capturedReadyRetry.includes("## CI checks\nsuccess\n"),
+    "unpinned legacy success is never presented as the reviewed head's CI"
+  );
+  assert.ok(
+    capturedReadyRetry.includes(`success (at ${headSha.slice(0, 8)})`),
+    "final review receives checks pinned to the reviewed head"
+  );
+
+  // NOT-1403 repair round 5: the same readable, already-ready PR, but now
+  // the latest evidence is PINNED skipped for the reviewed head
+  // ({snapshot: "skipped", headSha}). A pin alone is not terminal proof:
+  // skipped checks never ran, so the gate must re-poll the ready PR instead
+  // of proceeding straight to final review on the pinned skipped snapshot.
+  // While the poll still reads "skipped" review defers without spawning;
+  // once the poll completes, review spawns with the completed success for
+  // the pinned head — never the stale skipped snapshot.
+  draft = false;
+  github.checksSnapshot = async () => "skipped";
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "skipped", prNumber: getIssue(issueId)!.prNumber, headSha },
+  });
+  let pinnedSkippedSpawnCalls = 0;
+  const spyPinnedSkippedSpawn: ReviewerSpawnFn = async (input) => {
+    pinnedSkippedSpawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const pinnedSkippedOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spyPinnedSkippedSpawn,
+    github,
+  });
+  assert.equal(
+    pinnedSkippedOutcome.kind,
+    "checks_pending",
+    "already-ready PR with pinned skipped evidence polls instead of proceeding to review"
+  );
+  assert.equal(pinnedSkippedSpawnCalls, 0, "reviewer must not spawn on pinned skipped evidence");
+
+  github.checksSnapshot = async () => "success";
+  let capturedPinnedSkipped = "";
+  const capturingPinnedSkipped: ReviewerSpawnFn = async (input) => {
+    capturedPinnedSkipped = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const pinnedSkippedRetryOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: capturingPinnedSkipped,
+    github,
+  });
+  assert.equal(pinnedSkippedRetryOutcome.kind, "verdict", "already-ready PR reviews after the ready-head poll completes");
+  assert.ok(
+    capturedPinnedSkipped.includes(`success (at ${headSha.slice(0, 8)})`),
+    "final review receives checks pinned to the reviewed head"
+  );
+  assert.ok(!capturedPinnedSkipped.includes("skipped (at"), "the reviewer never receives the pinned skipped snapshot");
+});
+
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub({ checks: "skipped" });
@@ -649,7 +971,7 @@ test("NOT-1106: a skipped-on-draft checks poll hands off to review and the revie
   assert.match(
     captured,
     new RegExp(
-      `skipped \\(at ${headSha.slice(0, 8)}\\) — CI did not run on this draft head; the merge-time ready gate runs it`
+      `skipped \\(at ${headSha.slice(0, 8)}\\) — CI did not run on this head; a skipped check never satisfies \\[ci\\] criteria`
     )
   );
   assert.equal(getIssue(issueId)!.status, "final_review");
