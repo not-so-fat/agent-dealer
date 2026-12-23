@@ -1,6 +1,6 @@
 // packages/server/src/coordinator/routing.ts
 import { DEFAULT_MAX_CI_ATTEMPTS, type OperatorRoundReport } from "@agent-dealer/shared";
-import { normalizeReviewerResult, type ReviewerResult } from "./reviewer-result.js";
+import { incompleteReviewReason, normalizeReviewerResult, type ReviewerResult } from "./reviewer-result.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { PushRejectionFacts } from "../adapters/git-worktree.js";
 import {
@@ -844,17 +844,6 @@ function reviewerDeckBootstrapFailure(result: ReviewerResult): string | null {
     return deckFailureField;
   }
   return null;
-}
-
-/** A findings-free infrastructure report is neither publishable nor a completed review. */
-export function incompleteReviewReason(result: ReviewerResult): string | undefined {
-  if (result.findings.length) return undefined;
-  return [
-    result.acceptanceCriteriaAssessment,
-    result.evidenceAssessment,
-    result.exitPredicateAssessment,
-    result.productScopeQuestion,
-  ].find((field) => /^not reviewed: (checkout failure|incomplete review)\b/i.test(field?.trim() ?? ""))?.trim();
 }
 
 function routeVerdict(

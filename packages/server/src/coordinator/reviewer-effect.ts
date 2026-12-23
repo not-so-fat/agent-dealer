@@ -25,7 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { capacityAccountKey, isMetaClaudeCodeSession, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
 import type { EffectContext } from "./effect-registry.js";
-import { incompleteReviewReason, type ReviewerOutcome } from "./routing.js";
+import type { ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
 import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
@@ -49,6 +49,7 @@ import { guidanceForNextSession } from "./guidance.js";
 import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
 import { reviewerSpawnDispatcher } from "./runner-spawn.js";
 import {
+  incompleteReviewReason,
   parseReviewerResult,
   normalizeReviewerResult,
   ReviewerResult as ReviewerResultSchema,
