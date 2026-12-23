@@ -30,6 +30,12 @@
 //     UI-affecting head whose recorded evidence is `missing` or `failed` holds
 //     for `operator_verification` instead of merging or queuing a repair round.
 //
+// NOT-1404: the gate holds only when BOTH conditions hold — the head changes
+// UI files AND the repository has a Visual workflow. A head touching no UI
+// files, or any head in a repository whose `visual.yml` lookup 404s, resolves
+// to `not_applicable` and never holds, even when the NOT-1087 review
+// requirement (front-end path or screenshots mention) marks it required.
+//
 // Reviewers gain no browser, shell, or write grant — they judge staged PNGs
 // and the SUMMARY.md with the file tools they already have.
 import { spawnSync } from "node:child_process";
@@ -41,7 +47,11 @@ import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
 import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
-import { classifyVisualReviewChangedPath, reviewerVisualReviewRequirement } from "./prompts.js";
+import {
+  classifyVisualReviewChangedPath,
+  reviewerVisualReviewRequirement,
+  type ReviewerVisualReviewRequirement,
+} from "./prompts.js";
 
 /**
  * The path set that makes a head UI-affecting — the same list as the `paths`
@@ -676,13 +686,14 @@ export async function resolveReviewerVisualEvidence(opts: {
 }): Promise<ResolvedReviewerVisualEvidence> {
   const base = { headSha: opts.headSha, baseSha: opts.baseSha };
   const extraNames = opts.additionalScreenshotNames ?? [];
-  const required =
-    opts.visualReviewRequired ??
-    reviewerVisualReviewRequirement({
-      acceptanceCriteria: opts.acceptanceCriteria ?? "",
-      changedFiles: opts.changedFiles,
-      repoHasWebSurface: opts.repoHasWebSurface ?? repositoryHasWebSurface(opts.worktreePath),
-    }).required;
+  const resolvedRepoHasWebSurface =
+    opts.repoHasWebSurface ?? repositoryHasWebSurface(opts.worktreePath);
+  const pathRequirement = reviewerVisualReviewRequirement({
+    acceptanceCriteria: opts.acceptanceCriteria ?? "",
+    changedFiles: opts.changedFiles,
+    repoHasWebSurface: resolvedRepoHasWebSurface,
+  });
+  const required = opts.visualReviewRequired ?? pathRequirement.required;
   const record = (content: VisualEvidenceRecord, blobPath: string | null): void => {
     try {
       // NOT-1087 repair round 3: every record this resolution writes carries
@@ -717,11 +728,18 @@ export async function resolveReviewerVisualEvidence(opts: {
   try {
     const legacyUiAffecting =
       opts.changedFiles === null ? true : isUiAffectingChange(opts.changedFiles);
-    // A NOT-1087-required review is held like a legacy UI-affecting head even
-    // when no changed path matches the Visual workflow paths (criteria-only
-    // screenshots trigger, `assets/js/…`): the pair lookup below then finds
-    // no run and records `missing` instead of `not_applicable`.
-    const uiAffecting = legacyUiAffecting || required;
+    // NOT-1404: the merge gate holds only when BOTH conditions hold — the
+    // head actually changes UI files AND the repository has a Visual
+    // workflow. UI files means a Visual-workflow path or a front-end visual
+    // path (`visualChangedPaths`); a screenshots mention in the criteria
+    // alone, or a caller-computed `required` from that mention alone, is
+    // not a UI change and never makes the head UI-affecting for the gate.
+    // (Unknown changed files keep failing closed to UI-affecting.)
+    const touchesUiFiles =
+      opts.changedFiles === null
+        ? true
+        : legacyUiAffecting || pathRequirement.visualChangedPaths.length > 0;
+    const uiAffecting = touchesUiFiles;
     if (!uiAffecting) {
       const resolved: ResolvedReviewerVisualEvidence = {
         ...base,
@@ -731,7 +749,8 @@ export async function resolveReviewerVisualEvidence(opts: {
         artifactNames: [],
         stagedDir: null,
         summaryChars: null,
-        reason: "head touches none of the Visual workflow paths",
+        reason: "head touches no UI files",
+        visualReviewRequired: false,
         staged: null,
         summary: null,
         files: null,
@@ -764,23 +783,23 @@ export async function resolveReviewerVisualEvidence(opts: {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (isVisualWorkflowNotFoundError(message)) {
-        // NOT-538: no Visual workflow means nothing for CI to capture, so a
-        // legacy-only head records `not_applicable`. NOT-1087 repair round 3:
-        // a required review still needs its desktop/375 pair judged — with no
-        // workflow there are no current-head screenshots, so record `missing`
-        // (operator supplies/verifies/waives) unless verified developer shots
-        // already complete the pair (the reader releases on the pair fields).
+        // NOT-538 + NOT-1404: no Visual workflow means nothing for CI to
+        // capture, so the head records `not_applicable` and the merge gate
+        // never holds — even when the NOT-1087 requirement marks this review
+        // required (backend-only `src/*.js` heads on repositories like
+        // agent-runner, which have no Visual workflow to capture shots).
+        // `visualReviewRequired` is recorded false so the pair rules in the
+        // gate reader cannot resurrect a hold from this record.
         const resolved: ResolvedReviewerVisualEvidence = {
           ...base,
           uiAffecting: true,
-          state: required ? "missing" : "not_applicable",
+          state: "not_applicable",
           runId: null,
           artifactNames: [],
           stagedDir: null,
           summaryChars: null,
-          reason: required
-            ? `${VISUAL_WORKFLOW_ABSENT_REASON}; required desktop/375 pair unavailable — no current-head screenshots to judge`
-            : VISUAL_WORKFLOW_ABSENT_REASON,
+          reason: VISUAL_WORKFLOW_ABSENT_REASON,
+          visualReviewRequired: false,
           staged: null,
           summary: null,
           files: null,
@@ -991,6 +1010,31 @@ export function toReviewerVisualEvidenceInput(
   };
 }
 
+/**
+ * NOT-1404 repair round 2: the one visual-review requirement every decision
+ * point must share — the raw NOT-1087 requirement (`reviewerVisualReview-
+ * Requirement`: front-end path or screenshots mention) gated by the evidence
+ * resolution's applicability result. A `not_applicable` resolution (the head
+ * touches no UI files, or the repository has no Visual workflow — the 404
+ * branch, which also records `visualReviewRequired: false`) releases the
+ * obligation entirely: the reviewer prompt renders no mandatory desktop/375
+ * judgment and no Visual-review verdict gate, and the post-verdict
+ * reconciliation persists no hold for an approval on such a head. Any other
+ * resolution (UI files changed in a repository with a Visual workflow —
+ * available, missing, or failed evidence) keeps the raw requirement exactly
+ * as before, so a UI-affecting head with missing/failed evidence still
+ * prompts for the judgment and still holds at the merge gate.
+ */
+export function effectiveReviewerVisualReviewRequirement(
+  requirement: ReviewerVisualReviewRequirement,
+  resolved: ResolvedReviewerVisualEvidence
+): ReviewerVisualReviewRequirement {
+  if (resolved.state === "not_applicable" || resolved.visualReviewRequired === false) {
+    return { ...requirement, required: false };
+  }
+  return requirement;
+}
+
 /** What the merge gate holds on: a UI-affecting head without usable evidence. */
 export interface VisualEvidenceHold {
   state: "missing" | "failed";
@@ -1163,10 +1207,17 @@ export function republishAuthoritativeVisualReviewRecord(opts: {
  * when its desktop/375 pair was not actually available (`has375Screenshot`
  * false — the 390px CI shot never counts) or was not judged
  * (`visualReviewJudged: false`, the post-verdict hold), even when the legacy
- * state reads `available`/`not_applicable`. Conversely a required record
+ * state reads `available`. Conversely a required record
  * whose pair WAS available (CI and/or verified developer shots) releases a
  * legacy `missing` CI state. Records written before the pair fields carry
  * none of them and keep exactly the legacy behavior above.
+ *
+ * NOT-1404: the gate holds only when both conditions hold — the head
+ * changes UI files AND the repository has a Visual workflow. A
+ * `not_applicable` record (no UI files touched, or a workflow-absent 404)
+ * therefore never holds, whatever its pair/required fields say, and a
+ * workflow-absent reason releases even a pre-fix `missing` record that
+ * carried `visualReviewRequired: true`.
  */
 export function readVisualEvidenceHold(issueId: string, headSha: string): VisualEvidenceHold | null {
   if (!headSha) return null;
@@ -1187,6 +1238,11 @@ export function readVisualEvidenceHold(issueId: string, headSha: string): Visual
   const storedReason =
     typeof stored.reason === "string" && stored.reason ? stored.reason : null;
   const runId = typeof stored.runId === "number" ? stored.runId : null;
+  // NOT-1404: no UI files, or no Visual workflow in the repository — the
+  // gate does not apply. The absent-reason check also releases records
+  // written before NOT-1404 (`missing` + required pair unavailable).
+  if (storedReason !== null && storedReason.startsWith(VISUAL_WORKFLOW_ABSENT_REASON)) return null;
+  if (stored.state === "not_applicable") return null;
   // Unjudged required review: hold regardless of which widths existed.
   if (required && judged === false) {
     return {
@@ -1200,7 +1256,7 @@ export function readVisualEvidenceHold(issueId: string, headSha: string): Visual
     };
   }
   // Required review whose pair was not actually available: hold even when
-  // the legacy state is `available` (1440px+390px) or `not_applicable`.
+  // the legacy state is `available` (1440px+390px).
   if (required && !pairComplete) {
     return {
       state: stored.state === "failed" ? "failed" : "missing",
