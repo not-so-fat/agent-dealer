@@ -261,13 +261,15 @@ function fakeGithub(opts: {
   createFails?: boolean | (() => boolean);
   createdBodies?: string[];
   updatedBodies?: string[];
+  /** NOT-1401 repair: PR numbers the publish path promoted from draft to ready. */
+  promotedPrNumbers?: number[];
   updateFails?: boolean;
   /** NOT-311: base-branch `pull_request` workflow answer; null (default) = unknown. */
   pullRequestWorkflow?: boolean | null;
   /** NOT-354: PR mergeable state; absent = no adapter method (reads as UNKNOWN). */
   mergeable?: "CONFLICTING" | "MERGEABLE" | "UNKNOWN" | (() => "CONFLICTING" | "MERGEABLE" | "UNKNOWN");
 } = {}): GithubFn {
-  const prs = new Map<string, { number: number; url: string; base: string }>();
+  const prs = new Map<string, { number: number; url: string; base: string; isDraft: boolean }>();
   let nextNumber = 100;
   // GitHub's view of a PR's head is the REMOTE branch tip, not the local worktree's
   // checkout — reading it from `remote` (rather than `cwd`) lets a test simulate a
@@ -281,7 +283,7 @@ function fakeGithub(opts: {
       const pr = prs.get(branch);
       if (!pr) return null;
       if (number != null && number !== pr.number) return null;
-      return { number: pr.number, url: pr.url, baseRefName: pr.base, headRefName: branch, headRefOid: remoteHead(branch), isDraft: true };
+      return { number: pr.number, url: pr.url, baseRefName: pr.base, headRefName: branch, headRefOid: remoteHead(branch), isDraft: pr.isDraft };
     },
     async createDraftPr({ base, head, bodyFilePath }) {
       if (shouldFailCreate()) return { ok: false, reason: "gh: simulated failure", noCommits: false };
@@ -289,7 +291,7 @@ function fakeGithub(opts: {
       opts.createdBodies?.push(fs.readFileSync(bodyFilePath, "utf8"));
       const number = nextNumber++;
       const url = `https://github.com/o/r/pull/${number}`;
-      prs.set(head, { number, url, base });
+      prs.set(head, { number, url, base, isDraft: true });
       return { ok: true, number, url };
     },
     async updatePrBody({ bodyFilePath }) {
@@ -310,6 +312,17 @@ function fakeGithub(opts: {
     async publishReview() {
       throw new Error("publishReview is unused by the developer effect");
     }};
+  // NOT-1401 repair (via NOT-1403's promoteDraftPrBeforeChecks on main): only
+  // scenarios that pass promotedPrNumbers get a markPrReady fake, so every
+  // other test keeps main's no-adapter no-op. Promoting flips the fake PR out
+  // of draft, so a second publish round must not promote (or record) again.
+  if (opts.promotedPrNumbers) {
+    const promotedPrNumbers = opts.promotedPrNumbers;
+    adapter.markPrReady = async ({ number }) => {
+      promotedPrNumbers.push(number);
+      for (const pr of prs.values()) if (pr.number === number) pr.isDraft = false;
+    };
+  }
   if (opts.mergeable !== undefined) {
     const mergeable = opts.mergeable;
     adapter.prMergeableState = async ({ number }) => {
@@ -1034,6 +1047,7 @@ test("PR creation falls back to the ticket description when the transcript is bl
 async function runBodyRefreshScenario(opts: { secondBody: string | null; updateFails?: boolean }) {
   const issueId = await makeIssue();
   const updatedBodies: string[] = [];
+  const promotedPrNumbers: number[] = [];
   let calls = 0;
   const spawn: SpawnFn = async (input) => {
     calls++;
@@ -1050,6 +1064,7 @@ async function runBodyRefreshScenario(opts: { secondBody: string | null; updateF
   const github = fakeGithub({
     checks: () => (calls === 1 ? "failure" : "success"),
     updatedBodies,
+    promotedPrNumbers,
     updateFails: opts.updateFails,
   });
   registerEffectHandler("developer", (ctx) =>
@@ -1057,7 +1072,7 @@ async function runBodyRefreshScenario(opts: { secondBody: string | null; updateF
   );
   startWorkflow(issueId);
   await pump(2);
-  return { issueId, calls, updatedBodies };
+  return { issueId, calls, updatedBodies, promotedPrNumbers };
 }
 
 test("an existing PR is replaced with the later round's pr-description", async () => {
@@ -1065,6 +1080,11 @@ test("an existing PR is replaced with the later round's pr-description", async (
   assert.equal(result.calls, 2);
   assert.deepEqual(result.updatedBodies, ["current full body"]);
   assert.equal(getIssue(result.issueId)!.status, "reviewing");
+  // NOT-1401 repair: the publish path promotes the draft PR to ready before
+  // the checks poll (so draft-skipping CI actually runs at this head for the
+  // reviewer) — exactly once, on the round that created the draft; the later
+  // round finds it already ready and does not promote again.
+  assert.deepEqual(result.promotedPrNumbers, [getIssue(result.issueId)!.prNumber]);
 });
 
 test("an existing PR is left unchanged when the later round has no pr-description", async () => {
@@ -3950,7 +3970,8 @@ test("NOT-355: a base that advanced without conflict probes clean and publishes 
     return { exitCode: 0, transcript: "Implementation conclusion: done.", logPath: "/dev/null", timedOut: false };
   };
   const gitCalls = recordGitCommands(t);
-  const { github, calls } = recordingGithub(fakeGithub());
+  const promotedPrNumbers: number[] = [];
+  const { github, calls } = recordingGithub(fakeGithub({ promotedPrNumbers }));
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
   startWorkflow(issueId);
   await pump(1);
@@ -3966,8 +3987,11 @@ test("NOT-355: a base that advanced without conflict probes clean and publishes 
   const pushed = git(repo, "ls-remote", "origin", `refs/heads/${branch}`).split(/\s+/)[0];
   assert.equal(pushed, localHead, "the pushed head is the developer's commit — no merge, no rebase");
   assert.equal(git(repo, "rev-parse", `${localHead}^`), cutFrom);
-  // Adapter sequence: same as a branch whose base never moved.
-  assert.deepEqual(calls.slice(0, 4), ["viewPr", "createDraftPr", "viewPr", "checksSnapshot"]);
+  // Adapter sequence: same as a branch whose base never moved, plus the
+  // NOT-1403/NOT-1401 draft promotion (markPrReady + identity re-read)
+  // before the checks poll.
+  assert.deepEqual(calls.slice(0, 6), ["viewPr", "createDraftPr", "viewPr", "markPrReady", "viewPr", "checksSnapshot"]);
+  assert.deepEqual(promotedPrNumbers, [getIssue(issueId)!.prNumber]);
   assert.equal(calls.filter((c) => c === "createDraftPr").length, 1);
   const events = listWorkflowEventsForIssue(issueId).map((e) => e.type);
   assert.ok(events.indexOf("base.probe") < events.indexOf("branch.pushed"), "the probe runs before the push");
@@ -4240,12 +4264,10 @@ test("production developer spawn supplies portable placement fields for a manage
     autoMerge: false,
     source: "manual",
   }).id;
-  let capturedNode: unknown;
   let capturedPortable: unknown;
   let capturedWorkspace: unknown;
   let capturedCapabilities: unknown;
   const spawn: SpawnFn = async (input) => {
-    capturedNode = input.runnerNodeId;
     capturedPortable = input.portable;
     capturedWorkspace = input.runnerWorkspace;
     capturedCapabilities = input.runnerCapabilities;
@@ -4256,6 +4278,9 @@ test("production developer spawn supplies portable placement fields for a manage
   };
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
+  // NOT-1401: the former static Mac inventory must have no effect — even
+  // a list that would have pinned this Ember attempt to "ember-mac"
+  // under the old contract. Runner routes by live capabilities instead.
   const priorModels = process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
   process.env.AGENT_DEALER_RUNNER_MAC_MODELS = JSON.stringify([
     { nodeId: "ember-mac", account: "claude_code_meta", model: "muse-ember-1.1" },
@@ -4270,7 +4295,6 @@ test("production developer spawn supplies portable placement fields for a manage
     if (previous === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
     else process.env.AGENT_DEALER_RUNNER_PORTABLE = previous;
   }
-  assert.equal(capturedNode, "ember-mac");
   assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
   assert.equal(capturedWorkspace, "disposable-repo");
   assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");

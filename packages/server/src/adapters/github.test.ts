@@ -1,6 +1,9 @@
 // packages/server/src/adapters/github.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   ChecksPermissionError,
   ChecksUnreadableError,
@@ -204,6 +207,17 @@ test("updatePrBody replaces the PR body from the provided file", async () => {
   const { exec, calls } = queuedExec([{ stdout: "" }]);
   await createGithubAdapter(exec).updatePrBody!({ cwd: "/repo", number: 17, bodyFilePath: "/tmp/body.md" });
   assert.deepEqual(calls[0], ["pr", "edit", "17", "--body-file", "/tmp/body.md"]);
+});
+
+// NOT-1403 (superseding the NOT-1401 conditional variant this branch first
+// carried — same intent, now fail-closed in the coordinator): markPrReady is
+// the adapter half of draft promotion before the checks poll, so draft-
+// skipping CI runs at the published head instead of recording an
+// all-skipped rollup the reviewer cannot judge [ci] criteria from.
+test("markPrReady runs gh pr ready for the PR number", async () => {
+  const { exec, calls } = queuedExec([{ stdout: "" }]);
+  await createGithubAdapter(exec).markPrReady!({ cwd: "/repo", number: 42 });
+  assert.deepEqual(calls[0], ["pr", "ready", "42"]);
 });
 
 // NOT-82 dogfood repro: a real Dev-review run pushed its generated branch to origin, but
