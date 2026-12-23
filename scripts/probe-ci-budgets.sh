@@ -325,27 +325,8 @@ scripts/probe-ci-budgets.sh'
   EVENT_NAME=pull_request
 }
 
-case_changes_draft_not_skipped() {
-  # NOT-1404 r4: the changes job must not skip draft PRs. A draft-skip there
-  # leaves verify `skipped` at every published draft head, so [ci]-tagged
-  # criteria and the frozen CI exit predicate have no passing result at that
-  # exact SHA until someone marks the PR ready — a step the publishing
-  # coordinator does not take. Docs-only PRs still skip verify via the
-  # detector's code=false output, which is separate from this job condition.
-  reset_case
-  local cond
-  cond=$(awk '/^  changes:/ { in_changes = 1; next }
-    /^  verify:/ { in_changes = 0 }
-    in_changes && /^    if:/ { print; exit }' "$CI_YML")
-  local ok=1 detail=""
-  case "$cond" in
-    *pull_request.draft*) ok=0; detail="changes job condition still skips drafts: $cond" ;;
-  esac
-  report changes-runs-on-draft "$ok" "$detail"
-}
-
 # --- main ----------------------------------------------------------------------
-ALL_CASES="limits-pin unit-limit unit-over unit-over-and-failing unit-failure unit-count-floor verify-limit verify-over verify-missing-start changes-workflow changes-draft-not-skipped"
+ALL_CASES="limits-pin unit-limit unit-over unit-over-and-failing unit-failure unit-count-floor verify-limit verify-over verify-missing-start changes-workflow"
 SELECTED="${*:-$ALL_CASES}"
 for c in $SELECTED; do
   case "$c" in
@@ -359,7 +340,6 @@ for c in $SELECTED; do
     verify-over) case_verify_over ;;
     verify-missing-start) case_verify_missing_start ;;
     changes-workflow) case_changes_workflow ;;
-    changes-draft-not-skipped) case_changes_draft_not_skipped ;;
     *) echo "unknown case: $c" >&2; FAIL=$((FAIL + 1)) ;;
   esac
 done

@@ -22,17 +22,10 @@ jobs:
   # Cheap docs-only detector (PRs only). `paths-ignore` would leave the
   # required `verify` check unreported, blocking GitHub required checks and
   # Dealer; instead `verify` below is *skipped* (reported as success) when a
-  # PR touches only docs. Docs-only = docs/** or root *.md, except
-  # CHANGELOG.md (read by `npm run release:check`).
-  # NOT-1404 r4: no draft skip here. Skipping drafts left `verify` reported
-  # `skipped` at every published draft head, so [ci]-tagged criteria had no
-  # passing result at that exact SHA until a human/coordinator marked the PR
-  # ready — a step the publishing coordinator does not take. Draft heads now
-  # run the same detector + verify as ready ones; the docs-only code=false
-  # skip below is the only remaining verify skip, and per-PR concurrency
-  # cancellation still bounds waste on superseded heads. Guarded by
-  # scripts/probe-ci-budgets.sh (changes-draft-not-skipped).
+  # ready PR touches only docs. Docs-only = docs/** or root *.md, except
+  # CHANGELOG.md (read by `npm run release:check`). Drafts skip this too.
   changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -82,10 +75,8 @@ jobs:
 
   verify:
     needs: changes
-    # Skipped (reported as success, same `verify` check name) only for
-    # docs-only PRs (NOT-1404 r4: draft PRs run verify too — a skipped result
-    # at a draft head is not CI evidence for [ci] criteria). If the detector
-    # itself fails, verify still runs
+    # Skipped (reported as success, same `verify` check name) for drafts and
+    # docs-only PRs. If the detector itself fails, verify still runs
     # (fail-safe), so an infrastructure failure never turns into a green skip.
     if: >-
       !cancelled() && needs.changes.result != 'skipped' &&

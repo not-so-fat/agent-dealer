@@ -83,7 +83,9 @@ export type ChecksCompletedWaitReason =
   | "none_with_workflow"
   | "none_no_workflow"
   /** NOT-354: no checks because the PR conflicts with its base — never a queued wait. */
-  | "conflicting";
+  | "conflicting"
+  /** NOT-1403: promoted draft→ready but no ready-head run started (still only the skipped draft snapshot). */
+  | "skipped_after_ready";
 
 const roleFor: Record<WorkItemKind, "developer" | "reviewer"> = {
   developer: "developer",
@@ -412,9 +414,11 @@ export function checksWaitDeferralCount(payload: Record<string, unknown>): numbe
  * deck outage. Unlike an outage this wait has a ceiling: past it the deferral
  * reports `escalated` so the caller raises a human action naming the stuck PR/SHA.
  *
- * The re-queued payload carries `publishOnly` + `branch` so the next run takes the
+ * The re-queued developer payload carries `publishOnly` + `branch` so the next run takes the
  * no-agent publish path (push-if-behind, PR verify, re-poll) instead of spawning a
- * fresh developer session to redo committed work.
+ * fresh developer session to redo committed work. A deferred reviewer (NOT-1403
+ * ready-head wait) instead keeps its reviewer payload — `checksWaitStartedAt` is
+ * its re-poll anchor — and re-enters as a reviewer.
  */
 export function deferLeasedWorkItemForChecksPending(
   item: WorkItem,
@@ -451,8 +455,11 @@ export function deferLeasedWorkItemForChecksPending(
       },
       payloadJson: JSON.stringify({
         ...payload,
-        publishOnly: true,
-        branch: pending.branch,
+        // Developer retries re-enter through the no-agent publish path;
+        // a deferred reviewer (NOT-1403 ready-head wait) re-enters as a
+        // reviewer and re-polls via its payload anchor, so it must not
+        // inherit the developer-only publish markers.
+        ...(live.kind === "developer" ? { publishOnly: true, branch: pending.branch } : {}),
         checksWaitStartedAt: firstDeferredAt,
         checksWaitDeferrals: priorDeferrals + 1,
       }),
