@@ -1363,7 +1363,10 @@ export function createRemoteSpawn(
     const appendEvents = (events: { seq: number; chunk: string }[]): void => {
       const fresh = events.filter((e) => e.seq > cursor).sort((a, b) => a.seq - b.seq);
       if (fresh.length === 0) return;
-      fs.appendFileSync(logPath, fresh.map((e) => e.chunk).join(""), "utf8");
+      // Each Runner log event is a complete record, including the last
+      // event of a poll. Status events advance the cursor without text.
+      const lines = fresh.map(({ chunk }) => chunk && !chunk.endsWith("\n") ? chunk + "\n" : chunk);
+      fs.appendFileSync(logPath, lines.join(""), "utf8");
       cursor = fresh[fresh.length - 1]!.seq;
       persistRunnerState(input.sessionId, { cursor });
     };
