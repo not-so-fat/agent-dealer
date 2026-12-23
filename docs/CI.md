@@ -64,6 +64,16 @@ head changes UI files **and** the repository has a Visual workflow
   is missing or failed still holds for `operator_verification` until the
   operator verifies, waives, or repairs it (unchanged behavior).
 
+The reviewer prompt uses the same applicability result: the mandatory
+desktop/375 visual-review section and its verdict gate are derived from the
+effective requirement gated by evidence resolution
+(`effectiveReviewerVisualReviewRequirement`), so a head released as
+`not_applicable` — no UI files, or no Visual workflow — never asks the
+reviewer to judge screenshots, even when its acceptance criteria mention
+screenshots, and no post-verdict screenshot hold is recorded for its
+approval. Only a UI-affecting head in a repository with a Visual workflow
+carries the desktop/375 obligation in the prompt.
+
 ### Tagging a visual AC `[ci]`
 
 Write the AC so the route and viewport are explicit, e.g.

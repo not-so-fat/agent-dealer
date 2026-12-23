@@ -47,7 +47,11 @@ import { getVisualEvidenceDir } from "../paths.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
 import type { StagedVisualQaScreenshots, VisualQaRecord } from "./visual-qa.js";
-import { classifyVisualReviewChangedPath, reviewerVisualReviewRequirement } from "./prompts.js";
+import {
+  classifyVisualReviewChangedPath,
+  reviewerVisualReviewRequirement,
+  type ReviewerVisualReviewRequirement,
+} from "./prompts.js";
 
 /**
  * The path set that makes a head UI-affecting — the same list as the `paths`
@@ -1004,6 +1008,31 @@ export function toReviewerVisualEvidenceInput(
     files: resolved.files,
     reason: resolved.reason,
   };
+}
+
+/**
+ * NOT-1404 repair round 2: the one visual-review requirement every decision
+ * point must share — the raw NOT-1087 requirement (`reviewerVisualReview-
+ * Requirement`: front-end path or screenshots mention) gated by the evidence
+ * resolution's applicability result. A `not_applicable` resolution (the head
+ * touches no UI files, or the repository has no Visual workflow — the 404
+ * branch, which also records `visualReviewRequired: false`) releases the
+ * obligation entirely: the reviewer prompt renders no mandatory desktop/375
+ * judgment and no Visual-review verdict gate, and the post-verdict
+ * reconciliation persists no hold for an approval on such a head. Any other
+ * resolution (UI files changed in a repository with a Visual workflow —
+ * available, missing, or failed evidence) keeps the raw requirement exactly
+ * as before, so a UI-affecting head with missing/failed evidence still
+ * prompts for the judgment and still holds at the merge gate.
+ */
+export function effectiveReviewerVisualReviewRequirement(
+  requirement: ReviewerVisualReviewRequirement,
+  resolved: ResolvedReviewerVisualEvidence
+): ReviewerVisualReviewRequirement {
+  if (resolved.state === "not_applicable" || resolved.visualReviewRequired === false) {
+    return { ...requirement, required: false };
+  }
+  return requirement;
 }
 
 /** What the merge gate holds on: a UI-affecting head without usable evidence. */
