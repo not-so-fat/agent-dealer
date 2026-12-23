@@ -309,12 +309,19 @@ test("NOT-129: a presumed-dead reclaim whose branch is already pushed with an op
   const issueId = makeIssue();
   const branch = `issue-${issueId}`;
   startWorkflow(issueId);
-  const { itemId } = leasedAttempt(issueId);
+  const { itemId, sessionId } = leasedAttempt(issueId);
   // Attempt 1 on NOT-121: it pushed and opened its PR *after* the coordinator gave up on it.
   const sha = commitOnBranch(branch, "deck-membership.ts");
   git(repo, "push", "-q", "origin", branch);
 
-  const res = await recoverCoordinator({ now: FUTURE() });
+  const { mergeSessionMetadata } = await import("../repository/worker-sessions.js");
+  const { setRunnerJobClientForTests } = await import("./runner-spawn.js");
+  mergeSessionMetadata(sessionId, { runnerJobId: "dealer:" + sessionId, runnerState: "succeeded", runnerImportedSha: sha });
+  let contacts = 0;
+  const unexpected = async (): Promise<never> => { contacts++; throw new Error("already imported"); };
+  setRunnerJobClientForTests({ submit: unexpected, get: unexpected, cancel: unexpected });
+  const res = await recoverCoordinator({ now: FUTURE() }).finally(() => setRunnerJobClientForTests(null));
+  assert.equal(contacts, 0, "recovery needs neither a second job nor the deleted Runner ref");
   assert.deepEqual(res.republished, [itemId]);
   assert.deepEqual(res.reclaimed, []);
 

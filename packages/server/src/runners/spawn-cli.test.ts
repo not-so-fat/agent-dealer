@@ -1462,6 +1462,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     "",
     "effect import cleaned the fenced temp ref up after importing"
   );
+  assert.equal(JSON.parse(getWorkerSession(succSession.id)!.metadataJson!).runnerImportedSha, succAttemptSha);
   assert.equal(getWorkerSession(succSession.id)?.processPid ?? null, null, "effect recorded no local pid for the Runner attempt");
   assert.ok(
     listSessionActivityEvents(succSession.id).some((r) => r.callId === "tu_succ"),

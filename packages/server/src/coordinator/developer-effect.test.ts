@@ -751,6 +751,24 @@ test("session_failed: the agent process exits non-zero — retried like no_pr", 
   assert.equal(usage[0].workerSessionId, dev.id);
 });
 
+test("lost Runner job retries as infrastructure with the node name", async () => {
+  const issueId = await makeIssue();
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, {
+    deckCallTool: okDeckCallTool, github: fakeGithub(),
+    spawn: async () => ({
+      exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: false,
+      runner: { jobId: "lost", status: "lost", lost: true, nodeId: "mac-12", ref: "temp", headSha: null, baseSha: null },
+    }),
+  }));
+  startWorkflow(issueId);
+  await pump(1);
+  const retry = listWorkItemsForIssue(issueId).find(i => i.kind === "developer" && i.status === "pending");
+  assert.ok(retry);
+  const reason = JSON.parse(retry.payloadJson!).retryReason;
+  assert.match(reason, /Runner job lost on node mac-12/);
+  assert.doesNotMatch(reason, /no temporary ref/);
+});
+
 test("NOT-145: a crash that leaves the worktree dirty auto-commits a salvage tip and retries — WIP is not deleted", async () => {
   // Parent NOT-143: prefer the git tip as the durable checkpoint. Pre-NOT-145 this path
   // escalated dirty_worktree (preserved checkout, human gate). Salvage lands the WIP on
@@ -2910,7 +2928,13 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
     path.dirname(fileURLToPath(import.meta.url)),
     "../runners/fixtures/claude-rate-limit-rejected.ndjson"
   );
-  fs.copyFileSync(fixture, capLog);
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const rejected = JSON.parse(fs.readFileSync(fixture, "utf8").split("\n")[1]!);
+  rejected.rate_limit_info.resetsAt = reset;
+  fs.writeFileSync(capLog, [
+    { runtime: "claude", kind: "session" },
+    { runtime: "claude", kind: "log", text: JSON.stringify(rejected) },
+  ].map(event => JSON.stringify(event)).join(""));
 
   let call = 0;
   const prompts: string[] = [];
@@ -2921,7 +2945,8 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
     if (call === 1) {
       await commitingSpawn(input);
       tipAfterFirst = git(input.cwd, "rev-parse", "HEAD");
-      return { exitCode: 1, transcript: "boom after commit", logPath: capLog, timedOut: false };
+      return { exitCode: 1, transcript: "boom after commit", logPath: capLog, timedOut: false,
+        runner: { jobId: "cap", status: "failed", ref: "temp", headSha: null, baseSha: null } };
     }
     // Resume: do not add a second tip — prove we reused the prior branch.
     assert.equal(git(input.cwd, "rev-parse", "HEAD"), tipAfterFirst);
@@ -2934,6 +2959,8 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   startWorkflow(issueId);
   await pump(1);
 
+  const { runtimeAvailability } = await import("../repository/runtime-availability.js");
+  assert.equal(runtimeAvailability("claude_code").until, new Date(reset * 1000).toISOString());
   const deferred = listWorkItemsForIssue(issueId).find((i) => i.kind === "developer" && i.status === "pending")!;
   assert.ok(deferred, "the rerouted continuation is queued immediately");
   const payload = JSON.parse(deferred.payloadJson!) as { retryReason?: string };
