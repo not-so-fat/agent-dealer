@@ -2132,7 +2132,6 @@ export async function runDeveloperEffect(
           repo: issue.repo,
           baseSha: runnerBaseSha,
           runtime,
-          model: agentModel,
         }),
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,

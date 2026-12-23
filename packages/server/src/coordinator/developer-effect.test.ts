@@ -4247,12 +4247,10 @@ test("production developer spawn supplies portable placement fields for a manage
     autoMerge: false,
     source: "manual",
   }).id;
-  let capturedNode: unknown;
   let capturedPortable: unknown;
   let capturedWorkspace: unknown;
   let capturedCapabilities: unknown;
   const spawn: SpawnFn = async (input) => {
-    capturedNode = input.runnerNodeId;
     capturedPortable = input.portable;
     capturedWorkspace = input.runnerWorkspace;
     capturedCapabilities = input.runnerCapabilities;
@@ -4263,6 +4261,9 @@ test("production developer spawn supplies portable placement fields for a manage
   };
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
   startWorkflow(issueId);
+  // NOT-1401: the former static Mac inventory must have no effect — even
+  // a list that would have pinned this Ember attempt to "ember-mac"
+  // under the old contract. Runner routes by live capabilities instead.
   const priorModels = process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
   process.env.AGENT_DEALER_RUNNER_MAC_MODELS = JSON.stringify([
     { nodeId: "ember-mac", account: "claude_code_meta", model: "muse-ember-1.1" },
@@ -4277,7 +4278,6 @@ test("production developer spawn supplies portable placement fields for a manage
     if (previous === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
     else process.env.AGENT_DEALER_RUNNER_PORTABLE = previous;
   }
-  assert.equal(capturedNode, "ember-mac");
   assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
   assert.equal(capturedWorkspace, "disposable-repo");
   assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");
