@@ -111,6 +111,35 @@ summary — no browser is ever required inside the builder sandbox.
    explicit `{ "width", "height" }` objects; the legacy `widths` key is
    rejected with a migration hint.
 
+## `verify` check: draft PRs report `skipped`, and `skipped` is not evidence
+
+The `CI` workflow's `changes` job is skipped while a pull request is a draft,
+so the required `verify` check reports `skipped` at a draft head. That is the
+intended cheap path for drafts — it is **not** a passing result, and a
+`[ci]`-tagged acceptance criterion (or the frozen CI exit predicate) cannot be
+judged from it. The gate that counts runs on a ready PR: marking the PR ready
+(`ready_for_review`) or pushing to an already-ready PR (`synchronize`) runs
+`changes` + `verify` at that exact head. Docs-only ready PRs are the one
+exception: `changes` detects them and `verify` is skipped, reported as
+success under the same check name, by design (see the comments in
+`.github/workflows/ci.yml`).
+
+Builders never trigger Actions themselves; each session end publishes one
+head and starts CI on it. Before that final commit, run the same steps
+`verify` runs, locally and on that exact tree, and quote the results in the
+PR description:
+
+1. `npm run release:check` (version consistency)
+2. `npm run build` (every workspace, `tsc` included)
+3. `npm run test:unit` — or, when host contention makes the full suite
+   impractical in the builder sandbox, the affected test files via
+   `npm test -w @agent-dealer/server -- <token>`, saying so explicitly
+4. The boot gate: start `node packages/server/dist/index.js` with a scratch
+   `AGENT_DEALER_HOME` and require `GET /health` to answer within ~30s
+
+A head whose newest check status is `skipped` still needs the ready/merge-time
+run above; do not approve or merge `[ci]` criteria against a skipped status.
+
 ## Baseline-failure gate (NOT-274)
 
 `scripts/verify-baseline-failures.sh`, run as the "Verify baseline failures" step in
