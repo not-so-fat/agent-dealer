@@ -921,9 +921,26 @@ test("changes_requested: findings thread onto the issue and a fresh developer re
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
   const finding = { fingerprint: "missing-test", severity: "blocking" as const, title: "No test", rationale: "Add one." };
-  registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "changes_requested", findings: [finding] }), github })
-  );
+  const spawn: ReviewerSpawnFn = async (input) => {
+    const shas = shasFromPrompt(input.prompt);
+    const events = [
+      { kind: "workspace", status: "prepared" },
+      { kind: "message", text: "Reviewing }{ the change." },
+      { kind: "message", text: reviewerTranscript({ ...shas, verdict: "changes_requested", findings: [finding] }) },
+      { kind: "result" },
+      { kind: "tool", text: reviewerTranscript({ ...shas, verdict: "approved" }) },
+      { kind: "log", text: "Finished with result: success" },
+    ];
+    // Existing Runner session logs have no separators, even across polls.
+    const transcript = events.map((event) => JSON.stringify({ runtime: "codex", ...event })).join("");
+    return { exitCode: 0, transcript, logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("reviewer", async (ctx) => {
+    const outcome = await runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github });
+    assert.equal(outcome.kind, "verdict");
+    if (outcome.kind === "verdict") assert.equal(outcome.result.verdict, "changes_requested");
+    return outcome;
+  });
   await pump(1);
 
   const issue = getIssue(issueId)!;

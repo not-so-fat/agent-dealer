@@ -210,7 +210,7 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
     fs.writeFileSync(path.join(prep.checkout, "runner-output.txt"), job.id + "\\n");
     xgit(["add", "."], prep.checkout);
     xgit(["-c", "user.email=node@fixture", "-c", "user.name=Node", "commit", "-q", "-m", "runner attempt"], prep.checkout);
-    const ev = [queued, running, mk(3, "log", { stream: "stdout", text: adapterRuntime === "claude" ? "hello from runner\\n" : "hello from runner (" + adapterRuntime + ")\\n" }), mk(4, "log", { stream: "stdout", text: "second chunk\\n" })];
+    const ev = [queued, running, mk(3, "log", { stream: "stdout", text: adapterRuntime === "claude" ? "hello from runner" : "hello from runner (" + adapterRuntime + ")\\n" }), mk(4, "log", { stream: "stdout", text: "second chunk\\n" })];
     try { nodePush(prep); } catch (e) { ev.push(mk(5, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })); return ev; }
     ev.push(mk(5, "terminal", { status: "completed", exitCode: 0 }));
     return ev;
