@@ -885,7 +885,7 @@ test("NOT-1377: a checkout failure retries without publishing a change request",
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
   const spawn: ReviewerSpawnFn = async (input) => {
-    const response = await verdictSpawn({ verdict: "changes_requested" })(input);
+    const response = await verdictSpawn({ verdict: "escalated" })(input);
     response.transcript = response.transcript.replace("Assessed.", "not reviewed: checkout failure — wrong HEAD");
     return response;
   };
