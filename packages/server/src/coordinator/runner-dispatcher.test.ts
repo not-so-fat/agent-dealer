@@ -1036,7 +1036,7 @@ test("NOT-1391: Runner poll interval defaults to at least 2s and is configurable
   assert.equal(readRunnerState(session.id)?.cursor, 1);
 });
 
-test("NOT-1389: queued reason exposed, unknown status is a named error, wire effort is top-level and deck is required", async () => {
+test("NOT-1389: queued reason exposed, unknown status is a named error, wire effort is top-level and deck is required", async (t) => {
   const { issue, session } = attemptSession();
   const config = { bin: fakeBin, ownerId: OWNER_ID, grantId: GRANT_ID, accountId: OWNER_ID };
   const baseJob: any = {
@@ -1059,20 +1059,15 @@ test("NOT-1389: queued reason exposed, unknown status is a named error, wire eff
     prompt: "direct",
     timeoutMs: 5000,
   };
-  // Wire mapping: top-level effort carries the frozen profile effort; the
-  // deck is the attempt's real deck, never a hard-coded fallback.
-  const wire = toRunnerWireJob(baseJob, config);
-  assert.equal(wire.effort, "high", "top-level effort on the wire job");
-  assert.equal(wire.deckId, "deck-fixture-1");
-  assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
-  assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");
-
   // Minimal fake CLI speaking just enough of the wire contract: submit
   // answers queued with the wait reason ONLY on the queued status event
   // (no top-level reason); status answers an unknown status string.
-  const dir = fs.mkdtempSync(path.join(scratch, "wire-fake-"));
-  const bin = path.join(dir, "agent-runner-wire-fake");
-  const script = `#!/usr/bin/env node
+  // Installed per subtest because the file's beforeEach restores
+  // AGENT_DEALER_RUNNER_BIN to the shared fake between tests.
+  const wireClient = () => {
+    const dir = fs.mkdtempSync(path.join(scratch, "wire-fake-"));
+    const bin = path.join(dir, "agent-runner-wire-fake");
+    const script = `#!/usr/bin/env node
 const fs = require("node:fs");
 function enc(jobId, afterSeq) { return "v1." + Buffer.from(JSON.stringify({ jobId, afterSeq }), "utf8").toString("base64url"); }
 const argv = process.argv.slice(2);
@@ -1087,29 +1082,47 @@ if (argv[0] === "submit") {
   process.exit(1);
 }
 `;
-  fs.writeFileSync(bin, script, { mode: 0o755 });
-  process.env.AGENT_DEALER_RUNNER_BIN = bin;
-  const client = getRunnerJobClient();
+    fs.writeFileSync(bin, script, { mode: 0o755 });
+    process.env.AGENT_DEALER_RUNNER_BIN = bin;
+    return getRunnerJobClient();
+  };
 
-  const view = await client.submit(baseJob);
-  assert.equal(view.status, "queued");
-  assert.equal((view as any).queuedReason, "awaiting-node-capacity", "queued status event reason is exposed");
-  assert.equal(view.error, "awaiting-node-capacity");
+  // One logical NOT-1389 scenario, split into named subtests so each
+  // acceptance criterion fails (pre-fix) and passes (at HEAD) on its own
+  // assertion instead of being masked by an earlier failure.
+  await t.test("queued status event reason is exposed", async () => {
+    const view = await wireClient().submit(baseJob);
+    assert.equal(view.status, "queued");
+    assert.equal((view as any).queuedReason, "awaiting-node-capacity", "queued status event reason is exposed");
+    assert.equal(view.error, "awaiting-node-capacity");
+  });
 
-  await assert.rejects(
-    client.get(baseJob.jobId, 0),
-    (err: any) =>
-      err instanceof RunnerUnknownStatusError &&
-      err.name === "RunnerUnknownStatusError" &&
-      /runner_unknown_status/.test(err.message) &&
-      /mystery-status/.test(err.message),
-    "unknown status throws a named error instead of mapping to queued"
-  );
-  await assert.rejects(
-    client.submit({ ...baseJob, jobId: "dealer:missing-deck", deckId: null }),
-    /deck/,
-    "submitting without a deck fails before any CLI invocation"
-  );
+  await t.test("unknown status throws a named error instead of mapping to queued", async () => {
+    await assert.rejects(
+      wireClient().get(baseJob.jobId, 0),
+      (err: any) =>
+        err instanceof RunnerUnknownStatusError &&
+        err.name === "RunnerUnknownStatusError" &&
+        /runner_unknown_status/.test(err.message) &&
+        /mystery-status/.test(err.message),
+      "unknown status throws a named error instead of mapping to queued"
+    );
+  });
+
+  await t.test("wire effort is top-level and deck is required", async () => {
+    // Wire mapping: top-level effort carries the frozen profile effort; the
+    // deck is the attempt's real deck, never a hard-coded fallback.
+    const wire = toRunnerWireJob(baseJob, config);
+    assert.equal(wire.effort, "high", "top-level effort on the wire job");
+    assert.equal(wire.deckId, "deck-fixture-1");
+    assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
+    assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");
+    await assert.rejects(
+      wireClient().submit({ ...baseJob, jobId: "dealer:missing-deck", deckId: null }),
+      /deck/,
+      "submitting without a deck fails before any CLI invocation"
+    );
+  });
 });
 
 test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", () => {
