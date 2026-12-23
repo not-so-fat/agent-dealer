@@ -1794,7 +1794,7 @@ test("NOT-1404: backend-only head with screenshots mention gets no visual-review
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "backend change");
     return { exitCode: 0, transcript: "Implementation conclusion: backend-only retry change.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: backendSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: backendSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: backend change did not reach reviewing");
