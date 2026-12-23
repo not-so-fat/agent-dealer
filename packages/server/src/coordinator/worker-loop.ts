@@ -57,8 +57,10 @@ import { checkAgentDeckHealth } from "../adapters/agent-deck.js";
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
 
 export const coordinatorConfig = {
+  // No default cap (2026-12-22): every claimable work item runs; the owner's
+  // `admission.maxActiveIssues` is the one bound. Set the env var to opt in.
   get maxConcurrency(): number {
-    return num("MAX_COORDINATOR_CONCURRENCY", 5);
+    return num("MAX_COORDINATOR_CONCURRENCY", Infinity);
   },
   get leaseMs(): number {
     // Default 60s — coordinator Node-worker liveness, not Cursor think time. See

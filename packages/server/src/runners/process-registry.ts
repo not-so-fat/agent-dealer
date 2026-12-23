@@ -6,8 +6,9 @@ const activeLogPaths = new Map<string, string>();
 let activeSpawnCount = 0;
 const spawnWaiters: Array<() => void> = [];
 
+/** Local CLI spawn bound: none by default (2026-12-22); `MAX_CONCURRENT_RUNS` opts in. */
 export function maxConcurrentSpawns(): number {
-  return Number(process.env.MAX_CONCURRENT_RUNS ?? 5);
+  return Number(process.env.MAX_CONCURRENT_RUNS ?? Infinity);
 }
 
 /** NOT-1305: live local spawn occupancy, for admission's default free-weight reading. */

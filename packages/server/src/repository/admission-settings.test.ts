@@ -78,7 +78,7 @@ test("an existing persisted value (e.g. 2) is unchanged after upgrade", () => {
     .run(ADMISSION_MAX_ACTIVE_ISSUES_KEY, "2");
   assert.equal(getMaxActiveIssues(), 2);
   assert.equal(getEffectiveMaxActiveIssues(), 2);
-  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5]);
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 });
 
 test("corrupt or out-of-range stored values fall back to the default", () => {
@@ -122,9 +122,9 @@ test("NOT-1305: values above the local spawn bound persist; live capacity clamps
   assert.equal(getMaxActiveIssues(), 2);
 });
 
-test("NOT-1305: the local spawn bound defaults to 5 with options 1–5 and no overrides", () => {
-  assert.equal(workerSpawnCeiling(), 5);
-  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5]);
+test("2026-12-22: with no overrides the local bounds are unlimited and the UI offers 1–10", () => {
+  assert.equal(workerSpawnCeiling(), 10);
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 });
 
 test("NOT-1305: a lower coordinator bound clamps the local bound and options to 3, not the WIP setting", () => {
@@ -146,8 +146,8 @@ test("NOT-1305: a lower spawn bound clamps the local bound and options to 2, not
 });
 
 test("the ceiling is the lower of the coordinator and spawn bounds", () => {
-  assert.equal(workerSpawnCeiling(), 5);
-  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5]);
+  assert.equal(workerSpawnCeiling(), 10, "no bound set: the UI offer default");
+  assert.deepEqual(admissionLimitOptions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   process.env.MAX_COORDINATOR_CONCURRENCY = "3";
   process.env.MAX_CONCURRENT_RUNS = "2";
   assert.equal(workerSpawnCeiling(), 2, "the minimum of the two bounds wins");
@@ -164,8 +164,8 @@ test("NOT-1305: the effective WIP bound is the persisted setting even when the l
   assert.equal(getEffectiveMaxActiveIssues(), 5, "live capacity clamps starts in admission, not here");
 });
 
-test("NOT-1305: authoritative local runtime defaults agree on the five-process spawn bound", () => {
-  assert.equal(workerSpawnCeiling(), 5);
-  assert.equal(coordinatorConfig.maxConcurrency, 5);
-  assert.equal(maxConcurrentSpawns(), 5);
+test("2026-12-22: authoritative local runtime defaults carry no coordinator or spawn cap", () => {
+  assert.equal(workerSpawnCeiling(), 10, "UI offer range only");
+  assert.equal(coordinatorConfig.maxConcurrency, Infinity);
+  assert.equal(maxConcurrentSpawns(), Infinity);
 });
