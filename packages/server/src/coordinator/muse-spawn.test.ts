@@ -16,9 +16,9 @@ import {
   createMusePrimaryTerminalMatcher,
 } from "../runners/muse-code-jsonl.js";
 import {
-  museIdleTimeoutMs,
+  sessionIdleTimeoutMs,
   museTerminalGraceMs,
-  DEFAULT_MUSE_IDLE_TIMEOUT_MS,
+  DEFAULT_IDLE_TIMEOUT_MS,
   DEFAULT_MUSE_TERMINAL_GRACE_MS,
 } from "./session-timeouts.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
@@ -55,26 +55,26 @@ function withEnv(name: string, raw: string | undefined, fn: () => void): void {
   }
 }
 
-test("museIdleTimeoutMs defaults to 30 minutes when unset or blank", () => {
-  withIdleEnv(undefined, () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
-  withIdleEnv("", () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
-  withIdleEnv("   ", () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
-  assert.equal(DEFAULT_MUSE_IDLE_TIMEOUT_MS, 30 * 60_000);
+test("sessionIdleTimeoutMs defaults to 30 minutes when unset or blank", () => {
+  withIdleEnv(undefined, () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
+  withIdleEnv("", () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
+  withIdleEnv("   ", () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
+  assert.equal(DEFAULT_IDLE_TIMEOUT_MS, 30 * 60_000);
 });
 
-test("museIdleTimeoutMs accepts an explicit bound", () => {
-  withIdleEnv("600000", () => assert.equal(museIdleTimeoutMs(), 600_000));
+test("sessionIdleTimeoutMs accepts an explicit bound", () => {
+  withIdleEnv("600000", () => assert.equal(sessionIdleTimeoutMs(), 600_000));
 });
 
 test("MUSE_IDLE_TIMEOUT_MS=0 disables the watchdog", () => {
-  withIdleEnv("0", () => assert.equal(museIdleTimeoutMs(), undefined));
+  withIdleEnv("0", () => assert.equal(sessionIdleTimeoutMs(), undefined));
 });
 
 test("non-numeric or negative MUSE_IDLE_TIMEOUT_MS falls back to the default", () => {
-  withIdleEnv("soon", () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
-  withIdleEnv("NaN", () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
-  withIdleEnv("-1", () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
-  withIdleEnv("Infinity", () => assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS));
+  withIdleEnv("soon", () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
+  withIdleEnv("NaN", () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
+  withIdleEnv("-1", () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
+  withIdleEnv("Infinity", () => assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS));
 });
 
 test("invalid MUSE_IDLE_TIMEOUT_MS logs a warning naming the value", () => {
@@ -86,7 +86,7 @@ test("invalid MUSE_IDLE_TIMEOUT_MS logs a warning naming the value", () => {
   };
   try {
     process.env.MUSE_IDLE_TIMEOUT_MS = "soon";
-    assert.equal(museIdleTimeoutMs(), DEFAULT_MUSE_IDLE_TIMEOUT_MS);
+    assert.equal(sessionIdleTimeoutMs(), DEFAULT_IDLE_TIMEOUT_MS);
   } finally {
     console.warn = orig;
     if (prev === undefined) delete process.env.MUSE_IDLE_TIMEOUT_MS;
@@ -355,7 +355,7 @@ async function runLingeringMuse(opts: {
     process.env.META_API_KEY = "mk-test-linger-key";
     process.env.AGENT_DEALER_HOME = dealerHome;
     process.env.MUSE_TERMINAL_GRACE_MS = opts.graceMs;
-    process.env.MUSE_IDLE_TIMEOUT_MS = "0";
+    process.env.MUSE_IDLE_TIMEOUT_MS = String(opts.timeoutMs);
     const result = await runMuseDeveloperSession({
       grantIssuer: createFakeWorkerDeckGrantIssuer(),
       sessionId: opts.sessionId,
@@ -421,7 +421,7 @@ test("a completed Muse run that lingers is still a completion, not a timeout", {
   assert.equal(out.failureMessage, null);
 });
 
-test("MUSE_TERMINAL_GRACE_MS=0 leaves a lingering Muse child to the wall clock", { timeout: 15_000 }, async () => {
+test("MUSE_TERMINAL_GRACE_MS=0 leaves a lingering Muse child to the idle watchdog", { timeout: 15_000 }, async () => {
   const out = await runLingeringMuse({
     scenario: "transport-linger",
     graceMs: "0",
@@ -430,11 +430,11 @@ test("MUSE_TERMINAL_GRACE_MS=0 leaves a lingering Muse child to the wall clock",
   });
   assert.equal(out.lingeredAfterTerminal, false);
   assert.equal(out.museLingeredAfterTerminal, false);
-  assert.equal(out.timedOut, true, "without the grace, the wall clock still kills");
+  assert.equal(out.timedOut, true, "without the grace, the idle watchdog still kills");
 });
 
 // NOT-342 repair: a cron run's terminal must not arm the 30s grace and SIGTERM the
-// still-working primary. The child has no primary terminal — only the wall clock kills.
+// still-working primary. The child has no primary terminal — only the idle watchdog kills.
 test(
   "a cron terminal before the primary does not arm terminal grace",
   { timeout: 15_000 },
@@ -447,7 +447,7 @@ test(
     });
     assert.equal(out.lingeredAfterTerminal, false, "cron terminal must not linger-kill");
     assert.equal(out.museLingeredAfterTerminal, false);
-    assert.equal(out.timedOut, true, "wall clock still owns the kill when primary never terminals");
+    assert.equal(out.timedOut, true, "idle watchdog still owns the kill when primary never terminals");
     assert.notEqual(out.failureKind, "malformed_stream");
   }
 );

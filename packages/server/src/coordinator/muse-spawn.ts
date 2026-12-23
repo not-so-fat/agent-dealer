@@ -44,7 +44,7 @@ import {
   type ScopedDeckGrant,
 } from "../runners/scoped-grant.js";
 import { DeckJobGrantError } from "../adapters/agent-deck-grant.js";
-import { museIdleTimeoutMs, museTerminalGraceMs } from "./session-timeouts.js";
+import { museTerminalGraceMs } from "./session-timeouts.js";
 import type { DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 
 /**
@@ -78,7 +78,7 @@ export interface MuseSessionSummary {
    * NOT-307: stall evidence, recorded for every Muse session (timed out or not).
    * `firstOutputMs` is spawn → first stdout bytes (null when the child never wrote);
    * `lastActivityAt` the last observed progress (stdout bytes or session-log growth);
-   * `idleTimedOut` is true only when the idle watchdog (not the wall clock) killed it.
+   * `idleTimedOut` is true only when the idle watchdog killed it.
    * `lingeredAfterTerminal` is true when the child was killed after its terminal
    * event because it did not exit within the grace (NOT-342).
    */
@@ -440,9 +440,6 @@ export async function runMuseDeveloperSession(
   // the stream's own `recorded_at` is batch-stamped, so per-event `ts` is stamped
   // here instead. Only the Muse lane collects these; other runtimes pass nothing.
   const lineTs: Array<number | null> = [];
-  // NOT-307: silence bound for this session. Undefined disables the watchdog
-  // (`MUSE_IDLE_TIMEOUT_MS=0`); only the Muse lane opts in.
-  const idleTimeoutMs = museIdleTimeoutMs();
   // NOT-342: post-terminal linger bound. Undefined disables (`MUSE_TERMINAL_GRACE_MS=0`).
   // Stateful: only the primary run's terminal arms the grace (cron terminals must not).
   const terminalGraceMs = museTerminalGraceMs();
@@ -470,7 +467,6 @@ export async function runMuseDeveloperSession(
       stdin: attempt.stdin,
       signal: input.signal,
       onSpawn: input.onSpawn,
-      idleTimeoutMs,
       // The session log appears only after the child starts; a missing file reads as
       // unknown and never postpones the kill on its own — stdout bytes still count.
       progressSource: () => sessionLogActivityMs(attempt.env.XDG_DATA_HOME, input.sessionId),

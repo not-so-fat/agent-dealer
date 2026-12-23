@@ -102,7 +102,7 @@ export type DeveloperOutcome =
       headSha: string;
       files: string[];
     }
-  /** Covers both the developer session's own wall-clock timeout and an exhausted CI-checks poll.
+  /** Covers both the developer session idle timeout and an exhausted CI-checks poll.
    * NOT-147: `commitsAhead` (when known) feeds the empty-tip no-progress gate; optional
    * worktree/log pointers make the human escalation actionable. */
   | {

@@ -41,9 +41,7 @@ export interface DeveloperSpawnResult {
   logPath: string;
   timedOut: boolean;
   /**
-   * NOT-307: true only when the idle watchdog (not the wall clock) killed the child.
-   * Set only by the Muse lane; other runtimes leave it absent. `timedOut` is true for
-   * either kill so salvage and infra-retry treat both identically.
+   * True when silence triggered timeout handling on any runtime.
    */
   idleTimedOut?: boolean;
   /**
@@ -290,7 +288,7 @@ async function spawnWorker(
       fs.writeFileSync(promptPath, prompt, { mode: 0o600, flag: "wx" });
       args.push(`Read the complete task prompt from ${JSON.stringify(promptPath)} and follow its instructions.`);
     }
-    const { exitCode, transcript, timedOut } = await spawnCli(
+    const { exitCode, transcript, timedOut, idleTimedOut } = await spawnCli(
       sessionId,
       BIN_FOR[runtime](),
       args,
@@ -330,7 +328,7 @@ async function spawnWorker(
         stdin: attemptDir ? undefined : prompt,
       }
     );
-    return { exitCode, transcript: extractResultTranscript(logPath, runtime, transcript), logPath, timedOut };
+    return { exitCode, transcript: extractResultTranscript(logPath, runtime, transcript), logPath, timedOut, idleTimedOut };
   } finally {
     if (attemptDir) fs.rmSync(attemptDir, { recursive: true, force: true });
     ember?.cleanup();

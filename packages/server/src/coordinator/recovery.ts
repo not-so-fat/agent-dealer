@@ -61,6 +61,7 @@ import {
 import { infraAttemptsRemain } from "./routing.js";
 import { activeClockJumpGrace, type ClockJump } from "./clock-jump.js";
 import { COORDINATOR_PROCESS_OWNER } from "./process-liveness.js";
+import { RunnerSilence } from "./session-timeouts.js";
 import { getRunnerJobClient, queryRunnerJob, readRunnerState } from "./runner-spawn.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
 import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
@@ -85,6 +86,8 @@ import {
 } from "./branch-progress.js";
 
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
+
+const recoverySilence = new Map<string, RunnerSilence>();
 
 export interface RecoverResult {
   /** Work items requeued for another (full) attempt. */
@@ -498,10 +501,19 @@ export async function recoverCoordinator(opts?: {
     // marker-less, job-less legacy row was rejected earlier at startup by
     // rejectLegacyStartupWorkers.
     const runnerState = session ? readRunnerState(session.id) : null;
+    let idleJobId: string | undefined;
     let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null; sawQueued: boolean } | null = null;
     if (runnerState?.jobId) {
       const view = await queryRunnerJob(getRunnerJobClient(), runnerState.jobId, runnerState.cursor);
-      if (view?.status === "queued" || view?.status === "running") {
+      // Recovery reads the same cursor repeatedly. Only new log bytes renew
+      // liveness, and only while running. Leave the adoption cursor untouched.
+      const silence = protectedByClockJump(item, grace) ? new RunnerSilence() : recoverySilence.get(runnerState.jobId) ?? new RunnerSilence();
+      const running = view?.status === "running";
+      const idle = running && silence.expired(view.events, undefined, now);
+      if (running && !idle) recoverySilence.set(runnerState.jobId, silence);
+      else recoverySilence.delete(runnerState.jobId);
+      if (idle) idleJobId = runnerState.jobId;
+      if (view?.status === "queued" || (running && !idle)) {
         if (refreshHeartbeat(item.id, token, { leaseMs })) {
           heldAlive.push(item.id);
           console.warn("[coordinator] lease expired but Runner job is leased — extending", {
@@ -625,6 +637,9 @@ export async function recoverCoordinator(opts?: {
         }
         return "dead";
       })();
+      // Cancel only after winning the expired-lease CAS. A concurrent
+      // heartbeat or completion still owns its job.
+      if (idleJobId && kind !== "lost") await getRunnerJobClient().cancel(idleJobId).catch(() => undefined);
       if (kind === "reclaimed") reclaimed.push(item.id);
       else if (kind === "republished") republished.push(item.id);
       else if (kind === "dead") deadLettered.push(item.id);

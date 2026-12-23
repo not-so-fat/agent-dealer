@@ -586,6 +586,37 @@ test("restart before dispatcher acceptance resubmits the same deterministic job 
   assert.equal(readRunnerState(successor.id)?.jobId, `dealer:${predecessor.id}`);
 });
 
+test("queue time is free, fresh logs renew the idle window and silence cancels once", async (t) => {
+  const { issue, session } = attemptSession();
+  const jobId = `dealer:${session.id}`;
+  const input = spawnInputFor(session.id, issue.id, { timeoutMs: 100 });
+  const queued = { jobId, status: "queued" as const, cursor: 0, events: [], queuedAtRunner: null, result: null, error: null };
+  let polls = 0;
+  let cancels = 0;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const spawn = createRemoteSpawn({
+    submit: async () => queued,
+    get: async () => {
+      polls++;
+      if (polls > 5) throw new Error("silence never cancelled");
+      if (polls === 1) return queued;
+      const events = polls === 3 ? [{ seq: 1, chunk: "progress" }] : [];
+      return { ...queued, status: "running", cursor: polls >= 3 ? 1 : 0, events };
+    },
+    cancel: async () => { cancels++; },
+  }, {
+    pollSleep: async () => t.mock.timers.tick(polls === 1 ? 5000 : 75),
+    publishBasePin: (job) => publishRunnerBasePin(job, cloneCwd),
+  });
+  const result = await spawn(input);
+  assert.equal(polls, 5);
+  assert.equal(cancels, 1);
+  assert.equal(result.idleTimedOut, true);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.runner?.headSha, BASE_SHA);
+  assert.equal(readRunnerState(session.id)?.state, "timed_out");
+});
+
 test("abort forwards cancel to the dispatcher and persists cancelled state", async () => {
   const { issue, session } = attemptSession();
   writeScripts({ [`dealer:${session.id}`]: "staged" });

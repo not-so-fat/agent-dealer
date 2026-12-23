@@ -106,9 +106,8 @@ import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-ca
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
 import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, setSessionInputSha } from "../repository/worker-sessions.js";
 import { museIdleMinutes, museStallMetadata } from "./muse-spawn.js";
-import { museIdleTimeoutMs } from "./session-timeouts.js";
+import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
-import { developerSessionTimeoutMs } from "./session-timeouts.js";
 import { fenceWorkItemLease, getWorkItem, type WorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
@@ -210,7 +209,7 @@ async function crashOrTimeoutOutcome(opts: {
 
 /**
  * NOT-307: idle-kill description for the timeout reason, or null for anything else
- * (wall-clock timeout, crash, success). Minutes prefer the measured last-activity
+ * (crash or success). Minutes prefer the measured last-activity
  * time and fall back to the configured bound; the last tool name rides along so the
  * recorded reason — and the `muse_no_progress` classifier — names the stall point.
  */
@@ -221,7 +220,7 @@ function idleCrashInfoFor(
   return {
     minutes: museIdleMinutes({
       lastActivityAt: spawned.muse?.lastActivityAt ?? null,
-      idleTimeoutMs: museIdleTimeoutMs(),
+      idleTimeoutMs: sessionIdleTimeoutMs(),
     }),
     lastToolName: spawned.muse?.lastToolName ?? null,
   };
@@ -229,7 +228,7 @@ function idleCrashInfoFor(
 
 export const developerEffectConfig = {
   get sessionTimeoutMs(): number {
-    return developerSessionTimeoutMs();
+    return sessionIdleTimeoutMs() ?? 0;
   },
   get checksPollTimeoutMs(): number {
     return num("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);

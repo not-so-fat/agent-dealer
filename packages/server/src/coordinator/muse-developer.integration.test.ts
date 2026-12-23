@@ -114,7 +114,7 @@ afterEach(() => {
 });
 after(() => {
   resetEffectHandlers();
-  delete process.env.DEVELOPER_TIMEOUT_MS;
+  delete process.env.SESSION_IDLE_TIMEOUT_MS;
   restoreEnv();
   fs.rmSync(HOME_SCRATCH, { recursive: true, force: true });
 });
@@ -514,12 +514,12 @@ test("a timeout follows the existing timeout path (infra retry, no review round)
   const issueId = makeMuseIssue();
   registerMuseDeveloper();
   process.env.FAKE_MUSE_SCENARIO = "hang";
-  process.env.DEVELOPER_TIMEOUT_MS = "600";
+  process.env.SESSION_IDLE_TIMEOUT_MS = "600";
   try {
     startWorkflow(issueId);
     await pump();
   } finally {
-    delete process.env.DEVELOPER_TIMEOUT_MS;
+    delete process.env.SESSION_IDLE_TIMEOUT_MS;
   }
 
   const issue = getIssue(issueId)!;

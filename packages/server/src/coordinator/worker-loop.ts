@@ -80,8 +80,8 @@ const roleFor: Record<WorkItemKind, "developer" | "reviewer"> = {
 
 // Keyed by lease token, not work-item id: recovery can requeue an expired item while its
 // zombie handler is still unwinding, and a later tick may re-claim the same id. Keying by
-// the per-attempt token keeps the two tracked separately, so the concurrency bound holds
-// and drainCoordinator awaits both.
+// the per-attempt token keeps the two tracked separately, so shutdown
+// awaits both via drainCoordinator.
 const active = new Map<string, Promise<void>>();
 
 /** Visible for tests — the number of effect attempts this process is running. */
@@ -98,7 +98,7 @@ function isFailureOutcome(outcome: DeveloperOutcome | ReviewerOutcome): boolean 
   );
 }
 
-/** `timed_out` is the only outcome meaning the agent process itself hit its wall clock —
+/** `timed_out` is the only outcome meaning the agent process itself hit its idle timeout —
  * every other kind (no_pr, dirty_worktree, checks_failed, ...) is a session that ran to
  * completion and handed off a (possibly unwanted) verified result. */
 function isTimedOutOutcome(outcome: DeveloperOutcome | ReviewerOutcome): boolean {
