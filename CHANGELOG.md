@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.6.4 — 2026-12-23
+
+Runner reviewer verdicts are decoded from the assistant message, so valid verdicts no longer fail as session_failed
+
+### Changes
+
+- Decode Runner reviewer verdicts and preserve log record boundaries (#364)
+- Verify scoped grant headers at the worker MCP listener (NOT-1338) (#363)
+
 ## 1.6.3 — 2026-12-23
 
 reviewer reads the change with git in its Runner checkout (NOT-1377)
