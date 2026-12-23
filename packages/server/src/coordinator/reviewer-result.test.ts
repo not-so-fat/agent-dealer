@@ -100,3 +100,16 @@ test("non_blocking findings on approved pass through without remapping", () => {
   const result = parseReviewerResult(`\`\`\`json\n${JSON.stringify(withNits)}\n\`\`\``);
   assert.deepEqual(result, withNits);
 });
+
+test("Runner uses the last object in the assistant response and ignores tools and users", () => {
+  const fence = "`".repeat(5);
+  const text = [JSON.stringify({ ...valid, headSha: "old" }), fence, JSON.stringify(valid), fence].join("\n");
+  const records = [
+    { kind: "message", text },
+    { kind: "result", text: "" },
+    { kind: "tool", text: JSON.stringify({ ...valid, headSha: "tool" }) },
+    { kind: "message", role: "user", text: JSON.stringify({ ...valid, headSha: "user" }) },
+  ];
+  assert.deepEqual(parseReviewerResult(records.map(r => JSON.stringify(r)).join("\n")), valid);
+  assert.equal(parseReviewerResult(JSON.stringify(records[2])), null);
+});

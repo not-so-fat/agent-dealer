@@ -1013,3 +1013,9 @@ test("withManifestHash is stable for identical manifests", () => {
   const b = withManifestHash({ ...base, verdictBinding: { headShaVerified: true, manifestSha256: null } });
   assert.equal(a.verdictBinding.manifestSha256, b.verdictBinding.manifestSha256);
 });
+
+test("Runner browser probe takes the final fenced report", () => {
+  const report = validReport();
+  const text = ["```json", "{}", "```", "````json", JSON.stringify(report), "````"].join("\n");
+  assert.deepEqual(parseReviewerBrowserProbeReport(JSON.stringify({ kind: "result", text })), report);
+});

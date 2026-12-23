@@ -1456,3 +1456,18 @@ test("NOT-1081 lifecycle: waive lands on human final review when autoMerge is of
     }
   }
 });
+
+// Reduced Runner replays. Keep the original final report and trailing service
+// log, omit private tool history, session IDs and duplicated assistant prose.
+for (const [id, passed, commands] of [["22f54307", false, 3], ["6f39e82b", true, 6]] as const) {
+  test(`Runner operator report from ${id} survives log framing`, () => {
+    const raw = fs.readFileSync(new URL(`../runners/fixtures/operator-${id}.ndjson`, import.meta.url), "utf8");
+    for (const transcript of [raw, raw.replaceAll("\n", "")]) {
+      const { report, error } = extractOperatorReport(transcript);
+      assert.ok(report, error);
+      assert.equal(report.finalSha, "019045b55f39930f2e84b0a6282bcfb41c17e264");
+      assert.equal(report.validation?.passed, passed);
+      assert.equal(report.validation?.commands.length, commands);
+    }
+  });
+}
