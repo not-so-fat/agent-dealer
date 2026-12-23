@@ -741,6 +741,28 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
   assert.equal(spawnCalls, 0, "reviewer must not spawn on a stale skipped snapshot");
   assert.ok(markReadyCalls >= 2, "coordinator attempted the draft→ready promotion");
 
+  // Unpinned terminal evidence (a legacy/malformed artifact with no headSha)
+  // is not proof for the pinned head: if the live PR read then fails, review
+  // must defer instead of proceeding to final review on that evidence.
+  const wrappedView = github.viewPr;
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "success", prNumber: getIssue(issueId)!.prNumber },
+  });
+  github.viewPr = async () => {
+    throw new Error("gh pr view failed");
+  };
+  const unpinnedWait = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spySpawn,
+    github,
+  });
+  assert.equal(unpinnedWait.kind, "checks_pending", "unpinned terminal evidence defers review when the PR cannot be read");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn on unpinned terminal evidence");
+  github.viewPr = wrappedView;
+
   // The deferred retry (payload carries checksWaitStartedAt) re-polls the
   // now-ready PR and only then spawns, with completed checks for the
   // pinned head in the prompt.

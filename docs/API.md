@@ -107,6 +107,8 @@ Notes on the table:
   reviewer item defers as `checks_pending` and re-polls on retry rather
   than spawning a review on stale or absent evidence — only a completed
   success/failure poll for the pinned head lets final review start.
+  Terminal evidence with no `headSha` pin (a legacy artifact) counts as
+  absent for this gate: it never proves checks ran on the reviewed head.
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.

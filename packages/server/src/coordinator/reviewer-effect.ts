@@ -259,7 +259,10 @@ function terminalChecksSnapshotForHead(issueId: string, pinnedHeadSha: string): 
   if (!artifact?.contentJson) return null;
   try {
     const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string };
-    if (data.headSha && data.headSha !== pinnedHeadSha) return null;
+    // NOT-1403 repair: unpinned evidence (a legacy/malformed artifact with no
+    // headSha) proves nothing about the reviewed head — only an exact pin
+    // counts, so absent/mismatched pins read as no terminal evidence.
+    if (data.headSha !== pinnedHeadSha) return null;
     return data.snapshot === "success" || data.snapshot === "failure" ? data.snapshot : null;
   } catch {
     return null;
