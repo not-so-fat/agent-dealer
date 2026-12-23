@@ -37,7 +37,7 @@ Your calendar is full; your backlog does not care. Small, well-specified issues 
 
 **File it, do not babysit it.** An issue carries what the work needs: repository and base branch, problem statement, acceptance criteria, a developer agent and a reviewer agent. New issues join the admission queue and start when a slot frees, one at a time, so five issues filed between meetings do not fight over your machine.
 
-**Agents hand off through artifacts, not chat.** The developer works in an isolated worktree, commits, pushes a branch, and opens a draft PR. The reviewer gets read-only tools and the diff, and returns a verdict with concrete findings. Repair rounds go back to the developer automatically. Nothing about that loop needs you.
+**Agents hand off through artifacts, not chat.** The developer works in an isolated worktree, commits, pushes a branch, and opens a PR. Dealer opens it ready for review when the base workflow skips draft PRs on `opened`, so the reviewer sees CI results for the published commit. Other PRs start as drafts. The reviewer gets read-only tools and the diff, and returns a verdict with concrete findings. Repair rounds go back to the developer automatically. Nothing about that loop needs you.
 
 **You are asked only for real decisions.** Missing acceptance criteria, a policy escalation, an exhausted retry budget, a final review when auto-merge is off — these become human actions, surfaced at the top of the Issues home with the exact choices the server will accept.
 
@@ -56,7 +56,7 @@ Your calendar is full; your backlog does not care. Small, well-specified issues 
 
 1. **File** — new issue from Linear (lookup or inbox) or by hand: repo, base branch, acceptance criteria, developer + reviewer agents, and auto-merge (on by default for every surface — web, API, CLI, agents; opt out with `autoMerge: false` / `--no-auto-merge` to keep final human review)
 2. **Admission** — the issue queues; the coordinator admits the head entry when a slot is free and shows the wait reason when it cannot
-3. **Develop** — a worker session runs the coding CLI in a dedicated worktree, pushes a branch, and opens a draft PR
+3. **Develop** — a worker session runs the coding CLI in a dedicated worktree, pushes a branch, and opens a PR
 4. **Review** — a read-only reviewer session assesses the diff against the acceptance criteria and returns findings; changes route back to the developer
 5. **Finish** — approve → auto-merge (the default), or, for an issue that opted out, park a final-review human action for you; blockers become human actions on the Issues home
 
@@ -102,7 +102,7 @@ When an issue is admitted, agent-dealer spawns the agent profile's coding CLI (`
 
 | Role | Tools (hard availability list) | Scope |
 |------|-------------------------------|-------|
-| **Developer** | Read, Write, Edit, Glob, Grep, Bash, Skill + Agent Deck MCP (bind workspace, playbook/deck, list tools) | Its own worktree; commits, pushes its branch, opens/updates the draft PR |
+| **Developer** | Read, Write, Edit, Glob, Grep, Bash, Skill + Agent Deck MCP (bind workspace, playbook/deck, list tools) | Its own worktree; commits, pushes its branch, opens/updates the PR |
 | **Reviewer** | Read, Glob, Grep, Skill + Agent Deck MCP (read-only) | Cannot write files, run shell, push, or publish — asserted on the generated argv before every real spawn |
 | **Reflect** (post-run playbook learning) | Read, Glob, Grep, Skill + Agent Deck MCP (read-only) | Proposes a playbook patch to Agent Deck; never applies one |
 

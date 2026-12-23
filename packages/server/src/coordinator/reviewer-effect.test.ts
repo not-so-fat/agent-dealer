@@ -95,6 +95,17 @@ before(() => {
   git(repo, "config", "user.email", "test@example.com");
   git(repo, "config", "user.name", "Test");
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  fs.mkdirSync(path.join(repo, ".github/workflows"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".github/workflows/ci.yml"), `on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+jobs:
+  test:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm test
+`);
   git(repo, "add", ".");
   git(repo, "commit", "-q", "-m", "init");
 
@@ -568,6 +579,45 @@ test("NOT-575: the reviewer prompt carries recorded operator attestations as evi
   assert.match(captured, /SSO login OK — dashboard shown/);
   assert.match(captured, /never escalate for evidence an attestation below already provides/);
   assert.match(captured, /this head/);
+  assert.equal(getIssue(issueId)!.status, "final_review");
+});
+
+test("draft-skip CI runs before review and the reviewer sees the result for the published head", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  const { createGithubAdapter } = await import("../adapters/github.js");
+  let draft = true;
+  const cli = createGithubAdapter(async (args) => {
+    if (args[1] === "create") {
+      draft = args.includes("--draft");
+      return { stdout: "https://github.com/o/r/pull/100" };
+    }
+    assert.equal(args[1], "view");
+    return { stdout: JSON.stringify({ number: 100, url: "https://github.com/o/r/pull/100" }) };
+  });
+  const recordPr = github.createDraftPr;
+  github.createDraftPr = async (input) => {
+    const result = await cli.createDraftPr(input);
+    assert.ok(result.ok);
+    return recordPr(input);
+  };
+  const view = github.viewPr;
+  github.viewPr = async (input) => {
+    const pr = await view(input);
+    return pr && { ...pr, isDraft: draft };
+  };
+  github.checksSnapshot = async () => draft ? "skipped" : "success";
+  await advanceToReviewing(issueId, github);
+
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  await pump(1);
+  const head = getIssue(issueId)!.headSha!.slice(0, 8);
+  assert.ok(captured.includes(`success (at ${head})`), `expected CI success for ${head}, draft=${draft}`);
   assert.equal(getIssue(issueId)!.status, "final_review");
 });
 
