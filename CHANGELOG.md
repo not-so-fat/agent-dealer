@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.6.3 — 2026-12-23
+
+reviewer reads the change with git in its Runner checkout (NOT-1377)
+
+### Changes
+
+- NOT-1377: Read the pinned PR change with Git in the Runner reviewer checkout (#361)
+
 ## 1.6.2 — 2026-12-23
 
 Dealer limit removals: no coordinator/spawn/turn caps, no wall clocks, no-output stall watchdog
