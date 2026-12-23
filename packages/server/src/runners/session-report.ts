@@ -110,16 +110,20 @@ function topLevelObjectSpans(text: string): string[] {
 
 // Runner records can be NDJSON or concatenated without separators. Read
 // complete outer objects only, never JSON embedded in tool arguments.
+export function* sessionRecords(text: string): Generator<Record<string, unknown>> {
+  for (const span of topLevelObjectSpans(text)) {
+    const parsed = tryParseJson(span);
+    if (parsed.ok) yield parsed.value as Record<string, unknown>;
+  }
+}
+
 // A textless Codex result leaves the assistant's last message in place.
 export function sessionAnswer(transcript: string): string {
   const text = transcript.trim();
   if (!text.startsWith("{")) return transcript;
   let answer = "";
   let runner = false;
-  for (const span of topLevelObjectSpans(text)) {
-    const parsed = tryParseJson(span);
-    if (!parsed.ok) continue;
-    const event = parsed.value as Record<string, unknown>;
+  for (const event of sessionRecords(text)) {
     if (typeof event.kind !== "string") return runner ? answer : transcript;
     runner = true;
     if (event.kind === "message" && (!event.role || event.role === "assistant")) {

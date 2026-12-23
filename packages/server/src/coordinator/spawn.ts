@@ -62,7 +62,18 @@ export interface DeveloperSpawnResult {
    * decides the retry); `cancelled` means the attempt's abort signal reached
    * the Runner as a cancellation.
    */
-  runner?: { jobId: string; ref: string | null; headSha: string | null; baseSha: string | null; lost?: boolean; cancelled?: boolean };
+  runner?: {
+    jobId: string;
+    ref: string | null;
+    headSha: string | null;
+    baseSha: string | null;
+    status: import("./runner-spawn.js").RunnerJobStatus;
+    nodeId?: string;
+    reason?: string | null;
+    failure?: Record<string, unknown>;
+    lost?: boolean;
+    cancelled?: boolean;
+  };
 }
 
 export interface DeveloperSpawnInput {

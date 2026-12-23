@@ -201,7 +201,7 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
   if (!placedNodeId) return [queued];
   // Real terminal contract: status/reason/exitCode ONLY. No headSha, no ref.
   if (script === "lost") return [queued, running, mk(3, "terminal", { status: "lost", reason: "node heartbeat expired" })];
-  if (script === "failed") return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1 })];
+  if (script === "failed") return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1, failure: { stderrTail: "bad model" } })];
   // No verification special case: the node launches an agent from
   // job.prompt (simulated here) and never executes dealerJob.commands.
   if (job.mode === "edit") {
@@ -641,6 +641,7 @@ test("lost lease and terminal failure are bounded: one submit, terminal result, 
   const lostResult = await remoteSpawn()(
     spawnInputFor(lost.session.id, lost.issue.id)
   );
+  assert.equal(lostResult.runner?.nodeId, "node-fixture-1");
   assert.equal(lostResult.exitCode, 1);
   assert.equal(lostResult.runner?.lost, true);
   assert.equal(readState().runs[`dealer:${lost.session.id}`].submitAttempts, 1);
@@ -650,6 +651,8 @@ test("lost lease and terminal failure are bounded: one submit, terminal result, 
   const failedResult = await remoteSpawn()(
     spawnInputFor(failed.session.id, failed.issue.id)
   );
+  assert.equal(failedResult.runner?.reason, "handler exited 1");
+  assert.equal(failedResult.runner?.failure?.stderrTail, "bad model");
   assert.equal(failedResult.exitCode, 1);
   assert.equal(failedResult.runner?.headSha, null);
   assert.equal(readState().runs[`dealer:${failed.session.id}`].submitAttempts, 1);

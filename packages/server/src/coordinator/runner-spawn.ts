@@ -319,6 +319,8 @@ export interface RunnerJobResult {
 }
 
 export interface RunnerJobView {
+  nodeId?: string;
+  failure?: Record<string, unknown>;
   jobId: string;
   status: RunnerJobStatus;
   /** Last delivered event seq (the resume cursor). */
@@ -657,6 +659,7 @@ function mapRunnerStatus(status: unknown): RunnerJobStatus | null {
 }
 
 interface RunnerWireEvent {
+  nodeId?: unknown;
   seq?: unknown;
   kind?: unknown;
   ts?: unknown;
@@ -904,7 +907,7 @@ function viewFromWire(
   if (terminal || TERMINAL_RUNNER_STATUSES.has(status)) {
     const tp = (terminal?.payload ?? {}) as Record<string, unknown>;
     let exitCode = typeof tp.exitCode === "number" ? tp.exitCode : status === "succeeded" ? 0 : 1;
-    // The terminal contract carries ONLY status/reason/exitCode — ref and
+    // Terminal diagnostics are not publication evidence — ref and
     // head are reconstructed from the submitted job, never the terminal
     // payload: ref is the fenced temp ref we submitted; head is the pinned
     // SHA for verification, the reviewed tip for readonly reviewers, and
@@ -942,7 +945,12 @@ function viewFromWire(
       ...(artifacts.length ? { artifacts } : {}),
     };
   }
+  const nodeId = terminal?.nodeId ?? payload.nodeId;
+  const failure = terminal?.payload?.failure ?? payload.failure;
   return {
+    ...(typeof nodeId === "string" ? { nodeId } : {}),
+    ...(failure && typeof failure === "object" && !Array.isArray(failure)
+      ? { failure: failure as Record<string, unknown> } : {}),
     jobId: typeof payload.jobId === "string" ? payload.jobId : jobId,
     status,
     cursor,
@@ -1100,6 +1108,7 @@ export function getRunnerJobClient(): RunnerJobClient {
 // ---------------------------------------------------------------------------
 
 export interface RunnerSessionState {
+  importedSha?: string;
   jobId: string;
   cursor: number;
   state: RunnerJobStatus | null;
@@ -1119,7 +1128,10 @@ export function readRunnerState(sessionId: string): RunnerSessionState | null {
     const state = typeof meta.runnerState === "string" ? (meta.runnerState as RunnerJobStatus) : null;
     const ref = typeof meta.runnerRef === "string" && meta.runnerRef ? meta.runnerRef : null;
     const baseSha = typeof meta.runnerBaseSha === "string" && meta.runnerBaseSha ? meta.runnerBaseSha : null;
-    return { jobId, cursor, state, ref, baseSha };
+    const sha = meta.runnerImportedSha;
+    return { jobId, cursor, state, ref, baseSha,
+      ...(typeof sha === "string" && SHA40_RE.test(sha) ? { importedSha: sha } : {}),
+    };
   } catch {
     return null;
   }
@@ -1437,6 +1449,10 @@ export function createRemoteSpawn(
       timedOut: patch.timedOut ?? false,
       runner: {
         jobId: view.jobId,
+        status: patch.timedOut ? "timed_out" : view.status,
+        nodeId: view.nodeId,
+        reason: view.error,
+        failure: view.failure,
         ref: view.result?.ref || job?.ref || persisted?.ref || null,
         headSha: view.result?.headSha ?? null,
         baseSha: view.result?.baseSha ?? job?.baseSha ?? persisted?.baseSha ?? null,
@@ -1480,7 +1496,7 @@ export function createRemoteSpawn(
             transcript: transcript(),
             logPath,
             timedOut: false,
-            runner: { jobId, ref: newJob.ref, headSha: null, baseSha: newJob.baseSha, cancelled: true },
+            runner: { jobId, status: "cancelled", ref: newJob.ref, headSha: null, baseSha: newJob.baseSha, cancelled: true },
           };
         }
         try {
@@ -1528,7 +1544,7 @@ export function createRemoteSpawn(
           transcript: transcript(),
           logPath,
           timedOut: false,
-          runner: { jobId, ref: job?.ref ?? null, headSha: null, baseSha: job?.baseSha ?? null, cancelled: true },
+          runner: { jobId, status: "cancelled", ref: job?.ref ?? null, headSha: null, baseSha: job?.baseSha ?? null, cancelled: true },
         };
       }
       let view: RunnerJobView;
@@ -1565,7 +1581,7 @@ export function createRemoteSpawn(
                 transcript: transcript(),
                 logPath,
                 timedOut: false,
-                runner: { jobId, ref: resumableJob.ref, headSha: null, baseSha: resumableJob.baseSha, cancelled: true },
+                runner: { jobId, status: "cancelled", ref: resumableJob.ref, headSha: null, baseSha: resumableJob.baseSha, cancelled: true },
               };
             }
             try {
@@ -1748,6 +1764,9 @@ export async function importSpawnedRunnerRef(opts: {
       };
     }
   }
+  // Record the verified branch advance before deleting the only remote
+  // evidence of this job. A successor can now publish without the temp ref.
+  mergeSessionMetadata(opts.sessionId, { runnerJobId: runner.jobId, runnerImportedSha: imported.sha });
   const cleanup = await cleanupRunnerAttemptForCheckout({
     checkout: opts.checkout,
     remote: opts.remote,

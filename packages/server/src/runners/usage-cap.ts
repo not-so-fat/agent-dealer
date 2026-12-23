@@ -11,6 +11,7 @@ import { currentAccountKey } from "../capacity/account-identity.js";
 import { usageCapFallbackCooldownMs } from "../coordinator/usage-cap-config.js";
 import { recordRuntimeAvailability } from "../repository/runtime-availability.js";
 import { parseCodexJsonl } from "./codex-jsonl.js";
+import { sessionRecords, tryParseJson } from "./session-report.js";
 import { parseNdjson } from "./stream-json.js";
 
 type StreamEvent = Record<string, unknown>;
@@ -277,6 +278,26 @@ function codexCapFromEvents(events: StreamEvent[], runtime: Runtime, nowMs: numb
 }
 
 function parseEventsForRuntime(raw: string, runtime: Runtime): StreamEvent[] {
+  // Runner keeps native rate-limit records in log.text and normalizes
+  // provider failures as errors. Never scan tool or assistant prose for caps.
+  if (raw.includes('"kind"')) {
+    const events: StreamEvent[] = [];
+    for (const record of sessionRecords(raw)) {
+      if (typeof record.kind !== "string" || typeof record.runtime !== "string") break;
+      if (typeof record.text !== "string") continue;
+      if (record.kind === "log") {
+        const parsed = tryParseJson(record.text);
+        if (parsed.ok && (parsed.value as StreamEvent | null)?.type === "rate_limit_event") {
+          events.push(parsed.value as StreamEvent);
+        }
+      } else if (record.kind === "error") {
+        if (runtime === "codex_local") events.push({ type: "error", message: record.text });
+        else if (/^billing error\b/i.test(record.text)) events.push({ type: "system", subtype: "error", error: "billing_error" });
+        else events.push({ type: "result", is_error: true, result: record.text });
+      }
+    }
+    if (events.length) return events;
+  }
   if (runtime === "codex_local") return parseCodexJsonl(raw);
   return parseNdjson(raw);
 }
