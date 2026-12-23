@@ -2960,7 +2960,9 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   await pump(1);
 
   const { runtimeAvailability } = await import("../repository/runtime-availability.js");
-  assert.equal(runtimeAvailability("claude_code").until, new Date(reset * 1000).toISOString());
+  const cap = runtimeAvailability("claude_code");
+  assert.equal(cap.available, false);
+  assert.equal(cap.until, new Date(reset * 1000).toISOString());
   const deferred = listWorkItemsForIssue(issueId).find((i) => i.kind === "developer" && i.status === "pending")!;
   assert.ok(deferred, "the rerouted continuation is queued immediately");
   const payload = JSON.parse(deferred.payloadJson!) as { retryReason?: string };
