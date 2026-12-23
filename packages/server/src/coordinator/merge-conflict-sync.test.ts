@@ -291,7 +291,7 @@ test("NOT-354: checks_wait clean sync merges the base and plain-pushes, then nev
 });
 
 test("NOT-354: checks_wait textual conflict aborts without pushing, one repair round queues on the leased item, then escalates once with the files", async () => {
-  const { local, baseMovedSha } = initChecksWaitRepos(true);
+  const { origin, local, baseMovedSha } = initChecksWaitRepos(true);
   const { issueId, instanceId } = developingIssueIn(local);
   const calls = recordGit();
   try {
@@ -306,9 +306,24 @@ test("NOT-354: checks_wait textual conflict aborts without pushing, one repair r
       entry: "checks_wait" as const,
     };
     const first = await runMergeConflictSync(sync);
-    assert.deepEqual(first, { outcome: "repair_needed", files: ["shared.txt"] });
+    assert.equal(first.outcome, "repair_needed");
+    const mergeCommitSha = first.outcome === "repair_needed" ? first.mergeCommitSha : undefined;
+    assert.deepEqual(
+      first.outcome === "repair_needed" ? first.files : null,
+      ["shared.txt"]
+    );
+    assert.match(mergeCommitSha ?? "", /^[0-9a-f]{40}$/, "the marked merge is committed and its SHA pins the repair");
     assert.equal(calls.filter((a) => a[0] === "push").length, 0, "a conflicted merge is never pushed");
-    assert.equal(contains(local, baseMovedSha, "issue-1"), false, "the merge was aborted");
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    const parents = git(local, "rev-list", "--parents", "-n", "1", mergeCommitSha!).split(/\s+/);
+    assert.equal(parents.length, 3, "the marked merge keeps both parents");
+    assert.equal(parents[2], baseMovedSha, "second parent is the fetched base tip");
+    assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), mergeCommitSha, "the local issue branch is pinned at the marked merge");
+    assert.match(git(local, "show", "refs/heads/issue-1:shared.txt"), /<<<<<<</, "the pinned merge carries the conflict markers");
+    assert.equal(contains(origin, baseMovedSha, "issue-1"), false, "the marked merge was never published to origin");
+    assert.ok(calls.some((a) => a[0] === "add" && a.includes("-A")), "the conflicted merge is staged with git add -A");
+    assert.ok(calls.some((a) => a.includes("commit")), "the marked merge is committed, not aborted");
     assertSafeGit(calls);
 
     // The developer item the CI wait ran in is still leased; the repair round
@@ -323,6 +338,7 @@ test("NOT-354: checks_wait textual conflict aborts without pushing, one repair r
         branch: "issue-1",
         files: ["shared.txt"],
         entry: "checks_wait",
+        ...(mergeCommitSha ? { mergeCommitSha } : {}),
         finish: { workItemId: leased.id, leaseToken: "stale-token", result: {} },
       }),
       null,
@@ -335,6 +351,7 @@ test("NOT-354: checks_wait textual conflict aborts without pushing, one repair r
       branch: "issue-1",
       files: ["shared.txt"],
       entry: "checks_wait",
+      ...(mergeCommitSha ? { mergeCommitSha } : {}),
       finish: { workItemId: leased.id, leaseToken: leased.leaseToken!, result: {} },
     });
     assert.ok(queued);
@@ -346,6 +363,7 @@ test("NOT-354: checks_wait textual conflict aborts without pushing, one repair r
       baseBranch: "main",
       branch: "issue-1",
       files: ["shared.txt"],
+      mergeCommitSha,
     });
     assert.equal(getIssue(issueId)!.status, "developing", "developing has no repairing edge — the stage is kept");
     assert.equal(getIssue(issueId)!.currentRound, 2);
@@ -362,6 +380,63 @@ test("NOT-354: checks_wait textual conflict aborts without pushing, one repair r
       assert.equal(again.evidence.mergeFailure, undefined);
     }
     assert.equal(calls.length, before, "no git command once the episode is spent");
+
+    // NOT-1384: the repair round is pinned to the coordinator's marked merge
+    // commit. A Runner-double worker starts exactly there (no fetch/merge of
+    // its own), resolves the markers in the listed files, and commits; only
+    // the marker-free resolution may import and publish — exporting the
+    // marked merge itself is rejected and the real branch never moves.
+    const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+    const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
+    git(local, "push", "-q", origin, `${mergeCommitSha}:${runnerRef}`);
+    const rejected = await importRunnerAttemptForCheckout({
+      checkout: { kind: "legacy_local", repoPath: local, identity: null },
+      ref: runnerRef,
+      expectedIssueId: issueId,
+      expectedAttemptId: "attempt-1",
+      expectedBaseSha: mergeCommitSha!,
+      expectedHeadSha: mergeCommitSha!,
+      realBranch: "issue-1",
+    });
+    assert.equal(rejected.ok, false, "the marked merge itself must not import");
+    if (!rejected.ok) assert.equal(rejected.code, "conflict_markers");
+    assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), mergeCommitSha, "rejection never advances the real branch");
+
+    const worker = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1384-worker-"));
+    fs.rmSync(worker, { recursive: true, force: true });
+    execFileSync("git", ["clone", "-q", local, worker]);
+    git(worker, "config", "user.email", "test@example.com");
+    git(worker, "config", "user.name", "Test");
+    git(worker, "checkout", "-q", "issue-1");
+    assert.equal(git(worker, "rev-parse", "HEAD"), mergeCommitSha, "worker starts pinned at the marked merge");
+    fs.writeFileSync(path.join(worker, "shared.txt"), "line1\nresolved feature + base\n");
+    git(worker, "add", ".");
+    git(worker, "commit", "-q", "-m", "resolve main conflict");
+    const resolutionSha = git(worker, "rev-parse", "HEAD");
+    git(worker, "push", "-q", origin, `HEAD:${runnerRef}`);
+    const imported = await importRunnerAttemptForCheckout({
+      checkout: { kind: "legacy_local", repoPath: local, identity: null },
+      ref: runnerRef,
+      expectedIssueId: issueId,
+      expectedAttemptId: "attempt-1",
+      expectedBaseSha: mergeCommitSha!,
+      expectedHeadSha: resolutionSha,
+      realBranch: "issue-1",
+    });
+    assert.equal(imported.ok, true, `marker-free resolution imports (${JSON.stringify(imported)})`);
+    assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), resolutionSha);
+    assert.equal(contains(local, baseMovedSha, "issue-1"), true, "published head has origin/main as ancestor");
+    const { findUnresolvedConflictMarkers, probeBaseConflict } = await import("../adapters/git-worktree.js");
+    assert.deepEqual(
+      await findUnresolvedConflictMarkers({ repo: local, baseSha: baseMovedSha, headSha: resolutionSha }),
+      [],
+      "published head is marker-free"
+    );
+    assert.equal(
+      (await probeBaseConflict({ worktreePath: local, baseRef: baseMovedSha, headRef: resolutionSha })).state,
+      "clean",
+      "published head merges cleanly into the base"
+    );
   } finally {
     setConflictSyncGitExecForTests(null);
   }
@@ -428,7 +503,13 @@ test("NOT-356: base_advanced conflict returns the files; the repair round supers
       mergeReason: BASE_ADVANCED_REASON,
       entry: "base_advanced",
     });
-    assert.deepEqual(first, { outcome: "repair_needed", files: ["shared.txt"] });
+    assert.equal(first.outcome, "repair_needed");
+    assert.deepEqual(first.outcome === "repair_needed" ? first.files : null, ["shared.txt"]);
+    assert.match(
+      first.outcome === "repair_needed" ? first.mergeCommitSha ?? "" : "",
+      /^[0-9a-f]{40}$/,
+      "the marked merge is committed and pins the repair round"
+    );
     assert.equal(calls.filter((a) => a[0] === "push").length, 0);
     assertSafeGit(calls);
 
@@ -591,7 +672,13 @@ test("NOT-976: a deferred sync that actually conflicts keeps the bound — repai
         expectedHeadSha: headSha,
         deferredBaseSync: true,
       });
-      assert.deepEqual(result, { outcome: "repair_needed", files: ["shared.txt"] });
+      assert.equal(result.outcome, "repair_needed");
+      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["shared.txt"]);
+      assert.match(
+        result.outcome === "repair_needed" ? result.mergeCommitSha ?? "" : "",
+        /^[0-9a-f]{40}$/,
+        "the marked merge is committed and pins the repair round"
+      );
       assert.equal(calls.filter((a) => a[0] === "push").length, 0);
       assertSafeGit(calls);
     } finally {

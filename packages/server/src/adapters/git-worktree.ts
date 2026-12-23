@@ -1279,6 +1279,88 @@ export async function probeBaseConflict(opts: {
   }
 }
 
+/** Line-start conflict-marker shape `git diff --check` reports (7 chars). */
+export const CONFLICT_MARKER_GREP_PATTERN =
+  "(<<<<<<<($|[[:space:]])|>>>>>>>($|[[:space:]])|\\|\\|\\|\\|\\|\\|\\|($|[[:space:]])|=======$)";
+
+/**
+ * NOT-1384: the files still carrying unresolved conflict markers in `headSha`,
+ * over the change `baseSha..headSha` — `git diff --check` findings plus a
+ * content scan of every changed file at the head. When `baseSha` is itself a
+ * merge commit (the coordinator's pinned marked merge), the change that
+ * merge introduced is scanned too, so a worker head that simply never touched
+ * a still-marked file still rejects. Throws on a git failure — callers fail
+ * closed (reject the publish) rather than publishing unverified.
+ */
+export async function findUnresolvedConflictMarkers(opts: {
+  repo: string;
+  baseSha: string;
+  headSha: string;
+  timeoutMs?: number;
+}): Promise<string[]> {
+  const timeout = clampFetchTimeoutMs(opts.timeoutMs);
+  const baseSha = opts.baseSha.toLowerCase();
+  const headSha = opts.headSha.toLowerCase();
+  const ranges: Array<{ from: string }> = [{ from: baseSha }];
+  const { stdout: parentsOut } = await run("git", ["rev-list", "--parents", "-n", "1", baseSha], {
+    cwd: opts.repo,
+    timeout,
+  });
+  const parents = parentsOut.trim().split(/\s+/).filter(Boolean);
+  if (parents.length >= 3) ranges.push({ from: parents[1]! });
+
+  const changed = new Set<string>();
+  const findings = new Set<string>();
+  for (const { from } of ranges) {
+    const { stdout } = await run("git", ["diff", "--name-only", "-z", from, headSha], {
+      cwd: opts.repo,
+      timeout,
+    });
+    for (const file of stdout.split("\0")) if (file) changed.add(file);
+    try {
+      const { stdout: checkOut } = await run("git", ["diff", "--check", from, headSha], {
+        cwd: opts.repo,
+        timeout,
+      });
+      collectDiffCheckMarkers(checkOut, findings);
+    } catch (err) {
+      const e = err as { stdout?: unknown };
+      if (typeof e.stdout === "string" && e.stdout) collectDiffCheckMarkers(e.stdout, findings);
+      else throw err;
+    }
+  }
+  if (changed.size > 0) {
+    const files = [...changed];
+    const { stdout: presentOut } = await run(
+      "git",
+      ["ls-tree", "-r", "--name-only", "-z", headSha, "--", ...files],
+      { cwd: opts.repo, timeout }
+    );
+    const present = presentOut.split("\0").filter(Boolean);
+    if (present.length > 0) {
+      try {
+        const { stdout } = await run(
+          "git",
+          ["grep", "-I", "-l", "-z", "-E", CONFLICT_MARKER_GREP_PATTERN, headSha, "--", ...present],
+          { cwd: opts.repo, timeout }
+        );
+        for (const file of stdout.split("\0")) if (file) findings.add(file);
+      } catch (err) {
+        const e = err as { code?: unknown };
+        if (e.code !== 1) throw err; // grep exit 1 = no matches
+      }
+    }
+  }
+  return [...findings].sort();
+}
+
+function collectDiffCheckMarkers(output: string, into: Set<string>): void {
+  for (const line of output.split("\n")) {
+    const m = /^(.+?):\d+: leftover conflict marker/.exec(line);
+    if (m) into.add(m[1]!);
+  }
+}
+
 /** `commitsAhead` between two arbitrary refs — no worktree, no HEAD (see `pushBranchRef`). */
 export async function countCommitsBetween(opts: {
   repo: string;
@@ -1409,6 +1491,7 @@ export type RunnerAttemptRejectCode =
   | "stale_fence"
   | "head_mismatch"
   | "wrong_base"
+  | "conflict_markers"
   | "fetch_failed"
   | "publish_failed";
 
@@ -1495,7 +1578,8 @@ async function readRemoteRefTip(
  * NOT-1301: coordinator-side import of one fenced temporary attempt ref into
  * the managed checkout. Verification order is reject-before-publish:
  * validated ids and fence, remote head vs the exact expected head, then the
- * expected base must be an ancestor of the fetched head and the real branch
+ * expected base must be an ancestor of the fetched head, the head must be
+ * free of unresolved conflict markers (NOT-1384), and the real branch
  * must fast-forward to it — only then is the real branch advanced
  * (compare-and-swap on its previous tip). Every
  * rejection leaves the real branch untouched, preserves the temporary ref
@@ -1636,6 +1720,34 @@ export async function importRunnerAttemptRef(opts: {
         return reject(
           "wrong_base",
           `wrong base: expected base ${shortSha(opts.expectedBaseSha)} is not an ancestor of ${shortSha(observedSha)} (${opts.ref})`,
+          observedSha
+        );
+      }
+      // NOT-1384: reject before publishing when the imported head still
+      // carries unresolved conflict markers (a repair round that never
+      // resolved the coordinator's pinned marked merge). The scan covers the
+      // expected-base..head change (plus the change a merge-commit base
+      // itself introduced) via `git diff --check` and a file-content scan;
+      // an unverifiable scan fails closed — nothing is published unverified.
+      let markerFiles: string[];
+      try {
+        markerFiles = await findUnresolvedConflictMarkers({
+          repo: opts.repo,
+          baseSha: opts.expectedBaseSha,
+          headSha: observedSha,
+          timeoutMs: opts.timeoutMs,
+        });
+      } catch (err) {
+        return reject(
+          "conflict_markers",
+          `could not verify ${shortSha(observedSha)} is free of conflict markers before publishing it: ${(err as Error).message}`,
+          observedSha
+        );
+      }
+      if (markerFiles.length > 0) {
+        return reject(
+          "conflict_markers",
+          `unresolved conflict markers in ${markerFiles.slice(0, 20).join(", ")}${markerFiles.length > 20 ? ` (and ${markerFiles.length - 20} more)` : ""} at ${shortSha(observedSha)} (${opts.ref}); refusing to publish`,
           observedSha
         );
       }
