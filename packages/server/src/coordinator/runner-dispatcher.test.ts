@@ -459,6 +459,8 @@ test("submit, cursor poll and success drive the production adapter with stable i
   // An agent with no model (Claude Dev: CLI default) sends no top-level
   // model at all; Runner rejects a present-but-null model.
   assert.equal("model" in wire, false, "unset model is omitted, never sent as null");
+  // Same for effort inside dealerJob: Runner refuses `dealerJob.effort: null`.
+  assert.equal("effort" in wire.dealerJob, false, "unset dealerJob.effort is omitted, never sent as null");
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal("weight" in wire, false);
   assert.equal("maxDurationMs" in wire.constraints, false);
@@ -511,6 +513,14 @@ test("runtime mapping: codex, cursor and muse attempts select their node launch 
     const run = readState().runs[`dealer:${session.id}`];
     assert.equal(run.job.model, "gpt-5.6-sol", "pinned model is the top-level wire model");
     assert.equal(run.job.dealerJob.model, "gpt-5.6-sol");
+  }
+  // A frozen-profile effort still rides dealerJob.effort.
+  {
+    const { issue, session } = attemptSession();
+    const result = await remoteSpawn()(spawnInputFor(session.id, issue.id, { runtime: "codex_local", effort: "medium" }));
+    assert.equal(result.exitCode, 0);
+    const run = readState().runs[`dealer:${session.id}`];
+    assert.equal(run.job.dealerJob.effort, "medium");
   }
   // An unknown runtime fails closed before submission instead of silently
   // falling through to the node default adapter.
