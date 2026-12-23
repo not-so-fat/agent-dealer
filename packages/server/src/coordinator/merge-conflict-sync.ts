@@ -3,10 +3,16 @@
 // NOT-310: when an approved PR cannot merge because the base moved ("not
 // mergeable"), resolve it in the merge path instead of escalating with no way
 // forward: bring the PR branch up to date with the base in a coordinator-owned
-// worktree, wait for checks, and retry the merge once. A textual conflict aborts
-// the sync and queues one developer repair round whose prompt names the base and
-// the conflicting files; a still-conflicting merge after that round escalates
-// once with the file list.
+// worktree, wait for checks, and retry the merge once. A textual conflict
+// stages the conflicted merge (`git add -A`) and commits it with both parents
+// and its markers intact — never pushed — so the one developer repair round is
+// pinned to that exact merge commit (`mergeCommitSha` on the directive): the
+// worker starts on the merge, resolves the markers in the listed files, runs
+// the suite and commits, with no fetch or re-merge of its own (a Runner
+// worker has neither). A still-conflicting merge after that round escalates
+// once with the file list. NOT-1384: a head still carrying markers is
+// rejected before it can publish (Runner import and the developer push both
+// scan with `git diff --check` plus a file-content scan).
 //
 // "Not mergeable" is broader than staleness (branch policy, dismissed
 // approvals), so a retry that still fails only earns the repair round when the
@@ -258,8 +264,11 @@ export type ConflictSyncOutcome =
    * it could not be read: fail closed) instead of merging it on the old approval. */
   | { outcome: "head_moved"; headSha: string | null }
   /** NOT-354 `checks_wait` only: a conflict-repair round is due — the caller queues
-   * it via {@link queueConflictRepairRound} while finishing its leased item. */
-  | { outcome: "repair_needed"; files: string[] };
+   * it via {@link queueConflictRepairRound} while finishing its leased item.
+   * NOT-1384: `mergeCommitSha` is the coordinator's committed marked merge the
+   * repair round is pinned to (absent when no marked merge could be pinned —
+   * the worker then merges the base itself, as before). */
+  | { outcome: "repair_needed"; files: string[]; mergeCommitSha?: string };
 
 /** NOT-354: which path asked for the sync — see the module doc. NOT-355's
  * `pre_publish` only ever queues the repair round (the probe never syncs); like
@@ -604,6 +613,8 @@ export function queueConflictRepairRound(input: {
   baseBranch: string;
   branch: string;
   files: string[];
+  /** NOT-1384: the coordinator's marked merge commit the round is pinned to. */
+  mergeCommitSha?: string;
   entry?: ConflictSyncEntry;
   finish?: { workItemId: string; leaseToken: string; result: unknown };
   guard?: () => string | null;
@@ -660,6 +671,7 @@ export function queueConflictRepairRound(input: {
       baseBranch: input.baseBranch,
       branch: input.branch,
       files: input.files,
+      ...(input.mergeCommitSha ? { mergeCommitSha: input.mergeCommitSha } : {}),
     };
     const item = enqueueWorkItem({
       issueId: input.issueId,
@@ -684,6 +696,7 @@ export function queueConflictRepairRound(input: {
         baseBranch: input.baseBranch,
         branch: input.branch,
         files: input.files,
+        ...(input.mergeCommitSha ? { mergeCommitSha: input.mergeCommitSha } : {}),
         round,
         workItemId: item.id,
       },
@@ -869,8 +882,10 @@ async function readRemoteTip(
 
 /** Best-effort removal of our own sync checkout. `branchPushed: true` is
  * truthful on the abort path (the branch never moved off the fetched origin
- * tip) and safe on the failed-push path (the only unpushed state possible is
- * our own reproducible base merge, which the repair round re-does). */
+ * tip), safe on the failed-push path (the only unpushed state possible is
+ * our own reproducible base merge, which the repair round re-does), and on
+ * the NOT-1384 marked-merge path (the commit already advanced the local
+ * branch ref, so removing the checkout loses nothing). */
 async function cleanupSyncCheckout(repoPath: string, syncPath: string): Promise<void> {
   try {
     await safeRemoveWorktree({ repo: repoPath, path: syncPath, role: "developer", branchPushed: true });
@@ -1163,63 +1178,123 @@ export async function runMergeConflictSync(opts: {
   }
   if (mergeError) {
     const unmerged = await listUnmergedFiles(syncPath, timeoutMs).catch(() => null);
-    await abortMergeState(syncPath, timeoutMs).catch(() => {});
-    const clean = await isWorktreeClean(syncPath).catch(() => false);
-    if (!clean) {
-      // Unreachable in practice (the checkout was clean with no unique commits
-      // before the merge), but a conflict-marked leftover must never block the
-      // repair round's own worktree resolution — drop our checkout entirely.
-      try {
-        await withRepoLock(repoPath, async () => {
-          await removeWorktree({ repo: repoPath, path: syncPath, force: true });
-          await pruneWorktrees(repoPath);
-        });
-      } catch {
-        // Leave it; the repair round reports it through the normal path.
+    // Drop the in-progress merge and our checkout without touching the branch:
+    // the checkout was verified clean at the fetched origin tip before the
+    // merge, so this loses nothing reproducible.
+    const abandonSyncCheckout = async (): Promise<void> => {
+      await abortMergeState(syncPath, timeoutMs).catch(() => {});
+      const clean = await isWorktreeClean(syncPath).catch(() => false);
+      if (!clean) {
+        try {
+          await withRepoLock(repoPath, async () => {
+            await removeWorktree({ repo: repoPath, path: syncPath, force: true });
+            await pruneWorktrees(repoPath);
+          });
+        } catch {
+          // Leave it; the repair round reports it through the normal path.
+        }
+      } else {
+        await cleanupSyncCheckout(repoPath, syncPath);
       }
-    } else {
-      await cleanupSyncCheckout(repoPath, syncPath);
-    }
+    };
     if (mergeError.killed) {
+      await abandonSyncCheckout();
       return failed(`merge of origin/${opts.baseBranch} timed out after ${timeoutMs}ms`);
     }
     if (unmerged === null) {
+      await abandonSyncCheckout();
       return failed(`merge failed and the conflict list was unreadable: ${mergeError.message}`);
     }
     if (unmerged.length === 0) {
+      await abandonSyncCheckout();
       return failed(`merge failed: ${mergeError.message}`);
     }
-    if (pushOnly) {
-      // NOT-976: the deferred merge really conflicts and this episode already
-      // spent its conflict-repair round — the bound holds: escalate once with
-      // the actual conflicting files, never a second repair round.
-      if (deferred && spent.spent) {
-        auditSync(auditInput, "conflict_spent", { files: unmerged });
-        return {
-          outcome: "escalate",
-          reason:
-            `${lead} ` +
-            `Dealer already synced ${opts.baseBranch} and ran one conflict-repair round; ` +
-            `the PR still conflicts. Conflicting files: ${formatFileList(unmerged)}.`,
-          evidence: {
-            ...escalationEvidence,
-            [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
-          },
-        };
+    // NOT-976: the deferred merge really conflicts and this episode already
+    // spent its conflict-repair round — the bound holds: escalate once with
+    // the actual conflicting files, never a second repair round (and no
+    // marked merge is pinned for a round that will not run).
+    if (pushOnly && deferred && spent.spent) {
+      await abandonSyncCheckout();
+      auditSync(auditInput, "conflict_spent", { files: unmerged });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ` +
+          `Dealer already synced ${opts.baseBranch} and ran one conflict-repair round; ` +
+          `the PR still conflicts. Conflicting files: ${formatFileList(unmerged)}.`,
+        evidence: {
+          ...escalationEvidence,
+          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
+        },
+      };
+    }
+    // NOT-1384: stage the conflicted merge and commit it with both parents
+    // and its markers intact instead of aborting. The commit advances the
+    // local issue branch and pins the repair round to it: the worker starts
+    // on this exact merge (no fetch, no re-merge — a Runner worker can do
+    // neither), resolves the markers in the listed files, runs the suite
+    // and commits. The marked merge itself is never pushed; the marker
+    // gates (Runner import, developer push) reject a head that still
+    // carries markers before anything publishes.
+    let mergeCommitSha: string | null = null;
+    try {
+      await gitExecImpl(["add", "-A"], { cwd: syncPath, timeoutMs });
+      await gitExecImpl([...SYNC_GIT_IDENTITY_ARGS, "commit", "-q", "--no-edit"], {
+        cwd: syncPath,
+        timeoutMs,
+      });
+      mergeCommitSha = await revParseHead(syncPath).catch(() => null);
+      if (!mergeCommitSha) throw new Error("the marked merge commit did not resolve");
+      const { stdout } = await gitExecImpl(["rev-list", "--parents", "-n", "1", "HEAD"], {
+        cwd: syncPath,
+        timeoutMs,
+      });
+      const parents = stdout.trim().split(/\s+/).filter(Boolean);
+      if (parents.length !== 3 || parents[0] !== mergeCommitSha) {
+        throw new Error("the marked merge commit does not have both parents");
       }
-      const files = unmerged.slice(0, CONFLICTING_FILES_MAX);
-      auditSync(auditInput, "repair_needed", { files: unmerged });
-      return { outcome: "repair_needed", files };
+    } catch (err) {
+      await abandonSyncCheckout().catch(() => {});
+      return failed(
+        `could not commit the marked merge of origin/${opts.baseBranch}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    // Pin only while origin is still the tip we merged onto; a moved tip
+    // resets the local branch and falls back to the unpinned repair round.
+    const tipAfterMark = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+    if (!tipAfterMark.ok || tipAfterMark.sha !== reused.remoteSha) {
+      mergeCommitSha = null;
+      await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
+    }
+    const files = unmerged.slice(0, CONFLICTING_FILES_MAX);
+    if (pushOnly) {
+      await cleanupSyncCheckout(repoPath, syncPath);
+      auditSync(auditInput, "repair_needed", {
+        files: unmerged,
+        ...(mergeCommitSha ? { mergeCommitSha } : {}),
+      });
+      return mergeCommitSha
+        ? { outcome: "repair_needed", files, mergeCommitSha }
+        : { outcome: "repair_needed", files };
     }
     const queued = queueConflictRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,
       baseBranch: opts.baseBranch,
       branch: opts.branch,
-      files: unmerged.slice(0, CONFLICTING_FILES_MAX),
+      files,
+      ...(mergeCommitSha ? { mergeCommitSha } : {}),
     });
-    if (!queued) return skip("issue left the merge park before the repair round queued");
-    auditSync(auditInput, "repair_queued", { files: unmerged });
+    if (!queued) {
+      await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
+      await cleanupSyncCheckout(repoPath, syncPath);
+      return skip("issue left the merge park before the repair round queued");
+    }
+    await cleanupSyncCheckout(repoPath, syncPath);
+    auditSync(auditInput, "repair_queued", {
+      files: unmerged,
+      ...(mergeCommitSha ? { mergeCommitSha } : {}),
+    });
     return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
   }
   const headAfterMerge = await revParseHead(syncPath).catch(() => null);

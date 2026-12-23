@@ -1605,6 +1605,7 @@ function applyChecksConflictCompletion(
         baseBranch: outcome.baseBranch,
         branch: outcome.branch,
         files: sync.files,
+        ...(sync.mergeCommitSha ? { mergeCommitSha: sync.mergeCommitSha } : {}),
         entry: "checks_wait",
         finish: { workItemId, leaseToken, result: outcome },
       });

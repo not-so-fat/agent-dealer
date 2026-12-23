@@ -246,6 +246,7 @@ async function scanSibling(
 
   // One push-only sync per episode: a spent sync goes straight to the repair round.
   let files = probe.files;
+  let mergeCommitSha: string | undefined;
   if (!checksWaitSyncSpent(issue.id, instance.id)) {
     const sync = await runMergeConflictSync({
       issueId: issue.id,
@@ -293,6 +294,7 @@ async function scanSibling(
       return { action: "skipped", detail: { ...probeDetail, reason: `unexpected sync outcome ${sync.outcome}` } };
     }
     if (sync.files.length > 0) files = sync.files;
+    if (sync.mergeCommitSha) mergeCommitSha = sync.mergeCommitSha;
   }
 
   // The textual-conflict path returns before the sync's own pre-push tip read, so
@@ -311,6 +313,7 @@ async function scanSibling(
     baseBranch: issue.baseBranch,
     branch,
     files,
+    ...(mergeCommitSha ? { mergeCommitSha } : {}),
     entry: "base_advanced",
     guard,
   });
