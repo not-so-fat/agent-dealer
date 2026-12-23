@@ -679,8 +679,8 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     // Effort is included ONLY when set to a non-empty string: agent-runner
     // requires a non-empty string whenever the property is present, so
     // serializing effort:null would turn a valid submission into an
-    // invalid_job failure. Unset effort is omitted (runtime default); the
-    // lossless null still rides in dealerJob below.
+    // invalid_job failure. Unset effort is omitted (runtime default), here
+    // and in dealerJob below.
     clientId: launchRuntime,
     accountId: config.accountId,
     prompt: job.prompt + runnerTempRefContract(job),

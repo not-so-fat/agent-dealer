@@ -182,8 +182,8 @@ effort to be a non-empty string whenever the property is present, so
 serializing `effort: null` (or `""`) would turn an otherwise valid
 submission into an `invalid_job` failure. Unset effort is therefore
 **omitted** from the wire job — the node then applies its runtime
-default — while the lossless unset value (`null`) still rides in
-`dealerJob` for dispatcher storage/audit. The wire mapping therefore
+default — and from `dealerJob` as well, since Runner refuses
+`dealerJob.effort: null` too (#377). The wire mapping therefore
 sets `clientId` from the Dealer runtime — `claude_code→claude`,
 `codex_local→codex`, `cursor_local→cursor`, `muse_code→muse` — and fails
 closed for an unmappable runtime instead of silently running the attempt

@@ -451,7 +451,6 @@ test("submit, cursor poll and success drive the production adapter with stable i
   // hard-coded fallback) and a top-level effort field.
   assert.equal(wire.deckId, "deck-fixture-1");
   assert.equal("effort" in wire, false, "unset effort is omitted from the wire job (agent-runner rejects effort:null)");
-  assert.equal(wire.dealerJob.effort, null, "unset effort still rides losslessly in dealerJob audit data");
   assert.equal(run.placedNodeId, "node-vps-1", "placement evaluator claimed the job on the VPS node");
   assert.deepEqual(wire.requiredScopes, ["job.edit"]);
   assert.equal(wire.workspace.repository, "acme/app");
@@ -1119,10 +1118,11 @@ if (argv[0] === "submit") {
     // Unset/blank effort is omitted entirely: agent-runner requires effort
     // to be a non-empty string whenever the property is present, so
     // serializing effort:null would turn a valid submission into an
-    // invalid_job failure. dealerJob still carries the lossless null.
+    // invalid_job failure. dealerJob omits it the same way (#377): Runner
+    // refuses `dealerJob.effort: null` too.
     const nullEffortWire = toRunnerWireJob({ ...baseJob, effort: null }, config);
     assert.equal("effort" in nullEffortWire, false, "null effort is omitted, not sent as effort:null");
-    assert.equal((nullEffortWire.dealerJob as any).effort, null, "null effort still rides in dealerJob audit data");
+    assert.equal("effort" in (nullEffortWire.dealerJob as object), false, "null effort is omitted from dealerJob too");
     const blankEffortWire = toRunnerWireJob({ ...baseJob, effort: "" }, config);
     assert.equal("effort" in blankEffortWire, false, "blank effort is omitted, not sent as an empty string");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
