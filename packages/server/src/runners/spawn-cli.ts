@@ -104,25 +104,6 @@ export function sanitizeArgv(args: string[]): string[] {
   return args.map((arg) => (arg.includes("\0") ? arg.split("\0").join("\\u0000") : arg));
 }
 
-export function timeoutMsForMode(mode: "plan" | "execute" | "reflect" | "qa"): number {
-  const envKey =
-    mode === "plan"
-      ? "PLAN_TIMEOUT_MS"
-      : mode === "execute"
-        ? "EXECUTE_TIMEOUT_MS"
-        : mode === "reflect"
-          ? "REFLECT_TIMEOUT_MS"
-          : "QA_TIMEOUT_MS";
-  const defaults: Record<typeof mode, number> = {
-    plan: 15 * 60_000,
-    execute: 60 * 60_000,
-    reflect: 10 * 60_000,
-    qa: 5 * 60_000,
-  };
-  const raw = process.env[envKey];
-  if (raw !== undefined && raw !== "") return Number(raw);
-  return defaults[mode];
-}
 
 /**
  * Grace period between the SIGTERM an abort sends and the SIGKILL that follows it. The
