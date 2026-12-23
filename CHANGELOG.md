@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.6.2 — 2026-12-23
+
+Dealer limit removals: no coordinator/spawn/turn caps, no wall clocks, no-output stall watchdog
+
+### Changes
+
+- Remove Dealer concurrency, turn and verification caps and watch output for stalls (#359)
+- agent-dealer: no default coordinator/spawn caps; session wall clocks become a 6 h hang guard (#358)
+
 ## 1.6.1 — 2026-12-22
 
 admission drops the Runner capacity gate; warn-only CI budgets
