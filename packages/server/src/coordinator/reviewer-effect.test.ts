@@ -812,11 +812,10 @@ test("publish claim: a prior claimant that recorded failure is safely reclaimed 
   assert.equal(github.publishCallCount(), 1);
 });
 
-test("diff truncated: AC-met approved (no blocking) stays on the approve path — never bare escalate", async () => {
-  const issueId = await makeIssue();
+test("large change follows normal approval without an operator hold", async () => {
+  const issueId = await makeIssue({ autoMerge: true });
   const github = fakeGithub();
 
-  // A single file whose diff alone exceeds prompts.ts's TOTAL_DIFF_LIMIT (600,000 chars).
   const bigFileSpawn: SpawnFn = async (input) => {
     const lines = Array.from({ length: 20_000 }, (_, i) => `line ${i} of a very large generated file`);
     fs.writeFileSync(path.join(input.cwd, "big.txt"), `${lines.join("\n")}\n`);
@@ -832,17 +831,12 @@ test("diff truncated: AC-met approved (no blocking) stays on the approve path �
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
-  const issue = getIssue(issueId)!;
-  assert.equal(issue.status, "final_review", "Fixture A: truncated + approved + no blocking → final_review, not opaque escalate");
-  const truncateEvidence = listArtifactsForIssue(issueId).find((a) => a.kind === "diff_truncated_evidence");
-  assert.ok(truncateEvidence);
-  const truncateBody = JSON.parse(truncateEvidence!.contentJson!);
-  assert.equal(truncateBody.overriddenTo, "approved");
-  const published = listArtifactsForIssue(issueId).find((a) => a.kind === "review_published");
-  assert.equal(JSON.parse(published!.contentJson!).event, "APPROVE");
+  assert.notEqual(getIssue(issueId)!.status, "final_review");
+  assert.ok(!listArtifactsForIssue(issueId).some((a) => a.kind.includes("truncat")));
+  assert.ok(!listHumanActionsForIssue(issueId).some((a) => a.actionType === "final_review"));
 });
 
-test("diff truncated: the reviewer's own blocking finding becomes changes_requested without an incomplete-review finding", async () => {
+test("large change with a blocking finding still goes to repair", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();
 
@@ -876,55 +870,32 @@ test("diff truncated: the reviewer's own blocking finding becomes changes_reques
   const issue = getIssue(issueId)!;
   assert.equal(issue.status, "repairing", "Fixture B: blocking incomplete review → automatic repair");
   assert.equal(issue.currentRound, 2);
-  const truncateEvidence = listArtifactsForIssue(issueId).find((a) => a.kind === "diff_truncated_evidence");
-  assert.ok(truncateEvidence);
-  assert.equal(JSON.parse(truncateEvidence!.contentJson!).overriddenTo, "changes_requested");
   const findings = listFindingsForIssue(issueId);
   assert.deepEqual(
     findings.map(({ fingerprint, severity, title, rationale }) => ({ fingerprint, severity, title, rationale })),
     [finding]
   );
-  assert.ok(!findings.some((f) => f.fingerprint === "diff-truncated-incomplete-review"));
   assert.ok(!listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation"));
 });
 
-test("diff truncated: bare escalated opens final_review with omitted paths even when auto-merge is on", async () => {
-  const issueId = await makeIssue({ autoMerge: true });
-  const github = fakeGithub();
-
-  const bigFileSpawn: SpawnFn = async (input) => {
-    const lines = Array.from({ length: 20_000 }, (_, i) => `line ${i} of a very large generated file`);
-    fs.writeFileSync(path.join(input.cwd, "big.txt"), `${lines.join("\n")}\n`);
-    git(input.cwd, "add", ".");
-    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "add a big file");
-    return { exitCode: 0, transcript: "Implementation conclusion: added a big file.", logPath: "/dev/null", timedOut: false };
-  };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: bigFileSpawn, github }));
-  startWorkflow(issueId);
-  await pump(1);
-
-  registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "escalated" }), github })
-  );
-  await pump(1);
-
-  const issue = getIssue(issueId)!;
-  assert.equal(issue.status, "final_review");
-  const truncateEvidence = listArtifactsForIssue(issueId).find((a) => a.kind === "diff_truncated_evidence");
-  assert.equal(JSON.parse(truncateEvidence!.contentJson!).overriddenTo, "escalated");
-  const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "final_review");
-  assert.ok(action);
-  assert.equal(
-    action.reason,
-    "Diff exceeds the reviewer limit (600,000 characters); not reviewed: big.txt"
-  );
-  assert.equal(
-    listWorkItemsForIssue(issueId).filter((item) => item.kind === "developer" && item.round === 2).length,
-    0,
-    "operator escalation must not queue a repair round"
-  );
-  assert.deepEqual(listFindingsForIssue(issueId), []);
-});
+for (const operation of ["listChangedFiles", "diffShortstat"] as const) {
+  test(`NOT-1377: ${operation} failure ends the session before reviewer dispatch`, async () => {
+    const issueId = await makeIssue();
+    const github = fakeGithub();
+    await advanceToReviewing(issueId, github);
+    const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+    const ctx = reviewerCtxFactory(issueId);
+    setWorkItemLease(item.id, "change-set");
+    let spawned = false;
+    const outcome = await runReviewerEffect(ctx("change-set"), {
+      github, deckCallTool: okDeckCallTool,
+      [operation]: async () => { throw new Error("git failed"); },
+      spawn: async () => { spawned = true; throw new Error("unexpected spawn"); },
+    });
+    assert.equal(spawned, false);
+    assert.deepEqual(outcome, { kind: "session_failed", reason: "reviewer change set could not be computed: git failed" });
+  });
+}
 
 test("changes_requested: findings thread onto the issue and a fresh developer repair round is queued", async () => {
   const issueId = await makeIssue();

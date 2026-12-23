@@ -211,7 +211,7 @@ test("guidance since the last session is surfaced in the reviewer prompt", () =>
     round: 1,
     baseSha: "a".repeat(40),
     headSha: "b".repeat(40),
-    diff: "diff --git a/x b/x\n",
+    shortstat: "1 file changed, 1 insertion(+)", changedFiles: ["x"],
     guidance: ["Pay extra attention to the auth module."]});
   assert.match(prompt, /## Guidance from the team/);
   assert.match(prompt, /Pay extra attention to the auth module\./);
@@ -222,11 +222,14 @@ const reviewerBase = {
   round: 1,
   baseSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  diff: "diff --git a/x b/x\n+added line\n"};
+  shortstat: "1 file changed, 1 insertion(+)",
+  changedFiles: ["x"],
+};
 
-test("reviewer prompt embeds the diff, echoes the exact SHAs to report, and forbids editing", () => {
+test("reviewer prompt requires checkout verification, echoes the exact SHAs to report, and forbids editing", () => {
   const prompt = buildReviewerPrompt(reviewerBase);
-  assert.match(prompt, /\+added line/);
+  assert.match(prompt, /not reviewed: checkout failure/);
+  assert.match(prompt, /git diff --text/);
   assert.match(prompt, /"baseSha" to exactly "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
   assert.match(prompt, /"headSha" to exactly "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/);
   assert.match(prompt, /You cannot edit files, push, or publish anything/);
@@ -243,26 +246,17 @@ test("NOT-150: reviewer verdict rules match the design table (blocking ⇒ chang
   assert.match(prompt, /not "diff too large"/);
 });
 
-test("NOT-630: truncated-diff footer names omissions and leaves non-truncation findings to the reviewer", async () => {
-  const { formatDiffForPrompt, TOTAL_DIFF_LIMIT } = await import("./prompts.js");
-  const big = "x".repeat(TOTAL_DIFF_LIMIT + 1);
-  const diff = `diff --git a/small.ts b/small.ts\n+ok\n\ndiff --git a/huge.ts b/huge.ts\n+${big}\n`;
-  const formatted = formatDiffForPrompt(diff);
-  assert.equal(formatted.truncated, true);
-  assert.ok(formatted.omittedPaths.some((p) => p.includes("huge.ts")));
-  assert.match(formatted.text, /Omitted: huge\.ts/);
-  assert.match(formatted.text, /Do not add a blocking finding or use "escalated" solely because files were omitted/);
-  assert.match(formatted.text, /coordinator sends an otherwise incomplete truncated review to the operator/);
-});
-
-test("NOT-630: a 450,000-character file reaches the reviewer without truncation", async () => {
-  const { formatDiffForPrompt, TOTAL_DIFF_LIMIT } = await import("./prompts.js");
-  assert.equal(TOTAL_DIFF_LIMIT, 600_000);
-  const body = "x".repeat(450_000);
-  const formatted = formatDiffForPrompt(`diff --git a/large.ts b/large.ts\n+${body}\n`);
-  assert.equal(formatted.truncated, false);
-  assert.deepEqual(formatted.omittedPaths, []);
-  assert.match(formatted.text, new RegExp(`${body.slice(0, 100)}$`));
+test("NOT-630: a 450,000-character change stays out of the reviewer prompt", () => {
+  const { baseSha, headSha, shortstat } = reviewerBase;
+  const input = { ...reviewerBase, changedFiles: ["large.ts"], diff: "diff --git a/large.ts b/large.ts\n+" + "x".repeat(450_000) };
+  const prompt = buildReviewerPrompt(input);
+  assert.ok(prompt.length < 60_000);
+  assert.doesNotMatch(prompt, /diff --git|x{100}/);
+  for (const line of [
+    shortstat, "Step 0", "git rev-parse HEAD", `git cat-file -e ${baseSha}^{commit}`,
+    `git diff --shortstat ${baseSha} ${headSha}`, `git diff --stat ${baseSha} ${headSha}`,
+    `git diff --no-ext-diff --no-textconv -M ${baseSha} ${headSha}`,
+  ]) assert.ok(prompt.includes(line), line);
 });
 
 test("reviewer prompt includes the developer's conclusion, checks summary, and prior findings when given", () => {
@@ -1374,7 +1368,7 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
   assert.deepEqual(
     reviewerVisualReviewRequirement({
       acceptanceCriteria: "Widget renders.",
-      diff: "diff --git a/x b/x\n+added\n",
+      changedFiles: ["x"],
     }),
     { required: false, visualChangedPaths: [], screenshotMention: false }
   );
@@ -1399,7 +1393,7 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
     { required: false, visualChangedPaths: [], screenshotMention: false }
   );
   assert.deepEqual(
-    reviewerVisualReviewRequirement({ ...backendOnly, diff: "diff --git a/src/index.js b/src/index.js\n+x\n" }),
+    reviewerVisualReviewRequirement({ ...backendOnly, changedFiles: ["src/index.js"] }),
     { required: false, visualChangedPaths: [], screenshotMention: false }
   );
   // …but a real front-end path in the same change still requires it (and the
@@ -1427,30 +1421,31 @@ test("NOT-1087: visual-review path classification and screenshot-mention trigger
   );
 
   // The rendered reviewer prompt follows the same signal.
-  const entryDiff = "diff --git a/src/index.js b/src/index.js\n+changed\n";
+  const entryFiles = ["src/index.js"];
   const heading = /## Visual review required — judge desktop \(1440px\+\) and 375px screenshots/;
-  assert.doesNotMatch(buildReviewerPrompt({ ...reviewerBase, diff: entryDiff, repoHasWebSurface: false }), heading);
-  assert.match(buildReviewerPrompt({ ...reviewerBase, diff: entryDiff, repoHasWebSurface: true }), heading);
-  assert.match(buildReviewerPrompt({ ...reviewerBase, diff: entryDiff }), heading);
+  assert.doesNotMatch(buildReviewerPrompt({ ...reviewerBase, changedFiles: entryFiles, repoHasWebSurface: false }), heading);
+  assert.match(buildReviewerPrompt({ ...reviewerBase, changedFiles: entryFiles, repoHasWebSurface: true }), heading);
+  assert.match(buildReviewerPrompt({ ...reviewerBase, changedFiles: entryFiles }), heading);
 });
 
 // NOT-1087: each independent changed-path trigger renders the visual-review
 // obligation in round 1 AND repair prompts, with the self-contained
 // pb_ui_principle rubric, the non-substitutes, and the verdict mapping.
 test("NOT-1087: path-triggered prompts require desktop + 375px judgment in round 1 and repair", () => {
-  const diffFor = (path: string) => `diff --git a/${path} b/${path}\n+changed\n`;
   const cases: Array<{ label: string; input: object }> = [
-    { label: "template", input: { diff: diffFor("apps/web/src/pages/issues.html") } },
-    { label: "css", input: { diff: diffFor("apps/web/src/styles/app.css") } },
-    { label: "front-end ts", input: { diff: diffFor("apps/web/src/lib/format.ts") } },
-    { label: "tsx", input: { diff: diffFor("apps/web/src/App.tsx") } },
-    { label: "plain js under assets/js", input: { diff: diffFor("assets/js/app.js") } },
+    { label: "template", input: { changedFiles: ["apps/web/src/pages/issues.html"] } },
+    { label: "css", input: { changedFiles: ["apps/web/src/styles/app.css"] } },
+    { label: "front-end ts", input: { changedFiles: ["apps/web/src/lib/format.ts"] } },
+    { label: "tsx", input: { changedFiles: ["apps/web/src/App.tsx"] } },
+    { label: "plain js under assets/js", input: { changedFiles: ["assets/js/app.js"] } },
     // NOT-1087 repair round 3: plain front-end TS outside the old allowlist.
-    { label: "plain ts under apps/dashboard/src", input: { diff: diffFor("apps/dashboard/src/main.ts") } },
-    { label: "plain ts under app/routes", input: { diff: diffFor("app/routes/index.ts") } },
-    { label: "plain ts under src/routes", input: { diff: diffFor("src/routes/home.ts") } },
-    { label: "blade template", input: { diff: diffFor("resources/views/layout.blade.php") } },
+    { label: "plain ts under apps/dashboard/src", input: { changedFiles: ["apps/dashboard/src/main.ts"] } },
+    { label: "plain ts under app/routes", input: { changedFiles: ["app/routes/index.ts"] } },
+    { label: "plain ts under src/routes", input: { changedFiles: ["src/routes/home.ts"] } },
+    { label: "blade template", input: { changedFiles: ["resources/views/layout.blade.php"] } },
     { label: "changedFiles only", input: { changedFiles: ["src/components/Widget.jsx"] } },
+    { label: "rename away from UI", input: { changedFiles: ["src/old.css", "server/plain.txt"] } },
+    { label: "rename into UI", input: { changedFiles: ["server/plain.txt", "src/new.css"] } },
   ];
   for (const { label, input } of cases) {
     for (const round of [1, 2]) {
@@ -1485,22 +1480,22 @@ test("NOT-1087: path-triggered prompts require desktop + 375px judgment in round
 // evidence, no Deck) still requires visual review; a backend-only change
 // without the mention keeps exactly the existing rules (no new section).
 test("NOT-1087: criteria-alone screenshot mention triggers without Visual CI; backend-only does not", () => {
-  const backendDiff = "diff --git a/packages/server/src/api.ts b/packages/server/src/api.ts\n+changed\n";
+  const backendFiles = ["packages/server/src/api.ts"];
   const criteriaOnly = buildReviewerPrompt({
     ...reviewerBase,
-    diff: backendDiff,
+    changedFiles: backendFiles,
     taskSnapshot: { ...taskSnapshot, acceptanceCriteria: "Attach ScreenShots at desktop and mobile widths." },
   });
   assert.match(criteriaOnly, /## Visual review required/);
   assert.match(criteriaOnly, /the acceptance criteria mention screenshots/);
   assert.doesNotMatch(criteriaOnly, /## Visual evidence/);
 
-  const backendOnly = buildReviewerPrompt({ ...reviewerBase, diff: backendDiff });
+  const backendOnly = buildReviewerPrompt({ ...reviewerBase, changedFiles: backendFiles });
   assert.doesNotMatch(backendOnly, /## Visual review required/);
   assert.doesNotMatch(backendOnly, /pb_ui_principle/);
   assert.doesNotMatch(backendOnly, /Visual-review gate/);
   assert.equal(
-    buildReviewerPrompt({ ...reviewerBase, diff: backendDiff, changedFiles: ["packages/server/src/api.ts"] }),
+    buildReviewerPrompt({ ...reviewerBase, changedFiles: [...backendFiles, ...backendFiles] }),
     backendOnly
   );
 });
@@ -1515,7 +1510,7 @@ test("NOT-1087: criteria-alone screenshot mention triggers without Visual CI; ba
 test("NOT-1087: missing required viewport uses operator evidence handling, no blocking finding or product-scope escalation for missing evidence", () => {
   const prompt = buildReviewerPrompt({
     ...reviewerBase,
-    diff: "diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n+changed\n",
+    changedFiles: ["apps/web/src/App.tsx"],
     visualEvidence: {
       state: "missing",
       headSha: "b".repeat(40),
@@ -1545,7 +1540,7 @@ test("NOT-1087: missing required viewport uses operator evidence handling, no bl
 test("NOT-1087: staged CI shots support desktop judgment but 390px never counts as 375px", () => {
   const prompt = buildReviewerPrompt({
     ...reviewerBase,
-    diff: "diff --git a/apps/web/src/styles/app.css b/apps/web/src/styles/app.css\n+changed\n",
+    changedFiles: ["apps/web/src/styles/app.css"],
     visualEvidence: {
       state: "available",
       headSha: "b".repeat(40),
@@ -1602,7 +1597,7 @@ test("NOT-1087: staged developer screenshots are openable; unstaged receipt keep
   };
   const staged = buildReviewerPrompt({
     ...reviewerBase,
-    diff: "diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n+changed\n",
+    changedFiles: ["apps/web/src/App.tsx"],
     visualQa,
     developerVisualScreenshots: {
       stagedDir: "/wt/.agent-dealer-visual/developer-screenshots",
