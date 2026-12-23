@@ -172,6 +172,22 @@ export type ReviewerOutcome =
   /** NOT-136 — see DeveloperOutcome's deck_unavailable. */
   | { kind: "deck_unavailable"; reason: string }
   | { kind: "publish_failed"; reason?: string }
+  /** NOT-1403 repair: a draft was promoted (or a prior ready-head wait is
+   * being resumed) but required checks never completed on the pinned head —
+   * persistent skipped snapshot, poll timeout/abort/read failure, or a
+   * failed `gh pr ready`. Nothing spawned and no attempt is spent: the
+   * reviewer item defers like the developer CI wait (backoff, ceiling
+   * escalation in commands.ts) and re-polls instead of reviewing on stale
+   * or absent evidence. `waitStartedAt` anchors that ceiling across
+   * deferrals. */
+  | {
+      kind: "checks_pending";
+      reason: string;
+      branch: string;
+      prNumber: number;
+      headSha: string;
+      waitStartedAt: string;
+    }
   | { kind: "usage_capped"; until: string; reason: string; evidence?: unknown };
 
 /** Default N for NOT-147: escalate empty-tip timeout/crash after this many failures (one auto-retry). */
@@ -717,6 +733,11 @@ export function routeReviewerOutcome(
       return { next: "defer_work", until: outcome.until, reason: outcome.reason };
     case "deck_unavailable":
       // See routeDeveloperOutcome — the reviewer never spawned either (NOT-136).
+      return { next: "defer_work", reason: outcome.reason };
+    case "checks_pending":
+      // NOT-1403 repair: applyCompletion intercepts this kind into the CI-wait
+      // deferral before routing (same as the developer kind); reaching routing
+      // directly (unit callers) must still read as a wait, never a review.
       return { next: "defer_work", reason: outcome.reason };
     case "verdict":
       return routeVerdict(outcome.result, limits, pinnedHeadSha);

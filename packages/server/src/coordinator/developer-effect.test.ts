@@ -298,13 +298,6 @@ function fakeGithub(opts: {
       opts.updatedBodies?.push(fs.readFileSync(bodyFilePath, "utf8"));
       if (opts.updateFails) throw new Error("gh: simulated body edit failure");
     },
-    // NOT-1401 repair: promoting flips the fake PR out of draft, so a second
-    // publish round must not promote (or record) again.
-    async markReadyIfDraftCiSkips({ number }) {
-      opts.promotedPrNumbers?.push(number);
-      for (const pr of prs.values()) if (pr.number === number) pr.isDraft = false;
-      return true;
-    },
     async checksSnapshot({ number, branch }) {
       if (number == null && !branch) {
         throw new Error("fakeGithub.checksSnapshot requires an explicit number or branch — bare checks lookup is the NOT-82 bug");
@@ -319,6 +312,17 @@ function fakeGithub(opts: {
     async publishReview() {
       throw new Error("publishReview is unused by the developer effect");
     }};
+  // NOT-1401 repair (via NOT-1403's promoteDraftPrBeforeChecks on main): only
+  // scenarios that pass promotedPrNumbers get a markPrReady fake, so every
+  // other test keeps main's no-adapter no-op. Promoting flips the fake PR out
+  // of draft, so a second publish round must not promote (or record) again.
+  if (opts.promotedPrNumbers) {
+    const promotedPrNumbers = opts.promotedPrNumbers;
+    adapter.markPrReady = async ({ number }) => {
+      promotedPrNumbers.push(number);
+      for (const pr of prs.values()) if (pr.number === number) pr.isDraft = false;
+    };
+  }
   if (opts.mergeable !== undefined) {
     const mergeable = opts.mergeable;
     adapter.prMergeableState = async ({ number }) => {
@@ -3973,7 +3977,8 @@ test("NOT-355: a base that advanced without conflict probes clean and publishes 
     return { exitCode: 0, transcript: "Implementation conclusion: done.", logPath: "/dev/null", timedOut: false };
   };
   const gitCalls = recordGitCommands(t);
-  const { github, calls } = recordingGithub(fakeGithub());
+  const promotedPrNumbers: number[] = [];
+  const { github, calls } = recordingGithub(fakeGithub({ promotedPrNumbers }));
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
   startWorkflow(issueId);
   await pump(1);
@@ -3990,8 +3995,10 @@ test("NOT-355: a base that advanced without conflict probes clean and publishes 
   assert.equal(pushed, localHead, "the pushed head is the developer's commit — no merge, no rebase");
   assert.equal(git(repo, "rev-parse", `${localHead}^`), cutFrom);
   // Adapter sequence: same as a branch whose base never moved, plus the
-  // NOT-1401 draft promotion before the checks poll.
-  assert.deepEqual(calls.slice(0, 5), ["viewPr", "createDraftPr", "viewPr", "markReadyIfDraftCiSkips", "checksSnapshot"]);
+  // NOT-1403/NOT-1401 draft promotion (markPrReady + identity re-read)
+  // before the checks poll.
+  assert.deepEqual(calls.slice(0, 6), ["viewPr", "createDraftPr", "viewPr", "markPrReady", "viewPr", "checksSnapshot"]);
+  assert.deepEqual(promotedPrNumbers, [getIssue(issueId)!.prNumber]);
   assert.equal(calls.filter((c) => c === "createDraftPr").length, 1);
   const events = listWorkflowEventsForIssue(issueId).map((e) => e.type);
   assert.ok(events.indexOf("base.probe") < events.indexOf("branch.pushed"), "the probe runs before the push");

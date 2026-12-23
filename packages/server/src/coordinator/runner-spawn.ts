@@ -648,7 +648,9 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
       role: job.role,
       runtime: job.runtime,
       model: job.model,
-      effort: job.effort,
+      // Runner's dealerJob contract (SCHEMAS.dealerJob): effort is an
+      // effort pin, omitted when unset — a null effort is refused at submit.
+      ...(typeof job.effort === "string" && job.effort ? { effort: job.effort } : {}),
       permissionPolicy: job.permissionPolicy,
       issueId: job.issueId,
       attemptId: job.attemptId,

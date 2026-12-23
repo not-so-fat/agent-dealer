@@ -185,6 +185,10 @@ Dealer runtime/effort/permission policy still ride losslessly in
 `dealerJob` for dispatcher storage/audit; the node does not select
 behavior from them (effort has no node pin today).
 
+Runner validates `dealerJob` against a closed, typed schema
+(agent-runner `SCHEMAS.dealerJob`): an unset effort is therefore omitted
+from `dealerJob`, never sent as `null`, which Runner refuses at submit.
+
 ## Verification jobs
 
 The agent-runner node has **no trusted command-executor role**: it
