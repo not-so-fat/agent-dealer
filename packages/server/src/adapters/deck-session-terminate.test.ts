@@ -20,6 +20,7 @@ const DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
 
 /** Session ids the stub handed out (on initialize); DELETE requests seen as "<path> <session id>". */
 const opened: string[] = [];
+const bindingHeaders: http.IncomingHttpHeaders[] = [];
 const deleted: string[] = [];
 const transports = new Map<string, StreamableHTTPServerTransport>();
 let server: http.Server;
@@ -41,6 +42,8 @@ before(async () => {
   // Sandbox without listen(): no stub server — the tests below skip.
   if (!(await canListenOnLoopback())) return;
   server = http.createServer(async (req, res) => {
+    // Observe the real worker transport on both initialize and subsequent MCP POSTs.
+    if (req.method === "POST") bindingHeaders.push(req.headers);
     const sid = req.headers["mcp-session-id"];
     if (req.method === "DELETE") deleted.push(`${req.url} ${sid ?? "<none>"}`);
     let transport = typeof sid === "string" ? transports.get(sid) : undefined;
@@ -83,6 +86,7 @@ function expectedDeletes(): string[] {
 }
 
 beforeEach(() => {
+  bindingHeaders.length = 0;
   opened.length = 0;
   deleted.length = 0;
 });
@@ -111,6 +115,13 @@ test("worker deck preflight DELETEs its MCP session on success and on error", as
   const ok = await verifyWorkerDeckConnection({ deckId: DECK, worktreePath: "/tmp/wt", timeoutMs: 5_000, grantIssuer });
   assert.equal(ok.ok, true);
   assert.equal(ok.deckGrant.id, grantIssuer.issuedIds[0]);
+  assert.ok(bindingHeaders.length > 0);
+  for (const headers of bindingHeaders) {
+    assert.equal(headers["x-agent-deck-grant"], grantIssuer.payloads[0].token);
+    assert.equal(headers["x-agent-deck-deck-id"], DECK);
+    assert.equal(headers["x-agent-deck-workspace"], "/tmp/wt");
+    assert.equal(headers.authorization, undefined);
+  }
   await ok.deckGrant.revoke();
   assert.equal(opened.length, 1);
   assert.deepEqual(deleted, expectedDeletes(), "success path must DELETE /mcp with the session id");
