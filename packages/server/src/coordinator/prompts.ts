@@ -5,10 +5,8 @@
 // start (commands.ts's `startWorkflowCore`) and Agent Deck guidance follows the profile
 // snapshot's `playbookIds` list (NOT-60), not a single legacy `playbookId`.
 //
-// `buildReviewerPrompt` embeds the diff and prior evidence as text rather than telling
-// the reviewer to run `git diff` itself: a claude reviewer's read-only tool set
-// (`READ_ONLY_BUILTIN_TOOLS` in args.ts) has no Bash at all, so it cannot shell out —
-// every artifact it needs to judge must already be in the prompt.
+// Runner reviewers read the pinned change with Git in their detached checkout.
+// The coordinator supplies the expected shortstat and prior evidence.
 import type { ExecutionContractV1, Finding, RedFirstProofArtifact, Runtime, SourceAttachmentRecord } from "@agent-dealer/shared";
 import {
   sourceAttachmentsDeveloperSection,
@@ -662,8 +660,8 @@ export interface ReviewerPromptInput {
   round: number;
   baseSha: string;
   headSha: string;
-  /** `git diff baseSha headSha`, already captured by the coordinator (see module doc). */
-  diff: string;
+  /** Trimmed git diff --shortstat for the pinned pair, empty for identical trees. */
+  shortstat: string;
   implementationConclusion?: string | null;
   /** The developer round's checks_evidence artifact, rendered as text. */
   checksSummary?: string | null;
@@ -692,11 +690,8 @@ export interface ReviewerPromptInput {
   /** NOT-575: recorded operator attestations (verified results and waivers)
    * for the issue, oldest first. Empty/absent renders nothing. */
   operatorAttestations?: OperatorAttestation[];
-  /** NOT-1087: the head's changed files when the coordinator computed them
-   * (reviewer-effect does). The visual-review trigger unions these with the
-   * paths parsed from `diff`, so callers that only supply a diff still get
-   * the obligation. Absent derives solely from the diff headers. */
-  changedFiles?: readonly string[] | null;
+  /** Name-status paths for the pinned change, including both sides of renames. */
+  changedFiles: readonly string[];
   /** Whether the reviewed repository has a web/visual surface; `false` stops
    * conventional entry names alone (`src/index.js`) from requiring visual
    * review. Absent keeps the conservative default (`true`). */
@@ -717,8 +712,7 @@ export interface ReviewerPromptInput {
    * (`git diff --name-status` old+new paths), so a listed test file's
    * absence really does mean it is unchanged in both trees — a plain
    * `--name-only` list (destination only) could rename a listed file away
-   * invisibly. The shell-less reviewer receives only the base-to-head diff
-   * and cannot compute this itself, so a stale proof is judged from this
+   * invisibly. Judge staleness from the coordinator's
    * rendered evidence alone. `null` means the coordinator attempted the diff
    * and could not compute it (recorded SHA unavailable); absent means no
    * evidence was supplied. Both render as unverifiable — never acceptable. */
@@ -750,8 +744,7 @@ function redFirstTestFile(test: string): string {
  * recorded SHA differs from the reviewed head, the section renders the
  * coordinator-computed recorded..reviewed changed-files evidence (both
  * sides of renames/deletions — see `redFirstProofChangedSinceRecorded`):
- * the reviewer has no shell and receives only the base-to-head diff, so it
- * cannot judge staleness without this rendered evidence. Rendered only
+ * use this evidence alone to judge staleness. Rendered only
  * under the feature/bug-fix gate; anything else renders nothing so those
  * prompts stay byte-for-byte.
  */
@@ -791,7 +784,7 @@ function redFirstProofSection(
   } else if (Array.isArray(changedSinceRecorded)) {
     const changed = [...new Set(changedSinceRecorded.map((p) => p.trim()).filter(Boolean))];
     lines.push(
-      `The recorded head SHA differs from the reviewed head SHA. Coordinator-verified files changed between the recorded head and the reviewed head (\`git diff --name-status\` recorded..reviewed, computed by the coordinator — both sides of renames and deletions are listed, so a listed test file absent here is unchanged in both trees; you have no shell to compute this yourself):`
+      `The recorded head SHA differs from the reviewed head SHA. Coordinator-verified files changed between the recorded head and the reviewed head (\`git diff --name-status\` recorded..reviewed, computed by the coordinator — both sides of renames and deletions are listed, so a listed test file absent here is unchanged in both trees):`
     );
     if (changed.length === 0) {
       lines.push(`- (none — no files changed between the recorded head and the reviewed head)`);
@@ -823,7 +816,7 @@ function redFirstProofSection(
     }
   } else {
     lines.push(
-      `The recorded head SHA differs from the reviewed head SHA, and the coordinator could not verify which files changed since the recorded head — treat this proof as stale. You have no shell to compute that diff yourself (you receive only the base-to-head diff), so rely only on coordinator-rendered evidence.`
+      `The recorded head SHA differs from the reviewed head SHA, and the coordinator could not verify which files changed since the recorded head — treat this proof as stale. Rely only on coordinator-rendered evidence.`
     );
   }
   lines.push(``);
@@ -876,7 +869,7 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     `- "acceptanceCriteriaAssessment" judges the acceptance criteria; "evidenceAssessment" must judge EACH criterion's stated evidence (where to look, action/command, expected result) one by one — never a blanket "evidence looks good".`,
     `- When the task carries an execution contract, set "exitPredicateAssessment" to whether the frozen exit predicate observably holds at this tip, and "approved" additionally requires the exit predicate to hold (AC met alone is not enough). Tasks without a contract omit "exitPredicateAssessment".`,
     `- "approved": AC met for this tip and no finding is "blocking" (non_blocking nits allowed).`,
-    `- "changes_requested": any "blocking" finding a coding pass can address. Do not add a finding solely because the coordinator omitted files from an oversized diff; the coordinator routes an otherwise incomplete truncated review to the operator.`,
+    `- "changes_requested": any "blocking" finding a coding pass can address.`,
     `- "escalated": only when acceptance criteria / product scope are ambiguous, contradictory, or need a human product call — not ordinary code defects, not "diff too large". You MUST set non-empty "productScopeQuestion"; omit the field otherwise.`,
     // NOT-1087: the UI visual-review gate rides with the verdict rules. Only
     // rendered for UI-affecting reviews (see `reviewerVisualReviewRequirement`)
@@ -892,7 +885,7 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     // review keeps exactly the rules above.
     ...(redFirstGate
       ? [
-          `- Red-first gate: "approved" additionally requires convincing red-first proof for this feature or bug fix contract (see "## Red-first proof" above). Every acceptance criterion not tagged [ci] or [operator] must either have a red-first entry whose test appears in the diff, or an exemption whose reason you accept. Judge each entry's pre-fix excerpt: it must show the defect the criterion describes, not an unrelated error such as an import failure or a syntax error. The proof's recorded head SHA must equal the reviewed head, or the coordinator-verified changed-files evidence rendered in "## Red-first proof" must show the listed test files unchanged since the recorded head — you have no shell and receive only the base-to-head diff, so you cannot compute the recorded-to-reviewed diff yourself; a mismatched SHA without that rendered evidence (or with a listed test file changed) is stale. Name the red-first status for each criterion in "evidenceAssessment". A missing, malformed, stale or unconvincing proof is a "blocking" finding with fingerprint "red-first-proof-missing" (absent or unusable proof, or a criterion with neither an entry nor an accepted exemption) or "red-first-proof-weak" (the excerpt shows an unrelated error, the entry's test is not in the diff, or the recorded head is stale without coordinator-verified unchanged test files). Missing red-first proof is a code-round finding: never "escalated", and never set "productScopeQuestion" for it.`,
+          `- Red-first gate: "approved" additionally requires convincing red-first proof for this feature or bug fix contract (see "## Red-first proof" above). Every acceptance criterion not tagged [ci] or [operator] must either have a red-first entry whose test appears in the diff, or an exemption whose reason you accept. Judge each entry's pre-fix excerpt: it must show the defect the criterion describes, not an unrelated error such as an import failure or a syntax error. The proof's recorded head SHA must equal the reviewed head, or the coordinator-verified changed-files evidence rendered in "## Red-first proof" must show the listed test files unchanged since the recorded head. A mismatched SHA without that rendered evidence (or with a listed test file changed) is stale. Name the red-first status for each criterion in "evidenceAssessment". A missing, malformed, stale or unconvincing proof is a "blocking" finding with fingerprint "red-first-proof-missing" (absent or unusable proof, or a criterion with neither an entry nor an accepted exemption) or "red-first-proof-weak" (the excerpt shows an unrelated error, the entry's test is not in the diff, or the recorded head is stale without coordinator-verified unchanged test files). Missing red-first proof is a code-round finding: never "escalated", and never set "productScopeQuestion" for it.`,
         ]
       : []),
     // NOT-303: a missing screenshot is never a pass. Some runtimes (Muse Code: the
@@ -901,62 +894,6 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     `- A missing screenshot or DOM capture is never verification: if the change has UI-visible effects and no visual evidence is in the diff, the conclusion, or the checks, state "visual QA not run" in "evidenceAssessment" — do not read the absence as a pass.`,
     `- You cannot edit files, push, or publish anything — you only return this JSON. The coordinator publishes it to GitHub on your behalf.`,
   ];
-}
-
-/**
- * Sized to comfortably fit a realistically large PR in full (a review round found an
- * earlier, much smaller per-file cap still truncated mid-file on a genuinely large PR,
- * cutting off before the code under review). Whole files only — never a mid-hunk cut,
- * which would be actively misleading — so a file either fits completely or is entirely
- * omitted and listed in `omittedPaths`. Truncation policy (PRD §6.4 / NOT-150): coordinator
- * remaps illegal escalate / approved+blocking; never blind escalate → Resume|Close.
- */
-export const TOTAL_DIFF_LIMIT = 600_000;
-
-export interface FormattedDiff {
-  text: string;
-  /** True when at least one changed file had to be omitted for total length. */
-  truncated: boolean;
-  /** Paths omitted from the prompt body (empty when not truncated). */
-  omittedPaths: string[];
-}
-
-function pathFromDiffGitHeader(headerLine: string): string | null {
-  // `diff --git a/path b/path` — prefer the b/ side; fall back to a/.
-  const m = headerLine.match(/^diff --git a\/(.+?) b\/(.+)$/);
-  if (!m) return null;
-  return m[2] || m[1] || null;
-}
-
-export function formatDiffForPrompt(diff: string): FormattedDiff {
-  const trimmed = diff.trim();
-  if (!trimmed) return { text: "(empty diff)", truncated: false, omittedPaths: [] };
-
-  const blocks = trimmed.split(/(?=^diff --git )/m).filter(Boolean);
-  const manifest = blocks.map((b) => b.slice(0, b.indexOf("\n"))).join("\n");
-
-  const pieces: string[] = [];
-  const omittedPaths: string[] = [];
-  let total = 0;
-  for (const block of blocks) {
-    if (total + block.length > TOTAL_DIFF_LIMIT) {
-      const header = block.slice(0, block.indexOf("\n"));
-      omittedPaths.push(pathFromDiffGitHeader(header) ?? (header || "unknown"));
-      continue;
-    }
-    pieces.push(block);
-    total += block.length;
-  }
-
-  const truncated = omittedPaths.length > 0;
-  const footer = truncated
-    ? `\n... [${omittedPaths.length} changed file(s) omitted — diff exceeds ${TOTAL_DIFF_LIMIT} characters. Omitted: ${omittedPaths.join(", ")}. Review the visible diff normally. Do not add a blocking finding or use "escalated" solely because files were omitted; the coordinator sends an otherwise incomplete truncated review to the operator. If AC is still certifiable from the visible tip with only non_blocking findings, "approved" is allowed.]`
-    : "";
-  return {
-    text: `Changed files (${blocks.length}):\n${manifest}\n\n${pieces.join("\n")}${footer}`,
-    truncated,
-    omittedPaths,
-  };
 }
 
 /**
@@ -1246,17 +1183,6 @@ export function classifyVisualReviewChangedPath(file: string): VisualReviewPathK
   return null;
 }
 
-/** Changed paths parsed from `diff --git a/... b/...` headers, in order. */
-export function changedPathsFromDiff(diff: string): string[] {
-  const paths: string[] = [];
-  for (const line of (diff ?? "").split("\n")) {
-    if (!line.startsWith("diff --git ")) continue;
-    const parsed = pathFromDiffGitHeader(line);
-    if (parsed) paths.push(parsed);
-  }
-  return paths;
-}
-
 /** Case-insensitive "screenshots" mention in acceptance-criteria text. */
 export function acceptanceCriteriaMentionScreenshots(acceptanceCriteria: string): boolean {
   return /screenshot/i.test(acceptanceCriteria ?? "");
@@ -1279,14 +1205,13 @@ export interface ReviewerVisualReviewRequirement {
 export function reviewerVisualReviewRequirement(opts: {
   acceptanceCriteria: string;
   changedFiles?: readonly string[] | null;
-  diff?: string | null;
   /** Whether the repository has a web/visual surface (see
    * `repositoryHasWebSurface`). `false` drops paths matched only by a
    * conventional entry name (`src/index.js`) unless another changed path is
    * front-end on its own. Absent keeps the conservative default (`true`). */
   repoHasWebSurface?: boolean;
 }): ReviewerVisualReviewRequirement {
-  const candidates = [...(opts.changedFiles ?? []), ...changedPathsFromDiff(opts.diff ?? "")];
+  const candidates = opts.changedFiles ?? [];
   const classified = [
     ...new Set(candidates.map((p) => p.trim()).filter((p) => p.length > 0)),
   ].map((p) => ({ path: p, kind: classifyVisualReviewChangedPath(p) }));
@@ -1395,13 +1320,23 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     // the tags, so untagged reviewer prompts stay byte-for-byte.
     ...tagSemanticsReviewerSection(input.taskSnapshot.acceptanceCriteria),
     ...executionContractSection(input.taskSnapshot.executionContract),
-    // NOT-364: the immutable manifest as metadata only — reviewers have no
-    // shell, so no file bytes and no worktree path are promised.
+    // NOT-364: supply the immutable manifest as metadata only.
     ...sourceAttachmentsReviewerSection(input.taskSnapshot.sourceAttachments),
-    `## Diff (base ${input.baseSha.slice(0, 8)} → head ${input.headSha.slice(0, 8)})`,
-    "```diff",
-    formatDiffForPrompt(input.diff).text,
-    "```",
+    `## The change (read it from your checkout)`,
+    `baseSha ${input.baseSha}`,
+    `headSha ${input.headSha}`,
+    `Coordinator shortstat (trimmed): "${input.shortstat}"`,
+    `Use only read-only Git commands and file reads in the shell. Never fetch, push, checkout, commit or write files.`,
+    `Step 0 (mandatory after any required Deck bootstrap): verify the checkout before reviewing.`,
+    `- git rev-parse HEAD must equal ${input.headSha}`,
+    `- git cat-file -e ${input.baseSha}^{commit} must succeed.`,
+    `- git diff --shortstat ${input.baseSha} ${input.headSha} must match the coordinator shortstat after trimming whitespace.`,
+    `If any check fails or differs, stop. Return the JSON verdict with the supplied SHAs, "changes_requested", empty findings, no productScopeQuestion and "not reviewed: checkout failure — <check> showed <value>" in both assessments. This is an infrastructure retry.`,
+    `Plan with git diff --stat ${input.baseSha} ${input.headSha}`,
+    `Read git diff --no-ext-diff --no-textconv -M ${input.baseSha} ${input.headSha} (append -- <path> to page by file).`,
+    `Read every changed file in full. Only generated, lock and vendored files may be skimmed by stat. Cite files read in evidenceAssessment.`,
+    `For binary-marked paths other than images or assets, and whenever .gitattributes changed, also run git diff --text --no-ext-diff --no-textconv -M ${input.baseSha} ${input.headSha} -- <path> for affected paths.`,
+    `If you cannot finish reading the change, use the same empty-findings response with "not reviewed: incomplete review — <reason>".`,
     ``,
   ];
 
@@ -1448,7 +1383,6 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   const visualReview = reviewerVisualReviewRequirement({
     acceptanceCriteria: input.taskSnapshot.acceptanceCriteria,
     changedFiles: input.changedFiles,
-    diff: input.diff,
     repoHasWebSurface: input.repoHasWebSurface,
   });
   parts.push(...visualReviewRequiredSection(visualReview, input));

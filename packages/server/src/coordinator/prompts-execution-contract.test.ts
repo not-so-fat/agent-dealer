@@ -54,7 +54,7 @@ test("reviewer prompt renders the contract and demands exit-predicate plus per-c
     round: 1,
     baseSha: "a".repeat(40),
     headSha: "b".repeat(40),
-    diff: "diff --git a/x b/x\n+added line\n",
+    changedFiles: ["x"], shortstat: "1 file changed, 1 insertion(+)",
   });
   assert.match(prompt, /## Execution contract \(frozen v1/);
   assert.ok(prompt.includes("The login retry succeeds observably on the second attempt."));
@@ -76,7 +76,7 @@ test("legacy snapshots without a contract omit the contract section but keep the
     round: 1,
     baseSha: "a".repeat(40),
     headSha: "b".repeat(40),
-    diff: "diff --git a/x b/x\n+added line\n",
+    changedFiles: ["x"], shortstat: "1 file changed, 1 insertion(+)",
   });
   assert.doesNotMatch(reviewer, /## Execution contract/);
   // The exit-predicate/evidence verdict rules apply to every review, so the
@@ -138,7 +138,7 @@ function reviewerPrompt(
     round: 1,
     baseSha: "a".repeat(40),
     headSha: REVIEWED_HEAD,
-    diff: "diff --git a/x b/x\n+added line\n",
+    changedFiles: ["x"], shortstat: "1 file changed, 1 insertion(+)",
     implementationConclusion: "Fixed the retry.",
     checksSummary: "success (at bbbbbbbb)",
     ...(redFirstProof !== undefined ? { redFirstProof } : {}),
@@ -208,8 +208,7 @@ const STALE_HEAD = "c".repeat(40);
 const STALE_PROOF: RedFirstProofArtifact = { ...OK_PROOF, headSha: STALE_HEAD };
 
 test("NOT-1251: a stale proof renders both SHAs and the coordinator-verified unchanged test files", () => {
-  // The shell-less reviewer cannot diff recorded..reviewed itself; the
-  // coordinator renders the recorded..reviewed changed-files evidence
+  // The coordinator renders the recorded..reviewed changed-files evidence
   // (both sides of renames/deletions).
   const prompt = reviewerPrompt(FEATURE_SNAPSHOT, STALE_PROOF, ["src/retry.ts"]);
   assert.match(prompt, /## Red-first proof/);

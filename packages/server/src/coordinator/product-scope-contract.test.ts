@@ -257,7 +257,7 @@ async function runScopePauseAdoptionFlow(adopt: (issueId: string) => Promise<voi
     round: rev2.round,
     baseSha: "a".repeat(40),
     headSha: "b".repeat(40),
-    diff: "diff --git a/x b/x\n+added line\n",
+    changedFiles: ["x"], shortstat: "1 file changed, 1 insertion(+)",
   });
   assert.ok(reviewerPrompt.includes(AMENDED_EXIT));
   assert.ok(reviewerPrompt.includes("Simulator proof attached"));

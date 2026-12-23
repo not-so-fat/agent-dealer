@@ -32,7 +32,18 @@ export const ReviewerResult = z.object({
 });
 export type ReviewerResult = z.infer<typeof ReviewerResult>;
 
-/** Stable fingerprint for coordinator-injected incomplete-review findings (truncated diff). */
+/** A findings-free infrastructure report is neither publishable nor a completed review. */
+export function incompleteReviewReason(result: ReviewerResult): string | undefined {
+  if (result.findings.length) return undefined;
+  return [
+    result.acceptanceCriteriaAssessment,
+    result.evidenceAssessment,
+    result.exitPredicateAssessment,
+    result.productScopeQuestion,
+  ].find((field) => /^not reviewed: (checkout failure|incomplete review)\b/i.test(field?.trim() ?? ""))?.trim();
+}
+
+/** Legacy fingerprint retained for historical findings. */
 export const INCOMPLETE_REVIEW_FINGERPRINT = "diff-truncated-incomplete-review";
 
 /** Stable fingerprint when bare escalate is remapped without a product question (NOT-150). */
@@ -46,6 +57,14 @@ export const BARE_ESCALATE_REMAP_FINGERPRINT = "escalated-without-product-scope-
  * - bare escalate is never a valid routing input (avoids Resume|Close `policy_escalation`)
  */
 export function normalizeReviewerResult(raw: ReviewerResult): ReviewerResult {
+  // Infrastructure reports have no findings. Canonicalize before a bare
+  // escalation can synthesize one or an approval can escape as shippable.
+  const reason = incompleteReviewReason(raw);
+  if (reason) {
+    const { productScopeQuestion: _drop, ...rest } = raw;
+    return { ...rest, verdict: "changes_requested", acceptanceCriteriaAssessment: reason };
+  }
+
   const hasBlocking = raw.findings.some((f) => f.severity === "blocking");
   const question = raw.productScopeQuestion?.trim() || undefined;
 

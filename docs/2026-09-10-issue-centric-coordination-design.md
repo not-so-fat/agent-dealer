@@ -62,12 +62,12 @@
 >
 > ### Accepted architecture — reviewer verdict contract (NOT-150)
 >
-> `approved` / `changes_requested` / `escalated` decision rules, truncation policy, and
+> `approved` / `changes_requested` / `escalated` decision rules, and
 > illegal combinations live in design § Session lifecycle step 6 and PRD §6.4. Code and
-> prompts must match that table: blocking or incomplete/truncated AC-critical review ⇒
+> prompts must match that table: a blocking code defect ⇒
 > `changes_requested` (automatic repair); shippable tip ⇒ `approved` then Merge /
 > `auto_merge`; `escalated` only with non-empty `productScopeQuestion` →
-> `product_scope_decision`. Never bare escalate → Resume\|Close for truncated diffs.
+> `product_scope_decision`.
 >
 > Landing order: kernel (NOT-59) → execution environment (NOT-60) → developer→PR handoff
 > (NOT-61) → reviewer→decision handoff (NOT-62) → repair/failure policy (NOT-63) →
@@ -201,18 +201,18 @@ State machine per issue, implemented as a new `packages/server/src/coordinator/`
    | Verdict | When | Next owner | Must include |
    |---|---|---|---|
    | `approved` | AC met for the reviewed tip; **no** `blocking` findings (`non_blocking` nits allowed) | Human `final_review`, or `auto_merge` when enabled | AC + evidence assessment; optional non_blocking findings |
-   | `changes_requested` | Any `blocking` finding a coding pass can address — including incomplete review because AC-critical files were omitted/truncated from the reviewer diff | Developer (automatic repair while rounds remain); else `attempts_exhausted` | Blocking findings with fingerprints |
+   | `changes_requested` | Any `blocking` finding a coding pass can address | Developer (automatic repair while rounds remain); else `attempts_exhausted` | Blocking findings with fingerprints |
    | `escalated` | Acceptance criteria / product scope are ambiguous, contradictory, or missing a human product call — **not** ordinary code defects, **not** “diff too large” | Human `product_scope_decision` | **Required** non-empty `productScopeQuestion` |
 
    Routing:
    - `approved` → create `final_review` (or `auto_merge` when the issue has auto-merge enabled).
    - `changes_requested`, rounds remain → increment round, start a new developer session (step 2) with the findings as context.
    - `changes_requested`, limit reached → create `attempts_exhausted` human action.
-   - `escalated` with `productScopeQuestion` → create `product_scope_decision`. Bare `escalated` without a question is **illegal** and must be remapped (typically to `changes_requested`) before routing — it must never open Resume\|Close-only `policy_escalation` as a dumping ground for truncated diffs or ordinary defects.
+   - `escalated` with `productScopeQuestion` → create `product_scope_decision`. Bare `escalated` without a question is **illegal** and must be remapped (typically to `changes_requested`) before routing — it must never open Resume\|Close-only `policy_escalation` as a dumping ground for ordinary defects.
 
-   **Illegal / must remap:** `escalated` without `productScopeQuestion`; `approved` while any finding is `blocking`; using escalate for truncated/incomplete diffs.
+   **Illegal / must remap:** `escalated` without `productScopeQuestion`; `approved` while any finding is `blocking`; using escalate for checkout failures.
 
-   **Truncated / incomplete diff policy:** the coordinator must not map truncation to bare escalate → Resume\|Close. Prefer `changes_requested` with a stable blocking incomplete-review finding (list omitted paths), or keep a shippable `approved` when AC is still certifiable from the visible tip with only `non_blocking` findings — never today's opaque escalate dead-end. Persist `diff_truncated_evidence` with the remapped target.
+   **Checkout verification** — The coordinator computes both sides of renames and the shortstat before dispatch. Failure ends the session before launch. The reviewer verifies HEAD, the base commit and the shortstat, then reads the pinned change with `git diff --no-ext-diff --no-textconv -M <base> <head>` in the Runner checkout. A findings-free `not reviewed: checkout failure` or `not reviewed: incomplete review` report retries the reviewer at the same head. Exhausting infrastructure attempts opens `policy_escalation`.
 7. **Final human review** — when auto-merge is off (an explicit per-issue opt-out; NOT-489 made auto-merge the create default on every surface), the human resolves `final_review` as **Merge** (undraft + merge the PR, mark done) / another repair round / close. Merge and Close are distinct choices. Resolving as Merge triggers `runReflect` once after a successful merge, using the developer's deck/playbook and the final implementation conclusion + review history as input. Automatic per-round repairs, `attempts_exhausted`, and `policy_escalation` outcomes do not trigger reflect.
 
 ### Role permissions and GitHub access

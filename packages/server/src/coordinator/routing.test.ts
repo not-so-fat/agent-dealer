@@ -21,6 +21,7 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
+import { parseReviewerResult } from "./reviewer-result.js";
 import { projectReviewerRoute } from "./projection.js";
 
 const FIXTURE_DIR = join(
@@ -480,29 +481,6 @@ test("approved verdict with autoMerge routes to auto_merge instead of final_revi
   assert.deepStrictEqual(
     routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, autoMerge: true }, PINNED_HEAD),
     { next: "auto_merge" }
-  );
-});
-
-test("NOT-630: an incomplete truncated review forces final_review even with autoMerge", () => {
-  const outcome: ReviewerOutcome = {
-    kind: "verdict",
-    result: {
-      verdict: "escalated",
-      baseSha: "b",
-      headSha: "h",
-      acceptanceCriteriaAssessment: "incomplete",
-      evidenceAssessment: "visible diff reviewed",
-      findings: [],
-      risks: [],
-    },
-    finalReviewReason: "Diff exceeds the reviewer limit (600,000 characters); not reviewed: big.txt",
-  };
-  assert.deepStrictEqual(
-    routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, autoMerge: true }, PINNED_HEAD),
-    {
-      next: "final_review",
-      reason: "Diff exceeds the reviewer limit (600,000 characters); not reviewed: big.txt",
-    }
   );
 });
 
@@ -966,15 +944,31 @@ test("NOT-961: scope, approval and infra routes are unchanged when the operator 
     routeReviewerOutcome({ kind: "stale", currentHeadSha: "moved" }, OPERATOR_AVAILABLE_AT_LIMIT, PINNED_HEAD),
     { next: "retry_reviewer_at_new_head", headSha: "moved" }
   );
-  // An incomplete (truncated) review still goes to the operator's final review.
-  assert.equal(
-    routeReviewerOutcome(
-      { ...verdictOutcome("changes_requested"), finalReviewReason: "diff truncated" } as ReviewerOutcome,
-      OPERATOR_AVAILABLE_AT_LIMIT,
-      PINNED_HEAD
-    ).next,
-    "final_review"
-  );
+});
+
+test("NOT-1377: checkout failure spends only infrastructure attempts at the pinned head", () => {
+  const reason = "not reviewed: checkout failure — git rev-parse HEAD showed a different commit";
+  for (const verdict of ["changes_requested", "escalated", "approved"]) {
+    const result = parseReviewerResult(JSON.stringify({
+      verdict,
+      baseSha: "b",
+      headSha: PINNED_HEAD,
+      acceptanceCriteriaAssessment: reason,
+      evidenceAssessment: "No files read",
+      findings: [],
+      risks: [],
+    }));
+    assert.ok(result);
+    const outcome: ReviewerOutcome = { kind: "verdict", result };
+    const first = routeReviewerOutcome(outcome, INFRA_ATTEMPTS_LEFT, PINNED_HEAD);
+    assert.equal(first.next, "retry_reviewer", verdict);
+    assert.equal(first.headSha, PINNED_HEAD);
+    assert.equal(first.reason, reason);
+    const last = routeReviewerOutcome(outcome, INFRA_AT_LIMIT, PINNED_HEAD);
+    assert.equal(last.next, "human_action");
+    assert.equal(last.actionType, "policy_escalation");
+    assert.ok(last.reason.includes(reason));
+  }
 });
 
 // NOT-1145 case 4 (bootstrap failure → one retry → infrastructure escalation):

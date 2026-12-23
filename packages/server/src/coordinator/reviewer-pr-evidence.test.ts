@@ -51,7 +51,7 @@ const reviewerBase = {
   round: 1,
   baseSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-  diff: "diff --git a/x b/x\n+added line\n",
+  changedFiles: ["x"], shortstat: "1 file changed, 1 insertion(+)",
 };
 
 test("PR-body path: the prompt embeds the live body and never escalates for living there", () => {

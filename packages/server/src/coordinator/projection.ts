@@ -7,7 +7,7 @@
 // commands.ts. Every `issueStatus` returned here is a legal ISSUE_STATUS_TRANSITIONS
 // target from the phase it is reached in — asserted in tests.
 import type { IssueOwner, IssueStatus, WorkflowEventType } from "@agent-dealer/shared";
-import { isReviewerDeckBootstrapFailureRoute, type DeveloperRouteResult, type ReviewerRouteResult } from "./routing.js";
+import { isReviewerNotReviewedRoute, type DeveloperRouteResult, type ReviewerRouteResult } from "./routing.js";
 import type { WorkItemKind } from "../repository/work-items.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { RuntimeAuthParkEvidence } from "./runtime-auth-park.js";
@@ -169,11 +169,11 @@ export function projectReviewerRoute(
   round: number,
   hasVerdict: boolean
 ): ReviewerProjection {
-  // NOT-1145 repair: a deck bootstrap failure arrives in a verdict envelope
+  // NOT-1145 repair: an incomplete review can arrive in a verdict envelope
   // but no review happened, so it projects as a worker failure — never
   // worker.completed / review.submitted — even if the caller passed
   // hasVerdict=true for the envelope.
-  const effectiveHasVerdict = hasVerdict && !isReviewerDeckBootstrapFailureRoute(route);
+  const effectiveHasVerdict = hasVerdict && !isReviewerNotReviewedRoute(route);
   const verdictEvents: WorkflowEventType[] = effectiveHasVerdict ? ["review.submitted"] : [];
   switch (route.next) {
     case "final_review":

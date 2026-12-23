@@ -201,7 +201,7 @@ If required product intent cannot be normalized without guessing, create a `prod
    - `changes_requested` and rounds remain → begin the next developer repair round automatically.
    - `changes_requested` and limit reached → create an `attempts_exhausted` human action.
    - `escalated` with a non-empty `productScopeQuestion` → create a `product_scope_decision` human action.
-   - Bare `escalated` without `productScopeQuestion` is illegal and must be remapped before routing (see §6.4) — it must not open Resume\|Close-only `policy_escalation` for ordinary defects or truncated diffs.
+   - Bare `escalated` without `productScopeQuestion` is illegal and must be remapped before routing (see §6.4) — it must not open Resume\|Close-only `policy_escalation` for ordinary defects.
 
 9. **Final human review**
    - Present the task snapshot, PR, final SHA, checks, review history, remaining risks, duration, cost, and unresolved uncertainties.
@@ -241,16 +241,16 @@ Every review records:
 | Verdict | When | Next owner | Must include |
 |---|---|---|---|
 | `approved` | AC met for the reviewed tip; **no** `blocking` findings. `non_blocking` nits allowed | Human `final_review` (or `auto_merge` when enabled) | AC + evidence assessment; optional non_blocking findings |
-| `changes_requested` | Any `blocking` finding a coding pass can address — including incomplete review because AC-critical files were omitted/truncated from the reviewer diff | Developer (automatic repair while rounds remain); else `attempts_exhausted` | Blocking findings with fingerprints |
+| `changes_requested` | Any `blocking` finding a coding pass can address | Developer (automatic repair while rounds remain); else `attempts_exhausted` | Blocking findings with fingerprints |
 | `escalated` | Acceptance criteria / product scope are ambiguous, contradictory, or missing a human product call — **not** ordinary code defects, **not** “diff too large” | Human `product_scope_decision` | **Required** non-empty `productScopeQuestion` |
 
 **Illegal / must remap:**
 
 - `escalated` without `productScopeQuestion`;
 - `approved` while any finding is `blocking`;
-- using escalate as a dumping ground for truncated or incomplete diffs.
+- using escalate as a dumping ground for checkout failures.
 
-**Truncated / incomplete diff policy:** the coordinator must not map truncation to bare escalate → Resume\|Close. Preferred: `changes_requested` with a stable blocking incomplete-review finding that lists omitted paths when AC cannot be certified; or keep `approved` when the visible tip still certifies AC with only `non_blocking` findings. Never the opaque escalate dead-end.
+**Checkout verification** — The coordinator computes both sides of renames and the shortstat before dispatch. Failure ends the session before launch. The reviewer verifies HEAD, the base commit and the shortstat, then reads the pinned change with `git diff --no-ext-diff --no-textconv -M <base> <head>` in the Runner checkout. A findings-free `not reviewed: checkout failure` or `not reviewed: incomplete review` report retries the reviewer at the same head. Exhausting infrastructure attempts opens `policy_escalation`.
 
 **Shippable human choices:** when a human gate remains on a shippable tip, choices must include **Merge** (complete/ship via undraft+merge) distinct from Close.
 
