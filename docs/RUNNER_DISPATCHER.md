@@ -168,14 +168,39 @@ worker.
 
 The Runner node selects its launch adapter from `job.clientId` (a value
 naming `claude`/`codex`/`cursor`/`muse` wins; anything else uses the
-node default) and reads `job.model` for the model pin. The wire mapping
-therefore sets `clientId` from the Dealer runtime —
-`claude_code→claude`, `codex_local→codex`, `cursor_local→cursor`,
-`muse_code→muse` — and fails closed for an unmappable runtime instead of
-silently running the attempt through the node default adapter. The
-Dealer runtime/effort/permission policy still ride losslessly in
-`dealerJob` for dispatcher storage/audit; the node does not select
-behavior from them (effort has no node pin today).
+node default) and reads `job.model` for the model pin and the top-level
+`job.effort` for the reasoning-effort pin (NOT-1389; `null` effort means
+the runtime default). The wire mapping therefore sets `clientId` from
+the Dealer runtime — `claude_code→claude`, `codex_local→codex`,
+`cursor_local→cursor`, `muse_code→muse` — and fails closed for an
+unmappable runtime instead of silently running the attempt through the
+node default adapter. The Dealer runtime/effort/permission policy still
+ride losslessly in `dealerJob` for dispatcher storage/audit.
+
+The wire `deckId` is the attempt's frozen-profile deck, sent as-is. A
+missing or blank deck is a **submit error** (`runner_missing_deck`,
+raised by `toRunnerWireJob` before any dispatcher contact) — Dealer never
+substitutes a hard-coded deck.
+
+## Status mapping and wait reasons
+
+The adapter maps the dispatcher's wire status onto Dealer's
+`RunnerJobStatus` (`completed→succeeded`, `canceled→cancelled`; `queued`,
+`running`, `failed`, `lost` pass through). An **unrecognized status
+string is a named terminal error** — `RunnerUnknownStatusError`
+(`runner_unknown_status`) — thrown by the wire mapping instead of being
+treated as `queued`: a state Dealer cannot classify must never park an
+attempt in an unbounded queue wait.
+
+A queued job's wait reason is exposed rather than collapsed: the adapter
+reads `reason` from the queued status event (falling back to a queued
+snapshot's top-level `reason`) and surfaces it as `queuedReason` on the
+job view (and as the queued view's `error`). `createRemoteSpawn` records
+that reason — with `queuedAtRunner` — on the durable `runner.queued`
+workflow event, falling back to the generic `runner_capacity` code only
+when the Runner sent no reason. Terminal views are unchanged: terminal
+failure detail still arrives via the terminal event's `failure` tail /
+`reason`, and only a succeeded view can carry a result for import.
 
 ## Verification jobs
 
