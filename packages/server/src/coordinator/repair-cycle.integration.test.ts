@@ -211,7 +211,7 @@ test("developer round 1 → reviewer changes_requested → developer round 2 on 
   const devSpawn = roundAwareDeveloperSpawn();
   const revSpawn = roundAwareReviewerSpawn();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { spawn: devSpawn, github, deckCallTool: okDeckCallTool })
+    runDeveloperEffect(ctx, { spawn: devSpawn, github })
   );
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, { spawn: revSpawn, github, deckCallTool: okDeckCallTool })

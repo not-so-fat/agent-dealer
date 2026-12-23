@@ -513,8 +513,6 @@ export async function runReviewerEffect(
 
   let payload: {
     inputSha?: string | null;
-    /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
-    deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
     runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
   } = {};
@@ -628,10 +626,9 @@ export async function runReviewerEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
-        // NOT-1338: requested from Deck locally; Runner payload adopted remotely.
+        // NOT-1338: requested from Deck locally.
         profile: "readonly",
         sessionId,
-        deckGrantPayload: payload.deckGrant,
         grantIssuer: deps.grantIssuer,
       });
       if (!prepared.ok) {
@@ -890,7 +887,6 @@ export async function runReviewerEffect(
         // NOT-1338: scoped grant — spawn validates + terminally consumes it.
         deckId: snapshot.deckId,
         deckGrant: workerAuthority?.deckGrant,
-        deckGrantPayload: payload.deckGrant,
         grantIssuer: deps.grantIssuer,
         requireDeckGrant: true,
         deckGrantProfile: "readonly",
