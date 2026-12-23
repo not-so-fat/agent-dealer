@@ -169,7 +169,7 @@ export function projectReviewerRoute(
   round: number,
   hasVerdict: boolean
 ): ReviewerProjection {
-  // NOT-1145 repair: a deck bootstrap failure arrives in a verdict envelope
+  // NOT-1145 repair: an incomplete review can arrive in a verdict envelope
   // but no review happened, so it projects as a worker failure — never
   // worker.completed / review.submitted — even if the caller passed
   // hasVerdict=true for the envelope.

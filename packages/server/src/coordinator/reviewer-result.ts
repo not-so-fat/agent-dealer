@@ -32,7 +32,7 @@ export const ReviewerResult = z.object({
 });
 export type ReviewerResult = z.infer<typeof ReviewerResult>;
 
-/** Stable fingerprint for coordinator-injected incomplete-review findings (truncated diff). */
+/** Legacy fingerprint retained for historical findings. */
 export const INCOMPLETE_REVIEW_FINGERPRINT = "diff-truncated-incomplete-review";
 
 /** Stable fingerprint when bare escalate is remapped without a product question (NOT-150). */

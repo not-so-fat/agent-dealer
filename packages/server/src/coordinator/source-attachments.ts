@@ -598,7 +598,7 @@ export function sourceAttachmentsDeveloperSection(
 
 /**
  * Reviewer-prompt section: the same immutable manifest as metadata only —
- * reviewers have no shell, so file bytes are never materialized for them and
+ * file bytes are never materialized for reviewers and
  * no worktree path is promised.
  */
 export function sourceAttachmentsReviewerSection(

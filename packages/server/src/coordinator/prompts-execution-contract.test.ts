@@ -208,8 +208,7 @@ const STALE_HEAD = "c".repeat(40);
 const STALE_PROOF: RedFirstProofArtifact = { ...OK_PROOF, headSha: STALE_HEAD };
 
 test("NOT-1251: a stale proof renders both SHAs and the coordinator-verified unchanged test files", () => {
-  // The shell-less reviewer cannot diff recorded..reviewed itself; the
-  // coordinator renders the recorded..reviewed changed-files evidence
+  // The coordinator renders the recorded..reviewed changed-files evidence
   // (both sides of renames/deletions).
   const prompt = reviewerPrompt(FEATURE_SNAPSHOT, STALE_PROOF, ["src/retry.ts"]);
   assert.match(prompt, /## Red-first proof/);
