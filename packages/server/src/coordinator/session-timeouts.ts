@@ -12,12 +12,19 @@ import type { WorkerSessionRole } from "@agent-dealer/shared";
 
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
 
+/**
+ * Session wall clock default (2026-12-22): a pure hang guard far beyond any
+ * normal developer or reviewer run, never a work limit. The former 60-minute
+ * developer and 30-minute reviewer defaults killed healthy long runs.
+ */
+export const DEFAULT_SESSION_HANG_GUARD_MS = 6 * 60 * 60_000;
+
 export function developerSessionTimeoutMs(): number {
-  return num("DEVELOPER_TIMEOUT_MS", 60 * 60_000);
+  return num("DEVELOPER_TIMEOUT_MS", DEFAULT_SESSION_HANG_GUARD_MS);
 }
 
 export function reviewerSessionTimeoutMs(): number {
-  return num("REVIEWER_TIMEOUT_MS", 30 * 60_000);
+  return num("REVIEWER_TIMEOUT_MS", DEFAULT_SESSION_HANG_GUARD_MS);
 }
 
 /**
