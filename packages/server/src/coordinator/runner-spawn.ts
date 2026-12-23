@@ -1109,6 +1109,27 @@ async function resolvePushedRunnerHeadSha(context: SubmittedRunnerJobContext): P
 }
 
 /**
+ * NOT-1390: resolve the head a node fenced-pushed before an unsuccessful
+ * edit terminal (failed / timed_out / cancelled). The wire terminal still
+ * carries no SHA — the remote temp ref is the ground truth, exactly as for
+ * a succeeded job. A head equal to the base pin is the coordinator's own
+ * pre-submit export, not published work, so it resolves to null (stale):
+ * callers must not treat it as progress. Succeeded jobs keep the historical
+ * behaviour (the pin itself is a legitimate no-progress head there).
+ */
+async function resolveUnsuccessfulPublishedHead(
+  context: SubmittedRunnerJobContext | null,
+  status: RunnerJobStatus
+): Promise<string | null> {
+  if (!context) return null;
+  if (context.role !== "developer" && context.role !== "operator") return null;
+  const head = await resolvePushedRunnerHeadSha(context);
+  if (!head) return null;
+  if (status !== "succeeded" && context.baseSha && head === context.baseSha.toLowerCase()) return null;
+  return head;
+}
+
+/**
  * Async result reconstruction the synchronous wire mapping cannot do: an
  * edit attempt's head is resolved from the remote temp ref the node
  * pushed. (Verification results are never reconstructed from log text —
@@ -1123,10 +1144,13 @@ async function enrichRunnerView(
   let result = view.result;
   if (
     (context.role === "developer" || context.role === "operator") &&
-    view.status === "succeeded" &&
-    !result.headSha
+    !result.headSha &&
+    (view.status === "succeeded" ||
+      view.status === "failed" ||
+      view.status === "timed_out" ||
+      view.status === "cancelled")
   ) {
-    const head = await resolvePushedRunnerHeadSha(context);
+    const head = await resolveUnsuccessfulPublishedHead(context, view.status);
     if (head) result = { ...result, headSha: head };
   }
   return result === view.result ? view : { ...view, result };
@@ -1635,12 +1659,16 @@ export function createRemoteSpawn(
         if (input.signal?.aborted) {
           await client.cancel(jobId).catch(() => undefined);
           persistRunnerState(input.sessionId, { state: "cancelled" });
+          // NOT-1390: a cancelled edit may already have published committed
+          // work — resolve its fenced head so the coordinator can salvage
+          // it (the cancellation itself still stands).
+          const headSha = await resolveUnsuccessfulPublishedHead(submittedContextOf(newJob), "cancelled");
           return {
             exitCode: 1,
             transcript: transcript(),
             logPath,
             timedOut: false,
-            runner: { jobId, status: "cancelled", ref: newJob.ref, headSha: null, baseSha: newJob.baseSha, cancelled: true },
+            runner: { jobId, status: "cancelled", ref: newJob.ref, headSha, baseSha: newJob.baseSha, cancelled: true },
           };
         }
         try {
@@ -1675,7 +1703,7 @@ export function createRemoteSpawn(
         recordRunning();
       }
       if (submitted.status === "succeeded" || submitted.status === "failed" || submitted.status === "timed_out" || submitted.status === "lost" || submitted.status === "cancelled") {
-        return terminalResult(submitted, job);
+        return await terminalResult(submitted, job);
       }
     }
 
@@ -1683,12 +1711,16 @@ export function createRemoteSpawn(
       if (input.signal?.aborted) {
         await client.cancel(jobId).catch(() => undefined);
         persistRunnerState(input.sessionId, { state: "cancelled" });
+        const headSha = await resolveUnsuccessfulPublishedHead(
+          job ? submittedContextOf(job) : submittedContextFor(jobId),
+          "cancelled"
+        );
         return {
           exitCode: 1,
           transcript: transcript(),
           logPath,
           timedOut: false,
-          runner: { jobId, status: "cancelled", ref: job?.ref ?? null, headSha: null, baseSha: job?.baseSha ?? null, cancelled: true },
+          runner: { jobId, status: "cancelled", ref: job?.ref ?? null, headSha, baseSha: job?.baseSha ?? null, cancelled: true },
         };
       }
       let view: RunnerJobView;
@@ -1720,12 +1752,13 @@ export function createRemoteSpawn(
             if (input.signal?.aborted) {
               await client.cancel(jobId).catch(() => undefined);
               persistRunnerState(input.sessionId, { state: "cancelled" });
+              const headSha = await resolveUnsuccessfulPublishedHead(submittedContextOf(resumableJob), "cancelled");
               return {
                 exitCode: 1,
                 transcript: transcript(),
                 logPath,
                 timedOut: false,
-                runner: { jobId, status: "cancelled", ref: resumableJob.ref, headSha: null, baseSha: resumableJob.baseSha, cancelled: true },
+                runner: { jobId, status: "cancelled", ref: resumableJob.ref, headSha, baseSha: resumableJob.baseSha, cancelled: true },
               };
             }
             try {
@@ -1758,7 +1791,7 @@ export function createRemoteSpawn(
             resubmitted.status === "lost" ||
             resubmitted.status === "cancelled"
           ) {
-            return terminalResult(resubmitted, job);
+            return await terminalResult(resubmitted, job);
           }
           continue;
         }
@@ -1802,11 +1835,37 @@ export function createRemoteSpawn(
       // the running transition before the terminal result so replay
       // after the queued cursor stays contiguous.
       if (sawQueued) recordRunning();
-      return terminalResult(view, job);
+      return await terminalResult(view, job);
     }
 
-    function terminalResult(view: RunnerJobView, submittedJob: RunnerJobV1 | null): DeveloperSpawnResult {
+    async function terminalResult(view: RunnerJobView, submittedJob: RunnerJobV1 | null): Promise<DeveloperSpawnResult> {
       persistRunnerState(input.sessionId, { jobId: view.jobId, cursor, state: view.status });
+      // NOT-1390: an unsuccessful edit terminal may still carry work the
+      // node fenced-pushed before failing/timing out/being cancelled. The
+      // CLI client's enrich already resolves succeeded heads; resolve the
+      // unsuccessful ones here too (any client) so the coordinator can
+      // salvage them through its existing retry handling — the terminal
+      // status itself is unchanged, so #367's success-only import holds.
+      // Absent/stale (base-pin) publication resolves to no head.
+      if (
+        (view.status === "failed" || view.status === "timed_out" || view.status === "cancelled") &&
+        !view.result?.headSha
+      ) {
+        const context = submittedJob
+          ? submittedContextOf(submittedJob)
+          : job
+            ? submittedContextOf(job)
+            : submittedContextFor(view.jobId);
+        const head = await resolveUnsuccessfulPublishedHead(context, view.status);
+        if (head) {
+          view = {
+            ...view,
+            result: view.result
+              ? { ...view.result, headSha: head }
+              : { ref: context?.ref ?? "", headSha: head, baseSha: context?.baseSha ?? null, exitCode: 1 },
+          };
+        }
+      }
       switch (view.status) {
         case "succeeded":
           return finish(view, { exitCode: view.result?.exitCode ?? 0 });

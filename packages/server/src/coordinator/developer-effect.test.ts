@@ -789,9 +789,12 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
   // success-only import/PR path of #367), retaining the original reason.
   // A stale pin (head == base) or an absent publication moves nothing, and a
   // cancelled job is salvaged onto the branch but never restarted.
-  const publishingSpawn = (terminal: { status: "timed_out" | "cancelled"; timedOut: boolean; reason: string }) => {
+  const publishingSpawn = (expectedIssueId: string, terminal: { status: "timed_out" | "cancelled"; timedOut: boolean; reason: string }) => {
     const published: { headSha: string; ref: string } = { headSha: "", ref: "" };
     const spawn: SpawnFn = async (input) => {
+      // A pump tick may also drain a prior test's pending retry under this
+      // handler — only this phase's issue publishes; foreign work just times out.
+      if (input.issueId !== expectedIssueId) return { exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true };
       fs.writeFileSync(path.join(input.cwd, "published.txt"), "published by runner\n");
       git(input.cwd, "add", ".");
       git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "runner published work");
@@ -806,7 +809,7 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
         exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: terminal.timedOut,
         runner: {
           jobId: `dealer:${input.sessionId}`, status: terminal.status,
-          ref: published.ref, headSha: published.headSha, baseSha: input.baseSha,
+          ref: published.ref, headSha: published.headSha, baseSha: input.baseSha ?? null,
           reason: terminal.reason, ...(terminal.status === "cancelled" ? { cancelled: true } : {}),
         },
       };
@@ -818,8 +821,8 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
   // published head and the retry prompt (retryReason) continues from it,
   // with the original timeout reason retained.
   {
-    const { published, spawn } = publishingSpawn({ status: "timed_out", timedOut: true, reason: "runner attempt timed out" });
     const issueId = await makeIssue();
+    const { published, spawn } = publishingSpawn(issueId, { status: "timed_out", timedOut: true, reason: "runner attempt timed out" });
     registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);
@@ -839,19 +842,21 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
   // Stale publication (head is still the base pin): nothing moves and the
   // original reason is not masked by a salvage claim.
   {
+    const issueId = await makeIssue();
     let staleBase = "";
     const spawn: SpawnFn = async (input) => {
-      staleBase = input.baseSha ?? "";
+      if (input.issueId !== issueId) return { exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true };
+      // The branch tip the attempt inherited; a stale pin must not move it.
+      staleBase = git(input.cwd, "rev-parse", "HEAD");
       return {
         exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true,
         runner: {
           jobId: `dealer:${input.sessionId}`, status: "timed_out" as const,
           ref: `refs/heads/runner/${input.issueId}/${input.sessionId}`,
-          headSha: input.baseSha, baseSha: input.baseSha, reason: "runner attempt timed out",
+          headSha: input.baseSha ?? null, baseSha: input.baseSha ?? null, reason: "runner attempt timed out",
         },
       };
     };
-    const issueId = await makeIssue();
     registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);
@@ -867,8 +872,8 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
   // Cancelled attempt with a published commit: the head is salvaged onto the
   // branch, the cancellation stands, and no retry is queued automatically.
   {
-    const { published, spawn } = publishingSpawn({ status: "cancelled", timedOut: false, reason: "canceled" });
     const issueId = await makeIssue();
+    const { published, spawn } = publishingSpawn(issueId, { status: "cancelled", timedOut: false, reason: "canceled" });
     registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);

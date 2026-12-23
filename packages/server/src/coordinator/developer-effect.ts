@@ -2296,9 +2296,73 @@ export async function runDeveloperEffect(
       return { kind: "session_failed", reason: LEASE_LOST_REASON };
     }
     const runner = spawned.runner;
+    // NOT-1390: a Runner node fenced-pushes committed WIP to the attempt's
+    // temporary ref even when the job then fails, times out, or is
+    // cancelled. Resolve that published head up front and salvage it
+    // through the same verified import the success path uses (fence, exact
+    // head, descendant-of-base, fast-forward, conflict markers), so the
+    // existing timeout/crash handling below sees a normal committed tip on
+    // the real branch and retries from it. This is NOT the ordinary import:
+    // succeeded attempts still import only below (#367), and an unsuccessful
+    // attempt never continues to push/PR on this path — its original
+    // failure/cancellation reason is retained and only gains a salvage note.
+    // Absent or stale publication (no ref/head, or head still equal to the
+    // base pin the coordinator exported pre-submit) salvages nothing and
+    // cannot move the branch or mask that reason; a rejected import likewise
+    // leaves the branch untouched (the import fence fails closed).
+    let salvagedRunnerSha: string | null = null;
+    let salvagedRunnerNote = "";
+    const salvagePublishedRunnerHead = async (): Promise<void> => {
+      if (!runner || runner.status === "succeeded" || runner.lost || runner.status === "lost") return;
+      const unsuccessful =
+        runner.status === "failed" ||
+        runner.status === "timed_out" ||
+        runner.status === "cancelled" ||
+        Boolean(runner.cancelled) ||
+        Boolean(spawned.timedOut);
+      if (!unsuccessful) return;
+      if (!runner.ref || !runner.headSha || !runner.baseSha) return;
+      if (runner.headSha.toLowerCase() === runner.baseSha.toLowerCase()) return;
+      if (!checkoutResolution) return;
+      const imported = await importSpawnedRunnerRef({
+        checkout: checkoutResolution,
+        spawned,
+        issueId: issue.id,
+        sessionId,
+        realBranch: branchName,
+        worktreePath,
+      });
+      if (!imported.ok) return;
+      salvagedRunnerSha = imported.sha;
+      salvagedRunnerNote = ` Salvaged published Runner work at ${imported.sha} from the unsuccessful attempt.`;
+      try {
+        emitCheckpointObserved({
+          issueId: issue.id,
+          workflowInstanceId: instance.id,
+          workerSessionId: sessionId,
+          role: "developer",
+          stage,
+          round,
+          kind: "commit",
+          observedSha: imported.sha,
+          origin: "salvage",
+          inputSha: samplerInputSha,
+          branch: branchName,
+        });
+      } catch {
+        // checkpoint evidence must never fail the attempt itself
+      }
+      if (imported.cleanupError) {
+        console.warn(`[dealer] runner temp-ref cleanup pending for ${issue.id}: ${imported.cleanupError}`);
+      }
+    };
     if (runner?.cancelled || runner?.status === "cancelled") {
+      await salvagePublishedRunnerHead();
       // The lease fence above prevents an obsolete attempt aborting its successor.
-      const reason = "Runner job cancelled";
+      // NOT-1390: salvage the published head onto the branch first, then the
+      // cancellation stands — aborting the issue means no retry is queued, so
+      // a cancelled job is never restarted automatically.
+      const reason = `Runner job cancelled${salvagedRunnerNote}`;
       abortIssue(issue.id, "system", undefined, { systemReason: reason });
       return { kind: "session_failed", reason }; // completion CAS sees the cancelled item
     }
@@ -2311,6 +2375,10 @@ export async function runDeveloperEffect(
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "session_failed", reason: redactSensitive(runner.reason).slice(0, 1000) };
     }
+    // NOT-1390: salvage a failed/timed-out attempt's published head (above)
+    // before the success-only import below and the timeout/crash handling
+    // further down, so both see the salvaged tip as a normal local commit.
+    await salvagePublishedRunnerHead();
     // NOT-1302: a remote attempt's work lands only on its fenced temporary
     // ref. Import + verify it here (coordinator-side, NOT-1301) and converge
     // the worktree onto it, so every check below — clean tree, push, PR
@@ -2575,7 +2643,9 @@ export async function runDeveloperEffect(
             ? {
                 resume: {
                   retryReason:
-                    "Prior developer session was deferred for a usage cap after local commits existed. Continue from the existing branch — do not re-implement from scratch.",
+                    "Prior developer session was deferred for a usage cap after local commits existed. Continue from the existing branch — do not re-implement from scratch." +
+                    // NOT-1390: name the exact salvaged Runner head when the cap deferral carries one.
+                    (salvagedRunnerSha ? salvagedRunnerNote : ""),
                 },
               }
             : {}),
@@ -2592,6 +2662,10 @@ export async function runDeveloperEffect(
         runtime,
         idle: idleCrashInfoFor(spawned),
       });
+      // NOT-1390: the original failure/cancellation reason leads; a salvaged
+      // published Runner head is appended as a note so the retry prompt
+      // continues from that exact commit without masking why it retries.
+      const effectiveCrashReason = salvagedRunnerSha ? `${crashReason}${salvagedRunnerNote}` : crashReason;
       // NOT-145: on infra death, never wipe uncommitted WIP. Prefer a salvage tip on the
       // issue branch (durable checkpoint — parent NOT-143) so retry_developer can continue;
       // only when auto-commit fails do we preserve the dirty checkout and escalate with
@@ -2628,7 +2702,7 @@ export async function runDeveloperEffect(
           const salvageNote = `Salvaged uncommitted work as ${salvaged.message} (${salvaged.commitSha.slice(0, 7)}).`;
           const crashOutcome = await crashOrTimeoutOutcome({
             timedOut: Boolean(spawned.timedOut),
-            reason: `${crashReason} ${salvageNote}`,
+            reason: `${effectiveCrashReason} ${salvageNote}`,
             worktreePath,
             logPath: spawned.logPath,
             repoPath,
@@ -2673,7 +2747,7 @@ export async function runDeveloperEffect(
       }
       const crashOutcome = await crashOrTimeoutOutcome({
         timedOut: Boolean(spawned.timedOut),
-        reason: crashReason,
+        reason: effectiveCrashReason,
         worktreePath,
         logPath: spawned.logPath,
         repoPath,
