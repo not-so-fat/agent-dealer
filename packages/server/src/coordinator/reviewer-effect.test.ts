@@ -890,6 +890,57 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     capturedReadyRetry.includes(`success (at ${headSha.slice(0, 8)})`),
     "final review receives checks pinned to the reviewed head"
   );
+
+  // NOT-1403 repair round 5: the same readable, already-ready PR, but now
+  // the latest evidence is PINNED skipped for the reviewed head
+  // ({snapshot: "skipped", headSha}). A pin alone is not terminal proof:
+  // skipped checks never ran, so the gate must re-poll the ready PR instead
+  // of proceeding straight to final review on the pinned skipped snapshot.
+  // While the poll still reads "skipped" review defers without spawning;
+  // once the poll completes, review spawns with the completed success for
+  // the pinned head — never the stale skipped snapshot.
+  draft = false;
+  github.checksSnapshot = async () => "skipped";
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "skipped", prNumber: getIssue(issueId)!.prNumber, headSha },
+  });
+  let pinnedSkippedSpawnCalls = 0;
+  const spyPinnedSkippedSpawn: ReviewerSpawnFn = async (input) => {
+    pinnedSkippedSpawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const pinnedSkippedOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spyPinnedSkippedSpawn,
+    github,
+  });
+  assert.equal(
+    pinnedSkippedOutcome.kind,
+    "checks_pending",
+    "already-ready PR with pinned skipped evidence polls instead of proceeding to review"
+  );
+  assert.equal(pinnedSkippedSpawnCalls, 0, "reviewer must not spawn on pinned skipped evidence");
+
+  github.checksSnapshot = async () => "success";
+  let capturedPinnedSkipped = "";
+  const capturingPinnedSkipped: ReviewerSpawnFn = async (input) => {
+    capturedPinnedSkipped = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const pinnedSkippedRetryOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: capturingPinnedSkipped,
+    github,
+  });
+  assert.equal(pinnedSkippedRetryOutcome.kind, "verdict", "already-ready PR reviews after the ready-head poll completes");
+  assert.ok(
+    capturedPinnedSkipped.includes(`success (at ${headSha.slice(0, 8)})`),
+    "final review receives checks pinned to the reviewed head"
+  );
+  assert.ok(!capturedPinnedSkipped.includes("skipped (at"), "the reviewer never receives the pinned skipped snapshot");
 });
 
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {

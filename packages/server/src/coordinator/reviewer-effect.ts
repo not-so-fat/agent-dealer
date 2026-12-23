@@ -257,27 +257,12 @@ export async function readPrBodyForReview(
 }
 
 /**
- * NOT-1403: whether the latest `checks_evidence` artifact carries a snapshot
- * pinned by exact `headSha` to the reviewed head (any snapshot value — a
- * pinned `skipped`/`none` is still a truthful status for this head, rendered
- * by {@link readChecksSummary}). Absent, mismatched, or unpinned (legacy)
- * evidence proves nothing about the reviewed head.
- */
-function checksEvidencePinsHead(issueId: string, pinnedHeadSha: string): boolean {
-  const artifact = latestIssueArtifact(issueId, "checks_evidence");
-  if (!artifact?.contentJson) return false;
-  try {
-    const data = JSON.parse(artifact.contentJson) as { snapshot?: unknown; headSha?: unknown };
-    return data.headSha === pinnedHeadSha && typeof data.snapshot === "string" && data.snapshot !== "";
-  } catch {
-    return false;
-  }
-}
-
-/**
  * NOT-1403: terminal (`success`/`failure`) checks evidence recorded for the
  * pinned head, or null when absent, stale (another head), or non-terminal
- * (skipped/none). Mirrors {@link readChecksSummary}'s head pin.
+ * (skipped/none). Mirrors {@link readChecksSummary}'s head pin. This is the
+ * ONE evidence predicate: review proceeds on recorded evidence only when
+ * the snapshot is terminal AND `headSha` equals the reviewed SHA; skipped,
+ * none, absent, or stale evidence always falls through to the poll.
  */
 function terminalChecksSnapshotForHead(issueId: string, pinnedHeadSha: string): "success" | "failure" | null {
   const artifact = latestIssueArtifact(issueId, "checks_evidence");
@@ -327,16 +312,17 @@ function checksWaitStartedAtFromPayload(payloadJson: string | null): string | nu
  *
  * Not engaged (proceeds exactly as before): no PR number, a PR whose head
  * already moved (the post-spawn stale check owns that outcome), an
- * already-ready PR with no wait to resume whose recorded evidence is pinned
- * by exact headSha to the reviewed head (its developer-poll evidence —
- * including a genuinely skipped terminal snapshot, which the prompt
- * renders as never passing — stands), an unreadable PR with terminal
+ * already-ready PR with no wait to resume whose recorded evidence is
+ * terminal (`success`/`failure`) and pinned by exact headSha to the
+ * reviewed head, an unreadable PR with terminal
  * evidence already recorded for this head (the post-spawn re-verification
  * owns publication), and a draft on a legacy adapter without `markPrReady`
  * at all (the production adapter always has it; such a draft proceeds
  * exactly as before). An already-ready PR whose latest evidence is absent,
- * mismatched, or unpinned (legacy) falls through to the ready-head poll:
- * unpinned evidence never reaches the reviewer prompt as this head's CI.
+ * mismatched, unpinned (legacy), or non-terminal (a pinned `skipped`/`none`
+ * snapshot never ran CI) falls through to the ready-head poll:
+ * unpinned or non-terminal evidence never reaches the reviewer prompt as
+ * this head's CI evidence.
  */
 type ReadyHeadChecksGate =
   | { action: "proceed"; promoted: boolean }
@@ -371,11 +357,13 @@ async function awaitReadyHeadChecksForReview(opts: {
   // published) exactly as before this gate existed.
   if (view && view.headRefOid !== opts.headSha) return { action: "proceed", promoted: false };
   if (view && !view.isDraft && !resumed) {
-    // Already ready: its developer-poll evidence stands only when pinned by
-    // exact headSha to the reviewed head. Absent/mismatched/unpinned (legacy)
-    // evidence proves nothing about this head — fall through to the poll
-    // below, which persists fresh pinned evidence before review proceeds.
-    if (checksEvidencePinsHead(opts.issueId, opts.headSha)) return { action: "proceed", promoted: false };
+    // Already ready: its developer-poll evidence stands only when terminal
+    // (`success`/`failure`) and pinned by exact headSha to the reviewed
+    // head. Absent/mismatched/unpinned (legacy) or non-terminal (pinned
+    // `skipped`/`none`) evidence proves no completed CI run for this head —
+    // fall through to the poll below, which persists fresh pinned evidence
+    // before review proceeds.
+    if (terminalChecksSnapshotForHead(opts.issueId, opts.headSha)) return { action: "proceed", promoted: false };
   }
   if ((viewFailed || !view) && !resumed) {
     // Unreadable PR: with terminal evidence for this head already recorded

@@ -113,7 +113,10 @@ Notes on the table:
   exact `headSha` match to the reviewed head is ever rendered), and on an
   already-ready PR the pre-review backstop re-polls the ready head and
   persists fresh pinned evidence before review proceeds — deferring as
-  `checks_pending` without spawning if that poll never completes.
+  `checks_pending` without spawning if that poll never completes. The same
+  re-poll applies when the pinned evidence is non-terminal (`skipped`/`none`
+  for the reviewed head): a head pin alone never substitutes for a completed
+  success/failure run.
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.
