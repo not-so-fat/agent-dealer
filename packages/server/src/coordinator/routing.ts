@@ -165,8 +165,6 @@ export type ReviewerOutcome =
   | {
       kind: "verdict";
       result: ReviewerResult;
-      /** Force operator review even when auto-merge is enabled (for an incomplete large-diff review). */
-      finalReviewReason?: string;
     }
   | { kind: "stale"; currentHeadSha: string }
   | { kind: "session_failed"; reason?: string }
@@ -624,6 +622,7 @@ export type ReviewerRouteResult =
       reason: string;
       authTransientRetry?: true;
       reviewerDeckBootstrapRetry?: true;
+      reviewIncomplete?: true;
     }
   | {
       next: "human_action";
@@ -634,6 +633,7 @@ export type ReviewerRouteResult =
       /** NOT-1145: infrastructure escalation of a repeated reviewer-reported deck
        * bootstrap failure — commands.ts resumes it as a fresh reviewer attempt. */
       reviewerDeckBootstrapFailure?: true;
+      reviewIncomplete?: true;
     }
   /** See DeveloperRouteResult's defer_work — `until` is absent for an unreachable deck. */
   | { next: "defer_work"; reason: string; until?: string };
@@ -655,6 +655,10 @@ export function isReviewerDeckBootstrapFailureRoute(route: ReviewerRouteResult):
     (route.next === "retry_reviewer" && route.reviewerDeckBootstrapRetry === true) ||
     (route.next === "human_action" && route.reviewerDeckBootstrapFailure === true)
   );
+}
+
+export function isReviewerNotReviewedRoute(route: ReviewerRouteResult): boolean {
+  return isReviewerDeckBootstrapFailureRoute(route) || ("reviewIncomplete" in route && route.reviewIncomplete === true);
 }
 
 export function routeReviewerOutcome(
@@ -715,9 +719,6 @@ export function routeReviewerOutcome(
       // See routeDeveloperOutcome — the reviewer never spawned either (NOT-136).
       return { next: "defer_work", reason: outcome.reason };
     case "verdict":
-      if (outcome.finalReviewReason) {
-        return { next: "final_review", reason: outcome.finalReviewReason };
-      }
       return routeVerdict(outcome.result, limits, pinnedHeadSha);
   }
 }
@@ -852,6 +853,22 @@ function routeVerdict(
 ): ReviewerRouteResult {
   // Defense in depth: same invariants as parseReviewerResult / PRD §6.4 (NOT-150).
   const normalized = normalizeReviewerResult(result);
+  // Checkout failures share the ordinary infrastructure budget. They must
+  // neither spend the special Deck retry nor resolve earlier findings.
+  if (result.findings.length === 0) {
+    const reason = [
+      result.acceptanceCriteriaAssessment, result.evidenceAssessment,
+      result.exitPredicateAssessment, result.productScopeQuestion,
+    ].find((field) => /^not reviewed: (checkout failure|incomplete review)\b/i.test(field?.trim() ?? ""))?.trim();
+    if (reason) {
+      return infraAttemptsRemain(limits)
+        ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason, reviewIncomplete: true }
+        : {
+            next: "human_action", actionType: "policy_escalation", reviewIncomplete: true,
+            reason: `${reason} (infra-attempt limit reached).`,
+          };
+    }
+  }
   // NOT-1145: a non-approving verdict that reports an Agent Deck bootstrap /
   // tool-connection failure never reviewed the diff — route it as
   // infrastructure, not as the finding/product question it is phrased as.
