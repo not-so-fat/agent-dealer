@@ -261,13 +261,15 @@ function fakeGithub(opts: {
   createFails?: boolean | (() => boolean);
   createdBodies?: string[];
   updatedBodies?: string[];
+  /** NOT-1401 repair: PR numbers the publish path promoted from draft to ready. */
+  promotedPrNumbers?: number[];
   updateFails?: boolean;
   /** NOT-311: base-branch `pull_request` workflow answer; null (default) = unknown. */
   pullRequestWorkflow?: boolean | null;
   /** NOT-354: PR mergeable state; absent = no adapter method (reads as UNKNOWN). */
   mergeable?: "CONFLICTING" | "MERGEABLE" | "UNKNOWN" | (() => "CONFLICTING" | "MERGEABLE" | "UNKNOWN");
 } = {}): GithubFn {
-  const prs = new Map<string, { number: number; url: string; base: string }>();
+  const prs = new Map<string, { number: number; url: string; base: string; isDraft: boolean }>();
   let nextNumber = 100;
   // GitHub's view of a PR's head is the REMOTE branch tip, not the local worktree's
   // checkout — reading it from `remote` (rather than `cwd`) lets a test simulate a
@@ -281,7 +283,7 @@ function fakeGithub(opts: {
       const pr = prs.get(branch);
       if (!pr) return null;
       if (number != null && number !== pr.number) return null;
-      return { number: pr.number, url: pr.url, baseRefName: pr.base, headRefName: branch, headRefOid: remoteHead(branch), isDraft: true };
+      return { number: pr.number, url: pr.url, baseRefName: pr.base, headRefName: branch, headRefOid: remoteHead(branch), isDraft: pr.isDraft };
     },
     async createDraftPr({ base, head, bodyFilePath }) {
       if (shouldFailCreate()) return { ok: false, reason: "gh: simulated failure", noCommits: false };
@@ -289,12 +291,19 @@ function fakeGithub(opts: {
       opts.createdBodies?.push(fs.readFileSync(bodyFilePath, "utf8"));
       const number = nextNumber++;
       const url = `https://github.com/o/r/pull/${number}`;
-      prs.set(head, { number, url, base });
+      prs.set(head, { number, url, base, isDraft: true });
       return { ok: true, number, url };
     },
     async updatePrBody({ bodyFilePath }) {
       opts.updatedBodies?.push(fs.readFileSync(bodyFilePath, "utf8"));
       if (opts.updateFails) throw new Error("gh: simulated body edit failure");
+    },
+    // NOT-1401 repair: promoting flips the fake PR out of draft, so a second
+    // publish round must not promote (or record) again.
+    async markReadyIfDraftCiSkips({ number }) {
+      opts.promotedPrNumbers?.push(number);
+      for (const pr of prs.values()) if (pr.number === number) pr.isDraft = false;
+      return true;
     },
     async checksSnapshot({ number, branch }) {
       if (number == null && !branch) {
@@ -1036,6 +1045,7 @@ test("PR creation falls back to the ticket description when the transcript is bl
 async function runBodyRefreshScenario(opts: { secondBody: string | null; updateFails?: boolean }) {
   const issueId = await makeIssue();
   const updatedBodies: string[] = [];
+  const promotedPrNumbers: number[] = [];
   let calls = 0;
   const spawn: SpawnFn = async (input) => {
     calls++;
@@ -1052,6 +1062,7 @@ async function runBodyRefreshScenario(opts: { secondBody: string | null; updateF
   const github = fakeGithub({
     checks: () => (calls === 1 ? "failure" : "success"),
     updatedBodies,
+    promotedPrNumbers,
     updateFails: opts.updateFails,
   });
   registerEffectHandler("developer", (ctx) =>
@@ -1059,7 +1070,7 @@ async function runBodyRefreshScenario(opts: { secondBody: string | null; updateF
   );
   startWorkflow(issueId);
   await pump(2);
-  return { issueId, calls, updatedBodies };
+  return { issueId, calls, updatedBodies, promotedPrNumbers };
 }
 
 test("an existing PR is replaced with the later round's pr-description", async () => {
@@ -1067,6 +1078,11 @@ test("an existing PR is replaced with the later round's pr-description", async (
   assert.equal(result.calls, 2);
   assert.deepEqual(result.updatedBodies, ["current full body"]);
   assert.equal(getIssue(result.issueId)!.status, "reviewing");
+  // NOT-1401 repair: the publish path promotes the draft PR to ready before
+  // the checks poll (so draft-skipping CI actually runs at this head for the
+  // reviewer) — exactly once, on the round that created the draft; the later
+  // round finds it already ready and does not promote again.
+  assert.deepEqual(result.promotedPrNumbers, [getIssue(result.issueId)!.prNumber]);
 });
 
 test("an existing PR is left unchanged when the later round has no pr-description", async () => {
@@ -3973,8 +3989,9 @@ test("NOT-355: a base that advanced without conflict probes clean and publishes 
   const pushed = git(repo, "ls-remote", "origin", `refs/heads/${branch}`).split(/\s+/)[0];
   assert.equal(pushed, localHead, "the pushed head is the developer's commit — no merge, no rebase");
   assert.equal(git(repo, "rev-parse", `${localHead}^`), cutFrom);
-  // Adapter sequence: same as a branch whose base never moved.
-  assert.deepEqual(calls.slice(0, 4), ["viewPr", "createDraftPr", "viewPr", "checksSnapshot"]);
+  // Adapter sequence: same as a branch whose base never moved, plus the
+  // NOT-1401 draft promotion before the checks poll.
+  assert.deepEqual(calls.slice(0, 5), ["viewPr", "createDraftPr", "viewPr", "markReadyIfDraftCiSkips", "checksSnapshot"]);
   assert.equal(calls.filter((c) => c === "createDraftPr").length, 1);
   const events = listWorkflowEventsForIssue(issueId).map((e) => e.type);
   assert.ok(events.indexOf("base.probe") < events.indexOf("branch.pushed"), "the probe runs before the push");

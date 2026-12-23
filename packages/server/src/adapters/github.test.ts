@@ -1,6 +1,10 @@
 // packages/server/src/adapters/github.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   ChecksPermissionError,
   ChecksUnreadableError,
@@ -204,6 +208,50 @@ test("updatePrBody replaces the PR body from the provided file", async () => {
   const { exec, calls } = queuedExec([{ stdout: "" }]);
   await createGithubAdapter(exec).updatePrBody!({ cwd: "/repo", number: 17, bodyFilePath: "/tmp/body.md" });
   assert.deepEqual(calls[0], ["pr", "edit", "17", "--body-file", "/tmp/body.md"]);
+});
+
+// NOT-1401 repair: an existing draft PR (created as draft by a path other
+// than createDraftPr, or left draft across rounds) is promoted to ready at
+// publish time when the base workflow skips draft PRs — the same detection
+// createDraftPr uses — so the checks poll (and the reviewer) see a real run
+// instead of an all-skipped rollup. Non-skipping bases stay draft.
+test("markReadyIfDraftCiSkips promotes only when base CI skips draft PRs", async () => {
+  const makeRepo = (ciIf: string): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-gh-ready-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    fs.mkdirSync(path.join(dir, ".github/workflows"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".github/workflows/ci.yml"), `on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  verify:\n    if: ${ciIf}\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n`);
+    git("add", ".");
+    git("commit", "-q", "-m", "init");
+    const origin = `${dir}-origin.git`;
+    execFileSync("git", ["init", "-q", "--bare", origin]);
+    git("remote", "add", "origin", origin);
+    git("push", "-q", "origin", "main");
+    return dir;
+  };
+  const calls: string[][] = [];
+  const exec: GhExec = async (args) => {
+    calls.push(args);
+    return { stdout: "" };
+  };
+  const skipping = makeRepo("github.event_name != 'pull_request' || !github.event.pull_request.draft");
+  assert.equal(
+    await createGithubAdapter(exec).markReadyIfDraftCiSkips!({ cwd: skipping, number: 42, baseRef: "main" }),
+    true,
+    "draft-skipping base promotes the existing draft PR"
+  );
+  assert.deepEqual(calls, [["pr", "ready", "42"]]);
+
+  const plain = makeRepo("true");
+  assert.equal(
+    await createGithubAdapter(exec).markReadyIfDraftCiSkips!({ cwd: plain, number: 43, baseRef: "main" }),
+    false,
+    "a base whose CI runs on drafts needs no promotion"
+  );
+  assert.deepEqual(calls, [["pr", "ready", "42"]], "no gh pr ready for the non-skipping base");
 });
 
 // NOT-82 dogfood repro: a real Dev-review run pushed its generated branch to origin, but

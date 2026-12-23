@@ -595,6 +595,20 @@ export interface GithubAdapter {
   /** Replaces the complete coordinator-owned PR body from a file. */
   updatePrBody?(opts: { cwd: string; number: number; bodyFilePath: string }): Promise<void>;
   /**
+   * NOT-1401 repair: promote an existing draft PR to ready when the base
+   * workflow would skip draft PRs (the same detection `createDraftPr`
+   * uses to open ready). Covers PRs that reached draft by a path other
+   * than `createDraftPr` — left draft across rounds, or created draft by
+   * the Runner import coordinator — whose checks poll would otherwise
+   * record an all-skipped rollup and give the reviewer no CI evidence at
+   * the published head. Returns true only when `gh pr ready` ran; any
+   * detection or promotion failure returns false (best-effort: the
+   * merge-time ready gate still promotes before merge).
+   * Optional so existing fakes keep compiling — a missing implementation
+   * means no promotion, exactly today's behavior.
+   */
+  markReadyIfDraftCiSkips?(opts: { cwd: string; number: number; baseRef: string }): Promise<boolean>;
+  /**
    * One-shot read of the current check rollup for the PR's head, selected the same way as
    * `viewPr` — `pollPrChecks` forwards whichever selector its caller already pinned once
    * the PR's identity is known, so the checks-polling phase can't regress to the same bare
@@ -964,6 +978,16 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
 
     async updatePrBody({ cwd, number, bodyFilePath }) {
       await exec(["pr", "edit", String(number), "--body-file", bodyFilePath], { cwd });
+    },
+
+    async markReadyIfDraftCiSkips({ cwd, number, baseRef }) {
+      try {
+        if (!(await baseWorkflowMatches(cwd, baseRef, skipsDraftPullRequests))) return false;
+        await exec(["pr", "ready", String(number)], { cwd });
+        return true;
+      } catch {
+        return false;
+      }
     },
 
     async checksSnapshot({ cwd, number, branch }) {

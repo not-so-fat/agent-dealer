@@ -405,6 +405,35 @@ async function bestEffortUpdatePrBody(opts: {
   }
 }
 
+/**
+ * NOT-1401 repair: `createDraftPr` opens ready when base CI skips drafts,
+ * but a PR that already exists as a draft (created draft by another path,
+ * or left draft across rounds) was never promoted before the checks poll —
+ * the poll recorded an all-skipped rollup at the published head and the
+ * reviewer had no CI evidence for `[ci]` criteria until the merge-time
+ * ready gate ran after approval. Promote here, after identity validation
+ * and before the checks poll, whenever the published PR is still draft.
+ * Best-effort like the body refresh: a failed promotion changes nothing
+ * (the merge-time gate still promotes before merge), and adapters without
+ * the method keep today's behavior.
+ */
+async function bestEffortPromoteDraftPrForChecks(opts: {
+  github: GithubAdapter;
+  cwd: string;
+  prView: PrView;
+}): Promise<void> {
+  if (!opts.prView.isDraft || !opts.github.markReadyIfDraftCiSkips) return;
+  try {
+    await opts.github.markReadyIfDraftCiSkips({
+      cwd: opts.cwd,
+      number: opts.prView.number,
+      baseRef: opts.prView.baseRefName,
+    });
+  } catch (err) {
+    console.warn(`[dealer] draft PR promotion failed (#${opts.prView.number}): ${String(err)}`);
+  }
+}
+
 /** NOT-130: mine + persist a SHA-scoped suite receipt while the worktree still exists.
  * Tip-tree equivalence: only vouch for HEAD when the tree is clean — a green suite on a
  * dirty checkout must not be reloaded as tip evidence after a later clean/revert.
@@ -1359,6 +1388,10 @@ async function runPublishOnlyHandoff(
       headSha: remoteHead,
       sourceWorkerSessionId: redFirstSourceSession,
     });
+
+    // NOT-1401 repair: an existing draft PR must be promoted before the
+    // checks poll or draft-skipping CI records all-skipped at this head.
+    await bestEffortPromoteDraftPrForChecks({ github: deps.github, cwd, prView });
 
     milestone("checks.started", `Developer · waiting on checks (publish retry, round ${round})`, {
       prNumber: prView.number,
@@ -2960,6 +2993,10 @@ export async function runDeveloperEffect(
         issueId: issue.id,
       });
     }
+
+    // NOT-1401 repair: an existing draft PR must be promoted before the
+    // checks poll or draft-skipping CI records all-skipped at this head.
+    await bestEffortPromoteDraftPrForChecks({ github: deps.github, cwd: worktreePath, prView });
 
     // NOT-381: collect the structured Visual QA receipt against the just-pushed
     // head, before the checks wait. Accepted screenshots move to Dealer-owned
