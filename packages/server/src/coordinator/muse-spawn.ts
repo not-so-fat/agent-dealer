@@ -279,6 +279,8 @@ function refreshMuseCapacityAfterSession(): void {
  */
 export async function runMuseDeveloperSession(
   input: DeveloperSpawnInput & {
+    /** Explicit capability probe only. Worker profiles never supply this. */
+    maxModelSteps?: number;
     logPath: string;
   }
 ): Promise<DeveloperSpawnResult> {
@@ -399,6 +401,7 @@ export async function runMuseDeveloperSession(
         grantToken: deckGrant.token,
       },
       credential: resolveMuseCredential(),
+      maxModelSteps: input.maxModelSteps,
       sessionId: input.sessionId,
       prompt: input.prompt,
       model,

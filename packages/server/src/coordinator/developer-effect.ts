@@ -273,7 +273,7 @@ export interface DeveloperEffectDeps {
   /** NOT-355: test seam for the pre-publish `git merge-tree` probe; production
    * execFiles real git. */
   probeGitExec?: ProbeGitExec;
-  /** NOT-1303/NOT-1315: weighted Runner verification offload seam (only
+  /** NOT-1303/NOT-1315: Runner verification offload seam (only
    * consulted when `AGENT_DEALER_VERIFICATION_RUNNER_ENABLED` is on;
    * production defaults to the HTTP Runner client — verification commands
    * never execute on the coordinator host). `localBuild` is a legacy
@@ -411,7 +411,7 @@ async function bestEffortUpdatePrBody(opts: {
  * Returns the persisted receipt so the caller can record its checkpoint.
  *
  * NOT-1303: when verification offload is enabled, the commands run as an
- * isolated weighted Runner job pinned to HEAD instead of being trusted from
+ * isolated Runner job pinned to HEAD instead of being trusted from
  * the session log — no local build spawn happens on this path. A matching
  * successful receipt persists (once per advance key) and is returned; a
  * rejected run persists its diagnostics and returns `blocked` so the push

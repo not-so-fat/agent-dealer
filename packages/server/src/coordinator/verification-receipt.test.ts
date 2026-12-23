@@ -428,7 +428,6 @@ interface VJob {
   ref?: string;
   expectedSha: string;
   commands: string[];
-  weight: number;
   runtime?: string | null;
   permissionPolicy?: { worktreeWrite: boolean; publishReview: boolean; outboundMutation: boolean; resolveHumanAction: boolean };
   deckGrantProfile?: string;
@@ -508,12 +507,12 @@ test("formatVerificationReceiptSection scopes skip guidance when outcomes are mi
 });
 
 // NOT-1303 golden (+1 logical scenario): coordinator verification commands run
-// as isolated weighted Runner jobs pinned to the expected SHA — never as a
+// as isolated Runner jobs pinned to the expected SHA — never as a
 // local build spawn — and the returned command/status/cursor/artifacts land
 // on the verification receipt. A matching successful receipt advances
 // verification exactly once; wrong SHA, a failed command, a missing result,
 // or a stale receipt never advances and keeps its diagnostics.
-test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; matching receipt advances once, wrong/failed/missing/stale never advance", async () => {
+test("NOT-1303: verification offloads to a Runner job pinned to SHA; matching receipt advances once, wrong/failed/missing/stale never advance", async () => {
   const specifier = "./verification-runner.js";
   const mod = (await import(specifier).catch(() => null)) as unknown as {
     runVerificationCommands?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -540,10 +539,6 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     createIsolatedVerificationRunnerClient?: (deps: Record<string, unknown>) => unknown;
     getVerificationRunnerClient?: (repoPath?: string | null) => unknown;
     httpVerificationRunnerClient?: unknown;
-    WeightedVerificationScheduler?: new (capacity?: number) => {
-      acquire: (weight: number) => Promise<() => void>;
-      snapshot: () => { capacity: number; activeWeight: number; queued: number };
-    };
   } | null;
   // Red-first probes, grouped per acceptance criterion so each
   // criterion's pre-fix defect is demonstrated distinctly (a single
@@ -569,10 +564,10 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     c1Defects.push("verification receipts carry no Runner job/cursor evidence, so an offloaded run cannot be audited or resumed");
   }
   if (!mod?.runVerificationCommands) {
-    c1Defects.push("no verification Runner offload exists: coordinator build/test commands can only run as a local build spawn, never as isolated weighted jobs pinned to the expected SHA");
+    c1Defects.push("no verification Runner offload exists: coordinator build/test commands can only run as a local build spawn, never as isolated jobs pinned to the expected SHA");
   }
   if (!mod?.parseVerificationJobWire || !mod?.executeVerificationJob || !mod?.createIsolatedVerificationRunnerClient) {
-    c1Defects.push("no Runner-side verification executor exists (wire parser / weighted scheduler / disposable-checkout executor / result producer), so the client-side job shape cannot prove production compatibility");
+    c1Defects.push("no Runner-side verification executor exists (wire parser / disposable-checkout executor / result producer), so the client-side job shape cannot prove production compatibility");
   }
   if (!mod?.evaluateVerificationReceipt || !mod?.advanceVerificationOnce) {
     c2Defects.push("no verification receipt gate exists: a wrong-SHA, failed-command, missing, or stale receipt has nothing to reject it before PR advancement");
@@ -601,7 +596,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(
     defaultClientA,
     defaultClientB,
-    "all worktrees share one verification Runner client (one weighted capacity), never per-worktree clients"
+    "all worktrees share one verification Runner client, never per-worktree clients"
   );
 
   const NOW = "2026-12-20T00:00:00.000Z";
@@ -633,7 +628,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     ...extra,
   });
 
-  // Matching success: pinned, weighted, cursor-resumed, artifacts returned.
+  // Matching success: pinned, cursor-resumed, artifacts returned.
   const okRunner = new FakeVerificationRunner((job) => ({
     status: "succeeded",
     result: {
@@ -654,7 +649,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(job.role, "verification");
   assert.equal(job.expectedSha, SHA, "verification job is pinned to the expected SHA");
   assert.deepEqual(job.commands, COMMANDS);
-  assert.equal(job.weight, COMMANDS.length, "verification job carries its scheduling weight");
+  assert.equal("weight" in job, false);
   // The submission is the shared NOT-1302 RunnerJobV1 contract (role extended
   // to verification), not a bespoke shape the production Runner cannot run:
   // attempt fence + temp ref + pinned base + no-runtime/no-write policy.
@@ -678,7 +673,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.equal(receipt.recordedAt, NOW);
   assert.equal(receipt.runner?.jobId, job.jobId);
   assert.equal(receipt.runner?.cursor, 2, "receipt returns the final event cursor");
-  assert.equal(receipt.runner?.weight, COMMANDS.length);
+  assert.equal(receipt.runner?.weight, undefined);
   assert.deepEqual(receipt.runner?.artifacts, ["artifact://runner-log-1"], "receipt returns the job artifacts");
 
   const evaluation = evaluateVerificationReceipt(receipt, SHA, { now: NOW });
@@ -949,7 +944,7 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
   assert.deepEqual(abortRunner.cancels, [abortRunner.submits[0]!.jobId], "coordinator cancellation reaches the Runner cancel endpoint");
 
   // Runner-side production path over the exact wire shape: a real temp
-  // repo, the runtime parser, the weighted scheduler, and the
+  // repo, the runtime parser, the scheduler, and the
   // disposable-checkout executor behind the isolated client — no
   // scripted outcomes, no local build spawn.
   const execGit = promisify(execFile);
@@ -981,24 +976,12 @@ test("NOT-1303: verification offloads to a weighted Runner job pinned to SHA; ma
     assert.equal(parsed!.expectedSha, realSha);
     assert.equal(parseVerificationJobWire({ ...wire, role: "developer" }), null, "an attempt job is not a verification job");
     assert.equal(parseVerificationJobWire({ ...wire, runtime: "Muse" }), null, "a verification job carries no agent runtime");
-    assert.equal(parseVerificationJobWire({ ...wire, weight: 0 }), null, "a zero-weight job is malformed");
+    assert.deepEqual(parseVerificationJobWire({ ...wire, weight: 0 }), parsed, "legacy weight is ignored");
     assert.equal(parseVerificationJobWire({ ...wire, commands: [] }), null, "an empty command list is malformed");
     assert.equal(parseVerificationJobWire({ ...wire, expectedSha: SHA }), null, "expectedSha must match the pinned baseSha");
 
-    const scheduler = new mod!.WeightedVerificationScheduler!(2);
-    const releaseFirst = await scheduler.acquire(2);
-    let secondAdmitted = false;
-    const secondPromise = scheduler.acquire(1).then((release) => {
-      secondAdmitted = true;
-      return release;
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(secondAdmitted, false, "weighted admission waits when capacity is exhausted");
-    assert.equal(scheduler.snapshot().queued, 1);
-    releaseFirst();
-    const releaseSecond = await secondPromise;
-    assert.equal(secondAdmitted, true, "weighted admission proceeds once capacity frees");
-    releaseSecond();
+    assert.equal(wire.timeoutMs, 30 * 60_000);
+    assert.ok(parseVerificationJobWire({ ...wire, timeoutMs: 0 }), "zero disables the idle watchdog");
 
     const execResult = (await executeVerificationJob(parsed!, { repoPath: repoDir })) as unknown as {
       headSha: string;
