@@ -782,6 +782,109 @@ test("lost Runner job retries as infrastructure with the node name", async () =>
   assert.doesNotMatch(reason, /no temporary ref/);
 });
 
+test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale pins and cancellation keep their outcome", async () => {
+  // A Runner node fenced-pushes committed WIP to the attempt temp ref even
+  // when the job then fails / times out / is cancelled. The coordinator must
+  // resolve that exact head and route it through salvage+retry (never the
+  // success-only import/PR path of #367), retaining the original reason.
+  // A stale pin (head == base) or an absent publication moves nothing, and a
+  // cancelled job is salvaged onto the branch but never restarted.
+  const publishingSpawn = (terminal: { status: "timed_out" | "cancelled"; timedOut: boolean; reason: string }) => {
+    const published: { headSha: string; ref: string } = { headSha: "", ref: "" };
+    const spawn: SpawnFn = async (input) => {
+      fs.writeFileSync(path.join(input.cwd, "published.txt"), "published by runner\n");
+      git(input.cwd, "add", ".");
+      git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "runner published work");
+      published.headSha = git(input.cwd, "rev-parse", "HEAD");
+      published.ref = `refs/heads/runner/${input.issueId}/${input.sessionId}`;
+      git(input.cwd, "push", "-q", "origin", `HEAD:${published.ref}`);
+      // The real node's checkout is its own: the coordinator worktree here
+      // stays at the base, so only a coordinator-side salvage import of the
+      // fenced ref can advance the real branch to the published head.
+      git(input.cwd, "reset", "--hard", "-q", input.baseSha ?? "HEAD");
+      return {
+        exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: terminal.timedOut,
+        runner: {
+          jobId: `dealer:${input.sessionId}`, status: terminal.status,
+          ref: published.ref, headSha: published.headSha, baseSha: input.baseSha,
+          reason: terminal.reason, ...(terminal.status === "cancelled" ? { cancelled: true } : {}),
+        },
+      };
+    };
+    return { published, spawn };
+  };
+
+  // Timed-out attempt with a published commit: branch advances to the exact
+  // published head and the retry prompt (retryReason) continues from it,
+  // with the original timeout reason retained.
+  {
+    const { published, spawn } = publishingSpawn({ status: "timed_out", timedOut: true, reason: "runner attempt timed out" });
+    const issueId = await makeIssue();
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "developing", "timed-out salvage retries, never a clean handoff");
+    const branch = issueBranchName(issueId);
+    assert.equal(git(repo, "rev-parse", branch), published.headSha, "real branch advanced to the exact published head");
+    assert.equal(git(repo, "show", `${branch}:published.txt`).trim(), "published by runner");
+    const retry = listWorkItemsForIssue(issueId).find((i) => i.kind === "developer" && i.status === "pending");
+    assert.ok(retry, "a retry work item is queued");
+    const retryReason = JSON.parse(retry!.payloadJson!).retryReason as string;
+    assert.match(retryReason, /runner attempt timed out/, "original failure retained");
+    assert.ok(retryReason.includes(published.headSha), "retry prompt continues from the exact published commit");
+    const dev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
+    assert.equal(dev.status, "timed_out");
+  }
+
+  // Stale publication (head is still the base pin): nothing moves and the
+  // original reason is not masked by a salvage claim.
+  {
+    let staleBase = "";
+    const spawn: SpawnFn = async (input) => {
+      staleBase = input.baseSha ?? "";
+      return {
+        exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true,
+        runner: {
+          jobId: `dealer:${input.sessionId}`, status: "timed_out" as const,
+          ref: `refs/heads/runner/${input.issueId}/${input.sessionId}`,
+          headSha: input.baseSha, baseSha: input.baseSha, reason: "runner attempt timed out",
+        },
+      };
+    };
+    const issueId = await makeIssue();
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+    startWorkflow(issueId);
+    await pump(1);
+    const branch = issueBranchName(issueId);
+    assert.equal(git(repo, "rev-parse", branch), staleBase, "stale pin cannot move the branch");
+    const retry = listWorkItemsForIssue(issueId).find((i) => i.kind === "developer" && i.status === "pending");
+    assert.ok(retry, "stale timeout still retries on the infra budget");
+    const retryReason = JSON.parse(retry!.payloadJson!).retryReason as string;
+    assert.match(retryReason, /runner attempt timed out/, "original reason retained");
+    assert.doesNotMatch(retryReason, /Salvaged published/, "no salvage claimed for a stale pin");
+  }
+
+  // Cancelled attempt with a published commit: the head is salvaged onto the
+  // branch, the cancellation stands, and no retry is queued automatically.
+  {
+    const { published, spawn } = publishingSpawn({ status: "cancelled", timedOut: false, reason: "canceled" });
+    const issueId = await makeIssue();
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "closed", "cancelled job stays cancelled");
+    assert.equal(git(repo, "rev-parse", issueBranchName(issueId)), published.headSha, "published head salvaged onto the branch");
+    assert.equal(
+      listWorkItemsForIssue(issueId).some((i) => i.kind === "developer" && i.status === "pending"),
+      false,
+      "a cancelled job is never restarted automatically"
+    );
+    const dev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
+    assert.match(dev.errorJson ?? "", /Runner job cancelled/, "original cancellation retained");
+    assert.ok((dev.errorJson ?? "").includes(published.headSha), "salvaged head recorded beside the cancellation");
+  }
+});
+
 test("NOT-145: a crash that leaves the worktree dirty auto-commits a salvage tip and retries — WIP is not deleted", async () => {
   // Parent NOT-143: prefer the git tip as the durable checkpoint. Pre-NOT-145 this path
   // escalated dirty_worktree (preserved checkout, human gate). Salvage lands the WIP on
