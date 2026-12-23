@@ -158,7 +158,7 @@ export type DeveloperOutcome =
 
 export type ChecksConflictSync =
   | { result: "synced"; headSha: string | null }
-  | { result: "repair"; files: string[] }
+  | { result: "repair"; files: string[]; mergeCommitSha?: string }
   | { result: "escalate"; reason: string; evidence: Record<string, unknown> };
 
 export type ReviewerOutcome =

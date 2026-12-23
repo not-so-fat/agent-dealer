@@ -650,7 +650,11 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     // never reach the wire at all (see the refusal at the top). Effort is
     // preserved here for audit; the node has no effort pin today.
     // (realBranch is coordinator-only and deliberately not sent.)
-    model: job.model,
+    // Runner's job contract: `model`, when present, must be a non-empty
+    // string; an agent with no model (e.g. Claude Dev, CLI default) omits
+    // it. Sending `model: null` fails every such job at node launch
+    // ("run setup failed: model must be a non-empty string when present").
+    ...(typeof job.model === "string" && job.model.trim() ? { model: job.model } : {}),
     dealerJob: {
       role: job.role,
       runtime: job.runtime,

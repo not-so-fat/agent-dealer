@@ -501,17 +501,25 @@ test("a deckless developer prompt still fails closed", () => {
 
 // NOT-310: the conflict-repair directive renders the base, the branch, and the
 // conflicting files first — the developer merges the base before any other work.
+// NOT-1384: a pinned directive (coordinator's marked merge commit) instead tells
+// the worker it already sits on that merge — resolve the markers, no fetch.
 test("NOT-310: conflict repair directive renders base, branch, and files before the task", () => {
   const prompt = buildDeveloperPrompt({
     taskSnapshot,
     round: 3,
-    conflictRepair: { baseBranch: "main", branch: "issue-9", files: ["a.ts", "b.ts"] },
+    conflictRepair: {
+      baseBranch: "main",
+      branch: "issue-9",
+      files: ["a.ts", "b.ts"],
+      mergeCommitSha: "abc1234mergesha",
+    },
   });
   assert.match(prompt, /## Merge conflict with main/);
   assert.ok(prompt.includes("`issue-9`"), "branch must be named");
   assert.ok(prompt.includes("`a.ts`") && prompt.includes("`b.ts`"), "files must be named");
-  assert.ok(prompt.includes("git fetch origin main"), "must fetch the base");
-  assert.ok(prompt.includes("git merge origin/main"), "must merge the base");
+  assert.ok(prompt.includes("`abc1234mergesha`"), "the pinned merge commit must be named");
+  assert.match(prompt, /do not fetch/i, "a pinned repair never fetches or re-merges");
+  assert.doesNotMatch(prompt, /git fetch origin main/, "a pinned repair never fetches or re-merges");
   assert.match(prompt, /never force-push/i);
   assert.match(prompt, /never rebase/i);
   assert.ok(
@@ -528,6 +536,8 @@ test("NOT-310: unknown conflicting files render the discover-from-merge instruct
   });
   assert.match(prompt, /## Merge conflict with main/);
   assert.match(prompt, /conflicting files are unknown/);
+  assert.ok(prompt.includes("git fetch origin main"), "an unpinned repair still fetches the base");
+  assert.ok(prompt.includes("git merge origin/main"), "an unpinned repair still merges the base");
 });
 
 test("NOT-310: no conflict directive produces byte-for-byte the same prompt as before", () => {

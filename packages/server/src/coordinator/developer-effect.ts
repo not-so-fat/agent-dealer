@@ -77,6 +77,7 @@ import {
   withRepoLock,
   leftoverFingerprint,
   fetchFreshBase,
+  findUnresolvedConflictMarkers,
   isAncestor,
   probeBaseConflict,
   refExists,
@@ -872,7 +873,14 @@ async function checksConflictOutcome(
     case "synced":
       return { ...base, sync: { result: "synced", headSha: result.headSha } };
     case "repair_needed":
-      return { ...base, sync: { result: "repair", files: result.files } };
+      return {
+        ...base,
+        sync: {
+          result: "repair",
+          files: result.files,
+          ...(result.mergeCommitSha ? { mergeCommitSha: result.mergeCommitSha } : {}),
+        },
+      };
     case "escalate":
       return { ...base, sync: { result: "escalate", reason: result.reason, evidence: result.evidence } };
     default:
@@ -961,7 +969,11 @@ async function deferredBaseSyncOutcome(
       prNumber: opts.prNumber,
       headSha: opts.headSha,
       waitStartedAt,
-      sync: { result: "repair", files: result.files },
+      sync: {
+        result: "repair",
+        files: result.files,
+        ...(result.mergeCommitSha ? { mergeCommitSha: result.mergeCommitSha } : {}),
+      },
     };
   }
   return null;
@@ -1046,6 +1058,30 @@ async function prePublishBaseProbe(opts: {
     return notPublished(`Base conflict probe against ${baseBranch} failed (${probe.reason})`);
   }
   if (probe.state === "clean") {
+    // NOT-1384: a clean merge-tree probe proves the base merges, not that the
+    // head is marker-free — a head sitting on the coordinator's pinned marked
+    // merge probes clean while still carrying markers. Reject those before
+    // publishing (`git diff --check` plus a changed-file content scan).
+    const markerFiles = await findUnresolvedConflictMarkers({
+      repo: worktreePath ?? repoPath,
+      baseSha: fresh.sha,
+      headSha,
+    }).catch(() => null);
+    if (markerFiles === null) {
+      opts.emit(`Developer · base probe failed`, { result: "failed", reason: "conflict-marker scan failed", baseSha: fresh.sha, ...common });
+      return notPublished(`Base conflict-marker scan against ${baseBranch} failed`);
+    }
+    if (markerFiles.length > 0) {
+      opts.emit(`Developer · branch carries unresolved conflict markers; not publishing`, {
+        result: "conflict_markers",
+        files: markerFiles,
+        baseSha: fresh.sha,
+        ...common,
+      });
+      return notPublished(
+        `Branch ${branchName} still carries unresolved conflict markers in ${markerFiles.slice(0, 20).join(", ")}`
+      );
+    }
     opts.emit(`Developer · base probe clean`, { result: "clean", baseSha: fresh.sha, ...common });
     return null;
   }
@@ -1544,7 +1580,7 @@ export async function runDeveloperEffect(
     publishOnly?: boolean;
     branch?: string;
     scopeDecisionNote?: string | null;
-    conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown } | null;
+    conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; mergeCommitSha?: unknown } | null;
     operatorRepairNote?: string | null;
     /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
     deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
@@ -1998,6 +2034,10 @@ export async function runDeveloperEffect(
             files: Array.isArray(payload.conflictRepair.files)
               ? payload.conflictRepair.files.filter((f): f is string => typeof f === "string")
               : [],
+            // NOT-1384: the pinned marked merge, when the queued round carries one.
+            ...(typeof payload.conflictRepair.mergeCommitSha === "string" && payload.conflictRepair.mergeCommitSha.trim()
+              ? { mergeCommitSha: payload.conflictRepair.mergeCommitSha }
+              : {}),
           }
         : undefined;
     let priorConclusion: string | undefined;
@@ -2807,6 +2847,35 @@ export async function runDeveloperEffect(
         emit: (intent, payload) => milestone("base.probe", intent, payload),
       });
       if (blocked) return blocked;
+    }
+
+    // NOT-1384: reject unresolved conflict markers before publishing. A
+    // repair round pinned to the coordinator's marked merge (or any session
+    // that committed markers) must not push a marker-laden head:
+    // `git diff --check` + a changed-file scan against the fetched base.
+    // Commits stay local in the preserved worktree for a human decision.
+    const markerBaseSha = await revParseRef(worktreePath, `origin/${baseBranch}`).catch(() => null);
+    const markerHeadSha = markerBaseSha ? await revParseHead(worktreePath).catch(() => null) : null;
+    if (markerBaseSha && markerHeadSha) {
+      const markerFiles = await findUnresolvedConflictMarkers({
+        repo: worktreePath,
+        baseSha: markerBaseSha,
+        headSha: markerHeadSha,
+      }).catch(() => null);
+      if (markerFiles === null) {
+        return {
+          kind: "session_failed",
+          reason: `conflict-marker scan against ${baseBranch} failed before publishing ${branchName}; nothing was pushed`,
+        };
+      }
+      if (markerFiles.length > 0) {
+        return {
+          kind: "unpushed_commit",
+          reason: `Branch ${branchName} still carries unresolved conflict markers in ${markerFiles.slice(0, 20).join(", ")}; branch was not published.`,
+          branch: branchName,
+          worktreePath,
+        };
+      }
     }
 
     // NOT-1315 repair: verification/salvage above can take as long as a Runner

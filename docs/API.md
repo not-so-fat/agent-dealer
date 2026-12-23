@@ -122,7 +122,15 @@ Notes on the table:
   telling the caller to use it.
 - `sync_base` (pure stale-base merge-failure holds, NOT-1167) likewise runs
   git — the coordinator post-approval base sync — through the async resolver
-  only; the sync entry point answers `409`. (NOT-1323: at merge finalize the
+  only; the sync entry point answers `409`. (NOT-1384: a textual conflict now
+  stages the merge (`git add -A`) and commits it with both parents and its
+  markers intact instead of aborting; that marked merge is never pushed — it
+  pins the one conflict-repair round, whose prompt tells the worker to
+  resolve the markers in the listed files, run the suite and commit, with no
+  fetch or re-merge of its own. A head still carrying markers is rejected
+  before publishing (Runner import and the developer push both run
+  `git diff --check` plus a changed-file scan), so only a marker-free
+  resolution — with the base as its ancestor — can publish.) (NOT-1323: at merge finalize the
   same sync now runs automatically when the base moved after approval —
   including after an operator round, whose clean synced head merges without a
   re-review round and whose conflicting sync queues a conflict-repair round;
