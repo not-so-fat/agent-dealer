@@ -2187,8 +2187,7 @@ export async function runDeveloperEffect(
     // identity, CI — runs exactly as for a local session. A rejection is a
     // session failure: the real branch never moved and the temp ref is
     // preserved for inspection. PR authority stays with the coordinator.
-    if (runner?.ref && (runner.status === "succeeded" ||
-        (runner.status == null && !spawned.timedOut && spawned.exitCode === 0))) {
+    if (runner?.status === "succeeded") {
       if (!checkoutResolution) {
         return { kind: "session_failed", reason: "runner attempt import failed: no resolved checkout" };
       }

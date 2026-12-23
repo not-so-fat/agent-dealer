@@ -1331,7 +1331,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   const checkout = { kind: "legacy_local", repoPath: coordClone, identity: null };
   const spawnedOk = {
     exitCode: 0, transcript: "", logPath, timedOut: false,
-    runner: { jobId: `dealer:${session.id}`, ref: runnerRef, headSha: attemptSha, baseSha },
+    runner: { status: "succeeded" as const, jobId: `dealer:${session.id}`, ref: runnerRef, headSha: attemptSha, baseSha },
   };
   const imported = await runnerMod.importSpawnedRunnerRef({
     checkout, spawned: spawnedOk, issueId: issue.id, sessionId: session.id, realBranch,
@@ -1402,7 +1402,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     );
     return {
       exitCode: 0, transcript: "runner success transcript\n", logPath: input.logPath, timedOut: false,
-      runner: { jobId: `dealer:${succSession.id}`, ref: succRunnerRef, headSha: succAttemptSha, baseSha: input.baseSha },
+      runner: { status: "succeeded" as const, jobId: `dealer:${succSession.id}`, ref: succRunnerRef, headSha: succAttemptSha, baseSha: input.baseSha },
     };
   };
   const succGithub = {
@@ -1548,7 +1548,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     fs.writeFileSync(input.logPath, "effect transcript\n");
     return {
       exitCode: 0, transcript: "effect transcript\n", logPath: input.logPath, timedOut: false,
-      runner: { jobId: `dealer:${effSession.id}`, ref: effRunnerRef, headSha: effAttemptSha, baseSha: input.baseSha },
+      runner: { status: "succeeded" as const, jobId: `dealer:${effSession.id}`, ref: effRunnerRef, headSha: effAttemptSha, baseSha: input.baseSha },
     };
   };
   const effGithub = {
@@ -1643,7 +1643,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     fs.writeFileSync(input.logPath, "expired transcript\n");
     return {
       exitCode: 0, transcript: "expired transcript\n", logPath: input.logPath, timedOut: false,
-      runner: { jobId: `dealer:${expSession.id}`, ref: expRunnerRef, headSha: expAttemptSha, baseSha: input.baseSha },
+      runner: { status: "succeeded" as const, jobId: `dealer:${expSession.id}`, ref: expRunnerRef, headSha: expAttemptSha, baseSha: input.baseSha },
     };
   };
   const expGithub = {

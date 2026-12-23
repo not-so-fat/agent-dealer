@@ -1449,7 +1449,7 @@ export function createRemoteSpawn(
       timedOut: patch.timedOut ?? false,
       runner: {
         jobId: view.jobId,
-        status: view.status,
+        status: patch.timedOut ? "timed_out" : view.status,
         nodeId: view.nodeId,
         reason: view.error,
         failure: view.failure,
@@ -1496,7 +1496,7 @@ export function createRemoteSpawn(
             transcript: transcript(),
             logPath,
             timedOut: false,
-            runner: { jobId, ref: newJob.ref, headSha: null, baseSha: newJob.baseSha, cancelled: true },
+            runner: { jobId, status: "cancelled", ref: newJob.ref, headSha: null, baseSha: newJob.baseSha, cancelled: true },
           };
         }
         try {
@@ -1544,7 +1544,7 @@ export function createRemoteSpawn(
           transcript: transcript(),
           logPath,
           timedOut: false,
-          runner: { jobId, ref: job?.ref ?? null, headSha: null, baseSha: job?.baseSha ?? null, cancelled: true },
+          runner: { jobId, status: "cancelled", ref: job?.ref ?? null, headSha: null, baseSha: job?.baseSha ?? null, cancelled: true },
         };
       }
       let view: RunnerJobView;
@@ -1581,7 +1581,7 @@ export function createRemoteSpawn(
                 transcript: transcript(),
                 logPath,
                 timedOut: false,
-                runner: { jobId, ref: resumableJob.ref, headSha: null, baseSha: resumableJob.baseSha, cancelled: true },
+                runner: { jobId, status: "cancelled", ref: resumableJob.ref, headSha: null, baseSha: resumableJob.baseSha, cancelled: true },
               };
             }
             try {

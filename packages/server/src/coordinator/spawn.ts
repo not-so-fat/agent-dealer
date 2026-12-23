@@ -67,7 +67,7 @@ export interface DeveloperSpawnResult {
     ref: string | null;
     headSha: string | null;
     baseSha: string | null;
-    status?: import("./runner-spawn.js").RunnerJobStatus;
+    status: import("./runner-spawn.js").RunnerJobStatus;
     nodeId?: string;
     reason?: string | null;
     failure?: Record<string, unknown>;
