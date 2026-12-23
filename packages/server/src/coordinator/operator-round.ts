@@ -209,7 +209,7 @@ export function extractOperatorReport(transcript: string): { report: OperatorRou
   }
   if (lastCandidate) return fromFenceContent(lastCandidate.content);
 
-  const bare = lastReportObject(prose, isReportLikeObject, hasReportKeyText);
+  const bare = lastReportObject(prose.join("\n"), isReportLikeObject, hasReportKeyText);
   if (bare?.kind === "parsed") return validate(bare.value);
   if (bare?.kind === "unparseable") return { report: null, error: "the operator-round report is not valid JSON" };
   return { report: null, error: "the operator session ended without an operator-round report" };

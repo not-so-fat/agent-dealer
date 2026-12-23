@@ -19,9 +19,10 @@ export interface SessionFence {
  * so a four-backtick ````pr-description block survives the triple-backtick
  * fences inside it. An unclosed fence runs to the end of the transcript.
  */
-function scanSessionFences(lines: string[]): { fences: SessionFence[]; inFence: boolean[] } {
+function scanSessionFences(lines: string[]) {
   const fences: SessionFence[] = [];
-  const inFence = new Array<boolean>(lines.length).fill(false);
+  const prose: string[] = [];
+  let start = 0;
   const openRe = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
   let open: { char: string; len: number; info: string } | null = null;
   let content: string[] = [];
@@ -35,10 +36,10 @@ function scanSessionFences(lines: string[]): { fences: SessionFence[]; inFence: 
       if (marker.startsWith("`") && info.includes("`")) continue; // not a fence line
       open = { char: marker[0]!, len: marker.length, info };
       content = [];
-      inFence[i] = true;
+      prose.push(lines.slice(start, i).join("\n"));
       continue;
     }
-    inFence[i] = true;
+    start = i + 1;
     const closeRe = open.char === "`" ? /^[ \t]{0,3}(`{3,})[ \t]*$/ : /^[ \t]{0,3}(~{3,})[ \t]*$/;
     const closing = closeRe.exec(line);
     if (closing && closing[1]!.length >= open.len) {
@@ -50,7 +51,8 @@ function scanSessionFences(lines: string[]): { fences: SessionFence[]; inFence: 
     content.push(line);
   }
   if (open) fences.push({ closed: false, info: open.info, content: content.join("\n") });
-  return { fences, inFence };
+  else prose.push(lines.slice(start).join("\n"));
+  return { fences, prose };
 }
 
 /**
@@ -131,8 +133,7 @@ export function sessionAnswer(transcript: string): string {
 
 export function sessionBlocks(transcript: string) {
   const lines = sessionAnswer(transcript).split(/\r?\n/);
-  const { fences, inFence } = scanSessionFences(lines);
-  return { fences, prose: lines.filter((_, i) => !inFence[i]).join("\n") };
+  return scanSessionFences(lines);
 }
 
 export function namedBlock(transcript: string, name: string): string | null {
@@ -162,6 +163,14 @@ export function lastReportObject(
 
 /** Select the final top-level JSON object before applying the caller's schema. */
 export function sessionReport(transcript: string): unknown {
-  const object = lastReportObject(sessionAnswer(transcript));
-  return object?.kind === "parsed" ? object.value : undefined;
+  // Read each fence independently so a broken example cannot swallow the
+  // next report. prose[i] immediately precedes fences[i].
+  const { fences, prose } = sessionBlocks(transcript);
+  for (let i = prose.length - 1; i >= 0; i--) {
+    const fenced = fences[i] && lastReportObject(fences[i]!.content);
+    if (fenced?.kind === "parsed") return fenced.value;
+    const bare = lastReportObject(prose[i]!);
+    if (bare?.kind === "parsed") return bare.value;
+  }
+  return undefined;
 }

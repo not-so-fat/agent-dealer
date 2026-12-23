@@ -16,7 +16,7 @@ export interface ReflectOpts {
   feedback?: string;
 }
 
-function parseReflectProposal(text: string) {
+export function parseReflectProposal(text: string) {
   const parsed = ReflectProposalSchema.safeParse(sessionReport(text));
   return parsed.success ? parsed.data : null;
 }
