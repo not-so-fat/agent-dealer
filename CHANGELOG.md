@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.6.5 — 2026-12-23
+
+Dealer on Runner imports developer, operator and reviewer session reports again and classifies Runner terminal states (caps, lost nodes) before import.
+
+### Changes
+
+- Classify Runner terminals before developer import and reuse recorded imports (#367)
+- Decode Runner final answers across Dealer session reports (#366)
+
 ## 1.6.4 — 2026-12-23
 
 Runner reviewer verdicts are decoded from the assistant message, so valid verdicts no longer fail as session_failed
