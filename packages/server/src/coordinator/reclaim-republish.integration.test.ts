@@ -47,12 +47,8 @@ const { realGithubAdapter } = await import("../adapters/github.js");
 type SpawnFn = typeof realDeveloperSpawn;
 type GithubFn = typeof realGithubAdapter;
 
-/** NOT-149: agents always carry a deckId; hermetic effect tests stub get_bound_deck. */
+/** NOT-149: agents always carry a deckId. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-}));
 
 /** A clock well past any lease in this file — recovery must see every lease as expired. */
 const FUTURE = () => Date.now() + 3_600_000;
@@ -235,7 +231,7 @@ test("NOT-129: a presumed-dead reclaim with unpushed commits enqueues a publishO
   assert.match(getIssue(issueId)!.currentIntent ?? "", /Republishing 1 recovered commit \(no agent\)/);
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github: fakeGithub(), deckCallTool: okDeckCallTool })
+    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github: fakeGithub() })
   );
   await pump(1);
 
@@ -261,7 +257,7 @@ test("NOT-129: a recovered push that fails transiently retries publish-only, the
   // One github across both attempts: the retry must reuse whatever the first one left behind.
   const github = fakeGithub();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github, deckCallTool: okDeckCallTool })
+    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github })
   );
 
   // The remote is unreachable for this attempt — a dropped connection, not a rejection. It
@@ -338,7 +334,6 @@ test("NOT-129: a presumed-dead reclaim whose branch is already pushed with an op
     runDeveloperEffect(ctx, {
       spawn: forbiddenSpawn,
       github: fakeGithub({ seedPr: { branch, base: "main" } }),
-      deckCallTool: okDeckCallTool,
     })
   );
   await pump(1);
@@ -390,7 +385,6 @@ test("NOT-129: a presumed-dead reclaim with an empty branch still enqueues a nor
         return { exitCode: 0, transcript: "conclusion", logPath: "/dev/null", timedOut: false };
       },
       github: fakeGithub(),
-      deckCallTool: okDeckCallTool,
     })
   );
   await pump(1);

@@ -1,6 +1,6 @@
 // packages/server/src/coordinator/developer-effect.ts
 //
-// The real developer effect handler (NOT-61): worktree → deck bind → spawn → verify
+// The real developer effect handler (NOT-61): worktree → spawn → verify
 // (clean worktree, pushed branch, draft PR identity, base/head SHA, CI checks) → evidence
 // artifacts → DeveloperOutcome. Registered via `registerEffectHandler("developer", ...)`.
 //
@@ -91,8 +91,6 @@ import {
   type IssueRepoResolution,
 } from "../adapters/managed-repo.js";
 import { baseRefCandidates, inspectBranchProgress } from "./branch-progress.js";
-import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, verifyWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
-import { isDeckJobGrantStorageError } from "../runners/scoped-grant.js";
 import {
   ChecksUnreadableError,
   realGithubAdapter,
@@ -264,11 +262,6 @@ export interface DeveloperEffectDeps {
   /** NOT-315: test seam for the pre-spawn `npm ci` — tests inject a fake so no
    * registry is touched; production uses the default execFile runner. */
   depsRunner?: WorktreeDepsRunner;
-  /** Test-only seam: fake `get_bound_deck` so a deckId-bearing profile can exercise the
-   * real deck-connection path without a reachable Agent Deck. */
-  deckCallTool?: DeckToolCaller;
-  /** NOT-1338: grant issuer override (tests inject a fake authority; production defaults). */
-  grantIssuer?: import("../runners/scoped-grant.js").WorkerDeckGrantIssuer;
   /** NOT-354: test seam for the base sync a conflicting PR's CI wait runs; production
    * uses the NOT-310 `runMergeConflictSync`. */
   conflictSync?: typeof runMergeConflictSync;
@@ -1582,8 +1575,6 @@ export async function runDeveloperEffect(
     scopeDecisionNote?: string | null;
     conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; mergeCommitSha?: unknown } | null;
     operatorRepairNote?: string | null;
-    /** NOT-1338: typed Runner-issued scoped Deck grant payload (remote attempts). */
-    deckGrant?: import("../runners/scoped-grant.js").RunnerDeckGrantPayload;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
     runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
   } = {};
@@ -1863,59 +1854,15 @@ export async function runDeveloperEffect(
     // baseline capture must never fail the attempt itself
   }
 
-  // One resolution, two consumers: the materialized MCP config's tool surface below and
-  // the spawn args' tool surface further down. They were resolved separately and had to
-  // agree by inspection — the exact shape this stack exists to remove (NOT-134 review).
   const policy = snapshot?.permissionPolicy ?? roleCeiling("developer");
 
   // NOT-278: every runtime, Muse included, is fail-closed without a deck — nothing spawns.
   const isMuse = runtime === "muse_code";
-  let workerAuthority: {
-    mcpConfigPath: string;
-    mcpEnv?: Record<string, string>;
-    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
-  } | null = null;
-  // NOT-1338: Muse-branch grant (Runner-issued when supplied to the preflight);
-  // the materializing branch carries its grant on `workerAuthority` instead.
-  let museDeckGrant: import("../runners/scoped-grant.js").ScopedDeckGrant | undefined;
-  // Returns the cleanup error instead of swallowing it: revoke() throws
-  // only on storage failure (no durable pending row), so the caller must
-  // surface it (success path throws into the outcome; the finally combines
-  // it with any primary failure) rather than completing normally over a
-  // live bearer nobody owns. Durable-pending resolves normally.
-  const revokeMuseDeckGrant = async (): Promise<Error | null> => {
-    if (!museDeckGrant) return null;
-    try {
-      const result = await museDeckGrant.revoke();
-      if (result.status === "pending") {
-        console.error(
-          `[coordinator] Muse grant authority revocation pending durable retry (grant ${result.grantId})`,
-        );
-      }
-      return null;
-    } catch (err) {
-      const e = err instanceof Error ? err : new Error(String(err));
-      // A storage failure persisted no pending row — never claim durable
-      // pending for it; name the grant so the live bearer stays actionable.
-      console.error(
-        isDeckJobGrantStorageError(err)
-          ? `[coordinator] Muse grant revocation storage failure — no durable pending row persisted (grant ${museDeckGrant.id}); remains live at Deck until expiry, revoke by id: ${e.message}`
-          : `[coordinator] Muse grant authority revocation failed (grant ${museDeckGrant.id}): ${e.message}`,
-      );
-      return new Error(
-        `Muse grant ${museDeckGrant.id} revocation failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${e.message}`,
-        { cause: e },
-      );
-    }
-  };
   // NOT-225: marks the setup/spawn boundary for the outer catch below. Only a throw
   // before the worker's process exists is a "could not start" — anything after a
   // successful spawn (push, PR verify, checks poll) keeps the pre-existing
   // adapter_failure path, since the session did start, run, and possibly commit.
   let sessionStarted = false;
-  // Set in the catch below so the finally can surface a grant-cleanup
-  // storage failure alongside (not instead of only) the primary failure.
-  let primaryError: unknown;
   try {
     if (!snapshot?.deckId) {
       await bestEffortRemove(repoPath, worktreePath);
@@ -1924,68 +1871,15 @@ export async function runDeveloperEffect(
         reason: "Agent profile has no Agent Deck — workers never start without one",
       };
     }
-    if (!isMuse) {
-      const prepared = await prepareWorkerDeckConnection({
-        deckId: snapshot.deckId,
-        worktreePath,
-        runtime,
-        policy,
-        correlationId: deckCorrelationId,
-        verifyCallTool: deps.deckCallTool,
-        // NOT-1338: local attempts request a grant from Deck; Runner payloads
-        // (remote attempts) are adopted through the issuer fail-closed.
-        profile: "edit",
-        sessionId,
-        deckGrantPayload: payload.deckGrant,
-        grantIssuer: deps.grantIssuer,
-      });
-      if (!prepared.ok) {
-        await bestEffortRemove(repoPath, worktreePath);
-        // NOT-136: an unreachable deck is a wait, not a failed attempt — nothing spawned.
-        return prepared.kind === "deck_unavailable"
-          ? { kind: "deck_unavailable", reason: prepared.reason }
-          : { kind: "deck_failure", reason: prepared.reason };
-      }
-      workerAuthority = {
-        mcpConfigPath: prepared.mcpConfigPath,
-        mcpEnv: prepared.mcpEnv,
-        // NOT-1338: scoped grant — headers carry it, spawn consumes it, release revokes it.
-        deckGrant: prepared.deckGrant,
-      };
-      milestone("deck.connected", `Developer · deck connected (round ${round})`, {
-        deckId: snapshot.deckId,
-      });
-    } else {
-      // NOT-278: Muse runs the same live deck preflight without materializing a runtime MCP
-      // config — its settings.json comes only from `prepareMuseAttempt` in the spawn path.
-      // Same mapping: silence is `deck_unavailable`, a bad answer is `deck_failure`.
-      const verified = await verifyWorkerDeckConnection({
-        deckId: snapshot.deckId,
-        worktreePath,
-        callTool: deps.deckCallTool,
-        // NOT-1338: Muse preflights under a scoped grant like every runtime —
-        // requested from Deck locally, adopted from the Runner payload remotely.
-        // Bare deck headers never authorize a Muse spawn.
-        runtime,
-        profile: "edit",
-        sessionId,
-        deckGrantPayload: payload.deckGrant,
-        grantIssuer: deps.grantIssuer,
-      });
-      if (!verified.ok) {
-        await bestEffortRemove(repoPath, worktreePath);
-        return verified.kind === "deck_unavailable"
-          ? { kind: "deck_unavailable", reason: verified.reason }
-          : { kind: "deck_failure", reason: verified.reason };
-      }
-      // NOT-1338: carry the preflight grant (requested from Deck locally or
-      // Runner-adopted remotely) into the Muse spawn, which consumes it
-      // terminally under `requireDeckGrant`.
-      museDeckGrant = verified.deckGrant;
-      milestone("deck.connected", `Developer · deck connected (round ${round})`, {
-        deckId: snapshot.deckId,
-      });
-    }
+    // NOT-1392: no coordinator-side deck setup on the Runner path. The Runner
+    // passes the assigned deck (the profile's deckId — the only Deck input)
+    // directly via the job's launch headers; there is no NOT-1338 grant mint,
+    // preflight, per-attempt MCP config, or grant cleanup here. The worker
+    // asserts the fixed binding in-session (get_bound_deck ID check — see
+    // prompts.ts `agentDeckSection`, mirroring the reviewer gate).
+    milestone("deck.connected", `Developer · deck connected (round ${round})`, {
+      deckId: snapshot.deckId,
+    });
 
     // NOT-278: Muse is deck-bound like every other runtime, so the same brief rule applies.
     if (taskBriefIsComplete(taskSnapshot)) {
@@ -2177,8 +2071,8 @@ export async function runDeveloperEffect(
         policy,
         model: agentModel,
         effort: snapshot?.effort ?? null,
-        // NOT-278: frozen profile deck → the Muse exec attempt (deck headers + pre-spawn
-        // verify). Other runtimes carry their deck via mcpConfigPath/mcpEnv and ignore this.
+        // NOT-278/NOT-1392: the frozen profile deck is the only Deck input —
+        // the Runner passes it directly. No grant or MCP material rides the job.
         deckId: snapshot?.deckId ?? null,
         // NOT-305: opaque per-session Deck correlation UUID → the Muse settings
         // `x-agent-deck-correlation-id` observability header.
@@ -2186,14 +2080,6 @@ export async function runDeveloperEffect(
         prompt,
         cwd: worktreePath,
         timeoutMs: developerEffectConfig.sessionTimeoutMs,
-        mcpConfigPath: workerAuthority?.mcpConfigPath,
-        mcpEnv: workerAuthority?.mcpEnv,
-        // NOT-1338: scoped grant — spawn validates + terminally consumes it.
-        deckGrant: workerAuthority?.deckGrant ?? museDeckGrant,
-        deckGrantPayload: payload.deckGrant,
-        grantIssuer: deps.grantIssuer,
-        requireDeckGrant: true,
-        deckGrantProfile: "edit",
         // NOT-1302: remote leased-job context (ignored by the local spawn).
         // Operator rounds are developer items; the job role names them so the
         // Runner applies the operator per-job profile.
@@ -2476,25 +2362,6 @@ export async function runDeveloperEffect(
       durationMs: Date.now() - spawnStartedAt,
       ...usage,
     });
-
-    // Released here, right after the worker's own subprocess has exited, rather than
-    // waiting for this function to return: the deck MCP config has no legitimate further
-    // use once the worker session is done, and everything below this point (push, PR
-    // creation) is coordinator-side git/gh, not a deck call. This is also load-bearing
-    // for cursor specifically — its per-attempt MCP config is a file *inside* the
-    // worktree (agent-deck-bind.ts), so it must be gone before that worktree is ever
-    // pushed, not merely by the time this function eventually returns.
-    if (workerAuthority) {
-      await releaseWorkerDeckConnection(workerAuthority);
-      workerAuthority = null;
-    }
-    // NOT-1338: the Muse grant was consumed by the spawn; revoke terminally
-    // so its token can never be re-presented (durable pending on outage).
-    // A storage failure (no durable pending row) throws into the outcome
-    // instead of publishing over a still-live, unowned bearer.
-    const museRevokeError = await revokeMuseDeckGrant();
-    if (museRevokeError) throw museRevokeError;
-    museDeckGrant = undefined;
 
     // NOT-181: Muse cannot disable `cron_*`, so a session that touched any is failed and handed to
     // the operator before anything else is decided. Detection only — a scheduled job could already
@@ -3227,9 +3094,8 @@ export async function runDeveloperEffect(
       ...(operatorReport ? { operatorReport } : {}),
     };
   } catch (err) {
-    primaryError = err;
     // NOT-225: only a throw before the worker's process existed (worktree setup,
-    // deck bind, prompt build, deps.spawn) surfaces as "could not start" — the
+    // prompt build, deps.spawn) surfaces as "could not start" — the
     // NUL-byte spawn throw used to be swallowed upstream as a generic failure with
     // no pid and no log. Paths that already set a reason (usage cap, deck failure,
     // dirty worktree) return above and keep theirs. A throw after a successful
@@ -3247,23 +3113,5 @@ export async function runDeveloperEffect(
       return { kind: "checks_unreadable", reason: err.message };
     }
     return { kind: "adapter_failure", reason: String(err) };
-  } finally {
-    // The worker's own subprocess is done (or never started) by every path through this
-    // try block — its per-attempt MCP config has no further legitimate use.
-    if (workerAuthority) await releaseWorkerDeckConnection(workerAuthority);
-    // NOT-1338: terminally revoke any Muse grant that never reached a spawn
-    // (idempotent after the release above). A cleanup storage failure (no
-    // durable pending row) surfaces instead of being logged away: combined
-    // with the primary failure when there is one, thrown alone otherwise —
-    // same finally-throw contract as releaseWorkerDeckConnection above.
-    const museCleanupError = await revokeMuseDeckGrant();
-    if (museCleanupError) {
-      throw primaryError !== undefined
-        ? new AggregateError(
-            [primaryError, museCleanupError],
-            `developer session failed (${primaryError instanceof Error ? primaryError.message : String(primaryError)}) and Muse grant cleanup also failed: ${museCleanupError.message}`,
-          )
-        : museCleanupError;
-    }
   }
 }

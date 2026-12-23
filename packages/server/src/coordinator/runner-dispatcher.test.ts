@@ -461,6 +461,16 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal("model" in wire, false, "unset model is omitted, never sent as null");
   // Same for effort inside dealerJob: Runner refuses `dealerJob.effort: null`.
   assert.equal("effort" in wire.dealerJob, false, "unset dealerJob.effort is omitted, never sent as null");
+  // NOT-1392 AC1: the job builder sends no grant or MCP material — the
+  // assigned deck rides as wire.deckId only (owner grantId above is the
+  // dispatcher owner binding, not Deck grant material). No Deck grant
+  // token/payload, MCP config path, or MCP env ever reaches the wire.
+  assert.equal(wire.deckId, "deck-fixture-1", "Runner passes the assigned deck directly");
+  for (const key of ["deckGrant", "deckGrantPayload", "mcpConfigPath", "mcpConfig", "mcpEnv", "grantToken"]) {
+    assert.equal(key in wire, false, `wire job carries no ${key}`);
+    assert.equal(key in wire.dealerJob, false, `dealerJob carries no ${key}`);
+  }
+  assert.doesNotMatch(JSON.stringify(wire), /x-agent-deck-grant/, "no Deck grant header material on the wire");
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal("weight" in wire, false);
   assert.equal("maxDurationMs" in wire.constraints, false);

@@ -338,7 +338,7 @@ function fakeGithub(opts: FakeGithubOpts = {}): GithubFn & { publishCallCount():
 
 /** Advances the issue to "reviewing" with a real coordinator-verified head SHA. */
 async function advanceToReviewing(issueId: string, github: GithubFn): Promise<void> {
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
@@ -1195,7 +1195,7 @@ test("large change follows normal approval without an operator hold", async () =
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "add a big file");
     return { exitCode: 0, transcript: "Implementation conclusion: added a big file.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: bigFileSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: bigFileSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
@@ -1221,7 +1221,7 @@ test("large change with a blocking finding still goes to repair", async () => {
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "add a big file");
     return { exitCode: 0, transcript: "Implementation conclusion: added a big file.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: bigFileSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: bigFileSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1595,7 +1595,7 @@ test("NOT-384: available visual evidence stages CI artifacts under the reviewer 
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "ui change");
     return { exitCode: 0, transcript: "Implementation conclusion: changed the web app.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: uiSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: uiSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: UI change did not reach reviewing");
@@ -1659,7 +1659,7 @@ test("NOT-1087: approved required review with only 1440+390 captures persists an
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "ui change");
     return { exitCode: 0, transcript: "Implementation conclusion: changed the web app.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: uiSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: uiSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: UI change did not reach reviewing");
@@ -1724,7 +1724,7 @@ test("NOT-1087 operator round: a losing attempt cannot overwrite the winner's un
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "ui change");
     return { exitCode: 0, transcript: "Implementation conclusion: changed the web app.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: uiSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: uiSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: UI change did not reach reviewing");

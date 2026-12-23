@@ -6,8 +6,12 @@
 // **no** Authorization — Agent Deck's launch-fixed deck session (NOT-105). Then it
 // verifies with a live `get_bound_deck` before spawn.
 //
-// Worker prompts still instruct `bind_workspace` first; under a launch-fixed deck that
-// bind confirms the equipped deck (and rejects a different one with DECK_FIXED).
+// NOT-1392: the developer Runner path no longer uses this preflight at all —
+// the Runner passes the assigned deck (profile deckId) directly and the
+// worker asserts the fixed binding in-session via `get_bound_deck` (no
+// bind_workspace, no grant mint, no per-attempt MCP config). This module's
+// materializing preflight now serves only the remaining local callers
+// (reviewer browser probe, Muse capability probe).
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -27,7 +31,6 @@ import {
   getDefaultWorkerDeckGrantIssuer,
   isDeckJobGrantStorageError,
   workerDeckBindingHeaders,
-  type RunnerDeckGrantPayload,
   type ScopedDeckGrant,
   type WorkerDeckGrantIssuer,
   type WorkerDeckGrantScope,
@@ -35,14 +38,18 @@ import {
 
 /**
  * NOT-1338: resolve the attempt's scoped grant fail-closed — an explicitly
- * supplied grant wins, then a typed Runner-issued payload adopted through
- * the issuer, otherwise a fresh grant *requested from Deck* for this local
- * attempt (`issueDeckJobGrant` production path). Dealer never fabricates
- * bearer material: with no injected deck channel the shared production
- * issuer delegates to Deck's Runner-grant REST contract; when the caller
- * injects its deck channel (test doubles), issuance rides that same Deck
- * boundary through the channel issuer. Terminal state is NOT-1337's durable
- * grant-id store either way.
+ * supplied grant wins, otherwise a fresh grant *requested from Deck* for
+ * this local attempt (`issueDeckJobGrant` production path). Dealer never
+ * fabricates bearer material: with no injected deck channel the shared
+ * production issuer delegates to Deck's Runner-grant REST contract; when
+ * the caller injects its deck channel (test doubles), issuance rides that
+ * same Deck boundary through the channel issuer. Terminal state is
+ * NOT-1337's durable grant-id store either way.
+ *
+ * NOT-1392: there is no Runner-payload adoption branch here any more — the
+ * Runner passes the assigned deck (profile deckId) directly and the
+ * developer path makes no grant call at all. This resolver serves only the
+ * remaining local callers (reviewer browser probe, Muse capability probe).
  */
 export async function resolveAttemptDeckGrant(opts: {
   deckId: string;
@@ -51,7 +58,6 @@ export async function resolveAttemptDeckGrant(opts: {
   sessionId?: string | null;
   profile?: DeckJobGrantProfile;
   deckGrant?: ScopedDeckGrant;
-  deckGrantPayload?: RunnerDeckGrantPayload;
   grantIssuer?: WorkerDeckGrantIssuer;
   /** Injected Deck channel: issuance rides it as the authority (tests). */
   grantChannel?: DeckToolCaller;
@@ -66,17 +72,10 @@ export async function resolveAttemptDeckGrant(opts: {
     deckId: opts.deckId,
     workspaceRoot: opts.worktreePath,
     runtime: opts.runtime,
-    // Adoption needs the caller's session to validate against; local issuance
-    // without one gets a fresh run identity (never presented for adoption).
+    // Local issuance without a caller's session gets a fresh run identity.
     sessionId: opts.sessionId ?? randomUUID(),
     profile: opts.profile ?? "readonly",
   };
-  if (opts.deckGrantPayload !== undefined) {
-    if (!opts.sessionId) {
-      throw new Error("deck_job_grant_missing: adopting a Runner deck grant requires the attempt session identity");
-    }
-    return issuer.adopt(opts.deckGrantPayload, scope);
-  }
   return issuer.issueLocal(scope);
 }
 
@@ -591,29 +590,28 @@ export async function verifyWorkerDeckConnection(opts: {
   playbookIds?: string[];
   callTool?: DeckToolCaller;
   timeoutMs?: number;
-  /** NOT-1338: runtime scope for a requested/adopted grant (defaults to `muse_code`, this preflight's lane). */
+  /** NOT-1338: runtime scope for a requested grant (defaults to `muse_code`, this preflight's lane). */
   runtime?: string;
-  /** NOT-1338: approved worker profile for the requested/adopted grant. */
+  /** NOT-1338: approved worker profile for the requested grant. */
   profile?: DeckJobGrantProfile;
   sessionId?: string | null;
   /**
-   * NOT-1338: a Runner-issued (adopted) grant for this attempt. When supplied
-   * it is validated fail-closed before any deck call and its token rides the
+   * NOT-1338: a caller-supplied grant for this attempt. When supplied it is
+   * validated fail-closed before any deck call and its token rides the
    * preflight headers; on success it is returned so the spawn lane can consume it.
    */
   deckGrant?: ScopedDeckGrant;
-  /** NOT-1338: typed Runner-issued grant payload, adopted through the issuer (remote path). */
-  deckGrantPayload?: RunnerDeckGrantPayload;
-  /** NOT-1338: issuer to request local grants from / adopt remote ones into (default: shared production issuer). */
+  /** NOT-1338: issuer to request local grants from (default: shared production issuer). */
   grantIssuer?: WorkerDeckGrantIssuer;
 }): Promise<WorkerDeckVerificationOutcome> {
   // NOT-1338: every runtime — Muse included — preflights under a scoped grant.
-  // An absent grant is *requested from Deck* for this local attempt (or adopted
-  // from the Runner payload); bare deck headers never authorize a worker spawn,
-  // and a revoked/consumed/mismatched grant fails closed here. No answer from
-  // the authority at all is `deck_unavailable`, exactly like a silent deck
-  // (NOT-136). On any preflight failure the grant is revoked (or its durable
-  // pending cleanup surfaced) before ownership is lost.
+  // An absent grant is *requested from Deck* for this local attempt; bare deck
+  // headers never authorize a worker spawn, and a revoked/consumed/mismatched
+  // grant fails closed here. No answer from the authority at all is
+  // `deck_unavailable`, exactly like a silent deck (NOT-136). On any
+  // preflight failure the grant is revoked (or its durable pending cleanup
+  // surfaced) before ownership is lost. NOT-1392: there is no Runner-payload
+  // adoption — the Runner path passes deckId directly and never reaches here.
   let deckGrant: ScopedDeckGrant;
   try {
     deckGrant = await resolveAttemptDeckGrant({
@@ -623,7 +621,6 @@ export async function verifyWorkerDeckConnection(opts: {
       sessionId: opts.sessionId,
       profile: opts.profile,
       deckGrant: opts.deckGrant,
-      deckGrantPayload: opts.deckGrantPayload,
       grantIssuer: opts.grantIssuer,
       grantChannel: opts.callTool,
     });
@@ -658,9 +655,11 @@ export async function verifyWorkerDeckConnection(opts: {
 /**
  * Materialize a per-attempt MCP config for the profile's deck and verify with
  * `get_bound_deck` and every configured playbook before spawn. NOT-1338: the
- * config carries the attempt's scoped grant (requested from Deck locally,
- * adopted from the Runner remotely) — never Authorization, never an admin
- * binding. A deck-bound worker is fail-closed: missing playbook authority is an
+ * config carries the attempt's scoped grant (requested from Deck locally) —
+ * never Authorization, never an admin binding. NOT-1392: no Runner-issued
+ * grant payload is adopted here; the developer Runner path does no
+ * coordinator-side setup at all and passes deckId directly. A deck-bound
+ * worker is fail-closed: missing playbook authority is an
  * infrastructure failure, never permission to improvise without the configured recipe.
  *
  * NOT-136: "the deck said no" and "the deck is not running" are different outcomes. Only the
@@ -682,15 +681,13 @@ export async function prepareWorkerDeckConnection(opts: {
   verifyCallTool?: DeckToolCaller;
   timeoutMs?: number;
   /**
-   * NOT-1338: the attempt's scoped grant. Supplied grants (e.g. Runner-issued
-   * ones adopted via the issuer) are validated fail-closed; `deckGrantPayload`
-   * adopts a Runner-issued wire payload through the issuer; otherwise a grant
-   * is *requested from Deck* for this local attempt. `sessionId` scopes it.
+   * NOT-1338: the attempt's scoped grant. Supplied grants are validated
+   * fail-closed; otherwise a grant is *requested from Deck* for this local
+   * attempt. `sessionId` scopes it.
    */
   profile?: DeckJobGrantProfile;
   sessionId?: string | null;
   deckGrant?: ScopedDeckGrant;
-  deckGrantPayload?: RunnerDeckGrantPayload;
   grantIssuer?: WorkerDeckGrantIssuer;
 }): Promise<WorkerDeckConnectionOutcome> {
   const timeoutMs = opts.timeoutMs ?? Number(process.env.DECK_BIND_TIMEOUT_MS ?? 30_000);
@@ -704,7 +701,6 @@ export async function prepareWorkerDeckConnection(opts: {
       sessionId: opts.sessionId,
       profile: opts.profile,
       deckGrant: opts.deckGrant,
-      deckGrantPayload: opts.deckGrantPayload,
       grantIssuer: opts.grantIssuer,
       grantChannel: opts.verifyCallTool,
     });

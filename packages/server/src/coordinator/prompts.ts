@@ -355,12 +355,16 @@ function scopeDecisionSection(note: string | undefined): string[] {
 }
 
 /**
- * An agent with a deckId is launched with that deck already equipped in its MCP session
- * (NOT-106). `bind_workspace` confirms the equipped deck for this session cwd — it does
- * not pick a different deck. Without an explicit bind-first instruction, models either
- * skip Deck entirely or (cursor_local) invent a bind against the wrong path from ambient
- * habit. Worktrees are Dealer-managed checkouts (NOT-149); Deck authority comes from the
- * profile's fixed Deck header via launch selection — no repository-local `.agent-deck/use.json`.
+ * NOT-1392: an agent with a deckId is launched with that deck already equipped in its
+ * MCP session — the Runner passes the assigned deck (the profile's `deckId`, the only
+ * Deck input) directly via the launch headers that fix deck + worktree. There is no
+ * per-attempt grant mint, preflight, or MCP config on the developer Runner path, and no
+ * `bind_workspace`: the worker *asserts* the fixed binding in-session by calling the
+ * approved `get_bound_deck` first and checking the returned ID against the assigned
+ * deck — mirroring the reviewer gate (NOT-1145). A wrong or missing ID, or any failed
+ * required read, stops the bootstrap before any task work. Worktrees are Dealer-managed
+ * checkouts (NOT-149); Deck authority comes from the profile's fixed Deck header via
+ * launch selection — no repository-local `.agent-deck/use.json`.
  *
  * Linear (and other deck MCPs) must go through Agent Deck (`list_service_tools` /
  * `call_service_tool`) — never a raw Linear URL / web fetch. When Task/AC only point at
@@ -409,10 +413,19 @@ function agentDeckSection(
       `This session is misconfigured: Agent Deck is required but missing. Stop and report the bootstrap failure — do not improvise without the deck.`,
     ];
   }
+  // NOT-1392: mirror the reviewer get_bound_deck assertion (NOT-1145) for
+  // developers. The Runner passes the assigned deck (profile deckId — the
+  // only Deck input) directly; the session is launched with deck + worktree
+  // already fixed, so there is no bind_workspace step. The worker asserts
+  // the fixed binding in-session: get_bound_deck first, ID checked against
+  // the assigned deck, then every required playbook — all before inspecting
+  // or changing the task. A wrong or missing ID stops the bootstrap.
   return [
-    `First equip this agent: bind_workspace({ deckId: "${deckId}", workspaceRoot: "${worktreePath}" }). Do this before any other Agent Deck or Linear call — without that bind you are not running the configured agent.`,
-    `This bootstrap is a hard gate. If bind_workspace, get_bound_deck, or any configured get_playbook call fails, stop before inspecting or changing the task and report the bootstrap failure — do not improvise without the deck.`,
-    `Then get_bound_deck / list_service_tools / call_service_tool as needed. Ticket detail (Linear, etc.) is only available through Agent Deck service tools — do not web-fetch Linear URLs. If Task/Acceptance criteria only reference a ticket id, fetch that ticket via Agent Deck before implementing; otherwise treat the Task/Acceptance criteria above as authoritative and use Linear only to enrich.`,
+    `This session was already launched with a fixed deck and worktree — deckId "${deckId}", workspace "${worktreePath}" — via the launch headers that fix both. Skip bind_workspace: do not call bind_workspace for this session, and do not bind a different deck or workspace.`,
+    `When Agent Deck MCP tools are present, call the approved get_bound_deck first, before inspecting or changing the task. Verify the ID it returns equals the assigned deck ID "${deckId}" exactly.`,
+    `Only after that match, fetch every required playbook via get_playbook before inspecting or changing the task — every required playbook, not only the first one.`,
+    `Then list_service_tools / call_service_tool as needed. Ticket detail (Linear, etc.) is only available through Agent Deck service tools — do not web-fetch Linear URLs. If Task/Acceptance criteria only reference a ticket id, fetch that ticket via Agent Deck before implementing; otherwise treat the Task/Acceptance criteria above as authoritative and use Linear only to enrich.`,
+    `This bootstrap is a hard gate. Stop before inspecting or changing the task on a wrong or missing ID or on any failed required read, including a failed get_bound_deck lookup or a failed get_playbook read — report the bootstrap failure instead, naming the failed call and why it failed, so the coordinator retries the same round once as infrastructure. Do not inspect or change the task, and do not improvise without the deck.`,
   ];
 }
 
@@ -424,10 +437,11 @@ function agentDeckSection(
  * are absent and the supplied brief is complete, the reviewer skips bootstrap
  * and judges the diff and test evidence directly; configured failures,
  * incomplete briefs, and required playbooks keep the hard gate. Developers
- * keep the unconditional `agentDeckSection` above — this exception is scoped
- * to review only. NOT-1145: a reviewer launched with a fixed deck+worktree
+ * keep the unconditional assertion section above (`agentDeckSection`) — this
+ * exception is scoped to review only. NOT-1145: a reviewer launched with a fixed deck+worktree
  * additionally skips the redundant `bind_workspace` (the launch headers
  * already fixed both) and verifies the session via `get_bound_deck` first.
+ * NOT-1392: developers mirror that same skip-and-assert gate.
  */
 function agentDeckReviewerSection(
   worktreePath: string | undefined,
@@ -452,7 +466,7 @@ function agentDeckReviewerSection(
   // stalled the review round. The reviewer now verifies the fixed session
   // with the approved `get_bound_deck` read instead: first call, ID checked
   // against the assigned deck, then every required playbook, all before any
-  // review work. Developers keep the unconditional bind-first section.
+  // review work. Developers mirror the same gate since NOT-1392.
   const gateStillApplies =
     `If the tools are present but get_bound_deck or any required get_playbook call fails, or the returned ID is wrong or missing, or if the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop before reviewing and report the bootstrap failure instead of improvising.`;
   return [

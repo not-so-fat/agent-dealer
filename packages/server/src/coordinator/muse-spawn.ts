@@ -4,7 +4,9 @@
 // isolated `muse exec` lane: one exact, fail-closed per-attempt home built by
 // `prepareMuseAttempt` (runners/muse-config.ts) — settings.json with exactly one required
 // `agent-deck` server (deck/workspace headers), filtered env, stdin-only API key — verified
-// immediately before spawn and removed afterwards on every outcome.
+// immediately before spawn and removed afterwards on every outcome. NOT-1392: the assigned
+// deck (profile deckId) rides the headers directly — no scoped grant is minted, adopted,
+// or revoked on this path.
 //
 // The shared Muse serve host cannot carry per-session MCP configuration or deck/workspace
 // headers (`session/start` accepts only command, workspace, model, and approval mode), so the
@@ -38,12 +40,6 @@ import {
   type MuseUsage,
 } from "../runners/muse-code-jsonl.js";
 import { spawnCli } from "../runners/spawn-cli.js";
-import {
-  getDefaultWorkerDeckGrantIssuer,
-  isDeckJobGrantStorageError,
-  type ScopedDeckGrant,
-} from "../runners/scoped-grant.js";
-import { DeckJobGrantError } from "../adapters/agent-deck-grant.js";
 import { museTerminalGraceMs } from "./session-timeouts.js";
 import type { DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 
@@ -303,123 +299,27 @@ export async function runMuseDeveloperSession(
       : `${getAgentDeckMcpUrl().replace(/\/mcp\/?$/, "")}/mcp`;
   assertDeckEndpointAllowedForTests(mcpUrl, "Muse agentDeck URL");
 
-  // NOT-1338: a Muse attempt always spawns under a scoped Deck grant — the
-  // caller-supplied (preflight) grant, a Runner payload adopted fail-closed,
-  // or (infra/test callers only, when a grant is not required) one requested
-  // locally from Deck. When the caller requires a grant and none can be
-  // resolved, the spawn is prevented *here*, before any settings are written:
-  // the attempt can never fall back to bare deck headers. The resolved grant
-  // is validated before its token is written into the settings headers.
-  const grantProfile = input.deckGrantProfile ?? "edit";
-  const grantIssuer = input.grantIssuer ?? getDefaultWorkerDeckGrantIssuer();
-  let issuedLocally = false;
-  const deckGrant: ScopedDeckGrant =
-    input.deckGrant ??
-    (input.deckGrantPayload !== undefined
-      ? grantIssuer.adopt(input.deckGrantPayload, {
-          deckId,
-          workspaceRoot: input.cwd,
-          runtime: "muse_code",
-          sessionId: input.sessionId,
-          profile: grantProfile,
-        })
-      : input.requireDeckGrant
-        ? (() => {
-            throw new DeckJobGrantError(
-              "deck_job_grant_missing",
-              "deck_job_grant_missing: a scoped deck grant is required before Muse spawn",
-            );
-          })()
-        : await grantIssuer.issueLocal({
-            deckId,
-            workspaceRoot: input.cwd,
-            runtime: "muse_code",
-            sessionId: input.sessionId,
-            profile: grantProfile,
-          }));
-  if (!input.deckGrant && input.deckGrantPayload === undefined && !input.requireDeckGrant) issuedLocally = true;
-  deckGrant.assertUsable({
-    deckId,
-    workspaceRoot: input.cwd,
-    runtime: "muse_code",
-    sessionId: input.sessionId,
-    profile: grantProfile,
-  });
-  // NOT-1338: a grant issued *here* is owned here — revoke it on every exit
-  // path (success, spawn failure after consumption, prepare failure), in
-  // whatever state consumption left it, exactly once. Caller-supplied
-  // grants stay the caller's to release. Authority failure resolves
-  // durable-pending (row persisted before the authority call); a storage
-  // failure means no pending row exists and is logged with the grant id so
-  // the still-live bearer stays operator-actionable, never misreported as
-  // pending durable retry. The caught error is returned for the success
-  // path to throw; failure paths log it and rethrow their own error.
-  let localGrantRevokeAttempted = false;
-  const revokeLocalGrant = async (): Promise<Error | null> => {
-    if (!issuedLocally || localGrantRevokeAttempted) return null;
-    localGrantRevokeAttempted = true;
-    try {
-      const result = await deckGrant.revoke();
-      if (result.status === "pending") {
-        console.error(
-          `[muse-spawn] locally issued grant authority revocation pending durable retry (grant ${result.grantId})`,
-        );
-      }
-      return null;
-    } catch (err) {
-      const e = err instanceof Error ? err : new Error(String(err));
-      if (isDeckJobGrantStorageError(err)) {
-        console.error(
-          `[muse-spawn] locally issued grant revocation storage failure — no durable pending row persisted; grant ${deckGrant.id} remains live at Deck until expiry and must be revoked by id: ${e.message}`,
-        );
-      } else {
-        console.error(
-          `[muse-spawn] locally issued grant revocation failed (grant ${deckGrant.id}): ${e.message}`,
-        );
-      }
-      return e;
-    }
-  };
-
   // prepareMuseAttempt validates everything (role controls, deck identity, credential shape,
   // unsafe paths) and writes the per-attempt dir; it removes its own dir when setup fails.
-  let attempt: MuseAttempt;
-  try {
-    attempt = prepareMuseAttempt({
-      role: "developer",
-      worktreePath: input.cwd,
-      baseDir: getWorkerMcpConfigDir(),
-      // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
-      // NOT-1338: the attempt's scoped grant token rides the settings headers
-      // (approved worker binding). Every deck-bound Muse attempt carries one —
-      // a grantless attempt was refused above, never written bare.
-      agentDeck: {
-        url: mcpUrl,
-        deckId,
-        workspace: input.cwd,
-        correlationId: input.deckCorrelationId ?? null,
-        grantToken: deckGrant.token,
-      },
-      credential: resolveMuseCredential(),
-      maxModelSteps: input.maxModelSteps,
-      sessionId: input.sessionId,
-      prompt: input.prompt,
-      model,
-    });
-  } catch (err) {
-    // NOT-1338: a locally issued grant that never reached a spawn is revoked
-    // here instead of leaking a live bearer; caller-supplied grants stay
-    // the caller's to release. A cleanup storage failure (no durable
-    // pending row) must not hide behind the prepare error: surface both.
-    const cleanupError = await revokeLocalGrant();
-    if (cleanupError) {
-      throw new AggregateError(
-        [err, cleanupError],
-        `Muse attempt preparation failed (${err instanceof Error ? err.message : String(err)}) and locally issued grant ${deckGrant.id} revocation also failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${cleanupError.message}`,
-      );
-    }
-    throw err;
-  }
+  // NOT-1392: no scoped grant is resolved here — deckId + workspace headers are the
+  // whole Deck input; a grantless attempt is the Runner-path norm, not a fallback.
+  const attempt = prepareMuseAttempt({
+    role: "developer",
+    worktreePath: input.cwd,
+    baseDir: getWorkerMcpConfigDir(),
+    // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
+    agentDeck: {
+      url: mcpUrl,
+      deckId,
+      workspace: input.cwd,
+      correlationId: input.deckCorrelationId ?? null,
+    },
+    credential: resolveMuseCredential(),
+    maxModelSteps: input.maxModelSteps,
+    sessionId: input.sessionId,
+    prompt: input.prompt,
+    model,
+  });
   const { logPath } = input;
 
   let spawned: {
@@ -449,12 +349,6 @@ export async function runMuseDeveloperSession(
       timeoutMs: input.timeoutMs,
       env: { ...attempt.env },
       exactEnv: true,
-      // NOT-1338: consumed terminally by spawnCli before the child exists.
-      // requireDeckGrant is always set: the resolved grant above is the only
-      // authority under which this child may exist.
-      deckGrant,
-      requireDeckGrant: true,
-      deckGrantExpected: { deckId, workspaceRoot: input.cwd, profile: grantProfile },
       // NOT-728: the session scratch root as TMPDIR/TMP/TEMP on top of the approved
       // attempt.env (verify() above already pinned the approved env; the child gains
       // only these three vars, so no ambient credential can leak through them).
@@ -475,117 +369,81 @@ export async function runMuseDeveloperSession(
           : undefined,
     });
     sessionLog = readSessionLog(attempt.env.XDG_DATA_HOME, input.sessionId);
-  } catch (err) {
-    // NOT-1338: a locally issued grant is revoked here whatever state the
-    // failed spawn left it in — spawnCli may already have consumed it
-    // terminally (in-memory only), so an active-only check would leak the
-    // Deck-side bearer until expiry. Caller-supplied grants are untouched:
-    // they stay the caller's to release. A cleanup storage failure must
-    // surface alongside the spawn failure, not hide behind it.
-    const cleanupError = await revokeLocalGrant();
-    if (cleanupError) {
-      throw new AggregateError(
-        [err, cleanupError],
-        `Muse spawn failed (${err instanceof Error ? err.message : String(err)}) and locally issued grant ${deckGrant.id} revocation also failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${cleanupError.message}`,
-      );
-    }
-    throw err;
   } finally {
     attempt.cleanup();
   }
 
-  // NOT-1338: every post-spawn step below (raw-log read, parse, normalized
-  // log write) runs under locally issued grant ownership. A throw here must
-  // revoke the grant — exactly once, as in the spawn branch — instead of
-  // discarding a still-live bearer when the attempt config is already gone.
+  // Post-spawn processing (raw-log read, parse, normalized log write). A throw
+  // here surfaces its own error; the per-attempt config is already removed.
+  const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : spawned.transcript;
+  // Only remap a linger kill to exit 0 when the primary run's terminal was actually
+  // seen — a spurious linger (e.g. armed on a secondary run) must keep the real
+  // signal exit so parseMuseRun does not invent a clean "exited 0 without terminal".
+  const lingerAsCleanExit = spawned.lingeredAfterTerminal && primaryTerminal.sawPrimaryTerminal();
+  const parseExit = spawned.timedOut ? null : lingerAsCleanExit ? 0 : spawned.exitCode;
+  const { stdout, stderr } = splitSpawnLog(rawLog);
+  const run = parseMuseRun({
+    stdout,
+    stderr,
+    exitCode: parseExit,
+    sessionLog,
+    expectedModel: model,
+    lineTs,
+    // Log-write time: every normalized event below carries a `ts`, stream-derived
+    // where the arrival was observed, this fallback everywhere else.
+    now: new Date().toISOString(),
+  });
+  const cronCalls = run.tools.map((t) => t.name).filter((n): n is string => n !== null && CRON_TOOL_RE.test(n));
+
+  const summary: MuseSessionSummary = {
+    museSessionId: input.sessionId,
+    requestedModel: model,
+    confirmedModel: run.confirmedModel,
+    usage: run.usage,
+    failure: run.failure,
+    cronCalls,
+    runCount: run.runCount,
+    rawLogPath: null,
+    firstOutputMs: spawned.firstOutputMs,
+    lastActivityAt: spawned.lastActivityAt,
+    idleTimedOut: spawned.idleTimedOut,
+    lingeredAfterTerminal: spawned.lingeredAfterTerminal,
+    toolCallCount: run.tools.length,
+    lastToolName: run.tools.length > 0 ? (run.tools[run.tools.length - 1].name ?? null) : null,
+  };
+
+  // The raw envelopes stay as evidence; the log path every reader knows becomes the normalized stream.
+  const rawLogPath = `${logPath.replace(/\.ndjson$/, "")}.muse-raw.jsonl`;
   try {
-    const rawLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : spawned.transcript;
-    // Only remap a linger kill to exit 0 when the primary run's terminal was actually
-    // seen — a spurious linger (e.g. armed on a secondary run) must keep the real
-    // signal exit so parseMuseRun does not invent a clean "exited 0 without terminal".
-    const lingerAsCleanExit = spawned.lingeredAfterTerminal && primaryTerminal.sawPrimaryTerminal();
-    const parseExit = spawned.timedOut ? null : lingerAsCleanExit ? 0 : spawned.exitCode;
-    const { stdout, stderr } = splitSpawnLog(rawLog);
-    const run = parseMuseRun({
-      stdout,
-      stderr,
-      exitCode: parseExit,
-      sessionLog,
-      expectedModel: model,
-      lineTs,
-      // Log-write time: every normalized event below carries a `ts`, stream-derived
-      // where the arrival was observed, this fallback everywhere else.
-      now: new Date().toISOString(),
-    });
-    const cronCalls = run.tools.map((t) => t.name).filter((n): n is string => n !== null && CRON_TOOL_RE.test(n));
-
-    const summary: MuseSessionSummary = {
-      museSessionId: input.sessionId,
-      requestedModel: model,
-      confirmedModel: run.confirmedModel,
-      usage: run.usage,
-      failure: run.failure,
-      cronCalls,
-      runCount: run.runCount,
-      rawLogPath: null,
-      firstOutputMs: spawned.firstOutputMs,
-      lastActivityAt: spawned.lastActivityAt,
-      idleTimedOut: spawned.idleTimedOut,
-      lingeredAfterTerminal: spawned.lingeredAfterTerminal,
-      toolCallCount: run.tools.length,
-      lastToolName: run.tools.length > 0 ? (run.tools[run.tools.length - 1].name ?? null) : null,
-    };
-
-    // The raw envelopes stay as evidence; the log path every reader knows becomes the normalized stream.
-    const rawLogPath = `${logPath.replace(/\.ndjson$/, "")}.muse-raw.jsonl`;
-    try {
-      fs.writeFileSync(rawLogPath, rawLog);
-      summary.rawLogPath = rawLogPath;
-    } catch {
-      // evidence copy is best-effort; the normalized log below still carries the outcome
-    }
-    const events = run.events.map((e) =>
-      e.type === "result" ? { ...e, muse: { ...summary, usage: run.usage } } : e
-    );
-    writeMuseNormalizedLog(logPath, events, stderr);
-
-    // The real session above is the observation opportunity: kick the
-    // best-effort capacity refresh (no synthetic turn, never throws, never
-    // blocks this result).
-    refreshMuseCapacityAfterSession();
-
-    // NOT-1338: the locally issued grant (consumed by spawnCli above) is
-    // revoked now that the child is done — consumption alone left the bearer
-    // live at Deck. A storage failure here throws instead of returning a
-    // clean result over a still-live bearer (already logged with the grant id).
-    const localRevokeError = await revokeLocalGrant();
-    if (localRevokeError) throw localRevokeError;
-
-    const reportedExit = lingerAsCleanExit ? 0 : spawned.exitCode;
-    return {
-      // A failed session must not read as success just because Muse exited 0 (wrong model, no terminal event).
-      // A linger kill after a terminal event is not a timeout: classify via parseMuseRun (failed
-      // keeps its reason; completed is a normal completion) and report exit 0 unless the run failed.
-      exitCode: run.failure && reportedExit === 0 ? 1 : reportedExit,
-      transcript: run.finalText ?? "",
-      logPath,
-      timedOut: spawned.timedOut,
-      // NOT-307: an idle kill reads as a timeout downstream (same salvage, same
-      // infra-retry budget) with the idle flag distinguishing the cause.
-      idleTimedOut: spawned.idleTimedOut,
-      lingeredAfterTerminal: spawned.lingeredAfterTerminal,
-      muse: summary,
-    };
-  } catch (err) {
-    // revokeLocalGrant is exactly-once: on the success-path storage failure
-    // this is a no-op and the original error rethrows unchanged.
-    const cleanupError = await revokeLocalGrant();
-    if (cleanupError) {
-      throw new AggregateError(
-        [err, cleanupError],
-        `Muse post-processing failed (${err instanceof Error ? err.message : String(err)}) and locally issued grant ${deckGrant.id} revocation also failed with no durable pending row persisted — grant remains live at Deck until expiry, revoke by id: ${cleanupError.message}`,
-      );
-    }
-    throw err;
+    fs.writeFileSync(rawLogPath, rawLog);
+    summary.rawLogPath = rawLogPath;
+  } catch {
+    // evidence copy is best-effort; the normalized log below still carries the outcome
   }
+  const events = run.events.map((e) =>
+    e.type === "result" ? { ...e, muse: { ...summary, usage: run.usage } } : e
+  );
+  writeMuseNormalizedLog(logPath, events, stderr);
+
+  // The real session above is the observation opportunity: kick the
+  // best-effort capacity refresh (no synthetic turn, never throws, never
+  // blocks this result).
+  refreshMuseCapacityAfterSession();
+
+
+  const reportedExit = lingerAsCleanExit ? 0 : spawned.exitCode;
+  return {
+    // A failed session must not read as success just because Muse exited 0 (wrong model, no terminal event).
+    // A linger kill after a terminal event is not a timeout: classify via parseMuseRun (failed
+    // keeps its reason; completed is a normal completion) and report exit 0 unless the run failed.
+    exitCode: run.failure && reportedExit === 0 ? 1 : reportedExit,
+    transcript: run.finalText ?? "",
+    logPath,
+    timedOut: spawned.timedOut,
+    // NOT-307: an idle kill reads as a timeout downstream (same salvage, same
+    // infra-retry budget) with the idle flag distinguishing the cause.
+    idleTimedOut: spawned.idleTimedOut,
+    lingeredAfterTerminal: spawned.lingeredAfterTerminal,
+    muse: summary,
+  };
 }

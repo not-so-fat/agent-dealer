@@ -277,7 +277,7 @@ test(
     // an empty store and the reviewer would never find a PR to publish against).
     const github = fakeGithub();
     registerEffectHandler("developer", (ctx) =>
-      runDeveloperEffect(ctx, { spawn: devSpawn, github, deckCallTool: fixtureDeckCallTool })
+      runDeveloperEffect(ctx, { spawn: devSpawn, github })
     );
     registerEffectHandler("reviewer", (ctx) =>
       runReviewerEffect(ctx, { spawn: reviewerSpawn, github, deckCallTool: fixtureDeckCallTool })
