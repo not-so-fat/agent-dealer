@@ -34,6 +34,7 @@ reads the same environment to stamp owner isolation onto the v1 job:
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
 | `AGENT_DEALER_RUNNER_MAC_MODELS` | no | JSON list of verified Mac node, provider account and model combinations. Missing or invalid inventory disables portable placement. |
 | `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
+| `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS` | no | Runner CLI poll cadence in milliseconds, per active attempt (see Polling cadence). Default `2000`; invalid (non-numeric, non-finite, or non-positive) values fall back to the default. |
 | `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
 
 Missing owner/grant configuration **fails closed before any submission**
@@ -41,6 +42,27 @@ with a coded `runner_auth_not_configured` error naming the missing variable
 (values are never echoed). The CLI child receives only `PATH` plus
 `AGENT_RUNNER_*` / `RUNNER_DISPATCHER_*` / `RUNNER_NODE_*` variables —
 ambient coordinator secrets are never forwarded.
+
+## Polling cadence
+
+While an attempt is active, Dealer polls the dispatcher by cursor
+(`agent-runner status <runId> --cursor <v1 cursor>` — a CLI process spawn per
+poll). The cadence defaults to **2000 ms** per active attempt
+(`DEFAULT_RUNNER_POLL_INTERVAL_MS`, NOT-1391; previously a hard-coded
+250 ms) and can be configured with `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`
+(milliseconds; unset, non-numeric, non-finite, or non-positive values fall
+back to the 2000 ms default). Programmatic callers may pass an explicit
+`pollIntervalMs` to `createRemoteSpawn`, which wins over the environment —
+production dispatchers omit it, so they use the env/default cadence;
+fixtures may use tiny intervals with a virtual `pollSleep`.
+
+Only the wait between polls changes. Every poll still requests only events
+after the persisted cursor, the cursor still advances only after its chunks
+are appended, and a terminal view still returns its result immediately on
+the poll that observes it — so a terminal state is delivered within one
+poll interval, with event order and delivery intact. No attempt, silence,
+or dispatcher timeout changed; at most, timeout detection now lands on the
+next 2s tick rather than the next 250 ms tick.
 
 ## Placement
 
