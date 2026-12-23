@@ -109,9 +109,11 @@ Notes on the table:
   success/failure poll for the pinned head lets final review start.
   Terminal evidence with no `headSha` pin (a legacy artifact) counts as
   absent for this gate: it never proves checks ran on the reviewed head,
-  is never presented to final review as this head's CI status, and on an
+  is never presented to final review as this head's CI status (only an
+  exact `headSha` match to the reviewed head is ever rendered), and on an
   already-ready PR the pre-review backstop re-polls the ready head and
-  persists fresh pinned evidence before review proceeds.
+  persists fresh pinned evidence before review proceeds — deferring as
+  `checks_pending` without spawning if that poll never completes.
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.

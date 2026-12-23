@@ -208,19 +208,24 @@ function readImplementationConclusion(issueId: string): string | null {
   }
 }
 
-function readChecksSummary(issueId: string, pinnedHeadSha?: string): string | null {
+function readChecksSummary(issueId: string, pinnedHeadSha: string): string | null {
   const artifact = latestIssueArtifact(issueId, "checks_evidence");
   if (!artifact?.contentJson) return null;
   try {
     const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string };
     if (!data.snapshot) return null;
-    // NOT-1403: evidence recorded for any other head — or with no head pin
-    // at all (a legacy/malformed artifact) — is stale/unproven for this
-    // head: discard it rather than presenting another commit's (or no
-    // commit's) checks as this head's. Only an exact pin is presented.
+    // NOT-1403 repair (round 4): the pin is REQUIRED, not optional — the
+    // caller always passes the reviewed head, and evidence must match it
+    // by exact `headSha`. Evidence recorded for any other head — or with
+    // no head pin at all (a legacy/malformed artifact such as a bare
+    // `{snapshot: "success"}`) — is stale/unproven for this head: discard
+    // it rather than presenting another commit's (or no commit's) checks
+    // as this head's CI. This holds on every path that reaches the prompt,
+    // including an already-ready PR whose pre-review gate waved through
+    // on recorded evidence: only an exact pin is ever presented.
     // The post-spawn stale check still guards the verdict itself; this
     // guard is about what the prompt claims before the reviewer runs.
-    if (pinnedHeadSha && data.headSha !== pinnedHeadSha) return null;
+    if (!pinnedHeadSha || data.headSha !== pinnedHeadSha) return null;
     const label = `${data.snapshot}${data.headSha ? ` (at ${data.headSha.slice(0, 8)})` : ""}`;
     // NOT-1106/NOT-1403: a skipped snapshot never ran CI — say so plainly so
     // the reviewer does not read it as green, and never as [ci] evidence.

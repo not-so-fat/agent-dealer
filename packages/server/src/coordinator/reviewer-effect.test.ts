@@ -830,6 +830,66 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     evidenceCountBeforeReadyPoll + 1,
     "the ready-head poll persists fresh pinned evidence"
   );
+
+  // NOT-1403 repair round 4: the same readable, already-ready PR with an
+  // unpinned legacy success artifact, but now the ready-head poll never
+  // completes (the rollup stays "skipped"). The gate must NOT proceed on
+  // the unpinned artifact — review defers as checks_pending without ever
+  // spawning, so the bare `{snapshot: "success"}` artifact can never reach
+  // the reviewer prompt as this head's CI proof. (On the pre-repair gate
+  // this segment spawned immediately with a plain "success" summary.)
+  draft = false;
+  github.checksSnapshot = async () => "skipped";
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "success", prNumber: getIssue(issueId)!.prNumber },
+  });
+  let readySpawnCalls = 0;
+  const spyReadySpawn: ReviewerSpawnFn = async (input) => {
+    readySpawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const unpinnedReadyOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spyReadySpawn,
+    github,
+  });
+  assert.equal(
+    unpinnedReadyOutcome.kind,
+    "checks_pending",
+    "already-ready PR with only unpinned evidence and an incomplete ready-head poll defers review"
+  );
+  assert.equal(
+    readySpawnCalls,
+    0,
+    "reviewer must not spawn on unpinned evidence presented as this head's CI"
+  );
+
+  // Once the ready-head poll completes, the deferred retry spawns only
+  // with checks pinned by exact headSha to the reviewed head — never the
+  // bare unpinned "success".
+  github.checksSnapshot = async () => "success";
+  let capturedReadyRetry = "";
+  const capturingReadyRetry: ReviewerSpawnFn = async (input) => {
+    capturedReadyRetry = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const readyRetryOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: capturingReadyRetry,
+    github,
+  });
+  assert.equal(readyRetryOutcome.kind, "verdict", "already-ready PR reviews after the ready-head poll completes");
+  assert.ok(
+    !capturedReadyRetry.includes("## CI checks\nsuccess\n"),
+    "unpinned legacy success is never presented as the reviewed head's CI"
+  );
+  assert.ok(
+    capturedReadyRetry.includes(`success (at ${headSha.slice(0, 8)})`),
+    "final review receives checks pinned to the reviewed head"
+  );
 });
 
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {
