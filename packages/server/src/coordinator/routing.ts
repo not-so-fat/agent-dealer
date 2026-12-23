@@ -846,6 +846,17 @@ function reviewerDeckBootstrapFailure(result: ReviewerResult): string | null {
   return null;
 }
 
+/** A findings-free infrastructure report is neither publishable nor a completed review. */
+export function incompleteReviewReason(result: ReviewerResult): string | undefined {
+  if (result.findings.length) return undefined;
+  return [
+    result.acceptanceCriteriaAssessment,
+    result.evidenceAssessment,
+    result.exitPredicateAssessment,
+    result.productScopeQuestion,
+  ].find((field) => /^not reviewed: (checkout failure|incomplete review)\b/i.test(field?.trim() ?? ""))?.trim();
+}
+
 function routeVerdict(
   result: ReviewerResult,
   limits: RouteLimits & { autoMerge?: boolean },
@@ -855,19 +866,16 @@ function routeVerdict(
   const normalized = normalizeReviewerResult(result);
   // Checkout failures share the ordinary infrastructure budget. They must
   // neither spend the special Deck retry nor resolve earlier findings.
-  if (result.findings.length === 0) {
-    const reason = [
-      result.acceptanceCriteriaAssessment, result.evidenceAssessment,
-      result.exitPredicateAssessment, result.productScopeQuestion,
-    ].find((field) => /^not reviewed: (checkout failure|incomplete review)\b/i.test(field?.trim() ?? ""))?.trim();
-    if (reason) {
-      return infraAttemptsRemain(limits)
-        ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason, reviewIncomplete: true }
-        : {
-            next: "human_action", actionType: "policy_escalation", reviewIncomplete: true,
-            reason: `${reason} (infra-attempt limit reached).`,
-          };
-    }
+  const reason = incompleteReviewReason(result);
+  if (reason) {
+    return infraAttemptsRemain(limits)
+      ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason, reviewIncomplete: true }
+      : {
+          next: "human_action",
+          actionType: "policy_escalation",
+          reviewIncomplete: true,
+          reason: `${reason} (infra-attempt limit reached).`,
+        };
   }
   // NOT-1145: a non-approving verdict that reports an Agent Deck bootstrap /
   // tool-connection failure never reviewed the diff — route it as

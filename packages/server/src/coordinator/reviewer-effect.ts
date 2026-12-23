@@ -25,7 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { capacityAccountKey, isMetaClaudeCodeSession, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
 import type { EffectContext } from "./effect-registry.js";
-import type { ReviewerOutcome } from "./routing.js";
+import { incompleteReviewReason, type ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
 import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
@@ -828,7 +828,6 @@ export async function runReviewerEffect(
     }
     result = parsed;
 
-
     // NOT-1087 operator round: the post-verdict hold/judged record used to
     // persist here, BEFORE publication ownership was resolved — a losing
     // concurrent attempt could then overwrite the winner's hold as the
@@ -838,7 +837,7 @@ export async function runReviewerEffect(
     // after publish, and `republishAuthoritativeVisualReviewRecord` on the
     // loser path below.
    } catch (err) {
-    // NOT-225: this catch covers worktree setup, diff/prompt build, and deps.spawn —
+    // NOT-225: this catch covers worktree setup, change-set/prompt build, and deps.spawn —
     // a synchronous spawn throw (e.g. a NUL byte in argv pre-sanitize) used to be
     // swallowed here as a reason-less session_failed ("Worker session failed or
     // crashed", no pid, no agent.started). Surface the setup error instead. Paths
@@ -874,6 +873,12 @@ export async function runReviewerEffect(
       });
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "stale", currentHeadSha: prView.headRefOid };
+    }
+
+    // Never publish an infrastructure report as a GitHub change request.
+    if (incompleteReviewReason(result)) {
+      await bestEffortRemove(repoPath, worktreePath);
+      return { kind: "verdict", result };
     }
 
     const requestedEvent = EVENT_FOR_VERDICT[result.verdict];

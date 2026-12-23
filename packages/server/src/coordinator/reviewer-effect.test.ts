@@ -491,7 +491,7 @@ test("NOT-1251: reviewer-effect passes the latest red_first_proof artifact into 
 
 /** NOT-1251 repair: when the recorded head differs from the reviewed head,
  * reviewer-effect computes the recorded..reviewed changed files itself
- * (the shell-less reviewer cannot) and the prompt renders that evidence —
+ * and the prompt renders that evidence —
  * here the entry's listed file changed after the proof was recorded. */
 test("NOT-1251: reviewer-effect renders coordinator-verified changed files for a stale proof", async () => {
   const issueId = await makeIssue({ description: NOT1251_FEATURE_DESCRIPTION });
@@ -832,6 +832,8 @@ test("large change follows normal approval without an operator hold", async () =
   await pump(1);
 
   assert.notEqual(getIssue(issueId)!.status, "final_review");
+  const published = listArtifactsForIssue(issueId).find((a) => a.kind === "review_published");
+  assert.equal(JSON.parse(published!.contentJson!).event, "APPROVE");
   assert.ok(!listArtifactsForIssue(issueId).some((a) => a.kind.includes("truncat")));
   assert.ok(!listHumanActionsForIssue(issueId).some((a) => a.actionType === "final_review"));
 });
@@ -852,12 +854,12 @@ test("large change with a blocking finding still goes to repair", async () => {
   await pump(1);
 
   const finding = {
-    fingerprint: "diff-omits-shared-schema-files",
+    fingerprint: "missing-schema",
     severity: "blocking" as const,
     title: "Shared schema omitted",
-    rationale: "AC-critical shared schema files cannot be certified without seeing them.",
+    rationale: "The required shared schema is missing.",
   };
-  // Fixture B: model reported approved despite blocking (footer used to discourage changes_requested).
+  // Fixture B: model reported approved despite blocking.
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, {
       deckCallTool: okDeckCallTool,
@@ -868,7 +870,7 @@ test("large change with a blocking finding still goes to repair", async () => {
   await pump(1);
 
   const issue = getIssue(issueId)!;
-  assert.equal(issue.status, "repairing", "Fixture B: blocking incomplete review → automatic repair");
+  assert.equal(issue.status, "repairing", "Fixture B: blocking finding → automatic repair");
   assert.equal(issue.currentRound, 2);
   const findings = listFindingsForIssue(issueId);
   assert.deepEqual(
@@ -876,6 +878,23 @@ test("large change with a blocking finding still goes to repair", async () => {
     [finding]
   );
   assert.ok(!listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation"));
+});
+
+test("NOT-1377: a checkout failure retries without publishing a change request", async () => {
+  const issueId = await makeIssue({ maxInfraAttempts: 3 });
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const spawn: ReviewerSpawnFn = async (input) => {
+    const response = await verdictSpawn({ verdict: "changes_requested" })(input);
+    response.transcript = response.transcript.replace("Assessed.", "not reviewed: checkout failure — wrong HEAD");
+    return response;
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  await pump(1);
+  assert.equal(github.publishCallCount(), 0);
+  assert.equal(getIssue(issueId)!.infraAttempts, 1);
+  assert.equal(getIssue(issueId)!.currentRound, 1);
+  assert.ok(listWorkItemsForIssue(issueId).some((i) => i.kind === "reviewer" && i.status === "pending"));
 });
 
 for (const operation of ["listChangedFiles", "diffShortstat"] as const) {
