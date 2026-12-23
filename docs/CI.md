@@ -111,23 +111,31 @@ summary — no browser is ever required inside the builder sandbox.
    explicit `{ "width", "height" }` objects; the legacy `widths` key is
    rejected with a migration hint.
 
-## `verify` check: draft PRs report `skipped`, and `skipped` is not evidence
+## `verify` check: draft PRs run it; `skipped` is not evidence
 
-The `CI` workflow's `changes` job is skipped while a pull request is a draft,
-so the required `verify` check reports `skipped` at a draft head. That is the
-intended cheap path for drafts — it is **not** a passing result, and a
-`[ci]`-tagged acceptance criterion (or the frozen CI exit predicate) cannot be
-judged from it. The gate that counts runs on a ready PR: marking the PR ready
-(`ready_for_review`) or pushing to an already-ready PR (`synchronize`) runs
-`changes` + `verify` at that exact head. Docs-only ready PRs are the one
-exception: `changes` detects them and `verify` is skipped, reported as
-success under the same check name, by design (see the comments in
-`.github/workflows/ci.yml`).
+The `CI` workflow's `changes` job carries no draft-skip condition (NOT-1404
+r4), so a PR opened or updated — `opened` / `synchronize` — while still a
+draft runs `changes` + `verify` at that exact head, exactly as a ready PR
+does. This matters because the coordinator that publishes a head opens it as
+a draft and does not mark it ready, so the earlier draft-skip left `verify`
+reported `skipped` at every published head: a `[ci]`-tagged acceptance
+criterion (and the frozen CI exit predicate) had no passing result at that
+SHA to judge from, and documenting the skip did not change that. Per-PR
+concurrency cancellation still bounds waste on superseded heads, and
+`scripts/probe-ci-budgets.sh` (`changes-draft-not-skipped`) fails if a
+draft-skip condition returns to the job. The one remaining `verify` skip is
+the by-design docs-only one: `changes` detects a docs-only PR (including a
+draft one) and `verify` is skipped, reported as success under the same check
+name (see the comments in `.github/workflows/ci.yml`). Any other `skipped`
+result at a head is **not** a passing result and can never satisfy a `[ci]`
+criterion.
 
 Builders never trigger Actions themselves; each session end publishes one
-head and starts CI on it. Before that final commit, run the same steps
-`verify` runs, locally and on that exact tree, and quote the results in the
-PR description:
+head and starts CI on it. Because that head is a draft, the run above now
+produces the real `verify` result at the exact SHA being reviewed (a later
+`ready_for_review` simply re-runs the same gate). Before that final commit,
+still run the same steps `verify` runs, locally and on that exact tree, and
+quote the results in the PR description:
 
 1. `npm run release:check` (version consistency)
 2. `npm run build` (every workspace, `tsc` included)
@@ -136,9 +144,11 @@ PR description:
    `npm test -w @agent-dealer/server -- <token>`, saying so explicitly
 4. The boot gate: start `node packages/server/dist/index.js` with a scratch
    `AGENT_DEALER_HOME` and require `GET /health` to answer within ~30s
+5. `bash scripts/probe-ci-budgets.sh` when `.github/workflows/ci.yml` changed
 
-A head whose newest check status is `skipped` still needs the ready/merge-time
-run above; do not approve or merge `[ci]` criteria against a skipped status.
+A head whose newest check status is `skipped` still has no CI evidence at
+that SHA; do not approve or merge `[ci]` criteria against a skipped status —
+wait for the run the published head starts.
 
 ## Baseline-failure gate (NOT-274)
 

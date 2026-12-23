@@ -173,10 +173,12 @@ below says "fails" or "enforced", read "warns" from 2026-12-22 on.
   bash scripts/probe-ci-budgets.sh verify-over         # 225s -> exit 0, ::warning:: names 224s limit, summary note
   bash scripts/probe-ci-budgets.sh verify-missing-start # no start file -> exit 0 with a warning
   bash scripts/probe-ci-budgets.sh changes-workflow    # .github/* -> code=true; docs-only -> false
-  bash scripts/probe-ci-budgets.sh                     # all cases (14 assertions)
+  bash scripts/probe-ci-budgets.sh changes-draft-not-skipped # changes job has no draft skip (NOT-1404 r4)
+  bash scripts/probe-ci-budgets.sh                     # all cases (15 assertions)
   ```
 
-  2026-12-22 warn-only change: all 14 assertions PASS. Before it,
+  2026-12-22 warn-only change: all 14 assertions PASS (15 after the
+  NOT-1404 r4 `changes-draft-not-skipped` case). Before it,
   `unit-over`, `verify-over` and `verify-missing-start` asserted a
   nonzero exit on a green run.
 
