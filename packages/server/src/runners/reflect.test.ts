@@ -1,21 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ReflectProposalSchema } from "@agent-dealer/shared";
-
-function parseReflectProposal(text: string) {
-  const trimmed = text.trim();
-  const jsonFence = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/);
-  const candidates = [jsonFence?.[1] ?? trimmed, trimmed];
-  for (const candidate of candidates) {
-    try {
-      const parsed = ReflectProposalSchema.safeParse(JSON.parse(candidate));
-      if (parsed.success) return parsed.data;
-    } catch {
-      // try next
-    }
-  }
-  return null;
-}
+import { parseReflectProposal } from "./reflect.js";
 
 test("parseReflectProposal accepts item-delta ops JSON", () => {
   const raw = JSON.stringify({
@@ -28,6 +13,8 @@ test("parseReflectProposal accepts item-delta ops JSON", () => {
   });
   const parsed = parseReflectProposal(raw);
   assert.ok(parsed);
+  const text = ["```json", "{broken", "```", "````json", raw, "````"].join("\n");
+  assert.deepEqual(parseReflectProposal(JSON.stringify({ kind: "result", text })), parsed);
   assert.equal(parsed!.ops.length, 1);
   assert.equal(parsed!.ops[0]!.op, "add_item");
 });

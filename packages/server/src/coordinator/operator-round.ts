@@ -13,6 +13,7 @@
 //   - files each non-blocker once as a linked follow-up (resumable, IDs persisted
 //     before completion and reused on replay),
 //   - hands the validated head to the existing guarded merge policy.
+import { lastReportObject, sessionBlocks, tryParseJson, type SessionFence } from "../runners/session-report.js";
 import { z } from "zod";
 import {
   OperatorRoundReport,
@@ -145,129 +146,6 @@ function hasReportKeyText(text: string): boolean {
   return found.size >= 1;
 }
 
-function tryParseJson(text: string): { ok: true; value: unknown } | { ok: false } {
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch {
-    return { ok: false };
-  }
-}
-
-interface OperatorFence {
-  info: string;
-  content: string;
-}
-
-/**
- * Line-anchored fenced-block scan: an opening fence is 3+ backticks/tildes at
- * line start (up to 3 spaces indent) plus an optional info string; the closing
- * fence needs at least as many marker characters and nothing else on the line,
- * so a four-backtick ````pr-description block survives the triple-backtick
- * fences inside it. An unclosed fence runs to the end of the transcript.
- */
-function scanOperatorFences(lines: string[]): { fences: OperatorFence[]; inFence: boolean[] } {
-  const fences: OperatorFence[] = [];
-  const inFence = new Array<boolean>(lines.length).fill(false);
-  const openRe = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
-  let open: { char: string; len: number; info: string } | null = null;
-  let content: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!open) {
-      const match = openRe.exec(line);
-      if (!match) continue;
-      const marker = match[1]!;
-      const info = (match[2] ?? "").trim();
-      if (marker.startsWith("`") && info.includes("`")) continue; // not a fence line
-      open = { char: marker[0]!, len: marker.length, info };
-      content = [];
-      inFence[i] = true;
-      continue;
-    }
-    inFence[i] = true;
-    const closeRe = open.char === "`" ? /^[ \t]{0,3}(`{3,})[ \t]*$/ : /^[ \t]{0,3}(~{3,})[ \t]*$/;
-    const closing = closeRe.exec(line);
-    if (closing && closing[1]!.length >= open.len) {
-      fences.push({ info: open.info, content: content.join("\n") });
-      open = null;
-      content = [];
-      continue;
-    }
-    content.push(line);
-  }
-  if (open) fences.push({ info: open.info, content: content.join("\n") });
-  return { fences, inFence };
-}
-
-/**
- * Maximal top-level `{…}` spans; nested objects stay inside their parent
- * span. A delimiter stack tracks `{`/`[` openers across the whole scan,
- * string-aware only while inside a tracked delimiter (a prose quote at
- * depth 0 never opens a JSON string, so it cannot hide the next object's
- * `{`), so only an object whose `{` starts with an empty stack can become a
- * span, and only its matching `}` ends one. A closer that
- * does not match the outstanding opener is ignored and never pops the stack:
- * a mismatched `}`/`]` (e.g. `[}` or `{]` in a malformed fence) therefore
- * cannot return the scan to top-level and expose the balanced object after
- * it as a top-level report. An unbalanced opener — a fence missing one `}`
- * (NOT-1080: `finalSha`/`exception` left nested inside `validation`), or one
- * missing `]` (a balanced report nested in an unclosed array) — likewise
- * yields no span for the objects inside it; recovery then surfaces the
- * repairable not-valid-JSON error so the one re-ask fires instead of a
- * genuine hold. A stray closer with an empty stack is ignored (prose
- * punctuation), leaving the next object top-level.
- */
-function topLevelObjectSpans(text: string): string[] {
-  const spans: string[] = [];
-  const stack: string[] = [];
-  let spanStart = -1;
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"' && stack.length > 0) {
-      inString = true;
-    } else if (ch === "{" || ch === "[") {
-      if (stack.length === 0 && ch === "{") spanStart = i;
-      stack.push(ch);
-    } else if (ch === "}" || ch === "]") {
-      // Only the closer matching the outstanding opener pops. A mismatched
-      // closer is ignored so it can never return the scan to top-level; a
-      // stray closer at top level is likewise ignored.
-      const expected = ch === "}" ? "{" : "[";
-      if (stack[stack.length - 1] !== expected) continue;
-      stack.pop();
-      if (stack.length === 0 && spanStart >= 0) {
-        spans.push(text.slice(spanStart, i + 1));
-        spanStart = -1;
-      }
-    }
-  }
-  return spans;
-}
-
-type ReportObjectText = { kind: "parsed"; value: unknown } | { kind: "unparseable" };
-
-/** The last top-level object in `text` that reads as a report attempt, if any. */
-function lastReportLikeObject(text: string): ReportObjectText | null {
-  let last: ReportObjectText | null = null;
-  for (const span of topLevelObjectSpans(text)) {
-    const parsed = tryParseJson(span);
-    if (parsed.ok) {
-      if (isReportLikeObject(parsed.value)) last = { kind: "parsed", value: parsed.value };
-    } else if (hasReportKeyText(span)) {
-      last = { kind: "unparseable" };
-    }
-  }
-  return last;
-}
-
 /**
  * Strong: an ````operator-round fence (canonical, content judged as-is), or a
  * fence whose content parses to a report-shaped object — including a
@@ -278,7 +156,7 @@ function lastReportLikeObject(text: string): ReportObjectText | null {
  * order picks the winner. Everything else (bash/text fences, Markdown PR
  * descriptions, unrelated JSON) is not a report fence.
  */
-function classifyOperatorFence(fence: OperatorFence): "strong" | "weak" | null {
+function classifyOperatorFence(fence: SessionFence): "strong" | "weak" | null {
   const info = fence.info.split(/\s+/)[0]?.toLowerCase() ?? "";
   if (info === "operator-round") return "strong";
   if (info === "pr-description") {
@@ -315,25 +193,23 @@ export function extractOperatorReport(transcript: string): { report: OperatorRou
   const fromFenceContent = (text: string): { report: OperatorRoundReport | null; error?: string } => {
     const direct = tryParseJson(text);
     if (direct.ok) return validate(direct.value);
-    const recovered = lastReportLikeObject(text);
+    const recovered = lastReportObject(text, isReportLikeObject, hasReportKeyText);
     if (recovered?.kind === "parsed") return validate(recovered.value);
     return { report: null, error: "the operator-round report is not valid JSON" };
   };
 
-  const lines = transcript.split(/\r?\n/);
-  const { fences, inFence } = scanOperatorFences(lines);
+  const { fences, prose } = sessionBlocks(transcript);
   // Document order decides, regardless of parse success: the last report
   // candidate (strong or weak) is the operator's final attempt. A later
   // malformed fence must supersede an earlier valid one so the failure
   // spends the one re-ask instead of proceeding on the stale report.
-  let lastCandidate: OperatorFence | null = null;
+  let lastCandidate: SessionFence | null = null;
   for (const fence of fences) {
     if (classifyOperatorFence(fence) !== null) lastCandidate = fence;
   }
   if (lastCandidate) return fromFenceContent(lastCandidate.content);
 
-  const prose = lines.filter((_, index) => !inFence[index]).join("\n");
-  const bare = lastReportLikeObject(prose);
+  const bare = lastReportObject(prose.join("\n"), isReportLikeObject, hasReportKeyText);
   if (bare?.kind === "parsed") return validate(bare.value);
   if (bare?.kind === "unparseable") return { report: null, error: "the operator-round report is not valid JSON" };
   return { report: null, error: "the operator session ended without an operator-round report" };

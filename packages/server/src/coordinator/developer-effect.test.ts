@@ -4222,3 +4222,11 @@ test("production developer spawn supplies portable placement fields for a manage
   assert.equal(capturedWorkspace, "disposable-repo");
   assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");
 });
+
+test("Runner developer and repair answers expose named evidence blocks", async () => {
+  const { extractRedFirstBlock } = await import("./red-first.js");
+  const text = "````pr-description\nBuilt it.\n````\n```red-first\n{}\n```";
+  const raw = JSON.stringify({ kind: "message", text }) + JSON.stringify({ kind: "result" });
+  assert.equal(extractPrDescription(raw), "Built it.");
+  assert.equal(extractRedFirstBlock(raw), "{}");
+});
