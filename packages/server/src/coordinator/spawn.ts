@@ -190,6 +190,7 @@ export interface DeveloperSpawnInput {
   portable?: boolean;
   runnerWorkspace?: "disposable-repo" | "local-path";
   runnerCapabilities?: string[];
+  runnerNodeId?: string;
 }
 
 export function developerSessionLogPath(sessionId: string): string {

@@ -102,6 +102,7 @@ export interface EnqueueWorkItemInput {
   /** Provider/transition-native key — a retried enqueue for the same key is a no-op. */
   idempotencyKey?: string | null;
   maxAttempts?: number;
+  delayMs?: number;
 }
 
 /**
@@ -128,7 +129,7 @@ export function enqueueWorkItem(input: EnqueueWorkItemInput): WorkItem {
     lease_token: null,
     lease_expires_at: null,
     heartbeat_at: null,
-    available_at: now,
+    available_at: input.delayMs ? new Date(Date.parse(now) + input.delayMs).toISOString() : now,
     idempotency_key: input.idempotencyKey ?? null,
     result_json: null,
     error_json: null,

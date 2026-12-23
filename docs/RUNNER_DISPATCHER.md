@@ -32,7 +32,9 @@ reads the same environment to stamp owner isolation onto the v1 job:
 | `AGENT_RUNNER_ACCOUNT_ID` | no | `job.accountId`; defaults to the owner id. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
+| `AGENT_DEALER_RUNNER_MAC_MODELS` | no | JSON list of verified Mac node, provider account and model combinations. Missing or invalid inventory disables portable placement. |
 | `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
+| `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS` | no | Runner CLI poll cadence in milliseconds, per active attempt (see Polling cadence). Default `2000`; invalid (non-numeric, non-finite, or non-positive) values fall back to the default. |
 | `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
 
 Missing owner/grant configuration **fails closed before any submission**
@@ -40,6 +42,27 @@ with a coded `runner_auth_not_configured` error naming the missing variable
 (values are never echoed). The CLI child receives only `PATH` plus
 `AGENT_RUNNER_*` / `RUNNER_DISPATCHER_*` / `RUNNER_NODE_*` variables —
 ambient coordinator secrets are never forwarded.
+
+## Polling cadence
+
+While an attempt is active, Dealer polls the dispatcher by cursor
+(`agent-runner status <runId> --cursor <v1 cursor>` — a CLI process spawn per
+poll). The cadence defaults to **2000 ms** per active attempt
+(`DEFAULT_RUNNER_POLL_INTERVAL_MS`, NOT-1391; previously a hard-coded
+250 ms) and can be configured with `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`
+(milliseconds; unset, non-numeric, non-finite, or non-positive values fall
+back to the 2000 ms default). Programmatic callers may pass an explicit
+`pollIntervalMs` to `createRemoteSpawn`, which wins over the environment —
+production dispatchers omit it, so they use the env/default cadence;
+fixtures may use tiny intervals with a virtual `pollSleep`.
+
+Only the wait between polls changes. Every poll still requests only events
+after the persisted cursor, the cursor still advances only after its chunks
+are appended, and a terminal view still returns its result immediately on
+the poll that observes it — so a terminal state is delivered within one
+poll interval, with event order and delivery intact. No attempt, silence,
+or dispatcher timeout changed; at most, timeout detection now lands on the
+next 2s tick rather than the next 250 ms tick.
 
 ## Placement
 
@@ -54,6 +77,8 @@ stay on `host:vps`. A portable attempt matches `host:mac` only when **all**
 of the following hold; unsafe portable inputs supplied directly on a spawn
 input are rejected before submission:
 
+- the frozen profile matches a configured Mac entry by provider account
+  and exact model. An explicit JSON `null` model matches only the CLI default.
 - role is `developer` (coding attempt) — reviewer/operator/verification
   (control, queue and stall work) stays on `host:vps`;
 - the workspace is a disposable repo workspace: canonical `owner/repo`
@@ -66,9 +91,33 @@ input are rejected before submission:
 - the runtime runs as a node CLI attempt (`muse_code` is deck-bound and is
   not portable).
 
+Runner advertises read/write capabilities without a provider inventory.
+Set `AGENT_DEALER_RUNNER_MAC_MODELS` on Dealer only for combinations
+verified on each Mac. For example,
+
+```json
+[
+  {"nodeId":"mac-a","account":"claude_code","model":null},
+  {"nodeId":"mac-b","account":"claude_code_meta","model":"muse-ember-1.1"}
+]
+```
+
+Use Dealer capacity account keys (`claude_code`, `claude_code_meta`,
+`codex_local`, `cursor_local`). Keep credentials on the node. Update this
+list when model access changes. The first match sets the hard
+`constraints.affinityNodeId` pin. If that node is offline the job waits
+for it. With no match the attempt stays on the VPS.
+
 `host:mac` jobs carry `constraints.labels.host=mac` and the remote opt-in
 flag the dispatcher requires for tailnet Mac nodes; `host:vps` is the
 explicit label otherwise.
+
+## Runner setup failures
+
+A terminal `run setup failed:` reason spends the issue's infrastructure
+retry budget. The successor waits 15 seconds, doubling per prior infra
+retry up to 10 minutes. The queue persists that wait across restarts.
+Exhausting `maxInfraAttempts` routes the issue to human action.
 
 ## Unavailable-dispatcher behavior
 

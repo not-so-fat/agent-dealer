@@ -799,7 +799,9 @@ export async function runReviewerEffect(
       // crashed" without this. Null when nothing classifies, which keeps that fallback.
       return {
         kind: "session_failed",
-        reason: classifyRunnerLogFailure(spawned.logPath, runtime) ?? undefined,
+        reason: spawned.runner?.status === "failed" && spawned.runner.reason?.startsWith("run setup failed:")
+          ? "run setup failed: Runner reviewer could not start"
+          : classifyRunnerLogFailure(spawned.logPath, runtime) ?? undefined,
       };
     }
 

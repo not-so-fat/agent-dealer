@@ -52,6 +52,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { capacityAccountKey } from "@agent-dealer/shared";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import {
@@ -221,6 +222,7 @@ export function isPortableRunnerEnabled(env: NodeJS.ProcessEnv = process.env): b
 }
 
 export interface PortableCodingAttemptInput {
+  model?: string | null;
   /** Operator rounds are control work and stay pinned to host:vps. */
   operatorRound?: boolean | null;
   /** Coordinator checkout class: only a managed (disposable repo) checkout is portable. */
@@ -242,13 +244,32 @@ export interface PortableCodingAttemptInput {
 export function portableCodingAttemptFields(
   input: PortableCodingAttemptInput,
   env: NodeJS.ProcessEnv = process.env
-): { portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
+): { runnerNodeId: string; portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
   if (!isPortableRunnerEnabled(env) || input.operatorRound === true) return {};
   if (input.checkoutKind !== "managed") return {};
   if (!canonicalRunnerRepository(input.repo ?? null)) return {};
   if (!input.baseSha || !SHA40_RE.test(input.baseSha)) return {};
-  if (!input.runtime || input.runtime === "muse_code") return {};
+  const { runtime, model = null } = input;
+  if (runtime !== "claude_code" && runtime !== "codex_local" && runtime !== "cursor_local") return {};
+
+  // Runner advertises read/write, not provider credentials. Match the frozen
+  // account and exact model together on one operator-attested Mac. A null
+  // model explicitly permits the CLI default, never an arbitrary model pin.
+  let inventory: unknown;
+  try {
+    inventory = JSON.parse(env.AGENT_DEALER_RUNNER_MAC_MODELS ?? "[]");
+  } catch {
+    return {};
+  }
+  if (!Array.isArray(inventory)) return {};
+  const account = capacityAccountKey(runtime, model);
+  const match = inventory.find(entry =>
+    entry?.account === account && entry.model === model &&
+    typeof entry.nodeId === "string" && entry.nodeId.trim() !== ""
+  );
+  if (!match) return {};
   return {
+    runnerNodeId: match.nodeId.trim(),
     portable: true,
     runnerWorkspace: "disposable-repo",
     runnerCapabilities: [...PORTABLE_RUNNER_CAPABILITIES],
@@ -300,6 +321,7 @@ export interface RunnerJobV1 {
   placement?: RunnerPlacement;
   /** Declared Runner capabilities (required for host:mac placement). */
   capabilities?: string[];
+  affinityNodeId?: string;
 }
 
 export interface RunnerJobResult {
@@ -595,7 +617,11 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     capabilities,
     labels: { host: placement === "host:mac" ? "mac" : "vps" },
   };
-  if (placement === "host:mac") constraints.remote = true;
+  if (placement === "host:mac") {
+    if (!job.affinityNodeId?.trim()) throw new Error("unsafe portable runner placement: missing compatible node");
+    constraints.remote = true;
+    constraints.affinityNodeId = job.affinityNodeId;
+  }
   return {
     contractVersion: "1.0.0",
     id: job.jobId,
@@ -1194,7 +1220,46 @@ function predecessorJobSawQueued(jobId: string | null, sessionId: string): boole
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+export const RUNNER_POLL_INTERVAL_ENV = "AGENT_DEALER_RUNNER_POLL_INTERVAL_MS";
+
+/**
+ * NOT-1391: default cadence for the Runner CLI poll loop in
+ * `createRemoteSpawn`. Each interval is one `agent-runner status` CLI
+ * invocation per active attempt, so the previous hard-coded 250 ms loop
+ * spawned several CLI processes per second per attempt. Two seconds keeps
+ * terminal delivery (a queued job's result is delivered on the poll after
+ * it terminates) prompt while cutting that CLI churn by an order of
+ * magnitude. Event cursors are unchanged: every poll still requests only
+ * events after the persisted cursor.
+ */
+export const DEFAULT_RUNNER_POLL_INTERVAL_MS = 2000;
+
+/**
+ * NOT-1391: resolve the Runner poll cadence. Precedence: an explicit
+ * `pollIntervalMs` option (production callers may set it; fixtures use tiny
+ * values with a virtual `pollSleep`) wins, then a valid positive
+ * `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`, then the 2s default. Unset,
+ * non-numeric, non-finite or non-positive values never busy-loop — they
+ * fall back to the default.
+ */
+export function resolveRunnerPollIntervalMs(
+  opts: { pollIntervalMs?: number } = {},
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  if (opts.pollIntervalMs !== undefined && Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0) {
+    return opts.pollIntervalMs;
+  }
+  const raw = env[RUNNER_POLL_INTERVAL_ENV]?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_RUNNER_POLL_INTERVAL_MS;
+}
+
 export interface RemoteSpawnOpts {
+  /** NOT-1391: poll cadence per active attempt; omit for the env-configured
+   * value (`AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`) or the 2s default. */
   pollIntervalMs?: number;
   /** NOT-1315 (repair): retry/poll scheduler seam (mirrors the verification
    * runner's `pollSleep`). Production sleeps for real; tests inject a gate
@@ -1291,6 +1356,7 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
     placement,
+    ...(placement === "host:mac" ? { affinityNodeId: input.runnerNodeId } : {}),
     capabilities: [...(input.runnerCapabilities ?? [])],
   };
 }
@@ -1304,7 +1370,7 @@ export function createRemoteSpawn(
   client: RunnerJobClient,
   opts: RemoteSpawnOpts = {}
 ): DeveloperSpawn {
-  const pollIntervalMs = opts.pollIntervalMs ?? 250;
+  const pollIntervalMs = resolveRunnerPollIntervalMs(opts);
   const pollSleep = opts.pollSleep ?? sleep;
   return async (input: DeveloperSpawnInput): Promise<DeveloperSpawnResult> => {
     const role: RunnerJobRole = input.role ?? "developer";

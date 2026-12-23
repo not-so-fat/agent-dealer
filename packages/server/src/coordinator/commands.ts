@@ -2739,11 +2739,16 @@ function applyEffect(
         idempotencyKey += `:retry-of:${causativeItemId}`;
       }
     }
+    // Setup failures spend the existing bounded infra budget. Persist
+    // the wait on the successor so a coordinator restart cannot skip it.
+    const setupRetry = (route.next === "retry_developer" || route.next === "retry_reviewer")
+      && route.reason.startsWith("run setup failed:");
     const next = enqueueWorkItem({
       issueId: issue.id,
       workflowInstanceId: instance.id,
       kind,
       round: issueNow.currentRound,
+      delayMs: setupRetry ? Math.min(600_000, 15_000 * 2 ** issue.infraAttempts) : 0,
       payload: {
         ...(effect.atHeadSha ? { inputSha: effect.atHeadSha } : {}),
         ...(effect.retryReason ? { retryReason: effect.retryReason } : {}),

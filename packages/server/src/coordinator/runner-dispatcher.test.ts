@@ -58,7 +58,9 @@ const { migrate } = await import("../db/index.js");
 const { createIssue } = await import("../repository/issues.js");
 const { createWorkerSession, getWorkerSession } = await import("../repository/worker-sessions.js");
 const {
+  DEFAULT_RUNNER_POLL_INTERVAL_MS,
   PORTABLE_RUNNER_CAPABILITIES,
+  RUNNER_POLL_INTERVAL_ENV,
   RunnerConfigError,
   RunnerTransientError,
   clearSubmittedRunnerJobsForTests,
@@ -68,6 +70,7 @@ const {
   publishRunnerBasePin,
   readRunnerState,
   resolveRunnerPlacement,
+  resolveRunnerPollIntervalMs,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
 
@@ -79,6 +82,7 @@ const SENTINEL_SECRET = "fixture-ambient-secret-do-not-forward";
 
 const RUNNER_ENV_KEYS = [
   "AGENT_DEALER_RUNNER_BIN",
+  "AGENT_DEALER_RUNNER_POLL_INTERVAL_MS",
   "AGENT_DEALER_RUNNER_PORTABLE",
   "AGENT_DEALER_RUNNER_REMOTE_URL",
   "AGENT_RUNNER_OWNER_ID",
@@ -322,6 +326,7 @@ beforeEach(() => {
   writeScripts({});
   setDown(false);
   process.env.AGENT_DEALER_RUNNER_BIN = fakeBin;
+  delete process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS;
   process.env.AGENT_DEALER_RUNNER_REMOTE_URL = remoteGit;
   delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
   process.env.AGENT_RUNNER_OWNER_ID = OWNER_ID;
@@ -761,6 +766,15 @@ test("missing grant reference fails closed with runner_auth_not_configured namin
   assert.equal(readState().calls.length, before2, "no CLI invocation without a grant id");
 });
 
+const portableEnv = {
+  AGENT_DEALER_RUNNER_PORTABLE: "1",
+  AGENT_DEALER_RUNNER_MAC_MODELS: JSON.stringify([
+    { nodeId: "node-mac-1", account: "claude_code", model: null },
+    { nodeId: "wrong-provider", account: "claude_code", model: "muse-ember-1.1" },
+    { nodeId: "ember-node", account: "claude_code_meta", model: "muse-ember-1.1" },
+  ]),
+} as NodeJS.ProcessEnv;
+
 test("placement matrix: portable coding attempt matches host:mac; control and local-path work stay host:vps", async () => {
   // Pure resolution matrix. Compatible capabilities are exactly what the
   // production nodes advertise (read/write).
@@ -793,9 +807,9 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   const portable = attemptSession();
   const fields = portableCodingAttemptFields(
     { checkoutKind: "managed", repo: "github.com/acme/app", baseSha: BASE_SHA, runtime: "claude_code" },
-    { AGENT_DEALER_RUNNER_PORTABLE: "1" } as NodeJS.ProcessEnv
+    portableEnv
   );
-  assert.deepEqual(fields, { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
+  assert.deepEqual(fields, { runnerNodeId: "node-mac-1", portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
   const portableResult = await remoteSpawn()(
     spawnInputFor(portable.session.id, portable.issue.id, { ...fields })
   );
@@ -805,6 +819,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   const portableWire = portableRun.job;
   assert.equal(portableWire.constraints.labels.host, "mac");
   assert.equal(portableWire.constraints.remote, true);
+  assert.equal(portableWire.constraints.affinityNodeId, "node-mac-1");
   assert.deepEqual(portableWire.constraints.capabilities, ["read", "write"]);
   assert.equal(portableRun.placedNodeId, "node-mac-1", "placement evaluator claimed the portable job on the Mac node");
   assert.equal(portableRun.adapterRuntime, "claude");
@@ -919,10 +934,15 @@ test("production portable opt-in helper supplies fields only for eligible manage
     baseSha: BASE_SHA,
     runtime: "claude_code",
   };
-  const on = { AGENT_DEALER_RUNNER_PORTABLE: "1" } as NodeJS.ProcessEnv;
+  const on = portableEnv;
   // Exactly the capabilities production nodes advertise (read/write):
   // requesting more would leave the job unclaimable on every node.
+  assert.deepEqual(portableCodingAttemptFields(eligible, { AGENT_DEALER_RUNNER_PORTABLE: "1" }), {});
+  assert.deepEqual(portableCodingAttemptFields(eligible, { ...on, AGENT_DEALER_RUNNER_MAC_MODELS: "bad" }), {});
+  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "unknown" }, on), {});
+  assert.equal(portableCodingAttemptFields({ ...eligible, model: "muse-ember-1.1" }, on).runnerNodeId, "ember-node");
   assert.deepEqual(portableCodingAttemptFields(eligible, on), {
+    runnerNodeId: "node-mac-1",
     portable: true,
     runnerWorkspace: "disposable-repo",
     runnerCapabilities: ["read", "write"],
@@ -933,6 +953,55 @@ test("production portable opt-in helper supplies fields only for eligible manage
   assert.deepEqual(portableCodingAttemptFields({ ...eligible, checkoutKind: "legacy_local" as const }, on), {}, "local-path work stays pinned");
   assert.deepEqual(portableCodingAttemptFields({ ...eligible, runtime: "muse_code" }, on), {}, "deck-bound muse runtime is not portable");
   assert.deepEqual(portableCodingAttemptFields({ ...eligible, baseSha: null }, on), {}, "no exact base SHA, no portable placement");
+});
+
+test("NOT-1391: Runner poll interval defaults to at least 2s and is configurable", async () => {
+  assert.ok(DEFAULT_RUNNER_POLL_INTERVAL_MS >= 2000, `default poll interval ${DEFAULT_RUNNER_POLL_INTERVAL_MS}ms is at least 2000ms`);
+  assert.equal(resolveRunnerPollIntervalMs({}, {}), DEFAULT_RUNNER_POLL_INTERVAL_MS);
+  assert.equal(
+    resolveRunnerPollIntervalMs({}, { [RUNNER_POLL_INTERVAL_ENV]: "3456" }),
+    3456,
+    "env configures the cadence",
+  );
+  assert.equal(
+    resolveRunnerPollIntervalMs({ pollIntervalMs: 7 }, { [RUNNER_POLL_INTERVAL_ENV]: "3456" }),
+    7,
+    "an explicit interval (fixtures) wins over env",
+  );
+  assert.equal(
+    resolveRunnerPollIntervalMs({}, { [RUNNER_POLL_INTERVAL_ENV]: "not-a-number" }),
+    DEFAULT_RUNNER_POLL_INTERVAL_MS,
+    "invalid env falls back to the default instead of busy-looping",
+  );
+
+  // Behavioural: with no explicit interval, the running poll waits on the
+  // resolved cadence before the terminal view is delivered (cursor intact).
+  const { issue, session } = attemptSession();
+  const sleeps: number[] = [];
+  let polls = 0;
+  const jobId = `dealer:${session.id}`;
+  const view = (status: "running" | "succeeded"): any => ({
+    jobId,
+    status,
+    cursor: status === "succeeded" ? 1 : 0,
+    events: status === "succeeded" ? [{ seq: 1, chunk: "done\n" }] : [],
+    queuedAtRunner: null,
+    result: status === "succeeded"
+      ? { ref: `refs/heads/runner/${issue.id}/${session.id}`, headSha: BASE_SHA, baseSha: BASE_SHA, exitCode: 0 }
+      : null,
+    error: null,
+  });
+  const spawn = createRemoteSpawn({
+    submit: async () => view("running"),
+    get: async () => (++polls === 1 ? view("running") : view("succeeded")),
+    cancel: async () => {},
+  }, {
+    pollSleep: async (ms: number) => { sleeps.push(ms); },
+  });
+  const result = await spawn(spawnInputFor(session.id, issue.id));
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(sleeps, [DEFAULT_RUNNER_POLL_INTERVAL_MS]);
+  assert.equal(readRunnerState(session.id)?.cursor, 1);
 });
 
 test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", () => {
