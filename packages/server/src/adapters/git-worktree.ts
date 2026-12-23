@@ -22,10 +22,7 @@ import { withRepoLock } from "../runners/process-registry.js";
 export const WORKTREES_DIR_NAME = ".agent-dealer-worktrees";
 
 /** Directory name for coordinator-staged CI visual artifacts inside a reviewer
- * worktree (NOT-384). The reviewer has no shell, so it cannot list the worktree
- * root itself — but its file tools read paths the prompt names, and only paths
- * inside the worktree are readable under Claude Code's `--restricted` file
- * confinement. The directory is untracked and ignored by `isWorktreeClean`
+ * worktree (NOT-384). The directory is untracked and ignored by `isWorktreeClean`
  * below, so staged evidence never reads as reviewer dirt. It only ever exists
  * in detached-HEAD reviewer checkouts (developer sessions never create it); a
  * developer-side file of the same hidden name would be ignored by the clean
@@ -1302,19 +1299,10 @@ export async function refExists(repo: string, ref: string): Promise<boolean> {
   }
 }
 
-/**
- * The base→head diff, computed by the coordinator (not the reviewer worker — a claude
- * reviewer has no Bash tool at all, see prompts.ts's module doc) and embedded in the
- * reviewer prompt. Both SHAs must already be present as objects in `worktreePath`'s repo
- * — true for a reviewer worktree, since it shares object storage with the repo the
- * developer round already fetched/merge-based against.
- */
-export async function diffShas(opts: { worktreePath: string; baseSha: string; headSha: string }): Promise<string> {
-  const { stdout } = await git(opts.worktreePath, ["diff", opts.baseSha, opts.headSha], {
-    // Collect large moves before the reviewer prompt applies its own truncation.
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  return stdout;
+/** Constant-size checkout evidence for the Runner reviewer. */
+export async function diffShortstat(opts: { worktreePath: string; baseSha: string; headSha: string }): Promise<string> {
+  const { stdout } = await git(opts.worktreePath, ["diff", "--shortstat", opts.baseSha, opts.headSha]);
+  return stdout.trim();
 }
 
 /**

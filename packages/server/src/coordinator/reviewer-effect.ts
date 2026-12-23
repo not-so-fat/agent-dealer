@@ -6,9 +6,8 @@
 // `registerEffectHandler("reviewer", ...)`.
 //
 // Unlike the developer effect, the reviewer never writes, pushes, or calls `gh` itself —
-// it only returns the JSON verdict `reviewer-result.ts` parses. Diff/checks/findings are
-// computed by this coordinator process and embedded in the prompt (see prompts.ts's
-// module doc: a read-only claude reviewer has no Bash to run `git diff` itself), and
+// it reads the pinned change locally and returns the verdict parsed by reviewer-result.ts.
+// The coordinator provides checkout evidence, checks and prior findings. All
 // publishing happens here, after the worker's session has already ended — the same
 // "credentialed effect never runs inside the worker's own process" boundary NOT-61 used
 // for push/PR-creation (see profile-snapshot.ts's `PermissionPolicy` doc comment).
@@ -29,7 +28,7 @@ import type { EffectContext } from "./effect-registry.js";
 import type { ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, formatDiffForPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, TOTAL_DIFF_LIMIT, type ReviewerVisualReviewRequirement } from "./prompts.js";
+import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
   evidenceAssessmentRecordsVisualNotRun,
@@ -63,7 +62,7 @@ import {
   listChangedFiles,
   mergeBase,
   fetchRef,
-  diffShas,
+  diffShortstat,
 } from "../adapters/git-worktree.js";
 import {
   ensureIssueRepoCheckout,
@@ -151,6 +150,8 @@ async function acquireOrAwaitPublication(workItemId: string, leaseToken: string)
 }
 
 export interface ReviewerEffectDeps {
+  listChangedFiles?: typeof listChangedFiles;
+  diffShortstat?: typeof diffShortstat;
   spawn: ReviewerSpawn;
   github: GithubAdapter;
   /** Test-only seam: fake `get_bound_deck` so a deckId-bearing profile can exercise the
@@ -164,7 +165,7 @@ export interface ReviewerEffectDeps {
   visualEvidenceFetcher?: VisualEvidenceFetcher | null;
 }
 
-// NOT-1302: flag-gated leased Runner dispatcher (local spawn when off).
+// Production review uses Runner only.
 const defaultDeps: ReviewerEffectDeps = { spawn: reviewerSpawnDispatcher, github: realGithubAdapter };
 
 const EVENT_FOR_VERDICT: Record<ReviewerVerdict, ReviewEvent> = {
@@ -187,32 +188,6 @@ async function bestEffortRemove(repo: string, worktreePath: string): Promise<voi
   } catch {
     // leave it for crash-recovery inspection — cleanup is a courtesy, not part of the contract
   }
-}
-
-/**
- * NOT-630 truncation policy: shippable approved stays approved; a reviewer's own blocking
- * findings take the normal repair path; every other incomplete review goes to the operator.
- */
-function applyTruncationVerdictPolicy(
-  result: ReviewerResult,
-  omittedPaths: string[]
-): { result: ReviewerResult; finalReviewReason?: string } {
-  const hasBlocking = result.findings.some((f) => f.severity === "blocking");
-
-  if (result.verdict === "approved" && !hasBlocking) {
-    return { result };
-  }
-
-  if (hasBlocking) {
-    const { productScopeQuestion: _drop, ...rest } = result;
-    return { result: { ...rest, verdict: "changes_requested" } };
-  }
-
-  const paths = omittedPaths.length > 0 ? omittedPaths.join(", ") : "(unlisted omitted files)";
-  return {
-    result,
-    finalReviewReason: `Diff exceeds the reviewer limit (${TOTAL_DIFF_LIMIT.toLocaleString("en-US")} characters); not reviewed: ${paths}`,
-  };
 }
 
 function readImplementationConclusion(issueId: string): string | null {
@@ -359,8 +334,6 @@ export async function runReviewerEffect(
 
   let worktreePath: string;
   let result: ReviewerResult;
-  let truncationFinalReviewReason: string | undefined;
-  let truncationOmittedPaths: string[] | undefined;
   let workerAuthority: {
     mcpConfigPath: string;
     mcpEnv?: Record<string, string>;
@@ -493,14 +466,19 @@ export async function runReviewerEffect(
     // baseSha could describe a different head than the one this session is pinned to.
     await fetchRef(worktreePath, baseBranch);
     baseSha = await mergeBase({ repo: worktreePath, base: `origin/${baseBranch}`, head: headSha });
-    const diff = await diffShas({ worktreePath, baseSha, headSha });
-    const { truncated: diffTruncated, omittedPaths } = formatDiffForPrompt(diff);
-    // NOT-384: SHA-bound CI visual evidence for this head (never throws —
-    // every failure mode resolves to `missing` with a reason, and a missing
-    // or failed capture never counts as a visual pass).
-    const changedFiles = await listChangedFiles({ worktreePath, baseSha, headSha }).catch(() => null);
+    const pair = { worktreePath, baseSha, headSha };
+    let changedFiles: string[];
+    let shortstat: string;
+    try {
+      changedFiles = await (deps.listChangedFiles ?? listChangedFiles)(pair);
+      shortstat = await (deps.diffShortstat ?? diffShortstat)(pair);
+    } catch (err) {
+      await bestEffortRemove(repoPath, worktreePath);
+      const message = err instanceof Error ? err.message : String(err);
+      return { kind: "session_failed", reason: `reviewer change set could not be computed: ${message}` };
+    }
     // NOT-1087 repair round 3: the visual-review requirement is computed here
-    // (changed files ∪ diff paths, plus the screenshots-mention trigger) and
+    // (changed files plus the screenshots-mention trigger) and
     // handed to evidence resolution, so a criteria-only or non-workflow-path
     // UI change records a pair hold instead of legacy `not_applicable`, and
     // a 1440px+390px CI capture set cannot read as the desktop/375 pair.
@@ -512,8 +490,7 @@ export async function runReviewerEffect(
     repoHasWebSurface = repositoryHasWebSurface(worktreePath);
     visualReview = reviewerVisualReviewRequirement({
       acceptanceCriteria: taskSnapshot.acceptanceCriteria,
-      changedFiles: changedFiles ?? undefined,
-      diff,
+      changedFiles,
       repoHasWebSurface,
     });
     const developerScreenshotNames =
@@ -573,9 +550,7 @@ export async function runReviewerEffect(
     // reader; absent/unusable reads as its state). When its recorded head
     // differs from the reviewed head, compute the recorded..reviewed changed
     // files here (`listChangedFiles` — both sides of renames/deletions, so a
-    // listed test file renamed away after recording still reads as changed)
-    // — the shell-less reviewer receives only the base-to-head diff and
-    // cannot judge the stale-proof exception itself.
+    // listed test file renamed away after recording still reads as changed).
     // A failed diff (recorded SHA unavailable in this worktree) reads as
     // null so the prompt renders the proof unverifiable, never acceptable.
     const redFirstProof = readRedFirstProof(issue.id);
@@ -597,7 +572,7 @@ export async function runReviewerEffect(
       round: workItem.round,
       baseSha,
       headSha,
-      diff,
+      shortstat,
       implementationConclusion: readImplementationConclusion(issue.id),
       checksSummary: readChecksSummary(issue.id),
       findings: openFindings.length ? openFindings : undefined,
@@ -606,7 +581,7 @@ export async function runReviewerEffect(
       guidance: guidance.length ? guidance : undefined,
       operatorCriteria: operatorCriteria.length > 0 ? operatorCriteria : undefined,
       visualEvidence,
-      changedFiles: changedFiles ?? undefined,
+      changedFiles,
       repoHasWebSurface,
       developerVisualScreenshots,
       visualQa: visualQaRecord ? { record: visualQaRecord, pinnedHeadSha: headSha } : undefined,
@@ -837,9 +812,7 @@ export async function runReviewerEffect(
       blobPath: spawned.logPath,
     });
 
-    // Preserve the reviewer's own findings on a truncated diff so NOT-630 can distinguish
-    // them from normalizeReviewer's synthetic bare-escalate repair finding.
-    const parsed = parseReviewerResult(spawned.transcript, { normalize: !diffTruncated });
+    const parsed = parseReviewerResult(spawned.transcript);
     if (!parsed) {
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "session_failed" };
@@ -855,27 +828,6 @@ export async function runReviewerEffect(
     }
     result = parsed;
 
-    // NOT-630: persist truncation evidence; keep shippable approved and genuine blockers,
-    // but send every other incomplete review to a final_review operator action.
-    if (diffTruncated) {
-      const reportedVerdict = result.verdict;
-      const policy = applyTruncationVerdictPolicy(result, omittedPaths);
-      result = policy.result;
-      truncationFinalReviewReason = policy.finalReviewReason;
-      truncationOmittedPaths = omittedPaths;
-      createIssueArtifact({
-        issueId: issue.id,
-        workerSessionId: sessionId,
-        kind: "diff_truncated_evidence",
-        author: "system",
-        content: {
-          reportedVerdict,
-          overriddenTo: result.verdict,
-          diffCharLimit: TOTAL_DIFF_LIMIT,
-          omittedPaths,
-        },
-      });
-    }
 
     // NOT-1087 operator round: the post-verdict hold/judged record used to
     // persist here, BEFORE publication ownership was resolved — a losing
@@ -937,21 +889,18 @@ export async function runReviewerEffect(
       // attempt, or the winner itself failed) has nothing safe to report — escalate.
       if (claim.row?.state === "published" && claim.row.resultJson) {
         const winnerParsed = ReviewerResultSchema.parse(JSON.parse(claim.row.resultJson));
-        const winnerPolicy: { result: ReviewerResult; finalReviewReason?: string } = truncationOmittedPaths
-          ? applyTruncationVerdictPolicy(winnerParsed, truncationOmittedPaths)
-          : { result: normalizeReviewerResult(winnerParsed) };
+        const winner = normalizeReviewerResult(winnerParsed);
         // NOT-1087 operator round: this attempt's own pre-spawn resolution
         // record may be the latest `visual_evidence` row now, sitting on top
         // of the winner's post-verdict hold/judged record. Re-persist the
         // winner's authoritative record so the merge gate reads the
         // published approval's evidence state, never this loser's.
-        if (visualReview?.required && winnerPolicy.result.verdict === "approved") {
+        if (visualReview?.required && winner.verdict === "approved") {
           republishAuthoritativeVisualReviewRecord({ issueId: issue.id, headSha });
         }
         return {
           kind: "verdict",
-          result: winnerPolicy.result,
-          ...(winnerPolicy.finalReviewReason ? { finalReviewReason: winnerPolicy.finalReviewReason } : {}),
+          result: winner,
         };
       }
       return { kind: "publish_failed" };
@@ -996,7 +945,6 @@ export async function runReviewerEffect(
     return {
       kind: "verdict",
       result,
-      ...(truncationFinalReviewReason ? { finalReviewReason: truncationFinalReviewReason } : {}),
     };
   } catch {
     await bestEffortRemove(repoPath, worktreePath);
