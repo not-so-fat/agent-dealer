@@ -1439,7 +1439,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let succOutcome: any;
   try {
-    succOutcome = await runDeveloperEffect(succCtx as any, { deckCallTool: succDeckCallTool as any, spawn: succSpawn as any, github: succGithub as any });
+    succOutcome = await runDeveloperEffect(succCtx as any, { spawn: succSpawn as any, github: succGithub as any });
   } finally {
     globalThis.setInterval = realSetInterval;
   }
@@ -1574,7 +1574,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     signal: new AbortController().signal,
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const effOutcome = await runDeveloperEffect(effCtx as any, { deckCallTool: okDeckCallTool as any, spawn: effSpawn as any, github: effGithub as any });
+  const effOutcome = await runDeveloperEffect(effCtx as any, { spawn: effSpawn as any, github: effGithub as any });
   assert.equal(effCtx.signal.aborted, false, "heartbeat abort never fired — the token fence, not the abort, stopped publication");
   assert.equal(effOutcome.kind, "session_failed", `stale Runner completion must not reach handoff (${JSON.stringify(effOutcome)})`);
   assert.match((effOutcome as { reason?: string }).reason ?? "", /lease/i, "rejection names the lost lease");
@@ -1669,7 +1669,7 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     signal: new AbortController().signal,
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const expOutcome = await runDeveloperEffect(expCtx as any, { deckCallTool: expDeckCallTool as any, spawn: expSpawn as any, github: expGithub as any });
+  const expOutcome = await runDeveloperEffect(expCtx as any, { spawn: expSpawn as any, github: expGithub as any });
   assert.equal(expOutcome.kind, "session_failed", `expired-before-reclaim completion must not reach handoff (${JSON.stringify(expOutcome)})`);
   assert.match((expOutcome as { reason?: string }).reason ?? "", /lease/i, "rejection names the lost lease");
   assert.equal(expPrCreates, 0, "expired-lease completion opened no PR");

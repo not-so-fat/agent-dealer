@@ -88,10 +88,6 @@ after(() => {
 });
 
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-}));
 
 async function makeIssue(): Promise<string> {
   const dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
@@ -205,7 +201,7 @@ test("NOT-172: failed attempt waste + commit reuse on the retry", async () => {
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: usageLog(200, 60, 0.5), timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: flakySpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: flakySpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -270,7 +266,7 @@ test("NOT-172: salvage tip records a salvage-origin commit checkpoint", async ()
     return { exitCode: 1, transcript: "boom", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: crashingDirtySpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: crashingDirtySpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -293,7 +289,7 @@ test("NOT-172: salvage after an observed commit keeps both commit evidences", as
     return { exitCode: 1, transcript: "boom", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitThenCrashDirtySpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: commitThenCrashDirtySpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -321,7 +317,7 @@ test("NOT-172: clean handoff records commit, receipt, and branch-pushed checkpoi
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath, timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: greenSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: greenSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -359,7 +355,7 @@ test("NOT-172: session-end fallback observes the first commit against the input-
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: slowSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: slowSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -382,7 +378,7 @@ test("NOT-172: an empty retry records cold, not reused", async () => {
   const issueId = await makeIssue();
   const noopSpawn: SpawnFn = async () => ({ exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false });
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: noopSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: noopSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -427,7 +423,7 @@ test("NOT-172: publish-only recovery reuses without spawning and wastes no agent
     throw new Error("a republish must never spawn an agent session");
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github: fakeGithub(), deckCallTool: okDeckCallTool })
+    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github: fakeGithub() })
   );
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing");

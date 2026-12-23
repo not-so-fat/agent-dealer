@@ -1212,17 +1212,16 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
 
   test("a session that runs its shell command is capable", async () => {
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-default-${randomUUID()}.json`);
-    // NOT-1338 repair: the default verify hook returns ok without a grant,
-    // so the probe session issues locally inside runMuseDeveloperSession —
-    // a successful probe must still revoke that grant (named issuer).
+    // NOT-1392: the probe session issues no grant at all — deckId headers
+    // are the whole Deck input (the named issuer is asserted untouched).
     const probeGrants = createFakeWorkerDeckGrantIssuer();
     assert.deepEqual(
       await probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { grantIssuer: probeGrants }),
       { status: "capable" }
     );
     assert.equal(recordedLaunchModel(record), SPARK, "no model -> Spark fallback in the actual launch");
-    assert.deepEqual(probeGrants.issuedIds.length, 1, "probe issued exactly one local grant");
-    assert.deepEqual(probeGrants.cleanupIds, probeGrants.issuedIds, "successful probe revokes its locally issued grant");
+    assert.deepEqual(probeGrants.issuedIds, [], "probe session issued no local grant");
+    assert.deepEqual(probeGrants.cleanupIds, probeGrants.issuedIds, "no grant cleanup to revoke");
     assert.deepEqual(probeGrants.pendingIds, [], "successful probe leaves no pending cleanup");
     // NOT-1338 repair r3: a revocation storage failure (no durable pending
     // row) must override the capable verdict — never report capable over a
