@@ -250,6 +250,34 @@ export async function readPrBodyForReview(
 }
 
 /**
+ * NOT-1403: terminal (`success`/`failure`) checks evidence recorded for the
+ * pinned head, or null when absent, stale (another head), or non-terminal
+ * (skipped/none). Mirrors {@link readChecksSummary}'s head pin.
+ */
+function terminalChecksSnapshotForHead(issueId: string, pinnedHeadSha: string): "success" | "failure" | null {
+  const artifact = latestIssueArtifact(issueId, "checks_evidence");
+  if (!artifact?.contentJson) return null;
+  try {
+    const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string };
+    if (data.headSha && data.headSha !== pinnedHeadSha) return null;
+    return data.snapshot === "success" || data.snapshot === "failure" ? data.snapshot : null;
+  } catch {
+    return null;
+  }
+}
+
+/** NOT-311-shaped anchor carried in a deferred item's payload: when present, this attempt is resuming a CI wait. */
+function checksWaitStartedAtFromPayload(payloadJson: string | null): string | null {
+  if (!payloadJson) return null;
+  try {
+    const v = (JSON.parse(payloadJson) as { checksWaitStartedAt?: unknown }).checksWaitStartedAt;
+    return typeof v === "string" && v ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * NOT-1403: backstop promotion before final review. The developer poll
  * normally promotes an existing draft at publish; a draft that still reaches
  * review (a head pushed by a repair/sync path, a PR re-drafted by hand, an
@@ -258,15 +286,32 @@ export async function readPrBodyForReview(
  * waited out before visual evidence resolves and the prompt is built, so
  * the reviewer and the `[ci]` criteria judge real CI for the pinned head.
  *
- * Best-effort by design: any failure (adapter without `markPrReady`, an
- * unreadable or moved PR, a poll that never leaves the stale skipped
- * snapshot) leaves the recorded evidence untouched and the review proceeds
- * on it — the prompt renders a skipped snapshot honestly as never passing,
- * and the merge-time ready gate remains the fail-closed backstop. A
- * completed poll (success or failure) is persisted as fresh
- * `checks_evidence` pinned to the reviewed head, replacing the stale one.
+ * Fail-closed once the promotion path is engaged (an adapter with
+ * `markPrReady`, or a resumed `checks_pending` deferral whose payload
+ * carries `checksWaitStartedAt`): a failed ready operation, a poll read
+ * failure, a timeout/abort, or a poll that never leaves the stale skipped
+ * snapshot returns `wait` — the caller defers the reviewer item
+ * (`checks_pending`, backoff + the normal CI-wait ceiling) instead of
+ * spawning final review on old or absent evidence. The deferred retry
+ * re-enters here with the PR already ready and re-polls. A completed poll
+ * (success or failure) is persisted as fresh `checks_evidence` pinned to
+ * the reviewed head, replacing the stale one, and only then proceeds.
+ *
+ * Not engaged (proceeds exactly as before): no PR number, a PR whose head
+ * already moved (the post-spawn stale check owns that outcome), an
+ * already-ready PR with no wait to resume (its developer-poll evidence —
+ * including a genuinely skipped terminal snapshot, which the prompt
+ * renders as never passing — stands), an unreadable PR with terminal
+ * evidence already recorded for this head (the post-spawn re-verification
+ * owns publication), and legacy adapters without `markPrReady` at all
+ * (the production adapter always has it; those fakes never engaged the
+ * promotion path).
  */
-async function promoteDraftPrForReview(opts: {
+type ReadyHeadChecksGate =
+  | { action: "proceed"; promoted: boolean }
+  | { action: "wait"; reason: string; prNumber: number; waitStartedAt: string };
+
+async function awaitReadyHeadChecksForReview(opts: {
   github: GithubAdapter;
   cwd: string;
   prNumber: number | null;
@@ -274,38 +319,90 @@ async function promoteDraftPrForReview(opts: {
   issueId: string;
   sessionId: string;
   signal?: AbortSignal;
-}): Promise<boolean> {
-  if (opts.prNumber == null || !opts.github.markPrReady) return false;
-  let view;
+  resumeWaitStartedAt: string | null;
+}): Promise<ReadyHeadChecksGate> {
+  const waitStartedAt = opts.resumeWaitStartedAt ?? new Date().toISOString();
+  if (opts.prNumber == null) return { action: "proceed", promoted: false };
+  const prNumber = opts.prNumber;
+  const wait = (reason: string): ReadyHeadChecksGate => ({ action: "wait", reason, prNumber, waitStartedAt });
+  const resumed = opts.resumeWaitStartedAt != null;
+
+  let view: Awaited<ReturnType<GithubAdapter["viewPr"]>> = null;
+  let viewFailed = false;
   try {
-    view = await opts.github.viewPr({ cwd: opts.cwd, number: opts.prNumber });
+    view = await opts.github.viewPr({ cwd: opts.cwd, number: prNumber });
   } catch {
-    return false;
+    viewFailed = true;
   }
-  if (!view || !view.isDraft || view.headRefOid !== opts.headSha) return false;
+  // A moved head is the stale outcome's business, not a CI wait: the
+  // reviewer is pinned to `headSha` locally and the post-spawn
+  // re-verification reports the move (spawn wasted, verdict never
+  // published) exactly as before this gate existed.
+  if (view && view.headRefOid !== opts.headSha) return { action: "proceed", promoted: false };
+  if (view && !view.isDraft && !resumed) return { action: "proceed", promoted: false };
+  if ((viewFailed || !view) && !resumed) {
+    // Unreadable PR: with terminal evidence for this head already recorded
+    // the review can proceed and the post-spawn re-verification owns
+    // publication failure; without it, there is no evidence a draft was
+    // ever promoted to wait on — defer rather than guess.
+    if (terminalChecksSnapshotForHead(opts.issueId, opts.headSha)) return { action: "proceed", promoted: false };
+    return wait(`Waiting for CI (could not read PR #${prNumber} before review) - no attempt spent`);
+  }
+
+  let promoted = false;
+  if (view?.isDraft) {
+    if (!opts.github.markPrReady) {
+      // Legacy adapter without the promotion method (never the production
+      // adapter): the pre-NOT-1403 no-op, unless a prior deferral already
+      // engaged the wait, in which case the poll below still runs.
+      if (!resumed) return { action: "proceed", promoted: false };
+    } else {
+      try {
+        await opts.github.markPrReady({ cwd: opts.cwd, number: prNumber });
+        promoted = true;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return wait(
+          `Waiting for CI (could not mark draft PR #${prNumber} ready before review: ${detail.slice(0, 200)}) - no attempt spent`
+        );
+      }
+    }
+  }
+
+  let poll: Awaited<ReturnType<typeof pollPrChecksDetailed>> | null = null;
+  let pollError: string | null = null;
   try {
-    await opts.github.markPrReady({ cwd: opts.cwd, number: opts.prNumber });
-  } catch {
-    return false;
+    poll = await pollPrChecksDetailed(opts.github, {
+      cwd: opts.cwd,
+      timeoutMs: reviewerEffectConfig.checksPollTimeoutMs,
+      intervalMs: reviewerEffectConfig.checksPollIntervalMs,
+      signal: opts.signal,
+      number: prNumber,
+      acceptSkipped: false,
+    });
+  } catch (err) {
+    pollError = err instanceof Error ? err.message : String(err);
   }
-  const poll = await pollPrChecksDetailed(opts.github, {
-    cwd: opts.cwd,
-    timeoutMs: reviewerEffectConfig.checksPollTimeoutMs,
-    intervalMs: reviewerEffectConfig.checksPollIntervalMs,
-    signal: opts.signal,
-    number: opts.prNumber,
-    acceptSkipped: false,
-  }).catch(() => null);
   if (poll && (poll.result === "success" || poll.result === "failure")) {
     createIssueArtifact({
       issueId: opts.issueId,
       workerSessionId: opts.sessionId,
       kind: "checks_evidence",
       author: "system",
-      content: { snapshot: poll.result, prNumber: opts.prNumber, headSha: opts.headSha },
+      content: { snapshot: poll.result, prNumber, headSha: opts.headSha },
     });
+    return { action: "proceed", promoted };
   }
-  return true;
+  if (pollError) {
+    return wait(
+      `Waiting for CI (ready-head checks could not be read for PR #${prNumber}: ${pollError.slice(0, 200)}) - no attempt spent`
+    );
+  }
+  if (poll?.aborted) {
+    return wait(`Waiting for CI (ready-head checks wait interrupted for PR #${prNumber}) - no attempt spent`);
+  }
+  const last = poll?.lastSnapshot ? ` (last snapshot: ${poll.lastSnapshot})` : "";
+  return wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`);
 }
 
 /**
@@ -561,17 +658,34 @@ export async function runReviewerEffect(
     // checks waited out BEFORE visual evidence resolves (a ready-triggered
     // Visual run is then visible to resolution) and before the prompt is
     // built, so final review receives completed checks for the pinned head.
-    if (
-      await promoteDraftPrForReview({
-        github: deps.github,
-        cwd: worktreePath,
-        prNumber: issue.prNumber,
+    // Repair round: once that promotion/wait path is engaged, an incomplete
+    // ready-head poll (skipped/timeout/abort/read failure/failed ready)
+    // defers this reviewer item as `checks_pending` — final review never
+    // spawns on stale or absent evidence, and no attempt is spent. The
+    // deferred retry re-enters here via the payload's `checksWaitStartedAt`
+    // anchor and re-polls the now-ready PR.
+    const readyHeadGate = await awaitReadyHeadChecksForReview({
+      github: deps.github,
+      cwd: worktreePath,
+      prNumber: issue.prNumber,
+      headSha,
+      issueId: issue.id,
+      sessionId,
+      signal: ctx.signal,
+      resumeWaitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson),
+    });
+    if (readyHeadGate.action === "wait") {
+      await bestEffortRemove(repoPath, worktreePath);
+      return {
+        kind: "checks_pending",
+        reason: readyHeadGate.reason,
+        branch: issue.branch ?? `issue-${issue.id}`,
+        prNumber: readyHeadGate.prNumber,
         headSha,
-        issueId: issue.id,
-        sessionId,
-        signal: ctx.signal,
-      })
-    ) {
+        waitStartedAt: readyHeadGate.waitStartedAt,
+      };
+    }
+    if (readyHeadGate.promoted) {
       milestone("checks.started", `Reviewer · marked draft PR ready; waiting on ready-head checks (round ${round})`, {
         prNumber: issue.prNumber,
         headSha: headSha.slice(0, 8),

@@ -677,6 +677,101 @@ test("NOT-1403: an existing draft PR is marked ready before review and the revie
   );
 });
 
+test("NOT-1403 repair: ready-head checks that never complete defer review instead of spawning on stale evidence", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  let draft = false;
+  let markReadyCalls = 0;
+  const view = github.viewPr;
+  github.viewPr = async (input) => {
+    const pr = await view(input);
+    return pr && { ...pr, isDraft: draft };
+  };
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    draft = false;
+  };
+  await advanceToReviewing(issueId, github);
+  const headSha = getIssue(issueId)!.headSha!;
+  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxFactory = reviewerCtxFactory(issueId);
+  setWorkItemLease(item.id, "token-checks-wait");
+
+  let spawnCalls = 0;
+  const spySpawn: ReviewerSpawnFn = async (input) => {
+    spawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+
+  // The PR was re-drafted by hand after the developer handoff, and marking
+  // it ready itself fails: review must wait (checks_pending deferral),
+  // never spawn on the previously recorded evidence.
+  draft = true;
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    throw new Error("gh pr ready failed");
+  };
+  const failedReady = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spySpawn,
+    github,
+  });
+  assert.equal(failedReady.kind, "checks_pending", "a failed ready operation defers review");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn when ready-head checks are unproven");
+  if (failedReady.kind === "checks_pending") {
+    assert.deepEqual(
+      routeReviewerOutcome(failedReady, { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3 }, headSha),
+      { next: "defer_work", reason: failedReady.reason }
+    );
+  }
+
+  // Ready promotion succeeds but no ready-head run ever starts (the rollup
+  // keeps showing the stale skipped draft snapshot): still no spawn.
+  github.markPrReady = async () => {
+    markReadyCalls++;
+    draft = false;
+  };
+  github.checksSnapshot = async () => "skipped";
+  const skippedWait = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    deckCallTool: okDeckCallTool,
+    spawn: spySpawn,
+    github,
+  });
+  assert.equal(skippedWait.kind, "checks_pending", "a persistent skipped snapshot after ready defers review");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn on a stale skipped snapshot");
+  assert.ok(markReadyCalls >= 2, "coordinator attempted the draft→ready promotion");
+
+  // The deferred retry (payload carries checksWaitStartedAt) re-polls the
+  // now-ready PR and only then spawns, with completed checks for the
+  // pinned head in the prompt.
+  github.checksSnapshot = async () => "success";
+  let captured = "";
+  const capturing: ReviewerSpawnFn = async (input) => {
+    captured = input.prompt;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const retryCtx = ctxFactory("token-checks-wait");
+  const waitStartedAt = skippedWait.kind === "checks_pending" ? skippedWait.waitStartedAt : new Date().toISOString();
+  retryCtx.workItem = {
+    ...retryCtx.workItem,
+    payloadJson: JSON.stringify({
+      ...(JSON.parse(retryCtx.workItem.payloadJson ?? "{}") as Record<string, unknown>),
+      checksWaitStartedAt: waitStartedAt,
+    }),
+  };
+  const retried = await runReviewerEffect(retryCtx, { deckCallTool: okDeckCallTool, spawn: capturing, github });
+  assert.equal(retried.kind, "verdict");
+  assert.ok(
+    captured.includes(`success (at ${headSha.slice(0, 8)})`),
+    "the deferred retry reviews only with completed checks for the pinned head"
+  );
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "operator_verification").length,
+    0,
+    "waiting for ready-head CI never raises an operator_verification action"
+  );
+});
+
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub({ checks: "skipped" });

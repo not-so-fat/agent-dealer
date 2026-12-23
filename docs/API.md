@@ -100,7 +100,13 @@ Notes on the table:
   Required checks skipped on a draft therefore never raise an
   `operator_verification` action and never pass a gate; if ready alone
   starts no run, the wait defers under the normal CI-wait ceiling instead
-  of handing skipped evidence to review.
+  of handing skipped evidence to review. That deferral also covers the
+  pre-review backstop: when a draft promoted before final review still
+  shows no completed ready-head result (persistent skipped snapshot,
+  poll timeout/abort/read failure, or a failed `gh pr ready`), the
+  reviewer item defers as `checks_pending` and re-polls on retry rather
+  than spawning a review on stale or absent evidence — only a completed
+  success/failure poll for the pinned head lets final review start.
 - `push_with_lease` runs `git` before anything resolves, so it only
   completes through the async resolver; the sync entry point answers `409`
   telling the caller to use it.
