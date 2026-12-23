@@ -1220,7 +1220,46 @@ function predecessorJobSawQueued(jobId: string | null, sessionId: string): boole
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+export const RUNNER_POLL_INTERVAL_ENV = "AGENT_DEALER_RUNNER_POLL_INTERVAL_MS";
+
+/**
+ * NOT-1391: default cadence for the Runner CLI poll loop in
+ * `createRemoteSpawn`. Each interval is one `agent-runner status` CLI
+ * invocation per active attempt, so the previous hard-coded 250 ms loop
+ * spawned several CLI processes per second per attempt. Two seconds keeps
+ * terminal delivery (a queued job's result is delivered on the poll after
+ * it terminates) prompt while cutting that CLI churn by an order of
+ * magnitude. Event cursors are unchanged: every poll still requests only
+ * events after the persisted cursor.
+ */
+export const DEFAULT_RUNNER_POLL_INTERVAL_MS = 2000;
+
+/**
+ * NOT-1391: resolve the Runner poll cadence. Precedence: an explicit
+ * `pollIntervalMs` option (production callers may set it; fixtures use tiny
+ * values with a virtual `pollSleep`) wins, then a valid positive
+ * `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`, then the 2s default. Unset,
+ * non-numeric, non-finite or non-positive values never busy-loop — they
+ * fall back to the default.
+ */
+export function resolveRunnerPollIntervalMs(
+  opts: { pollIntervalMs?: number } = {},
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  if (opts.pollIntervalMs !== undefined && Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0) {
+    return opts.pollIntervalMs;
+  }
+  const raw = env[RUNNER_POLL_INTERVAL_ENV]?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_RUNNER_POLL_INTERVAL_MS;
+}
+
 export interface RemoteSpawnOpts {
+  /** NOT-1391: poll cadence per active attempt; omit for the env-configured
+   * value (`AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`) or the 2s default. */
   pollIntervalMs?: number;
   /** NOT-1315 (repair): retry/poll scheduler seam (mirrors the verification
    * runner's `pollSleep`). Production sleeps for real; tests inject a gate
@@ -1331,7 +1370,7 @@ export function createRemoteSpawn(
   client: RunnerJobClient,
   opts: RemoteSpawnOpts = {}
 ): DeveloperSpawn {
-  const pollIntervalMs = opts.pollIntervalMs ?? 250;
+  const pollIntervalMs = resolveRunnerPollIntervalMs(opts);
   const pollSleep = opts.pollSleep ?? sleep;
   return async (input: DeveloperSpawnInput): Promise<DeveloperSpawnResult> => {
     const role: RunnerJobRole = input.role ?? "developer";
