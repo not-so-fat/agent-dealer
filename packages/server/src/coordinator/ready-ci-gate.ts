@@ -71,6 +71,19 @@
 // (its run cancelled by concurrency) is `head_moved`, never `ci_failed`;
 // same-head red keeps today's prompt `ci_failed`.
 //
+// NOT-1406: a concurrency-cancelled run at the ready head is not red CI.
+// Two `pull_request` events at the same head can make the workflow's
+// concurrency group cancel the first run while its duplicate passes at that
+// exact head; the cancelled run then never counts as a failure and the
+// successful duplicate counts for its workflow (even when the cancelled run
+// was the one first observed pending). A workflow whose only fresh run(s)
+// at the head are cancelled never reports "Ready-head CI failed"/red: the
+// gate keeps waiting for a fresh run inside the window, and at the deadline
+// reports the run as cancelled (`ci_unavailable`), so an operator retry can
+// pick up a later run. A genuinely failed (non-cancelled) run at the head
+// still holds promptly as `ci_failed`, and a cancelled run whose head has
+// moved still routes as `head_moved`.
+//
 // NOT-1060: every PR view also reads `baseRefName`, and the live target must
 // still equal the approved branch (`opts.baseRef`) — at entry (before any
 // promotion), on the wait's re-reads, and after a green wait. A maintainer
@@ -828,6 +841,12 @@ async function waitForRequiredRuns(
   let lastFresh: ReadyCiRun[] = [];
   let lastError: string | null = null;
   let lastReadOk = false;
+  // NOT-1406 (review nit): the cancelled-head re-read below only needs to run
+  // when the set of cancelled run ids changes — a same-head concurrency
+  // cancellation otherwise persists for the whole window and would cost one
+  // extra PR read per poll. A head that moves later with the cancelled set
+  // unchanged is still caught by the deadline / green-break re-reads.
+  let lastCheckedCancelledKey: string | null = null;
   for (;;) {
     try {
       const runs = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
@@ -835,6 +854,24 @@ async function waitForRequiredRuns(
       lastReadOk = true;
       lastFresh = runs.filter((r) => !pre.has(r.id) && (r.event == null || r.event === "pull_request"));
       const polledAt = now();
+      // NOT-1406: release pins for cancelled runs in a separate pass BEFORE
+      // the pin loop below. GitHub lists newest runs first, so on the poll
+      // where the pinned run is first seen cancelled, the pending duplicate
+      // is iterated before the cancelled run — releasing only in the pin
+      // loop would skip the duplicate (old pin still present) and pin it
+      // only on the next poll, which past the deadline (NOT-1044 past-window
+      // tracking) would leave `presentTracked` empty and fall through to a
+      // `ci_unavailable` timeout while the duplicate is still running.
+      // Releasing here lets the duplicate pin on this same poll. A settled
+      // non-cancelled verdict (green or red) keeps its pin exactly as before.
+      for (const r of lastFresh) {
+        if (r.status === "completed" && r.conclusion === "cancelled") {
+          trackedPending.delete(r.id);
+          for (const [name, pinnedId] of pinnedIdByName) {
+            if (pinnedId === r.id) pinnedIdByName.delete(name);
+          }
+        }
+      }
       for (const r of lastFresh) {
         if (r.status === "completed") {
           trackedPending.delete(r.id);
@@ -882,14 +919,18 @@ async function waitForRequiredRuns(
       // observes it, even while another fresh run (e.g. path-filtered Visual)
       // is still queued/in-progress. Nesting this under "all fresh completed"
       // delayed the hold to the ceiling and misreported it as a timeout.
+      // NOT-1406: a `cancelled` conclusion is excluded — a concurrency
+      // cancellation at this head (its duplicate superseded it) is not red
+      // CI. Genuinely failed conclusions still hold promptly below.
       const failed = lastFresh.filter(
         (r) =>
           r.status === "completed" &&
+          r.conclusion !== "cancelled" &&
           !OK_CONCLUSIONS.has(r.conclusion ?? "") &&
           !NEUTRAL_CONCLUSIONS.has(r.conclusion ?? "")
       );
       if (failed.length > 0) {
-        const moved = await headMovedOutcome("while ready-head CI ran (a failed/cancelled run no longer belongs to the approved head)");
+        const moved = await headMovedOutcome("while ready-head CI ran (a failed run no longer belongs to the approved head)");
         if (moved) return moved;
         const names = failed.map((r) => `${r.name ?? "run"} #${r.id} (${r.conclusion ?? "no conclusion"})`);
         const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
@@ -901,6 +942,7 @@ async function waitForRequiredRuns(
           headSha: head,
         };
       }
+      const cancelled = lastFresh.filter((r) => r.status === "completed" && r.conclusion === "cancelled");
       const completed = lastFresh.every((r) => r.status === "completed");
       // NOT-1044: once a required workflow's pending run is pinned, only
       // that exact run id completing green satisfies it — a different run
@@ -916,6 +958,24 @@ async function waitForRequiredRuns(
         );
       });
       if (lastFresh.length > 0 && completed && requiredGreen) break;
+      // NOT-1406/NOT-1050: a cancelled run alone never holds as red — the
+      // wait continues for a fresh (duplicate) run, and the deadline verdict
+      // below reports it as cancelled. But a cancellation because the head
+      // moved keeps its existing prompt `head_moved` routing (checked here
+      // so it is never delayed to the deadline); on the same head this
+      // re-read proves nothing and the wait simply continues. When the
+      // green break above fires, the post-wait re-read checks the head.
+      // Only re-read when the cancelled id set changed since the last check
+      // (see `lastCheckedCancelledKey`): an unchanged same-head cancellation
+      // set has already proven the head is still this one.
+      if (cancelled.length > 0) {
+        const cancelledKey = cancelled.map((r) => r.id).sort((a, b) => a - b).join(",");
+        if (cancelledKey !== lastCheckedCancelledKey) {
+          lastCheckedCancelledKey = cancelledKey;
+          const moved = await headMovedOutcome("while ready-head CI ran (a cancelled run no longer belongs to the approved head)");
+          if (moved) return moved;
+        }
+      }
     } catch (err) {
       lastError = errText(err);
       lastReadOk = false;
@@ -989,6 +1049,17 @@ async function waitForRequiredRuns(
     if (movedOnTimeout) return movedOnTimeout;
     const minutes = Math.round(opts.timeoutMs / 60_000);
     const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
+    // NOT-1406: when a required workflow's only fresh run(s) at this head
+    // were cancelled, the deadline verdict reports them as cancelled —
+    // never as a failed/red check. (A genuinely failed run would already
+    // have held promptly as `ci_failed` above.)
+    const cancelledAtTimeout = lastFresh.filter(
+      (r) => r.status === "completed" && r.conclusion === "cancelled" && r.name != null && requiredSet.has(r.name)
+    );
+    const cancelledNote =
+      cancelledAtTimeout.length > 0
+        ? `; ${cancelledAtTimeout.map((r) => `${r.name} #${r.id} (cancelled)`).join(", ")} reported as cancelled, not a failed check`
+        : "";
     const what =
       lastFresh.length === 0
         ? `GitHub Actions did not start a ready-head run for ${short(head)} within ${minutes} min ` +
@@ -1001,6 +1072,7 @@ async function waitForRequiredRuns(
       kind: "ci_unavailable",
       reason:
         `${what} — timed out after waiting ${elapsed} without green (timeout expiry, not a failed check)` +
+        `${cancelledNote}` +
         `${lastError ? `; last Actions read failed: ${lastError}` : ""}. ${NO_AUTOMATIC_RETRY} ` +
         `An authorized operator can merge by hand once CI for this head is verified.`,
       headSha: head,
