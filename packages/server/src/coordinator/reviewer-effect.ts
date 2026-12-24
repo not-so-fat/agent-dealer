@@ -51,8 +51,10 @@ import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
 import {
   isRunnerUnschedulableError,
   reviewerSpawnDispatcher,
+  runnerFailureDiagnostic,
   runnerUnschedulableReason,
 } from "./runner-spawn.js";
+import { redactSensitive } from "./operator-redact.js";
 import {
   incompleteReviewReason,
   parseReviewerResult,
@@ -1052,16 +1054,31 @@ export async function runReviewerEffect(
       await bestEffortRemove(repoPath, worktreePath);
       // NOT-133: a reviewer that died on runtime auth reads as "Worker session failed or
       // crashed" without this. Null when nothing classifies, which keeps that fallback.
+      // NOT-1361: a coded Runner failure (`failure.code`/`failure.reason`, plus its
+      // bounded stderr tail) leads the reason on every failed reviewer job — setup
+      // failures included — instead of the generic setup/session text. Without a
+      // coded failure (older Runner) the legacy branches below stand byte-for-byte.
+      // `runnerSetupFailed` preserves the setup-failure retry backoff, which keyed
+      // off the `run setup failed:` prefix the coded text no longer carries.
+      const runner = spawned.runner;
+      const failureText = runnerFailureDiagnostic(runner?.failure);
+      const runnerSetupFailed = Boolean(
+        runner?.status === "failed" && runner.reason?.startsWith("run setup failed:")
+      );
+      const reason =
+        failureText !== null
+          ? redactSensitive(failureText).slice(0, 1000)
+          : // NOT-1414: preserve an unschedulable reason verbatim so routing
+            // holds with Runner's explanation instead of a generic setup label.
+            runner?.status === "failed" && runner.reason?.startsWith("run setup failed: unschedulable:")
+            ? runner.reason.slice(0, 1000)
+            : runner?.status === "failed" && runner.reason?.startsWith("run setup failed:")
+              ? "run setup failed: Runner reviewer could not start"
+              : classifyRunnerLogFailure(spawned.logPath, runtime) ?? undefined;
       return {
         kind: "session_failed",
-        // NOT-1414: preserve an unschedulable reason verbatim so routing
-        // holds with Runner's explanation instead of a generic setup label.
-        reason:
-          spawned.runner?.status === "failed" && spawned.runner.reason?.startsWith("run setup failed: unschedulable:")
-            ? spawned.runner.reason.slice(0, 1000)
-            : spawned.runner?.status === "failed" && spawned.runner.reason?.startsWith("run setup failed:")
-              ? "run setup failed: Runner reviewer could not start"
-              : classifyRunnerLogFailure(spawned.logPath, runtime) ?? undefined,
+        reason,
+        ...(runnerSetupFailed ? { runnerSetupFailed: true } : {}),
       };
     }
 

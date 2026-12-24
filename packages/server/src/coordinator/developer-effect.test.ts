@@ -3583,6 +3583,42 @@ test("Runner setup failure backs off on durable infra retries and stops at the i
   assert.ok(!listWorkItemsForIssue(issueId).some(i => i.status === "pending"));
 });
 
+test("NOT-1361: a failed Runner developer job's worker.failed reason leads with failure.code: failure.reason and redacts the stderr tail", async () => {
+  const issueId = await makeIssue({ maxInfraAttempts: 0 });
+  const spawn: SpawnFn = async () => ({
+    exitCode: 1,
+    transcript: "boom",
+    logPath: "/dev/null",
+    timedOut: false,
+    runner: {
+      jobId: "job-adapter-exit",
+      status: "failed",
+      ref: null,
+      headSha: null,
+      baseSha: null,
+      reason: "handler exited 1",
+      failure: {
+        code: "adapter_exit",
+        reason: "handler exited 1",
+        stderrTail: "boom token=SENTINELSECRET98765 end",
+      },
+    },
+  });
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
+  startWorkflow(issueId);
+  await pump(1);
+
+  const failed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.failed");
+  assert.ok(failed.length >= 1, "a failed developer Runner job records worker.failed");
+  const payload = JSON.parse(failed[failed.length - 1]!.payloadJson!) as { reason?: string };
+  assert.ok(
+    (payload.reason ?? "").startsWith("adapter_exit: handler exited 1"),
+    `worker.failed reason starts with <failure.code>: <failure.reason>, got: ${payload.reason ?? ""}`
+  );
+  assert.match(payload.reason ?? "", /boom/, "the bounded stderr tail follows the coded reason");
+  assert.ok(!(payload.reason ?? "").includes("SENTINELSECRET98765"), "a sentinel secret in the stderr tail is redacted from the stored reason");
+});
+
 test("Runner unschedulable submit holds the issue for a human with Runner's reason and does not resubmit", async () => {
   const issueId = await makeIssue({ maxInfraAttempts: 3 });
   let spawns = 0;

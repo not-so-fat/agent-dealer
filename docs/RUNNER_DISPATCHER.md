@@ -167,6 +167,21 @@ retry budget. The successor waits 15 seconds, doubling per prior infra
 retry up to 10 minutes. The queue persists that wait across restarts.
 Exhausting `maxInfraAttempts` routes the issue to human action.
 
+Every failed Runner job also carries a structured failure
+(`failure: { code, reason, stderrTail }`, capped and redacted by Runner)
+in its status and terminal event. Dealer shows that failure on the issue
+for both roles (NOT-1361): a failed developer or reviewer job's reason —
+the retry prompt, the `worker.failed` timeline payload, and at the infra
+limit the human-action question — leads with `<failure.code>:
+<failure.reason>`, followed by the bounded, redacted `stderrTail` when
+present, instead of a generic session/setup label. A coded setup failure
+keeps the setup-failure backoff above even though its text no longer
+starts with `run setup failed:`. A failed job with no `failure` object
+(older Runner) keeps the legacy text: the top-level terminal reason (and
+`stderrTail` join on the developer crash path), the generic
+`run setup failed: Runner reviewer could not start` reviewer label, or the
+generic reviewer session-failure text.
+
 A submit Runner rejects with code `unschedulable` is different (NOT-1414):
 no node can run that job's client/model/placement, so retrying the same
 job content would only resubmit into the same rejection. The adapter

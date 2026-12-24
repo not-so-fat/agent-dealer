@@ -1584,6 +1584,61 @@ test("NOT-225 regression: a non-zero reviewer exit keeps its session_failed beha
   assert.ok(!crashReason.includes("could not start"), "a spawned-then-crashed session is not a setup failure");
 });
 
+test("NOT-1361: a failed Runner reviewer job surfaces failure.code and failure.reason on the retry, worker.failed and infra-limit human action", async () => {
+  const issueId = await makeIssue({ maxInfraAttempts: 1 });
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const deckBindSpawn: ReviewerSpawnFn = async () => ({
+    exitCode: 1,
+    transcript: "",
+    logPath: "/dev/null",
+    timedOut: false,
+    runner: {
+      jobId: "job-deck-bind",
+      status: "failed",
+      ref: null,
+      headSha: null,
+      baseSha: null,
+      reason: "run setup failed: LAUNCH_DECK_INVALID: Deck not found",
+      failure: { code: "deck_bind_failed", reason: "LAUNCH_DECK_INVALID: Deck not found" },
+    },
+  });
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: deckBindSpawn, github }));
+  await pump(1);
+
+  const generic = "Reviewer session failed, timed out";
+  const pending = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  assert.ok(pending, "first failure queues a reviewer retry");
+  assert.match(pending.payloadJson!, /deck_bind_failed/, "retry reason carries Runner's failure code");
+  assert.match(pending.payloadJson!, /LAUNCH_DECK_INVALID: Deck not found/, "retry reason carries Runner's failure reason");
+  assert.ok(!pending.payloadJson!.includes(generic), "retry reason is not the generic reviewer text");
+  assert.equal(
+    Date.parse(pending.availableAt) - Date.parse(pending.createdAt),
+    15_000,
+    "a coded setup failure keeps the setup-failure retry backoff"
+  );
+  getDb().prepare("UPDATE work_items SET available_at = ? WHERE id = ?").run(new Date(0).toISOString(), pending.id);
+
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "needs_human", "second failure reaches the infra limit and escalates");
+
+  const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+  const failed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.failed");
+  assert.ok(failed.length >= 2, "each failed reviewer attempt records worker.failed");
+  for (const f of failed) {
+    const payload = JSON.parse(f.payloadJson!) as { reason?: string };
+    assert.match(payload.reason ?? "", /deck_bind_failed/, "worker.failed reason carries the code");
+    assert.match(payload.reason ?? "", /LAUNCH_DECK_INVALID: Deck not found/, "worker.failed reason carries the reason");
+    assert.ok(!(payload.reason ?? "").includes(generic), "worker.failed reason is not the generic reviewer text");
+    assert.ok(!(payload.reason ?? "").includes("Runner reviewer could not start"), "worker.failed reason is not the generic setup text");
+  }
+  const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation");
+  assert.ok(action, "expected a policy_escalation human action at the infra limit");
+  assert.match(action!.question, /deck_bind_failed/, "human-action question carries the code");
+  assert.match(action!.question, /LAUNCH_DECK_INVALID: Deck not found/, "human-action question carries the reason");
+  assert.ok(!action!.question.includes(generic), "human-action question is not the generic reviewer text");
+});
+
 test("NOT-384: available visual evidence stages CI artifacts under the reviewer worktree and cites them", async () => {
   const { isWorktreeClean } = await import("../adapters/git-worktree.js");
   const { reviewerVisualStagingDir } = await import("./reviewer-visual-evidence.js");
