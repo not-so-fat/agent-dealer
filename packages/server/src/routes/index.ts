@@ -276,6 +276,6 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/agent-deck/status", async () => testAgentDeckConnection());
-  // NOT-1442: the two Deck deck-list proxy routes (`GET /api/agent-deck/decks…`)
-  // are removed — Dealer no longer reads Deck's deck lists. They now 404.
+  // NOT-1442: the two Deck deck-list proxy routes under /api/agent-deck are
+  // removed — Dealer no longer reads Deck's deck lists. They now 404.
 }
