@@ -623,7 +623,7 @@ test("NOT-381: developer screenshots hand off a validated receipt bound to the P
   // the PR up by number, so a second store would miss.
   const github = fakeGithub();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: visualSpawn, github })
+    runDeveloperEffect(ctx, { spawn: visualSpawn, github })
   );
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: approvingSpawn, github })

@@ -168,7 +168,7 @@ function issueBranchName(issueId: string): string {
 /** NOT-149: agents always carry a deckId; effect tests that do not exercise Deck failures
  * inject a get_bound_deck stub that reports the test deck as bound. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
+import { withDeckGrantChannel } from "../test-support/deck-grant-channel.js";
 const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
   content: [
     {
@@ -335,7 +335,7 @@ function fakeGithub(opts: {
 
 test("clean handoff: real worktree, real push, fake GitHub — issue moves to reviewing with a reviewer work item queued", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   // Only pump the developer item — the reviewer effect handler is still NOT-62's
   // placeholder (always session_failed), which would otherwise immediately escalate the
@@ -418,7 +418,7 @@ test("NOT-1250: valid red-first block stores red_first_proof present with the pu
   // An earlier invalid block must lose to the last one (pr-description pattern).
   const transcript = `${redFirstTranscript("{not json")}\n\n\`\`\`\`red-first\n${JSON.stringify(NOT1250_VALID_PROOF)}\n\`\`\`\``;
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: committingSpawnWithTranscript(transcript), github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: committingSpawnWithTranscript(transcript), github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -438,7 +438,6 @@ test("NOT-1250: transcript without a red-first block stores state missing and st
   const issueId = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
     runDeveloperEffect(ctx, {
-      deckCallTool: okDeckCallTool,
       spawn: committingSpawnWithTranscript(redFirstTranscript(null)),
       github: fakeGithub(),
     })
@@ -460,7 +459,6 @@ test("NOT-1250: invalid JSON in the red-first block stores state malformed with 
   const issueId = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
     runDeveloperEffect(ctx, {
-      deckCallTool: okDeckCallTool,
       spawn: committingSpawnWithTranscript(redFirstTranscript("{not json")),
       github: fakeGithub(),
     })
@@ -489,7 +487,7 @@ test("NOT-1250: no-publication exit stores red_first_proof present with headSha 
   const transcript = redFirstTranscript(JSON.stringify(NOT1250_VALID_PROOF));
   const noopWithTranscript: SpawnFn = async () => ({ exitCode: 0, transcript, logPath: "/dev/null", timedOut: false });
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: noopWithTranscript, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: noopWithTranscript, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -527,7 +525,7 @@ test("NOT-1250: publish-only retry binds the stored proof to the published head 
     return committingSpawnWithTranscript(transcript)(input);
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github })
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github })
   );
   startWorkflow(issueId);
   await pump(4);
@@ -551,7 +549,7 @@ test("NOT-670: unreadable checks land in needs_human once with the permission me
         "and commit statuses:read to the fine-grained token, or use a token with Checks access."
     );
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -576,7 +574,7 @@ test("NOT-670: unreadable checks land in needs_human once with the permission me
 
 test("no_pr: the agent makes no commits — retried, no reviewer work item", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: noopSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: noopSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -601,7 +599,7 @@ test("the branch created on a retried round is reused, not re-created — no 'br
     if (call === 1) return { exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false }; // round 1: no_pr
     return commitingSpawn(input); // round 2: implements for real
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: flakyThenCommittingSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: flakyThenCommittingSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
 
   await pump(1); // round 1: no_pr, removes the worktree but leaves the branch ref behind
@@ -641,7 +639,7 @@ test("dirty_worktree: an uncommitted file whose salvage commit fails escalates w
     fs.chmodSync(hookPath, 0o755);
     return { exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: salvageBlockedSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: salvageBlockedSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -678,7 +676,7 @@ test("NOT-275: a clean exit that leaves tracked + untracked changes salvages a c
     fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: cleanExitDirtySpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: cleanExitDirtySpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -721,7 +719,7 @@ test("NOT-275: a clean exit with dirty worktree still returns dirty_worktree whe
     return { exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: failingSalvageSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: failingSalvageSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -749,7 +747,7 @@ test("NOT-275: a clean exit with dirty worktree still returns dirty_worktree whe
 
 test("session_failed: the agent process exits non-zero — retried like no_pr", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: crashingSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: crashingSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -767,7 +765,7 @@ test("session_failed: the agent process exits non-zero — retried like no_pr", 
 test("lost Runner job retries as infrastructure with the node name", async () => {
   const issueId = await makeIssue();
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, {
-    deckCallTool: okDeckCallTool, github: fakeGithub(),
+    github: fakeGithub(),
     spawn: async () => ({
       exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: false,
       runner: { jobId: "lost", status: "lost", lost: true, nodeId: "mac-12", ref: "temp", headSha: null, baseSha: null },
@@ -900,7 +898,7 @@ test("NOT-145: a crash that leaves the worktree dirty auto-commits a salvage tip
     fs.writeFileSync(path.join(input.cwd, "half-done.txt"), "oops\n");
     return { exitCode: 1, transcript: "boom", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: crashingDirtySpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: crashingDirtySpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -924,7 +922,7 @@ test("NOT-145: dirty worktree + forced timeout salvages a tip then routes timed_
     fs.writeFileSync(path.join(input.cwd, "partial.txt"), "still cooking\n");
     return { exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: timedOutDirtySpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: timedOutDirtySpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -948,7 +946,7 @@ test("NOT-145: clean timeout with existing commits still retries without losing 
     return { exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: timedOutAfterCommitSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: timedOutAfterCommitSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -982,7 +980,7 @@ test("NOT-113: keychain stderr on a dirty crash surfaces auth/keychain after sal
     return { exitCode: 1, transcript: "boom", logPath: keychainLog, timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: crashingDirtyKeychainSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: crashingDirtyKeychainSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -1023,7 +1021,7 @@ test("NOT-145: when salvage commit fails, dirty checkout is preserved with actio
     return { exitCode: 1, transcript: "boom", logPath: "/dev/null", timedOut: true };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: failingSalvageSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: failingSalvageSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -1050,7 +1048,7 @@ test("NOT-145: when salvage commit fails, dirty checkout is preserved with actio
 
 test("timed_out (session): the spawn wall-clock timeout is reported distinctly from a crash", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: timedOutSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: timedOutSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1061,7 +1059,7 @@ test("timed_out (session): the spawn wall-clock timeout is reported distinctly f
 test("NOT-147: empty tip + 2 session timeouts escalates to human — no third spawn", async () => {
   const issueId = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: timedOutSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: timedOutSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
 
@@ -1090,7 +1088,7 @@ test("NOT-147: empty tip + 2 session timeouts escalates to human — no third sp
 
 test("checks_failed: CI failure after a clean push/PR retries without a human action", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ checks: "failure" }) }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ checks: "failure" }) }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1118,7 +1116,7 @@ test("PR creation uses the developer's full pr-description block", async () => {
     return { ...result, transcript: `Implementation conclusion: done.\n\n\`\`\`\`pr-description\n${body}\n\`\`\`\`` };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub({ createdBodies }) })
+    runDeveloperEffect(ctx, { spawn, github: fakeGithub({ createdBodies }) })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -1130,7 +1128,7 @@ test("PR creation falls back to the implementation conclusion when there is no b
   const issueId = await makeIssue();
   const createdBodies: string[] = [];
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ createdBodies }) })
+    runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ createdBodies }) })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -1146,7 +1144,7 @@ test("PR creation falls back to the ticket description when the transcript is bl
     return { ...result, transcript: "" };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub({ createdBodies }) })
+    runDeveloperEffect(ctx, { spawn, github: fakeGithub({ createdBodies }) })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -1178,7 +1176,7 @@ async function runBodyRefreshScenario(opts: { secondBody: string | null; updateF
     updateFails: opts.updateFails,
   });
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github })
+    runDeveloperEffect(ctx, { spawn, github })
   );
   startWorkflow(issueId);
   await pump(2);
@@ -1222,7 +1220,7 @@ test("NOT-311: checks_pending — checks still pending at the poll deadline defe
   // Previously this returned `timed_out`, spending an infra attempt on a session that
   // had already ended cleanly. Now the item waits on backoff and re-polls.
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ checks: "pending" }) }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ checks: "pending" }) }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1272,7 +1270,7 @@ test("NOT-311: the deferred CI wait re-polls through publish-only and hands off 
   try {
     const issueId = await makeIssue();
     const github = fakeGithub({ checks: () => ci });
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -1301,7 +1299,7 @@ test("NOT-311: the deferred CI wait re-polls through publish-only and hands off 
 
 test("NOT-311: none with a pull_request workflow on the base waits (no review handoff)", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ checks: "none", pullRequestWorkflow: true }) }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ checks: "none", pullRequestWorkflow: true }) }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1319,7 +1317,7 @@ test("NOT-311: none with a pull_request workflow on the base waits (no review ha
 
 test("NOT-311: none with no pull_request workflow on the base proceeds as today", async () => {
   const issueId = await makeIssue();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ checks: "none", pullRequestWorkflow: false }) }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ checks: "none", pullRequestWorkflow: false }) }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1338,7 +1336,7 @@ test("NOT-311: none with an unknown workflow answer waits fail-closed", async ()
   // never read as a pass.
   const issueId = await makeIssue();
   const github = fakeGithub({ checks: "none", pullRequestWorkflow: null });
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1389,7 +1387,6 @@ for (const state of ["UNKNOWN", "MERGEABLE"] as const) {
     });
     registerEffectHandler("developer", (ctx) =>
       runDeveloperEffect(ctx, {
-        deckCallTool: okDeckCallTool,
         spawn: commitingSpawn,
         github: fakeGithub({ checks: "none", pullRequestWorkflow: true, mergeable: state }),
         conflictSync: recorder.sync,
@@ -1425,7 +1422,6 @@ test("NOT-354: none + pull_request workflow + CONFLICTING runs the base sync ins
     const github = fakeGithub({ checks: () => ci, pullRequestWorkflow: true, mergeable: () => mergeable });
     registerEffectHandler("developer", (ctx) =>
       runDeveloperEffect(ctx, {
-        deckCallTool: okDeckCallTool,
         spawn: countingSpawn,
         github,
         conflictSync: recorder.sync,
@@ -1516,7 +1512,6 @@ test("NOT-976: a base advance deferred for an active session syncs before any CI
     const github = fakeGithub({ checks: () => (++polls === 1 ? "failure" : "success") });
     registerEffectHandler("developer", (ctx) =>
       runDeveloperEffect(ctx, {
-        deckCallTool: okDeckCallTool,
         spawn: advancingSpawn,
         github,
       })
@@ -1628,7 +1623,7 @@ test("NOT-976: a deferred clean sync still spends neither counter when earlier e
     };
     const github = fakeGithub({ checks: () => (++polls === 1 ? "failure" : "success") });
     registerEffectHandler("developer", (ctx) =>
-      runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: advancingSpawn, github })
+      runDeveloperEffect(ctx, { spawn: advancingSpawn, github })
     );
     startWorkflow(issueId);
     await pump(1);
@@ -1696,7 +1691,6 @@ test("NOT-354: CONFLICTING with an unresolvable conflict queues exactly one conf
   );
   registerEffectHandler("developer", (ctx) =>
     runDeveloperEffect(ctx, {
-      deckCallTool: okDeckCallTool,
       spawn: appendingSpawn,
       github: fakeGithub({ checks: "none", pullRequestWorkflow: true, mergeable: "CONFLICTING" }),
       conflictSync: recorder.sync,
@@ -1751,7 +1745,7 @@ test("NOT-311: past CHECKS_WAIT_CEILING_MS the wait escalates naming the PR and 
   process.env.CHECKS_WAIT_CEILING_MS = "0";
   try {
     const issueId = await makeIssue();
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ checks: "pending" }) }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ checks: "pending" }) }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -1789,7 +1783,7 @@ test("NOT-255: a non-draft PR with otherwise-verified identity hands off cleanly
     const view = await realViewPr(opts);
     return view ? { ...view, isDraft: false } : view;
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1814,7 +1808,7 @@ test("NOT-255: repair from a merge-failure escalation with a non-draft PR runs a
     const view = await realViewPr(opts);
     return view ? { ...view, isDraft: false } : view;
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   // A real merge failure happens after all work finished: clear the initial pending
   // round (the coordinator enforces one pending/leased item per instance) to reach
@@ -1869,7 +1863,7 @@ test("adapter_failure: a PR based against the wrong branch is rejected rather th
     const view = await realViewPr(opts);
     return view ? { ...view, baseRefName: "some-other-branch" } : view;
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1885,7 +1879,7 @@ test("adapter_failure: a PR on the wrong head branch is rejected rather than acc
     const view = await realViewPr(opts);
     return view ? { ...view, headRefName: "someone-elses-branch" } : view;
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1948,7 +1942,7 @@ test("adapter_failure: a PR number that changed between rounds is rejected rathe
     };
     return { exitCode: 0, transcript: "```json\n" + JSON.stringify(body) + "\n```\n", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: twoRoundSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: twoRoundSpawn, github }));
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: reviewerSpawn as never, github: github as never }));
   startWorkflow(issueId);
   await pump(20);
@@ -1979,7 +1973,7 @@ test("clean handoff: a briefly stale headRefOid (gh's view lags the push) catche
     }
     return view;
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -1996,7 +1990,7 @@ test("adapter_failure: a headRefOid that never catches up is rejected after the 
     const view = await realViewPr(opts);
     return view ? { ...view, headRefOid: "0000000000000000000000000000000000dead" } : view;
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2030,7 +2024,7 @@ test("adapter_failure: the PR head changing while checks were being polled is re
     }
     return "success"; // now resolves, but the head has moved underneath it
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2047,7 +2041,7 @@ test("adapter_failure: gh pr create itself fails — never silently treated as a
   // reused worktree, so this end-to-end case pins maxInfraAttempts to 0 to exercise the
   // immediate-exhaustion edge of the same policy.
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub({ createFails: true }) }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub({ createFails: true }) }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2072,7 +2066,7 @@ test("publish-only retry: post-push gh create failure reopens the PR without res
         "Implementation conclusion: added the widget.\n\n````pr-description\n## Summary\nFull retry body.\n````",
     };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
   startWorkflow(issueId);
   await pump(4);
 
@@ -2100,7 +2094,7 @@ test("unpushed_commit: the coordinator's own push is rejected by a diverged remo
   const remoteSha = git(other, "rev-parse", "HEAD");
   fs.rmSync(other, { recursive: true, force: true });
 
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2201,7 +2195,7 @@ test("NOT-220: a repair round whose rebuild is patch-equivalent to the last push
   });
   const github = sharedGithub();
 
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: rebuildSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: rebuildSpawn, github }));
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: reviewerSpawn as never, github: github as never }));
   startWorkflow(issueId);
   await pump(20);
@@ -2257,7 +2251,7 @@ test("NOT-88: a leftover clean worktree from a resolved unpushed_commit escalati
   // itself fail with "nothing to commit", which would test the fake, not the fix).
   let call = 0;
   const commitOnceThenNoop: SpawnFn = async (input) => (++call === 1 ? commitingSpawn(input) : noopSpawn(input));
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitOnceThenNoop, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitOnceThenNoop, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2309,7 +2303,7 @@ test("NOT-88: a leftover dirty worktree escalates as an actionable worktree_conf
     fs.chmodSync(hookPath, 0o755);
     return { exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: salvageBlockedDirtySpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: salvageBlockedDirtySpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2386,7 +2380,7 @@ test("NOT-280: Resume salvages a dead predecessor's dirty managed checkout once,
     heads.push(git(input.cwd, "rev-parse", "HEAD"));
     return noopSpawn(input);
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "needs_human");
@@ -2480,7 +2474,7 @@ test("NOT-987: an unpublished divergent retry merges the advanced base and launc
     };
     const github = fakeGithub();
     github.createDraftPr = async () => ({ ok: false, reason: "gh: no commits between base and head (simulated)", noCommits: true });
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -2552,7 +2546,7 @@ test("NOT-280: a salvage checkpoint that cannot be persisted blocks before spawn
     heads.push(git(input.cwd, "rev-parse", "HEAD"));
     return noopSpawn(input);
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
   const round1 = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
@@ -2630,7 +2624,7 @@ test("NOT-280: a restart after the salvage commit (before cleanup) detects the s
     heads.push(git(input.cwd, "rev-parse", "HEAD"));
     return noopSpawn(input);
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -2716,7 +2710,7 @@ test("baseSha is resolved against the fetched base ref, not a stale local branch
         throw new Error("publishReview is unused by the developer effect");
       }};
 
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: isoCommittingSpawn, github: isoGithub }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: isoCommittingSpawn, github: isoGithub }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -2788,7 +2782,7 @@ test("NOT-197: with a lagging local main, a new developer branch starts at the o
         throw new Error("publishReview is unused by the developer effect");
       }};
 
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: isoGithub }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github: isoGithub }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -2834,7 +2828,7 @@ test("NOT-197: a failed pre-branch fetch defers the start without a branch, a sp
       spawnCalled = true;
       return { exitCode: 0, transcript: "", logPath: "/dev/null", timedOut: false };
     };
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: spySpawn, github: fakeGithub() }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: spySpawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);
 
@@ -2918,14 +2912,14 @@ test("NOT-83 review: an item cancelled during worktree/deck-bind setup (before s
       instance: getActiveWorkflowInstance(issueId)!,
       signal: new AbortController().signal,
     },
-    { deckCallTool: okDeckCallTool, spawn: spySpawn, github: fakeGithub() }
+    { spawn: spySpawn, github: fakeGithub() }
   );
 
   assert.equal(spawnCalled, false, "a cancelled item must never reach the real spawn");
   assert.deepEqual(outcome, { kind: "session_failed" });
 });
 
-test("cursor_local + deckId: prepares worker deck connection and passes mcpConfigPath to spawn", async () => {
+test("NOT-1392: cursor_local + deckId sends no grant or MCP material — only the profile deckId reaches spawn", async () => {
   const { randomUUID } = await import("node:crypto");
   const { buildProfileSnapshot } = await import("./profile-snapshot.js");
 
@@ -2938,8 +2932,8 @@ test("cursor_local + deckId: prepares worker deck connection and passes mcpConfi
   const rev = createAgent({ name: `rev-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099" });
   const issueId = createIssue({
     title: "Cursor deck launch",
-    description: "Use launch-fixed deck MCP.",
-    acceptanceCriteria: "mcpConfigPath set.",
+    description: "Runner passes the assigned deck directly.",
+    acceptanceCriteria: "Spawn input carries deckId only.",
     repo,
     baseBranch: "main",
     developerAgentId: dev.id,
@@ -2961,10 +2955,11 @@ test("cursor_local + deckId: prepares worker deck connection and passes mcpConfi
   assert.ok(bindWorkItemSession(claimed.id, session.id, claimed.leaseToken!));
   startSession(session.id);
 
-  let spawnSawMcpConfig: string | undefined;
-  const deckCalls: string[] = [];
+  let spawnInput: Parameters<SpawnFn>[0] | undefined;
+  let cursorMcpExistedAtSpawn = true;
   const spySpawn: SpawnFn = async (input) => {
-    spawnSawMcpConfig = input.mcpConfigPath;
+    spawnInput = input;
+    cursorMcpExistedAtSpawn = fs.existsSync(path.join(input.cwd, ".cursor", "mcp.json"));
     return commitingSpawn(input);
   };
 
@@ -2977,26 +2972,24 @@ test("cursor_local + deckId: prepares worker deck connection and passes mcpConfi
     {
       spawn: spySpawn,
       github: fakeGithub(),
-      deckCallTool: async (name, args) => {
-        const grant = deckGrantChannelResult(name, args);
-        if (grant) return grant;
-        deckCalls.push(name);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                name === "get_bound_deck"
-                  ? { id: deckId, name: "dev" }
-                  : { id: args.playbook_id }
-              )},
-          ]};
-      }}
+    }
   );
 
-  assert.ok(spawnSawMcpConfig, "cursor_local + deckId must materialize a worktree mcp.json");
-  assert.match(spawnSawMcpConfig!, /\.cursor\/mcp\.json$/);
-  assert.deepEqual(deckCalls, ["get_bound_deck"]);
+  // AC1: no grant or MCP material is built or sent — the profile deckId is
+  // the only Deck input, and no per-attempt MCP config is materialized.
+  assert.ok(spawnInput, "spawn must run");
+  assert.equal(spawnInput!.deckId, deckId, "spawn input carries the profile deckId");
+  assert.equal(spawnInput!.mcpConfigPath, undefined, "no MCP config material on the developer spawn");
+  assert.equal(spawnInput!.mcpEnv, undefined, "no MCP env material on the developer spawn");
+  assert.equal(spawnInput!.deckGrant, undefined, "no scoped grant on the developer spawn");
+  assert.equal(spawnInput!.deckGrantPayload, undefined, "no Runner grant payload on the developer spawn");
+  assert.equal(spawnInput!.requireDeckGrant, undefined, "no grant requirement on the developer spawn");
+  assert.equal(cursorMcpExistedAtSpawn, false, "no worktree .cursor/mcp.json materialized");
+  // AC2 (prompt half): the developer bootstrap asserts the fixed binding
+  // in-session via get_bound_deck — no bind_workspace invocation.
+  assert.match(spawnInput!.prompt, /call the approved get_bound_deck first/);
+  assert.match(spawnInput!.prompt, new RegExp(`equals the assigned deck ID "${deckId}" exactly`));
+  assert.doesNotMatch(spawnInput!.prompt, /bind_workspace\(\{/);
   assert.equal(outcome.kind, "clean_handoff");
 });
 
@@ -3025,7 +3018,7 @@ test("NOT-117: mid-success usage cap continues publish instead of deferring the 
   };
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: midSuccessCapSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: midSuccessCapSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3082,7 +3075,7 @@ test("NOT-117: usage_capped after commits resumes with retryReason — no fresh-
   };
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitThenCapCrash, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: commitThenCapCrash, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3143,7 +3136,7 @@ test("NOT-733 round 7: an old-account cap result after a mid-session switch is d
     };
 
     registerEffectHandler("developer", (ctx) =>
-      runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: switchThenCapCrash, github: fakeGithub() })
+      runDeveloperEffect(ctx, { spawn: switchThenCapCrash, github: fakeGithub() })
     );
     startWorkflow(issueId);
     await pump(1);
@@ -3215,7 +3208,7 @@ test("NOT-130: interrupted-but-verified attempt persists receipt and retry promp
   };
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitVerifyThenCrash, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: commitVerifyThenCrash, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3259,7 +3252,7 @@ test("NOT-130: receipt is dropped from the retry prompt when HEAD moved after it
   };
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verifyCrashThenMoveHead, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: verifyCrashThenMoveHead, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3325,7 +3318,7 @@ test("NOT-219: a repair round after a side-branch round 1 starts at the pushed t
     return { exitCode: 0, transcript: "Implementation conclusion: repaired.", logPath: "/dev/null", timedOut: false };
   };
 
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: alternatingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: alternatingSpawn, github }));
   startWorkflow(issueId);
   await pump(1); // round 1: the push lands, checks fail → infra retry queued
 
@@ -3390,7 +3383,7 @@ test("NOT-219: a repair round whose origin/<branch> fetch fails defers without s
       spawnCalls++;
       return commitingSpawn(input);
     };
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
     startWorkflow(issueId);
     await pump(1); // round 1: pushed, checks fail → repair retry queued
 
@@ -3446,7 +3439,7 @@ test("NOT-130: a green suite on a dirty worktree is not persisted as tip evidenc
   };
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: dirtyAfterVerify, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: dirtyAfterVerify, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3489,7 +3482,7 @@ test("NOT-130: checks_failed retry does not carry a prior green receipt into the
   github.checksSnapshot = async () => (checkPass ? "success" : "failure");
 
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitVerifyThenCiFail, github })
+    runDeveloperEffect(ctx, { spawn: commitVerifyThenCiFail, github })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3560,7 +3553,7 @@ test("NOT-225: a developer setup/spawn throw surfaces as session_failed with a '
   const throwingSpawn: SpawnFn = async () => {
     throw new Error("boom");
   };
-  const outcome = await runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: throwingSpawn, github: fakeGithub() });
+  const outcome = await runDeveloperEffect(ctx, { spawn: throwingSpawn, github: fakeGithub() });
 
   assert.equal(outcome.kind, "session_failed");
   const reason = (outcome as { reason?: string }).reason ?? "";
@@ -3575,7 +3568,7 @@ test("Runner setup failure backs off on durable infra retries and stops at the i
     runner: { jobId: "job", status: "failed", ref: null, headSha: null, baseSha: null,
       reason: "run setup failed: missing provider key" },
   });
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
   for (const delay of [15_000, 30_000]) {
     await pump(1);
@@ -3595,7 +3588,7 @@ test("NOT-225: the worker.failed timeline event for a developer spawn throw carr
   const throwingSpawn: SpawnFn = async () => {
     throw new Error("boom");
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: throwingSpawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: throwingSpawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -3620,7 +3613,7 @@ test("NOT-225: a post-spawn verification throw stays adapter_failure (not 'could
   github.viewPr = async () => {
     throw new Error("gh exploded");
   };
-  const outcome = await runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github });
+  const outcome = await runDeveloperEffect(ctx, { spawn: commitingSpawn, github });
 
   assert.equal(outcome.kind, "adapter_failure", "the session started, ran, and committed — only verification failed");
   const reason = (outcome as { reason?: string }).reason ?? "";
@@ -3658,7 +3651,7 @@ test("NOT-252: checks_failed enriches checks_evidence and the retry prompt with 
       "npm error 404  '@agent-dealer/shared@1.1.8' is not in this registry.\n" +
       "--- end untrusted CI log excerpt ---",
   });
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: evolvingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: evolvingSpawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -3712,7 +3705,7 @@ test("NOT-252: publish-only retry on checks_failed enriches evidence and the nex
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", `implement ${spawnCalls}`);
     return { exitCode: 0, transcript: "done", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: countingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
   startWorkflow(issueId);
   // Tick 1: agent attempt, gh create fails (adapter_failure, publishable). Tick 2: the
   // publish-only retry opens the PR without a spawn, then hits checks_failed.
@@ -3752,7 +3745,7 @@ test("NOT-313: three CI repair attempts then a CI-specific escalation — infra_
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: evolvingSpawn, github: fakeGithub({ checks: "failure" }) })
+    runDeveloperEffect(ctx, { spawn: evolvingSpawn, github: fakeGithub({ checks: "failure" }) })
   );
   startWorkflow(issueId);
 
@@ -3830,7 +3823,7 @@ test("NOT-315: a failing dependency install is a worktree-setup failure with the
     throw err;
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: neverSpawn, github: fakeGithub(), depsRunner: failingDeps })
+    runDeveloperEffect(ctx, { spawn: neverSpawn, github: fakeGithub(), depsRunner: failingDeps })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3863,7 +3856,7 @@ test("NOT-315: a skipped dependency install still emits worktree.deps_ready with
     return { stdout: "", stderr: "" };
   };
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github: fakeGithub(), depsRunner: countingDeps })
+    runDeveloperEffect(ctx, { spawn: commitingSpawn, github: fakeGithub(), depsRunner: countingDeps })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -3977,7 +3970,7 @@ test("NOT-355: a branch whose base advanced with a conflicting change is not pub
   };
   const gitCalls = recordGitCommands(t);
   const { github, calls } = recordingGithub(fakeGithub());
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -4040,7 +4033,7 @@ test("NOT-355: a repair round that still conflicts escalates once with the file 
   };
   const gitCalls = recordGitCommands(t);
   const { github, calls } = recordingGithub(fakeGithub());
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
   startWorkflow(issueId);
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "developing");
@@ -4087,7 +4080,7 @@ test("NOT-355: a base that advanced without conflict probes clean and publishes 
   const gitCalls = recordGitCommands(t);
   const promotedPrNumbers: number[] = [];
   const { github, calls } = recordingGithub(fakeGithub({ promotedPrNumbers }));
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -4126,7 +4119,7 @@ test("NOT-355: a git without merge-tree --write-tree skips the probe, records sk
   const gitCalls = recordGitCommands(t);
   const { github, calls } = recordingGithub(fakeGithub());
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github, probeGitExec: oldGit })
+    runDeveloperEffect(ctx, { spawn: commitingSpawn, github, probeGitExec: oldGit })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -4158,7 +4151,7 @@ test("NOT-355: any other probe failure blocks publication and escalates with the
   const gitCalls = recordGitCommands(t);
   const { github, calls } = recordingGithub(fakeGithub());
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: commitingSpawn, github, probeGitExec: brokenGit })
+    runDeveloperEffect(ctx, { spawn: commitingSpawn, github, probeGitExec: brokenGit })
   );
   startWorkflow(issueId);
   await pump(1);
@@ -4194,7 +4187,7 @@ test("NOT-355: a failed base fetch defers publication (no push, no PR); the publ
   const gitCalls = recordGitCommands(t);
   t.after(() => git(repo, "remote", "set-url", "origin", remote));
   const { github, calls } = recordingGithub(fakeGithub());
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -4272,7 +4265,7 @@ test("NOT-961: an operator session's raw report never reaches the conclusion art
   };
   const createdBodies: string[] = [];
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: operatorSpawn, github: fakeGithub({ createdBodies }) })
+    runDeveloperEffect(ctx, { spawn: operatorSpawn, github: fakeGithub({ createdBodies }) })
   );
   await pump(1);
 
@@ -4337,7 +4330,7 @@ test("NOT-975: developer-worktree preparation excludes sandbox mountpoint marker
     observed.statusAfterCommit = git(input.cwd, "status", "--porcelain");
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
   await pump(1);
 
@@ -4391,7 +4384,7 @@ test("production developer spawn supplies portable placement fields for a manage
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
     return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
   };
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
   // NOT-1401: the former static Mac inventory must have no effect — even
   // a list that would have pinned this Ember attempt to "ember-mac"

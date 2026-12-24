@@ -171,7 +171,7 @@ If required product intent cannot be normalized without guessing, create a `prod
 2. **Prepare developer workspace**
    - Resolve the issue's GitHub repository into Dealer's managed clone and create/reuse the developer worktree under the execution root (`execution/worktrees/github.com/<owner>/<repo>/<sessionId>-developer`).
    - Attach the developer profile (runtime, required Deck, limits, permissions) to the session snapshot — no workspace root or selected playbooks.
-   - The worker equips the launch-selected Deck with `bind_workspace` to that worktree cwd before other Deck/Linear use — otherwise the session is not the configured agent. Workers never start without a Deck.
+   - The Runner passes the assigned Deck (the profile's `deckId` — the only Deck input) directly via launch headers that fix deck + worktree cwd (NOT-1392). The worker skips `bind_workspace` and asserts the fixed binding in-session: `get_bound_deck` first, returned ID checked against the assigned deck, then required playbooks — before any other Deck/Linear use. A wrong or missing ID (or any failed required read) stops the bootstrap and reports the failure; the session is otherwise not the configured agent. Workers never start without a Deck.
 
 3. **Develop**
    - Implement against the task snapshot.
@@ -185,7 +185,7 @@ If required product intent cannot be normalized without guessing, create a `prod
 
 5. **Prepare reviewer workspace**
    - Create a separate read-only reviewer worktree at the recorded head SHA under the managed execution root.
-   - Attach the reviewer profile independently from the developer profile (same required-Deck `bind_workspace` equip rule).
+   - Attach the reviewer profile independently from the developer profile (same required-Deck fixed-binding assertion rule — `get_bound_deck` ID check, no `bind_workspace`).
 
 6. **Review**
    - Review the immutable task snapshot, diff, evidence, repository rules, and prior finding history.

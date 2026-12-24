@@ -44,9 +44,10 @@ import { RunnerSilence } from "./session-timeouts.js";
 // profile: runtime/model/effort/policy/deckId come from the frozen profile
 // snapshot the effect already passes to spawn, the Deck grant profile is
 // `edit` for developer/operator and `readonly` for reviewer, and `repo`
-// restricts the job's credentials to the attempt's repository. Local bearer
-// material (the NOT-1338 scoped grant token, MCP env) is never put on the
-// job: the Runner mints/adopts its own worker grant for the run.
+// restricts the job's credentials to the attempt's repository. NOT-1392:
+// the Runner passes the assigned deck (profile deckId — the only Deck
+// input) directly; no scoped grant token, grant payload, or MCP material
+// is ever put on the job and the job builder makes no grant call.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

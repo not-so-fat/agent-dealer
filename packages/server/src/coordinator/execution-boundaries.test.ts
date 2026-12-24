@@ -195,7 +195,7 @@ function typesFor(sessionId: string): string[] {
 test("developer happy path: one setup, one agent-process, one validation interval, all exact non-negative", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: committingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: committingSpawn, github }));
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn(), github }));
   startWorkflow(issueId);
   await runCoordinatorTick({ leaseOwner: "pump-dev" });
@@ -239,7 +239,7 @@ test("developer happy path: one setup, one agent-process, one validation interva
 test("reviewer happy path: one setup, one agent-process, one validation interval, all exact non-negative", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();
-  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: committingSpawn, github }));
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: committingSpawn, github }));
   registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn(), github }));
   startWorkflow(issueId);
   await runCoordinatorTick({ leaseOwner: "pump-dev" });
@@ -263,7 +263,7 @@ test("reviewer happy path: one setup, one agent-process, one validation interval
 test("non-zero exit closes the agent interval and still reaches a worker terminal event", async () => {
   const issueId = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: crashingSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: crashingSpawn, github: fakeGithub() })
   );
   startWorkflow(issueId);
   await runCoordinatorTick({ leaseOwner: "pump" });
@@ -282,7 +282,7 @@ test("timeout and coordinator validation failure close every started boundary", 
   // Timeout.
   const timeoutIssue = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: timedOutSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: timedOutSpawn, github: fakeGithub() })
   );
   startWorkflow(timeoutIssue);
   await runCoordinatorTick({ leaseOwner: "pump" });
@@ -301,7 +301,7 @@ test("timeout and coordinator validation failure close every started boundary", 
   getDb().exec("DELETE FROM work_items");
   const checksIssue = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: committingSpawn, github: fakeGithub({ checks: "failure" }) })
+    runDeveloperEffect(ctx, { spawn: committingSpawn, github: fakeGithub({ checks: "failure" }) })
   );
   startWorkflow(checksIssue);
   await runCoordinatorTick({ leaseOwner: "pump" });
@@ -317,7 +317,7 @@ test("thrown spawn after process creation closes the agent interval; throw befor
   // Throw after onSpawn: both boundaries exist, completed carries thrown:true.
   const thrownIssue = await makeIssue();
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: throwingSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: throwingSpawn, github: fakeGithub() })
   );
   startWorkflow(thrownIssue);
   await runCoordinatorTick({ leaseOwner: "pump" });
@@ -337,7 +337,7 @@ test("thrown spawn after process creation closes the agent interval; throw befor
   getDb().exec("DELETE FROM work_items");
   const preIssue = await makeIssue({ devDeckId: null });
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn: committingSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: committingSpawn, github: fakeGithub() })
   );
   startWorkflow(preIssue);
   await runCoordinatorTick({ leaseOwner: "pump" });
