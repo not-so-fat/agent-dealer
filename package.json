@@ -23,6 +23,7 @@
     "db:migrate-to-issues": "npm run db:migrate-to-issues -w @agent-dealer/server --",
     "p0": "tsx scripts/p0-linear-batch.ts",
     "smoke:muse": "tsx scripts/muse-smoke.mts",
+    "test:runner-contract": "node scripts/runner-contract-probe.mjs",
     "test": "npm run test:unit",
     "test:unit": "{ [ -n \"$AGENT_DEALER_SKIP_SHARED_BUILD\" ] || AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/shared; } && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 node scripts/run-test-suite.mjs $(find packages scripts/ci-visual -name '*.test.ts' -not -path '*/node_modules/*' -not -path '*/dist/*') && npm run test -w @agent-dealer/web",
     "test:ci": "npm run test:unit",
