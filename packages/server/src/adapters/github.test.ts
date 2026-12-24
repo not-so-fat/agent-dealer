@@ -1452,3 +1452,64 @@ test("NOT-670: fetchChecksFailureEvidence still degrades to null when the rollup
     null
   );
 });
+
+// NOT-1373 (2026-12-24): a post-approval base sync pushed a merged head and
+// polled checks 1.7 s later. The PR still reported the previous head, whose
+// Visual run had failed, so Dealer recorded "PR checks failed on the merged
+// head" before any check for the merged head existed (both later passed).
+// A poll pinned to the pushed head must treat a lagging PR head as pending.
+const NOT1373_OLD = "a4835340f50a3473b464b3b9427dd43dac7b4e9e";
+const NOT1373_NEW = "e17f65dca4fef93d0510a9a7881142c2d01516f8";
+
+test("NOT-1373: fallback snapshot pinned to the pushed head is pending while the PR still reports the old head", async () => {
+  const { exec, calls } = queuedExec([
+    { error: NOT670_ROLLUP_DENIAL },
+    { stdout: JSON.stringify({ headRefOid: NOT1373_OLD, url: NOT670_PR_URL }) },
+    { stdout: not670ActionsRuns([not670Run({ head_sha: NOT1373_OLD, conclusion: "failure" })]) },
+    { stdout: JSON.stringify({ state: "pending", statuses: [] }) },
+  ]);
+  const snapshot = await createGithubAdapter(exec).checksSnapshot({
+    cwd: "/repo",
+    number: 4,
+    expectedHeadSha: NOT1373_NEW,
+  });
+  assert.equal(snapshot, "pending");
+  assert.ok(
+    calls.every((args) => !args.some((a) => a.includes(NOT1373_OLD))),
+    "the old head's runs are never read as the pushed head's checks"
+  );
+});
+
+test("NOT-1373: readable rollup pinned to the pushed head is pending while the PR still reports the old head", async () => {
+  const { exec, calls } = queuedExec([
+    { stdout: JSON.stringify({ headRefOid: NOT1373_OLD, statusCheckRollup: [{ conclusion: "failure" }] }) },
+  ]);
+  const snapshot = await createGithubAdapter(exec).checksSnapshot({
+    cwd: "/repo",
+    number: 4,
+    expectedHeadSha: NOT1373_NEW,
+  });
+  assert.equal(snapshot, "pending");
+  assert.deepEqual(calls[0], ["pr", "view", "4", "--json", "headRefOid,statusCheckRollup"]);
+});
+
+test("NOT-1373: a pinned poll waits out the lagging head and returns the pushed head's verdict", async () => {
+  const { exec } = queuedExec([
+    // first read: PR still on the old head with its failed Visual run
+    { error: NOT670_ROLLUP_DENIAL },
+    { stdout: JSON.stringify({ headRefOid: NOT1373_OLD, url: NOT670_PR_URL }) },
+    // second read: PR caught up; the merged head's runs succeed
+    { error: NOT670_ROLLUP_DENIAL },
+    { stdout: JSON.stringify({ headRefOid: NOT1373_NEW, url: NOT670_PR_URL }) },
+    { stdout: not670ActionsRuns([not670Run({ head_sha: NOT1373_NEW, conclusion: "success" })]) },
+    { stdout: JSON.stringify({ state: "pending", statuses: [] }) },
+  ]);
+  const result = await pollPrChecks(createGithubAdapter(exec), {
+    cwd: "/repo",
+    number: 4,
+    expectedHeadSha: NOT1373_NEW,
+    timeoutMs: 5_000,
+    intervalMs: 1,
+  });
+  assert.equal(result, "success");
+});

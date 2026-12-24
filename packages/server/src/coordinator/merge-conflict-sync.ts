@@ -1438,6 +1438,9 @@ export async function runMergeConflictSync(opts: {
     checks = await pollPrChecks(githubImpl, {
       cwd: syncPath,
       number: opts.prNumber,
+      // NOT-1373: pin to the head just pushed; the PR can still report the
+      // previous head (and its red checks) for a moment after the push.
+      expectedHeadSha: headAfterMerge,
       timeoutMs: mergeSyncConfig.checksPollTimeoutMs,
       intervalMs: mergeSyncConfig.checksPollIntervalMs,
     });

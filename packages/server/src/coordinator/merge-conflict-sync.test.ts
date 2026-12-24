@@ -815,6 +815,42 @@ test("NOT-1050: a verified no-op merge-entry sync (already up to date) pushes wi
   }
 });
 
+test("NOT-1373: the sync's checks poll is pinned to the pushed head, so the previous head's red checks never escalate it", async () => {
+  const { local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(local, "rev-parse", "origin/issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  const seen: Array<string | undefined> = [];
+  setConflictSyncGithubForTests({
+    // A PR that has not caught up yet reports the old head's failure; the
+    // real adapter answers `pending` for a pinned read of another head.
+    checksSnapshot: async (opts: { expectedHeadSha?: string }) => {
+      seen.push(opts.expectedHeadSha);
+      return opts.expectedHeadSha && opts.expectedHeadSha !== approvedHeadSha ? "success" : "failure";
+    },
+  });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.ok(seen.length > 0 && seen.every((sha) => typeof sha === "string" && sha !== approvedHeadSha),
+      `every checks read is pinned to the pushed merge head (saw ${JSON.stringify(seen)})`);
+    assert.notEqual((result as { outcome: string }).outcome, "failed");
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // NOT-1050 (repair round 4): the sync retry merge re-verifies exact ancestry,
 // and an ambiguous push that verifiably landed is charged like a clean push.
