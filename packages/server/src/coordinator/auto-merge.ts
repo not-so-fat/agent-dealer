@@ -52,7 +52,13 @@ import {
   MERGE_FAILURE_RESPONSE_OPTIONS,
   STALE_BASE_EVIDENCE_KEY,
 } from "./human-resolution.js";
-import { isMergeConflictFailure, postApprovalSyncBudget, runMergeConflictSync } from "./merge-conflict-sync.js";
+import {
+  cleanResyncAvailable,
+  isMergeConflictFailure,
+  POST_APPROVAL_CLEAN_SYNC_LIMIT,
+  postApprovalSyncBudget,
+  runMergeConflictSync,
+} from "./merge-conflict-sync.js";
 import {
   isStaleBaseClassified,
   mergeFailureQuestionFor,
@@ -747,17 +753,22 @@ async function handleStaleBase(
   // NOT-1323: the operator round takes the same automatic sync below; its
   // stale-base hold text is reserved for the paths where that sync cannot run.
   const operatorRound = mergeableOperatorRound(issue.id, workflowInstanceId);
+  // Clean stale-base re-sync: a spent one-update budget still syncs while the
+  // clean re-sync cap remains — runMergeConflictSync then runs clean-only
+  // (a conflicting base holds there with no push). Hold here only once that
+  // cap is spent too.
   const budget = postApprovalSyncBudget(issue.id, workflowInstanceId);
-  if (budget.used >= budget.limit) {
+  if (budget.used >= budget.limit && !cleanResyncAvailable(issue.id, workflowInstanceId)) {
+    const limit = Math.max(budget.limit, POST_APPROVAL_CLEAN_SYNC_LIMIT);
     return {
       action: "result",
       result: escalateMergeFailure(
         issue,
         workflowInstanceId,
         operatorRound
-          ? `Operator round held: the ${staleText}, but Dealer already used ${budget.used} of ${budget.limit} ` +
+          ? `Operator round held: the ${staleText}, but Dealer already used ${budget.used} of ${limit} ` +
               `post-approval base sync(s) for this PR, so it will not sync again. A stale green cannot merge and the PR stays unmerged.`
-          : `Auto-merge held: the ${staleText}, but Dealer already used ${budget.used} of ${budget.limit} ` +
+          : `Auto-merge held: the ${staleText}, but Dealer already used ${budget.used} of ${limit} ` +
               `post-approval base sync(s) for this PR, so it will not sync again. The PR stays unmerged and no push was made.`
       ),
     };
