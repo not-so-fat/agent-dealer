@@ -325,6 +325,27 @@ export function conflictRepairSpent(
 export const POST_APPROVAL_SYNC_LIMIT = 1;
 
 /**
+ * Clean stale-base re-sync: once the one post-approval update is spent, the
+ * merge entry may still sync a stale base again — but only when the base
+ * merges into the approved head without conflicts — up to this many
+ * post-approval updates in total. Sibling PRs landing in one repo make a
+ * clean re-sync the common case, and holding each for a human only to merge
+ * main and retry cost an operator run per landing. A conflicting merge past
+ * the one update still holds before any push or repair round, and this
+ * total cap keeps sync → re-review from cycling while the base keeps moving.
+ */
+export const POST_APPROVAL_CLEAN_SYNC_LIMIT = 3;
+
+/**
+ * Whether the merge entry may still run a clean-only re-sync: the one
+ * post-approval update is spent but the clean re-sync cap is not.
+ */
+export function cleanResyncAvailable(issueId: string, instanceId: string): boolean {
+  const budget = postApprovalSyncBudget(issueId, instanceId);
+  return budget.used >= budget.limit && budget.used < POST_APPROVAL_CLEAN_SYNC_LIMIT;
+}
+
+/**
  * NOT-1050: the shared post-approval sync + re-review budget for this workflow
  * instance, counted from the same durable audit events as
  * {@link mergeSyncRereviewSpent}. A merge-entry base update is charged the
@@ -1009,11 +1030,18 @@ export async function runMergeConflictSync(opts: {
   // human BEFORE any push or repair round. Queueing a conflict-repair round
   // here (the old behavior) let a base landing racing the final ancestry
   // read buy a second automated update + re-review past the 1-of-1 limit.
-  if (entry === "merge" && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
+  //
+  // Clean stale-base re-sync: while the clean re-sync cap remains, the merge
+  // entry proceeds in clean-only mode instead — a conflicting merge below
+  // holds here-equivalently (no push, no repair round), a clean one pushes.
+  const cleanOnly = entry === "merge" && cleanResyncAvailable(opts.issueId, opts.instanceId);
+  if (entry === "merge" && !cleanOnly && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
     const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+    // Reached only once the clean re-sync cap is spent too, so report that cap.
+    const limit = Math.max(budget.limit, POST_APPROVAL_CLEAN_SYNC_LIMIT);
     auditSync(auditInput, "budget_spent", {
       used: budget.used,
-      limit: budget.limit,
+      limit,
       tips: budget.tips,
       resyncAfterRereview: true,
     });
@@ -1021,7 +1049,7 @@ export async function runMergeConflictSync(opts: {
       outcome: "escalate",
       reason:
         `${lead} ` +
-        `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
+        `Dealer already used ${budget.used} of ${limit} post-approval base sync(s) for this PR, ` +
         `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made. ` +
         `The approved head may still be behind the latest ${opts.baseBranch} tip (stale base).`,
       evidence: escalationEvidence,
@@ -1208,6 +1236,33 @@ export async function runMergeConflictSync(opts: {
     if (unmerged.length === 0) {
       await abandonSyncCheckout();
       return failed(`merge failed: ${mergeError.message}`);
+    }
+    // Clean stale-base re-sync: past the one post-approval update only a
+    // conflict-free base merge may sync. A conflict holds for a human exactly
+    // like the spent budget did — no marked merge, no repair round, no push.
+    if (cleanOnly) {
+      await abandonSyncCheckout();
+      const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
+      auditSync(auditInput, "budget_spent", {
+        used: budget.used,
+        limit: budget.limit,
+        tips: budget.tips,
+        resyncAfterRereview: true,
+        cleanResyncConflict: true,
+        files: unmerged,
+      });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ` +
+          `Dealer already used ${budget.used} of ${budget.limit} post-approval base sync(s) for this PR, ` +
+          `and the latest ${opts.baseBranch} no longer merges cleanly (conflicting files: ${formatFileList(unmerged)}), ` +
+          `so it will not sync, repair, or re-review again. The PR stays unmerged and no push was made. ` +
+          `The approved head may still be behind the latest ${opts.baseBranch} tip (stale base).`,
+        // Same evidence as the spent-budget hold, so the hold keeps its
+        // manual-merge + retry_merge choices instead of offering a repair round.
+        evidence: escalationEvidence,
+      };
     }
     // NOT-976: the deferred merge really conflicts and this episode already
     // spent its conflict-repair round — the bound holds: escalate once with
