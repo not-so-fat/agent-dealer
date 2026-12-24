@@ -4,7 +4,7 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
-## 1.7.1 — 2026-12-24
+## 1.7.1 — 2026-12-23
 
 Dealer holds for visual evidence only on UI changes in repos with a Visual workflow, routes portable work by live Runner capabilities, and surfaces Runner failure tails
 
