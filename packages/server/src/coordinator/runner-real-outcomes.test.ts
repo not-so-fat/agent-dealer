@@ -747,8 +747,8 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
       await waitNodeReady(node);
       const run = await runRowJob({ scenario: "commit", model: "muse-ember-1.1" });
       assert.ok(run.error instanceof RunnerUnschedulableError, `expected unschedulable, got ${String(run.error ?? "success")}`);
-      assert.match((run.error as RunnerUnschedulableError).reason, /Meta/, "Dealer sees Runner's eligibility reason");
-      assert.match((run.error as RunnerUnschedulableError).reason, /node-vps-fixture-nometa/);
+      assert.match((run.error as InstanceType<typeof RunnerUnschedulableError>).reason, /Meta/, "Dealer sees Runner's eligibility reason");
+      assert.match((run.error as InstanceType<typeof RunnerUnschedulableError>).reason, /node-vps-fixture-nometa/);
       assert.equal(run.submits, 1, "exactly one submit — no resubmit loop");
       assert.equal(stubRecordsFor(run.jobId).length, 0, "no CLI ever ran");
     } finally {
