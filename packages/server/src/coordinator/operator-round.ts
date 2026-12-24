@@ -17,6 +17,7 @@ import { lastReportObject, sessionBlocks, tryParseJson, type SessionFence } from
 import { z } from "zod";
 import {
   OperatorRoundReport,
+  validationCommandsPair,
   type Issue,
   type OperatorException,
   type OperatorFindingResult,
@@ -380,13 +381,16 @@ export function evaluateOperatorHandoff(input: {
   const validation = report.validation;
   const failed = validation?.commands.filter((c) => c.result === "fail") ?? [];
   // NOT-1081: an `expected_fail` is a before-fix reproduction, never a failure of the
-  // published head — but only when the exact same command also passed at the final
+  // published head — but only when the same test command also passed at the final
   // head. Without that passing pair the reproduction proves nothing and holds.
-  const passingCommands = new Set(
-    (validation?.commands ?? []).filter((c) => c.result === "pass").map((c) => c.command)
-  );
+  // NOT-1407: pairing ignores any leading setup steps on either run (e.g. a red
+  // `git checkout <sha> -- <files> && <cmd>` pairs with a green `<cmd>`); a
+  // different test command still never pairs.
+  const passingCommands = (validation?.commands ?? []).filter((c) => c.result === "pass");
   const unpairedExpectedFails = (validation?.commands ?? []).filter(
-    (c) => c.result === "expected_fail" && !passingCommands.has(c.command)
+    (c) =>
+      c.result === "expected_fail" &&
+      !passingCommands.some((p) => validationCommandsPair(c.command, p.command))
   );
   if (
     !validation ||
