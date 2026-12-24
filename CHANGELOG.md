@@ -4,6 +4,16 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.7.2 — 2026-12-23
+
+Dealer builds Runner jobs to contract v2 and shows Runner failure codes on every failed job
+
+### Changes
+
+- NOT-1361: show Runner failure code and reason on every failed Dealer Runner job (#387)
+- NOT-1414: agent-dealer: Build Runner jobs to contract v2 and hold unschedulable work with Runner's reason (#386)
+- NOT-1390: agent-dealer: Recover published work from unsuccessful Runner edits (#382)
+
 ## 1.7.1 — 2026-12-23
 
 Dealer holds for visual evidence only on UI changes in repos with a Visual workflow, routes portable work by live Runner capabilities, and gates final review on ready-head CI
