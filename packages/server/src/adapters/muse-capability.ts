@@ -1180,8 +1180,8 @@ export async function defaultMuseCapabilityProbe(
   const verifyDeck =
     opts.verifyDeck ??
     ((args: { deckId: string; worktreePath: string; sessionId: string }) =>
-      // NOT-1338: the capability probe preflights under a Deck-requested scoped
-      // grant, carried into the Muse spawn below (never bare headers).
+      // The capability probe preflights under the standing agent grant
+      // (Deck 4.0.0), carried into the Muse spawn below (never bare headers).
       verifyWorkerDeckConnection({
         deckId: args.deckId,
         worktreePath: args.worktreePath,

@@ -37,14 +37,13 @@ import {
 } from "../runners/scoped-grant.js";
 
 /**
- * NOT-1338: resolve the attempt's scoped grant fail-closed — an explicitly
- * supplied grant wins, otherwise a fresh grant *requested from Deck* for
- * this local attempt (`issueDeckJobGrant` production path). Dealer never
- * fabricates bearer material: with no injected deck channel the shared
- * production issuer delegates to Deck's Runner-grant REST contract; when
- * the caller injects its deck channel (test doubles), issuance rides that
- * same Deck boundary through the channel issuer. Terminal state is
- * NOT-1337's durable grant-id store either way.
+ * Resolve the attempt's grant fail-closed — an explicitly supplied grant
+ * wins, otherwise a fresh attempt handle on the owner-issued standing agent
+ * grant (Agent Deck 4.0.0, NOT-1393: no per-run grant request is made).
+ * Dealer never fabricates bearer material: with no injected deck channel
+ * the shared production issuer reads `AGENT_DECK_AGENT_GRANT`; when the
+ * caller injects its deck channel (test doubles), issuance rides that
+ * channel instead.
  *
  * NOT-1392: there is no Runner-payload adoption branch here any more — the
  * Runner passes the assigned deck (profile deckId) directly and the
@@ -282,13 +281,12 @@ function deckLaunchHeaders(
   correlationId?: string | null,
   grantToken?: string | null
 ): Record<string, string> {
-  // NOT-1338: the approved worker binding — deck + workspace + scoped grant
-  // token. Bare deck headers no longer authorize a worker; no Authorization
-  // and no admin binding is ever emitted.
+  // The approved worker binding — deck + workspace + the standing agent
+  // grant as `Authorization: Bearer` (Deck 4.0.0). Never the box admin secret.
   return workerDeckBindingHeaders({ deckId, workspace: worktreePath, correlationId, grantToken });
 }
 
-/** claude's `--mcp-config` file schema — worker binding headers only, no Authorization. */
+/** claude's `--mcp-config` file schema — worker binding headers only (grant bearer, never admin). */
 function urlHeaderMcpConfig(mcpUrl: string, deckId: string, worktreePath: string, correlationId?: string | null, grantToken?: string | null) {
   return {
     mcpServers: {
@@ -325,7 +323,7 @@ function ensureCursorMcpExcluded(worktreePath: string): void {
 
 /**
  * Writes this attempt's deck-launch MCP config as the spawned worker's route to Agent Deck
- * (NOT-106) — no mint, no Authorization.
+ * (NOT-106) — no mint; the only Authorization is the standing grant bearer.
  *
  * - claude: JSON file outside the worktree (`--mcp-config --strict-mcp-config`).
  * - codex: per-attempt `CODEX_HOME` outside the worktree with `http_headers` in config.toml.
@@ -604,10 +602,10 @@ export async function verifyWorkerDeckConnection(opts: {
   /** NOT-1338: issuer to request local grants from (default: shared production issuer). */
   grantIssuer?: WorkerDeckGrantIssuer;
 }): Promise<WorkerDeckVerificationOutcome> {
-  // NOT-1338: every runtime — Muse included — preflights under a scoped grant.
-  // An absent grant is *requested from Deck* for this local attempt; bare deck
-  // headers never authorize a worker spawn, and a revoked/consumed/mismatched
-  // grant fails closed here. No answer from the authority at all is
+  // Every runtime — Muse included — preflights under the standing agent
+  // grant (Deck 4.0.0). An absent grant gets a fresh attempt handle on the
+  // configured standing grant (no per-run request to Deck); a missing
+  // standing grant or a released/consumed/mismatched handle fails closed here. No answer from the authority at all is
   // `deck_unavailable`, exactly like a silent deck (NOT-136). On any
   // preflight failure the grant is revoked (or its durable pending cleanup
   // surfaced) before ownership is lost. NOT-1392: there is no Runner-payload
@@ -654,9 +652,9 @@ export async function verifyWorkerDeckConnection(opts: {
 
 /**
  * Materialize a per-attempt MCP config for the profile's deck and verify with
- * `get_bound_deck` and every configured playbook before spawn. NOT-1338: the
- * config carries the attempt's scoped grant (requested from Deck locally) —
- * never Authorization, never an admin binding. NOT-1392: no Runner-issued
+ * `get_bound_deck` and every configured playbook before spawn. The config
+ * carries the standing agent grant as `Authorization: Bearer` (Deck 4.0.0,
+ * NOT-1393) — never the box admin secret. NOT-1392: no Runner-issued
  * grant payload is adopted here; the developer Runner path does no
  * coordinator-side setup at all and passes deckId directly. A deck-bound
  * worker is fail-closed: missing playbook authority is an
@@ -681,9 +679,9 @@ export async function prepareWorkerDeckConnection(opts: {
   verifyCallTool?: DeckToolCaller;
   timeoutMs?: number;
   /**
-   * NOT-1338: the attempt's scoped grant. Supplied grants are validated
-   * fail-closed; otherwise a grant is *requested from Deck* for this local
-   * attempt. `sessionId` scopes it.
+   * The attempt's grant. Supplied grants are validated fail-closed;
+   * otherwise the attempt gets a handle on the standing agent grant.
+   * `sessionId` scopes it.
    */
   profile?: DeckJobGrantProfile;
   sessionId?: string | null;

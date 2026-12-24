@@ -1,43 +1,26 @@
 // packages/server/src/adapters/agent-deck-grant.ts
 //
-// NOT-1336: typed authority adapter + scope validator for Deck-issued Runner
-// job grants — and nothing else (no spawn wiring, no MCP fallback, no worker
-// admin access). The contract follows Agent Deck main's
-// `routes/agent-grants.ts` and `auth/job-grant-contract.ts`: Dealer, as the
-// trusted-local dispatcher, asks Deck to issue a scoped grant at
-// `POST /api/agent-grants`, parses `data.grant.id` and `data.token`
-// separately (metadata id vs. bearer), and revokes by the issued id at
-// `POST /api/agent-grants/:id/revoke`. The PR-335 `/api/launch/deck-grants`
-// shape is deliberately absent here.
+// Deck grant primitives for Dealer worker sessions.
 //
-// Deck's `/api/agent-grants` routes are dashboard-gated, so both calls
-// authenticate as the trusted dispatcher: the box admin secret rides as an
-// `Authorization: Bearer` header and the caller identifies itself with
-// `x-agent-deck-dispatcher-id`. (The `x-agent-deck-client: dealer` header is
-// not authentication and is never sent here.) Because that secret is
-// box-wide authority, the transport is trusted-local only: the resolved
-// Deck endpoint must be loopback, checked before any authenticated request
-// is constructed or sent — a remote `AGENT_DECK_API_URL`/configured host
-// fails closed and the secret never leaves the box. The wire body is
-// exactly Deck's Runner-grant shape — `label`, `defaultDeck`, `runId`,
-// `workspaceRoot`,
-// `profile` (`readonly`|`edit`), `submitter` — with no `expiresAt`: Deck
-// fixes Runner expiry at five minutes. The validator reads Deck's persisted
-// `workspaceRoot`/`profile`/`defaultDeck` shape back.
+// Agent Deck 4.0.0 (NOT-1393) retired per-run Runner grants: its
+// `POST /api/agent-grants` route now answers 400 ("per-run runner grants are
+// retired (NOT-1393); create a standing agent grant instead") whenever a
+// create body carries `runId`/`workspaceRoot`/`profile`/`submitter`. Dealer
+// therefore no longer asks Deck for a grant per run. A worker presents the
+// owner-issued *standing agent grant* (`resolveStandingDeckAgentGrant`,
+// configured once as `AGENT_DECK_AGENT_GRANT`) as `Authorization: Bearer`
+// on Deck's `/mcp`, and Deck binds the session only to a deck inside that
+// grant's `allowedDecks` (an out-of-scope deck header is refused), so the
+// profile's deck stays enforced by Deck through the grant. Dealer never
+// mints, renews or revokes the standing grant: the owner manages it.
 //
-// Runner-supplied grants are adopted through the same pure validator
-// (`validateDeckJobGrant`) without minting anything: stale, unbounded,
-// mis-scoped, or identity-missing payloads — including a null session on a
-// session-bound grant — fail closed. Error messages carry field names and
-// HTTP statuses only, never bearer material (grant token or admin secret).
-//
-// NOT-1337 adds the durable revocation lifecycle below: cleanup persists
-// the nonsecret grant id as `pending` BEFORE calling Deck, denies local
-// reuse from that moment, and production recovery
-// (`recoverPendingDeckJobGrantRevocations`, run at startup and on a
-// bounded-backoff loop) retries by id until Deck acknowledges. Storage
-// failures surface as `deck_job_grant_storage_error`, never as authority
-// outcomes, and no path here logs or persists a bearer or its hash.
+// What remains below from NOT-1336/1337 serves legacy state only: the pure
+// validator (`validateDeckJobGrant`) for Runner-grant payloads, and the
+// durable revocation lifecycle that retries pending revocations of per-run
+// grants issued before the upgrade by their nonsecret id over the
+// trusted-local dispatcher transport (box admin secret as Bearer, loopback
+// only, never logged). Storage failures surface as
+// `deck_job_grant_storage_error`, never as authority outcomes.
 import { fetchDeckAllowed } from "../test-support/deck-isolation.js";
 import {
   getDeckJobGrantRevocation,
@@ -64,7 +47,7 @@ export interface DeckJobGrantScope {
   label: string;
   /** Deck id the grant is scoped to (Deck's `defaultDeck` field). */
   defaultDeck: string;
-  /** Contractual run identity — see `runIdForDealerSession`. */
+  /** Contractual run identity: the Dealer session id verbatim. */
   runId: string;
   /** Workspace root (worktree path) the grant is scoped to. */
   workspaceRoot: string;
@@ -76,22 +59,21 @@ export interface DeckJobGrantScope {
   sessionId?: string | null;
 }
 
-/**
- * Issue request. Deliberately carries no `expiresAt`: Deck fixes Runner
- * expiry at five minutes and the create route rejects a supplied expiry.
- */
-export interface DeckJobGrantRequest extends DeckJobGrantScope {}
-
-/** A validated Deck-issued grant. `id` routes revocation; `token` is the bearer. */
+/** A validated Deck grant. `id` is the grant's nonsecret id; `token` is the bearer. */
 export interface DeckJobGrant extends Required<Omit<DeckJobGrantScope, "sessionId">> {
   id: string;
   token: string;
-  /** Deck v1 Runner-grant identity, pinned by the validator. */
-  grantKind: "runner";
+  /**
+   * `standing`: the owner-issued standing agent grant every worker presents
+   * (Deck 4.0.0). `runner`: a legacy per-run grant payload (validator only).
+   */
+  grantKind: "runner" | "standing";
   /** Exactly `[defaultDeck]` — the single deck this grant may act on. */
   allowedDecks: string[];
   sessionId: string | null;
-  expiresAt: string;
+  /** ISO expiry, or null for a standing grant Dealer does not bound itself. */
+  expiresAt: string | null;
+  /** Expiry instant; `Infinity` for a standing grant (Deck re-checks it on every request). */
   expiresAtMs: number;
 }
 
@@ -133,42 +115,43 @@ function requiredProfile(value: unknown, field: string): DeckJobGrantProfile {
   return value;
 }
 
-/**
- * NOT-1336: the explicit Dealer-session → contractual-run-identity mapping.
- * A Dealer worker session *is* the run Deck scopes the grant to, so the run
- * id is the session id verbatim — never a correlation id, never fabricated.
- */
-export function runIdForDealerSession(dealerSessionId: string): string {
-  if (typeof dealerSessionId !== "string" || dealerSessionId.trim() === "") {
-    throw grantError("deck_job_grant_missing", "deck job grant request is missing the Dealer session identity");
-  }
-  return dealerSessionId;
+/** Env var holding the owner-issued standing agent grant bearer (`adg_<grantId>_<secret>`). */
+export const STANDING_DECK_AGENT_GRANT_ENV = "AGENT_DECK_AGENT_GRANT";
+
+/** Deck's bearer format (`auth/client-grants.ts` GRANT_TOKEN_PATTERN); group 1 is the grant id. */
+const DECK_GRANT_TOKEN_PATTERN = /^adg_(ag_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_(\S+)$/;
+
+/** The configured standing agent grant: nonsecret id plus the bearer. */
+export interface StandingDeckAgentGrant {
+  id: string;
+  token: string;
 }
 
 /**
- * Build a Deck-shaped issue request for one Dealer session. Fails closed
- * before any transport call when an identity is missing or the profile is
- * outside Deck's `readonly|edit` contract. No expiry is computed or carried:
- * Deck fixes Runner expiry at five minutes.
+ * Read the owner-issued standing agent grant Dealer workers present to Deck
+ * 4.0.0. Fails closed (`deck_job_grant_missing`) when it is unset or not a
+ * Deck bearer; the message names the env var, never the value. Makes no
+ * Deck call: Deck itself verifies the bearer and its deck allowlist on the
+ * worker's `/mcp` connection.
  */
-export function buildDeckJobGrantRequest(opts: {
-  dealerSessionId: string;
-  label: string;
-  defaultDeck: string;
-  workspaceRoot: string;
-  profile: DeckJobGrantProfile;
-  submitter: string;
-  sessionId?: string | null;
-}): DeckJobGrantRequest {
-  return {
-    label: requiredString(opts.label, "label"),
-    defaultDeck: requiredString(opts.defaultDeck, "defaultDeck"),
-    runId: runIdForDealerSession(opts.dealerSessionId),
-    workspaceRoot: requiredString(opts.workspaceRoot, "workspaceRoot"),
-    profile: requiredProfile(opts.profile, "profile"),
-    submitter: requiredString(opts.submitter, "submitter"),
-    sessionId: opts.sessionId ?? null,
-  };
+export function resolveStandingDeckAgentGrant(
+  raw: string | undefined = process.env[STANDING_DECK_AGENT_GRANT_ENV],
+): StandingDeckAgentGrant {
+  const token = raw?.trim() ?? "";
+  if (!token) {
+    throw grantError(
+      "deck_job_grant_missing",
+      `no standing Agent Deck agent grant is configured (set ${STANDING_DECK_AGENT_GRANT_ENV} to an owner-issued grant for the worker deck)`,
+    );
+  }
+  const id = DECK_GRANT_TOKEN_PATTERN.exec(token)?.[1];
+  if (!id) {
+    throw grantError(
+      "deck_job_grant_missing",
+      `${STANDING_DECK_AGENT_GRANT_ENV} is not an Agent Deck grant bearer (expected adg_<grantId>_<secret>)`,
+    );
+  }
+  return { id, token };
 }
 
 /**
@@ -193,7 +176,7 @@ export function validateDeckJobGrant(
   }
   const id = requiredString(grant.id, "grant id");
   // Match Deck v1 client-grants.ts before accepting the bearer alongside its scope.
-  const bearerId = /^adg_(ag_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_\S+$/.exec(token)?.[1];
+  const bearerId = DECK_GRANT_TOKEN_PATTERN.exec(token)?.[1];
   if (bearerId !== id) {
     throw grantError("deck_job_grant_scope_mismatch", "token does not match grant id");
   }
@@ -294,19 +277,6 @@ export function validateDeckJobGrant(
     expiresAt: new Date(expiresAtMs).toISOString(),
     expiresAtMs,
   };
-}
-
-/** Split Deck's `{success, data:{grant, token}}` envelope and validate it. */
-export function parseDeckJobGrantResponse(
-  json: unknown,
-  expected: DeckJobGrantScope,
-  nowMs: number = Date.now(),
-): DeckJobGrant {
-  const envelope = json as { success?: boolean; data?: { grant?: unknown; token?: unknown } } | null;
-  if (!envelope || typeof envelope !== "object" || envelope.success !== true || !envelope.data) {
-    throw grantError("deck_job_grant_denied", "Agent Deck refused the job grant issue request");
-  }
-  return validateDeckJobGrant({ grant: envelope.data.grant, token: envelope.data.token }, expected, nowMs);
 }
 
 export type DeckJobGrantFetch = (url: string, init?: RequestInit) => Promise<Response>;
@@ -423,43 +393,6 @@ async function postGrant(
 }
 
 /**
- * Ask Deck (trusted-dispatcher transport) to issue a scoped Runner job
- * grant, then validate the issued record against the request before handing
- * out the bearer. The wire body is exactly Deck's contract shape; no
- * `expiresAt` is supplied (Deck fixes Runner expiry at five minutes).
- */
-export async function issueDeckJobGrant(
-  request: DeckJobGrantRequest,
-  opts?: DeckJobGrantTransportOptions,
-): Promise<DeckJobGrant> {
-  const expected: DeckJobGrantScope = {
-    label: requiredString(request.label, "label"),
-    defaultDeck: requiredString(request.defaultDeck, "defaultDeck"),
-    runId: requiredString(request.runId, "runId"),
-    workspaceRoot: requiredString(request.workspaceRoot, "workspaceRoot"),
-    profile: requiredProfile(request.profile, "profile"),
-    submitter: requiredString(request.submitter, "submitter"),
-    sessionId: request.sessionId ?? null,
-  };
-  const body = JSON.stringify({
-    label: expected.label,
-    defaultDeck: expected.defaultDeck,
-    runId: expected.runId,
-    workspaceRoot: expected.workspaceRoot,
-    profile: expected.profile,
-    submitter: expected.submitter,
-  });
-  const json = await postGrant("/api/agent-grants", body, opts);
-  // Measure the remaining TTL at response time: Deck computes expiresAt
-  // from its own issuance instant, so validating against a request-time
-  // capture would reject authentic grants by the request latency. The
-  // injected clock (nowFn, consulted here after Deck answered) or a fixed
-  // nowMs keeps this deterministic under virtual time.
-  const responseNowMs = opts?.nowFn ? opts.nowFn() : (opts?.nowMs ?? Date.now());
-  return parseDeckJobGrantResponse(json, expected, responseNowMs);
-}
-
-/**
  * Revoke an issued grant by its Deck-issued id — never by bearer. Only
  * Deck's affirmative `{success:true, data:{id|revoked}}` acknowledgement
  * counts: a bare 2xx (empty object, missing data, or another grant's id)
@@ -510,6 +443,11 @@ export interface DeckJobGrantLifecycleOptions extends DeckJobGrantTransportOptio
 
 export type DeckJobGrantCleanupResult =
   | { status: "revoked"; grantId: string; attempts: number }
+  /**
+   * A standing-grant attempt handle was released locally. The owner-issued
+   * standing grant itself stays live at Deck: Dealer never revokes it.
+   */
+  | { status: "released"; grantId: string; attempts: 0 }
   | {
       status: "pending";
       grantId: string;

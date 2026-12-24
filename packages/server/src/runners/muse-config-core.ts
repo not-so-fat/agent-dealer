@@ -147,9 +147,9 @@ export interface MuseAttemptInput {
      */
     correlationId?: string | null;
     /**
-     * NOT-1338: the attempt's scoped Deck grant token, carried as the
-     * `x-agent-deck-grant` header — the approved worker binding (never admin).
-     * Absent keeps the legacy bare headers for deckless infra callers.
+     * The attempt's Deck grant bearer (the owner-issued standing agent grant,
+     * Deck 4.0.0), carried as `Authorization: Bearer` — never the box admin
+     * secret. Absent keeps the bare deck headers for deckless infra callers.
      */
     grantToken?: string | null;
   };
@@ -273,10 +273,10 @@ export function buildMuseSettings(
       "x-agent-deck-workspace": agentDeck.workspace,
       // NOT-305: opaque per-session correlation UUID — observability metadata, not authority.
       ...(agentDeck.correlationId ? { "x-agent-deck-correlation-id": agentDeck.correlationId } : {}),
-      // NOT-1338: scoped worker grant token (mirrors DECK_GRANT_HEADER in
+      // Standing agent grant bearer (mirrors DECK_GRANT_HEADER in
       // runners/scoped-grant.ts; duplicated here because this file must stay
-      // loadable standalone). Never an admin/Authorization binding.
-      ...(agentDeck.grantToken ? { "x-agent-deck-grant": agentDeck.grantToken } : {}),
+      // loadable standalone). Never the box admin secret.
+      ...(agentDeck.grantToken ? { Authorization: `Bearer ${agentDeck.grantToken}` } : {}),
     },
     // `mode`, not `required`: writing both drops the whole MCP block. Never "optional".
     mode: "required",

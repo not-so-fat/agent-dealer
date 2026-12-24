@@ -1,45 +1,37 @@
 // packages/server/src/runners/scoped-grant.ts
 //
-// NOT-1338: scoped Deck grants for worker spawns, built on the merged
-// NOT-1336/1337 primitives (`adapters/agent-deck-grant.ts`): local attempts
-// *issue* a Runner grant from Deck (`issueDeckJobGrant`, trusted-dispatcher
-// REST), remote attempts *adopt* a Runner-supplied grant through the same
-// pure validator (`validateDeckJobGrantForLocalUse`, which also refuses
-// locally-terminal grants), and cleanup is the durable NOT-1337 lifecycle
-// (`cleanupDeckJobGrant`: pending row persisted by grant id BEFORE the
-// authority call, bounded-backoff recovery after). Dealer never fabricates
-// bearer material on the production path and never falls back to bare deck
-// headers: a deck-bound spawn requires a usable grant, consumption is
-// single-use, and revocation is terminal locally from the moment cleanup
-// begins (the persisted pending row), whatever Deck does meanwhile.
+// Deck grants for worker spawns. Agent Deck 4.0.0 retired per-run Runner
+// grants (NOT-1393), so the production issuer
+// (`createProductionWorkerDeckGrantIssuer`) no longer requests anything from
+// Deck: every local attempt presents the owner-issued *standing agent grant*
+// configured as `AGENT_DECK_AGENT_GRANT` (`resolveStandingDeckAgentGrant`).
+// The bearer travels to Deck's `/mcp` as `Authorization: Bearer` next to the
+// deck-id/workspace launch headers; Deck binds the session only to a deck in
+// the grant's `allowedDecks` and refuses any other deck header, so the
+// profile's deck stays enforced through the grant, and the live
+// `get_bound_deck` preflight still checks the bound id. Dealer never mints,
+// renews or revokes the standing grant (owner-managed): releasing an
+// attempt only ends that attempt's local handle.
 //
-// The grant travels to Deck's worker listener as the `x-agent-deck-grant`
-// header alongside the deck-id/workspace launch headers — never as
-// `Authorization`, never an admin binding, and the box admin secret used to
-// issue/revoke never reaches a worker config or child env. The approved
-// worker profile is Deck's Runner `profile` (`readonly` for reviewers,
-// `edit` for developers); the runtime/session scope is checked at the spawn
-// gate on top of the grant's own Deck scope.
+// Each attempt still gets its own single-use handle (`ScopedDeckGrant`):
+// consumption and release are tracked per handle, so one attempt's release
+// never blocks the next attempt that presents the same standing grant. The
+// box admin secret never reaches a worker config or child env.
 //
-// Selective reuse of PR #335's integration shape (issuer-owned registry,
-// single-use consumption, revoke-on-release) re-targeted at the merged
-// Runner contract; PR #335's `/api/launch/deck-grants` authority and
-// token-hash tombstones are deliberately absent — revocation state is the
-// NOT-1337 grant-id store.
+// Legacy seams kept for tests and pre-upgrade state: `adopt` validates a
+// Runner-grant payload (the production issuer refuses it: per-run grants are
+// retired), and the channel issuer lets tests inject a fake Deck authority.
 import { randomUUID } from "node:crypto";
 import {
   assertDeckJobGrantUsableLocally,
-  buildDeckJobGrantRequest,
-  cleanupDeckJobGrant,
   DeckJobGrantError,
-  issueDeckJobGrant,
+  resolveStandingDeckAgentGrant,
   validateDeckJobGrantForLocalUse,
   deckJobGrantRevocationBackoffMs,
   type DeckJobGrant,
   type DeckJobGrantCleanupResult,
   type DeckJobGrantProfile,
   type DeckJobGrantScope,
-  type DeckJobGrantTransportOptions,
 } from "../adapters/agent-deck-grant.js";
 import {
   markDeckJobGrantRevocationRevoked,
@@ -49,8 +41,12 @@ import {
 /** One tool call within a single connected MCP session (same shape as the preflight's). */
 export type DeckGrantChannelCaller = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
-/** Header carrying the scoped Runner grant token to Deck's worker listener. */
-export const DECK_GRANT_HEADER = "x-agent-deck-grant";
+/**
+ * Header carrying the grant bearer to Deck's `/mcp` (Deck 4.0.0 reads only
+ * `Authorization: Bearer adg_…`; the 3.x `x-agent-deck-grant` worker
+ * listener header is retired with port 2211).
+ */
+export const DECK_GRANT_HEADER = "Authorization";
 
 /** Dispatcher identity every Dealer worker grant is issued/adopted under. */
 export const DECK_WORKER_GRANT_LABEL = "dealer-worker";
@@ -127,7 +123,7 @@ export class ScopedDeckGrant {
   get expiresAtMs(): number { return this.grant.expiresAtMs; }
 
   get grantState(): ScopedDeckGrantState {
-    return this.issuer.stateFor(this.id);
+    return this.issuer.stateFor(this.id, this);
   }
 
   /** Fail-closed usability check (terminal state, expiry, every supplied scope field). */
@@ -164,7 +160,8 @@ export interface WorkerDeckGrantIssuer {
   issueLocal(scope: WorkerDeckGrantScope): Promise<ScopedDeckGrant>;
   adopt(payload: RunnerDeckGrantPayload, scope: WorkerDeckGrantScope): ScopedDeckGrant;
   revoke(grant: ScopedDeckGrant): Promise<DeckJobGrantCleanupResult>;
-  stateFor(grantId: string): ScopedDeckGrantState;
+  /** `grant` is the attempt handle when known (standing grants track state per handle). */
+  stateFor(grantId: string, grant?: ScopedDeckGrant): ScopedDeckGrantState;
   assertUsable(grant: ScopedDeckGrant, expected: WorkerDeckGrantExpected, nowMs: number): void;
   consume(grant: ScopedDeckGrant): void;
 }
@@ -257,54 +254,66 @@ function storageError(): DeckJobGrantError {
 }
 
 /**
- * Production issuer: local issuance and revocation ride Deck's Runner-grant
- * REST contract through the trusted-dispatcher transport (loopback-only,
- * box admin secret never logged or sent to a worker); adoption is the pure
- * validator plus the durable terminal check. Cleanup is NOT-1337's
- * `cleanupDeckJobGrant` verbatim — pending persisted by id first.
+ * Production issuer (Agent Deck 4.0.0): every local attempt presents the
+ * owner-issued standing agent grant — no grant request to Deck, no per-run
+ * scope on the wire, no revocation. `standingGrant` overrides the
+ * `AGENT_DECK_AGENT_GRANT` env value (tests). A missing or malformed grant
+ * fails the attempt closed (`deck_job_grant_missing`) before any spawn.
+ * Consumption and release are per attempt handle; `adopt` refuses Runner
+ * per-run payloads because Deck no longer honors them.
  */
-export function createProductionWorkerDeckGrantIssuer(
-  transportOpts?: DeckJobGrantTransportOptions,
-): WorkerDeckGrantIssuer {
-  const registry = new GrantStateRegistry();
+export function createProductionWorkerDeckGrantIssuer(opts?: { standingGrant?: string }): WorkerDeckGrantIssuer {
+  const states = new WeakMap<ScopedDeckGrant, ScopedDeckGrantState>();
+  const runtimes = new WeakMap<ScopedDeckGrant, string>();
   const issuer: WorkerDeckGrantIssuer = {
     async issueLocal(scope) {
-      const request = buildDeckJobGrantRequest({
-        dealerSessionId: scope.sessionId,
+      const standing = resolveStandingDeckAgentGrant(opts?.standingGrant ?? process.env.AGENT_DECK_AGENT_GRANT);
+      const grant: DeckJobGrant = {
+        id: standing.id,
+        token: standing.token,
+        grantKind: "standing",
+        // Dealer's expectation for this attempt; Deck enforces the real allowlist.
+        allowedDecks: [scope.deckId],
         label: DECK_WORKER_GRANT_LABEL,
         defaultDeck: scope.deckId,
+        runId: scope.sessionId,
         workspaceRoot: scope.workspaceRoot,
         profile: scope.profile,
         submitter: DECK_WORKER_GRANT_SUBMITTER,
         sessionId: scope.sessionId,
-      });
-      const grant = await issueDeckJobGrant(request, transportOpts);
-      registry.record(grant.id, scope.runtime);
-      return new ScopedDeckGrant(grant, issuer);
+        expiresAt: null,
+        expiresAtMs: Number.POSITIVE_INFINITY,
+      };
+      const handle = new ScopedDeckGrant(grant, issuer);
+      states.set(handle, "active");
+      runtimes.set(handle, scope.runtime);
+      return handle;
     },
-    adopt(payload, scope) {
-      const grant = validateDeckJobGrantForLocalUse(payload, expectedDeckScope(scope));
-      registry.record(grant.id, scope.runtime);
-      return new ScopedDeckGrant(grant, issuer);
+    adopt() {
+      throw gateError(
+        "deck_job_grant_denied",
+        "per-run Runner grants are retired in Agent Deck 4.0.0 (NOT-1393); workers present the standing agent grant",
+      );
     },
     async revoke(grant) {
-      const result = await cleanupDeckJobGrant(grant.id, transportOpts);
-      // Pending is terminal locally too: reuse is refused from this instant.
-      registry.markRevoked(grant.id);
-      return result;
+      // Release this attempt's handle only; the standing grant stays live.
+      states.set(grant, "revoked");
+      return { status: "released", grantId: grant.id, attempts: 0 };
     },
-    stateFor: (grantId) => registry.stateFor(grantId),
+    stateFor: (_grantId, grant) => (grant ? (states.get(grant) ?? "active") : "active"),
     assertUsable(grant, expected, nowMs) {
       assertScopedDeckGrantUsable({
         grant: grant.grant,
-        state: registry.stateFor(grant.id),
-        recordedRuntime: registry.runtimeFor(grant.id),
+        state: states.get(grant) ?? "active",
+        recordedRuntime: runtimes.get(grant),
         expected,
         nowMs,
-        assertLocallyUsable: (id) => assertDeckJobGrantUsableLocally(id),
+        assertLocallyUsable: () => {},
       });
     },
-    consume: (grant) => registry.consume(grant.id),
+    consume: (grant) => {
+      if ((states.get(grant) ?? "active") === "active") states.set(grant, "consumed");
+    },
   };
   return issuer;
 }
@@ -461,9 +470,9 @@ export function requireUsableDeckGrant(
 
 /**
  * The approved worker launch headers for one grant: deck + workspace +
- * scoped grant token (+ correlation when supplied). Deliberately no
- * Authorization and no admin binding — a worker profile can never present
- * either. The correlation header name mirrors `DECK_CORRELATION_HEADER` in
+ * the grant bearer as `Authorization: Bearer` (+ correlation when
+ * supplied). The bearer is the standing agent grant, never the box admin
+ * secret, so a worker can never present an admin binding. The correlation header name mirrors `DECK_CORRELATION_HEADER` in
  * `adapters/agent-deck-bind.ts` (kept literal here so this module needs no
  * import from the bind layer).
  */
@@ -477,7 +486,7 @@ export function workerDeckBindingHeaders(opts: {
     "x-agent-deck-deck-id": opts.deckId,
     "x-agent-deck-workspace": opts.workspace,
   };
-  if (opts.grantToken) headers[DECK_GRANT_HEADER] = opts.grantToken;
+  if (opts.grantToken) headers[DECK_GRANT_HEADER] = `Bearer ${opts.grantToken}`;
   if (opts.correlationId) headers["x-agent-deck-correlation-id"] = opts.correlationId;
   return headers;
 }

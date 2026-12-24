@@ -4,6 +4,10 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+### Changes
+
+- Dealer workers start again under Agent Deck 4.0.0: local worker sessions present an owner-issued standing agent grant (`AGENT_DECK_AGENT_GRANT`) as `Authorization: Bearer` instead of requesting a per-run grant, which Deck 4.0.0 rejects with HTTP 400 (NOT-1393). **Breaking:** set `AGENT_DECK_AGENT_GRANT` before upgrading; see docs/PROD_SETUP.md "Agent Deck worker grant".
+
 ## 1.7.3 — 2026-12-23
 
 Outcome fixture for Runner contract v2 jobs (NOT-1416)

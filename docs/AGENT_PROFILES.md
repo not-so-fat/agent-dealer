@@ -41,6 +41,8 @@ Deleting `~/.agent-dealer/.temporal/` is safe — treasure remains in the databa
 
 Issue-coordinator role worktrees are generated under the managed execution root (NOT-149). Deck authority is launch-selected from the profile's fixed Deck header — workers do not need a repository-local `.agent-deck/use.json`. The Runner passes the assigned deck (the profile's `deckId`, the only Deck input) directly via the job's launch headers that fix deck + worktree (NOT-1392): there is no `bind_workspace` step, no per-attempt grant mint/preflight, and no coordinator-materialized MCP config on the developer path. The worker asserts the fixed binding in-session — `get_bound_deck` first, returned ID checked against the assigned deck, then required playbooks — and a wrong or missing ID stops the bootstrap before any task work. The same skip-and-assert gate applies to reviewers (NOT-1145).
 
+Local worker sessions that Dealer still prepares itself (reviewers, the reviewer browser probe, the Muse capability probe) reach Deck with the owner-issued standing agent grant from `AGENT_DECK_AGENT_GRANT` as `Authorization: Bearer`, alongside the profile's deck header. Agent Deck 4.0.0 retired per-run grants (NOT-1393), so Dealer requests none; Deck refuses a deck outside the grant's allowlist, which keeps the profile's deck binding enforced. Setup: [PROD_SETUP.md](PROD_SETUP.md#agent-deck-worker-grant).
+
 ## Agent fields
 
 | Field | Required | Role |

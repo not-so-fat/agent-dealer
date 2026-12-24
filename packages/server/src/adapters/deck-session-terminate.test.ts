@@ -117,10 +117,10 @@ test("worker deck preflight DELETEs its MCP session on success and on error", as
   assert.equal(ok.deckGrant.id, grantIssuer.issuedIds[0]);
   assert.ok(bindingHeaders.length > 0);
   for (const headers of bindingHeaders) {
-    assert.equal(headers["x-agent-deck-grant"], grantIssuer.payloads[0].token);
+    assert.equal(headers.authorization, `Bearer ${grantIssuer.payloads[0].token}`);
+    assert.equal(headers["x-agent-deck-grant"], undefined);
     assert.equal(headers["x-agent-deck-deck-id"], DECK);
     assert.equal(headers["x-agent-deck-workspace"], "/tmp/wt");
-    assert.equal(headers.authorization, undefined);
   }
   await ok.deckGrant.revoke();
   assert.equal(opened.length, 1);

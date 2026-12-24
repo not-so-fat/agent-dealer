@@ -123,6 +123,23 @@ keeps your value and shows a compact inline warning. Dealer only
 reads/validates the label — it needs no special Dealer operation and never
 writes the label back.
 
+## Agent Deck worker grant
+
+Agent Deck 4.0.0 retired per-run Runner grants (NOT-1393): `POST /api/agent-grants` now answers `400 per-run runner grants are retired` to the per-run body older Dealer versions sent before every local worker session, which surfaced as `deck_job_grant_denied: … HTTP 400` on every reviewer. Dealer now presents one owner-issued **standing agent grant** instead and makes no grant request at all.
+
+1. Create the grant once, scoped to the deck your Dealer agents use (for example `builder`): in the Deck dashboard's Grants page, or with the box admin secret:
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:1111/api/agent-grants \
+     -H "Authorization: Bearer $AGENT_DECK_ADMIN_SECRET" -H 'content-type: application/json' \
+     -d '{"label":"dealer-workers","defaultDeck":"builder"}'
+   ```
+
+   The response shows `data.token` (`adg_<grantId>_<secret>`) exactly once. If agents use several decks, add them as `"allowedDecks": [...]`.
+2. Put it in Dealer's env (`~/.agent-dealer/.env` or the env file your launcher loads): `AGENT_DECK_AGENT_GRANT=adg_…`, then restart Dealer.
+
+Every local worker MCP config then carries `Authorization: Bearer <grant>` next to the profile's `x-agent-deck-deck-id`. Deck binds the session only to a deck in the grant's `allowedDecks` and answers `RESOURCE_OUT_OF_SCOPE` for any other, so the profile's deck stays enforced through the grant; the preflight's `get_bound_deck` check still runs. Dealer never revokes the standing grant — revoke or rotate it from Deck when needed. A missing or malformed value fails the session closed with `deck_job_grant_missing` naming `AGENT_DECK_AGENT_GRANT`.
+
 ## Overrides
 
 Shell exports and values in the loaded `.env` override defaults. `AGENT_DEALER_HOME`, `PORT`, `WEB_PORT`, `AGENT_DEALER_API`, and `AGENT_DEALER_WEB_URL` can be set explicitly in either env file.

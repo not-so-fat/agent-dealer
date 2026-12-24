@@ -633,7 +633,7 @@ export async function runReviewerEffect(
         policy,
         correlationId: deckCorrelationId,
         verifyCallTool: deps.deckCallTool,
-        // NOT-1338: requested from Deck locally.
+        // Standing agent grant handle (Deck 4.0.0): no per-run Deck request.
         profile: "readonly",
         sessionId,
         grantIssuer: deps.grantIssuer,

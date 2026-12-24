@@ -879,7 +879,7 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   );
   assert.equal(fs.existsSync(absentLog), false, "absent grant: no log/child was created");
 
-  // (b) Real runtime configs carry the scoped grant, never Authorization/admin.
+  // (b) Real runtime configs carry the grant as Authorization: Bearer (Deck 4.0.0), never admin.
   const claudePrepared = await prepareWorkerDeckConnection(loose({
     deckId: DECK, worktreePath: dir, runtime: "claude_code", policy: roleCeiling("developer"),
     profile: "edit", sessionId: SESSION, grantIssuer: grants, verifyCallTool: okTool,
@@ -887,8 +887,8 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   assert.equal(claudePrepared.ok, true, "claude prepare succeeds under a scoped grant");
   if (claudePrepared.ok) {
     const headers = JSON.parse(fs.readFileSync(claudePrepared.mcpConfigPath, "utf8")).mcpServers["agent-deck"].headers;
-    assert.equal(headers["x-agent-deck-grant"], claudePrepared.deckGrant.token, "claude config carries the grant");
-    assert.equal(headers.Authorization, undefined, "claude config carries no Authorization");
+    assert.equal(headers.Authorization, `Bearer ${claudePrepared.deckGrant.token}`, "claude config carries the grant bearer");
+    assert.equal(headers["x-agent-deck-grant"], undefined, "claude config carries no retired grant header");
     await releaseWorkerDeckConnection({ mcpConfigPath: claudePrepared.mcpConfigPath, deckGrant: claudePrepared.deckGrant });
     assert.ok(grants.cleanupIds.includes(claudePrepared.deckGrant.id), "claude release revokes");
   }
@@ -899,8 +899,8 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   assert.equal(codexPrepared.ok, true, "codex prepare succeeds under a scoped grant");
   if (codexPrepared.ok) {
     const toml = fs.readFileSync(path.join(codexPrepared.mcpConfigPath, "config.toml"), "utf8");
-    assert.match(toml, /x-agent-deck-grant = "adg_/, "codex config carries the grant");
-    assert.doesNotMatch(toml, /Authorization/, "codex config carries no Authorization");
+    assert.match(toml, /Authorization = "Bearer adg_/, "codex config carries the grant bearer");
+    assert.doesNotMatch(toml, /x-agent-deck-grant/, "codex config carries no retired grant header");
     await releaseWorkerDeckConnection({ mcpConfigPath: codexPrepared.mcpConfigPath, deckGrant: codexPrepared.deckGrant });
   }
   const cursorRepo = path.join(dir, "cursor-wt");
@@ -913,8 +913,8 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   assert.equal(cursorPrepared.ok, true, "cursor prepare succeeds under a scoped grant");
   if (cursorPrepared.ok) {
     const headers = JSON.parse(fs.readFileSync(cursorPrepared.mcpConfigPath, "utf8")).mcpServers["agent-deck"].headers;
-    assert.equal(headers["x-agent-deck-grant"], cursorPrepared.deckGrant.token, "cursor config carries the grant");
-    assert.equal(headers.Authorization, undefined, "cursor config carries no Authorization");
+    assert.equal(headers.Authorization, `Bearer ${cursorPrepared.deckGrant.token}`, "cursor config carries the grant bearer");
+    assert.equal(headers["x-agent-deck-grant"], undefined, "cursor config carries no retired grant header");
     await releaseWorkerDeckConnection({ mcpConfigPath: cursorPrepared.mcpConfigPath, deckGrant: cursorPrepared.deckGrant });
   }
   const museRoot = createMuseFixtureScratchDir(path.resolve(import.meta.dirname, "../../.."), ".dealer-grant-muse-");
@@ -935,8 +935,8 @@ test("spawnCli scoped Deck grant boundary across runtime configs incl Muse (NOT-
   }));
   try {
     const mcp = (attempt.settings as { mcpServers: Record<string, { headers: Record<string, string> }> }).mcpServers["agent-deck"]!;
-    assert.equal(mcp.headers["x-agent-deck-grant"], museGrant.token, "Muse settings carry the grant");
-    assert.equal(mcp.headers.Authorization, undefined, "Muse settings carry no Authorization");
+    assert.equal(mcp.headers.Authorization, `Bearer ${museGrant.token}`, "Muse settings carry the grant bearer");
+    assert.equal(mcp.headers["x-agent-deck-grant"], undefined, "Muse settings carry no retired grant header");
   } finally {
     attempt.cleanup();
     await museGrant.revoke();
