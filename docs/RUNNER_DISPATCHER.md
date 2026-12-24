@@ -267,3 +267,184 @@ queued issues sat on `Waiting for slot` with no `leader:dealer` job ever
 submitted. Model runs are cloud-side and the Runner queues its own jobs,
 so admission is bounded only by the owner WIP setting and by developer
 accounts that are actually out of usage (stored caps).
+
+## Contract fixture and reusable Runner CI entry (NOT-1398)
+
+The wire contract above is exercised end-to-end by one parameterized
+integration scenario in
+`packages/server/src/coordinator/runner-dispatcher.test.ts`
+("NOT-1398: parameterized real-node contract"). The fake dispatcher speaks
+the real v1 protocol (job required fields, `v1.<base64url>` cursors,
+sequenced status/log/artifact/terminal events carrying only
+`status`/`reason`/`exitCode`), and its node launches **stub
+`claude`/`codex`/`muse` binaries from PATH** emitting native stream-json
+inside the prepared checkout — the same seam a real node uses to launch
+the installed runtime. Each scenario row asserts the **Dealer outcome
+kind and reason**, classified in the order the developer effect uses:
+cancelled → lost → usage-capped → session-failed → succeeded; a succeeded
+edit whose head still equals the base is `no_pr` ("completed without a
+commit"), while a succeeded reviewer's pinned head *is* the base by
+contract and is a clean handoff.
+
+| Scenario (stub script) | Dealer outcome asserted |
+| --- | --- |
+| edit with commit (`stub-commit`) | `clean_handoff`; fenced temp-ref head advanced past base |
+| edit without commit (`stub-nocommit`) | `no_pr` — agent succeeded, no progress |
+| test command (`stub-testcmd`, reviewer) | `clean_handoff`; transcript evidence + fenced `approved` verdict parsed |
+| usage cap + reset (`stub-cap`) | `usage_capped` with provider reset parsed from the native `rate_limit_event` |
+| nonzero exit (`stub-nonzero`, codex) | `session_failed`, handler exit in reason/transcript |
+| killed node (`lost`) | `session_failed` — "Runner job lost on node node-fixture-1" |
+| fenced reviewer verdict (`stub-verdict`) | verdict `changes_requested` with blocking finding; readonly publishes no temp ref |
+| conflict repair (`stub-commit-conflict` → `stub-repair`) | import gate's marker scan catches the committed markers; the repair round pinned at the marked head scans clean |
+| Meta tool profile (`stub-meta-commit`, `muse_code` + `muse-ember-1.1`) | wire `clientId=muse`, model pin, `job.edit` scope, enforced `permissionPolicy`, never portable |
+| missing checkout (`stub-missing`) | `session_failed` — node clone of the vanished authorized branch fails |
+| git add/commit permissions (`stub-nogitperm`) | `session_failed` — the agent's own commit fails without an identity |
+| E2BIG (`stub-e2big`) | `session_failed` — runtime spawn exceeds argv/env limits |
+| wrong Deck binding | terminal `deck_mismatch` at submit; the job never reaches a node |
+| readonly cannot publish (`stub-readonly-write`) | succeeded review, head stays the pinned tip, no temp ref created |
+
+Reusable CI entry for the **real** binary pinned to box Runner **0.5.15**
+(override with `AGENT_DEALER_RUNNER_PIN_VERSION` /
+`AGENT_DEALER_RUNNER_REAL_BIN`):
+
+```bash
+npm run test:runner-contract                    # probe; exit 0 when unavailable
+node scripts/runner-contract-probe.mjs --require # exit 2 when unavailable
+```
+
+The probe (`scripts/runner-contract-probe.mjs`) gates on the pinned
+version, boots the real dispatcher daemon on an ephemeral loopback port
+with a throwaway `--db`, issues a real leader grant, runs a fixture
+submit (asserting queued snapshot + v1 cursor + wake target), and runs
+the real node (`node run-one --fixture`) with stub runtime CLIs first on
+PATH. A missing or unpinned binary reports `unavailable` explicitly
+(exit 0, or 2 under `--require`) — never a silent pass.
+
+### Job identity and idempotency
+
+The job id is deterministic per attempt (`dealer:<sessionId>`), used as
+both `id` and `idempotencyKey`. Identity, cursor, and the full
+deterministic job are persisted on the worker session **before** dispatch,
+so a coordinator restart resumes by cursor without resubmitting or
+replaying chunks, a successor session adopts the job by id, and a
+pre-acceptance restart resubmits the identical job once on
+`job_not_found` (the dispatcher dedupes on the idempotency key) — see
+Unavailable-dispatcher behavior above. Lost or ambiguous submit responses
+adopt the same id by query rather than minting a fresh identity.
+
+### Runtime, model, deck, and enforced tools
+
+The node selects its launch adapter from `job.clientId`
+(`claude_code→claude`, `codex_local→codex`, `cursor_local→cursor`,
+`muse_code→muse`; an unmappable runtime fails closed pre-submit — see
+Runtime selection). `job.model` and top-level `job.effort` are the pins
+when set, omitted when unset (Runner rejects present-but-null). The wire
+`deckId` is the attempt's frozen-profile deck, required at submit
+(`runner_missing_deck`); an authenticated grant bound to a different deck
+rejects the job with `deck_mismatch` before any node sees it. The
+enforced tool profile is not advisory text: it rides as the wire `mode`
+(`edit`/`readonly`), `requiredScopes` (`job.edit`/`job.readonly`), the
+workspace credential scope (below), and `dealerJob.permissionPolicy`
+carried losslessly for audit. A `muse_code` (Meta/Ember) attempt is
+deck-bound and never portable: `resolveRunnerPlacement` rejects
+portable muse input as unsafe, and Ember jobs route only to nodes whose
+live advertised capabilities include the model (see Placement).
+
+### Pinned edit and detached readonly checkouts
+
+`workspace.ref` is the exact credential/publish scope and
+`workspace.sha` pins the checkout. Edit jobs authorize the temp
+**branch** (`runner/<issue>/<attempt>`) at the exact base SHA (exported
+pre-submit by the coordinator); the node clones that branch, verifies
+the checkout head equals the pin (`workspace_ref_drift` otherwise), and
+the agent commits inside it. Readonly reviewer jobs authorize the exact
+**detached base SHA** — there is no branch the fenced push could publish
+to (`workspace_push_denied`), so a readonly agent that commits locally
+still publishes nothing. A missing authorized branch fails the node's
+clone before any agent runs (missing-checkout row above).
+
+### Credential boundaries
+
+Three distinct credentials, never conflated: the **owner grant**
+(`AGENT_RUNNER_GRANT_REFERENCE`, presented by the CLI, never logged and
+never recorded on the job) authenticates Dealer to the dispatcher; the
+**wire grantId/owner** stamp ownership isolation on the job; and the
+**node's fenced push credential** scopes the node's publish to exactly
+`workspace.ref` for that job's repo. The CLI child receives only `PATH`
+plus `AGENT_RUNNER_*`/`RUNNER_DISPATCHER_*`/`RUNNER_NODE_*` variables —
+ambient coordinator secrets are never forwarded (fixture-asserted), and
+the job file carrying the prompt is a `0600` temp file passed by argv
+path, never a shell string.
+
+### Fenced temp refs and WIP salvage
+
+On completion the node fenced-pushes HEAD to exactly
+`refs/heads/runner/<issue>/<attempt>`; the agent pushes nothing and the
+wire terminal carries no SHA, so Dealer resolves the head from the
+remote temp ref. The coordinator alone imports/verifies that ref
+(fence, exact head, descendant-of-base, **unresolved-conflict-marker
+scan**) before the real branch moves. Unsuccessful edit terminals
+(failed/timed-out/cancelled) salvage a head the node already published
+through the same verified import — the original failure reason leads
+with a salvage note, a timed-out attempt retries continuing from that
+commit, and a cancelled job keeps its cancellation with no automatic
+restart; a head still equal to the base pin is the coordinator's own
+pre-submit export and resolves to no work. A conflict-repair round is
+pinned to the coordinator's marked merge commit and imports only once
+its resolution is marker-free (fixture row above).
+
+### Cursor and native events
+
+Events are sequenced; Dealer polls `status --cursor <v1 cursor>` and
+advances its persisted cursor only after appending that poll's chunks,
+so restarts resume strictly after durable evidence with no replay. The
+node normalizes native runtime records into wrapped Runner records
+on the transcript — `{kind: "log"|"message"|"result"|"error", runtime,
+text}` — where message/result records carry the assistant's text and
+raw/native records stay in `log.text`. Dealer's consumers decode the
+wrap, not the native dialect: `sessionAnswer` unwraps message/result
+text (a trailing result record wins, which is why a real `result` record
+repeats the final assistant text), the usage-cap classifier unwraps
+native `rate_limit_event` records from `log.text`, and the reviewer
+verdict parser reads the fenced report out of the unwrapped answer. The
+fixture's stub scenarios assert this decoding explicitly (wrapped-record
+rows above) rather than feeding pre-decoded prose.
+
+### Terminal failures, verdicts, and cap/crash/lost classification
+
+Terminal wire events carry only `status`/`reason`/`exitCode` (plus a
+`failure` tail on some failures) — never a head SHA. Dealer classifies,
+in order: **cancelled** (abort forwarded; salvage note, no restart),
+**lost** ("Runner job lost on node `<id>`" — lease expiry is an infra
+failure, never agent evidence), **usage-capped** (native cap records →
+`usage_capped` outcome with the provider reset; the attempt defers to
+the reset instead of spending infra retries), **session_failed** (any
+other terminal failure, reason redacted and bounded), and only then the
+success outcomes. An unrecognized status string is a terminal
+`runner_unknown_status` error, never a queue wait. A reviewer verdict is
+the fenced `ReviewerResult` JSON in the unwrapped final answer;
+normalization remaps bare escalations and blocking-finding approvals
+(see `reviewer-result.ts`), and an infrastructure-shaped report without
+findings is never publishable.
+
+### Cancellation, retry, adoption, and supervisor wakes
+
+Cancellation is the attempt's `AbortSignal` forwarded as
+`agent-runner cancel <runId>` (best-effort by contract); the cancelled
+state persists and any already-published WIP head is salvaged without
+restarting the aborted issue. Retry is Dealer policy on the **same**
+deterministic job: transient transport failures retry submit/poll
+against the persisted id, queue time is free (no Dealer timeout while
+`queued`, fresh log chunks renew the idle window, silence cancels
+once), setup failures spend the infra budget with persisted backoff,
+and terminal outcomes (`lost`, failed, capped) are classified above
+rather than resubmitted in a loop. Adoption: a successor session carries
+the predecessor's job id + cursor (recovery requeue), seeds its log from
+the predecessor's durably appended transcript, and polls on without
+refetching or resubmitting; the temp-ref import fences on the
+**submitting** attempt segment of the job id, not the successor's.
+Supervisor wakes: the submitted job's `callback.ref`
+(`dealer:<jobId>`) is returned to the submitter as the wake target, and
+the dispatcher's wake hook is how a supervisor learns a job reached a
+terminal state — Dealer's coordinator remains poll-by-cursor
+authoritative underneath it (a wake is a hint to poll, never evidence).
