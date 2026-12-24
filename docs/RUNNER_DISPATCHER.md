@@ -38,13 +38,21 @@ runtime/model/effort/permission-policy copies (the two-places model rule
 that failed reviewer jobs at node setup). Runner derives the facts it
 needs (owner, grant, account, idempotency) from the authenticated grant at
 its submit door. A copy of Runner's `contract/` (schema + golden/reject
-vectors) lives in this repo's `contract/` with its source commit recorded
-in `contract/SOURCE.md`; the three Dealer vectors' `job` is aligned to
-Dealer's frozen v2 builder output there (no `wakeTarget`/`outboxReturn`,
-placement only for a Mac developer attempt, slim audit, prompt with the
-temp-ref contract suffix), so the contract test asserts
-`toRunnerWireJob(vector.input)` equals `vector.job` exactly, with no
-rewriting of the expected job. `npm run check:runner-contract` (a CI step)
+vectors) lives in this repo's `contract/` as a verbatim copy of the
+agent-runner commit recorded in `contract/SOURCE.md` (hash over the
+actual copy; nothing in it is edited to match Dealer). Runner's Dealer
+vectors are its generic v1→v2 converter outputs — they carry
+`wakeTarget`/`outboxReturn`, the `host: vps` stamp, and the full
+`audit.dealerJob` record that Dealer must not send, and no Runner
+revision yet ships Dealer vectors in Dealer's narrowed shape. The
+expected Dealer wire jobs therefore live outside the copy, as
+Dealer-owned fixtures in `runner-contract-v2.test.ts` derived from the
+frozen builder spec above; that test asserts `toRunnerWireJob` output
+equals those fixtures exactly (no rewriting of any expected job) and
+cross-checks the wire job field-by-field against the verbatim
+`vector.job` (core fields equal; only the mandated deletions above —
+wakeTarget/outboxReturn, vps placement stamp, slim audit, temp-ref
+prompt suffix — may differ). `npm run check:runner-contract` (a CI step)
 compares its hash with the pinned Runner package — a mismatch fails the
 build once the pin ships `contract/`, and until then the check prints a
 visible warning and verifies the recorded hash (see `contract/SOURCE.md`).

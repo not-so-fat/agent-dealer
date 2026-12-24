@@ -64,13 +64,29 @@
       "ref": "52f90ef3738735e1d09cf5023d0e599461714de0",
       "sha": "52f90ef3738735e1d09cf5023d0e599461714de0"
     },
-    "prompt": "<redacted prompt>\n---\nRunner attempt contract:\n- This is a disposable checkout of 52f90ef3738735e1d09cf5023d0e599461714de0; work only there.\n- Publish nothing: never push, merge or otherwise write the real branch, main, or any other ref.",
+    "prompt": "<redacted prompt>",
     "model": "gpt-5.6-sol",
     "effort": "medium",
+    "wakeTarget": "dealer:dealer:2d8495ab-458f-4241-875f-e2518c74010d",
+    "placement": {
+      "host": "vps"
+    },
     "audit": {
-      "role": "reviewer",
-      "issueId": "ebdd997b-852a-41b0-9279-de52300b656c",
-      "attemptId": "2d8495ab-458f-4241-875f-e2518c74010d"
+      "dealerJob": {
+        "role": "reviewer",
+        "runtime": "codex_local",
+        "model": "gpt-5.6-sol",
+        "effort": "medium",
+        "permissionPolicy": {
+          "worktreeWrite": false,
+          "publishReview": false,
+          "outboundMutation": false,
+          "resolveHumanAction": false
+        },
+        "issueId": "ebdd997b-852a-41b0-9279-de52300b656c",
+        "attemptId": "2d8495ab-458f-4241-875f-e2518c74010d",
+        "deckCorrelationId": null
+      }
     }
   }
 }
