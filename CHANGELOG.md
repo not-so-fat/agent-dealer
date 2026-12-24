@@ -4,6 +4,19 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.7.1 — 2026-12-23
+
+Dealer holds for visual evidence only on UI changes in repos with a Visual workflow, routes portable work by live Runner capabilities, and gates final review on ready-head CI
+
+### Changes
+
+- NOT-1406: agent-dealer: ready-head CI gate ignores a concurrency-cancelled run when a duplicate run at the same head passed (#383)
+- NOT-1407: pair expected_fail reproductions after leading setup steps (#381)
+- NOT-1392: agent-dealer: Remove per-attempt Deck setup and assert the developer binding (#379)
+- NOT-1389: agent-dealer: Runner failure tails and wait reasons reach Dealer; unknown status is an error (#374)
+- NOT-1404: agent-dealer: hold for visual evidence only when the PR changes UI files in a repo with a Visual workflow (#376)
+- NOT-1401: agent-dealer: Route portable work by live Runner capabilities and remove the Mac model list (#378)
+
 ### Fixes
 
 - NOT-1406: a ready-head CI run cancelled by workflow concurrency no longer holds a green PR as red CI when a duplicate run of the same workflow at the same head passed; a head whose only fresh runs are cancelled is reported as cancelled after the wait window instead of failed.
