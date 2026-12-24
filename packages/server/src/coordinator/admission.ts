@@ -242,6 +242,16 @@ export function countOccupyingExcluding(issueId: string, nowMs = Date.now()): nu
  * so this compares the *other* occupants against the limit.
  */
 export function hasFreeAdmissionSlotFor(issueId: string, nowMs = Date.now()): boolean {
+  // A swapped-in test policy keeps its own bound (evaluated over the other
+  // occupants); the shipping policy's bound here is the owner WIP limit —
+  // the uncapped-runtime term gates new developer starts, not a reviewer
+  // resuming a slot it already held.
+  if (capacityPolicy !== defaultCapacityPolicy) {
+    const others = listIssues([...occupyingStatuses])
+      .filter((issue) => issue.id !== issueId && issueOccupiesAdmissionSlot(issue, nowMs))
+      .map((issue) => ({ id: issue.id, status: issue.status, repo: issue.repo }));
+    return capacityPolicy(others) > 0;
+  }
   return countOccupyingExcluding(issueId, nowMs) < getMaxActiveIssues();
 }
 
