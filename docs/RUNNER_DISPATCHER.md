@@ -267,3 +267,273 @@ queued issues sat on `Waiting for slot` with no `leader:dealer` job ever
 submitted. Model runs are cloud-side and the Runner queues its own jobs,
 so admission is bounded only by the owner WIP setting and by developer
 accounts that are actually out of usage (stored caps).
+
+## Real Runner contract, pinned and exercised (NOT-1398)
+
+The fake-CLI matrix in `runner-dispatcher.test.ts` proves Dealer's side of
+the wire contract. This section is the **Runner side**, exercised against
+the real daemons by one additional parameterized scenario in the same
+file (`NOT-1398: real pinned Runner dispatcher + node contract`, harness
+in `runner-real-fixture.ts`). It is gated so the default suite pays
+nothing:
+
+- Enable with `AGENT_DEALER_RUNNER_REAL=1` and a binary whose `--version`
+  equals the pin — **`0.5.15`** (`REAL_RUNNER_PINNED_VERSION`). A version
+  mismatch under the gate fails loud; there is no silent downgrade to the
+  fake matrix. `AGENT_DEALER_RUNNER_REAL_EXPECTED_VERSION` overrides the
+  expected version for local harness development only (e.g. a box already
+  running a newer Runner); the CI entry below never relies on it beyond
+  echoing its own `runner_version` input.
+- Reusable CI entry: `npm run test:runner-real` locally, and
+  `.github/workflows/runner-real.yml` (`workflow_dispatch` +
+  `workflow_call`) in CI. The Runner package is restricted-distribution
+  (not on public npm), so the workflow resolves the pinned binary from an
+  operator-supplied tarball URL input or an `agent-runner` already on PATH
+  (e.g. a self-hosted box runner) and fails before running any test when
+  neither is available or the version drifts.
+
+Only leaf binaries are stubbed, each through a seam a production install
+already exposes; everything between Dealer and the agent process is real
+(dispatcher SQLite/HTTP, grant registry, enrolment, claim/lease/fence,
+launch adapters, workspace preparation, fenced push, failure
+classification, cursors):
+
+| Stub | Seam | Why it exists |
+| --- | --- | --- |
+| `claude`, `codex` | `PATH` (node capability discovery + adapter launch) | Emit *native* stream-json — claude `system`/`assistant`/`result` records, codex `thread.started`/`item.completed`/`turn.completed` records — and act on a `FIXTURE1398:<mode>` prompt marker (commit, no-commit, cap text, exit 3, hang, verdict, …). |
+| `gh` | `PATH` (node workspace credential provider calls only `gh auth token`) | Returns a fixture `github_pat_…`-shaped value; never a real credential. |
+| `git` | `PATH` (workspace git env inherits the node `PATH` only) | Rewrites the one canonical clone URL `https://github.com/acme/app.git` to a local bare fixture remote and delegates all else to real git. The real node clones only canonical github.com HTTPS URLs. |
+| `systemd-stub` | `AGENT_RUNNER_SYSTEMD_RUNNER` (documented test seam substituted for `systemctl`/`systemd-run`) | `show` answers the loaded-slice/unit properties the Linux launcher preflights; `systemd-run` executes the payload after `--` directly with **only** the unit `--setenv` environment (a real unit never inherits the node daemon env), recording the payload pid by unit name so `stop` can kill it. |
+
+### Job identity and idempotency
+
+Dealer mints one deterministic identity per attempt — `job.id` and
+`job.idempotencyKey` are both `dealer:<sessionId>` — and persists it (with
+the full job and the cursor) **before** first dispatch. The dispatcher
+dedupes a resubmission on `(owner, idempotencyKey)`: a retry, a restart,
+or a lost submit response can never create a second run of the same
+attempt. A job the dispatcher accepted is adopted by id forever; a job it
+never accepted surfaces `job_not_found` on poll and is resubmitted once,
+verbatim (see Adoption below). The real-fixture cases assert the stable
+`dealer:<sessionId>` id on every outcome.
+
+### Runtime, model, deck — and enforced tools
+
+- **Runtime**: the node selects its launch adapter from the top-level
+  `clientId` (`claude_code→claude`, `codex_local→codex`, …; see Runtime
+  selection above). An unmappable Dealer runtime fails closed before
+  submission rather than falling through to the node default.
+- **Model/effort pins**: top-level `model`/`effort` when set (omitted when
+  unset — Runner rejects present-but-null/blank). The node re-checks live
+  capability before launch: a client/model the node cannot actually run
+  (no binary, no usable auth, no Meta key for an Ember model) fails the
+  run at setup instead of launching degraded.
+- **Deck binding**: `deckId` is the attempt's frozen-profile deck, sent
+  as-is; missing/blank is a submit error (`runner_missing_deck`). Under a
+  `leader:<name>` owner the dispatcher's grant registry **rebuilds the
+  deck binding from the grant** — a job naming a deck outside the leader's
+  granted decks is refused at submit (`owner_unauthorized`). The real
+  scenario's wrong-deck case pins this.
+- **Enforced tools (Dealer narrows, never elevates)**: the node reads
+  `dealerJob.permissionPolicy` and forces `mode: readonly` whenever
+  `worktreeWrite !== true`, *before* workspace preparation — an edit-mode
+  job carrying a readonly policy cannot publish edits or even launch with
+  edit tools. Mode then fixes the launched tool surface: edit runs launch
+  with `acceptEdits` and the coding tool set; readonly runs launch with
+  `dontAsk`, only read built-ins + read-only git subcommands + the Deck
+  read tools, with `Edit`/`Write`/Deck mutation calls disallowed. Dealer's
+  per-role ceilings are therefore enforced twice: at job build and again
+  at the node.
+- **Meta tool profile**: a `muse-ember-*` model on the claude runtime is
+  routed by the node to Meta's Anthropic-compatible endpoint with an
+  isolated `.claude-meta` config dir under the run scratch, `META_API_KEY`
+  presented as the auth token, and the inherited Anthropic key stripped —
+  a Meta session never runs through the operator's Anthropic login. The
+  real scenario's Meta case asserts the argv model pin, the Meta base
+  URL, the isolated config dir, and the deck binding env the stub
+  actually received.
+
+### Pinned edit checkouts and detached readonly checkouts
+
+`workspace.ref` is the exact credential/publish scope; `workspace.sha`
+pins the exact commit (Temp-ref return contract, above).
+
+- **Edit**: `ref` is the temp branch `runner/<issue>/<attempt>`; the node
+  clones `--single-branch --branch <ref>` and verifies HEAD equals the
+  pin (`workspace_ref_drift` otherwise). The coordinator therefore
+  exports the base SHA to the fenced temp ref before first submit. If that
+  branch was never published, the clone fails at workspace preparation
+  (`workspace_clone_failed`) and the job fails before any agent launch —
+  the real scenario's missing-checkout case.
+- **Readonly**: `ref` is the exact 40-hex base SHA; the node clones and
+  detaches HEAD at that commit, with **no authorized branch** — there is
+  nothing the fenced push could publish to, by construction.
+
+### Credential boundaries
+
+Four distinct credentials, never conflated:
+
+1. **Owner grant** (Dealer → dispatcher): `AGENT_RUNNER_GRANT_REFERENCE`
+   (+ grant id / leader config) authenticates the CLI; values are never
+   logged by Dealer and never forwarded beyond the allowlisted CLI child
+   env (`AGENT_RUNNER_*` / `RUNNER_DISPATCHER_*` / `RUNNER_NODE_*` + PATH).
+2. **Node credential** (node → dispatcher): issued at enrolment
+   (single-use enrolment token via the local admin token on the same
+   host), stored `0600` in the node state dir; claims, heartbeats, event
+   appends and completion are all fence-checked against it.
+3. **Workspace credential** (node → git): the preparer obtains a
+   repo-scoped token through the node's `gh` login and hands it to git
+   only via an askpass helper naming the env var — the token value is
+   never written to a file, never in agent env, and is revoked at dispose.
+   A credential that cannot push fails an edit job closed
+   (`workspace_push_denied`) instead of silently discarding its commits.
+4. **Agent child env**: built from an allowlist (PATH/HOME/USER/… plus the
+   runtime's own auth vars) plus the Deck binding (`AGENT_DECK_ID`,
+   `AGENT_DECK_WORKSPACE_ROOT`, `AGENT_RUNNER_JOB_ID`, run grant ref).
+   Secret-shaped parent variables are denied, and secret *values* are
+   redacted from every event the node appends.
+
+### Fenced temp refs and WIP salvage
+
+The agent pushes nothing. On a **successful** edit run the node
+fenced-pushes checkout HEAD to exactly `refs/heads/runner/<issue>/<attempt>`
+(and only there — the credential provider refuses edit jobs whose ref is
+not that shape). On an **unsuccessful** edit terminal (failed / timed_out /
+canceled) the node salvage-publishes the same way *without changing the
+terminal outcome* — but only when HEAD is proven ahead of the checkout pin
+(pin is an ancestor of HEAD); HEAD equal to the pin (uncommitted-only work)
+publishes nothing, and an unproven HEAD fails closed with no push. Dealer
+never trusts the wire for the head: it resolves the temp ref itself
+(`git ls-remote`), treats a head still equal to the base pin as the
+coordinator's own pre-submit export (no salvage), and imports through the
+verified fence (exact ref, exact head, descendant-of-base, marker scan)
+before the real branch moves. Salvage never continues to push/PR on the
+failed attempt; a timed-out attempt retries continuing from the salvaged
+commit, and a cancelled job keeps its cancellation with no automatic
+restart (Temp-ref return contract, above). The real scenario covers the
+push, the no-commit pin, and the marker-gated import end to end.
+
+### Cursor and native events
+
+Events are sequenced per job (`seq`) with kinds `status` / `log` /
+`artifact` / `terminal`. Polling is cursor-based: Dealer persists a
+numeric cursor that advances only after its chunks are appended to the
+session log, and every poll asks for events strictly after it — a restart
+resumes mid-stream with no replay and no gap (the fake matrix proves the
+restart interleavings; the real scenario decodes a fresh CLI status
+envelope and lands exactly on the persisted cursor).
+
+The CLI's `status --cursor` answer is a **wrapped record** —
+`{…snapshot, events, cursor}` where `cursor` is
+`v1.<base64url {jobId, afterSeq}>`. Dealer decodes `afterSeq` from that
+wrapper (falling back to the snapshot `seq`); a wrapper whose cursor
+named a different job would corrupt the stream, so the real scenario
+asserts `cursor.jobId` and `cursor.afterSeq` against Dealer's persisted
+state. Terminal events carry only `status`/`reason`/`exitCode` (plus a
+bounded `failure` tail) and artifact events only an `artifactRef` — never
+a head SHA or ref.
+
+Native agent output never reaches Dealer raw: the node's launch adapters
+parse each runtime's stream (claude `--output-format stream-json`
+records; codex `exec --json` records) into unified runtime events, which
+ride the wire as log events. Dealer's transcript is those log texts in
+seq order. The stub CLIs in the real fixture emit exactly those native
+shapes, so adapter parsing is exercised, not bypassed.
+
+### Verdicts
+
+A reviewer verdict is transcript text, not a wire field: the readonly
+reviewer launches at the reviewed tip, emits its verdict (result text) as
+native stream records, and publishes nothing; Dealer's reviewer effect
+parses the verdict from the appended transcript and treats the reviewed
+tip (`baseSha`) as the reviewed head. The real scenario pins a verdict in
+the transcript, `succeeded` status, `headSha == baseSha`, and the absence
+of any published temp ref. Because verdicts are agent text, they are
+evidence for the reviewer gate only — never a transport-level success
+signal (compare verification jobs above, which refuse this transport
+entirely).
+
+### Terminal failures: cap, crash, lost
+
+- **Completed** (`completed` → Dealer `succeeded`): agent result success
+  and, for edit, the fenced push landed. An edit that commits nothing
+  still completes, on the pin.
+- **Cap/reset**: a usage-cap surface (the runtime CLI reporting its
+  session/usage limit and reset time as an error result, exit ≠ 0) ends
+  the job `failed`; the cap/reset text survives in the terminal reason /
+  failure tail and the transcript, which is what Dealer's outcome carries
+  upstream for cap recording. Nothing is committed by a capped stub, so
+  no head resolves. The real scenario asserts kind `failed` plus the
+  limit/reset text.
+- **Crash / nonzero exit**: a child exiting nonzero (or dying by signal)
+  classifies `failed` (`adapter exited N: …`, bounded stderr tail kept).
+  A genuine `git add`/`commit` permission failure inside the checkout is
+  just this shape with git's own error text (`insufficient permission for
+  adding an object …`) — the real scenario makes the object store
+  read-only and asserts the failed kind and that text. One submit, one
+  terminal record: Runner never resubmits a failed job.
+- **Lost**: if the holding node's heartbeat/lease lapses (60 s silence;
+  dispatcher sweep), the job is committed terminal `lost` **exactly
+  once** with partial logs kept — never auto-retried or requeued by
+  Runner, because the node's work may or may not have happened. Dealer
+  maps `lost` to its failed-spawn recovery (infra budget), still exactly
+  once. The real scenario kills the node daemon and the agent mid-run and
+  asserts `lost` (hence its ~60 s wall clock, and why it lives behind the
+  gate, not in `verify`).
+- **Setup failures** (`run setup failed: …` — bad model pin, missing
+  capability, clone failure, push-denied) are terminal `failed` with the
+  named reason, subject to the infrastructure-retry budget above.
+
+### Cancellation
+
+Dealer abort forwards `agent-runner cancel <runId>`. The dispatcher
+commits `canceled` under the job fence: a late worker completion loses to
+it and fails `stale_fence`, so cancel always wins exactly once. The node
+polls its held job and aborts the launch (unit stop → child signal) on
+cancel. A cancelled edit may still salvage-publish committed WIP (above),
+but the cancellation stands and nothing auto-restarts. Cancel forwarding
+is best-effort from Dealer's side: it never fails the attempt locally.
+
+### Retry
+
+Three distinct retries, never confused:
+
+1. **Transport retries** (Dealer): dispatcher unreachable / CLI failure is
+   classified transient; Dealer retries the *same deterministic job* on
+   its persisted id — identity, cursor, and full job are durable before
+   dispatch, so a restart resumes by cursor without resubmitting. A
+   `job_not_found` poll on a persisted-but-never-accepted job resubmits
+   the identical job once (dispatcher dedupes on the idempotency key).
+2. **Runner setup retries** (Dealer policy): a terminal
+   `run setup failed:` spends the issue's infrastructure budget with the
+   15 s-doubling backoff above; exhausting it routes to human action.
+3. **No Runner requeue**: terminal `failed`/`lost` jobs are never
+   requeued by the Runner. Recovery is a fresh Dealer attempt (fresh
+   session, or adoption of the same job where the state machine allows).
+
+### Adoption
+
+A persisted job id + cursor is adoptable by any later invocation: same
+session after a coordinator restart, or a successor session carrying
+`runnerJobId`/`runnerCursor` from recovery. Adoption persists the job id
+onto the adopting session durably before polling, seeds its log from the
+predecessor's appended transcript, and polls strictly after the durable
+cursor — the predecessor's chunks are never replayed and its identity is
+never rewritten by the successor's prompt. Import after adoption is
+fenced by the *job's* attempt segment, not the successor's session id.
+(The fake matrix drives the crash/restart/adoption interleavings
+deterministically; the real scenario polls a completed job through a
+fresh CLI invocation to prove the same cursor contract against the real
+dispatcher.)
+
+### Supervisor wakes
+
+Every submitted job stamps `callback.ref = dealer:<jobId>`, echoed back as
+the submit envelope's `wakeTarget`. The dispatcher delivers terminal
+callbacks to the supervisor wake hook (`RUNNER_WAKE_HOOK`) durably: rows
+are enqueued in the same transaction as the terminal record (completed,
+failed, lost and canceled alike), recovered on startup, and retried by
+the sweep until delivered — a supervisor that was down at terminal time
+still gets woken. Dealer's own correctness never depends on the wake: it
+polls by cursor, so a missed wake costs latency, not state. Wakes carry
+the job id only — never prompts, transcripts, or credentials.

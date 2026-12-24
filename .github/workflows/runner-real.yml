@@ -1,0 +1,104 @@
+# NOT-1398: reusable CI entry for the REAL pinned Runner contract.
+#
+# Runs the one gated scenario in runner-dispatcher.test.ts that drives
+# Dealer's production CLI adapter against the real agent-runner dispatcher
+# and node daemons (stub claude/codex on PATH emit native stream-json; see
+# packages/server/src/coordinator/runner-real-fixture.ts and
+# docs/RUNNER_DISPATCHER.md). This workflow is manual/reusable only — the
+# default PR gate stays on the fake-CLI matrix in the same file, so this
+# ~90s scenario (its killed-node case waits out the real 60s lease sweep)
+# never slows `verify`.
+#
+# The Runner package is restricted-distribution (not on public npm), so
+# the entry resolves the pinned binary one of two honest ways and fails
+# loud otherwise — never fake-green:
+#   1. `runner_tarball_url` input: an operator-supplied .tgz URL for
+#      @not-so-fat/agent-runner, installed into RUNNER_TEMP; or
+#   2. an `agent-runner` already on PATH (e.g. a self-hosted box runner).
+# Either way `--version` must equal `runner_version` (default the pinned
+# 0.5.15) or the job fails before any test runs.
+name: Runner real (pinned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_version:
+        description: "Pinned agent-runner version to exercise"
+        required: true
+        default: "0.5.15"
+        type: string
+      runner_tarball_url:
+        description: "Optional operator-supplied agent-runner .tgz URL (restricted package; not on public npm)"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      runner_version:
+        description: "Pinned agent-runner version to exercise"
+        required: false
+        default: "0.5.15"
+        type: string
+      runner_tarball_url:
+        description: "Optional operator-supplied agent-runner .tgz URL (restricted package; not on public npm)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  runner-real:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve pinned Runner binary
+        env:
+          RUNNER_VERSION_INPUT: ${{ inputs.runner_version }}
+          RUNNER_TARBALL_URL_INPUT: ${{ inputs.runner_tarball_url }}
+        run: |
+          set -euo pipefail
+          WANT="${RUNNER_VERSION_INPUT:-0.5.15}"
+          BIN=""
+          if [ -n "${RUNNER_TARBALL_URL_INPUT:-}" ]; then
+            PREFIX="$RUNNER_TEMP/agent-runner-pinned"
+            mkdir -p "$PREFIX"
+            npm install --prefix "$PREFIX" "$RUNNER_TARBALL_URL_INPUT"
+            BIN="$PREFIX/node_modules/.bin/agent-runner"
+          elif command -v agent-runner >/dev/null 2>&1; then
+            BIN="$(command -v agent-runner)"
+          else
+            echo "::error::no agent-runner on PATH and no runner_tarball_url supplied; the pinned Runner is restricted-distribution (not on public npm) — supply its tarball URL or run this entry on the box."
+            exit 1
+          fi
+          GOT="$("$BIN" --version | awk '{print $NF}')"
+          echo "resolved agent-runner: $BIN (version $GOT, want $WANT)"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::agent-runner version drift: got $GOT, want pinned $WANT; refusing to exercise the wrong binary."
+            exit 1
+          fi
+          {
+            echo "AGENT_DEALER_RUNNER_REAL_BIN=$BIN"
+            echo "AGENT_DEALER_RUNNER_REAL_EXPECTED_VERSION=$WANT"
+            echo "AGENT_DEALER_RUNNER_REAL=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Run real Runner contract scenario
+        run: npm run test:runner-real

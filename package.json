@@ -28,7 +28,8 @@
     "test:ci": "npm run test:unit",
     "poc:integration": "tsx scripts/poc/run-all.ts",
     "poc:deep": "tsx scripts/poc/claude-runner-probe.ts && tsx scripts/poc/cursor-agent-probe.ts",
-    "typecheck": "npm run typecheck -w @agent-dealer/shared && npm run typecheck -w @agent-dealer/server && npm run typecheck -w @agent-dealer/web"
+    "typecheck": "npm run typecheck -w @agent-dealer/shared && npm run typecheck -w @agent-dealer/server && npm run typecheck -w @agent-dealer/web",
+    "test:runner-real": "{ [ -n \"$AGENT_DEALER_SKIP_SHARED_BUILD\" ] || AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 npm run build -w @agent-dealer/shared; } && AGENT_DEALER_SKIP_GITHUB_HEALTH=1 AGENT_DEALER_SKIP_AGENT_HEALTH=1 AGENT_DEALER_SKIP_LIVE_PROBE=1 AGENT_DEALER_RUNNER_REAL=1 node scripts/run-test-suite.mjs --test-name-pattern=NOT-1398 packages/server/src/coordinator/runner-dispatcher.test.ts"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
