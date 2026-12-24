@@ -66,6 +66,8 @@ const {
   RunnerUnknownStatusError,
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
+  decodeRunnerCursor,
+  encodeRunnerCursor,
   getRunnerJobClient,
   portableCodingAttemptFields,
   publishRunnerBasePin,
@@ -75,6 +77,9 @@ const {
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
+const { REAL_RUNNER_PINNED_VERSION, realRunnerVersion, startRealRunnerFixture } =
+  await import("./runner-real-fixture.js");
+const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
 
 let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
@@ -1254,4 +1259,342 @@ test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", (
     () => execFileSync(fakeBin, ["status", "dealer:missing", "--cursor", cursor], { encoding: "utf8", env: { ...process.env } }),
     (err: any) => typeof err?.stderr === "string" && err.stderr.includes("job_not_found")
   );
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1398: the same production adapter driven against the REAL pinned
+// Runner dispatcher daemon + node daemon (runner-real-fixture.ts), with
+// only the leaf claude/codex/gh/git/systemd binaries stubbed on PATH
+// (claude/codex emit native stream-json). One parameterized logical
+// scenario: each subtest asserts the Dealer outcome kind + reason
+// (runner.status / exitCode / reason+failure+transcript) for one stub
+// behaviour, plus the contract catches listed in the ticket. Gated on
+// AGENT_DEALER_RUNNER_REAL=1 with a binary pinned to
+// REAL_RUNNER_PINNED_VERSION (0.5.15) so the default suite pays nothing;
+// `npm run test:runner-real` / .github/workflows/runner-real.yml are the
+// reusable CI entries, and a version mismatch under the gate fails loud.
+// ---------------------------------------------------------------------------
+
+test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_000 }, async (t) => {
+  if (process.env.AGENT_DEALER_RUNNER_REAL !== "1") {
+    t.skip(
+      `real Runner scenario gated off: set AGENT_DEALER_RUNNER_REAL=1 with agent-runner ${REAL_RUNNER_PINNED_VERSION} ` +
+        `(npm run test:runner-real) — the fake-CLI matrix above remains the default-suite coverage`,
+    );
+    return;
+  }
+  const fixture = await startRealRunnerFixture(scratch);
+  const savedEnv = { ...process.env };
+  try {
+    const expectedVersion =
+      process.env.AGENT_DEALER_RUNNER_REAL_EXPECTED_VERSION?.trim() || REAL_RUNNER_PINNED_VERSION;
+    assert.equal(
+      realRunnerVersion(fixture.bin),
+      expectedVersion,
+      `real Runner binary must be pinned to ${expectedVersion} (AGENT_DEALER_RUNNER_REAL_EXPECTED_VERSION overrides for local development only)`,
+    );
+    Object.assign(process.env, fixture.dealerEnv);
+    delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+
+    const tempRefFor = (issueId: string, sessionId: string) =>
+      `refs/heads/runner/${issueId}/${sessionId}`;
+    const remoteTmpSha = (ref: string) => gitOut(fixture.remoteGit, "rev-parse", ref);
+    const combined = (r: any) =>
+      [r.runner?.reason ?? "", JSON.stringify(r.runner?.failure ?? {}), r.transcript ?? ""].join("\n");
+    const realSpawn = (opts: Record<string, unknown> = {}) =>
+      createRemoteSpawn(getRunnerJobClient(), {
+        pollIntervalMs: 200,
+        publishBasePin: (job: any) => publishRunnerBasePin(job, fixture.cloneCwd),
+        ...opts,
+      } as any);
+    const waitForFile = async (label: string, file: string, timeoutMs = 20_000) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        if (fs.existsSync(file)) return;
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}: ${file}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    const captureFor = (sessionId: string) =>
+      JSON.parse(fs.readFileSync(path.join(fixture.captureDir, `dealer:${sessionId}.json`), "utf8"));
+
+    await t.test("edit with commit: succeeded, fenced push resolves the head, wrapped cursor record decodes", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:edit-commit implement the fixture change",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded");
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.runner?.headSha, remoteTmpSha(tempRefFor(issue.id, session.id)));
+      assert.notEqual(result.runner?.headSha, fixture.baseSha, "node fenced-pushed the stub commit");
+      assert.match(result.transcript, /stub done edit-commit/);
+      // Wrapped record decoding: the real CLI status envelope carries the
+      // cursor; Dealer's decoder must land exactly on the persisted cursor.
+      const jobId = `dealer:${session.id}`;
+      const raw = execFileSync(fixture.bin, ["status", jobId, "--cursor", encodeRunnerCursor(jobId, 0)], {
+        encoding: "utf8",
+        env: { ...process.env, ...fixture.dealerEnv },
+      });
+      const parsed = JSON.parse(raw.trim());
+      assert.equal(parsed.jobId, jobId);
+      assert.ok(Array.isArray(parsed.events) && parsed.events.length > 0, "status envelope carries events");
+      const decoded = decodeRunnerCursor(parsed.cursor);
+      assert.equal(decoded?.jobId, jobId);
+      assert.equal(decoded?.afterSeq, readRunnerState(session.id)?.cursor);
+    });
+
+    await t.test("edit without commit: succeeded on the pin, nothing new published", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:edit-no-commit leave the change uncommitted",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded");
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.runner?.headSha, fixture.baseSha);
+      assert.equal(remoteTmpSha(tempRefFor(issue.id, session.id)), fixture.baseSha, "remote temp ref stayed at the pin");
+      assert.match(result.transcript, /stub done edit-no-commit/);
+    });
+
+    await t.test("test command: codex stub runs a real test command and commits, succeeded", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:test-command run the tests",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+          runtime: "codex_local",
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded", combined(result));
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.runner?.headSha, remoteTmpSha(tempRefFor(issue.id, session.id)));
+      assert.notEqual(result.runner?.headSha, fixture.baseSha);
+      assert.match(result.transcript, /stub test passed/);
+      assert.match(result.transcript, /codex stub done/);
+    });
+
+    await t.test("cap/reset: usage-cap stub surface fails the job with the cap reason", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:cap-reset keep working",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "failed", combined(result));
+      assert.equal(result.exitCode, 1);
+      assert.match(combined(result), /session limit|resets/i);
+      assert.equal(result.runner?.headSha, null, "no salvageable head: nothing was committed");
+    });
+
+    await t.test("nonzero exit: stub exiting 3 fails the job, no resubmit", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:nonzero-exit boom please",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "failed", combined(result));
+      assert.equal(result.exitCode, 1);
+      assert.match(combined(result), /boom|exited|exit/i);
+      assert.equal(result.runner?.headSha, null);
+    });
+
+    await t.test("killed node: heartbeat lease expires and Dealer sees lost", { timeout: 180_000 }, async () => {
+      const { issue, session } = attemptSession();
+      const input = spawnInputFor(session.id, issue.id, {
+        prompt: "FIXTURE1398:killed-node hang until killed",
+        cwd: fixture.cloneCwd,
+        baseSha: fixture.baseSha,
+        timeoutMs: 120_000,
+      });
+      const pending = realSpawn()(input);
+      const pidFile = path.join(fixture.captureDir, `dealer:${session.id}.pid`);
+      await waitForFile("stub agent start", pidFile);
+      const stubPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      fixture.killNode();
+      try {
+        process.kill(stubPid, "SIGKILL");
+      } catch {
+        // agent already gone with the node
+      }
+      const result: any = await pending;
+      assert.equal(result.runner?.status, "lost", combined(result));
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.runner?.lost, true);
+      assert.match(combined(result), /node heartbeat expired|lease expired/i);
+      await fixture.restartNode();
+    });
+
+    await t.test("fenced reviewer verdict: readonly succeeded, verdict in transcript, nothing published", async () => {
+      const { issue, session } = attemptSession("reviewer");
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:reviewer-verdict review the change",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+          role: "reviewer",
+          deckGrantProfile: "readonly",
+          policy: roleCeiling("reviewer"),
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded", combined(result));
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.runner?.headSha, fixture.baseSha, "reviewer head is the reviewed tip");
+      assert.match(result.transcript, /VERDICT: APPROVE/);
+      assert.throws(
+        () => remoteTmpSha(tempRefFor(issue.id, session.id)),
+        Error,
+        "readonly reviewer published no temp ref",
+      );
+    });
+
+    await t.test("conflict repair: marker-free resolution imports; the marked base itself is rejected", async () => {
+      const { issue, session } = attemptSession();
+      const ref = tempRefFor(issue.id, session.id);
+      execFileSync("git", ["branch", "-f", "issue/fixture-branch", fixture.markedSha], { cwd: fixture.cloneCwd });
+      const checkout = { kind: "legacy_local", repoPath: fixture.cloneCwd, identity: null } as any;
+      // The marked merge itself must never import (catches unresolved
+      // conflict markers before the real branch moves).
+      gitOut(fixture.cloneCwd, "push", "-q", "origin", `${fixture.markedSha}:${ref}`);
+      const rejected = await importRunnerAttemptForCheckout({
+        checkout,
+        ref,
+        expectedIssueId: issue.id,
+        expectedAttemptId: session.id,
+        expectedBaseSha: fixture.markedSha,
+        expectedHeadSha: fixture.markedSha,
+        realBranch: "issue/fixture-branch",
+      });
+      assert.equal(rejected.ok, false, "marked base must not import");
+      if (!rejected.ok) assert.equal(rejected.code, "conflict_markers");
+      assert.equal(gitOut(fixture.cloneCwd, "rev-parse", "issue/fixture-branch"), fixture.markedSha);
+
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:conflict-repair resolve shared.txt",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.markedSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded", combined(result));
+      assert.equal(result.exitCode, 0);
+      assert.notEqual(result.runner?.headSha, fixture.markedSha);
+      assert.equal(result.runner?.headSha, remoteTmpSha(ref));
+      const imported = await importRunnerAttemptForCheckout({
+        checkout,
+        ref,
+        expectedIssueId: issue.id,
+        expectedAttemptId: session.id,
+        expectedBaseSha: fixture.markedSha,
+        expectedHeadSha: result.runner.headSha,
+        realBranch: "issue/fixture-branch",
+      });
+      assert.equal(imported.ok, true, `marker-free resolution imports (${JSON.stringify(imported)})`);
+      assert.equal(gitOut(fixture.cloneCwd, "rev-parse", "issue/fixture-branch"), result.runner.headSha);
+    });
+
+    await t.test("Meta tool profile: Ember model routes through the Meta env with the deck binding", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:meta-profile implement via Ember",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+          model: "muse-ember-1.1",
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded", combined(result));
+      assert.equal(result.exitCode, 0);
+      assert.notEqual(result.runner?.headSha, fixture.baseSha);
+      const capture = captureFor(session.id);
+      assert.ok(capture.argv.includes("--model") && capture.argv.includes("muse-ember-1.1"), "model pin reached the claude argv");
+      assert.equal(capture.env.ANTHROPIC_BASE_URL, "https://api.meta.ai");
+      assert.match(capture.env.CLAUDE_CONFIG_DIR ?? "", /\.claude-meta$/, "Ember uses the isolated Meta claude config");
+      assert.equal(capture.env.hasMetaToken, true);
+      assert.equal(capture.env.hasAnthropicApiKey, false, "Meta route never inherits the Anthropic key");
+      assert.equal(capture.env.AGENT_DECK_ID, fixture.deckId);
+    });
+
+    await t.test("missing checkout: unpublished temp branch fails closed at workspace preparation", async () => {
+      const { issue, session } = attemptSession();
+      // No publishBasePin: the node's authorized-branch clone cannot exist.
+      const result: any = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 200 } as any)(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:edit-commit never gets a checkout",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "failed", combined(result));
+      assert.equal(result.exitCode, 1);
+      assert.match(combined(result), /workspace|clone/i);
+    });
+
+    await t.test("git add/commit permissions: read-only object store fails the commit and the job", async () => {
+      const { issue, session } = attemptSession();
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt: "FIXTURE1398:perm-denied try to commit",
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "failed", combined(result));
+      assert.equal(result.exitCode, 1);
+      assert.match(combined(result), /permission denied/i);
+      assert.equal(result.runner?.headSha, null);
+    });
+
+    await t.test("E2BIG guard: a large prompt rides stdin/file, never argv, and still succeeds", async () => {
+      const { issue, session } = attemptSession();
+      const prompt = `FIXTURE1398:large-prompt\n${"x".repeat(768 * 1024)}\n`;
+      const result: any = await realSpawn()(
+        spawnInputFor(session.id, issue.id, {
+          prompt,
+          cwd: fixture.cloneCwd,
+          baseSha: fixture.baseSha,
+        }),
+      );
+      assert.equal(result.runner?.status, "succeeded", combined(result));
+      assert.equal(result.exitCode, 0);
+      assert.notEqual(result.runner?.headSha, fixture.baseSha);
+      assert.ok(captureFor(session.id).promptBytes > 700_000, "the full prompt reached the stub via stdin");
+    });
+
+    await t.test("wrong Deck binding: a deck outside the leader grant is refused at submit", async () => {
+      const { issue, session } = attemptSession();
+      await assert.rejects(
+        realSpawn()(
+          spawnInputFor(session.id, issue.id, {
+            prompt: "FIXTURE1398:edit-commit wrong deck",
+            cwd: fixture.cloneCwd,
+            baseSha: fixture.baseSha,
+            deckId: "deck-other-999",
+          }),
+        ),
+        /owner_unauthorized|deck/i,
+      );
+      assert.equal(readState().runs[`dealer:${session.id}`], undefined, "fake dispatcher untouched by the real-fixture case");
+    });
+  } finally {
+    for (const key of Object.keys(fixture.dealerEnv)) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    if (savedEnv.AGENT_DEALER_RUNNER_PORTABLE === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+    else process.env.AGENT_DEALER_RUNNER_PORTABLE = savedEnv.AGENT_DEALER_RUNNER_PORTABLE;
+    await fixture.stop();
+  }
 });
