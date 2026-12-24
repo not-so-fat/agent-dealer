@@ -111,6 +111,20 @@ summary — no browser is ever required inside the builder sandbox.
    explicit `{ "width", "height" }` objects; the legacy `widths` key is
    rejected with a migration hint.
 
+## Real Runner check (NOT-1398)
+
+`npm run check:runner-real` (`scripts/check-runner-real.mjs`) is the reusable
+entry for hosts carrying the real (private) agent-runner binary: it pins the
+Runner version (default `0.5.15`, override `AGENT_DEALER_RUNNER_EXPECTED_VERSION`),
+verifies `agent-runner protocol`, and runs the real dispatcher's fixture mode
+(`node run-one --fixture`) to a completed outcome. Missing binary fails loudly
+unless `AGENT_DEALER_RUNNER_REAL_ALLOW_MISSING=1`. It is deliberately not part
+of the hosted `verify` job — GitHub-hosted runners cannot install the private
+package — so hosted CI instead runs the parameterized stub-agent fixture in
+`runner-dispatcher.test.ts` (real stub `claude`/`codex` processes on PATH
+emitting native stream-json through the fake dispatcher/node), which covers
+the same wire contract in the default suite. See `docs/RUNNER_DISPATCHER.md`.
+
 ## `verify` check: draft PRs report `skipped`, and `skipped` is not evidence
 
 The `CI` workflow's `changes` job is skipped while a pull request is a draft,

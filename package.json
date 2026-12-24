@@ -13,6 +13,7 @@
     "build": "npm run build -w @agent-dealer/shared && npm run build -w @agent-dealer/server && npm run build -w @agent-dealer/web",
     "release:check": "node scripts/release.mjs check",
     "check:runner-contract": "node scripts/check-runner-contract.mjs",
+    "check:runner-real": "node scripts/check-runner-real.mjs",
     "release:prepare": "node scripts/release.mjs prepare",
     "release:finish": "node scripts/release.mjs finish",
     "build:release": "node scripts/prepare-release.mjs",
