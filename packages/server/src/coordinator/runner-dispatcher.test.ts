@@ -230,7 +230,21 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
   if (!placedNodeId) return [queued];
   // Real terminal contract: status/reason/exitCode ONLY. No headSha, no ref.
   if (script === "lost") return [queued, running, mk(3, "terminal", { status: "lost", reason: "node heartbeat expired" })];
-  if (script === "failed") return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1, failure: { stderrTail: "bad model" } })];
+  if (script === "failed") {
+    // NOT-1390: a failing edit node may already have fenced-pushed committed
+    // WIP before the failure — publish like the completed edit path, then
+    // report the terminal failure (still no head/ref on the wire).
+    if (job.mode === "edit") {
+      try {
+        const prep = nodePrepare(job);
+        fs.writeFileSync(path.join(prep.checkout, "runner-output.txt"), job.id + "\\n");
+        xgit(["add", "."], prep.checkout);
+        xgit(["-c", "user.email=node@fixture", "-c", "user.name=Node", "commit", "-q", "-m", "runner attempt"], prep.checkout);
+        nodePush(prep);
+      } catch {}
+    }
+    return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1, failure: { stderrTail: "bad model" } })];
+  }
   // No verification special case: the node launches an agent from
   // job.prompt (simulated here) and never executes dealerJob.commands.
   if (job.mode === "edit") {
@@ -691,7 +705,10 @@ test("queue time is free, fresh logs renew the idle window and silence cancels o
   assert.equal(cancels, 1);
   assert.equal(result.idleTimedOut, true);
   assert.equal(result.timedOut, true);
-  assert.equal(result.runner?.headSha, BASE_SHA);
+  // NOT-1390: the only pushed ref here is the stale base pin (publishBasePin
+  // exports BASE_SHA pre-submit), so the idle-timeout path resolves to no
+  // head — same stale-pin filter as every other unsuccessful terminal.
+  assert.equal(result.runner?.headSha, null);
   assert.equal(readRunnerState(session.id)?.state, "timed_out");
 });
 
@@ -730,7 +747,10 @@ test("lost lease and terminal failure are bounded: one submit, terminal result, 
   assert.equal(failedResult.runner?.reason, "handler exited 1");
   assert.equal(failedResult.runner?.failure?.stderrTail, "bad model");
   assert.equal(failedResult.exitCode, 1);
-  assert.equal(failedResult.runner?.headSha, null);
+  // NOT-1390: the failed edit terminal still resolves the fenced published
+  // head (the node pushed before failing) — never the stale base pin.
+  assert.equal(failedResult.runner?.headSha, remoteRefSha(`refs/heads/runner/${failed.issue.id}/${failed.session.id}`));
+  assert.notEqual(failedResult.runner?.headSha, BASE_SHA);
   assert.equal(readState().runs[`dealer:${failed.session.id}`].submitAttempts, 1);
 });
 

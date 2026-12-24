@@ -163,7 +163,21 @@ array). An unresolvable head stays null and the coordinator import fails
 closed — no import, no guessed SHA. The coordinator alone imports/verifies
 that ref into the real branch (fence, exact head, descendant-of-base) and
 pushes/opens PRs. `main` and the real branch are never written by the
-worker. NOT-1384: the import also rejects a head still carrying unresolved
+worker. NOT-1390: edit terminals that ended **unsuccessfully** (failed,
+timed_out, cancelled) resolve the fenced published head the same way —
+a node may have pushed committed work before failing — except that a head
+still equal to the base pin is stale (it is the coordinator's own
+pre-submit export, not published work) and resolves to no head. The
+coordinator then salvages that exact head through the same verified
+import onto the real branch and routes the attempt through its existing
+salvage/retry handling: the original failure or cancellation reason leads
+and only gains a salvage note naming the head, a timed-out attempt retries
+continuing from that commit, and a cancelled job keeps its cancellation
+with **no automatic restart** (the issue is aborted; only the branch
+advance is kept). Absent or stale publication, or an import the fence
+rejects, moves nothing and masks nothing. Ordinary import to push/PR
+remains success-only (#367); salvage of an unsuccessful terminal never
+continues to push or PR creation on that attempt. NOT-1384: the import also rejects a head still carrying unresolved
 conflict markers (`git diff --check` plus a changed-file scan against the
 expected base, including the change a merge-commit base itself introduced)
 before the real branch moves — a conflict-repair round pinned to the
@@ -216,7 +230,10 @@ that reason — with `queuedAtRunner` — on the durable `runner.queued`
 workflow event, falling back to the generic `runner_capacity` code only
 when the Runner sent no reason. Terminal views are unchanged: terminal
 failure detail still arrives via the terminal event's `failure` tail /
-`reason`, and only a succeeded view can carry a result for import.
+`reason`, a succeeded view carries its result for the ordinary import,
+and a failed/timed_out/cancelled edit view additionally carries the
+resolved fenced published head for salvage (NOT-1390, above) — never a
+result the success-only import would publish.
 
 Runner validates `dealerJob` against a closed, typed schema
 (agent-runner `SCHEMAS.dealerJob`): an unset effort is therefore omitted
