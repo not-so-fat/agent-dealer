@@ -13,7 +13,9 @@
 // coordinator event loop. A hung `gh` (auth prompt, outage, rate limit) must fail bounded
 // and escalate, not freeze every other issue's work.
 //
-// Concurrency: finalizeAutoMerge is single-flight per issueId (in-process). Success and
+// Concurrency: finalizeAutoMerge is single-flight per issueId (in-process), and
+// NOT-1422 admits distinct issues FIFO per canonical repository so sibling
+// finalizers cannot validate against the same main tip. Success and
 // escalate txns are also defensive if a racer already wrote done / needs_human.
 //
 // NOT-151: issue.repo is a portable GitHub identity after NOT-149 — never pass it to
@@ -1130,6 +1132,82 @@ export type AutoMergeFinalizeResult = {
  */
 const finalizeInflight = new Map<string, Promise<AutoMergeFinalizeResult>>();
 
+/**
+ * NOT-1422: per-canonical-repository FIFO tails for finalizeAutoMerge.
+ * Distinct issues landing in the same repository serialize here (sync →
+ * CI → merge) before any base work starts, so a sibling cannot validate
+ * against the main tip its predecessor is about to move and spend the
+ * 1-of-1 post-approval sync budget on a base that is already stale.
+ * Unrelated repositories chain on different tails and proceed in
+ * parallel. Same-issue callers never reach the queue — they coalesce on
+ * `finalizeInflight` above, so one issue holds exactly one queue slot.
+ */
+const finalizeRepoTails = new Map<string, Promise<void>>();
+
+/** Canonical repository key for the NOT-1422 queue: the portable managed
+ * identity (case-insensitive) for managed issues, the realpath of the
+ * local checkout for legacy-path issues. Unclassifiable/missing issues
+ * fall back to their raw repo string (or issue id) — their finalize fails
+ * closed in `finalizeAutoMergeOnce` without touching a shared base, and
+ * queueing them by that fallback still keeps submission order. */
+function canonicalAutoMergeRepoKey(issueId: string): string {
+  let issue: Issue | null;
+  try {
+    issue = getIssue(issueId);
+  } catch {
+    // A lookup failure here must not turn finalizeAutoMerge into a
+    // synchronous throw (its contract is a settling promise); the queued
+    // once-body re-reads the issue and surfaces any real DB error itself.
+    return `issue:${issueId}`;
+  }
+  if (!issue) return `issue:${issueId}`;
+  try {
+    const classified = classifyIssueRepo(issue.repo);
+    if (classified.kind === "managed") {
+      return `managed:${classified.identity.toLowerCase()}`;
+    }
+    let repoPath = path.resolve(classified.repoPath);
+    try {
+      repoPath = fs.realpathSync(repoPath);
+    } catch {
+      // keep the resolved absolute path — still canonical for this issue's siblings
+    }
+    return `legacy:${repoPath}`;
+  } catch {
+    return `repo:${issue.repo.trim().toLowerCase()}`;
+  }
+}
+
+/**
+ * NOT-1422: admit `work` FIFO behind every previously submitted finalize
+ * for the same canonical repository. Registration is synchronous, so
+ * back-to-back `finalizeAutoMerge` calls queue in submission order. The
+ * stored tail never rejects (it swallows `work`'s outcome after `work`'s
+ * own promise settles for its caller), so the next sibling is admitted on
+ * every exit — success, escalation result, or throw — and a rejected
+ * predecessor cannot poison the chain. Waiting spends no post-approval
+ * sync budget: the budget is only charged by an actual pushed sync inside
+ * `runMergeConflictSync`, which runs strictly after admission.
+ */
+function enqueueFinalizeForRepo(
+  repoKey: string,
+  work: () => Promise<AutoMergeFinalizeResult>
+): Promise<AutoMergeFinalizeResult> {
+  const previous = finalizeRepoTails.get(repoKey) ?? Promise.resolve();
+  const run = previous.then(work);
+  const tail: Promise<void> = run.then(
+    () => undefined,
+    () => undefined
+  );
+  finalizeRepoTails.set(repoKey, tail);
+  void tail.then(() => {
+    if (finalizeRepoTails.get(repoKey) === tail) {
+      finalizeRepoTails.delete(repoKey);
+    }
+  });
+  return run;
+}
+
 /** NOT-356: whether this process is merging the issue's PR right now. */
 export function isAutoMergeInFlight(issueId: string): boolean {
   return finalizeInflight.has(issueId);
@@ -1138,6 +1216,7 @@ export function isAutoMergeInFlight(issueId: string): boolean {
 /** Test hook — clear single-flight state between cases. */
 export function clearFinalizeInflightForTests(): void {
   finalizeInflight.clear();
+  finalizeRepoTails.clear();
 }
 
 /** Test seam: replace finalizeAutoMergeOnce inside the host-awake hold (lifecycle tests). */
@@ -1159,10 +1238,18 @@ export function finalizeAutoMerge(issueId: string): Promise<AutoMergeFinalizeRes
   const existing = finalizeInflight.get(issueId);
   if (existing) return existing;
 
-  // NOT-369: hold idle-sleep for the merge/publish step; release when it settles.
-  const promise = runHeldWork(() =>
+  // NOT-1422: distinct issues in one canonical repository are admitted
+  // FIFO before any base work (ready gate, base sync, pinned merge), so
+  // each sibling starts against the latest main its predecessor landed.
+  // The queue slot is registered synchronously here — before the
+  // host-awake hold's first await — preserving submission order for
+  // back-to-back calls. Same-issue reuse above means one issue, one slot.
+  const queued = enqueueFinalizeForRepo(canonicalAutoMergeRepoKey(issueId), () =>
     (finalizeOnceForTests ?? finalizeAutoMergeOnce)(issueId)
-  ).finally(() => {
+  );
+
+  // NOT-369: hold idle-sleep for the merge/publish step; release when it settles.
+  const promise = runHeldWork(async () => queued).finally(() => {
     if (finalizeInflight.get(issueId) === promise) {
       finalizeInflight.delete(issueId);
     }

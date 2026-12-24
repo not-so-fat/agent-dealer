@@ -4514,3 +4514,418 @@ test("one CI per PR: scan-first post-approval sync charges the shared budget; se
     gh.restore();
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1422: finalizeAutoMerge admits distinct issues FIFO per canonical
+// repository. Helpers are function declarations (hoisted): a
+// name-filtered run can start these tests while later top-level code is
+// still initializing, ahead of any const arrow defined here.
+// ---------------------------------------------------------------------------
+
+function deferred1422<T = void>(): { promise: Promise<T>; resolve: (v: T | PromiseLike<T>) => void } {
+  let resolve!: (v: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** Drain queued microtasks/immediates without a wall-clock sleep: every
+ * already-scheduled finalize step (all simulated, no real IO waits in
+ * these gates) settles, while a gate held on a deferred stays held. */
+async function flushTurns1422(): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    await new Promise<void>((r) => setImmediate(r));
+  }
+}
+
+/** Two sibling branches off one main tip editing distant lines of the
+ * same file (compatible): pr-a changes line 1, pr-b changes line 5. */
+function initCompat1422Repos(): { origin: string; local: string; headA: string; headB: string; baseTip: string } {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1422-origin-"));
+  fs.cpSync(siblingOriginTemplate, origin, { recursive: true });
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1422-local-"));
+  fs.cpSync(siblingLocalTemplate, local, { recursive: true });
+  g(local, "remote", "set-url", "origin", origin);
+  // Widen the shared file first so the two edits are far-apart hunks
+  // (adjacent-line edits would textually conflict, which is not the
+  // compatible-sibling scenario this ticket is about).
+  fs.writeFileSync(path.join(origin, "shared.txt"), "line1\nline2\nline3\nline4\nline5\n");
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "widen shared");
+  g(local, "fetch", "-q", "origin", "main");
+  g(local, "reset", "-q", "--hard", "origin/main");
+  const baseTip = g(origin, "rev-parse", "main");
+
+  g(local, "checkout", "-q", "-b", "pr-a", "main");
+  fs.writeFileSync(path.join(local, "shared.txt"), "line1-A\nline2\nline3\nline4\nline5\n");
+  g(local, "add", ".");
+  g(local, "commit", "-q", "-m", "pr-a feature");
+  g(local, "push", "-q", "-u", "origin", "pr-a");
+  const headA = g(local, "rev-parse", "HEAD");
+  g(local, "checkout", "-q", "main");
+
+  g(local, "checkout", "-q", "-b", "pr-b", "main");
+  fs.writeFileSync(path.join(local, "shared.txt"), "line1\nline2\nline3\nline4\nline5-B\n");
+  g(local, "add", ".");
+  g(local, "commit", "-q", "-m", "pr-b feature");
+  g(local, "push", "-q", "-u", "origin", "pr-b");
+  const headB = g(local, "rev-parse", "HEAD");
+  g(local, "checkout", "-q", "main");
+
+  return { origin, local, headA, headB, baseTip };
+}
+
+test("NOT-1422: same-repo siblings finalize FIFO one at a time (A held in CI, B then C wait, unrelated repo proceeds, queue releases on error)", async () => {
+  const { finalizeAutoMerge, isAutoMergeInFlight } = await import("./auto-merge.js");
+  const repo2 = initFixtureRepo();
+  const calls: string[] = [];
+  const labelByNumber = new Map([
+    [101, "A"],
+    [102, "B"],
+    [103, "C"],
+    [201, "D"],
+  ]);
+  const aEntered = deferred1422();
+  const releaseA = deferred1422();
+
+  async function parkOne(repo: string, prNumber: number, headSha: string): Promise<string> {
+    const issueId = newIssue({ autoMerge: true, repo });
+    startWorkflow(issueId);
+    await complete(issueId, { ...cleanHandoff, headSha, prNumber, prUrl: `https://gh/pr/${prNumber}` });
+    await parkForAutoMerge(issueId);
+    assert.equal(getIssue(issueId)!.prNumber, prNumber);
+    return issueId;
+  }
+  const idA = await parkOne(fixtureRepo, 101, "head-a");
+  const idB = await parkOne(fixtureRepo, 102, "head-b");
+  const idC = await parkOne(fixtureRepo, 103, "head-c");
+  const idD = await parkOne(repo2, 201, "head-d");
+
+  setReadyCiGateForTests(async (opts) => {
+    const label = labelByNumber.get(opts.number!)!;
+    calls.push(`gate:${label}`);
+    if (label === "A") {
+      aEntered.resolve();
+      await releaseA.promise;
+    }
+    return { kind: "proceed", headSha: opts.expectedHeadSha, waited: false, baseSha: null };
+  });
+  setMergePrForTests(async (opts) => {
+    const label = labelByNumber.get(opts.number)!;
+    calls.push(`merge:${label}`);
+    if (label === "B") throw new Error("boom B merge");
+    return { ok: true };
+  });
+
+  const pA = finalizeAutoMerge(idA);
+  await aEntered.promise;
+  const pB = finalizeAutoMerge(idB);
+  const pC = finalizeAutoMerge(idC);
+  const pD = finalizeAutoMerge(idD);
+  const bRejected = assert.rejects(pB, /boom B merge/);
+  await flushTurns1422();
+
+  // Capture the held-window state, then release A before asserting — a
+  // failed assertion must never strand A's held finalize (and its
+  // host-awake hold) with the process waiting on it.
+  const bAgain = finalizeAutoMerge(idB);
+  const bInflightWhileHeld = isAutoMergeInFlight(idB);
+  const cInflightWhileHeld = isAutoMergeInFlight(idC);
+  const dResult = await pD;
+  const callsWhileHeld = [...calls];
+  releaseA.resolve();
+
+  assert.equal(bAgain, pB, "same-issue promise reuse while queued");
+  assert.equal(bInflightWhileHeld, true, "queued B reports in-flight");
+  assert.equal(cInflightWhileHeld, true, "queued C reports in-flight");
+  assert.equal(dResult.issueStatus, "done", "unrelated repo proceeds while A is held");
+  assert.deepEqual(
+    callsWhileHeld,
+    ["gate:A", "gate:D", "merge:D"],
+    "no sibling gate/merge may start before the previous same-repo merge finishes"
+  );
+
+  assert.equal((await pA).issueStatus, "done");
+  await bRejected;
+  assert.equal((await pC).issueStatus, "done", "C is admitted after B's error exit releases the queue");
+  assert.equal(isAutoMergeInFlight(idB), false, "B's in-flight entry releases on error");
+  assert.deepEqual(
+    calls,
+    ["gate:A", "gate:D", "merge:D", "merge:A", "gate:B", "merge:B", "gate:C", "merge:C"],
+    "same-repo gate→merge work runs strictly A, then B, then C; D overlapped independently"
+  );
+  assert.equal(getIssue(idA)!.status, "done");
+  assert.equal(getIssue(idC)!.status, "done");
+  assert.equal(getIssue(idD)!.status, "done");
+});
+
+test("NOT-1422: two approved siblings on one file from one main tip land in order — B syncs to A's tip, CI checks the synced head, both edits on main", async () => {
+  const { finalizeAutoMerge, isAutoMergeInFlight } = await import("./auto-merge.js");
+  const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { origin, local, headA, headB, baseTip } = initCompat1422Repos();
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  // B first (operator-validated on the old tip, as in NOT-1323), then A.
+  const idB = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(idB);
+  await complete(idB, { ...cleanHandoff, branch: "pr-b", headSha: headB, prNumber: 43, prUrl: "https://gh/pr/43" });
+  await recordDealerPush(idB, "pr-b", headB);
+  await parkForAutoMerge(idB);
+  const instanceB = getActiveWorkflowInstance(idB)!.id;
+  createOperatorRound({
+    issueId: idB,
+    workflowInstanceId: instanceB,
+    trigger: "changes_requested",
+    findings: [],
+    startHeadSha: headB,
+  });
+  updateOperatorRound(idB, { outcome: "awaiting_merge", validatedHeadSha: headB });
+
+  const idA = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(idA);
+  await complete(idA, { ...cleanHandoff, branch: "pr-a", headSha: headA, prNumber: 42, prUrl: "https://gh/pr/42" });
+  await parkForAutoMerge(idA);
+  const instanceA = getActiveWorkflowInstance(idA)!.id;
+
+  const calls: string[] = [];
+  const checksHeads: Array<string | undefined> = [];
+  let landedTip = "";
+  const aEntered = deferred1422();
+  const releaseA = deferred1422();
+  setReadyCiGateForTests(async (opts) => {
+    if (opts.number === 42) {
+      calls.push("gate:A");
+      aEntered.resolve();
+      await releaseA.promise;
+      return { kind: "proceed", headSha: opts.expectedHeadSha, waited: false, baseSha: baseTip };
+    }
+    calls.push("gate:B");
+    const tip = originTip(origin, "main");
+    if (opts.expectedHeadSha === headB && tip !== baseTip) {
+      return {
+        kind: "base_stale",
+        reason: `Latest main tip ${tip} is not an ancestor of approved head ${headB} (stale base)`,
+        headSha: headB,
+        baseSha: tip,
+      };
+    }
+    return { kind: "proceed", headSha: opts.expectedHeadSha, waited: false, baseSha: tip };
+  });
+  setConflictSyncGithubForTests({
+    checksSnapshot: async (opts) => {
+      checksHeads.push(opts.expectedHeadSha);
+      return "success";
+    },
+  });
+  // Simulated GitHub merge: land the PR branch on origin/main in the
+  // origin clone, exactly once per call, pinned to the expected head.
+  setMergePrForTests(async (opts) => {
+    if (opts.number === 42) {
+      calls.push("merge:A");
+      assert.equal(opts.expectedHeadSha, headA);
+      g(origin, "merge", "-q", "--no-edit", "pr-a");
+      landedTip = g(origin, "rev-parse", "main");
+      return { ok: true };
+    }
+    calls.push("merge:B");
+    assert.equal(opts.expectedHeadSha, originTip(origin, "pr-b"), "B merges its synced head");
+    g(origin, "merge", "-q", "--no-edit", "pr-b");
+    return { ok: true };
+  });
+
+  const pA = finalizeAutoMerge(idA);
+  await aEntered.promise;
+  const pB = finalizeAutoMerge(idB);
+  await flushTurns1422();
+
+  // Capture held-window state, then release before asserting (see the
+  // FIFO test above: never strand A's held finalize on a failed assert).
+  const callsWhileHeld = [...calls];
+  const bInflightWhileHeld = isAutoMergeInFlight(idB);
+  const budgetBWhileHeld = postApprovalSyncBudget(idB, instanceB);
+  const mainWhileHeld = originTip(origin, "main");
+  releaseA.resolve();
+
+  assert.deepEqual(callsWhileHeld, ["gate:A"], "B must not reach its gate (base work) while A is held");
+  assert.equal(bInflightWhileHeld, true);
+  assert.deepEqual(budgetBWhileHeld, { used: 0, limit: 1, tips: [] });
+  assert.equal(mainWhileHeld, baseTip, "nothing landed while A is held");
+
+  const [rA, rB] = await Promise.all([pA, pB]);
+  await settleBaseAdvancedScansForTests();
+
+  const syncedSha = originTip(origin, "pr-b");
+  assert.equal(rA.issueStatus, "done");
+  assert.equal(rB.issueStatus, "done", "both siblings land without a stale-base hold");
+  assert.equal(getIssue(idA)!.status, "done");
+  assert.equal(getIssue(idB)!.status, "done");
+  assert.equal(listHumanActionsForIssue(idA).filter((a) => a.status === "open").length, 0);
+  assert.equal(
+    listHumanActionsForIssue(idB).filter((a) => a.status === "open").length,
+    0,
+    "no needs_human stale-base hold for B"
+  );
+  assert.deepEqual(
+    calls,
+    ["gate:A", "merge:A", "gate:B", "merge:B"],
+    "B's base work starts only after A's merge finishes"
+  );
+  assert.notEqual(landedTip, baseTip);
+  assert.equal(branchContains(origin, landedTip, "pr-b"), true, "B synced onto A's merged tip");
+  assert.notEqual(syncedSha, headB);
+  assert.deepEqual(checksHeads, [syncedSha], "post-sync CI checks ran on B's synced head");
+  assert.deepEqual(
+    syncEvents(idB).map((e) => [e.outcome, e.baseSha]),
+    [
+      ["base_update_pushed", landedTip],
+      ["rereview_queued", landedTip],
+    ],
+    "B's one sync targeted A's tip"
+  );
+  assert.deepEqual(postApprovalSyncBudget(idB, instanceB), { used: 1, limit: 1, tips: [landedTip] });
+  assert.deepEqual(postApprovalSyncBudget(idA, instanceA), { used: 0, limit: 1, tips: [] }, "A spent no sync");
+  const finalMain = originTip(origin, "main");
+  assert.notEqual(finalMain, landedTip, "B landed on a successive main tip");
+  assert.equal(branchContains(origin, landedTip, "main"), true, "final main descends from A's tip");
+  assert.equal(branchContains(origin, syncedSha, "main"), true, "final main contains B's synced head");
+  assert.equal(
+    fs.readFileSync(path.join(origin, "shared.txt"), "utf8"),
+    "line1-A\nline2\nline3\nline4\nline5-B\n",
+    "final main contains both edits to the same file"
+  );
+});
+
+test("NOT-1422: queue waiting spends zero sync budget; B's actual sync charges once (independent of A) and exhaustion still holds at the cap", async () => {
+  const { finalizeAutoMerge, isAutoMergeInFlight } = await import("./auto-merge.js");
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
+  const { origin, local, headA, headB, baseTip } = initCompat1422Repos();
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  // B first (plain reviewer path: its sync will route to re-review), then A.
+  const idB = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(idB);
+  await complete(idB, { ...cleanHandoff, branch: "pr-b", headSha: headB, prNumber: 43, prUrl: "https://gh/pr/43" });
+  await recordDealerPush(idB, "pr-b", headB);
+  await parkForAutoMerge(idB);
+  const instanceB = getActiveWorkflowInstance(idB)!.id;
+
+  const idA = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(idA);
+  await complete(idA, { ...cleanHandoff, branch: "pr-a", headSha: headA, prNumber: 42, prUrl: "https://gh/pr/42" });
+  await parkForAutoMerge(idA);
+  const instanceA = getActiveWorkflowInstance(idA)!.id;
+
+  const calls: string[] = [];
+  const checksHeads: Array<string | undefined> = [];
+  let landedTip = "";
+  const aEntered = deferred1422();
+  const releaseA = deferred1422();
+  setReadyCiGateForTests(async (opts) => {
+    if (opts.number === 42) {
+      calls.push("gate:A");
+      aEntered.resolve();
+      await releaseA.promise;
+      return { kind: "proceed", headSha: opts.expectedHeadSha, waited: false, baseSha: baseTip };
+    }
+    calls.push("gate:B");
+    const tip = originTip(origin, "main");
+    if (opts.expectedHeadSha === headB) {
+      // Against the pre-A tip B is current; against A's landed tip it is stale.
+      return tip === baseTip
+        ? { kind: "proceed", headSha: headB, waited: false, baseSha: tip }
+        : {
+            kind: "base_stale",
+            reason: `Latest main tip ${tip} is not an ancestor of approved head ${headB} (stale base)`,
+            headSha: headB,
+            baseSha: tip,
+          };
+    }
+    // The re-approved synced head against the second landing (tip2 below).
+    return {
+      kind: "base_stale",
+      reason: `Latest main tip ${tip} is not an ancestor of approved head ${opts.expectedHeadSha} (stale base)`,
+      headSha: opts.expectedHeadSha!,
+      baseSha: tip,
+    };
+  });
+  setConflictSyncGithubForTests({
+    checksSnapshot: async (opts) => {
+      checksHeads.push(opts.expectedHeadSha);
+      return "success";
+    },
+  });
+  const mergeNumbers: number[] = [];
+  setMergePrForTests(async (opts) => {
+    mergeNumbers.push(opts.number);
+    if (opts.number === 42) {
+      g(origin, "merge", "-q", "--no-edit", "pr-a");
+      landedTip = g(origin, "rev-parse", "main");
+    }
+    return { ok: true };
+  });
+
+  const pA = finalizeAutoMerge(idA);
+  await aEntered.promise;
+  const pB = finalizeAutoMerge(idB);
+  await flushTurns1422();
+
+  // Capture held-window state, then release before asserting (see the
+  // FIFO test above: never strand A's held finalize on a failed assert).
+  const callsWhileHeld = [...calls];
+  const bInflightWhileHeld = isAutoMergeInFlight(idB);
+  const budgetBWhileHeld = postApprovalSyncBudget(idB, instanceB);
+  const budgetAWhileHeld = postApprovalSyncBudget(idA, instanceA);
+  const syncEventsBWhileHeld = syncEvents(idB);
+  releaseA.resolve();
+
+  assert.deepEqual(callsWhileHeld, ["gate:A"], "B starts no base work while queued");
+  assert.equal(bInflightWhileHeld, true);
+  assert.deepEqual(
+    budgetBWhileHeld,
+    { used: 0, limit: 1, tips: [] },
+    "waiting behind A spends none of B's sync budget"
+  );
+  assert.deepEqual(budgetAWhileHeld, { used: 0, limit: 1, tips: [] });
+  assert.deepEqual(syncEventsBWhileHeld, [], "no sync ran for B while queued");
+
+  assert.equal((await pA).issueStatus, "done");
+  const bResult = await pB;
+  await settleBaseAdvancedScansForTests();
+
+  // B's one actual sync (onto A's tip) charged its budget exactly once;
+  // A's budget is untouched — the budgets are per-issue independent.
+  const syncedSha = originTip(origin, "pr-b");
+  assert.notEqual(syncedSha, headB);
+  assert.equal(bResult.issueStatus, "reviewing", "non-operator sync routes the synced head to re-review");
+  assert.equal(getIssue(idB)!.status, "reviewing");
+  assert.equal(getIssue(idB)!.headSha, syncedSha);
+  assert.deepEqual(checksHeads, [syncedSha], "post-sync CI checks ran on B's synced head");
+  assert.deepEqual(postApprovalSyncBudget(idB, instanceB), { used: 1, limit: 1, tips: [landedTip] });
+  assert.deepEqual(postApprovalSyncBudget(idA, instanceA), { used: 0, limit: 1, tips: [] });
+  assert.equal(branchContains(origin, landedTip, "pr-b"), true);
+
+  // Exhaustion at the existing cap: a second landing while the synced
+  // head awaits its merge holds needs_human BEFORE any second push.
+  fs.writeFileSync(path.join(origin, "other.txt"), "tip2\n");
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "second landing");
+  const tip2 = g(origin, "rev-parse", "main");
+  await complete(idB, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(idB)!.status, "needs_human");
+  assert.match(getIssue(idB)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
+  assert.match(getIssue(idB)!.currentIntent ?? "", /no push was made/);
+  assert.equal(originTip(origin, "pr-b"), syncedSha, "exhaustion: no second sync push");
+  assert.deepEqual(postApprovalSyncBudget(idB, instanceB), { used: 1, limit: 1, tips: [landedTip] });
+  assert.notEqual(tip2, landedTip);
+  assert.equal(
+    syncEvents(idB).filter((p) => p.outcome === "base_update_pushed").length,
+    1,
+    "exactly one charged sync push ever ran for B"
+  );
+  assert.equal(listWorkItemsForIssue(idB).filter((i) => i.status === "pending").length, 0, "no repair/re-review queued past the cap");
+  assert.deepEqual(mergeNumbers, [42], "only A's merge adapter call ran; B never merged on a stale approval");
+});
