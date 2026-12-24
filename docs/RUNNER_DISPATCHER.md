@@ -287,6 +287,13 @@ missing or blank deck is a **submit error** (`runner_missing_deck`,
 raised by `toRunnerWireJob` before any dispatcher contact) — Dealer never
 substitutes a hard-coded deck.
 
+The Runner job is the whole deck binding: the node launches the worker with
+its Agent Deck MCP bound to that `deckId` through the normal local header
+(`x-agent-deck-deck-id` + workspace). Dealer does no Deck authorization —
+it requests no grant and sends no `x-agent-deck-grant` header (Agent Deck
+4.0.0 retired per-run grants, NOT-1393). A deck the worker cannot bind
+comes back as the Runner failure `deck_bind_failed`.
+
 ## Status mapping and wait reasons
 
 The adapter maps the dispatcher's wire status onto Dealer's

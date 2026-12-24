@@ -395,19 +395,9 @@ CREATE INDEX IF NOT EXISTS idx_authority_attempts_owner ON authority_attempts(ow
 CREATE INDEX IF NOT EXISTS idx_authority_attempts_stale ON authority_attempts(status, stale_at) WHERE stale_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_authority_attempts_status ON authority_attempts(status);
 
--- NOT-1337: durable terminal state for Deck-issued Runner job grants
--- (NOT-1336 adapter). Cleanup records a row here BEFORE calling Deck to
--- revoke, keyed only by Deck's nonsecret grant id — never the bearer token
--- and never a hash of it, so retries after a restart are driven by the id
--- alone and a retained bearer gains nothing from this table. A row in
--- either status ('pending' revocation awaiting Deck's acknowledgement, or
--- 'revoked') is terminal locally: the grant must never be reused or
--- re-adopted. `attempts` counts failed authority calls; `next_retry_at`
--- gates the bounded-backoff recovery sweep (null once revoked);
--- `last_failure_kind` records only the failure class ('authority'), never
--- error text. Rows intentionally carry no issue/session reference: a
--- pending revocation must survive issue deletion and every Dealer-side
--- issuer/grant object being discarded.
+-- Retired (Agent Deck 4.0.0, NOT-1393): Dealer no longer requests or revokes
+-- per-run Deck grants, so nothing reads or writes this table. It stays only
+-- as an inert definition so existing databases keep a known schema.
 CREATE TABLE IF NOT EXISTS deck_job_grant_revocations (
   grant_id TEXT PRIMARY KEY,
   status TEXT NOT NULL,               -- 'pending' | 'revoked'

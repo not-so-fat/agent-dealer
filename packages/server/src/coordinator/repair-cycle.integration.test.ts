@@ -51,10 +51,6 @@ after(() => resetEffectHandlers());
 
 /** NOT-149: agents always carry a deckId; hermetic effect tests stub get_bound_deck. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-}));
 
 let repo: string;
 let remote: string;
@@ -214,7 +210,7 @@ test("developer round 1 → reviewer changes_requested → developer round 2 on 
     runDeveloperEffect(ctx, { spawn: devSpawn, github })
   );
   registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { spawn: revSpawn, github, deckCallTool: okDeckCallTool })
+    runReviewerEffect(ctx, { spawn: revSpawn, github })
   );
 
   startWorkflow(issueId);

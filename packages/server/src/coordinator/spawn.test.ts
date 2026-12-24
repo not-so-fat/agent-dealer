@@ -135,7 +135,7 @@ for (const runtime of RUNTIMES) {
       // Per-job profile from the frozen snapshot.
       assert.equal(job.runtime, runtime);
       assert.equal(job.role, role);
-      assert.equal(job.deckGrantProfile, role === "reviewer" ? "readonly" : "edit");
+      assert.equal(job.jobProfile, role === "reviewer" ? "readonly" : "edit");
       assert.deepEqual(job.permissionPolicy, roleCeiling(role));
       assert.equal(job.repo, issue.repo);
       assert.equal(job.ref, `refs/heads/runner/${issue.id}/${session.id}`);

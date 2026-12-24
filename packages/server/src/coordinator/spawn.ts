@@ -21,12 +21,6 @@ import { isMetaClaudeCodeSession } from "@agent-dealer/shared";
 import { getTemporalLogsDir, getWorkerMcpConfigDir } from "../paths.js";
 import { resolveClaudeBin, resolveCodexBin, resolveCursorBin } from "../cli-env.js";
 import { spawnCli } from "../runners/spawn-cli.js";
-import {
-  getDefaultWorkerDeckGrantIssuer,
-  type RunnerDeckGrantPayload,
-  type ScopedDeckGrant,
-  type WorkerDeckGrantIssuer,
-} from "../runners/scoped-grant.js";
 import { prepareEmberClaudeAttempt, type EmberClaudeAttempt } from "../runners/ember-claude.js";
 import { buildReviewerArgs } from "./args.js";
 import { assertReviewerReadOnly } from "./permissions.js";
@@ -105,8 +99,8 @@ export interface DeveloperSpawnInput {
   cwd: string;
   timeoutMs: number;
   /**
-   * Path to the per-attempt Agent Deck MCP config carrying this attempt's minted
-   * execution authority (NOT-87/92) — absent when the profile has no deckId. Meaning is
+   * Path to the per-attempt Agent Deck MCP config binding this attempt's deck by
+   * header — absent when the profile has no deckId. Meaning is
    * runtime-specific: a `--mcp-config` file for claude, a scoped `.cursor/mcp.json`
    * (inside the worktree) for cursor, or a `CODEX_HOME` directory for codex. Never merged
    * with any ambient/user config, so a spawned worker's only route to Agent Deck is this
@@ -115,21 +109,8 @@ export interface DeveloperSpawnInput {
   mcpConfigPath?: string;
   /** Extra process env the spawned CLI needs to resolve mcpConfigPath (codex's bearer-token env var). */
   mcpEnv?: Record<string, string>;
-  /**
-   * NOT-1338: the attempt's scoped Deck grant (requested by the deck
-   * preflight from Deck, or adopted from the Runner). Forwarded to
-   * `spawnCli`, which validates and terminally consumes it before any child
-   * exists. Absent on infra/test callers that spawn without a deck profile.
-   */
-  deckGrant?: ScopedDeckGrant;
-  /** NOT-1338: typed Runner-issued grant payload, adopted fail-closed at spawn when no grant object was supplied. */
-  deckGrantPayload?: RunnerDeckGrantPayload;
-  /** NOT-1338: issuer to adopt/request grants through (default: shared production issuer). */
-  grantIssuer?: WorkerDeckGrantIssuer;
-  /** NOT-1338: when true, an absent grant prevents the spawn entirely (production deck-bound attempts). */
-  requireDeckGrant?: boolean;
-  /** NOT-1338: approved worker profile the grant must carry (`edit` developer, `readonly` reviewer). */
-  deckGrantProfile?: "readonly" | "edit";
+  /** The per-job profile: `edit` for developer/operator, `readonly` for reviewer. */
+  jobProfile?: "readonly" | "edit";
   /** When set, write the NDJSON stream here (NOT-109 live strip / activity sampler). */
   logPath?: string;
   /**
@@ -311,27 +292,6 @@ async function spawnWorker(
         timeoutMs,
         // The Ember overlay wins over mcpEnv: deck MCP env never carries Anthropic routing.
         env: ember ? { ...mcpEnv, ...ember.env } : mcpEnv,
-        // NOT-1338: consumed terminally by spawnCli before the child exists.
-        // A Runner payload with no supplied grant object is adopted here
-        // (fail-closed); a deck-bound attempt (materialized config present)
-        // always requires a grant, as does an explicit requireDeckGrant.
-        deckGrant:
-          input.deckGrant ??
-          (input.deckGrantPayload !== undefined
-            ? (input.grantIssuer ?? getDefaultWorkerDeckGrantIssuer()).adopt(input.deckGrantPayload, {
-                deckId: input.deckId ?? "",
-                workspaceRoot: cwd,
-                runtime,
-                sessionId,
-                profile: input.deckGrantProfile ?? "readonly",
-              })
-            : undefined),
-        requireDeckGrant: input.requireDeckGrant ?? Boolean(input.mcpConfigPath),
-        deckGrantExpected: {
-          deckId: input.deckId ?? undefined,
-          workspaceRoot: cwd,
-          profile: input.deckGrantProfile,
-        },
         redact: ember?.redact,
         signal,
         onSpawn,

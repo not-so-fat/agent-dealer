@@ -438,7 +438,7 @@ function spawnInputFor(
     cwd: cloneCwd,
     timeoutMs: 5000,
     deckId: "deck-fixture-1",
-    deckGrantProfile: "edit",
+    jobProfile: "edit",
     role: "developer",
     issueId,
     repo: "github.com/acme/app",
@@ -607,7 +607,7 @@ test("runtime mapping: codex, cursor and muse attempts select their node launch 
       role: "developer", repo: "github.com/acme/app", baseSha: BASE_SHA,
       ref: `refs/heads/runner/${issue.id}/direct-bogus-runtime`, realBranch: null,
       runtime: "bogus_runtime", model: null, effort: null, permissionPolicy: roleCeiling("developer"),
-      deckId: "deck-fixture-1", deckCorrelationId: null, deckGrantProfile: "edit", prompt: "direct", timeoutMs: 5000,
+      deckId: "deck-fixture-1", deckCorrelationId: null, jobProfile: "edit", prompt: "direct", timeoutMs: 5000,
     } as any),
     /unsupported runtime/
   );
@@ -809,7 +809,7 @@ test("unavailable dispatcher: transient submit retry on the persisted job id, ab
       permissionPolicy: roleCeiling("developer"),
       deckId: "deck-fixture-1",
       deckCorrelationId: null,
-      deckGrantProfile: "edit",
+      jobProfile: "edit",
       prompt: "direct",
       timeoutMs: 5000,
     } as any),
@@ -837,7 +837,7 @@ test("missing dispatcher auth fails closed before any submission, without loggin
       permissionPolicy: roleCeiling("developer"),
       deckId: "deck-fixture-1",
       deckCorrelationId: null,
-      deckGrantProfile: "edit",
+      jobProfile: "edit",
       prompt: "direct",
       timeoutMs: 5000,
     } as any),
@@ -852,7 +852,7 @@ test("missing grant reference fails closed with runner_auth_not_configured namin
     role: "developer", repo: "github.com/acme/app", baseSha: BASE_SHA,
     ref: "refs/heads/runner/issue-x/direct-nograntref", realBranch: null,
     runtime: "claude_code", model: null, effort: null, permissionPolicy: roleCeiling("developer"),
-    deckId: "deck-fixture-1", deckCorrelationId: null, deckGrantProfile: "edit", prompt: "direct", timeoutMs: 5000,
+    deckId: "deck-fixture-1", deckCorrelationId: null, jobProfile: "edit", prompt: "direct", timeoutMs: 5000,
   };
   delete process.env.AGENT_RUNNER_GRANT_REFERENCE;
   let before2 = readState().calls.length;
@@ -971,7 +971,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   // through the pure resolver default path — no, portable reviewer is unsafe:
   // covered as rejection below. Operator (queue/stall control) defaults to vps.
   const operator = attemptSession("operator");
-  const opInput = spawnInputFor(operator.session.id, operator.issue.id, { role: "operator", deckGrantProfile: "edit" });
+  const opInput = spawnInputFor(operator.session.id, operator.issue.id, { role: "operator", jobProfile: "edit" });
   const opResult = await remoteSpawn()(opInput);
   assert.equal(opResult.exitCode, 0);
   const opRun = readState().runs[`dealer:${operator.session.id}`];
@@ -981,7 +981,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
 
 test("unsafe portable inputs are rejected before any submission", async () => {
   const cases: Array<{ name: string; input: Record<string, unknown> }> = [
-    { name: "reviewer control work", input: { role: "reviewer", deckGrantProfile: "readonly", portable: true, runnerCapabilities: ["read", "write"] } },
+    { name: "reviewer control work", input: { role: "reviewer", jobProfile: "readonly", portable: true, runnerCapabilities: ["read", "write"] } },
     { name: "local-path workspace", input: { portable: true, runnerWorkspace: "local-path", runnerCapabilities: ["read", "write"] } },
     { name: "missing disposable-repo workspace marker", input: { portable: true, runnerCapabilities: ["read", "write"] } },
     { name: "unknown capability", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["gpu"] } },
@@ -1060,7 +1060,7 @@ test("verification over the production CLI client fails closed: agent-runner has
       permissionPolicy: roleCeiling("reviewer"),
       deckId: "deck-fixture-1",
       deckCorrelationId: null,
-      deckGrantProfile: "readonly",
+      jobProfile: "readonly",
       prompt: "verify",
       timeoutMs: 5000,
       expectedSha: BASE_SHA,
@@ -1172,7 +1172,7 @@ test("NOT-1389: queued reason exposed, unknown status is a named error, wire eff
     permissionPolicy: roleCeiling("developer"),
     deckId: "deck-fixture-1",
     deckCorrelationId: null,
-    deckGrantProfile: "edit",
+    jobProfile: "edit",
     prompt: "direct",
     timeoutMs: 5000,
   };

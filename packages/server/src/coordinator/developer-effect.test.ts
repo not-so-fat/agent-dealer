@@ -168,15 +168,6 @@ function issueBranchName(issueId: string): string {
 /** NOT-149: agents always carry a deckId; effect tests that do not exercise Deck failures
  * inject a get_bound_deck stub that reports the test deck as bound. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [
-    {
-      type: "text" as const,
-      text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
-    },
-  ],
-}));
 
 async function makeIssue(opts: { maxInfraAttempts?: number } = {}): Promise<string> {
   const dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
@@ -1943,7 +1934,7 @@ test("adapter_failure: a PR number that changed between rounds is rejected rathe
     return { exitCode: 0, transcript: "```json\n" + JSON.stringify(body) + "\n```\n", logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: twoRoundSpawn, github }));
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: reviewerSpawn as never, github: github as never }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: reviewerSpawn as never, github: github as never }));
   startWorkflow(issueId);
   await pump(20);
 
@@ -2196,7 +2187,7 @@ test("NOT-220: a repair round whose rebuild is patch-equivalent to the last push
   const github = sharedGithub();
 
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: rebuildSpawn, github }));
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: reviewerSpawn as never, github: github as never }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: reviewerSpawn as never, github: github as never }));
   startWorkflow(issueId);
   await pump(20);
 
@@ -2981,9 +2972,6 @@ test("NOT-1392: cursor_local + deckId sends no grant or MCP material — only th
   assert.equal(spawnInput!.deckId, deckId, "spawn input carries the profile deckId");
   assert.equal(spawnInput!.mcpConfigPath, undefined, "no MCP config material on the developer spawn");
   assert.equal(spawnInput!.mcpEnv, undefined, "no MCP env material on the developer spawn");
-  assert.equal(spawnInput!.deckGrant, undefined, "no scoped grant on the developer spawn");
-  assert.equal(spawnInput!.deckGrantPayload, undefined, "no Runner grant payload on the developer spawn");
-  assert.equal(spawnInput!.requireDeckGrant, undefined, "no grant requirement on the developer spawn");
   assert.equal(cursorMcpExistedAtSpawn, false, "no worktree .cursor/mcp.json materialized");
   // AC2 (prompt half): the developer bootstrap asserts the fixed binding
   // in-session via get_bound_deck — no bind_workspace invocation.

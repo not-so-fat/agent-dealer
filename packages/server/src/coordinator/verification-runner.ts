@@ -184,7 +184,7 @@ export function buildVerificationJob(opts: {
     permissionPolicy: VERIFICATION_PERMISSION_POLICY,
     deckId: null,
     deckCorrelationId: null,
-    deckGrantProfile: "readonly",
+    jobProfile: "readonly",
     prompt:
       `Run this verification job: execute each command in a disposable checkout of ${expectedSha} ` +
       `and report one outcome per command.\n${commands.join("\n")}`,
@@ -229,7 +229,7 @@ export function parseVerificationJobWire(raw: unknown): VerificationJobV1 | null
   if (typeof j.ref !== "string" || !/^refs\/heads\/runner\//.test(j.ref)) return null;
   if (j.realBranch !== null || j.runtime !== null || j.model !== null || j.effort !== null) return null;
   if (j.deckId !== null || j.deckCorrelationId !== null) return null;
-  if (j.deckGrantProfile !== "readonly") return null;
+  if (j.jobProfile !== "readonly") return null;
   const policy = j.permissionPolicy;
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) return null;
   const p = policy as Record<string, unknown>;
@@ -260,7 +260,7 @@ export function parseVerificationJobWire(raw: unknown): VerificationJobV1 | null
     permissionPolicy: VERIFICATION_PERMISSION_POLICY,
     deckId: null,
     deckCorrelationId: null,
-    deckGrantProfile: "readonly",
+    jobProfile: "readonly",
     prompt: j.prompt,
     timeoutMs: j.timeoutMs,
     expectedSha,

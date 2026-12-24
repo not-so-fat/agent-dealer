@@ -502,15 +502,6 @@ after(() => {
   fs.rmSync(remote, { recursive: true, force: true });
 });
 
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [
-    {
-      type: "text" as const,
-      text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
-    },
-  ],
-}));
 
 async function makeIssue(): Promise<string> {
   const dev = createAgent({ name: `dev-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
@@ -626,7 +617,7 @@ test("NOT-381: developer screenshots hand off a validated receipt bound to the P
     runDeveloperEffect(ctx, { spawn: visualSpawn, github })
   );
   registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: approvingSpawn, github })
+    runReviewerEffect(ctx, { spawn: approvingSpawn, github })
   );
   startWorkflow(issueId);
   await pump(1);
