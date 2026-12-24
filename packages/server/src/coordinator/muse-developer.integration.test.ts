@@ -219,23 +219,9 @@ function fakeGithub(): GithubFn {
   };
 }
 
-/** Live deck preflight stub: the test deck answers as bound (same shape as the real MCP tool). */
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-import { createFakeWorkerDeckGrantIssuer } from "../test-support/worker-grant-fake.js";
-function museDeckCallTool(deckId: string = TEST_DECK_ID) {
-  return async (name: string, args: Record<string, unknown>) => {
-    const grant = deckGrantChannelResult(name, args);
-    if (grant) return grant;
-    if (name !== "get_bound_deck") throw new Error(`unexpected deck call ${name}`);
-    return {
-      content: [{ type: "text" as const, text: JSON.stringify({ id: deckId, name: "test-deck" }) }],
-    };
-  };
-}
-
-function registerMuseDeveloper(deckCallTool: (name: string, args: Record<string, unknown>) => Promise<unknown> = museDeckCallTool()): void {
+function registerMuseDeveloper(): void {
   registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { deckCallTool, spawn: museLaneSpawn, github: fakeGithub() })
+    runDeveloperEffect(ctx, { spawn: museLaneSpawn, github: fakeGithub() })
   );
 }
 
@@ -287,17 +273,14 @@ function expectDeckSettings(rec: ReturnType<typeof recorded>, issueId: string, d
   assert.ok(dev.deckCorrelationId, "the developer session persists a Deck correlation ID");
   // cwdReal was resolved by the fixture at spawn time: the coordinator removes the
   // worktree after the turn, so resolving rec.cwd here would race cleanup.
-  // NOT-1338: the scoped grant rides beside deck/workspace/correlation — never Authorization.
-  assert.match(server.headers["x-agent-deck-grant"] ?? "", /^adg_ag_[0-9a-f-]+_[0-9a-f]+$/, "settings carry the scoped grant");
-  assert.deepEqual(
-    { ...server.headers, "x-agent-deck-grant": "<scoped-grant>" },
-    {
-      "x-agent-deck-deck-id": deckId,
-      "x-agent-deck-workspace": rec.cwdReal,
-      "x-agent-deck-correlation-id": dev.deckCorrelationId,
-      "x-agent-deck-grant": "<scoped-grant>",
-    },
-  );
+  // NOT-1392: no scoped grant rides the settings — deckId + workspace +
+  // correlation are the whole Deck input. Never Authorization.
+  assert.equal(server.headers["x-agent-deck-grant"], undefined, "settings carry no grant header");
+  assert.deepEqual(server.headers, {
+    "x-agent-deck-deck-id": deckId,
+    "x-agent-deck-workspace": rec.cwdReal,
+    "x-agent-deck-correlation-id": dev.deckCorrelationId,
+  });
   assert.equal("enabled_tools" in server, false, "developers are unfiltered: no allowlist claim");
   assert.equal("disabled_tools" in server, false, "developers are unfiltered: no denylist claim");
   assertMuseSettings(
@@ -307,7 +290,6 @@ function expectDeckSettings(rec: ReturnType<typeof recorded>, issueId: string, d
       deckId,
       workspace: rec.cwdReal,
       correlationId: dev.deckCorrelationId,
-      grantToken: server.headers["x-agent-deck-grant"],
     },
     "developer"
   );
@@ -585,7 +567,6 @@ test("a Muse developer profile without deckId fails as deck_failure before any M
   const spawnCounter = { count: 0 };
   registerEffectHandler("developer", (ctx) =>
     runDeveloperEffect(ctx, {
-      deckCallTool: museDeckCallTool(),
       spawn: countingSpawn(spawnCounter),
       github: fakeGithub(),
     })
@@ -601,46 +582,37 @@ test("a Muse developer profile without deckId fails as deck_failure before any M
   assert.notEqual(getIssue(issueId)!.status, "reviewing");
 });
 
-test("an unreachable deck waits as deck_unavailable without spawning", async () => {
+// NOT-1392: the developer effect makes no coordinator-side deck call at all —
+// no preflight, no grant mint, no MCP material. The spawn carries only the
+// profile deckId and the in-session prompt gate asserts the fixed binding
+// via get_bound_deck (wrong/missing binding stops the developer bootstrap
+// inside the session, not at the coordinator).
+test("NOT-1392: developer spawn carries only the profile deckId — no grant/MCP material, prompt asserts get_bound_deck", async () => {
   const issueId = makeMuseIssue();
-  const spawnCounter = { count: 0 };
-  const unreachable = async () => {
-    throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1110"), { code: "ECONNREFUSED" });
-  };
+  const seen: { count: number; input?: Parameters<typeof museLaneSpawn>[0] } = { count: 0 };
+  process.env.FAKE_MUSE_SCENARIO = "success";
   registerEffectHandler("developer", (ctx) =>
     runDeveloperEffect(ctx, {
-      deckCallTool: unreachable,
-      spawn: countingSpawn(spawnCounter),
+      spawn: async (input) => {
+        seen.count += 1;
+        seen.input = input;
+        return museLaneSpawn(input);
+      },
       github: fakeGithub(),
     })
   );
   assert.equal(startWorkflow(issueId).ok, true);
   await pump();
 
-  assert.equal(spawnCounter.count, 0, "no spawn while the deck is unreachable");
-  assert.equal(fs.existsSync(RECORD), false, "no Muse process ever started");
-  const dev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
-  assert.equal(dev.status, "cancelled", "a deck wait is a cancellation, never a crash");
-});
-
-test("a responding but wrong deck fails as deck_failure without spawning", async () => {
-  const issueId = makeMuseIssue();
-  const spawnCounter = { count: 0 };
-  registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, {
-      deckCallTool: museDeckCallTool("some-other-deck-id"),
-      spawn: countingSpawn(spawnCounter),
-      github: fakeGithub(),
-    })
-  );
-  assert.equal(startWorkflow(issueId).ok, true);
-  await pump();
-
-  assert.equal(spawnCounter.count, 0, "no spawn on a deck mismatch");
-  assert.equal(fs.existsSync(RECORD), false, "no Muse process ever started");
-  const dev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "developer")!;
-  assert.equal(dev.status, "failed");
-  assert.match(dev.errorJson ?? "", /deck/i);
+  assert.equal(seen.count, 1, "spawn runs without any coordinator deck preflight");
+  assert.equal(seen.input?.deckId, TEST_DECK_ID, "profile deckId is the only Deck input");
+  assert.equal(seen.input?.mcpConfigPath, undefined, "no MCP config material");
+  assert.equal(seen.input?.mcpEnv, undefined, "no MCP env material");
+  assert.equal(seen.input?.deckGrant, undefined, "no scoped grant minted or sent");
+  assert.equal(seen.input?.deckGrantPayload, undefined, "no Runner grant payload");
+  assert.match(seen.input?.prompt ?? "", /call the approved get_bound_deck first/);
+  assert.match(seen.input?.prompt ?? "", /Stop before inspecting or changing the task on a wrong or missing ID/);
+  assert.doesNotMatch(seen.input?.prompt ?? "", /bind_workspace\(\{/);
 });
 
 // ── per-attempt config cleanup, on the spawn itself ────────────────────────────────────────────
@@ -659,8 +631,6 @@ function scratchWorktree(): string {
 /** Direct spawn input on a scratch worktree: the deck comes from the frozen profile value. */
 function directInput(wt: string, sessionId: string, extra: Record<string, unknown> = {}) {
   return {
-    // NOT-1338: direct sessions issue from the fake test Deck, never REST.
-    grantIssuer: createFakeWorkerDeckGrantIssuer(),
     sessionId,
     runtime: "muse_code",
     policy: { worktreeWrite: true } as never,
@@ -680,14 +650,9 @@ for (const scenario of ["success", "auth", "usage-cap", "cron"]) {
     const wt = scratchWorktree();
     try {
       process.env.FAKE_MUSE_SCENARIO = scenario;
-      // NOT-1338 repair: named issuer — the locally issued grant must be
-      // revoked after the session, success or failure, not just consumed.
-      const issuer = createFakeWorkerDeckGrantIssuer();
       const result = await runMuseDeveloperSession(
-        directInput(wt, "00000000-0000-4000-8000-000000000001", { grantIssuer: issuer })
+        directInput(wt, "00000000-0000-4000-8000-000000000001")
       );
-      assert.deepEqual(issuer.cleanupIds, issuer.issuedIds, "locally issued grant revoked after the session");
-      assert.deepEqual(issuer.pendingIds, [], "no pending cleanup after a clean session");
       const rec = recorded();
       const mcpRoot = fs.realpathSync(getWorkerMcpConfigDir());
       assert.ok(rec.xdgConfigHome.startsWith(`${mcpRoot}${path.sep}`), "config was written outside the worktree and outside temp");
@@ -714,32 +679,11 @@ test("per-attempt Muse config is removed when the process cannot be started", as
   const prev = process.env.MUSE_CLI;
   process.env.MUSE_CLI = path.join(wt, "no-such-muse");
   const before = new Set(fs.readdirSync(getWorkerMcpConfigDir()));
-  const issuer = createFakeWorkerDeckGrantIssuer();
   try {
     await assert.rejects(
-      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000002", { grantIssuer: issuer }))
+      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000002"))
     );
-    // NOT-1338 repair: spawnCli consumed the grant before the spawn failed;
-    // the consumed locally issued grant is still revoked, not leaked.
-    assert.deepEqual(issuer.cleanupIds, issuer.issuedIds, "consumed grant revoked after spawn failure");
     assert.equal(fs.existsSync(RECORD), false, "no Muse process ever started");
-    // NOT-1338 repair r3: when that cleanup itself fails on storage (no
-    // durable pending row), the failure surfaces alongside the spawn
-    // failure instead of hiding behind it — naming the live grant.
-    const storageIssuer = createFakeWorkerDeckGrantIssuer({ failRevokeStorage: true });
-    await assert.rejects(
-      runMuseDeveloperSession(directInput(wt, "00000000-0000-4000-8000-000000000003", { grantIssuer: storageIssuer })),
-      (err: unknown) => {
-        assert.ok(err instanceof AggregateError, "spawn and cleanup failures both surface");
-        assert.match((err as AggregateError).message, /also failed/, "cleanup failure is not hidden behind the spawn failure");
-        assert.ok(
-          (err as AggregateError).message.includes(storageIssuer.issuedIds[0] ?? ""),
-          "combined error names the still-live grant for by-id revocation",
-        );
-        return true;
-      },
-    );
-    assert.deepEqual(storageIssuer.cleanupIds, [], "storage failure persisted no cleanup record");
   } finally {
     process.env.MUSE_CLI = prev;
     fs.rmSync(wt, { recursive: true, force: true });

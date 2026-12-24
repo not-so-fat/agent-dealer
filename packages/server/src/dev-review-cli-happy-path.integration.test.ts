@@ -131,7 +131,14 @@ after(() => {
 
 /** A genuine first commit — proves the developer worker actually ran, not a no-op. */
 const devSpawn: SpawnFn = async (input) => {
-  assert.ok(input.mcpConfigPath, "a deckId-bearing profile must hand the worker a materialized Agent Deck MCP config");
+  // NOT-1392: no per-attempt Deck material on the developer spawn — the
+  // profile deckId is the only Deck input and the Runner passes the assigned
+  // deck directly; a stale "must hand over a materialized MCP config"
+  // assertion here is what a skipped-CI draft head hid (repair round 2).
+  assert.equal(input.mcpConfigPath, undefined, "no MCP config material on the developer spawn");
+  assert.equal(input.mcpEnv, undefined, "no MCP env material on the developer spawn");
+  assert.equal(input.deckGrant, undefined, "no scoped grant on the developer spawn");
+  assert.equal(input.deckGrantPayload, undefined, "no Runner grant payload on the developer spawn");
   fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented v1\n");
   git(input.cwd, "add", ".");
   git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement widget");
@@ -277,7 +284,7 @@ test(
     // an empty store and the reviewer would never find a PR to publish against).
     const github = fakeGithub();
     registerEffectHandler("developer", (ctx) =>
-      runDeveloperEffect(ctx, { spawn: devSpawn, github, deckCallTool: fixtureDeckCallTool })
+      runDeveloperEffect(ctx, { spawn: devSpawn, github })
     );
     registerEffectHandler("reviewer", (ctx) =>
       runReviewerEffect(ctx, { spawn: reviewerSpawn, github, deckCallTool: fixtureDeckCallTool })
@@ -404,9 +411,13 @@ test(
     const remoteHead = git(remote, "rev-parse", branch);
     assert.equal(final.issue.headSha, remoteHead);
 
-    // Agent Deck bind evidence: get_bound_deck verify was invoked for both developer and
-    // reviewer sessions under the launch-fixed deck path (NOT-106).
-    assert.equal(deckVerifyCalls.length, 2);
+    // Agent Deck bind evidence: the reviewer session's coordinator-side
+    // get_bound_deck verify ran exactly once (NOT-106 launch-fixed path).
+    // NOT-1392: the developer session no longer runs a coordinator preflight
+    // — its fixed binding is asserted in-session via the prompt's
+    // get_bound_deck gate (covered in prompts.test.ts/developer-effect.test.ts),
+    // so only the reviewer call lands here.
+    assert.equal(deckVerifyCalls.length, 1);
     assert.ok(deckVerifyCalls.every((n) => n === "get_bound_deck"));
 
     // Sanity: the work items this scenario actually created are exactly one developer

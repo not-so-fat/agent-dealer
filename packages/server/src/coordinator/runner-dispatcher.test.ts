@@ -63,6 +63,7 @@ const {
   RUNNER_POLL_INTERVAL_ENV,
   RunnerConfigError,
   RunnerTransientError,
+  RunnerUnknownStatusError,
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   getRunnerJobClient,
@@ -71,6 +72,7 @@ const {
   readRunnerState,
   resolveRunnerPlacement,
   resolveRunnerPollIntervalMs,
+  toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
 
@@ -263,6 +265,11 @@ if (command === "submit") {
   // the node's launch validator enforces the same rule): an optional top-level
   // model must be a non-empty string when present. null is "present".
   if (job.model !== undefined && (typeof job.model !== "string" || job.model.length === 0)) fail("invalid_job", "model must be a non-empty string when present");
+  // Same contract for effort (agent-runner #70): whenever present — top-level
+  // or inside dealerJob — effort must be a non-empty string; null/blank is
+  // invalid_job, so an unset effort must be omitted, never serialized.
+  if (job.effort !== undefined && (typeof job.effort !== "string" || !job.effort.trim())) fail("invalid_job", "effort must be a non-empty string when present");
+  if (job.dealerJob && job.dealerJob.effort !== undefined && (typeof job.dealerJob.effort !== "string" || !job.dealerJob.effort.trim())) fail("invalid_job", "dealerJob.effort must be a non-empty string when present");
   if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
@@ -469,6 +476,10 @@ test("submit, cursor poll and success drive the production adapter with stable i
   // must name the claude launch runtime there, not a Dealer catch-all.
   assert.equal(wire.clientId, "claude");
   assert.equal(run.adapterRuntime, "claude", "fake node selected the claude adapter from clientId");
+  // NOT-1389: the wire job carries the attempt's real deck (never a
+  // hard-coded fallback) and a top-level effort field.
+  assert.equal(wire.deckId, "deck-fixture-1");
+  assert.equal("effort" in wire, false, "unset effort is omitted from the wire job (agent-runner rejects effort:null)");
   assert.equal(run.placedNodeId, "node-vps-1", "placement evaluator claimed the job on the VPS node");
   assert.deepEqual(wire.requiredScopes, ["job.edit"]);
   assert.equal(wire.workspace.repository, "acme/app");
@@ -485,6 +496,16 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal("model" in wire, false, "unset model is omitted, never sent as null");
   // Same for effort inside dealerJob: Runner refuses `dealerJob.effort: null`.
   assert.equal("effort" in wire.dealerJob, false, "unset dealerJob.effort is omitted, never sent as null");
+  // NOT-1392 AC1: the job builder sends no grant or MCP material — the
+  // assigned deck rides as wire.deckId only (owner grantId above is the
+  // dispatcher owner binding, not Deck grant material). No Deck grant
+  // token/payload, MCP config path, or MCP env ever reaches the wire.
+  assert.equal(wire.deckId, "deck-fixture-1", "Runner passes the assigned deck directly");
+  for (const key of ["deckGrant", "deckGrantPayload", "mcpConfigPath", "mcpConfig", "mcpEnv", "grantToken"]) {
+    assert.equal(key in wire, false, `wire job carries no ${key}`);
+    assert.equal(key in wire.dealerJob, false, `dealerJob carries no ${key}`);
+  }
+  assert.doesNotMatch(JSON.stringify(wire), /x-agent-deck-grant/, "no Deck grant header material on the wire");
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal("weight" in wire, false);
   assert.equal("maxDurationMs" in wire.constraints, false);
@@ -1095,6 +1116,114 @@ test("NOT-1391: Runner poll interval defaults to at least 2s and is configurable
   assert.equal(result.exitCode, 0);
   assert.deepEqual(sleeps, [DEFAULT_RUNNER_POLL_INTERVAL_MS]);
   assert.equal(readRunnerState(session.id)?.cursor, 1);
+});
+
+test("NOT-1389: queued reason exposed, unknown status is a named error, wire effort is top-level and deck is required", async (t) => {
+  const { issue, session } = attemptSession();
+  const config = { bin: fakeBin, ownerId: OWNER_ID, grantId: GRANT_ID, accountId: OWNER_ID };
+  const baseJob: any = {
+    version: 1,
+    jobId: `dealer:${session.id}`,
+    issueId: issue.id,
+    attemptId: session.id,
+    role: "developer",
+    repo: "github.com/acme/app",
+    baseSha: BASE_SHA,
+    ref: `refs/heads/runner/${issue.id}/${session.id}`,
+    realBranch: null,
+    runtime: "claude_code",
+    model: null,
+    effort: "high",
+    permissionPolicy: roleCeiling("developer"),
+    deckId: "deck-fixture-1",
+    deckCorrelationId: null,
+    deckGrantProfile: "edit",
+    prompt: "direct",
+    timeoutMs: 5000,
+  };
+  // Minimal fake CLI speaking just enough of the wire contract: submit
+  // answers queued with the wait reason ONLY on the queued status event
+  // (no top-level reason); status answers an unknown status string.
+  // Installed per subtest because the file's beforeEach restores
+  // AGENT_DEALER_RUNNER_BIN to the shared fake between tests.
+  const wireClient = () => {
+    const dir = fs.mkdtempSync(path.join(scratch, "wire-fake-"));
+    const bin = path.join(dir, "agent-runner-wire-fake");
+    const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+function enc(jobId, afterSeq) { return "v1." + Buffer.from(JSON.stringify({ jobId, afterSeq }), "utf8").toString("base64url"); }
+const argv = process.argv.slice(2);
+if (argv[0] === "submit") {
+  const job = JSON.parse(fs.readFileSync(argv[argv.indexOf("--job") + 1], "utf8"));
+  const body = { jobId: job.id, status: "queued", seq: 1, ts: 1700000001000, cursor: enc(job.id, 1), events: [{ contractVersion: "1.0.0", eventId: "evt-wire-1", jobId: job.id, attemptId: "attempt-fixture-1", nodeId: "node-fixture-1", seq: 1, ts: 1700000001000, fencingToken: 1, kind: "status", payload: { status: "queued", reason: "awaiting-node-capacity" } }] };
+  process.stdout.write(JSON.stringify(body) + "\\n");
+} else if (argv[0] === "status") {
+  const jobId = argv[1];
+  process.stdout.write(JSON.stringify({ jobId, status: "mystery-status", seq: 1, ts: 1700000001000, cursor: enc(jobId, 0), events: [] }) + "\\n");
+} else {
+  process.exit(1);
+}
+`;
+    fs.writeFileSync(bin, script, { mode: 0o755 });
+    process.env.AGENT_DEALER_RUNNER_BIN = bin;
+    return getRunnerJobClient();
+  };
+
+  // One logical NOT-1389 scenario, split into named subtests so each
+  // acceptance criterion fails (pre-fix) and passes (at HEAD) on its own
+  // assertion instead of being masked by an earlier failure.
+  await t.test("queued status event reason is exposed", async () => {
+    const view = await wireClient().submit(baseJob);
+    assert.equal(view.status, "queued");
+    assert.equal((view as any).queuedReason, "awaiting-node-capacity", "queued status event reason is exposed");
+    assert.equal(view.error, "awaiting-node-capacity");
+  });
+
+  await t.test("unknown status throws a named error instead of mapping to queued", async () => {
+    await assert.rejects(
+      wireClient().get(baseJob.jobId, 0),
+      (err: any) =>
+        err instanceof RunnerUnknownStatusError &&
+        err.name === "RunnerUnknownStatusError" &&
+        /runner_unknown_status/.test(err.message) &&
+        /mystery-status/.test(err.message),
+      "unknown status throws a named error instead of mapping to queued"
+    );
+  });
+
+  await t.test("wire effort is top-level and deck is required", async () => {
+    // Wire mapping: top-level effort carries the frozen profile effort; the
+    // deck is the attempt's real deck, never a hard-coded fallback.
+    const wire = toRunnerWireJob(baseJob, config);
+    assert.equal(wire.effort, "high", "top-level effort on the wire job");
+    assert.equal((wire.dealerJob as any).effort, "high", "set effort also rides dealerJob.effort");
+    assert.equal(wire.deckId, "deck-fixture-1");
+    // Unset/blank effort is omitted entirely: agent-runner requires effort
+    // to be a non-empty string whenever the property is present, so
+    // serializing effort:null would turn a valid submission into an
+    // invalid_job failure. dealerJob omits it the same way (#377): Runner
+    // refuses `dealerJob.effort: null` too.
+    const nullEffortWire = toRunnerWireJob({ ...baseJob, effort: null }, config);
+    assert.equal("effort" in nullEffortWire, false, "null effort is omitted, not sent as effort:null");
+    assert.equal("effort" in (nullEffortWire.dealerJob as object), false, "null effort is omitted from dealerJob too");
+    const blankEffortWire = toRunnerWireJob({ ...baseJob, effort: "" }, config);
+    assert.equal("effort" in blankEffortWire, false, "blank effort is omitted, not sent as an empty string");
+    assert.equal("effort" in (blankEffortWire.dealerJob as object), false, "blank effort is omitted from dealerJob too");
+    // Whitespace-only is unset in both positions: the fake dispatcher
+    // rejects a present-but-blank effort in either spot as invalid_job, so
+    // shipping "   " there would fail an otherwise valid submission.
+    const spaceEffortWire = toRunnerWireJob({ ...baseJob, effort: "   " }, config);
+    assert.equal("effort" in spaceEffortWire, false, "whitespace-only effort is omitted from the wire job");
+    assert.equal("effort" in (spaceEffortWire.dealerJob as object), false, "whitespace-only effort is omitted from dealerJob too");
+    assert.ok(!JSON.stringify(nullEffortWire).includes('"effort"'), "serialized wire job carries no effort key at all for null effort");
+    assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
+    assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");
+    await assert.rejects(
+      wireClient().submit({ ...baseJob, jobId: "dealer:missing-deck", deckId: null }),
+      /deck/,
+      "submitting without a deck fails before any CLI invocation"
+    );
+  });
 });
 
 test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", () => {

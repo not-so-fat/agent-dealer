@@ -44,9 +44,10 @@ import { RunnerSilence } from "./session-timeouts.js";
 // profile: runtime/model/effort/policy/deckId come from the frozen profile
 // snapshot the effect already passes to spawn, the Deck grant profile is
 // `edit` for developer/operator and `readonly` for reviewer, and `repo`
-// restricts the job's credentials to the attempt's repository. Local bearer
-// material (the NOT-1338 scoped grant token, MCP env) is never put on the
-// job: the Runner mints/adopts its own worker grant for the run.
+// restricts the job's credentials to the attempt's repository. NOT-1392:
+// the Runner passes the assigned deck (profile deckId — the only Deck
+// input) directly; no scoped grant token, grant payload, or MCP material
+// is ever put on the job and the job builder makes no grant call.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -337,6 +338,13 @@ export interface RunnerJobView {
   cursor: number;
   events: { seq: number; chunk: string }[];
   queuedAtRunner: string | null;
+  /**
+   * NOT-1389: the Runner's wait reason from the queued status event
+   * (`payload.reason`), exposed so a queued wait explains itself instead of
+   * collapsing to a generic capacity wait. Null when the Runner sent no
+   * queued reason. Optional so injected test doubles need not supply it.
+   */
+  queuedReason?: string | null;
   result: RunnerJobResult | null;
   error: string | null;
 }
@@ -412,6 +420,39 @@ export class RunnerVerificationUnsupportedError extends Error {
   ) {
     super(message);
     this.name = "RunnerVerificationUnsupportedError";
+  }
+}
+
+/**
+ * NOT-1389: the dispatcher answered with a job `status` Dealer does not
+ * know. This is a terminal contract error, never a queue wait: mapping an
+ * unrecognized status to `queued` hid Runner-side states (and would have
+ * parked the attempt forever), so the wire mapping throws instead. The
+ * message carries the offending status string only — no job material.
+ */
+export class RunnerUnknownStatusError extends Error {
+  readonly code = "runner_unknown_status";
+  readonly status: string;
+  constructor(status: unknown) {
+    super(`runner_unknown_status: unknown Runner job status ${JSON.stringify(typeof status === "string" ? status : status ?? null)}`);
+    this.name = "RunnerUnknownStatusError";
+    this.status = typeof status === "string" ? status : String(status ?? "");
+  }
+}
+
+/**
+ * NOT-1389: a wire job without a deck. The deck is the attempt's frozen
+ * profile binding; inventing a stand-in deck (`"dealer"`) silently routed
+ * the job to the wrong deck, so a missing/blank deck is a submit error
+ * raised before any dispatcher contact.
+ */
+export class RunnerMissingDeckError extends Error {
+  readonly code = "runner_missing_deck";
+  constructor(jobId?: string) {
+    super(
+      `runner_missing_deck: missing deckId${jobId ? ` for job ${jobId}` : ""}: submitting a Runner job requires the attempt's deck`
+    );
+    this.name = "RunnerMissingDeckError";
   }
 }
 
@@ -574,6 +615,11 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
   // coordinator's verification gate blocks instead of advancing on an
   // agent's say-so). See RunnerVerificationUnsupportedError.
   if (job.role === "verification") throw new RunnerVerificationUnsupportedError();
+  // NOT-1389: the deck is part of the frozen per-job profile. A missing or
+  // blank deck is a submit error — never silently replaced with a
+  // hard-coded deck that would route the job somewhere it does not belong.
+  const deckId = typeof job.deckId === "string" ? job.deckId.trim() : "";
+  if (!deckId) throw new RunnerMissingDeckError(job.jobId);
   const launchRuntime = runnerLaunchRuntimeFor(job.runtime);
   if (!launchRuntime) {
     throw new Error(
@@ -611,19 +657,32 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     // capabilities (NOT-1400) — Dealer holds no static Mac/model list.
     constraints.remote = true;
   }
+  // One predicate for both effort positions (top-level and dealerJob):
+  // effort rides the wire only as a non-empty string. Null, "" and
+  // whitespace-only all count as unset — Runner refuses a present-but-null
+  // (or blank) effort as invalid_job — so they are omitted entirely and
+  // the node applies its runtime default. A set value is sent trimmed.
+  const wireEffort = typeof job.effort === "string" && job.effort.trim() ? job.effort.trim() : null;
   return {
     contractVersion: "1.0.0",
     id: job.jobId,
     idempotencyKey: job.jobId,
     owner: { kind: config.ownerId.startsWith("leader:") ? "leader" : "dealer", id: config.ownerId },
     // The node selects its launch adapter from clientId (see
-    // RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME) and reads job.model for the
-    // model pin; effort has no wire pin on the node today.
+    // RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME) and reads job.model /
+    // job.effort for the model and reasoning-effort pins (NOT-1389: effort
+    // is a top-level wire field now, not only audit data in dealerJob).
+    // Effort is included ONLY when set to a non-empty string: agent-runner
+    // requires a non-empty string whenever the property is present, so
+    // serializing effort:null would turn a valid submission into an
+    // invalid_job failure. Unset effort is omitted (runtime default), here
+    // and in dealerJob below.
     clientId: launchRuntime,
     accountId: config.accountId,
     prompt: job.prompt + runnerTempRefContract(job),
     mode,
-    deckId: job.deckId ?? "dealer",
+    deckId,
+    ...(wireEffort ? { effort: wireEffort } : {}),
     profileId: `dealer-${job.role}-${mode}`,
     workspace,
     constraints,
@@ -635,9 +694,9 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
     createdAt: Date.now(),
     // Lossless Dealer job fields, carried for dispatcher storage/audit.
     // The node does NOT select behavior from these (runtime selection is
-    // clientId above; the model pin is job.model) — and verification jobs
-    // never reach the wire at all (see the refusal at the top). Effort is
-    // preserved here for audit; the node has no effort pin today.
+    // clientId above; the model/effort pins are the top-level job.model /
+    // job.effort fields) — and verification jobs never reach the wire at
+    // all (see the refusal at the top).
     // (realBranch is coordinator-only and deliberately not sent.)
     // Runner's job contract: `model`, when present, must be a non-empty
     // string; an agent with no model (e.g. Claude Dev, CLI default) omits
@@ -649,8 +708,9 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
       runtime: job.runtime,
       model: job.model,
       // Runner's dealerJob contract (SCHEMAS.dealerJob): effort is an
-      // effort pin, omitted when unset — a null effort is refused at submit.
-      ...(typeof job.effort === "string" && job.effort ? { effort: job.effort } : {}),
+      // effort pin, omitted when unset (null/blank) — a null effort is
+      // refused at submit, exactly like the top-level field above.
+      ...(wireEffort ? { effort: wireEffort } : {}),
       permissionPolicy: job.permissionPolicy,
       issueId: job.issueId,
       attemptId: job.attemptId,
@@ -663,7 +723,13 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
 
 type RunnerWireStatus = "queued" | "running" | "completed" | "failed" | "canceled" | "lost";
 
-function mapRunnerStatus(status: unknown): RunnerJobStatus | null {
+/**
+ * NOT-1389: an unrecognized wire status is a contract error
+ * (`RunnerUnknownStatusError`), never an implicit `queued` — a status
+ * Dealer cannot classify must surface loudly instead of parking the
+ * attempt in an unbounded queue wait.
+ */
+function mapRunnerStatus(status: unknown): RunnerJobStatus {
   switch (status as RunnerWireStatus) {
     case "queued":
     case "running":
@@ -675,7 +741,7 @@ function mapRunnerStatus(status: unknown): RunnerJobStatus | null {
     case "canceled":
       return "cancelled";
     default:
-      return null;
+      throw new RunnerUnknownStatusError(status);
   }
 }
 
@@ -906,15 +972,24 @@ function viewFromWire(
       seq: e.seq as number,
       chunk: e.kind === "log" && typeof e.payload?.text === "string" ? (e.payload.text as string) : "",
     }));
-  const status = mapRunnerStatus(payload.status) ?? "queued";
+  const status = mapRunnerStatus(payload.status);
   const decoded = decodeRunnerCursor(payload.cursor);
   const cursor =
     decoded?.afterSeq ??
     (typeof payload.seq === "number" ? payload.seq : undefined) ??
     (mappedEvents.length ? mappedEvents[mappedEvents.length - 1]!.seq : fallbackCursor);
   const terminal = terminalEventOf(events);
-  const queuedEvent = events.find((e) => e.kind === "status" && e.payload?.status === "queued");
+  const queuedEvent = [...events].reverse().find((e) => e.kind === "status" && e.payload?.status === "queued");
   const queuedTs = typeof queuedEvent?.ts === "number" ? new Date(queuedEvent.ts).toISOString() : null;
+  // NOT-1389: expose the Runner's wait reason. It rides the queued status
+  // EVENT's payload; a queued snapshot may also carry it top-level. The
+  // latest queued event wins when a batch carries more than one.
+  const queuedReason =
+    typeof queuedEvent?.payload?.reason === "string" && queuedEvent.payload.reason
+      ? (queuedEvent.payload.reason as string)
+      : status === "queued" && typeof payload.reason === "string" && payload.reason
+        ? (payload.reason as string)
+        : null;
   const snapshotTs = typeof payload.ts === "number" ? new Date(payload.ts).toISOString() : null;
   // Artifact events carry only an artifactRef (mediaType/sizeBytes) — they
   // are evidence pointers for the result, never a head SHA source.
@@ -977,13 +1052,16 @@ function viewFromWire(
     cursor,
     events: mappedEvents,
     queuedAtRunner: queuedTs ?? (status === "queued" ? snapshotTs : null),
+    queuedReason,
     result,
     error:
       typeof payload.reason === "string"
         ? payload.reason
         : typeof terminal?.payload?.reason === "string"
           ? (terminal.payload.reason as string)
-          : null,
+          : status === "queued"
+            ? queuedReason
+            : null,
   };
 }
 
@@ -1465,7 +1543,7 @@ export function createRemoteSpawn(
       getWorkerSession(input.sessionId)?.queuedAtRunner != null ||
       input.runnerSawQueued === true ||
       predecessorJobSawQueued(resumeJobId, input.sessionId);
-    const recordQueued = (atIso: string): void => {
+    const recordQueued = (atIso: string, queuedReason?: string | null): void => {
       sawQueued = true;
       recordRunnerQueuedAt(input.sessionId, atIso);
       const session = getWorkerSession(input.sessionId);
@@ -1476,7 +1554,14 @@ export function createRemoteSpawn(
         type: "runner.queued",
         actorType: "system",
         stage: getIssue(session.issueId)?.status ?? "ready",
-        payload: { reason: "runner_capacity", queuedAtRunner: atIso },
+        // NOT-1389: the Runner's own wait reason reaches Dealer here; the
+        // generic capacity code remains the fallback when the Runner sent
+        // none (injected doubles included).
+        payload: {
+          reason: queuedReason ?? "runner_capacity",
+          ...(queuedReason ? { queuedReason } : {}),
+          queuedAtRunner: atIso,
+        },
         idempotencyKey: `runner-queued:${input.sessionId}`,
       });
     };
@@ -1586,7 +1671,7 @@ export function createRemoteSpawn(
       // durable evidence the job queued, even if this poll lands terminal.
       if (submitted.queuedAtRunner != null) sawQueued = true;
       if (submitted.status === "queued") {
-        recordQueued(submitted.queuedAtRunner ?? new Date().toISOString());
+        recordQueued(submitted.queuedAtRunner ?? new Date().toISOString(), submitted.queuedReason ?? submitted.error);
       } else if (sawQueued) {
         recordRunning();
       }
@@ -1663,7 +1748,7 @@ export function createRemoteSpawn(
           persistRunnerState(input.sessionId, { jobId, cursor, state: resubmitted.status });
           if (resubmitted.queuedAtRunner != null) sawQueued = true;
           if (resubmitted.status === "queued") {
-            recordQueued(resubmitted.queuedAtRunner ?? new Date().toISOString());
+            recordQueued(resubmitted.queuedAtRunner ?? new Date().toISOString(), resubmitted.queuedReason ?? resubmitted.error);
           } else if (sawQueued) {
             recordRunning();
           }
@@ -1685,7 +1770,7 @@ export function createRemoteSpawn(
         silence = new RunnerSilence();
         // Waiting for Runner capacity: no Dealer-side timeout, ever. Only an
         // abort (lease loss upstream) or a Runner lease loss ends this wait.
-        recordQueued(view.queuedAtRunner ?? new Date().toISOString());
+        recordQueued(view.queuedAtRunner ?? new Date().toISOString(), view.queuedReason ?? view.error);
         persistRunnerState(input.sessionId, { jobId, state: "queued" });
         await pollSleep(pollIntervalMs);
         continue;

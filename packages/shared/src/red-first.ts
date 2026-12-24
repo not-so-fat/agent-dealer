@@ -57,3 +57,75 @@ export const RedFirstProofArtifact = z.object({
   error: z.string().optional(),
 });
 export type RedFirstProofArtifact = z.infer<typeof RedFirstProofArtifact>;
+
+// ---------------------------------------------------------------------------
+// NOT-1407: red/green pairing after leading setup steps. A before-fix
+// reproduction commonly begins with a step that reverts the fix —
+// `git checkout <sha> -- <files> && <cmd>` — while the passing final-head
+// run is the bare test command `<cmd>`. The two pair when one command's
+// segment chain is a suffix of the other's: any leading `&&`/`;`-separated
+// setup steps are ignored, but the remaining test command must still match
+// segment for segment, so a different test command never pairs.
+
+/** Splits a shell command chain on top-level `&&`, `;` and newlines (quoted text is kept intact). */
+function splitCommandChain(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      segments.push(current);
+      current = "";
+      continue;
+    }
+    if (ch === "&" && command[i + 1] === "&") {
+      segments.push(current);
+      current = "";
+      i++;
+      continue;
+    }
+    current += ch;
+  }
+  segments.push(current);
+  return segments.map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
+function isSegmentSuffix(shorter: string[], longer: string[]): boolean {
+  if (shorter.length === 0 || shorter.length > longer.length) return false;
+  const offset = longer.length - shorter.length;
+  return shorter.every((segment, i) => segment === longer[offset + i]);
+}
+
+/**
+ * NOT-1407: true when an `expected_fail` (red) command and a `pass` (green)
+ * command run the same test command once any leading setup steps are
+ * stripped — e.g. `git checkout <sha> -- <files> && <cmd>` pairs with
+ * `<cmd>`. Exact matches pair as before; different test commands never do.
+ */
+export function validationCommandsPair(expectedFailCommand: string, passCommand: string): boolean {
+  const red = splitCommandChain(expectedFailCommand);
+  const green = splitCommandChain(passCommand);
+  return isSegmentSuffix(red, green) || isSegmentSuffix(green, red);
+}

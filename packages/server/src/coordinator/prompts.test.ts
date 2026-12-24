@@ -144,20 +144,46 @@ test("verification receipt is omitted when not a retry", () => {
   assert.doesNotMatch(prompt, /Prior verification receipt/);
 });
 
-test("deck section requires bind_workspace first (playbooks chosen dynamically inside the deck)", () => {
+test("NOT-1392: deck section skips bind_workspace and asserts the fixed binding via get_bound_deck first", () => {
   const prompt = buildDeveloperPrompt({
     taskSnapshot,
     round: 1,
     worktreePath: "/wt",
     deckId: "deck-1",
   });
-  assert.match(prompt, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
-  assert.match(prompt, /First equip this agent/);
+  assert.match(prompt, /fixed deck and worktree — deckId "deck-1", workspace "\/wt"/);
+  assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
+  assert.doesNotMatch(prompt, /bind_workspace\(\{/);
+  assert.doesNotMatch(prompt, /First equip this agent/);
+  assert.match(prompt, /call the approved get_bound_deck first/);
+  assert.match(prompt, /Verify the ID it returns equals the assigned deck ID "deck-1" exactly/);
   assert.match(prompt, /bootstrap is a hard gate/i);
   assert.match(prompt, /do not improvise without the deck/i);
   assert.match(prompt, /call_service_tool/);
   assert.match(prompt, /do not web-fetch Linear/);
   assert.doesNotMatch(prompt, /get_playbook\(/);
+  const boundDeckAt = prompt.indexOf("call the approved get_bound_deck first");
+  const verifyAt = prompt.indexOf("Verify the ID it returns equals the assigned deck ID");
+  const playbookAt = prompt.indexOf("fetch every required playbook via get_playbook");
+  assert.ok(boundDeckAt >= 0 && verifyAt > boundDeckAt, "get_bound_deck first, then ID verification");
+  assert.ok(playbookAt > verifyAt, "every required playbook fetched only after the ID match");
+});
+
+// NOT-1392 AC2: a wrong or missing returned ID closes the developer
+// bootstrap gate — stop before inspecting/changing the task, report the
+// bootstrap failure. Mirrors the reviewer wrong/missing-ID fixture below.
+test("NOT-1392: developer deck wrong or missing ID stops bootstrap before task work", () => {
+  const prompt = buildDeveloperPrompt({
+    taskSnapshot,
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+  });
+  assert.match(prompt, /Verify the ID it returns equals the assigned deck ID "deck-1" exactly/);
+  assert.match(prompt, /Stop before inspecting or changing the task on a wrong or missing ID/);
+  assert.match(prompt, /or on any failed required read, including a failed get_bound_deck lookup or a failed get_playbook read/);
+  assert.match(prompt, /report the bootstrap failure instead, naming the failed call and why it failed/);
+  assert.match(prompt, /do not improvise without the deck/i);
 });
 
 test("no deckId: misconfigured stop message, not ambient Agent Deck improvisation", () => {
@@ -335,7 +361,9 @@ test("reviewer deck failed playbook read: review gate stays closed on any failed
 // Muse-specific cron_* prohibition (detected post-run as muse_cron_used).
 test("NOT-278: museDeveloper prompt carries the standard deck bootstrap and forbids cron_*", () => {
   const prompt = buildDeveloperPrompt({ taskSnapshot, round: 1, deckId: "deck-1", worktreePath: "/wt", museDeveloper: true });
-  assert.match(prompt, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
+  assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
+  assert.doesNotMatch(prompt, /bind_workspace\(\{/);
+  assert.match(prompt, /call the approved get_bound_deck first/);
   assert.match(prompt, /bootstrap is a hard gate/i);
   assert.match(prompt, /do not improvise without the deck/i);
   assert.match(prompt, /call_service_tool/);
@@ -347,7 +375,8 @@ test("NOT-278: museDeveloper prompt carries the standard deck bootstrap and forb
 
 test("NOT-278: a non-Muse developer prompt has the deck bootstrap but no cron prohibition", () => {
   const prompt = buildDeveloperPrompt({ taskSnapshot, round: 1, deckId: "deck-1", worktreePath: "/wt" });
-  assert.match(prompt, /bind_workspace/);
+  assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
+  assert.doesNotMatch(prompt, /bind_workspace\(\{/);
   assert.doesNotMatch(prompt, /cron_create/);
 });
 
@@ -1056,7 +1085,9 @@ test("NOT-964: deckless reviewer prompt carries the exception without an uncondi
 // into either the configured bootstrap or the misconfigured stop.
 test("NOT-964: developer prompt keeps the unconditional gate with no reviewer exception", () => {
   const withDeck = buildDeveloperPrompt({ taskSnapshot, round: 1, worktreePath: "/wt", deckId: "deck-1" });
-  assert.match(withDeck, /bind_workspace\(\{ deckId: "deck-1", workspaceRoot: "\/wt" \}\)/);
+  assert.match(withDeck, /Skip bind_workspace: do not call bind_workspace/);
+  assert.doesNotMatch(withDeck, /bind_workspace\(\{/);
+  assert.match(withDeck, /call the approved get_bound_deck first/);
   assert.match(withDeck, /bootstrap is a hard gate/i);
   assert.doesNotMatch(withDeck, /If Agent Deck MCP tools are absent/);
   assert.doesNotMatch(withDeck, /takes precedence over the bind-first/);
@@ -1227,7 +1258,9 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
   );
   assert.match(ordinary, /record only commands run at the final head/);
   assert.match(ordinary, /`"expected_fail"` only for a before-fix reproduction/);
-  assert.match(ordinary, /pair it with a `pass` entry for the exact same command/);
+  assert.match(ordinary, /pair it with a `pass` entry for the same test command/);
+  assert.match(ordinary, /after any leading setup steps/);
+  assert.match(ordinary, /git checkout <sha> -- <files> && <cmd>/);
   assert.match(ordinary, /`"unavailable"` \(with a `summary` saying why\)/);
   assert.match(ordinary, /sandbox cannot run/);
   assert.match(
@@ -1244,6 +1277,7 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
     "re-ask shape lists all four results"
   );
   assert.match(reask, /Record only commands run at the final head/);
+  assert.match(reask, /same test command after any leading setup steps/);
   assert.match(reask, /never record either as `"fail"`/);
 });
 
