@@ -1,10 +1,9 @@
 // packages/server/src/adapters/agent-health.test.ts
 //
-// An agent bound to a deck that Agent Deck is reachable for (agentDeckOnline) but whose
-// launch deck-metadata call fails — or succeeds but simply no longer includes this deck
-// (deleted) — must surface a distinct issue. resolveDeckName silently swallows both of
-// the same failures to null elsewhere, so this is the one place an operator can see why
-// deck resolution is broken.
+// NOT-1442: Dealer no longer reads Agent Deck's deck lists. Deck health is
+// `deck_missing` (no deck set), `deck_offline` (Deck /health down), and
+// `deck_refused` (the latest Runner job for the agent's current deck was
+// refused by Runner) — never a deck-list outcome.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -13,12 +12,14 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { AgentHealthIssue } from "@agent-dealer/shared";
-import type { DeckAccessResult } from "./agent-deck.js";
 
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-agenthealth-"));
 
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent, getAgent } = await import("../repository/agents.js");
+const { createWorkerSession, completeSession, startSession } = await import(
+  "../repository/worker-sessions.js"
+);
 const {
   healthForAgent,
   runtimeIssuesUncached,
@@ -48,100 +49,121 @@ migrate();
 // NOT-277: health never runs the real (billed) Muse capability probe in tests.
 setMuseCapabilityProbeForTests(async () => ({ status: "capable" }));
 
-const FAILURE: DeckAccessResult = { ok: false, code: "DECK_UNAVAILABLE", message: "Agent Deck API error: 502" };
-
 /** Tests inject an empty github list so host `gh auth` does not pollute assertions. */
 const NO_GITHUB: AgentHealthIssue[] = [];
 
 // Shared inject/cache hooks — must not run concurrently with sibling cases in this file.
 describe("agent-health", { concurrency: false }, () => {
 
-test("missing deckId: reports deck_missing", async () => {
-  const created = createAgent({
-    name: "no-deck",
-    runtime: "claude_code",
-    deckId: "00000000-0000-4000-a000-000000000099",
+/** A worker session frozen with `deckId` in its profile snapshot (NOT-1442 attribution). */
+function addAgentSession(
+  agent: { id: string; runtime: "claude_code" | "cursor_local" | "codex_local" | "muse_code" },
+  deckId: string,
+  outcome: { kind: "refused"; reason: string } | { kind: "started" }
+): void {
+  const issueId = randomUUID();
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO issues (id, source, title, repo, base_branch, status, current_owner, created_at, updated_at)
+       VALUES (?, 'manual', 'deck health row', 'dealer-test', 'main', 'ready', 'dealer', ?, ?)`
+    )
+    .run(issueId, now, now);
+  const session = createWorkerSession({
+    issueId,
+    role: "developer",
+    round: 1,
+    agentId: agent.id,
+    runtime: agent.runtime,
+    profileSnapshotJson: JSON.stringify({
+      version: 1,
+      agentId: agent.id,
+      role: "developer",
+      runtime: agent.runtime,
+      model: null,
+      effort: null,
+      budgetJson: null,
+      permissionPolicy: { worktreeWrite: true, publishReview: false, outboundMutation: false, resolveHumanAction: false },
+      deckId,
+      purpose: null,
+      capturedAt: now,
+    }),
   });
-  getDb().prepare("UPDATE agents SET deck_id = NULL WHERE id = ?").run(created.id);
-  const agent = getAgent(created.id)!;
-  const result = await healthForAgent(agent, true, new Map(), true, FAILURE, NO_GITHUB);
-  assert.equal(result.issues.some((i) => i.code === "deck_missing"), true);
-  assert.equal(result.healthy, false);
-});
-
-// NOT-278: a Muse Code developer session receives the selected deck exactly like the other
-// developer runtimes, so deck_missing, deck_offline, and deck_unauthorized apply to Muse too.
-test("muse_code reports deck state: missing deck, offline deck, and unreadable deck raise deck issues", async () => {
-  const created = createAgent({ name: "muse-no-deck", runtime: "muse_code", deckId: randomUUID() });
-  getDb().prepare("UPDATE agents SET deck_id = NULL WHERE id = ?").run(created.id);
-  const cases = [
-    { agent: getAgent(created.id)!, online: true, code: "deck_missing" },
-    { agent: createAgent({ name: "muse-offline", runtime: "muse_code", deckId: randomUUID() }), online: false, code: "deck_offline" },
-    { agent: createAgent({ name: "muse-stale", runtime: "muse_code", deckId: randomUUID() }), online: true, code: "deck_unauthorized" },
-  ] as const;
-  for (const { agent, online, code } of cases) {
-    const result = await healthForAgent(agent, online, new Map(), true, FAILURE, NO_GITHUB);
-    assert.equal(result.issues.some((i) => i.code === code), true, `${agent.name} reports ${code}`);
-    assert.equal(result.healthy, false);
+  if (outcome.kind === "refused") {
+    completeSession(session.id, { status: "failed", errorJson: JSON.stringify({ reason: outcome.reason }) });
+  } else {
+    startSession(session.id);
   }
-});
+}
 
-test("agent deck offline: reports deck_offline, not deck_unauthorized", async () => {
-  const agent = createAgent({
-    name: "offline",
-    runtime: "claude_code",
-    deckId: randomUUID(),
+// NOT-1442: one table-driven case over the deck-health rows. No row may produce
+// `deck_unauthorized` (the removed deck-list outcome).
+test("NOT-1442: deck health rows — missing, offline, Runner-refused, cleared, no jobs", async () => {
+  const deckCodes = (issues: AgentHealthIssue[]): string[] =>
+    issues.map((i) => i.code as string).filter((c) => c.startsWith("deck_"));
+
+  // Row 1: no deck set → deck_missing.
+  const noDeck = createAgent({ name: "no-deck", runtime: "claude_code", deckId: randomUUID() });
+  getDb().prepare("UPDATE agents SET deck_id = NULL WHERE id = ?").run(noDeck.id);
+  const r1 = await healthForAgent(getAgent(noDeck.id)!, true, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r1.issues), ["deck_missing"]);
+  assert.equal(r1.healthy, false);
+
+  // Row 2: Deck /health down → deck_offline.
+  const offline = createAgent({ name: "offline", runtime: "claude_code", deckId: randomUUID() });
+  const r2 = await healthForAgent(offline, false, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r2.issues), ["deck_offline"]);
+
+  // Row 3: latest Runner job failed `deck_bind_failed` for the current deck →
+  // deck_refused carrying Runner's code and reason. A muse_code agent (NOT-278:
+  // the deck checks apply to Muse exactly like the other runtimes).
+  const bindDeck = randomUUID();
+  const bindAgent = createAgent({ name: "muse-bind-refused", runtime: "muse_code", deckId: bindDeck });
+  addAgentSession(bindAgent, bindDeck, {
+    kind: "refused",
+    reason: "deck_bind_failed: LAUNCH_DECK_INVALID: Deck not found",
   });
-  const result = await healthForAgent(agent, false, new Map(), true, FAILURE, NO_GITHUB);
-  assert.deepEqual(
-    result.issues.map((i) => i.code).sort(),
-    ["deck_offline"]
-  );
-});
+  const r3 = await healthForAgent(bindAgent, true, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r3.issues), ["deck_refused"]);
+  const bindIssue = r3.issues.find((i) => i.code === "deck_refused");
+  assert.match(bindIssue!.message, /deck_bind_failed/);
+  assert.match(bindIssue!.message, /LAUNCH_DECK_INVALID: Deck not found/);
 
-test("agent deck online but metadata unavailable: reports deck_unauthorized with the Deck message", async () => {
-  const agent = createAgent({
-    name: "unavailable",
-    runtime: "claude_code",
-    deckId: randomUUID(),
+  // Row 4: latest Runner job failed `deck_key_missing` → deck_refused.
+  const keyDeck = randomUUID();
+  const keyAgent = createAgent({ name: "key-missing", runtime: "claude_code", deckId: keyDeck });
+  addAgentSession(keyAgent, keyDeck, {
+    kind: "refused",
+    reason: "deck_key_missing: Runner holds no key for this deck",
   });
-  const result = await healthForAgent(agent, true, new Map(), true, FAILURE, NO_GITHUB);
-  const issue = result.issues.find((i) => i.code === "deck_unauthorized");
-  assert.ok(issue, "expected a deck_unauthorized issue");
-  assert.equal(issue?.message, "Agent Deck API error: 502");
-});
+  const r4 = await healthForAgent(keyAgent, true, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r4.issues), ["deck_refused"]);
+  assert.match(r4.issues.find((i) => i.code === "deck_refused")!.message, /deck_key_missing/);
 
-test("agent deck online, metadata call succeeds, but this deck isn't in the returned set: reports deck_unauthorized", async () => {
-  const deckId = randomUUID();
-  const agent = createAgent({ name: "stale-deck", runtime: "claude_code", deckId });
-  const deckAccessResult: DeckAccessResult = { ok: true, decks: [{ id: randomUUID(), name: "some-other-deck" }] };
-  const result = await healthForAgent(agent, true, new Map(), true, deckAccessResult, NO_GITHUB);
-  const issue = result.issues.find((i) => i.code === "deck_unauthorized");
-  assert.ok(issue, "expected a deck_unauthorized issue for a deck missing from the launch set");
-});
-
-test("agent deck online and this deck is in the returned set: healthy on the deck axis", async () => {
-  const deckId = randomUUID();
-  const agent = createAgent({ name: "healthy", runtime: "claude_code", deckId });
-  const deckAccessResult: DeckAccessResult = { ok: true, decks: [{ id: deckId, name: "healthy-deck" }] };
-  const result = await healthForAgent(agent, true, new Map(), true, deckAccessResult, NO_GITHUB);
-  assert.equal(
-    result.issues.some((i) => i.code === "deck_unauthorized" || i.code === "deck_offline"),
-    false
-  );
-});
-
-test("agent deck online with no deck-access result computed (e.g. no agent needed it): no false positive", async () => {
-  const agent = createAgent({
-    name: "no-result",
-    runtime: "claude_code",
-    deckId: randomUUID(),
+  // Row 5: a later Runner job for the same agent+deck started successfully →
+  // the refusal clears (no deck issue).
+  const clearDeck = randomUUID();
+  const clearAgent = createAgent({ name: "cleared", runtime: "claude_code", deckId: clearDeck });
+  addAgentSession(clearAgent, clearDeck, {
+    kind: "refused",
+    reason: "deck_bind_failed: LAUNCH_DECK_INVALID: Deck not found",
   });
-  const result = await healthForAgent(agent, true, new Map(), true, null, NO_GITHUB);
-  assert.equal(
-    result.issues.some((i) => i.code === "deck_unauthorized" || i.code === "deck_offline"),
-    false
-  );
+  addAgentSession(clearAgent, clearDeck, { kind: "started" });
+  const r5 = await healthForAgent(clearAgent, true, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r5.issues), []);
+
+  // Row 6: no Runner jobs yet → no deck issue.
+  const fresh = createAgent({ name: "cursor-with-deck", runtime: "cursor_local", deckId: randomUUID() });
+  const r6 = await healthForAgent(fresh, true, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r6.issues), []);
+
+  for (const r of [r1, r2, r3, r4, r5, r6]) {
+    assert.equal(
+      r.issues.some((i) => (i.code as string) === "deck_unauthorized"),
+      false,
+      "no row produces deck_unauthorized"
+    );
+  }
 });
 
 test("codex_local with a missing CLI reports cli_missing exactly once, not twice", async () => {
@@ -167,7 +189,7 @@ test("cursor_local with a bound deck: no deck access issue (launch MCP is suppor
   });
   const result = await healthForAgent(agent, true, new Map(), true, null, NO_GITHUB);
   assert.equal(
-    result.issues.some((i) => i.code === "deck_unauthorized" || i.code === "deck_offline"),
+    result.issues.some((i) => i.code === "deck_refused" || i.code === "deck_offline"),
     false
   );
 });
@@ -917,11 +939,10 @@ test("NOT-195: github_unreachable marks the agent unhealthy so admission/review 
 async function codexHealthWithCap() {
   const deckId = randomUUID();
   const agent = createAgent({ name: "codex-capped", runtime: "codex_local", deckId });
-  const deckAccessResult: DeckAccessResult = { ok: true, decks: [{ id: deckId, name: "d" }] };
   return withEnv(
     "CODEX_CLI",
     stubCli("codex", "codex-login-status-logged-in.txt", 0),
-    () => healthForAgent(agent, true, undefined, true, deckAccessResult, NO_GITHUB)
+    () => healthForAgent(agent, true, undefined, true, null, NO_GITHUB)
   );
 }
 

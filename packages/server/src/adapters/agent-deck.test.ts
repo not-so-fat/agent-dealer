@@ -1,6 +1,7 @@
 // packages/server/src/adapters/agent-deck.test.ts
 //
-// NOT-106: fetchDecks hits unauthenticated GET /api/launch/decks.
+// NOT-1442: `testAgentDeckConnection` reports `connected` from Deck `/health`
+// alone — Dealer no longer reads Deck's deck lists.
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11,8 +12,7 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ag
 
 const { migrate } = await import("../db/index.js");
 const {
-  fetchDecks,
-  fetchAuthorizedDecks,
+  testAgentDeckConnection,
   isAgentDeckMcpRegistered,
   checkAgentDeckMcpRegistration,
   getAgentDeckMcpUrl,
@@ -48,57 +48,23 @@ function withClaudeMcpConfig<T>(configPath: string | null, fn: () => T): T {
   }
 }
 
-test("fetchDecks returns decks on success from /api/launch/decks", async () => {
-  let capturedUrl = "";
-  const fetchMock = mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    capturedUrl = String(url);
-    assert.equal((init?.headers as Record<string, string> | undefined)?.Authorization, undefined);
-    return new Response(
-      JSON.stringify({ success: true, data: { decks: [{ id: "d1", name: "personal-dev" }] } }),
-      { status: 200 }
-    );
+test("testAgentDeckConnection reports connected from /health alone and never requests the deck list", async () => {
+  const paths: string[] = [];
+  const fetchMock = mock.method(globalThis, "fetch", async (url: string) => {
+    paths.push(new URL(String(url)).pathname);
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
   });
   try {
-    const result = await fetchDecks();
-    assert.equal(result.ok, true);
-    if (result.ok) assert.deepEqual(result.decks, [{ id: "d1", name: "personal-dev" }]);
-    assert.match(capturedUrl, /\/api\/launch\/decks$/);
+    const result = await testAgentDeckConnection();
+    assert.equal(result.connected, true);
+    assert.equal("deckCount" in result, false, "deckCount is removed from the status");
+    assert.equal("deckAccessError" in result, false, "deckAccessError is removed from the status");
+    assert.equal("deckAccessErrorMessage" in result, false, "deckAccessErrorMessage is removed");
+    assert.deepEqual(paths, ["/health"], "only the /health probe is made");
+    assert.equal(paths.some((p) => p.startsWith("/api/launch/decks")), false);
   } finally {
     fetchMock.mock.restore();
   }
-});
-
-test("fetchDecks reports DECK_UNAVAILABLE on HTTP error, never an empty list", async () => {
-  const fetchMock = mock.method(globalThis, "fetch", async () => {
-    return new Response(JSON.stringify({ success: false, message: "boom" }), { status: 500 });
-  });
-  try {
-    const result = await fetchDecks();
-    assert.equal(result.ok, false);
-    if (!result.ok) {
-      assert.equal(result.code, "DECK_UNAVAILABLE");
-      assert.match(result.message, /boom|500/);
-    }
-  } finally {
-    fetchMock.mock.restore();
-  }
-});
-
-test("fetchDecks reports DECK_UNAVAILABLE on a network error, never an empty list", async () => {
-  const fetchMock = mock.method(globalThis, "fetch", async () => {
-    throw new Error("ECONNREFUSED");
-  });
-  try {
-    const result = await fetchDecks();
-    assert.equal(result.ok, false);
-    if (!result.ok) assert.equal(result.code, "DECK_UNAVAILABLE");
-  } finally {
-    fetchMock.mock.restore();
-  }
-});
-
-test("fetchAuthorizedDecks is an alias of fetchDecks", () => {
-  assert.equal(fetchAuthorizedDecks, fetchDecks);
 });
 
 // MCP endpoint fixtures match `getAgentDeckMcpUrl()` for this isolated test run.
