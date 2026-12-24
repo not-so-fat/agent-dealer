@@ -78,8 +78,12 @@ const {
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
+const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
 
 let BASE_SHA = "a".repeat(40);
+/** Commit on a side branch whose tree carries unresolved conflict markers
+ * (NOT-1398 conflict-repair / unresolved-marker cases pin their base here). */
+let MARKER_SHA = "b".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
 const GRANT_ID = "grant-dealer-fixture-1";
 const GRANT_REFERENCE = "fixture-grant-reference-do-not-log";
@@ -102,6 +106,8 @@ const RUNNER_ENV_KEYS = [
 let savedEnv: Record<string, string | undefined> = {};
 let stateDir: string;
 let fakeBin: string;
+/** Directory holding the stub `claude`/`codex` executables (NOT-1398). */
+let stubBin: string;
 let scratch: string;
 /** Local bare remote standing in for github.com/<repo> in the fixture. */
 let remoteGit: string;
@@ -159,6 +165,127 @@ function nodePrepare(job) {
 function nodePush(prep) {
   if (!prep.branch) throw new Error("workspace_push_denied: detached workspace has no authorized branch");
   xgit(["push", "-q", "origin", "HEAD:refs/heads/" + prep.branch], prep.checkout);
+}
+// NOT-1398: the node ALSO runs the real stub agent executable for
+// "agent:<case>" scripts (claude/codex on PATH, native stream-json) and
+// decodes its records the way the production adapter does: assistant /
+// agent_message text and successful result text become log events, error
+// records and a nonzero exit become a failed terminal with the agent's
+// stderr tail, and records wrapped one level deep ({record} / {data})
+// are unwrapped first. A committed HEAD ahead of the checkout pin is
+// fenced-pushed; an unchanged HEAD publishes nothing new (the exported
+// base pin stays). Readonly jobs never push. Argv mirrors the production
+// runner adapter tables (claude edit: acceptEdits + write built-ins;
+// claude readonly: dontAsk + read-only tools with Edit disallowed;
+// codex: exec --json with the mode sandbox), and a Meta-served claude
+// model gets the node-local Meta profile (base URL + node key in env,
+// isolated CLAUDE_CONFIG_DIR, no operator Anthropic key).
+const CLAUDE_EDIT_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
+const CLAUDE_READONLY_BUILTINS = "Read,Glob,Grep,Skill,Bash";
+const CLAUDE_DECK_READ = ["bind_workspace", "get_playbook", "get_bound_deck", "list_service_tools", "get_session_context"].map((t) => "mcp__agent-deck__" + t).join(",");
+function agentArgv(runtime, job, prep) {
+  if (runtime === "codex") {
+    const a = ["exec", "--json", "--skip-git-repo-check"];
+    if (job.model) a.push("--model", job.model);
+    a.push("--sandbox", job.mode === "edit" ? "workspace-write" : "read-only", "-C", prep.checkout, "-");
+    return a;
+  }
+  const a = ["--print", "--output-format", "stream-json", "--verbose"];
+  if (job.model) a.push("--model", job.model);
+  if (job.mode === "readonly") {
+    a.push("--permission-mode", "dontAsk", "--tools", CLAUDE_READONLY_BUILTINS, "--allowedTools", "Read,Glob,Grep,Skill,Bash(git status:*)", "--disallowedTools", "Edit,Write,NotebookEdit,mcp__agent-deck__call_service_tool");
+  } else {
+    a.push("--permission-mode", "acceptEdits", "--tools", CLAUDE_EDIT_TOOLS, "--allowedTools", CLAUDE_EDIT_TOOLS + "," + CLAUDE_DECK_READ);
+  }
+  return a;
+}
+function agentEnv(runtime, job, prep, caseName) {
+  const env = {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: process.env.HOME || "/tmp",
+    STUB_CASE: caseName,
+    AGENT_RUNNER_STUB_JOB_ID: job.id,
+    STUB_OBSERVED_PATH: path.join(STATE_DIR, "observed", String(job.id).replace(/[^A-Za-z0-9_-]/g, "_") + ".json"),
+  };
+  if (runtime === "claude" && /^muse-ember-/.test(job.model || "")) {
+    // Node-local Meta credential: simulated here because the fake CLI
+    // process IS the node; Dealer never forwards META_API_KEY to it.
+    env.ANTHROPIC_BASE_URL = "https://api.meta.ai";
+    env.ANTHROPIC_AUTH_TOKEN = "fixture-meta-key-node-local";
+    env.CLAUDE_CONFIG_DIR = path.join(path.dirname(prep.checkout), ".claude-meta");
+  }
+  return env;
+}
+function unwrapRecord(rec) {
+  if (rec && typeof rec === "object") {
+    if (rec.record && typeof rec.record === "object") return rec.record;
+    if (rec.data && typeof rec.data === "object" && (rec.data.type || rec.data.item || rec.data.message)) return rec.data;
+  }
+  return rec;
+}
+function decodeAgentStdout(stdout) {
+  const texts = [];
+  let errorText = null;
+  for (const line of String(stdout || "").split("\\n")) {
+    if (!line.trim()) continue;
+    let rec;
+    try { rec = unwrapRecord(JSON.parse(line)); } catch { texts.push(line + "\\n"); continue; }
+    if (rec.type === "assistant") {
+      const content = rec.message && rec.message.content;
+      if (Array.isArray(content)) for (const b of content) { if (b && b.type === "text" && typeof b.text === "string" && b.text) texts.push(b.text.endsWith("\\n") ? b.text : b.text + "\\n"); }
+    } else if (rec.type === "result") {
+      if (rec.is_error || rec.subtype !== "success") errorText = String(rec.result || rec.subtype || "agent error");
+      else if (typeof rec.result === "string" && rec.result) texts.push(rec.result.endsWith("\\n") ? rec.result : rec.result + "\\n");
+    } else if (rec.type === "item.completed" && rec.item && rec.item.type === "agent_message" && typeof rec.item.text === "string") {
+      texts.push(rec.item.text.endsWith("\\n") ? rec.item.text : rec.item.text + "\\n");
+    } else if (rec.type === "turn.failed") {
+      errorText = String(rec.error && rec.error.message || "turn failed");
+    }
+  }
+  return { texts, errorText };
+}
+function agentEvents(job, caseName, adapterRuntime, queued, running, mk) {
+  let prep;
+  try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+  const stub = adapterRuntime === "codex" ? "codex" : "claude";
+  if (caseName === "e2big") {
+    try {
+      xe(stub, Array.from({ length: 2000 }, () => "y".repeat(2000)), { encoding: "utf8", cwd: prep.checkout, env: agentEnv(adapterRuntime, job, prep, caseName) });
+      return [queued, running, mk(3, "terminal", { status: "failed", reason: "agent spawn unexpectedly succeeded", exitCode: 1 })];
+    } catch (e) {
+      return [queued, running, mk(3, "terminal", { status: "failed", reason: "agent spawn failed: " + (e.code || e.message), exitCode: 1 })];
+    }
+  }
+  let stdout = "";
+  let stderr = "";
+  let exitCode = 0;
+  try {
+    stdout = xe(stub, agentArgv(adapterRuntime, job, prep), { cwd: prep.checkout, env: agentEnv(adapterRuntime, job, prep, caseName), input: job.prompt || "", encoding: "utf8", timeout: 20000 });
+  } catch (e) {
+    if (e.code === "E2BIG" || e.code === "ENOMEM") return [queued, running, mk(3, "terminal", { status: "failed", reason: "agent spawn failed: " + e.code, exitCode: 1 })];
+    exitCode = typeof e.status === "number" ? e.status : 1;
+    stdout = String(e.stdout || "");
+    stderr = String(e.stderr || "");
+  }
+  const decoded = decodeAgentStdout(stdout);
+  const ev = [queued, running];
+  let seq = 3;
+  for (const t of decoded.texts) ev.push(mk(seq++, "log", { stream: "stdout", text: t }));
+  if (stderr) ev.push(mk(seq++, "log", { stream: "stderr", text: stderr }));
+  if (exitCode !== 0) {
+    const detail = String(stderr || decoded.errorText || "").split("\\n").filter(Boolean)[0] || "no output";
+    ev.push(mk(seq++, "terminal", { status: "failed", reason: "agent exited " + exitCode + ": " + detail, exitCode, failure: { stderrTail: detail } }));
+    return ev;
+  }
+  if (job.mode === "edit") {
+    let head;
+    try { head = xgit(["rev-parse", "HEAD"], prep.checkout); } catch (e) { ev.push(mk(seq++, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })); return ev; }
+    if (head.toLowerCase() !== prep.head.toLowerCase()) {
+      try { nodePush(prep); } catch (e) { ev.push(mk(seq++, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })); return ev; }
+    }
+  }
+  ev.push(mk(seq, "terminal", { status: "completed", exitCode: 0 }));
+  return ev;
 }
 // Advertised fleet, mirroring the production node service enrolment plus
 // the NOT-1400 live capability contract: capabilities read+write only, the
@@ -229,7 +356,7 @@ function snapshot(jobId, run, visible) {
 }
 function eventsFor(job, script, placedNodeId, adapterRuntime) {
   const mk = (seq, kind, payload) => ({ contractVersion: "1.0.0", eventId: "evt-" + job.id + "-" + seq, jobId: job.id, attemptId: "attempt-fixture-1", nodeId: "node-fixture-1", seq, ts: 1700000000000 + seq * 1000, fencingToken: 1, kind, payload });
-  const queued = mk(1, "status", { status: "queued", reason: "awaiting-capacity" });
+  const queued = mk(1, "status", { status: "queued", reason: String(script).startsWith("agent:capped") ? "runner-capacity-cap" : "awaiting-capacity" });
   const running = mk(2, "status", { status: "running" });
   // Unclaimable placement: the job stays queued forever (no node ran it).
   if (!placedNodeId) return [queued];
@@ -250,6 +377,9 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
     }
     return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1, failure: { stderrTail: "bad model" } })];
   }
+  // NOT-1398: "agent:<case>" runs the real stub agent on PATH through the
+  // node simulator above instead of the canned edit simulation below.
+  if (String(script).startsWith("agent:")) return agentEvents(job, String(script).slice("agent:".length), adapterRuntime, queued, running, mk);
   // No verification special case: the node launches an agent from
   // job.prompt (simulated here) and never executes verification commands.
   if (job.mode === "edit") {
@@ -287,6 +417,10 @@ if (command === "submit") {
   // string; null/blank is invalid_job, so an unset effort must be omitted.
   if (job.effort !== undefined && (typeof job.effort !== "string" || !job.effort.trim())) fail("invalid_job", "effort must be a non-empty string when present");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
+  // NOT-1398: the grant is bound to exactly one deck (the fixture deck);
+  // a job naming any other deck is refused at the submit door, like the
+  // production grant's deck binding.
+  if (job.deckId !== "deck-fixture-1") fail("owner_unauthorized", "deck " + job.deckId + " is not bound to this grant");
   const scripts = load("scripts.json", {});
   const script = scripts[job.id] ?? scripts.default ?? "success";
   if (script === "unschedulable") {
@@ -318,6 +452,16 @@ if (command === "submit") {
   // "staged" scripts reveal events progressively across status polls, so
   // restart/cancel interleavings are deterministic.
   let visible = run.events;
+  // NOT-1398 cap/reset: a capped job stays queued (capacity reason) for
+  // the first polls, then the cap resets and the full stream appears.
+  if (String(run.script).startsWith("agent:capped")) {
+    run.capPolls = (run.capPolls ?? 0) + 1;
+    if (run.capPolls <= 2) {
+      run.sawCap = true;
+      visible = run.events.filter((e) => e.seq <= 1);
+    }
+    save(state);
+  }
   if (run.script === "staged") {
     run.polls = (run.polls ?? 0) + 1;
     const cap = [2, 4, 5][Math.min(run.polls - 1, 2)];
@@ -348,6 +492,142 @@ if (command === "submit") {
   return fakeBin;
 }
 
+/**
+ * NOT-1398: stub `claude`/`codex` executables placed on PATH for the real
+ * node simulator in the fake dispatcher. Each stub reads its prompt from
+ * stdin, snapshots its argv + selected env to STUB_OBSERVED_PATH (the
+ * node harness's own scratch — never the repo), performs the case's edit
+ * or failure inside the node-prepared checkout, and emits the runtime's
+ * NATIVE stream-json records on stdout:
+ *   claude: system/assistant{message.content[]}/result records
+ *   codex:  thread.started/item.completed{agent_message}/turn.completed
+ * The `wrapped` case wraps every record one level deep ({record:…} for
+ * claude, {data:…} for codex) so the node decoder's unwrap path is the
+ * only way the text can reach Dealer's transcript.
+ */
+function writeStubAgents(): void {
+  stubBin = path.join(stateDir, "stub-bin");
+  fs.mkdirSync(stubBin, { recursive: true });
+  const script = `#!/usr/bin/env node
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const CASE = process.env.STUB_CASE || "commit";
+const JOB_ID = process.env.AGENT_RUNNER_STUB_JOB_ID || "unknown";
+const isCodex = process.argv[2] === "exec";
+const WRAPPED = CASE === "wrapped";
+try { fs.readFileSync(0, "utf8"); } catch { /* prompt is data; stubs ignore its shape */ }
+try {
+  const p = process.env.STUB_OBSERVED_PATH;
+  if (p) {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({
+      argv: process.argv.slice(2),
+      anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL || null,
+      hasAnthropicApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
+      hasAuthToken: Boolean(process.env.ANTHROPIC_AUTH_TOKEN),
+      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR || null,
+    }));
+  }
+} catch { /* observation is fixture plumbing, never the behaviour under test */ }
+function emit(obj) {
+  const wrapped = WRAPPED ? (isCodex ? { data: obj } : { record: obj }) : obj;
+  process.stdout.write(JSON.stringify(wrapped) + "\\n");
+}
+function emitText(text) {
+  if (isCodex) emit({ type: "item.completed", item: { type: "agent_message", text } });
+  else emit({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+}
+function succeed(finalText) {
+  if (isCodex) emit({ type: "turn.completed", usage: { input_tokens: 3, output_tokens: 2 } });
+  else emit({ type: "result", subtype: "success", is_error: false, result: finalText, session_id: "stub-session-1" });
+}
+function git(args) {
+  return execFileSync("git", ["-c", "user.email=stub@fixture", "-c", "user.name=Stub", ...args], { cwd: process.cwd(), encoding: "utf8" });
+}
+function commitAll(message) { git(["add", "-A"]); git(["commit", "-q", "-m", message]); }
+function write(name, text) { fs.writeFileSync(path.join(process.cwd(), name), text); }
+if (isCodex) emit({ type: "thread.started", thread_id: "stub-thread-1" });
+else emit({ type: "system", subtype: "init", session_id: "stub-session-1" });
+const behaviour = CASE.startsWith("capped") ? "commit" : CASE;
+switch (behaviour) {
+  case "commit":
+  case "wrapped":
+    write("runner-output.txt", JOB_ID + "\\n");
+    commitAll("stub commit");
+    emitText("stub work done\\n");
+    succeed("stub work done\\n");
+    break;
+  case "no-commit":
+    emitText("no changes made\\n");
+    succeed("no changes made\\n");
+    break;
+  case "test-command":
+    execFileSync("sh", ["-c", "test -f README.md && grep -q hello README.md"], { cwd: process.cwd() });
+    write("test-result.txt", "passed\\n");
+    commitAll("stub test command");
+    emitText("test-command passed\\n");
+    succeed("test-command passed\\n");
+    break;
+  case "nonzero-exit":
+    process.stderr.write("stub model exploded\\n");
+    if (isCodex) emit({ type: "turn.failed", error: { message: "stub model exploded" } });
+    else emit({ type: "result", subtype: "error_during_execution", is_error: true, result: "stub model exploded", session_id: "stub-session-1" });
+    process.exit(3);
+    break;
+  case "conflict-repair":
+    write("conflicted.txt", "resolved line\\n");
+    commitAll("resolve markers");
+    emitText("markers resolved\\n");
+    succeed("markers resolved\\n");
+    break;
+  case "conflict-unresolved":
+    write("conflicted.txt", "still unresolved\\n<<<<<<< HEAD\\nours\\n=======\\ntheirs\\n>>>>>>> other\\n");
+    commitAll("still conflicted");
+    emitText("left markers in place\\n");
+    succeed("left markers in place\\n");
+    break;
+  case "meta-profile":
+    write("stub-observed.json", JSON.stringify({ case: CASE }) + "\\n");
+    commitAll("stub meta profile");
+    emitText("meta profile observed\\n");
+    succeed("meta profile observed\\n");
+    break;
+  case "reviewer-verdict": {
+    const verdict = "VERDICT: approve\\nNo blocking issues at the pinned head.\\n";
+    emitText(verdict);
+    succeed(verdict);
+    break;
+  }
+  case "git-permission": {
+    const objects = path.join(process.cwd(), ".git", "objects");
+    execFileSync("chmod", ["-R", "a-w", objects]);
+    let failure = "";
+    try {
+      write("perm-output.txt", JOB_ID + "\\n");
+      git(["add", "-A"]);
+      git(["commit", "-q", "-m", "must fail"]);
+    } catch (e) {
+      failure = String((e.stderr && e.stderr.toString()) || e.message || e);
+    } finally {
+      try { execFileSync("chmod", ["-R", "u+w", objects]); } catch { /* best effort */ }
+    }
+    emitText("attempting commit\\n");
+    process.stderr.write("git commit failed: " + failure.trim() + "\\n");
+    process.exit(1);
+    break;
+  }
+  default:
+    process.stderr.write("unknown STUB_CASE " + CASE + "\\n");
+    process.exit(2);
+}
+`;
+  for (const name of ["claude", "codex"]) {
+    fs.writeFileSync(path.join(stubBin, name), script, { mode: 0o755 });
+  }
+}
+
 before(() => {
   migrate();
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-dispatcher-case-"));
@@ -368,9 +648,20 @@ before(() => {
   gitOut(seed, "remote", "add", "origin", remoteGit);
   gitOut(seed, "push", "-q", "origin", "main");
   BASE_SHA = gitOut(seed, "rev-parse", "HEAD");
+  // Side branch pinning a tree that still carries conflict markers: the
+  // NOT-1398 repair case resolves them, the unresolved case re-commits
+  // them, and the coordinator import must tell the two apart.
+  gitOut(seed, "checkout", "-q", "-b", "marker-base");
+  fs.writeFileSync(path.join(seed, "conflicted.txt"), "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n");
+  gitOut(seed, "add", ".");
+  gitOut(seed, "commit", "-q", "-m", "marked merge");
+  gitOut(seed, "push", "-q", "origin", "marker-base");
+  MARKER_SHA = gitOut(seed, "rev-parse", "HEAD");
+  gitOut(seed, "checkout", "-q", "main");
   cloneCwd = path.join(scratch, "attempt-clone");
   execFileSync("git", ["clone", "-q", remoteGit, cloneCwd]);
   writeFakeCli();
+  writeStubAgents();
 });
 
 beforeEach(() => {
@@ -1266,4 +1557,272 @@ test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", (
     () => execFileSync(fakeBin, ["status", "dealer:missing", "--cursor", cursor], { encoding: "utf8", env: { ...process.env } }),
     (err: any) => typeof err?.stderr === "string" && err.stderr.includes("job_not_found")
   );
+});
+
+// NOT-1398: ONE parameterized integration scenario over the extended
+// fixture. The fake dispatcher's node simulator now runs the REAL stub
+// `claude`/`codex` executables on PATH (native stream-json, see
+// writeStubAgents) inside a node-prepared checkout, decodes their native
+// records (including one-level wrapped records), fenced-pushes only an
+// advanced HEAD to the authorized temp branch, and only then reports the
+// wire terminal — so every case below asserts the DEALER outcome (the
+// persisted runner state + spawn result kind/reason) the real dispatcher
+// and node produce, instead of the canned success path the earlier
+// scripts simulated. Cases: edit with/without commit, a test command,
+// cap-then-reset, nonzero agent exit, a killed node (lost lease), a
+// fenced reviewer verdict, conflict repair, and the Meta tool profile —
+// plus the failure modes missing checkout, git add/commit permission,
+// E2BIG argv, wrong Deck binding, wrapped records and unresolved markers.
+test("NOT-1398 parameterized real-node fixture: stub agents on PATH, Dealer outcome kind and reason per case", async () => {
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${stubBin}:${prevPath ?? ""}`;
+  const observedFor = (jobId: string): any =>
+    JSON.parse(fs.readFileSync(path.join(stateDir, "observed", jobId.replace(/[^A-Za-z0-9_-]/g, "_") + ".json"), "utf8"));
+  const tempRefSha = (ref: string): string | null => {
+    try {
+      return gitOut(remoteGit, "rev-parse", "--verify", "-q", ref);
+    } catch {
+      return null;
+    }
+  };
+  async function importIntoFreshClone(opts: {
+    ref: string;
+    issueId: string;
+    attemptId: string;
+    baseSha: string;
+    headSha: string;
+  }): Promise<any> {
+    const dir = fs.mkdtempSync(path.join(scratch, "import-clone-"));
+    execFileSync("git", ["clone", "-q", remoteGit, dir]);
+    return importRunnerAttemptForCheckout({
+      checkout: { kind: "legacy_local", repoPath: dir, identity: null } as any,
+      remote: remoteGit,
+      ref: opts.ref,
+      expectedIssueId: opts.issueId,
+      expectedAttemptId: opts.attemptId,
+      expectedBaseSha: opts.baseSha,
+      expectedHeadSha: opts.headSha,
+      realBranch: "issue/fixture-branch",
+    });
+  }
+  try {
+    interface AgentCase {
+      name: string;
+      stubCase: string;
+      runtime?: string;
+      role?: "developer" | "reviewer";
+      model?: string | null;
+      portable?: boolean;
+      baseSha?: string;
+      script?: string;
+      publishPin?: boolean;
+      expect: {
+        state: string;
+        exitCode: number;
+        reason?: RegExp;
+        transcript?: RegExp;
+        transcriptAbsent?: RegExp;
+        head: "advanced" | "base" | "absent";
+        placedNodeId?: string;
+        check?: (ctx: any) => void;
+      };
+    }
+    const cases: AgentCase[] = [
+      {
+        name: "edit with commit (claude stub commits, node fenced-pushes)",
+        stubCase: "commit",
+        expect: { state: "succeeded", exitCode: 0, transcript: /stub work done/, head: "advanced" },
+      },
+      {
+        name: "edit without commit (codex stub exits clean, HEAD stays at the pin)",
+        stubCase: "no-commit",
+        runtime: "codex_local",
+        expect: { state: "succeeded", exitCode: 0, transcript: /no changes made/, head: "base" },
+      },
+      {
+        name: "test command (codex stub runs the repo check in the checkout)",
+        stubCase: "test-command",
+        runtime: "codex_local",
+        expect: { state: "succeeded", exitCode: 0, transcript: /test-command passed/, head: "advanced" },
+      },
+      {
+        name: "cap then reset (job queues at capacity, then runs after reset)",
+        stubCase: "capped-commit",
+        expect: {
+          state: "succeeded", exitCode: 0, transcript: /stub work done/, head: "advanced",
+          check: (ctx) => assert.equal(ctx.run.sawCap, true, "dispatcher held the job queued at the cap before claiming it"),
+        },
+      },
+      {
+        name: "nonzero agent exit (claude stub exits 3, nothing published)",
+        stubCase: "nonzero-exit",
+        expect: { state: "failed", exitCode: 1, reason: /agent exited 3/, transcriptAbsent: /stub work done/, head: "base" },
+      },
+      {
+        name: "wrapped records (node decoder unwraps one level before Dealer sees text)",
+        stubCase: "wrapped",
+        expect: { state: "succeeded", exitCode: 0, transcript: /stub work done/, transcriptAbsent: /"record"/, head: "advanced" },
+      },
+      {
+        name: "git add/commit permission denied (stub cannot create objects)",
+        stubCase: "git-permission",
+        expect: { state: "failed", exitCode: 1, reason: /agent exited 1/, head: "base" },
+      },
+      {
+        name: "E2BIG argv (node cannot spawn the agent at all)",
+        stubCase: "e2big",
+        expect: { state: "failed", exitCode: 1, reason: /E2BIG/, head: "base" },
+      },
+      {
+        name: "missing checkout (temp branch never exported, node clone fails)",
+        stubCase: "commit",
+        publishPin: false,
+        expect: { state: "failed", exitCode: 1, reason: /clone|single-branch|Remote branch/, head: "absent" },
+      },
+      {
+        name: "fenced reviewer verdict (readonly stub, detached pin, publishes nothing)",
+        stubCase: "reviewer-verdict",
+        role: "reviewer",
+        expect: {
+          state: "succeeded", exitCode: 0, transcript: /VERDICT: approve/, head: "absent",
+          check: (ctx) => {
+            assert.equal(ctx.run.job.mode, "readonly", "reviewer wire job is readonly");
+            assert.equal(ctx.run.job.workspace.ref, BASE_SHA, "reviewer workspace is the exact detached pin, never a branch");
+            assert.equal(ctx.result.runner?.headSha, BASE_SHA, "a reviewer's head is the reviewed tip (the pin)");
+            const observed = observedFor(ctx.jobId);
+            const toolsIdx = observed.argv.indexOf("--tools");
+            assert.ok(toolsIdx >= 0, "readonly claude argv carries --tools");
+            assert.match(observed.argv[toolsIdx + 1], /Read,Glob,Grep,Skill,Bash/, "readonly tool profile has no write built-ins");
+            assert.ok(observed.argv.includes("dontAsk"), "readonly runs under dontAsk");
+            const disallowed = observed.argv[observed.argv.indexOf("--disallowedTools") + 1] ?? "";
+            assert.match(disallowed, /Edit/, "Edit is explicitly disallowed for reviewers");
+          },
+        },
+      },
+      {
+        name: "conflict repair (stub resolves the marked merge, coordinator import accepts)",
+        stubCase: "conflict-repair",
+        baseSha: MARKER_SHA,
+        expect: {
+          state: "succeeded", exitCode: 0, transcript: /markers resolved/, head: "advanced",
+          check: async (ctx) => {
+            const imported = await importIntoFreshClone(ctx);
+            assert.equal(imported.ok, true, "repaired head imports past the marker scan");
+          },
+        },
+      },
+      {
+        name: "unresolved conflict markers (node publishes, coordinator import refuses)",
+        stubCase: "conflict-unresolved",
+        baseSha: MARKER_SHA,
+        expect: {
+          state: "succeeded", exitCode: 0, head: "advanced",
+          check: async (ctx) => {
+            const imported = await importIntoFreshClone(ctx);
+            assert.equal(imported.ok, false, "marked head must not import");
+            assert.match(imported.reason, /conflict marker/i, "import refusal names the markers");
+          },
+        },
+      },
+      {
+        name: "Meta tool profile (ember model routes to the Meta Mac with the isolated claude profile)",
+        stubCase: "meta-profile",
+        model: "muse-ember-1.1",
+        portable: true,
+        expect: {
+          state: "succeeded", exitCode: 0, transcript: /meta profile observed/, head: "advanced", placedNodeId: "node-mac-meta",
+          check: (ctx) => {
+            const observed = observedFor(ctx.jobId);
+            assert.equal(observed.anthropicBaseUrl, "https://api.meta.ai", "Meta-served claude launch points at the Meta base URL");
+            assert.equal(observed.hasAuthToken, true, "node-local Meta key reaches only the agent child");
+            assert.equal(observed.hasAnthropicApiKey, false, "operator Anthropic key never reaches a Meta launch");
+            assert.match(observed.claudeConfigDir ?? "", /\.claude-meta$/, "isolated per-run claude config dir");
+            assert.ok(observed.argv.includes("--model") && observed.argv[observed.argv.indexOf("--model") + 1] === "muse-ember-1.1", "ember model pin rides argv");
+            const tools = observed.argv[observed.argv.indexOf("--tools") + 1] ?? "";
+            assert.match(tools, /Edit/, "edit profile keeps the write built-ins");
+          },
+        },
+      },
+    ];
+    for (const c of cases) {
+      const { issue, session } = attemptSession(c.role ?? "developer");
+      const jobId = `dealer:${session.id}`;
+      writeScripts({ [jobId]: c.script ?? `agent:${c.stubCase}` });
+      const baseSha = c.baseSha ?? BASE_SHA;
+      const extra: Record<string, unknown> = {
+        runtime: c.runtime ?? "claude_code",
+        baseSha,
+      };
+      if (c.role === "reviewer") {
+        extra.role = "reviewer";
+        extra.policy = roleCeiling("reviewer");
+        extra.deckGrantProfile = "readonly";
+      }
+      if (c.model !== undefined) extra.model = c.model;
+      if (c.portable) {
+        Object.assign(extra, portableCodingAttemptFields(
+          { checkoutKind: "managed", repo: "github.com/acme/app", baseSha, runtime: "claude_code" } as any,
+          portableEnv,
+        ));
+      }
+      const spawn = c.publishPin === false
+        ? remoteSpawn({ publishBasePin: undefined })
+        : remoteSpawn();
+      const result = await spawn(spawnInputFor(session.id, issue.id, extra));
+      const ref = `refs/heads/runner/${issue.id}/${session.id}`;
+      const run = readState().runs[jobId];
+      assert.ok(run, `${c.name}: fake dispatcher accepted the job`);
+      assert.equal(readRunnerState(session.id)?.state, c.expect.state, `${c.name}: Dealer persisted outcome kind (reason=${String(result.runner?.reason ?? "")})`);
+      assert.equal(result.exitCode, c.expect.exitCode, `${c.name}: Dealer exit code`);
+      if (c.expect.reason) {
+        assert.match(String(result.runner?.reason ?? ""), c.expect.reason, `${c.name}: Dealer outcome reason`);
+      }
+      if (c.expect.transcript) assert.match(result.transcript, c.expect.transcript, `${c.name}: transcript`);
+      if (c.expect.transcriptAbsent) assert.doesNotMatch(result.transcript, c.expect.transcriptAbsent, `${c.name}: transcript leak`);
+      if (c.expect.placedNodeId) assert.equal(run.placedNodeId, c.expect.placedNodeId, `${c.name}: placement`);
+      const headSha = tempRefSha(ref);
+      if (c.expect.head === "advanced") {
+        assert.ok(headSha && headSha !== baseSha, `${c.name}: fenced temp ref advanced past the pin`);
+        assert.equal(result.runner?.headSha, headSha, `${c.name}: Dealer resolved the published head from the temp ref`);
+      } else if (c.expect.head === "base") {
+        assert.equal(headSha, baseSha, `${c.name}: temp ref stayed at the exported pin (nothing published)`);
+      } else {
+        assert.equal(headSha, null, `${c.name}: no temp ref published`);
+      }
+      await c.expect.check?.({ result, run, jobId, ref, issueId: issue.id, attemptId: session.id, baseSha, headSha: result.runner?.headSha ?? headSha });
+    }
+
+    // Killed node: the lease expires with the node dead — Dealer classifies
+    // the terminal as lost (bounded: one submit, no resubmit loop).
+    {
+      const { issue, session } = attemptSession();
+      writeScripts({ [`dealer:${session.id}`]: "lost" });
+      const result = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+      assert.equal(readRunnerState(session.id)?.state, "lost", "killed node classifies as lost");
+      assert.equal(result.runner?.lost, true);
+      assert.match(String(result.runner?.reason ?? ""), /heartbeat expired/);
+      assert.equal(readState().runs[`dealer:${session.id}`].submitAttempts, 1, "lost jobs are never resubmitted");
+    }
+
+    // Wrong Deck binding: the dispatcher's grant is bound to one deck; a
+    // job naming another deck is refused at submit (owner_unauthorized),
+    // once, with no run created and no retry onto another identity.
+    {
+      const { issue, session } = attemptSession();
+      const beforeSubmits = readState().calls.filter((x: any) => x.argv[0] === "submit").length;
+      await assert.rejects(
+        remoteSpawn()(spawnInputFor(session.id, issue.id, { deckId: "deck-not-bound-to-grant" })),
+        /owner_unauthorized|not bound|deck/i,
+        "wrong deck binding is refused at the submit door"
+      );
+      assert.equal(readState().runs[`dealer:${session.id}`], undefined, "no run created for an unbound deck");
+      assert.equal(
+        readState().calls.filter((x: any) => x.argv[0] === "submit").length,
+        beforeSubmits + 1,
+        "exactly one refused submit — no retry loop"
+      );
+    }
+  } finally {
+    process.env.PATH = prevPath;
+  }
 });
