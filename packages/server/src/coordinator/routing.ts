@@ -126,12 +126,8 @@ export type DeveloperOutcome =
   | { kind: "checks_unreadable"; reason: string }
   /** Agent Deck config, connection, bound-deck, or required-playbook preflight failed. */
   | { kind: "deck_failure"; reason: string }
-  /** NOT-136: Agent Deck was unreachable at preflight — nothing spawned, nothing attempted.
-   * Deferred like a usage cap (no infra attempt, exponential backoff), never routed as a
-   * worker failure. `until` is computed by the deferral, not by the effect. */
-  | { kind: "deck_unavailable"; reason: string }
   /** NOT-197: the pre-branch `git fetch origin <base>` failed or timed out — nothing
-   * spawned, nothing attempted, no branch created. Deferred like an unreachable deck
+   * spawned, nothing attempted, no branch created. Deferred
    * (no infra attempt, exponential backoff), never routed as a worker failure and never
    * retried against the stale local base. `until` is computed by the deferral.
    * NOT-355: `publishBranch` — the fetch was the pre-publish probe's, after the session
@@ -174,8 +170,6 @@ export type ReviewerOutcome =
   | { kind: "stale"; currentHeadSha: string }
   | { kind: "session_failed"; reason?: string; runnerSetupFailed?: boolean }
   | { kind: "deck_failure"; reason: string }
-  /** NOT-136 — see DeveloperOutcome's deck_unavailable. */
-  | { kind: "deck_unavailable"; reason: string }
   | { kind: "publish_failed"; reason?: string }
   /** NOT-1403 repair: a draft was promoted (or a prior ready-head wait is
    * being resumed) but required checks never completed on the pinned head —
@@ -327,9 +321,7 @@ export type DeveloperRouteResult =
        * resolve re-probes before re-queueing. Absent on the 4th repeated-login escalation. */
       runtimeAuthPark?: RuntimeAuthParkEvidence;
     }
-  /** `until` is only known up front when the blocker reports its own reset time (a usage
-   * cap). An unreachable Agent Deck gives no ETA, so its retry time comes from the deferral
-   * backoff schedule instead (NOT-136). */
+  /** Only a usage cap supplies its own reset time. */
   | { next: "defer_work"; reason: string; until?: string };
 
 export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLimits): DeveloperRouteResult {
@@ -493,10 +485,6 @@ export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLi
     }
     case "usage_capped":
       return { next: "defer_work", until: outcome.until, reason: outcome.reason };
-    case "deck_unavailable":
-      // NOT-136: a hard-down dependency is not retryable on the infra-attempt timescale, and
-      // nothing was spawned, so there is no attempt to charge. Wait for the deck instead.
-      return { next: "defer_work", reason: outcome.reason };
     case "base_fetch_failed":
       // NOT-197: a hard-down network is not retryable on the infra-attempt timescale, and
       // nothing was spawned, so there is no attempt to charge. Wait for the network instead.
@@ -688,7 +676,7 @@ export type ReviewerRouteResult =
       reviewerDeckBootstrapFailure?: true;
       reviewIncomplete?: true;
     }
-  /** See DeveloperRouteResult's defer_work — `until` is absent for an unreachable deck. */
+  /** See DeveloperRouteResult's defer_work — `until` is absent for pending checks. */
   | { next: "defer_work"; reason: string; until?: string };
 
 /** Rendered-UI intake/review developer switching lives in
@@ -776,9 +764,6 @@ export function routeReviewerOutcome(
     }
     case "usage_capped":
       return { next: "defer_work", until: outcome.until, reason: outcome.reason };
-    case "deck_unavailable":
-      // See routeDeveloperOutcome — the reviewer never spawned either (NOT-136).
-      return { next: "defer_work", reason: outcome.reason };
     case "checks_pending":
       // NOT-1403 repair: applyCompletion intercepts this kind into the CI-wait
       // deferral before routing (same as the developer kind); reaching routing

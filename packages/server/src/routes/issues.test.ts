@@ -1913,7 +1913,7 @@ test("NOT-358: PATCH agent IDs are rejected while running, queued behind work, c
   await app.close();
 });
 
-test("NOT-358: POST /api/issues/:id/park parks cap and outage waits, and rejects anything else", async () => {
+test("NOT-358: POST /api/issues/:id/park parks cap waits, and rejects anything else", async () => {
   const app = await buildApp();
   assert.equal((await app.inject({ method: "POST", url: "/api/issues/does-not-exist/park", payload: {} })).statusCode, 404);
 
@@ -1956,37 +1956,6 @@ test("NOT-358: POST /api/issues/:id/park parks cap and outage waits, and rejects
   for (const i of listWorkItemsForIssue(plain.id)) {
     if (i.status === "pending" || i.status === "leased") cancelWorkItem(i.id);
   }
-
-  // A deck-outage wait parks the same way a usage-cap wait does.
-  const outage = (
-    await app.inject({
-      method: "POST",
-      url: "/api/issues",
-      payload: {
-        title: "Outage wait",
-        repo: "acme/app",
-        baseBranch: "main",
-        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
-        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
-        acceptanceCriteria: "It works",
-      },
-    })
-  ).json() as { id: string };
-  // Force-started: the plain issue above still holds the admission slot.
-  assert.equal(startWorkflow(outage.id).ok, true);
-  const outageItem = claimWorkItem("route-test", { leaseMs: 60_000 })!;
-  assert.equal(outageItem.issueId, outage.id);
-  await applyCompletion(outageItem.id, outageItem.leaseToken!, {
-    kind: "deck_unavailable",
-    reason: "Agent Deck unreachable — connection refused",
-  });
-  const outagePark = await app.inject({ method: "POST", url: `/api/issues/${outage.id}/park`, payload: {} });
-  assert.equal(outagePark.statusCode, 200);
-  const outageBody = outagePark.json() as { status: string; humanActionId: string };
-  assert.equal(outageBody.status, "needs_human");
-  const outageAction = listHumanActionsForIssue(outage.id).find((a) => a.id === outageBody.humanActionId)!;
-  assert.equal(outageAction.actionType, "policy_escalation");
-  assert.match(outageAction.reason, /Agent Deck outage/);
 
   // A running session blocks the park even when a cap wait is pending.
   const live = (

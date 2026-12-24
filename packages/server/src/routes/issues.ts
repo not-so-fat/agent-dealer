@@ -214,7 +214,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       queued: getQueuedEntryForIssue(id) != null,
       // NOT-118: position + current wait reason so a queued `ready` issue never reads as idle.
       queueEntry: queueStatusForIssue(id),
-      // NOT-358: usage-cap / deck-outage wait behind an availability window, if any —
+      // NOT-358: usage-cap wait behind an availability window, if any —
       // the dashboard offers "Park for human" next to the wait notice.
       capWait: capWaitForIssue(id),
       // NOT-364: durable Linear source attachments — files with safe name, size
@@ -656,7 +656,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
   });
 
   /**
-   * NOT-358: park an issue that is waiting on a usage-cap or deck-outage window for a
+   * NOT-358: park an issue that is waiting on a usage-cap window for a
    * human. Cancels the wait without touching the worktree, moves the issue to
    * `needs_human` with one open `policy_escalation` naming the cap and its `until`,
    * and answers the updated issue plus the new action id. A `resume` of that action

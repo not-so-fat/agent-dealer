@@ -397,22 +397,7 @@ test("a usage-cap wait shows the wait notice with a Park for human action", () =
   assert.doesNotMatch(parked, /Park for human/);
 });
 
-test("a deck-outage wait reads as an Agent Deck wait, and no wait shows no park action", () => {
-  const outage = renderBody(
-    detailFixture({
-      issue: issueFixture({ status: "developing", currentOwner: "developer" }),
-      humanActions: [],
-      capWait: {
-        kind: "deck_unavailable",
-        until: "2026-10-04T12:00:00.000Z",
-        reason: "Agent Deck unreachable — connection refused",
-      },
-    }),
-    agentsFixture()
-  );
-  assert.match(outage, /Waiting on Agent Deck/);
-  assert.match(outage, /Park for human/);
-
+test("no wait shows no park action", () => {
   const idle = renderBody(
     detailFixture({ issue: issueFixture({ status: "ready" }), humanActions: [] }),
     agentsFixture()

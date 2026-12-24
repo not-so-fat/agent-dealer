@@ -187,7 +187,7 @@ export async function runIssueCommand(args: string[]): Promise<number> {
         return 0;
       }
       case "park": {
-        // NOT-358: park an issue waiting on a usage-cap or deck-outage window for a human.
+        // NOT-358: park an issue waiting on a usage-cap window for a human.
         const result = await apiFetch(`/api/issues/${parsed.id}/park`, { method: "POST" });
         console.log(JSON.stringify(result, null, 2));
         return 0;

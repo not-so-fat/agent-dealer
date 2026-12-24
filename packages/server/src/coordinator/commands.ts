@@ -163,13 +163,11 @@ import {
   checksWaitDeferralStartedAt,
   deferLeasedWorkItemForBaseFetch,
   deferLeasedWorkItemForChecksPending,
-  deferLeasedWorkItemForDeckOutage,
   formatCapEscalationReason,
   formatChecksWaitEscalationReason,
   usageCapDeferralStartedAt,
   type BaseFetchFailedOutcome,
   type ChecksPendingOutcome,
-  type DeckUnavailableOutcome,
   type DeferralOutcome,
   type DeferWorkItemResult,
   type UsageCappedOutcome,
@@ -320,12 +318,12 @@ export function canEditParkedIssue(issue: Issue): boolean {
 }
 
 /**
- * NOT-358: the usage-cap / deck-outage wait a parked-for-human command can interrupt —
+ * NOT-358: the usage-cap wait a parked-for-human command can interrupt —
  * a `pending` work item deferred behind an availability window (`deferWorkItem` records
  * the window as its error). Null when the issue has no such wait.
  */
 export interface IssueCapWait {
-  kind: "usage_capped" | "deck_unavailable";
+  kind: "usage_capped";
   until: string;
   reason: string;
 }
@@ -340,12 +338,12 @@ function parkableWaitFor(item: WorkItem): IssueCapWait | null {
   }
   if (!parsed || typeof parsed !== "object") return null;
   const { kind, until, reason } = parsed as Record<string, unknown>;
-  if (kind !== "usage_capped" && kind !== "deck_unavailable") return null;
+  if (kind !== "usage_capped") return null;
   if (typeof until !== "string" || !until || typeof reason !== "string" || !reason) return null;
   return { kind, until, reason };
 }
 
-/** First usage-cap / deck-outage wait on the issue, if any. */
+/** First usage-cap wait on the issue, if any. */
 export function capWaitForIssue(issueId: string): IssueCapWait | null {
   for (const item of listWorkItemsForIssue(issueId)) {
     const wait = parkableWaitFor(item);
@@ -912,12 +910,7 @@ export async function applyCompletion(
   if (outcome.kind === "usage_capped") {
     return applyUsageCapCompletion(workItemId, leaseToken, outcome);
   }
-  // NOT-136: same shape as a usage cap — the work item goes back on the queue behind an
-  // availability window instead of being finished and routed as a failed attempt.
-  if (outcome.kind === "deck_unavailable") {
-    return applyDeckOutageCompletion(workItemId, leaseToken, outcome);
-  }
-  // NOT-197: same shape as a deck outage — the start never happened (no branch, no
+  // NOT-197: the start never happened (no branch, no
   // spawn), so the work item waits for the network instead of spending an attempt.
   if (outcome.kind === "base_fetch_failed") {
     return applyBaseFetchDeferralCompletion(workItemId, leaseToken, outcome);
@@ -1118,11 +1111,8 @@ function parseWorkItemPayload(json: string | null): Record<string, unknown> {
 }
 
 /**
- * NOT-111 / NOT-136: defer without finishing the work item or spending infra/attempt
- * budgets. Shared by both blockers — only `defer` and `escalate` differ.
- *
- * `escalate` is optional because only a usage cap has a ceiling: a deck outage always stays
- * retryable, so its `defer` never reports `escalated` and there is nothing to route.
+ * NOT-111: defer without finishing the work item or spending infra/attempt
+ * budgets. Only waits with a ceiling need an escalation handler.
  */
 function applyDeferralCompletion(
   workItemId: string,
@@ -1518,17 +1508,6 @@ async function applyUsageCapCompletion(
   })();
 }
 
-/** NOT-136: no escalation arm — the item waits for the deck for as long as it takes. */
-function applyDeckOutageCompletion(
-  workItemId: string,
-  leaseToken: string,
-  outage: DeckUnavailableOutcome
-): ApplyResult {
-  return applyDeferralCompletion(workItemId, leaseToken, outage, (item, issue, instance) =>
-    deferLeasedWorkItemForDeckOutage(item, leaseToken, outage, issue, instance)
-  );
-}
-
 /** NOT-197: no escalation arm — the item waits for the network for as long as it takes. */
 function applyBaseFetchDeferralCompletion(
   workItemId: string,
@@ -1542,7 +1521,7 @@ function applyBaseFetchDeferralCompletion(
 
 /**
  * NOT-311: CI still pending at the poll timeout — defer with backoff, no attempt
- * spent. Unlike a deck outage the wait has a ceiling, so the escalation arm raises a
+ * spent. The wait has a ceiling, so the escalation arm raises a
  * human action naming the stuck PR/SHA once CI has waited too long.
  */
 function applyChecksPendingCompletion(
@@ -1901,9 +1880,6 @@ export function routeChecksWaitEscalation(
 /**
  * Deferral ceiling exceeded — escalate with cap evidence without spending infra attempts.
  * Used when applyCompletion or the worker loop cannot defer any longer.
- *
- * Only the usage cap comes here. A deck outage (NOT-136) has no ceiling: escalating it would
- * strand an issue that the deck's return would otherwise unblock on its own.
  */
 export function routeCapEscalation(
   issue: Issue,
@@ -4686,7 +4662,7 @@ export function escalateForRecovery(
 }
 
 /**
- * NOT-358: park an issue that is waiting on a usage-cap or deck-outage window for a
+ * NOT-358: park an issue that is waiting on a usage-cap window for a
  * human. Cancels the deferred wait, leaves the worktree and branch untouched, and moves
  * the issue to `needs_human` with one open `policy_escalation` whose reason names the
  * cap and its `until`. Resolving that action with `resume` continues with whichever
@@ -4719,7 +4695,7 @@ export function parkCapWait(issueId: string, parkedBy: string): ParkCapWaitResul
     return { ok: false, code: 409, error: "Cannot park an issue with leased work — wait for the attempt to finish" };
   }
   if (!capWaitForIssue(issueId)) {
-    return { ok: false, code: 409, error: "Issue is not waiting on a usage-cap or deck-outage window" };
+    return { ok: false, code: 409, error: "Issue is not waiting on a usage-cap window" };
   }
 
   return getDb().transaction((): ParkCapWaitResult => {
@@ -4736,12 +4712,11 @@ export function parkCapWait(issueId: string, parkedBy: string): ParkCapWaitResul
     }
     const waitItem = liveItems.find((w) => w.status === "pending" && parkableWaitFor(w) != null);
     if (!waitItem) {
-      return { ok: false, code: 409, error: "Issue is not waiting on a usage-cap or deck-outage window" };
+      return { ok: false, code: 409, error: "Issue is not waiting on a usage-cap window" };
     }
     const wait = parkableWaitFor(waitItem)!;
-    const kindLabel = wait.kind === "usage_capped" ? "usage cap" : "Agent Deck outage";
     const reason =
-      `Parked by ${parkedBy} while waiting on ${kindLabel}: ${wait.reason} (wait until ${wait.until})`;
+      `Parked by ${parkedBy} while waiting on usage cap: ${wait.reason} (wait until ${wait.until})`;
     // A reviewer-role wait resumes as a reviewer at the pinned head (the same
     // continuation reviewer-origin infra escalations tag); anything else takes the
     // generic developer resume.

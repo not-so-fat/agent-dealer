@@ -298,10 +298,10 @@ export interface IssueDetail {
   /** NOT-118: queue position (1-based) and current wait reason while it is queued. */
   queueEntry?: { position: number; waitReason: string | null } | null;
   /**
-   * NOT-358: usage-cap / deck-outage wait behind an availability window, if any —
+   * NOT-358: usage-cap wait behind an availability window, if any —
    * the detail offers "Park for human" next to the wait notice.
    */
-  capWait?: { kind: "usage_capped" | "deck_unavailable"; until: string; reason: string } | null;
+  capWait?: { kind: "usage_capped"; until: string; reason: string } | null;
   /**
    * NOT-422: live-vs-frozen task diff — the fields a parked resume would
    * re-freeze into a new task snapshot (empty = in sync, or pre-freeze).
@@ -516,7 +516,7 @@ export async function abortIssue(id: string, resolvedBy = "web"): Promise<AbortI
  * human-authored `issue.closed` event) and refuses anything in-flight.
  */
 /**
- * NOT-358: park an issue waiting on a usage-cap or deck-outage window for a human.
+ * NOT-358: park an issue waiting on a usage-cap window for a human.
  * Answers the updated issue plus the new `policy_escalation` action id — resolving
  * that action with `resume` continues with whichever agents are then set.
  */

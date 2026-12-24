@@ -260,8 +260,6 @@ function fallbackReasonForKind(outcome: DeveloperOutcome | ReviewerOutcome): str
       return "PR checks cannot be read with the current GitHub token."
     case "deck_failure":
       return "Agent Deck preflight failed.";
-    case "deck_unavailable":
-      return "Agent Deck is unreachable.";
     case "base_fetch_failed":
       return "Could not fetch the base branch before creating the issue branch.";
     case "stale":
@@ -308,8 +306,6 @@ export function reasonForWorkerFailedEvent(opts: {
 
 /**
  * Whether this outcome should persist errorJson on the worker_session row.
- * `deck_unavailable` and `usage_capped` are deliberately absent — they are waits, not
- * failures, and worker-loop records their reason on the deferral path instead (NOT-136).
  */
 export function outcomeShouldRecordError(outcome: DeveloperOutcome | ReviewerOutcome): boolean {
   return (
