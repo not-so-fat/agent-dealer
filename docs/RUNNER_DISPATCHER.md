@@ -317,15 +317,25 @@ never queue silently.
 ## Outcomes (real Runner fixture, NOT-1416)
 
 `packages/server/src/coordinator/runner-real-outcomes.test.ts` drives
-Dealer's real v2 jobs (`toRunnerWireJob` through the production
-`runnerCliJobClient` + `agent-runner` CLI) into the **real** pinned
+Dealer's production developer/reviewer effects through the coordinator
+tick — each row's `deps.spawn` is the production remote transport
+(`createRemoteSpawn` over `runnerCliJobClient` + the `agent-runner` CLI)
+submitting Dealer's real v2 jobs into the **real** pinned
 agent-runner dispatcher and node — the `@not-so-fat/agent-runner`
 devDependency pinned at `0c7d4ff66cc1185f2f0fdf518e08128cba3d8730`
 (agent-runner main, NOT-1412 #79; contains #74 contract v2, #78
 eligibility, #79 failure codes — the same commit as `contract/SOURCE.md`)
 — with only the agent CLI (`claude`) stubbed on `PATH`, emitting native
 stream-json records and doing real git work in the node's real
-checkout. Everything else is production code on both sides. The two
+checkout. Each row captures the `DeveloperOutcome`/`ReviewerOutcome`
+the effect returns and asserts its kind and key reason parts (row 10
+also asserts the routing hold), so the effects' classification order
+(lost → setup failure → usage cap → exit code → import →
+commitsAhead/`no_pr`) is exercised against the real Runner, not just
+the spawn result. GitHub (`deps.github`) is the usual in-memory fake —
+Dealer's Runner reading, not `gh`, is under test — and the repo is a
+managed checkout cloned from a fixture bare remote. Everything else is
+production code on both sides. The two
 Runner seams are the ones Runner's own `test/node.test.mjs` uses (a
 systemd user unit cannot start in CI): the contained node launcher
 executes the adapter plan once as a real child process, and the
@@ -347,7 +357,7 @@ push are production code). Capability discovery is Runner's real
 | `completed`, head still carrying conflict markers | import refused; reason names the marked files, real branch unmoved |
 | `completed` Ember (`muse-ember-*`) on a node reporting the Meta key | same as a committing edit (`clean_handoff`) |
 | submit rejected `unschedulable` (no node reports the Meta key) | typed `RunnerUnschedulableError` → `run setup failed: unschedulable: …` → infrastructure hold with Runner's reason; exactly one submit |
-| `failed` at checkout (`workspace_ref_drift`: `workspace.sha` absent from the repository) | `session_failed`; reason names the expected sha and the checked-out sha; no CLI ever ran |
+| `failed` at checkout (`failure.code: workspace_ref_drift`: `workspace.sha` absent from the repository) | `session_failed` with `runnerSetupFailed` (setup-failure backoff); reason is `workspace_ref_drift: … expected <workspace.sha>, checked out <actual sha>`; no CLI ever ran, no import |
 
 Run it with:
 

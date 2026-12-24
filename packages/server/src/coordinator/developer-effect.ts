@@ -49,6 +49,7 @@ import {
   developerSpawnDispatcher,
   importSpawnedRunnerRef,
   isRunnerUnschedulableError,
+  isRunnerSetupFailureCode,
   portableCodingAttemptFields,
   resolveRunnerBaseSha,
   runnerFailureDiagnostic,
@@ -2260,14 +2261,21 @@ export async function runDeveloperEffect(
     }
     // No agent ran. Charge the infra budget without treating an empty
     // checkout as evidence that an agent made no coding progress.
-    if (runner?.status === "failed" && runner.reason?.startsWith("run setup failed:")) {
+    // NOT-1416: coded workspace-prep failures (`failure.code:
+    // workspace_*`, e.g. workspace_ref_drift) carry no `run setup
+    // failed:` prefix — they are setup failures too.
+    if (
+      runner?.status === "failed" &&
+      (runner.reason?.startsWith("run setup failed:") || isRunnerSetupFailureCode(runner.failure?.code))
+    ) {
       await bestEffortRemove(repoPath, worktreePath);
       // NOT-1361: a coded Runner failure leads with `<failure.code>:
       // <failure.reason>` (+ tail) instead of the bare setup reason; without a
       // failure object (older Runner) the setup reason stands byte-for-byte.
       // `runnerSetupFailed` preserves the setup-failure retry backoff, which
       // keyed off the `run setup failed:` prefix this text no longer carries.
-      const setupReason = runnerFailureDiagnostic(runner.failure) ?? runner.reason;
+      const setupReason =
+        runnerFailureDiagnostic(runner.failure) ?? runner.reason ?? "run setup failed: Runner developer could not start";
       return {
         kind: "session_failed",
         reason: redactSensitive(setupReason).slice(0, 1000),
