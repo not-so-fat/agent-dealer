@@ -705,7 +705,10 @@ test("queue time is free, fresh logs renew the idle window and silence cancels o
   assert.equal(cancels, 1);
   assert.equal(result.idleTimedOut, true);
   assert.equal(result.timedOut, true);
-  assert.equal(result.runner?.headSha, BASE_SHA);
+  // NOT-1390: the only pushed ref here is the stale base pin (publishBasePin
+  // exports BASE_SHA pre-submit), so the idle-timeout path resolves to no
+  // head — same stale-pin filter as every other unsuccessful terminal.
+  assert.equal(result.runner?.headSha, null);
   assert.equal(readRunnerState(session.id)?.state, "timed_out");
 });
 

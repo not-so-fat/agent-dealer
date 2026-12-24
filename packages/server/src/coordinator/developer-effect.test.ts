@@ -821,7 +821,7 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
   {
     const issueId = await makeIssue();
     const { published, spawn } = publishingSpawn(issueId, { status: "timed_out", timedOut: true, reason: "runner attempt timed out" });
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);
     assert.equal(getIssue(issueId)!.status, "developing", "timed-out salvage retries, never a clean handoff");
@@ -855,7 +855,7 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
         },
       };
     };
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);
     const branch = issueBranchName(issueId);
@@ -872,7 +872,7 @@ test("NOT-1390: unsuccessful Runner terminals salvage the published head; stale 
   {
     const issueId = await makeIssue();
     const { published, spawn } = publishingSpawn(issueId, { status: "cancelled", timedOut: false, reason: "canceled" });
-    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github: fakeGithub() }));
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
     startWorkflow(issueId);
     await pump(1);
     assert.equal(getIssue(issueId)!.status, "closed", "cancelled job stays cancelled");

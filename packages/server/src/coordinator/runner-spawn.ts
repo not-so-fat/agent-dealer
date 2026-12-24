@@ -1821,9 +1821,12 @@ export function createRemoteSpawn(
           const result = finish(view, { exitCode: 124, timedOut: true });
           // Running views need not have a result. Salvage only a pushed,
           // fenced tip. With no tip the normal empty-timeout retry applies.
+          // NOT-1390: route through the unsuccessful-head resolver so a stale
+          // base pin (the coordinator's own pre-submit export) resolves to no
+          // head here too, exactly like every other unsuccessful terminal.
           if (role === "developer" && result.runner && !result.runner.headSha) {
             const context = job ? submittedContextOf(job) : submittedContextFor(jobId);
-            result.runner.headSha = context ? await resolvePushedRunnerHeadSha(context) : null;
+            result.runner.headSha = await resolveUnsuccessfulPublishedHead(context, "timed_out");
             if (!result.runner.headSha) result.runner.ref = null;
           }
           return { ...result, idleTimedOut: true };
