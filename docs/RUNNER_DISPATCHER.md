@@ -299,6 +299,56 @@ The v2 schema is closed (`contract/job.schema.json`): an unknown top-level
 field is rejected by name at Runner's door, so a retired v1 field can
 never queue silently.
 
+## Outcomes (real Runner fixture, NOT-1416)
+
+`packages/server/src/coordinator/runner-real-outcomes.test.ts` drives
+Dealer's real v2 jobs (`toRunnerWireJob` through the production
+`runnerCliJobClient` + `agent-runner` CLI) into the **real** pinned
+agent-runner dispatcher and node — the `@not-so-fat/agent-runner`
+devDependency pinned at `0c7d4ff66cc1185f2f0fdf518e08128cba3d8730`
+(agent-runner main, NOT-1412 #79; contains #74 contract v2, #78
+eligibility, #79 failure codes — the same commit as `contract/SOURCE.md`)
+— with only the agent CLI (`claude`) stubbed on `PATH`, emitting native
+stream-json records and doing real git work in the node's real
+checkout. Everything else is production code on both sides. The two
+Runner seams are the ones Runner's own `test/node.test.mjs` uses (a
+systemd user unit cannot start in CI): the contained node launcher
+executes the adapter plan once as a real child process, and the
+WorkspacePreparer's credential/git-runner seams substitute a fixture
+credential plus a `url.<bare>.insteadOf` transport redirect (no network
+in the test; the preparer's validation, checkout pinning and fenced
+push are production code). Capability discovery is Runner's real
+`discoverLocalCapabilities` over the stub-headed `PATH`.
+
+| Runner terminal (real wire) | Dealer outcome recorded |
+| --- | --- |
+| `completed`, fenced temp ref advanced past the base pin | import verified → `clean_handoff` |
+| `completed`, published head still equals the base pin (no commit) | `no_pr` |
+| `failed`, `failure.code: adapter_exit` | `session_failed`; reason carries `adapter_exit` + Runner's reason + the stderr tail (`runnerFailureDiagnostic`) |
+| cap record in transcript (`rate_limit_event` rejected / error result), any terminal | `usage_capped` with the provider reset time; no import attempted |
+| `lost` (node killed mid-run; lease/stale sweep) | `session_failed` — `Runner job lost on node <nodeId>`; exactly one submit |
+| `completed` readonly, fenced verdict inside a wrapped stream-json assistant record | `verdict` with the decoded verdict |
+| `completed`, two-parent merge-commit head, marker-free | repair import accepted (NOT-1384) |
+| `completed`, head still carrying conflict markers | import refused; reason names the marked files, real branch unmoved |
+| `completed` Ember (`muse-ember-*`) on a node reporting the Meta key | same as a committing edit (`clean_handoff`) |
+| submit rejected `unschedulable` (no node reports the Meta key) | typed `RunnerUnschedulableError` → `run setup failed: unschedulable: …` → infrastructure hold with Runner's reason; exactly one submit |
+| `failed` at checkout (`workspace_ref_drift`: `workspace.sha` absent from the repository) | `session_failed`; reason names the expected sha and the checked-out sha; no CLI ever ran |
+
+Run it with:
+
+```sh
+npm run build -w @agent-dealer/shared   # once, if dist/ is stale
+node --import ./scripts/test/preload.mjs --import tsx --test \
+  packages/server/src/coordinator/runner-real-outcomes.test.ts
+```
+
+(or `npm test -w @agent-dealer/server -- runner-real-outcomes`.)
+It needs Node ≥ 22.5 (Runner persists via `node:sqlite`); CI's
+`setup-node` 22.x satisfies this. The Runner package resolves like
+`scripts/check-runner-contract.mjs`: `AGENT_DEALER_RUNNER_PACKAGE_DIR`,
+else the installed devDependency, else the `agent-runner` binary on
+`PATH`.
+
 ## Local read-only Claude (NOT-1414)
 
 The coordinator-local read-only Claude launcher (`coordinator/args.ts`)
