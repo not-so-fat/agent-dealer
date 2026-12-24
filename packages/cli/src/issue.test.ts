@@ -423,7 +423,7 @@ test("NOT-358: issue park POSTs to the park route and prints the updated issue a
 });
 
 test("NOT-358: issue park returns nonzero on API failure", async () => {
-  const stub = stubFetch("/api/issues/issue-123/park", "POST", { error: "Issue is not waiting on a usage-cap or deck-outage window" }, 409);
+  const stub = stubFetch("/api/issues/issue-123/park", "POST", { error: "Issue is not waiting on a usage-cap window" }, 409);
   try {
     const code = await runIssueCommand(["park", "issue-123"]);
     assert.equal(code, 1);

@@ -842,14 +842,14 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
           </div>
         )}
 
-        {/* NOT-358: usage-cap / deck-outage wait behind an availability window, with
+        {/* NOT-358: usage-cap wait behind an availability window, with
             a Park for human action next to the notice. Parking cancels the wait
             without touching the worktree and hands the issue to a human. */}
         {capWait && (
           <div className="mb-4 p-3 rounded border border-amber-400/30 bg-amber-500/10 flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <p className="text-xs text-amber-300 font-medium uppercase tracking-wide">
-                {capWait.kind === "usage_capped" ? "Waiting on usage cap" : "Waiting on Agent Deck"}
+                Waiting on usage cap
               </p>
               <p className="text-sm text-white/80 mt-0.5 break-words">{capWait.reason}</p>
               <p className="text-xs text-white/45 mt-0.5">

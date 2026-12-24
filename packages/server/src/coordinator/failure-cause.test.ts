@@ -108,7 +108,7 @@ test("taxonomy fixtures: each code classifies, each near-miss stays unknown", ()
     },
     {
       code: "agent_deck_unavailable",
-      positive: { outcomeKind: "deck_unavailable", outcomeReason: "Agent Deck is unreachable — fetch failed" },
+      positive: { outcomeKind: "deck_failure", outcomeReason: "Agent Deck is unreachable — fetch failed" },
       // A Deck mention inside transcript prose is not Deck evidence.
       nearMiss: {
         outcomeKind: "session_failed",

@@ -389,7 +389,6 @@ const FEED_REASON_ALLOWLIST = new Set([
   "requeued",
   // `worker.deferred` deferral outcomes (coordinator/usage-cap-defer.ts).
   "usage_capped",
-  "deck_unavailable",
   "base_fetch_failed",
   "agent_unhealthy",
   "checks_pending",

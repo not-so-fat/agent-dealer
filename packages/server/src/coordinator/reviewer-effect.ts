@@ -18,8 +18,6 @@
 // checkout failed," while `deck_failure` preserves explicit Agent Deck diagnostics and
 // `publish_failed` covers re-verification / GitHub publication infrastructure. All three
 // remain bounded infra failures; the split is for accurate operator-facing reasons.
-// `deck_unavailable` (NOT-136) is the one that is NOT an infra failure — it means the deck
-// never answered, so there is nothing to charge an attempt for.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

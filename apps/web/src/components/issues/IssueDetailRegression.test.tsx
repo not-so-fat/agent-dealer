@@ -70,19 +70,19 @@ test("worker failed/started events keep role-aware labels", () => {
   assert.match(html, /Workflow started/);
 });
 
-test("deck-unavailable deferral still reads as waiting, not a worker problem", () => {
+test("usage cap deferral shows the deferred worker", () => {
   const html = renderToStaticMarkup(
     <IssueTimeline
       events={[
         event({
           id: "d",
           type: "worker.deferred",
-          payloadJson: JSON.stringify({ outcome: "deck_unavailable" }),
+          payloadJson: JSON.stringify({ outcome: "usage_capped" }),
         }),
       ]}
     />
   );
-  assert.match(html, /Waiting for Agent Deck/);
+  assert.match(html, /deferred/);
 });
 
 test("review verdicts keep their handoff rendering", () => {

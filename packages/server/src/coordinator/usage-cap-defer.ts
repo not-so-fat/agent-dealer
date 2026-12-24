@@ -2,12 +2,6 @@
 //
 // NOT-111: shared deferral path — requeue a leased work item until runtime availability
 // returns, without spending infra attempts or (when reverting) the claim attempt_count bump.
-//
-// NOT-136 reuses it for a second blocker of exactly the same shape: an unreachable Agent
-// Deck. Both mean "nothing was attempted and nothing is wrong with the work"; they differ in
-// what sets the retry time (a cap reports its own reset; a dead dependency gets exponential
-// backoff), how the wait reads on the timeline, and whether the wait can ever end in a human
-// handoff — a cap has a ceiling, an outage does not.
 
 import type { Issue, WorkflowInstance, WorkflowEventType } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
@@ -29,16 +23,8 @@ export interface UsageCappedOutcome {
   resume?: { retryReason: string };
 }
 
-/** NOT-136: Agent Deck preflight found nothing listening. No `until` — see deckOutageBackoffMs. */
-export interface DeckUnavailableOutcome {
-  kind: "deck_unavailable";
-  reason: string;
-  evidence?: unknown;
-}
-
 /** NOT-197: the pre-branch `git fetch origin <base>` failed or timed out, so no fresh
- * branch could be cut. No `until` — the retry time comes from the same backoff curve
- * as a deck outage (see deckOutageBackoffMs). */
+ * branch could be cut. Retry on exponential backoff. */
 export interface BaseFetchFailedOutcome {
   kind: "base_fetch_failed";
   reason: string;
@@ -56,7 +42,6 @@ export interface AgentUnhealthyOutcome {
 
 export type DeferralOutcome =
   | UsageCappedOutcome
-  | DeckUnavailableOutcome
   | AgentUnhealthyOutcome
   | BaseFetchFailedOutcome
   | ChecksPendingOutcome;
@@ -64,7 +49,7 @@ export type DeferralOutcome =
 /**
  * NOT-311: CI was still queued/running (or not yet registered) when the checks poll
  * timed out. The developer session already ended cleanly, so this is not an attempt
- * to charge — the item waits on the same backoff as a deck outage and re-polls.
+ * to charge — the item waits on backoff and re-polls.
  * `waitStartedAt` is the first poll's start (ISO); the deferral persists it as
  * `checksWaitStartedAt` so the ceiling spans deferrals.
  */
@@ -114,17 +99,6 @@ export function usageCapDeferralStartedAt(payload: Record<string, unknown>): str
   return typeof v === "string" && v ? v : null;
 }
 
-export function deckOutageDeferralStartedAt(payload: Record<string, unknown>): string | null {
-  const v = payload.deckUnavailableSince;
-  return typeof v === "string" && v ? v : null;
-}
-
-/** How many times this item has already waited on the deck — drives the backoff curve. */
-export function deckOutageDeferralCount(payload: Record<string, unknown>): number {
-  const v = payload.deckUnavailableDeferrals;
-  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
-}
-
 export function deferralCeilingExceeded(firstDeferredAt: string, nowMs = Date.now()): boolean {
   const start = Date.parse(firstDeferredAt);
   if (!Number.isFinite(start)) return false;
@@ -133,8 +107,6 @@ export function deferralCeilingExceeded(firstDeferredAt: string, nowMs = Date.no
 
 /**
  * How the wait reads on the timeline once it has lasted long enough to be worth naming.
- * Purely cosmetic — an outage never stops being retryable, however long it runs (NOT-136),
- * so this is the only thing that changes as one drags on.
  */
 export function deckOutageWaitLabel(firstDeferredAt: string, nowMs = Date.now()): string {
   const start = Date.parse(firstDeferredAt);
@@ -250,50 +222,6 @@ export function deferLeasedWorkItemForUsageCap(
   })();
 }
 
-/**
- * NOT-136: the same deferral for an unreachable Agent Deck. The retry time is computed here
- * (not supplied by the caller) so the backoff curve has a single owner and counts *this
- * item's* consecutive waits — an effect that only sees one failed preflight cannot know it.
- *
- * Unlike the usage cap this never escalates. A cap has a known reset, so passing the ceiling
- * means something other than the cap is wrong; an outage has no ETA, and handing it to a
- * human would freeze an issue that would otherwise resume by itself the moment the deck
- * answers. The wait simply continues on the capped backoff, saying how long it has run.
- */
-export function deferLeasedWorkItemForDeckOutage(
-  item: WorkItem,
-  leaseToken: string,
-  outage: DeckUnavailableOutcome,
-  issue: Issue,
-  instance: WorkflowInstance,
-  nowMs = Date.now()
-): DeferWorkItemResult {
-  return getDb().transaction(() => {
-    const live = liveLeasedItem(item.id, leaseToken);
-    if (!live) return { deferred: false, escalated: false, reason: "lease_lost" as const };
-
-    const payload = parsePayload(live.payloadJson);
-    const firstDeferredAt = deckOutageDeferralStartedAt(payload) ?? new Date(nowMs).toISOString();
-    const priorDeferrals = deckOutageDeferralCount(payload);
-    const until = new Date(nowMs + deckOutageBackoffMs(priorDeferrals)).toISOString();
-    const waitLabel = deckOutageWaitLabel(firstDeferredAt, nowMs);
-
-    return applyDeferral(live, leaseToken, issue, instance, {
-      until,
-      reason: outage.reason,
-      outcome: "deck_unavailable",
-      error: { kind: "deck_unavailable", until, reason: outage.reason, evidence: outage.evidence },
-      payloadJson: JSON.stringify({
-        ...payload,
-        deckUnavailableSince: firstDeferredAt,
-        deckUnavailableDeferrals: priorDeferrals + 1,
-      }),
-      intent: (_role, untilLabel) =>
-        `Waiting for Agent Deck — ${outage.reason}${waitLabel ? ` (${waitLabel})` : ""} (retrying ${untilLabel})`,
-    });
-  })();
-}
-
 export function baseFetchDeferralStartedAt(payload: Record<string, unknown>): string | null {
   const v = payload.baseFetchUnavailableSince;
   return typeof v === "string" && v ? v : null;
@@ -306,8 +234,7 @@ export function baseFetchDeferralCount(payload: Record<string, unknown>): number
 }
 
 /**
- * NOT-197: the pre-branch fetch failed, so the start never happened. The same deferral
- * as an unreachable deck — no infra burn, exponential backoff, never escalate (the
+ * NOT-197: the pre-branch fetch failed. Retry on exponential backoff (the
  * network returning unblocks the issue on its own; handing it to a human would strand
  * an issue that would otherwise resume by itself).
  */
@@ -359,7 +286,7 @@ export function agentUnhealthyDeferralCount(payload: Record<string, unknown>): n
 }
 
 /**
- * NOT-156: the active role failed health before spawn. Same shape as a deck outage — no
+ * NOT-156: the active role failed health before spawn. No
  * infra burn, exponential backoff, never escalate (a false `mcp_not_registered` must not
  * open a human gate; the role recovers when health does).
  */
@@ -409,9 +336,7 @@ export function checksWaitDeferralCount(payload: Record<string, unknown>): numbe
 
 /**
  * NOT-311: CI was still pending when the poll timed out, so nothing about the work
- * was proven or disproven. The item waits on the deck-outage backoff and re-polls —
- * no infra attempt, and the claim-time attempt_count bump is reverted, exactly like a
- * deck outage. Unlike an outage this wait has a ceiling: past it the deferral
+ * was proven or disproven. Re-poll on backoff without spending an attempt. Past the ceiling the deferral
  * reports `escalated` so the caller raises a human action naming the stuck PR/SHA.
  *
  * The re-queued developer payload carries `publishOnly` + `branch` so the next run takes the

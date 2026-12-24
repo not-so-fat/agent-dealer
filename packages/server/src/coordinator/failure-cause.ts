@@ -261,7 +261,6 @@ function detectOutcomeSignal(
         evidenceSource: "outcome_kind",
         rawReason: rawReason || "Could not fetch the base branch.",
       };
-    case "deck_unavailable":
     case "deck_failure":
       return {
         code: "agent_deck_unavailable",

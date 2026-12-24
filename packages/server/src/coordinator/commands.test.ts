@@ -1671,35 +1671,14 @@ test("NOT-358: parkCapWait parks a usage-cap wait for a human; swap + resume con
   assert.equal(snapshot.runtime, "codex_local");
 });
 
-test("NOT-358: parkCapWait parks a deck-outage wait, and a reviewer wait resumes as reviewer", async () => {
-  const deckId = newIssue();
-  startWorkflow(deckId);
-  await complete(deckId, { kind: "deck_unavailable", reason: "Agent Deck unreachable — connection refused" });
-  assert.equal(capWaitForIssue(deckId)?.kind, "deck_unavailable");
-
-  const parked = parkCapWait(deckId, "op");
-  assert.equal(parked.ok, true);
-  const open = listHumanActionsForIssue(deckId).filter((a) => a.status === "open");
-  assert.equal(open.length, 1);
-  assert.match(open[0]!.reason, /Agent Deck outage/);
-  assert.match(open[0]!.reason, /connection refused/);
-  const resumed = resolveHumanActionAndAdvance(open[0]!.id, "op", "resume");
-  assert.equal(resumed.ok, true);
-  if (resumed.ok !== true) return;
-  assert.equal(resumed.issueStatus, "developing");
-  // The resume above enqueued a fresh developer item — cancel it so the reviewer flow
-  // below claims its own item (`claim` takes the oldest pending item across issues).
-  for (const item of listWorkItemsForIssue(deckId)) {
-    if (item.status === "pending") cancelWorkItem(item.id);
-  }
-
+test("NOT-358: a parked reviewer usage-cap wait resumes as reviewer", async () => {
   // A reviewer-role wait tags the continuation so resume re-queues a reviewer at the
   // pinned head instead of an unrelated developer round.
   const revId = newIssue();
   startWorkflow(revId);
   await complete(revId, cleanHandoff);
-  await complete(revId, { kind: "deck_unavailable", reason: "Agent Deck unreachable — reset by peer" });
-  assert.equal(capWaitForIssue(revId)?.kind, "deck_unavailable");
+  deferCap(revId, new Date(Date.now() + 300_000).toISOString(), "usage capped");
+  assert.equal(capWaitForIssue(revId)?.kind, "usage_capped");
   const revParked = parkCapWait(revId, "op");
   assert.equal(revParked.ok, true);
   const revOpen = listHumanActionsForIssue(revId).filter((a) => a.status === "open");
@@ -1727,7 +1706,7 @@ test("NOT-358: parkCapWait rejects without a wait, with leased work, or with a r
   assert.equal(noWait.ok, false);
   if (noWait.ok !== false) return;
   assert.equal(noWait.code, 409);
-  assert.match(noWait.error, /usage-cap or deck-outage/);
+  assert.match(noWait.error, /usage-cap/);
 
   const leased = claim(plainId);
   const leasedPark = parkCapWait(plainId, "op");

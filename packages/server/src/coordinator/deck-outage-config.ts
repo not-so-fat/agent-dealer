@@ -1,11 +1,6 @@
 // packages/server/src/coordinator/deck-outage-config.ts
 //
-// NOT-136: how long a work item waits between preflights while Agent Deck is unreachable.
-//
-// The fixed ~3s coordinator backoff is the wrong timescale for a hard-down dependency: four
-// attempts in nine seconds burned the whole infra budget during a routine deck restart.
-// Exponential backoff keeps a short restart cheap (first retry in seconds) without turning a
-// long outage into a tight retry loop.
+// Shared backoff for base fetch, agent health and CI waits. Keep the original env names.
 
 const num = (name: string, dflt: number): number => {
   const parsed = Number(process.env[name] ?? dflt);
@@ -24,12 +19,7 @@ export function deckOutageBackoffMs(priorDeferrals: number): number {
   return Math.min(max, base * 2 ** exponent);
 }
 
-/**
- * After this long the wait stops reading as "the deck is restarting" and the timeline says
- * how long it has been down. Deliberately *not* a deferral ceiling: the item keeps
- * re-preflighting on the capped backoff, so an outage of any length still resolves itself
- * the moment the deck comes back, with no human in the loop.
- */
+/** When to include elapsed time in the base-fetch wait message. */
 export function deckOutageProlongedAfterMs(): number {
   return num("DECK_OUTAGE_PROLONGED_AFTER_MS", 15 * 60_000);
 }
