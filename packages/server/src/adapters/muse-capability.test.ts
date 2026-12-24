@@ -1077,6 +1077,56 @@ describe("muse-capability", { concurrency: false }, () => {
     }
   });
 
+  // Repair round 2 (NOT-1442): a deck-less Muse agent must not spend (or
+  // record) a version-global capability check — its `deck_missing` is that
+  // agent's health issue, never an `error` verdict that exhausts attempts
+  // and stops verification for agents that do have decks.
+  test("a deck-less Muse agent starts no capability check and records no global error", async () => {
+    const agentId = insertMuseAgent(EMBER);
+    getDb().prepare("UPDATE agents SET deck_id = NULL WHERE id = ?").run(agentId);
+    let calls = 0;
+    setMuseCapabilityProbeForTests(async () => {
+      calls += 1;
+      return { status: "error" as const, detail: "deck_missing: no deck" };
+    });
+    try {
+      const version = "1.9.9-R1442.2";
+      for (let i = 0; i < 3; i++) {
+        assert.deepEqual(
+          museCapabilityIssues(version, undefined, { agentId, deckId: null }),
+          [],
+          "no capability issue for the deck-less agent (deck_missing is surfaced by agent health)"
+        );
+      }
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(calls, 0, "no probe session is spent for a deck-less agent");
+      assert.equal(
+        recheckMuseCapability(version, undefined, { agentId, deckId: null }),
+        false,
+        "a forced recheck for a deck-less agent starts nothing"
+      );
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(calls, 0);
+      assert.equal(museCapabilityCheckInFlight(), false);
+      const persisted = fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE, "utf8")) : null;
+      assert.equal(persisted?.lastChecked ?? null, null, "no version-global verdict was recorded");
+
+      // The same version still verifies normally for an agent that has a deck.
+      const deckId = randomUUID();
+      setMuseCapabilityProbeForTests(async () => {
+        calls += 1;
+        return { status: "capable" as const };
+      });
+      museCapabilityIssues(version, undefined, { agentId, deckId });
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(calls, 1, "an agent with a deck still triggers the check for the version");
+      assert.deepEqual(museCapabilityIssues(version, undefined, { agentId, deckId }), []);
+    } finally {
+      setMuseCapabilityProbeForTests(null);
+      deleteAgentRow(agentId);
+    }
+  });
+
 });
 
 // The real probe: one developer-posture session against the fake Muse, always a fresh `muse exec`.

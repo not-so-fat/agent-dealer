@@ -284,6 +284,20 @@ export function resolveCapabilityProbeDeckId(source: MuseCapabilityModelSource =
 }
 
 /**
+ * Repair round 2: true when the check is associated with a specific agent
+ * that has no deck (explicit `deckId: null`, or an `agentId` whose profile
+ * has none). Such a check must never start: the probe's `deck_missing`
+ * error is that agent's health issue, not a version-global verdict — three
+ * deck-less reads would otherwise exhaust the shared error attempts and
+ * escalate the version for agents that do have decks. A source with no
+ * associated agent at all is the legacy unscoped path and is not affected.
+ */
+function probeDeckKnownMissing(source: MuseCapabilityModelSource, probedDeckId: string | null): boolean {
+  if (probedDeckId) return false;
+  return source.deckId !== undefined || !!source.agentId;
+}
+
+/**
  * NOT-308: the safety net (a dirty, shell-less developer session ending on an unconfirmed
  * version) cannot await the paid probe, so it registers here: when the check for `version`
  * settles conclusively bad (`missing`) or inconclusively exhausted, the watcher issue gets
@@ -465,6 +479,12 @@ function startCheck(version: string, probedModel: string, probedDeckId: string |
     // Muse moved on while this probe ran: its verdict is about a build no longer reported, so it
     // must not overwrite state for the newer one (which is checked next, below).
     if (prev.current?.version !== version) return;
+    // Repair round 2: a `deck_missing` error says nothing about this binary's
+    // capability — the checked agent simply has no deck. Never persist it as
+    // the version-global verdict (no attempts, no backoff, no escalation);
+    // `deck_missing` is surfaced per-agent by agent health instead. The
+    // settle path below still chains any queued check for another agent.
+    if (result.status === "error" && result.detail.startsWith("deck_missing:")) return;
     // Only consecutive errors accumulate: a conclusive verdict resets the budget, and a
     // safety-net forced probe past exhaustion just keeps the version exhausted.
     const prevAttempts =
@@ -563,6 +583,9 @@ export function museCapabilityIssues(
   // NOT-1442: the probe binds the checked agent's own deck (resolved once here,
   // exactly like the model) — never a deck from Deck's deck list.
   const probedDeckId = resolveCapabilityProbeDeckId(source);
+  // Repair round 2: a deck-less agent starts no check and queues none — its
+  // only capability-surface issue is agent health's `deck_missing`.
+  if (probeDeckKnownMissing(source, probedDeckId)) return [];
   if (checkDue(s, probedModel)) {
     if (!inFlight) startCheck(version, probedModel, probedDeckId);
     else queuePendingCheck(version, probedModel, probedDeckId, false);
@@ -617,6 +640,9 @@ export function recheckMuseCapability(
   observe(version);
   const model = resolveCapabilityProbeModel(source);
   const deckId = resolveCapabilityProbeDeckId(source);
+  // Repair round 2: a deck-less agent has nothing legitimate to probe —
+  // start/queue nothing (and record no version-global `deck_missing` error).
+  if (probeDeckKnownMissing(source, deckId)) return false;
   if (inFlight) {
     if (inFlight.version === version && inFlight.model === model && inFlight.deckId === deckId) {
       // Repair round 4: this in-flight probe IS the recheck, so a queued ORDINARY entry
@@ -1066,6 +1092,10 @@ export function museCapabilitySafetyNetAfterSession(input: {
       ensureMuseCapabilityEscalation(input.issueId);
       return "escalated";
     }
+    // Repair round 2: a deck-less agent's session triggers no check — probing
+    // it could only record a version-global `deck_missing` error.
+    const deckId = resolveCapabilityProbeDeckId({ agentId: input.agentId });
+    if (input.agentId && !deckId) return "skipped";
     addMissWatcher(version, input.issueId);
     // Repair round 3: queue this session's model source behind the running probe instead
     // of dropping it — it launches next only if still due for that model/version.
@@ -1073,7 +1103,7 @@ export function museCapabilitySafetyNetAfterSession(input: {
       queuePendingCheck(
         version,
         resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }),
-        resolveCapabilityProbeDeckId({ agentId: input.agentId }),
+        deckId,
         false
       );
       return "watching";
@@ -1084,7 +1114,7 @@ export function museCapabilitySafetyNetAfterSession(input: {
     startCheck(
       version,
       resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }),
-      resolveCapabilityProbeDeckId({ agentId: input.agentId })
+      deckId
     );
     return "probed";
   } catch (err) {
