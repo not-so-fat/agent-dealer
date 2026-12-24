@@ -848,18 +848,27 @@ async function waitForRequiredRuns(
       lastReadOk = true;
       lastFresh = runs.filter((r) => !pre.has(r.id) && (r.event == null || r.event === "pull_request"));
       const polledAt = now();
+      // NOT-1406: release pins for cancelled runs in a separate pass BEFORE
+      // the pin loop below. GitHub lists newest runs first, so on the poll
+      // where the pinned run is first seen cancelled, the pending duplicate
+      // is iterated before the cancelled run — releasing only in the pin
+      // loop would skip the duplicate (old pin still present) and pin it
+      // only on the next poll, which past the deadline (NOT-1044 past-window
+      // tracking) would leave `presentTracked` empty and fall through to a
+      // `ci_unavailable` timeout while the duplicate is still running.
+      // Releasing here lets the duplicate pin on this same poll. A settled
+      // non-cancelled verdict (green or red) keeps its pin exactly as before.
+      for (const r of lastFresh) {
+        if (r.status === "completed" && r.conclusion === "cancelled") {
+          trackedPending.delete(r.id);
+          for (const [name, pinnedId] of pinnedIdByName) {
+            if (pinnedId === r.id) pinnedIdByName.delete(name);
+          }
+        }
+      }
       for (const r of lastFresh) {
         if (r.status === "completed") {
           trackedPending.delete(r.id);
-          // NOT-1406: a concurrency-cancelled pinned run releases its pin —
-          // the duplicate run that superseded it at the same head may then
-          // satisfy the workflow (a settled non-cancelled verdict, green or
-          // red, keeps its pin exactly as before).
-          if (r.conclusion === "cancelled") {
-            for (const [name, pinnedId] of pinnedIdByName) {
-              if (pinnedId === r.id) pinnedIdByName.delete(name);
-            }
-          }
           continue;
         }
         if (r.name == null || !requiredSet.has(r.name) || !PENDING_STATUSES.has(r.status ?? "")) continue;
@@ -915,7 +924,7 @@ async function waitForRequiredRuns(
           !NEUTRAL_CONCLUSIONS.has(r.conclusion ?? "")
       );
       if (failed.length > 0) {
-        const moved = await headMovedOutcome("while ready-head CI ran (a failed/cancelled run no longer belongs to the approved head)");
+        const moved = await headMovedOutcome("while ready-head CI ran (a failed run no longer belongs to the approved head)");
         if (moved) return moved;
         const names = failed.map((r) => `${r.name ?? "run"} #${r.id} (${r.conclusion ?? "no conclusion"})`);
         const elapsed = formatReadyCiElapsed(now() - waitStartedAt);
