@@ -493,6 +493,49 @@ export function runnerUnschedulableReason(err: unknown): string {
 }
 
 /**
+ * Runner's capped client, read from a queued job's wait reason. Runner owns
+ * capacity: a node whose client is inside its usage-limit window answers
+ * `not_now` with `<runtime>: usage limited (capped) until <reset>`, and the
+ * queued status reads `waiting: <node>: <verdict>; <node>: <verdict>…`.
+ */
+export interface RunnerReportedUsageCap {
+  /** ISO reset Runner gave — the earliest across capped nodes. */
+  until: string;
+  /** Runner's own wait text, bounded to one line. */
+  reason: string;
+}
+
+const RUNNER_CAP_VERDICT = /^(?:[^:;]+:\s*)?([a-z0-9_-]+):\s*usage limited \(capped\) until\s+(\S+)$/i;
+
+/**
+ * The job is held only by its client's usage cap when EVERY node verdict in
+ * Runner's queued reason is that cap for the job's launch runtime. Any other
+ * verdict (an offline node, a draining node, "eligible on node X", no nodes)
+ * means the job can still run without the cap lifting, so it keeps waiting.
+ * Returns null for anything else, including an unparseable or past reset.
+ */
+export function runnerReportedUsageCap(
+  queuedReason: string | null | undefined,
+  launchRuntime: string | null,
+  nowMs = Date.now()
+): RunnerReportedUsageCap | null {
+  if (typeof queuedReason !== "string" || !launchRuntime) return null;
+  const clean = queuedReason.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  const body = clean.replace(/^waiting:\s*/i, "");
+  const verdicts = body.split(";").map((v) => v.trim()).filter(Boolean);
+  if (verdicts.length === 0) return null;
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const verdict of verdicts) {
+    const m = RUNNER_CAP_VERDICT.exec(verdict);
+    if (!m || m[1]!.toLowerCase() !== launchRuntime.toLowerCase()) return null;
+    const resetMs = Date.parse(m[2]!);
+    if (!Number.isFinite(resetMs) || resetMs <= nowMs) return null;
+    earliest = Math.min(earliest, resetMs);
+  }
+  return { until: new Date(earliest).toISOString(), reason: clean.slice(0, 500) };
+}
+
+/**
  * NOT-1361: render a Runner terminal `failure: { code, reason, stderrTail }`
  * as one Dealer failure line leading with `<code>: <reason>`, followed by the
  * bounded stderr tail when present. Returns null when the failure carries
@@ -1677,6 +1720,41 @@ export function createRemoteSpawn(
       },
     });
 
+    // Runner owns capacity: when it holds this queued job only because the
+    // job's client is usage-capped on every node, the job would sit queued
+    // until the reset. Cancel the never-started job and hand Runner's cap to
+    // the effect, which takes Dealer's existing usage-cap path (NOT-1257:
+    // fall back to the next eligible profile, or park visibly until the
+    // reset). A failed cancel keeps waiting — never orphan a job that could
+    // still start once the cap lifts.
+    const launchRuntime = runnerLaunchRuntimeFor(input.runtime);
+    const capHold = async (view: RunnerJobView): Promise<DeveloperSpawnResult | null> => {
+      if (view.status !== "queued") return null;
+      const cap = runnerReportedUsageCap(view.queuedReason ?? view.error, launchRuntime);
+      if (!cap) return null;
+      try {
+        await client.cancel(jobId);
+      } catch {
+        return null;
+      }
+      persistRunnerState(input.sessionId, { jobId, state: "cancelled" });
+      return {
+        exitCode: 1,
+        transcript: transcript(),
+        logPath,
+        timedOut: false,
+        runner: {
+          jobId,
+          status: "cancelled",
+          ref: job?.ref ?? persisted?.ref ?? null,
+          headSha: null,
+          baseSha: job?.baseSha ?? persisted?.baseSha ?? null,
+          reason: cap.reason,
+          usageCapped: cap,
+        },
+      };
+    };
+
     if (resumeJobId) {
       jobId = resumeJobId;
       job = resumableJob;
@@ -1751,6 +1829,8 @@ export function createRemoteSpawn(
       if (submitted.queuedAtRunner != null) sawQueued = true;
       if (submitted.status === "queued") {
         recordQueued(submitted.queuedAtRunner ?? new Date().toISOString(), submitted.queuedReason ?? submitted.error);
+        const held = await capHold(submitted);
+        if (held) return held;
       } else if (sawQueued) {
         recordRunning();
       }
@@ -1834,6 +1914,8 @@ export function createRemoteSpawn(
           if (resubmitted.queuedAtRunner != null) sawQueued = true;
           if (resubmitted.status === "queued") {
             recordQueued(resubmitted.queuedAtRunner ?? new Date().toISOString(), resubmitted.queuedReason ?? resubmitted.error);
+            const held = await capHold(resubmitted);
+            if (held) return held;
           } else if (sawQueued) {
             recordRunning();
           }
@@ -1854,8 +1936,11 @@ export function createRemoteSpawn(
       if (view.status === "queued") {
         silence = new RunnerSilence();
         // Waiting for Runner capacity: no Dealer-side timeout, ever. Only an
-        // abort (lease loss upstream) or a Runner lease loss ends this wait.
+        // abort (lease loss upstream), a Runner lease loss, or Runner
+        // reporting the job's client usage-capped ends this wait.
         recordQueued(view.queuedAtRunner ?? new Date().toISOString(), view.queuedReason ?? view.error);
+        const held = await capHold(view);
+        if (held) return held;
         persistRunnerState(input.sessionId, { jobId, state: "queued" });
         await pollSleep(pollIntervalMs);
         continue;

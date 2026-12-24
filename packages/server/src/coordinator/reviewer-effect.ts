@@ -86,7 +86,7 @@ import { recordUsageEvent } from "../repository/usage-events.js";
 import { extractSpawnUsage } from "./usage.js";
 import { classifyRunnerLogFailure } from "./failure-reason.js";
 import { emitAgentCompleted, emitAgentStarted } from "./agent-boundaries.js";
-import { recordUsageCapFromLog } from "../runners/usage-cap.js";
+import { recordRunnerReportedUsageCap, recordUsageCapFromLog } from "../runners/usage-cap.js";
 import { currentAccountKey } from "../capacity/account-identity.js";
 import { recordClaudeCapacityFromLog } from "../capacity/claude-events.js";
 import {
@@ -970,11 +970,17 @@ export async function runReviewerEffect(
       ...usage,
     });
 
-    const usageCap = recordUsageCapFromLog(spawned.logPath, runtime, Date.now(), {
-      observedAccountKey: workerAccountKey,
-      // NOT-1256: Ember Dev caps land under its own (Meta) capacity key.
-      capacityKey: capacityAccountKey(runtime, agentModel),
-    });
+    // Runner held the job only because this client is usage-capped on every
+    // node (Dealer cancelled the never-started job): Runner's cap and reset win.
+    const usageCap = spawned.runner?.usageCapped
+      ? recordRunnerReportedUsageCap(spawned.runner.usageCapped, capacityAccountKey(runtime, agentModel), {
+          jobId: spawned.runner.jobId,
+        })
+      : recordUsageCapFromLog(spawned.logPath, runtime, Date.now(), {
+          observedAccountKey: workerAccountKey,
+          // NOT-1256: Ember Dev caps land under its own (Meta) capacity key.
+          capacityKey: capacityAccountKey(runtime, agentModel),
+        });
     // NOT-248: naturally observed Claude unified windows become capacity
     // snapshots. Observational and best-effort — never fails the session
     // effect, never launches a probe, never touches NOT-111 cap rows.

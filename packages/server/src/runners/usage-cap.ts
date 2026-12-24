@@ -9,7 +9,7 @@ import fs from "node:fs";
 import type { CapacityAccountKey, Runtime } from "@agent-dealer/shared";
 import { currentAccountKey } from "../capacity/account-identity.js";
 import { usageCapFallbackCooldownMs } from "../coordinator/usage-cap-config.js";
-import { recordRuntimeAvailability } from "../repository/runtime-availability.js";
+import { RUNNER_CAP_OBSERVATION_SOURCE, recordRuntimeAvailability } from "../repository/runtime-availability.js";
 import { parseCodexJsonl } from "./codex-jsonl.js";
 import { sessionRecords, tryParseJson } from "./session-report.js";
 import { parseNdjson } from "./stream-json.js";
@@ -426,6 +426,45 @@ function observationAccountStale(runtime: Runtime, observedAccountKey?: string |
   const current = currentAccountKey(runtime);
   if (current == null) return false;
   return current !== observedAccountKey;
+}
+
+/**
+ * Runner queued a job because its client is usage-capped on every node
+ * (`runner.usageCapped` on the spawn result). Record it under the session's
+ * capacity account so admission, recheck-capacity and the NOT-1257 reroute
+ * all see the same cap until Runner's reset — Runner stays the one source;
+ * this row only mirrors what it reported.
+ */
+export function recordRunnerReportedUsageCap(
+  cap: { until: string; reason: string },
+  capacityKey: CapacityAccountKey,
+  context: { jobId: string }
+): UsageCapDetection {
+  const reason = `Runner reports ${cap.reason}`;
+  const providerMessage = `usage limited (capped) until ${cap.until}`;
+  const evidence = {
+    capObservationSource: RUNNER_CAP_OBSERVATION_SOURCE,
+    runnerJobId: context.jobId,
+    runnerReason: cap.reason,
+  };
+  recordRuntimeAvailability({
+    runtime: capacityKey,
+    unavailableUntil: cap.until,
+    reason,
+    evidence,
+    providerResetAt: cap.until,
+    limitType: null,
+    accountId: null,
+    providerMessage,
+  });
+  return {
+    unavailableUntil: cap.until,
+    reason,
+    evidence,
+    providerResetAt: cap.until,
+    limitType: null,
+    providerMessage,
+  };
 }
 
 /** Persist a cap row when detected; returns the detection or null. */

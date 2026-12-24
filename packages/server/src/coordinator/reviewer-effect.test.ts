@@ -402,6 +402,93 @@ test("approved: the coordinator verifies the pinned SHA, publishes the review, a
   assert.equal(usage[0].workerSessionId, revSession.id);
 });
 
+test("Runner-capped reviewer client: Dealer cancels the queued job and takes the usage-cap path with Runner's reset", async (t) => {
+  // NOT-1419 evidence: Runner queued every Codex job with "usage limited
+  // (capped) until …" while Dealer's own probe said the client was
+  // available, so the reviewer job sat queued ~20 h. Runner owns capacity.
+  const { createRemoteSpawn } = await import("./runner-spawn.js");
+  const { resolveRuntimeAvailability } = await import("../capacity/live-probe.js");
+  const { clearRuntimeAvailability } = await import("../repository/runtime-availability.js");
+  // The recorded cap row and probe stub must not leak into later tests.
+  t.after(() => {
+    clearRuntimeAvailability("claude_code");
+    stubUnknownLiveProbe();
+  });
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const reviewerBefore = getIssue(issueId)!.reviewerAgentId;
+
+  // Dealer's local probe disagrees with Runner: it reports the client available.
+  resetLiveProbeStateForTests();
+  setLiveProbeForTests(async () => ({
+    status: "available",
+    accountId: null,
+    resetAt: null,
+    providerMessage: null,
+    observedAt: new Date().toISOString(),
+  }));
+  const until = new Date(Date.now() + 20 * 60 * 60_000).toISOString();
+  const runnerReason = `waiting: vps: claude: usage limited (capped) until ${until}`;
+  const cancels: string[] = [];
+  let gets = 0;
+  const queued = (jobId: string) => ({
+    jobId,
+    status: "queued" as const,
+    cursor: 0,
+    events: [],
+    queuedAtRunner: new Date().toISOString(),
+    queuedReason: runnerReason,
+    result: null,
+    error: runnerReason,
+  });
+  const remote = createRemoteSpawn(
+    {
+      async submit(job) {
+        return queued(job.jobId);
+      },
+      async get(jobId) {
+        // Bounded stand-in for "stays queued until the reset".
+        if (++gets > 20) throw new Error("job still queued at Runner after 20 polls");
+        return queued(jobId);
+      },
+      async cancel(jobId) {
+        cancels.push(jobId);
+      },
+    },
+    { pollIntervalMs: 1 }
+  );
+  const spawn: ReviewerSpawnFn = (input) => remote({ ...input, role: "reviewer" });
+  let outcome: Awaited<ReturnType<typeof runReviewerEffect>> | undefined;
+  let effectError: unknown;
+  registerEffectHandler("reviewer", async (ctx) => {
+    try {
+      outcome = await runReviewerEffect(ctx, { spawn, github });
+      return outcome;
+    } catch (err) {
+      effectError = err;
+      throw err;
+    }
+  });
+  await pump(1);
+
+  assert.equal(effectError, undefined, `reviewer effect must not wait out the Runner queue: ${String(effectError)}`);
+  assert.equal(outcome?.kind, "usage_capped", "a Runner-capped client is a usage cap, not a queued wait");
+  assert.equal((outcome as { until?: string }).until, until, "the hold lasts until Runner's reset");
+  assert.match((outcome as { reason?: string }).reason ?? "", /usage limited \(capped\) until/, "Runner's reason is shown");
+  assert.equal(cancels.length, 1, "the never-started Runner job is cancelled, not left queued");
+  const avail = await resolveRuntimeAvailability("claude_code");
+  assert.equal(avail.available, false, "Dealer's capacity read follows Runner, not the local probe");
+  assert.equal(avail.until, until);
+  // Existing NOT-1257 behaviour: rerouted to a fallback reviewer or parked visibly.
+  const after = getIssue(issueId)!;
+  const rerouted = after.reviewerAgentId !== reviewerBefore;
+  assert.ok(
+    rerouted || after.status === "needs_human",
+    `expected NOT-1257 fallback or a visible park, got status=${after.status} reviewer unchanged`
+  );
+});
+
 test("NOT-575: the reviewer prompt carries the PR's live body as evidence", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();

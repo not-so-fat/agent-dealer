@@ -192,6 +192,31 @@ holds the issue for a human (`policy_escalation`, no infra attempt spent)
 with Runner's reason shown on the issue. Resuming after a capability
 change (a node that can now run the job) re-queues the attempt normally.
 
+## Runner-reported usage caps
+
+Runner owns execution capacity. When a node's client is inside its usage
+window, Runner answers `not_now` and the queued job's reason reads
+`waiting: <node>: <runtime>: usage limited (capped) until <reset>`
+(one `; `-separated verdict per node). If **every** verdict in that reason
+is the usage cap for the job's own launch runtime, the job cannot start
+until the reset, so `createRemoteSpawn` does not wait it out: it cancels
+the never-started job and returns `runner.usageCapped: { until, reason }`
+(the earliest reset across nodes, Runner's text). A cancel that fails
+keeps waiting, so no job is orphaned. Any other verdict in the reason —
+an offline or draining node, `eligible on node X`, no enrolled nodes —
+keeps the ordinary unbounded queue wait.
+
+The developer and reviewer effects turn `runner.usageCapped` into their
+existing `usage_capped` outcome (not the cancel/abort path): no infra
+attempt is spent, and the NOT-1257 route either continues once on the next
+eligible fallback profile or parks the issue in `needs_human` with
+Runner's reason and reset time. The cap is also recorded on the session's
+capacity account (`runtime_availability`, `capObservationSource: "runner"`)
+so admission and `recheck-capacity` agree with Runner; Dealer's local live
+probe never clears a Runner-sourced row before its reset (the probe may
+see a different login than the Runner node). No new config and no extra
+polling: the reason is read from the status polls Dealer already makes.
+
 ## Unavailable-dispatcher behavior
 
 There is **no local spawn fallback**. With the dispatcher unreachable
