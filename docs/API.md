@@ -97,6 +97,14 @@ Notes on the table:
   stale skipped-on-draft snapshot and waits for the ready-head run on the
   exact final head SHA, and only that completed result is recorded as
   `checks_evidence` for the reviewer/`[ci]` judgement and the merge gate.
+  A run that the workflow's concurrency group cancelled at that head does
+  not count as red CI: when a duplicate run of the same workflow at the
+  same head succeeded, that run counts for the workflow; when only
+  cancelled runs exist at the head, the ready-head wait keeps waiting for
+  a fresh run inside its window and otherwise reports the run as
+  cancelled (`ci_unavailable`), never as a failed check — while a
+  genuinely failed run still holds as `ci_failed` and a cancellation
+  caused by the head moving still routes to re-review as `head_moved`.
   Required checks skipped on a draft therefore never raise an
   `operator_verification` action and never pass a gate; if ready alone
   starts no run, the wait defers under the normal CI-wait ceiling instead

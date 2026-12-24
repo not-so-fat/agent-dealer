@@ -1069,15 +1069,55 @@ test("NOT-1050: a cancelled run on a replaced head routes to re-review as head_m
   assertNoRerunDispatchOrPush();
 });
 
-test("NOT-1050: a cancelled run on the same head keeps same-head red handling as ci_failed", async () => {
+// NOT-1406: a cancelled run on the same head with no successful duplicate is
+// never red CI. The gate waits the full window for a fresh run, then holds
+// reporting the run as cancelled (ci_unavailable), not "Ready-head CI failed".
+test("NOT-1406: a cancelled run on the same head with no duplicate waits and reports cancelled, never red CI", async () => {
   const cancelled: ReadyCiRun = { id: 2, status: "completed", conclusion: "cancelled", event: "pull_request", name: "CI" };
   useGate(fakeGh({ preRuns: [skippedDraftRun], runsAfterReady: [[skippedDraftRun, cancelled]] }));
   const issueId = await approveIssue();
 
   assert.equal(mergeCalls.length, 0);
   assert.equal(getIssue(issueId)!.status, "needs_human");
-  assert.match(getIssue(issueId)!.currentIntent ?? "", /Ready-head CI failed for abc123: CI #2 \(cancelled\)/);
-  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_failed");
+  const intent = getIssue(issueId)!.currentIntent ?? "";
+  assert.doesNotMatch(intent, /Ready-head CI failed/);
+  assert.doesNotMatch(intent, /red CI/);
+  assert.match(intent, /CI #2 \(cancelled\)/);
+  assert.match(intent, /cancelled, not( a)? failed|reported as cancelled/);
+  assert.equal(JSON.parse(openEscalation(issueId)!.evidenceJson!).readyCi.kind, "ci_unavailable");
+  // It waited out the 60s window for a fresh run instead of holding at once.
+  assert.equal(log.filter((l) => l.startsWith("sleep")).length, 4);
+  assertNoRerunDispatchOrPush();
+});
+
+// NOT-1406: the incident shape — two pull_request events at the same head,
+// the workflow's concurrency group cancels the first run, and the duplicate
+// run of the same workflow at the same head passes. The cancelled run does
+// not count as red and the successful duplicate counts for the workflow,
+// even though the cancelled run was the first one observed pending (pinned).
+test("NOT-1406: a concurrency-cancelled run does not mask a duplicate green run at the same head", async () => {
+  const firstPending: ReadyCiRun = { id: 5, status: "in_progress", conclusion: null, event: "pull_request", name: "CI" };
+  const firstCancelled: ReadyCiRun = { ...firstPending, status: "completed", conclusion: "cancelled" };
+  const duplicatePending: ReadyCiRun = { id: 6, status: "in_progress", conclusion: null, event: "pull_request", name: "CI" };
+  const duplicateGreen: ReadyCiRun = { ...duplicatePending, status: "completed", conclusion: "success" };
+  useGate(
+    fakeGh({
+      preRuns: [skippedDraftRun],
+      // The duplicate appears (listed first) before the first run's
+      // cancellation is observed, so the cancelled run is the pinned one
+      // when the duplicate starts; its green must still count.
+      runsAfterReady: [
+        [skippedDraftRun, firstPending],
+        [skippedDraftRun, duplicatePending, firstCancelled],
+        [skippedDraftRun, duplicateGreen, firstCancelled],
+      ],
+    })
+  );
+  const issueId = await approveIssue();
+
+  assert.equal(getIssue(issueId)!.status, "done", "cancelled duplicate must not hold a green head");
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: HEAD }]);
+  assert.equal(openEscalation(issueId), undefined, "no ci_failed hold for a concurrency-cancelled run");
   assertNoRerunDispatchOrPush();
 });
 
