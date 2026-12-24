@@ -1258,7 +1258,9 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
   );
   assert.match(ordinary, /record only commands run at the final head/);
   assert.match(ordinary, /`"expected_fail"` only for a before-fix reproduction/);
-  assert.match(ordinary, /pair it with a `pass` entry for the exact same command/);
+  assert.match(ordinary, /pair it with a `pass` entry for the same test command/);
+  assert.match(ordinary, /after any leading setup steps/);
+  assert.match(ordinary, /git checkout <sha> -- <files> && <cmd>/);
   assert.match(ordinary, /`"unavailable"` \(with a `summary` saying why\)/);
   assert.match(ordinary, /sandbox cannot run/);
   assert.match(
@@ -1275,6 +1277,7 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
     "re-ask shape lists all four results"
   );
   assert.match(reask, /Record only commands run at the final head/);
+  assert.match(reask, /same test command after any leading setup steps/);
   assert.match(reask, /never record either as `"fail"`/);
 });
 

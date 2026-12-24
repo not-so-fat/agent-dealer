@@ -94,7 +94,9 @@ export const OperatorValidationCommand = z
     command: z.string().min(1),
     // NOT-1081: `pass`/`fail` are commands run at the final head. `expected_fail` is a
     // before-fix reproduction that must be paired with a passing run of the same
-    // command at the final head; `unavailable` is a command the sandbox cannot run
+    // test command at the final head — any leading setup steps are ignored, so
+    // `git checkout <sha> -- <files> && <cmd>` pairs with a passing `<cmd>`
+    // (NOT-1407); `unavailable` is a command the sandbox cannot run
     // (no network, Postgres, browser or listening sockets) and requires a summary.
     result: z.enum(["pass", "fail", "expected_fail", "unavailable"]),
     summary: z.string().optional(),

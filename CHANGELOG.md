@@ -4,6 +4,10 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+### Fixes
+
+- NOT-1406: a ready-head CI run cancelled by workflow concurrency no longer holds a green PR as red CI when a duplicate run of the same workflow at the same head passed; a head whose only fresh runs are cancelled is reported as cancelled after the wait window instead of failed.
+
 ## 1.7.0 — 2026-12-23
 
 Dealer omits unset model and effort in Runner jobs, marks PRs ready before final review, and polls Runner every 2s

@@ -1080,6 +1080,51 @@ test("NOT-1081: an expected_fail reproduction paired with a passing run of the s
   if (decision.kind === "proceed") assert.deepEqual(decision.followUps, []);
 });
 
+// NOT-1407: a before-fix reproduction often starts with a leading setup step
+// that reverts the fix (`git checkout <sha> -- <files> && <cmd>`), while the
+// passing final-head run is the bare test command. Pair on the test command
+// after any leading setup steps; a genuinely different test command — with or
+// without a setup prefix — still holds.
+test("NOT-1407: an expected_fail with a leading setup prefix pairs with the bare passing command, but a different command still holds", () => {
+  const cmd = "node --test packages/server/src/coordinator/operator-round.test.ts";
+  const setup = "git checkout ebd65b3 -- packages/server/src/coordinator/operator-round.ts";
+  const paired = evaluate({
+    findings: FIXED_OMITTED,
+    validation: {
+      commands: [
+        { command: `${setup} && ${cmd}`, result: "expected_fail", summary: "failed before the fix, as reproduced" },
+        { command: cmd, result: "pass", summary: "passes at the final head" },
+      ],
+      passed: true,
+    },
+    finalSha: HEAD,
+    exception: null,
+  });
+  assert.equal(paired.kind, "proceed");
+
+  const other = "node --test packages/server/src/coordinator/prompts.test.ts";
+  const unpaired = evaluate({
+    findings: FIXED_OMITTED,
+    validation: {
+      commands: [
+        { command: `${setup} && ${other}`, result: "expected_fail", summary: "reproduced before the fix" },
+        { command: cmd, result: "pass", summary: "a different test command passes" },
+      ],
+      passed: true,
+    },
+    finalSha: HEAD,
+    exception: null,
+  });
+  assert.equal(unpaired.kind, "hold");
+  if (unpaired.kind === "hold") {
+    assert.match(unpaired.reason, /expected-fail reproduction\(s\) have no passing run of the same command/);
+    assert.ok(
+      unpaired.reason.includes("prompts.test.ts"),
+      "hold names the unpaired test command (report redaction may mask the setup path)"
+    );
+  }
+});
+
 test("NOT-1081: an expected_fail with no passing pair holds, naming the command", () => {
   const cmd = "python /tmp/probe_boundary.py";
   const extracted = extractOperatorReport(
