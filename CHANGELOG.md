@@ -4,7 +4,7 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
-## 1.7.2 — 2026-12-24
+## 1.7.2 — 2026-12-23
 
 Dealer builds Runner jobs to contract v2 and shows Runner failure codes on every failed job
 
