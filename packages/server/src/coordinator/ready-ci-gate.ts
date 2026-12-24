@@ -841,6 +841,12 @@ async function waitForRequiredRuns(
   let lastFresh: ReadyCiRun[] = [];
   let lastError: string | null = null;
   let lastReadOk = false;
+  // NOT-1406 (review nit): the cancelled-head re-read below only needs to run
+  // when the set of cancelled run ids changes — a same-head concurrency
+  // cancellation otherwise persists for the whole window and would cost one
+  // extra PR read per poll. A head that moves later with the cancelled set
+  // unchanged is still caught by the deadline / green-break re-reads.
+  let lastCheckedCancelledKey: string | null = null;
   for (;;) {
     try {
       const runs = await gh.listRunsForHead({ cwd: opts.cwd, headSha: head });
@@ -959,9 +965,16 @@ async function waitForRequiredRuns(
       // so it is never delayed to the deadline); on the same head this
       // re-read proves nothing and the wait simply continues. When the
       // green break above fires, the post-wait re-read checks the head.
+      // Only re-read when the cancelled id set changed since the last check
+      // (see `lastCheckedCancelledKey`): an unchanged same-head cancellation
+      // set has already proven the head is still this one.
       if (cancelled.length > 0) {
-        const moved = await headMovedOutcome("while ready-head CI ran (a cancelled run no longer belongs to the approved head)");
-        if (moved) return moved;
+        const cancelledKey = cancelled.map((r) => r.id).sort((a, b) => a - b).join(",");
+        if (cancelledKey !== lastCheckedCancelledKey) {
+          lastCheckedCancelledKey = cancelledKey;
+          const moved = await headMovedOutcome("while ready-head CI ran (a cancelled run no longer belongs to the approved head)");
+          if (moved) return moved;
+        }
       }
     } catch (err) {
       lastError = errText(err);
