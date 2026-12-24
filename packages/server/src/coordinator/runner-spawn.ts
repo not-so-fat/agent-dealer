@@ -981,7 +981,8 @@ async function runRunnerCli(
       // transient retry.
       throw new RunnerUnschedulableError(message ?? "Runner cannot schedule this job on any node");
     }
-    throw new Error(`runner ${args[0] ?? "job"} failed: ${code}`);
+    const reason = args[0] === "submit" && message ? `: ${message.trim()}` : "";
+    throw new Error(`runner ${args[0] ?? "job"} failed: ${code}${reason}`);
   }
 }
 
