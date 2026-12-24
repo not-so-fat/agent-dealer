@@ -119,7 +119,7 @@ import { extractSpawnUsage, totalTokensInFromMuseUsage } from "./usage.js";
 import { emitCheckpointObserved, emitRetryReuse } from "./checkpoint.js";
 import { syncIssueBaseBranch } from "./sync-issue-base-branch.js";
 import { emitAgentCompleted, emitAgentStarted } from "./agent-boundaries.js";
-import { recordMuseUsageCap, recordUsageCapFromLog } from "../runners/usage-cap.js";
+import { recordMuseUsageCap, recordRunnerReportedUsageCap, recordUsageCapFromLog } from "../runners/usage-cap.js";
 import { currentAccountKey } from "../capacity/account-identity.js";
 import { recordClaudeCapacityFromLog } from "../capacity/claude-events.js";
 import { reasonForDirtyWorktree, reasonForSessionCrash } from "./failure-reason.js";
@@ -2246,6 +2246,16 @@ export async function runDeveloperEffect(
         console.warn(`[dealer] runner temp-ref cleanup pending for ${issue.id}: ${imported.cleanupError}`);
       }
     };
+    // Runner held the job only because this client is usage-capped on every
+    // node; Dealer cancelled the never-started job. Take the usage-cap path
+    // (NOT-1257 fallback or visible park) instead of the cancel/abort path.
+    if (runner?.usageCapped) {
+      const cap = recordRunnerReportedUsageCap(runner.usageCapped, capacityAccountKey(runtime, agentModel), {
+        jobId: runner.jobId,
+      });
+      await bestEffortRemove(repoPath, worktreePath);
+      return { kind: "usage_capped", until: cap.unavailableUntil, reason: cap.reason, evidence: cap.evidence };
+    }
     if (runner?.cancelled || runner?.status === "cancelled") {
       await salvagePublishedRunnerHead();
       // The lease fence above prevents an obsolete attempt aborting its successor.

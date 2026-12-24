@@ -61,6 +61,13 @@ export interface ActiveRuntimeCap {
   capObservationSource?: string | null;
 }
 
+/**
+ * Provenance for a cap Runner reported (a queued job's client is usage-capped
+ * on every node). Runner owns execution capacity, so a local live probe never
+ * clears such a row before Runner's reset.
+ */
+export const RUNNER_CAP_OBSERVATION_SOURCE = "runner";
+
 function capObservationSourceFromEvidence(raw: string | null): string | null {
   if (!raw) return null;
   try {

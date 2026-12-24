@@ -40,6 +40,7 @@ import {
   remainingPercentFromUsedPercent,
 } from "@agent-dealer/shared";
 import {
+  RUNNER_CAP_OBSERVATION_SOURCE,
   clearRuntimeAvailability,
   readRuntimeCapRow,
   recordRuntimeAvailability,
@@ -957,6 +958,12 @@ export async function resolveRuntimeAvailability(
 
   const untilMs = Date.parse(row.unavailableUntil);
   const expired = !Number.isFinite(untilMs) || untilMs <= nowMs;
+  // Runner owns execution capacity: a cap it reported holds until its reset.
+  // A local probe (possibly a different login than the Runner node's) must
+  // not overrule it and send the next job back into Runner's queue.
+  if (!expired && row.capObservationSource === RUNNER_CAP_OBSERVATION_SOURCE) {
+    return honoredFromRow(row, { probed: false, probe: null });
+  }
   const lastProbe = s.last;
   const throttleMs = liveProbeMinIntervalMs();
   const shouldProbe =

@@ -67,6 +67,12 @@ export interface DeveloperSpawnResult {
     failure?: Record<string, unknown>;
     lost?: boolean;
     cancelled?: boolean;
+    /**
+     * Runner queued the job because its client is usage-capped on every
+     * node. Dealer cancelled the never-started job; the effect turns this
+     * into its `usage_capped` outcome (NOT-1257 fallback or visible park).
+     */
+    usageCapped?: import("./runner-spawn.js").RunnerReportedUsageCap;
   };
 }
 
