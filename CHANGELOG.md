@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.7.4 — 2026-12-24
+
+Dealer requests no per-run Deck grant
+
+### Changes
+
+- Dealer stops requesting per-run Deck grants; workers bind their deck by header (Agent Deck 4.0.0, NOT-1393) (#392)
+
 ## 1.7.3 — 2026-12-23
 
 Outcome fixture for Runner contract v2 jobs (NOT-1416)
