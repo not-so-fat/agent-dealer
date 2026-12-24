@@ -289,6 +289,7 @@ if (command === "submit") {
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   const scripts = load("scripts.json", {});
   const script = scripts[job.id] ?? scripts.default ?? "success";
+  if (script === "invalid_spec") fail("invalid_spec", "unknown clientId");
   if (script === "unschedulable") {
     state.unschedulableSubmits = (state.unschedulableSubmits ?? 0) + 1;
     save(state);
@@ -546,6 +547,15 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.ok(!submitCall.envKeys.includes("META_API_KEY"), "ambient secrets never reach the CLI child");
   assert.ok(!JSON.stringify(state).includes(SENTINEL_SECRET));
   assert.ok(!JSON.stringify(state).includes(GRANT_REFERENCE), "grant reference value is never recorded by the adapter output");
+});
+
+test("a refused submit includes Runner's code and message", async () => {
+  const { issue, session } = attemptSession();
+  writeScripts({ [`dealer:${session.id}`]: "invalid_spec" });
+  await assert.rejects(
+    remoteSpawn()(spawnInputFor(session.id, issue.id)),
+    /runner submit failed: invalid_spec: unknown clientId/
+  );
 });
 
 test("an unschedulable submit rejection surfaces Runner's reason once, with no resubmit loop", async () => {
