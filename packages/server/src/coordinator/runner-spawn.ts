@@ -4,7 +4,8 @@ import { RunnerSilence } from "./session-timeouts.js";
 // NOT-1302: run Dealer attempts via leased Runner jobs behind a flag.
 // NOT-1315: the flag now gates *remote access*, not local fallback. Attempts
 // require the Runner: with `AGENT_DEALER_RUNNER_ENABLED=1` the developer /
-// reviewer / operator `deps.spawn` seam submits a v1 Runner job; without it
+// reviewer / operator `deps.spawn` seam submits a contract-v2 Runner job
+// (NOT-1414); without it
 // the dispatchers fail closed with a coded `runner_required` error and no
 // local child is ever spawned (remote access stays OFF by default —
 // NOT-1288's posture — but local worker execution no longer exists as a
@@ -18,8 +19,9 @@ import { RunnerSilence } from "./session-timeouts.js";
 // authenticated CLI (`submit`, `status --cursor`, `cancel` — see
 // `runnerCliJobClient` below and docs/RUNNER_DISPATCHER.md). The Dealer
 // `RunnerJobClient` interface and the attempt state machine are unchanged;
-// only the wire mapping to the Runner v1 job contract is new. Placement:
-// attempts default to `host:vps`; an explicitly portable developer coding
+// only the wire mapping to the Runner v2 job contract (`contract/` in this
+// repo, copied from agent-runner) is new. Placement: attempts default to
+// the Runner's default host; an explicitly portable developer coding
 // attempt with a disposable repo workspace and compatible capabilities
 // matches `host:mac` (see `resolveRunnerPlacement`).
 //
@@ -274,7 +276,7 @@ export type RunnerJobStatus =
   | "lost"
   | "cancelled";
 
-/** The v1 job submitted to the Runner. No env/secrets/bearer fields — ever. */
+/** The Dealer-side job the v2 wire builder maps. No env/secrets/bearer fields — ever. */
 export interface RunnerJobV1 {
   version: 1;
   /** Deterministic per attempt (`dealer:<sessionId>`) so a resubmit dedupes. */
@@ -405,8 +407,8 @@ export class RunnerConfigError extends Error {
 
 /**
  * Terminal refusal to submit a verification job over the agent-runner CLI:
- * the Runner node has no trusted command-executor role — it ignores
- * `dealerJob` and launches an agent from `job.prompt`, so per-command
+ * the Runner node has no trusted command-executor role — it ignores the
+ * audit record and launches an agent from `job.prompt`, so per-command
  * outcomes could only ever be whatever the agent voluntarily reported.
  * Trusted `VerificationJobV1` execution requires a Runner-side executor
  * (`createIsolatedVerificationRunnerClient` in verification-runner.ts);
@@ -416,7 +418,7 @@ export class RunnerConfigError extends Error {
 export class RunnerVerificationUnsupportedError extends Error {
   readonly code = "runner_verification_unsupported";
   constructor(
-    message = "runner_verification_unsupported: verification jobs require a trusted Runner-side command executor; the agent-runner CLI launches agents from the prompt and cannot execute dealerJob.commands"
+    message = "runner_verification_unsupported: verification jobs require a trusted Runner-side command executor; the agent-runner CLI launches agents from the prompt and cannot execute verification commands"
   ) {
     super(message);
     this.name = "RunnerVerificationUnsupportedError";
@@ -456,6 +458,40 @@ export class RunnerMissingDeckError extends Error {
   }
 }
 
+/**
+ * NOT-1414: the Runner rejected a submit with code `unschedulable` — no
+ * node can run this job (its client/model/placement combination matches no
+ * live node). Unlike a transient outage this is not worth retrying: the
+ * spawn seam surfaces it immediately (no resubmit loop) and Dealer holds
+ * the issue on its infrastructure path with Runner's reason shown.
+ * `reason` is Runner's own explanation, sanitized to one bounded line.
+ */
+export class RunnerUnschedulableError extends Error {
+  readonly code = "unschedulable";
+  readonly reason: string;
+  constructor(reason: string) {
+    const clean = String(reason ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 500);
+    super(`unschedulable: ${clean || "Runner cannot schedule this job on any node"}`);
+    this.name = "RunnerUnschedulableError";
+    this.reason = clean || "Runner cannot schedule this job on any node";
+  }
+}
+
+/** True for a Runner `unschedulable` submit rejection, including plain coded errors from injected clients. */
+export function isRunnerUnschedulableError(err: unknown): boolean {
+  if (err instanceof RunnerUnschedulableError) return true;
+  if (!(err instanceof Error) || err instanceof RunnerTransientError) return false;
+  const code = (err as { code?: unknown }).code;
+  return code === "unschedulable" || /^unschedulable:/.test(err.message);
+}
+
+/** Runner's unschedulable explanation carried by a typed (or plain coded) error. */
+export function runnerUnschedulableReason(err: unknown): string {
+  if (err instanceof RunnerUnschedulableError) return err.reason;
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return message.replace(/^unschedulable:\s*/, "").trim();
+}
+
 export const RUNNER_BIN_ENV = "AGENT_DEALER_RUNNER_BIN";
 const RUNNER_OWNER_ENV = "AGENT_RUNNER_OWNER_ID";
 const RUNNER_GRANT_ID_ENV = "AGENT_RUNNER_GRANT_ID";
@@ -472,9 +508,10 @@ export interface RunnerDispatcherConfig {
  * Authenticated dispatcher configuration, read from the environment at call
  * time. The CLI itself owns authentication against the dispatcher
  * (`AGENT_RUNNER_OWNER_ID` + `AGENT_RUNNER_GRANT_REFERENCE`, optionally
- * `AGENT_RUNNER_GRANT_ID` / leader configuration); Dealer additionally needs
- * the owner + grant ids to stamp the v1 job's owner isolation fields, so a
- * missing owner/grant id fails closed here before any invocation. A
+ * `AGENT_RUNNER_GRANT_ID` / leader configuration). The v2 job carries no
+ * owner/grant fields (Runner's submit door derives them from the grant),
+ * but Dealer still fails closed here when the CLI's authentication
+ * variables are missing, before any invocation. A
  * `leader:<name>` owner derives its grant id exactly as the Runner CLIs do
  * (`grant-leader-<name>-edit-1`) unless `AGENT_RUNNER_GRANT_ID` overrides.
  */
@@ -600,17 +637,20 @@ function runnerTempRefContract(job: RunnerJobV1): string {
 }
 
 /**
- * Map a Dealer `RunnerJobV1` onto the agent-runner v1 wire job. Owner
- * isolation is stamped from the authenticated dispatcher configuration
- * (owner + grant binding), never from the job; the workspace is the
- * disposable repo checkout at the exact base SHA (no coordinator local
- * path rides the job); placement labels/capabilities ride in constraints.
+ * NOT-1414: map a Dealer `RunnerJobV1` onto the agent-runner contract-v2
+ * wire job (the copy in this repo's `contract/`). Dealer decides the job
+ * content; Runner-known facts (owner, grant, account, idempotency,
+ * createdAt) are taken from the authenticated grant at Runner's submit
+ * door and are never stamped here. The workspace is the disposable repo
+ * checkout at the exact base SHA (no coordinator local path rides the
+ * job). The dispatcher `config` is accepted for call compatibility but no
+ * longer contributes wire fields.
  * Exported for fixture inspection of the production mapping.
  */
-export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig): RunnerWireJobLike {
+export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConfig): RunnerWireJobLike {
   // agent-runner has no trusted command-executor role: its nodes ignore
-  // dealerJob and launch an agent from job.prompt. A verification job
-  // submitted here could therefore never produce trusted per-command
+  // the audit record and launch an agent from job.prompt. A verification
+  // job submitted here could therefore never produce trusted per-command
   // outcomes — refuse it before any wire job exists (fail closed; the
   // coordinator's verification gate blocks instead of advancing on an
   // agent's say-so). See RunnerVerificationUnsupportedError.
@@ -630,7 +670,12 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
   if (placement === "host:mac" && job.role !== "developer") {
     throw new Error(`unsafe portable runner placement: only developer coding attempts may target host:mac, got role ${job.role}`);
   }
-  const capabilities = assertRunnerCapabilities(job.capabilities, placement === "host:mac");
+  // Declared capabilities still guard unsafe portable inputs at build
+  // time (see resolveRunnerPlacement); v2 carries no capabilities field —
+  // placement is the only routing input beyond client/model. No node pin
+  // (NOT-1401): the host routes to Macs and Runner's placement evaluator
+  // enforces each node's live client/model capabilities (NOT-1400).
+  assertRunnerCapabilities(job.capabilities, placement === "host:mac");
   const mode: "edit" | "readonly" = job.deckGrantProfile === "edit" ? "edit" : "readonly";
   const repository = canonicalRunnerRepository(job.repo);
   const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
@@ -642,81 +687,37 @@ export function toRunnerWireJob(job: RunnerJobV1, config: RunnerDispatcherConfig
   // be a detached checkout with no branch the fenced push may publish to.
   // Readonly reviewer jobs publish nothing, so their scope is the exact
   // detached base SHA checkout.
-  const workspace: Record<string, unknown> = {
-    ref: mode === "edit" ? tempBranch : (pinnedSha ?? tempBranch),
-  };
+  const workspace: Record<string, unknown> = {};
   if (repository) workspace.repository = repository;
+  workspace.ref = mode === "edit" ? tempBranch : (pinnedSha ?? tempBranch);
   if (pinnedSha) workspace.sha = pinnedSha;
-  const constraints: Record<string, unknown> = {
-    capabilities,
-    labels: { host: placement === "host:mac" ? "mac" : "vps" },
-  };
-  if (placement === "host:mac") {
-    // No node pin (NOT-1401): the host label routes to Macs and Runner's
-    // placement evaluator enforces each node's live client/model
-    // capabilities (NOT-1400) — Dealer holds no static Mac/model list.
-    constraints.remote = true;
-  }
-  // One predicate for both effort positions (top-level and dealerJob):
-  // effort rides the wire only as a non-empty string. Null, "" and
-  // whitespace-only all count as unset — Runner refuses a present-but-null
-  // (or blank) effort as invalid_job — so they are omitted entirely and
-  // the node applies its runtime default. A set value is sent trimmed.
+  // Model and effort each ride the wire in exactly one place (top-level),
+  // only as a non-empty string: v2 requires a non-empty string whenever
+  // the property is present, so null/"" /whitespace count as unset and are
+  // omitted entirely (the node applies its runtime default). A set value
+  // is sent trimmed. There is no second audit copy to disagree with them.
+  const wireModel = typeof job.model === "string" && job.model.trim() ? job.model.trim() : null;
   const wireEffort = typeof job.effort === "string" && job.effort.trim() ? job.effort.trim() : null;
   return {
-    contractVersion: "1.0.0",
-    id: job.jobId,
-    idempotencyKey: job.jobId,
-    owner: { kind: config.ownerId.startsWith("leader:") ? "leader" : "dealer", id: config.ownerId },
+    contractVersion: "2.0.0",
+    id: `dealer:${job.attemptId}`,
     // The node selects its launch adapter from clientId (see
-    // RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME) and reads job.model /
-    // job.effort for the model and reasoning-effort pins (NOT-1389: effort
-    // is a top-level wire field now, not only audit data in dealerJob).
-    // Effort is included ONLY when set to a non-empty string: agent-runner
-    // requires a non-empty string whenever the property is present, so
-    // serializing effort:null would turn a valid submission into an
-    // invalid_job failure. Unset effort is omitted (runtime default), here
-    // and in dealerJob below.
+    // RUNNER_LAUNCH_RUNTIME_BY_DEALER_RUNTIME).
     clientId: launchRuntime,
-    accountId: config.accountId,
-    prompt: job.prompt + runnerTempRefContract(job),
     mode,
     deckId,
-    ...(wireEffort ? { effort: wireEffort } : {}),
-    profileId: `dealer-${job.role}-${mode}`,
     workspace,
-    constraints,
-    resumeAffinity: null,
-    outbox: [`job-events:${job.jobId}`],
-    callback: { ref: `dealer:${job.jobId}` },
-    requiredScopes: [mode === "edit" ? "job.edit" : "job.readonly"],
-    grantId: config.grantId,
-    createdAt: Date.now(),
-    // Lossless Dealer job fields, carried for dispatcher storage/audit.
-    // The node does NOT select behavior from these (runtime selection is
-    // clientId above; the model/effort pins are the top-level job.model /
-    // job.effort fields) — and verification jobs never reach the wire at
-    // all (see the refusal at the top).
-    // (realBranch is coordinator-only and deliberately not sent.)
-    // Runner's job contract: `model`, when present, must be a non-empty
-    // string; an agent with no model (e.g. Claude Dev, CLI default) omits
-    // it. Sending `model: null` fails every such job at node launch
-    // ("run setup failed: model must be a non-empty string when present").
-    ...(typeof job.model === "string" && job.model.trim() ? { model: job.model } : {}),
-    dealerJob: {
+    prompt: job.prompt + runnerTempRefContract(job),
+    ...(wireModel ? { model: wireModel } : {}),
+    ...(wireEffort ? { effort: wireEffort } : {}),
+    // Placement rides only a Mac developer attempt; every other attempt
+    // takes Runner's default host. No `result`: Dealer judges its own
+    // reports. Permission narrowing is implied by `mode`.
+    ...(placement === "host:mac" ? { placement: { host: "mac", remote: true } } : {}),
+    audit: {
       role: job.role,
-      runtime: job.runtime,
-      model: job.model,
-      // Runner's dealerJob contract (SCHEMAS.dealerJob): effort is an
-      // effort pin, omitted when unset (null/blank) — a null effort is
-      // refused at submit, exactly like the top-level field above.
-      ...(wireEffort ? { effort: wireEffort } : {}),
-      permissionPolicy: job.permissionPolicy,
       issueId: job.issueId,
       attemptId: job.attemptId,
-      deckCorrelationId: job.deckCorrelationId,
-      ...(job.expectedSha !== undefined ? { expectedSha: job.expectedSha } : {}),
-      ...(job.commands !== undefined ? { commands: [...job.commands] } : {}),
     },
   };
 }
@@ -914,9 +915,11 @@ async function runRunnerCli(
     const e = err as { code?: unknown; stdout?: unknown; stderr?: unknown; killed?: unknown };
     const stderrText = typeof e.stderr === "string" ? e.stderr : "";
     let code: string | null = null;
+    let message: string | null = null;
     try {
-      const parsed = JSON.parse(stderrText.trim()) as { error?: { code?: unknown } };
+      const parsed = JSON.parse(stderrText.trim()) as { error?: { code?: unknown; message?: unknown } };
       if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+      if (typeof parsed?.error?.message === "string" && parsed.error.message.trim()) message = parsed.error.message;
     } catch {
       // Non-JSON stderr: classify by spawn failure below.
     }
@@ -934,6 +937,12 @@ async function runRunnerCli(
         `runner ${args[0] ?? "job"} failed: job_not_found`,
         args[0] === "status" || args[0] === "cancel" ? (args[1] ?? null) : null
       );
+    }
+    if (code === "unschedulable") {
+      // NOT-1414: Runner rejected the job as unschedulable on every node.
+      // Carry Runner's own reason (message) to the hold path; never a
+      // transient retry.
+      throw new RunnerUnschedulableError(message ?? "Runner cannot schedule this job on any node");
     }
     throw new Error(`runner ${args[0] ?? "job"} failed: ${code}`);
   }
@@ -1675,6 +1684,10 @@ export function createRemoteSpawn(
         try {
           submitted = await client.submit(newJob);
         } catch (err) {
+          // NOT-1414: an unschedulable rejection is terminal for this job
+          // content — no node can run it, so resubmitting (or adopting by
+          // poll) would only loop. Surface it to the infrastructure hold.
+          if (isRunnerUnschedulableError(err)) throw err;
           // Ambiguous outcome: the Runner may have accepted before the
           // response was lost. Adopt the same idempotent job by id when it
           // is queryable; retry transient submit failures against the same
@@ -1765,6 +1778,7 @@ export function createRemoteSpawn(
             try {
               resubmitted = await client.submit(resumableJob);
             } catch (submitErr) {
+              if (isRunnerUnschedulableError(submitErr)) throw submitErr;
               const adopted = await queryRunnerJob(client, jobId, cursor);
               if (adopted) {
                 resubmitted = adopted;

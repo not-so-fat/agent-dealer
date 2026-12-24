@@ -48,7 +48,11 @@ import { readLatestVisualQa } from "./visual-qa.js";
 import { readRedFirstProof } from "./red-first.js";
 import { guidanceForNextSession } from "./guidance.js";
 import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
-import { reviewerSpawnDispatcher } from "./runner-spawn.js";
+import {
+  isRunnerUnschedulableError,
+  reviewerSpawnDispatcher,
+  runnerUnschedulableReason,
+} from "./runner-spawn.js";
 import {
   incompleteReviewReason,
   parseReviewerResult,
@@ -1050,9 +1054,14 @@ export async function runReviewerEffect(
       // crashed" without this. Null when nothing classifies, which keeps that fallback.
       return {
         kind: "session_failed",
-        reason: spawned.runner?.status === "failed" && spawned.runner.reason?.startsWith("run setup failed:")
-          ? "run setup failed: Runner reviewer could not start"
-          : classifyRunnerLogFailure(spawned.logPath, runtime) ?? undefined,
+        // NOT-1414: preserve an unschedulable reason verbatim so routing
+        // holds with Runner's explanation instead of a generic setup label.
+        reason:
+          spawned.runner?.status === "failed" && spawned.runner.reason?.startsWith("run setup failed: unschedulable:")
+            ? spawned.runner.reason.slice(0, 1000)
+            : spawned.runner?.status === "failed" && spawned.runner.reason?.startsWith("run setup failed:")
+              ? "run setup failed: Runner reviewer could not start"
+              : classifyRunnerLogFailure(spawned.logPath, runtime) ?? undefined,
       };
     }
 
@@ -1097,6 +1106,13 @@ export async function runReviewerEffect(
     // crashed", no pid, no agent.started). Surface the setup error instead. Paths
     // that already set a reason (usage cap, runtime-auth classification, deck
     // failure) return above and keep theirs.
+    // NOT-1414: an unschedulable Runner submit holds (routing) with
+    // Runner's reason instead of the generic could-not-start label.
+    if (isRunnerUnschedulableError(err)) {
+      const reason = `run setup failed: unschedulable: ${runnerUnschedulableReason(err).slice(0, 500)}`;
+      console.error("[coordinator] reviewer attempt unschedulable on Runner", { issueId: issue.id, sessionId, round, err });
+      return { kind: "session_failed", reason };
+    }
     const message = err instanceof Error ? err.message : String(err);
     const reason = `Reviewer session could not start: ${message.slice(0, 300)}`;
     console.error("[coordinator] reviewer session could not start", { issueId: issue.id, sessionId, round, err });

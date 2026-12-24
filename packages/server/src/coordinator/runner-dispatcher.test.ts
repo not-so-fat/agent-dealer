@@ -3,8 +3,8 @@
 // Transport fixture matrix for the production Runner dispatcher adapter:
 // `runnerCliJobClient` (the client `getRunnerJobClient()` returns with no
 // test override) drives `createRemoteSpawn` against a fake `agent-runner`
-// executable that speaks the real Runner wire contract — the v1 job shape
-// (protocol SCHEMAS.job required fields), the `v1.<base64url>` cursor
+// executable that speaks the real Runner wire contract — the v2 job shape
+// (NOT-1414: the closed contract/ schema), the `v1.<base64url>` cursor
 // encoding, sequenced events with log/status/artifact/terminal kinds, and the
 // SubmitClient result shapes the CLI prints for submit / status --cursor /
 // cancel. Terminal events carry ONLY status/reason/exitCode (the protocol's
@@ -17,14 +17,14 @@
 // the remote, exactly as in production. The fake also runs the real
 // Runner placement + adapter-selection contract at submit: advertised
 // nodes carry only `read`/`write` capabilities (as the production node
-// service enrolls), a job is claimable only when every requested
-// capability is advertised AND its host label matches the node's (tailnet
+// service enrolls), a job is claimable only when its host placement
+// matches the node's (absent placement defaults to vps; tailnet
 // Mac nodes additionally require the remote opt-in), and the node's
 // launch adapter is selected from `job.clientId` when it names a launch
 // runtime (`claude`/`codex`/`cursor`/`muse`), otherwise the node default
 // (`claude`). There is NO verification special case: like the real node,
 // the fake launches a simulated agent from `job.prompt` and never reads
-// `dealerJob.commands` — so a verification job can never produce trusted
+// verification commands — so a verification job can never produce trusted
 // per-command outcomes over this transport (see the fail-closed test).
 // The real dispatcher binary and any live service are never used:
 // the fake is a short Node script in a temp dir, selected through
@@ -36,12 +36,14 @@
 // forwarding, bounded lost-lease / terminal-failure handling (one submit,
 // terminal result, no resubmit loop), unavailable-dispatcher behaviour
 // (transient submit retries on the persisted job id, abort-bounded, never a
-// local fallback), missing-auth fail-closed, owner isolation (the fake
-// rejects jobs whose owner/grant does not match the authenticated env, and
+// local fallback), missing-auth fail-closed, authentication (the fake
+// rejects submissions when the grant-reference env is absent, and
 // the adapter never forwards ambient secret env to the CLI child), the
-// placement matrix (explicit portable coding attempts -> host:mac; control,
-// queue/stall, role-pinned and local-path work -> host:vps; unsafe portable
-// inputs rejected before any submission), and that only the fenced temp ref
+// placement matrix (explicit portable coding attempts -> placement
+// host:mac; control, role-pinned and local-path work -> no placement;
+// unsafe portable inputs rejected before any submission), an
+// `unschedulable` submit rejection surfacing Runner's reason exactly once
+// (NOT-1414), and that only the fenced temp ref
 // `refs/heads/runner/<issue>/<attempt>` is returned for coordinator import.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -64,6 +66,7 @@ const {
   RunnerConfigError,
   RunnerTransientError,
   RunnerUnknownStatusError,
+  RunnerUnschedulableError,
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   getRunnerJobClient,
@@ -189,16 +192,17 @@ const LAUNCH_RUNTIMES = ["claude", "codex", "cursor", "muse"];
 // model-capable VPS node never claims a host:mac job. Returns the claiming
 // node id or null.
 function evaluatePlacement(job) {
-  const required = (job.constraints && job.constraints.capabilities) || [];
-  const jobLabels = (job.constraints && job.constraints.labels) || {};
-  const effectiveLabels = { host: "vps", ...jobLabels };
+  // v2 (NOT-1414): placement is the only routing label; capabilities ride
+  // no longer (every fixture node advertises read/write). The effective
+  // host defaults to vps when placement is absent — explicit host labels
+  // are never broadened.
+  const jobHost = job.placement && job.placement.host ? job.placement.host : "vps";
   const jobModel = job.model === undefined ? null : job.model;
   for (const node of fleetNodes()) {
-    if (!required.every((cap) => node.capabilities.includes(cap))) continue;
     if (node.clients && !node.clients.includes(job.clientId)) continue;
     if (node.models && !node.models.includes(jobModel)) continue;
-    if (node.tailnet && !(job.constraints && job.constraints.remote === true)) continue;
-    if (!Object.entries(effectiveLabels).every(([k, v]) => node.labels[k] === v)) continue;
+    if (node.tailnet && !(job.placement && job.placement.remote === true)) continue;
+    if (node.labels.host !== jobHost) continue;
     return node.nodeId;
   }
   return null;
@@ -206,7 +210,8 @@ function evaluatePlacement(job) {
 // Node adapter selection (service.js): the launch runtime named by
 // job.clientId wins; anything else falls back to the node default.
 function adapterRuntimeFor(job) { return LAUNCH_RUNTIMES.includes(job.clientId) ? job.clientId : "claude"; }
-const REQUIRED_JOB_FIELDS = ["contractVersion","id","idempotencyKey","owner","clientId","accountId","prompt","mode","deckId","profileId","workspace","constraints","resumeAffinity","outbox","callback","requiredScopes","grantId","createdAt"];
+const REQUIRED_JOB_FIELDS = ["contractVersion","id","clientId","prompt","mode","deckId","workspace"];
+const V2_JOB_FIELDS = new Set([...REQUIRED_JOB_FIELDS, "model", "effort", "wakeTarget", "result", "placement", "outboxReturn", "resumeSessionId", "audit"]);
 function load(name, fallback) { try { return JSON.parse(fs.readFileSync(path.join(STATE_DIR, name), "utf8")); } catch { return fallback; } }
 function save(state) { fs.writeFileSync(path.join(STATE_DIR, "state.json"), JSON.stringify(state, null, 2)); }
 function fail(code, message) { process.stderr.write(JSON.stringify({ error: { code, message } }) + "\\n"); process.exit(1); }
@@ -246,7 +251,7 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
     return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1, failure: { stderrTail: "bad model" } })];
   }
   // No verification special case: the node launches an agent from
-  // job.prompt (simulated here) and never executes dealerJob.commands.
+  // job.prompt (simulated here) and never executes verification commands.
   if (job.mode === "edit") {
     let prep;
     try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
@@ -273,25 +278,25 @@ if (command === "submit") {
   const jobPath = jobFlag >= 0 ? argv[jobFlag + 1] : undefined;
   const job = JSON.parse(fs.readFileSync(jobPath, "utf8"));
   for (const field of REQUIRED_JOB_FIELDS) { if (!(field in job)) fail("invalid_job", "job missing field " + field); }
-  if (job.contractVersion !== "1.0.0") fail("invalid_job", "contractVersion must be 1.0.0");
-  if (!job.dealerJob || typeof job.dealerJob.role !== "string") fail("invalid_job", "job missing lossless dealerJob.role");
-  // Runner's published job contract (agent-runner protocol.js validateJob;
-  // the node's launch validator enforces the same rule): an optional top-level
+  for (const field of Object.keys(job)) { if (!V2_JOB_FIELDS.has(field)) fail("invalid_job", "unknown top-level job field: " + field); }
+  if (job.contractVersion !== "2.0.0") fail("invalid_job", "contractVersion must be 2.0.0");
+  // Runner's published v2 job contract: an optional top-level
   // model must be a non-empty string when present. null is "present".
   if (job.model !== undefined && (typeof job.model !== "string" || job.model.length === 0)) fail("invalid_job", "model must be a non-empty string when present");
-  // Same contract for effort (agent-runner #70): whenever present — top-level
-  // or inside dealerJob — effort must be a non-empty string; null/blank is
-  // invalid_job, so an unset effort must be omitted, never serialized.
+  // Same contract for effort: whenever present it must be a non-empty
+  // string; null/blank is invalid_job, so an unset effort must be omitted.
   if (job.effort !== undefined && (typeof job.effort !== "string" || !job.effort.trim())) fail("invalid_job", "effort must be a non-empty string when present");
-  if (job.dealerJob && job.dealerJob.effort !== undefined && (typeof job.dealerJob.effort !== "string" || !job.dealerJob.effort.trim())) fail("invalid_job", "dealerJob.effort must be a non-empty string when present");
-  if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
-  if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
   const scripts = load("scripts.json", {});
   const script = scripts[job.id] ?? scripts.default ?? "success";
+  if (script === "unschedulable") {
+    state.unschedulableSubmits = (state.unschedulableSubmits ?? 0) + 1;
+    save(state);
+    fail("unschedulable", "no node can run " + job.clientId + " with model " + (job.model ?? "default"));
+  }
   const placedNodeId = evaluatePlacement(job);
   const adapterRuntime = adapterRuntimeFor(job);
-  let run = Object.values(state.runs).find((r) => r.job.idempotencyKey === job.idempotencyKey && r.job.owner.id === job.owner.id);
+  let run = Object.values(state.runs).find((r) => r.job.id === job.id);
   if (!run) {
     run = { job, script, placedNodeId, adapterRuntime, events: eventsFor(job, script, placedNodeId, adapterRuntime), calls: 0 };
     state.runs[job.id] = run;
@@ -301,12 +306,12 @@ if (command === "submit") {
   run.cancelled = run.cancelled ?? false;
   save(state);
   const snap = snapshot(job.id, run.cancelled ? { ...run, status: "canceled" } : run);
-  process.stdout.write(JSON.stringify({ jobId: job.id, runId: job.id, status: "queued", reason: "awaiting-capacity", seq: 1, cursor: encodeCursor(job.id, 0), wakeTarget: job.callback && job.callback.ref }) + "\\n");
+  process.stdout.write(JSON.stringify({ jobId: job.id, runId: job.id, status: "queued", reason: "awaiting-capacity", seq: 1, cursor: encodeCursor(job.id, 0), wakeTarget: job.wakeTarget }) + "\\n");
 } else if (command === "status") {
   const jobId = argv[1];
   const run = state.runs[jobId];
   if (!run) fail("job_not_found", "job not found");
-  if (run.job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
+  if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   const cursorFlag = argv.indexOf("--cursor");
   let afterSeq = 0;
   if (cursorFlag >= 0) { const decoded = decodeCursor(argv[cursorFlag + 1]); if (decoded.jobId !== jobId) fail("invalid_job", "cursor job mismatch"); afterSeq = decoded.afterSeq; }
@@ -327,7 +332,7 @@ if (command === "submit") {
   const jobId = argv[1];
   const run = state.runs[jobId];
   if (!run) fail("job_not_found", "job not found");
-  if (run.job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
+  if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   run.cancelled = true;
   run.cancelCalls = (run.cancelCalls ?? 0) + 1;
   save(state);
@@ -481,10 +486,11 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.ok(run, "fake dispatcher received the job");
   assert.equal(run.submitAttempts, 1);
   const wire = run.job;
+  assert.equal(wire.contractVersion, "2.0.0", "NOT-1414: the wire job is contract v2");
   assert.equal(wire.id, `dealer:${session.id}`);
-  assert.equal(wire.idempotencyKey, `dealer:${session.id}`);
-  assert.equal(wire.owner.id, OWNER_ID);
-  assert.equal(wire.grantId, GRANT_ID);
+  for (const field of ["idempotencyKey", "owner", "grantId", "accountId", "profileId", "requiredScopes", "constraints", "dealerJob"]) {
+    assert.equal(field in wire, false, `v2 wire job carries no retired v1 field ${field}`);
+  }
   assert.equal(wire.mode, "edit");
   // The node selects its launch adapter from clientId: a Claude attempt
   // must name the claude launch runtime there, not a Dealer catch-all.
@@ -495,36 +501,30 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.equal(wire.deckId, "deck-fixture-1");
   assert.equal("effort" in wire, false, "unset effort is omitted from the wire job (agent-runner rejects effort:null)");
   assert.equal(run.placedNodeId, "node-vps-1", "placement evaluator claimed the job on the VPS node");
-  assert.deepEqual(wire.requiredScopes, ["job.edit"]);
   assert.equal(wire.workspace.repository, "acme/app");
   // Real workspace contract: ref is the credential/publish scope (the temp
   // branch the node may push to); sha pins the checkout. Never both=base SHA.
   assert.equal(wire.workspace.ref, `runner/${issue.id}/${session.id}`);
   assert.equal(wire.workspace.sha, BASE_SHA);
-  // Lossless Dealer fields ride the wire for the node (role/runtime/…).
-  assert.equal(wire.dealerJob.role, "developer");
-  assert.equal(wire.dealerJob.runtime, "claude_code");
-  assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, true);
+  // NOT-1414: audit identity rides the wire; runtime/model/effort/policy
+  // no longer have a second copy to disagree with the top-level fields.
+  assert.deepEqual(wire.audit, { role: "developer", issueId: issue.id, attemptId: session.id });
   // An agent with no model (Claude Dev: CLI default) sends no top-level
   // model at all; Runner rejects a present-but-null model.
   assert.equal("model" in wire, false, "unset model is omitted, never sent as null");
-  // Same for effort inside dealerJob: Runner refuses `dealerJob.effort: null`.
-  assert.equal("effort" in wire.dealerJob, false, "unset dealerJob.effort is omitted, never sent as null");
+  assert.equal("effort" in wire, false, "unset effort is omitted, never sent as null");
   // NOT-1392 AC1: the job builder sends no grant or MCP material — the
-  // assigned deck rides as wire.deckId only (owner grantId above is the
-  // dispatcher owner binding, not Deck grant material). No Deck grant
+  // assigned deck rides as wire.deckId only. No Deck grant
   // token/payload, MCP config path, or MCP env ever reaches the wire.
   assert.equal(wire.deckId, "deck-fixture-1", "Runner passes the assigned deck directly");
   for (const key of ["deckGrant", "deckGrantPayload", "mcpConfigPath", "mcpConfig", "mcpEnv", "grantToken"]) {
     assert.equal(key in wire, false, `wire job carries no ${key}`);
-    assert.equal(key in wire.dealerJob, false, `dealerJob carries no ${key}`);
+    assert.equal(key in wire.audit, false, `audit carries no ${key}`);
   }
   assert.doesNotMatch(JSON.stringify(wire), /x-agent-deck-grant/, "no Deck grant header material on the wire");
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal("weight" in wire, false);
-  assert.equal("maxDurationMs" in wire.constraints, false);
-  assert.equal(wire.constraints.labels.host, "vps", "default attempts stay pinned to host:vps");
-  assert.equal(wire.constraints.remote, undefined);
+  assert.equal("placement" in wire, false, "default attempts carry no placement (Runner default host)");
   // Only the fenced temp ref is an authorized publish target in the prompt contract.
   assert.match(wire.prompt, new RegExp(`refs/heads/runner/${issue.id}/${session.id}`));
   assert.match(wire.prompt, /never push/i);
@@ -548,6 +548,22 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.ok(!JSON.stringify(state).includes(GRANT_REFERENCE), "grant reference value is never recorded by the adapter output");
 });
 
+test("an unschedulable submit rejection surfaces Runner's reason once, with no resubmit loop", async () => {
+  const { issue, session } = attemptSession();
+  writeScripts({ [`dealer:${session.id}`]: "unschedulable" });
+  await assert.rejects(
+    remoteSpawn()(spawnInputFor(session.id, issue.id)),
+    (err: any) =>
+      err instanceof RunnerUnschedulableError &&
+      err.code === "unschedulable" &&
+      /no node can run claude/.test(err.reason),
+    "unschedulable surfaces as a typed error carrying Runner's reason"
+  );
+  const state = readState();
+  assert.equal(state.unschedulableSubmits, 1, "exactly one submit — no resubmit loop");
+  assert.equal(state.runs[`dealer:${session.id}`], undefined, "the rejected job was never accepted");
+});
+
 test("runtime mapping: codex, cursor and muse attempts select their node launch adapter via clientId", async () => {
   const cases: Array<{ runtime: string; launch: string }> = [
     { runtime: "codex_local", launch: "codex" },
@@ -561,7 +577,7 @@ test("runtime mapping: codex, cursor and muse attempts select their node launch 
     const run = readState().runs[`dealer:${session.id}`];
     assert.equal(run.job.clientId, c.launch, `${c.runtime} names launch runtime ${c.launch} in clientId`);
     assert.equal(run.adapterRuntime, c.launch, `node selected the ${c.launch} adapter`);
-    assert.equal(run.job.dealerJob.runtime, c.runtime, "Dealer runtime preserved losslessly in dealerJob");
+    assert.equal("dealerJob" in run.job, false, "v2 carries no dealerJob runtime copy");
     assert.equal(run.placedNodeId, "node-vps-1");
   }
   // A pinned model rides the wire as the node's model pin.
@@ -571,15 +587,15 @@ test("runtime mapping: codex, cursor and muse attempts select their node launch 
     assert.equal(result.exitCode, 0);
     const run = readState().runs[`dealer:${session.id}`];
     assert.equal(run.job.model, "gpt-5.6-sol", "pinned model is the top-level wire model");
-    assert.equal(run.job.dealerJob.model, "gpt-5.6-sol");
+    assert.equal(run.job.audit.model, undefined, "model rides only at the top level, never in audit");
   }
-  // A frozen-profile effort still rides dealerJob.effort.
+  // A frozen-profile effort rides the top-level effort field.
   {
     const { issue, session } = attemptSession();
     const result = await remoteSpawn()(spawnInputFor(session.id, issue.id, { runtime: "codex_local", effort: "medium" }));
     assert.equal(result.exitCode, 0);
     const run = readState().runs[`dealer:${session.id}`];
-    assert.equal(run.job.dealerJob.effort, "medium");
+    assert.equal(run.job.effort, "medium");
   }
   // An unknown runtime fails closed before submission instead of silently
   // falling through to the node default adapter.
@@ -911,10 +927,9 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   assert.equal(portableResult.runner?.headSha, remoteRefSha(`refs/heads/runner/${portable.issue.id}/${portable.session.id}`));
   const portableRun = readState().runs[`dealer:${portable.session.id}`];
   const portableWire = portableRun.job;
-  assert.equal(portableWire.constraints.labels.host, "mac");
-  assert.equal(portableWire.constraints.remote, true);
-  assert.equal(portableWire.constraints.affinityNodeId, undefined, "Dealer sends no static node pin");
-  assert.deepEqual(portableWire.constraints.capabilities, ["read", "write"]);
+  assert.deepEqual(portableWire.placement, { host: "mac", remote: true });
+  assert.equal(portableWire.placement.nodeId, undefined, "Dealer sends no static node pin");
+  assert.equal("constraints" in portableWire, false, "v2 carries no constraints block");
   assert.equal(portableRun.placedNodeId, "node-mac-1", "the Mac without Meta remains eligible for supported (default-model) work");
   assert.equal(portableRun.adapterRuntime, "claude");
 
@@ -927,7 +942,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   );
   assert.equal(emberResult.exitCode, 0);
   const emberRun = readState().runs[`dealer:${ember.session.id}`];
-  assert.equal(emberRun.job.constraints.labels.host, "mac");
+  assert.equal(emberRun.job.placement.host, "mac");
   assert.equal(emberRun.job.model, "muse-ember-1.1");
   assert.equal(emberRun.placedNodeId, "node-mac-meta", "Runner placed Ember on the eligible Meta-capable Mac");
 
@@ -960,7 +975,7 @@ test("placement matrix: portable coding attempt matches host:mac; control and lo
   const opResult = await remoteSpawn()(opInput);
   assert.equal(opResult.exitCode, 0);
   const opRun = readState().runs[`dealer:${operator.session.id}`];
-  assert.equal(opRun.job.constraints.labels.host, "vps");
+  assert.equal(opRun.job.placement, undefined, "control work carries no placement (Runner default host)");
   assert.equal(opRun.placedNodeId, "node-vps-1", "placement evaluator claimed control work on the VPS node");
 });
 
@@ -990,8 +1005,8 @@ test("unsafe portable inputs are rejected before any submission", async () => {
 });
 
 test("verification over the production CLI client fails closed: agent-runner has no trusted command executor", async () => {
-  // The real agent-runner node ignores dealerJob and launches an agent
-  // with job.prompt; it never executes dealerJob.commands itself. So a
+  // The real agent-runner node ignores the audit record and launches an
+  // agent with job.prompt; it never executes verification commands itself. So a
   // verification job over this transport could only report whatever the
   // agent voluntarily emitted — never a trusted VerificationJobV1 result.
   // The production adapter therefore refuses the submission before any
@@ -1215,26 +1230,23 @@ if (argv[0] === "submit") {
     // Wire mapping: top-level effort carries the frozen profile effort; the
     // deck is the attempt's real deck, never a hard-coded fallback.
     const wire = toRunnerWireJob(baseJob, config);
+    assert.equal(wire.contractVersion, "2.0.0", "wire job is contract v2");
     assert.equal(wire.effort, "high", "top-level effort on the wire job");
-    assert.equal((wire.dealerJob as any).effort, "high", "set effort also rides dealerJob.effort");
+    assert.equal("dealerJob" in wire, false, "effort has no second audit copy (NOT-1414)");
     assert.equal(wire.deckId, "deck-fixture-1");
     // Unset/blank effort is omitted entirely: agent-runner requires effort
     // to be a non-empty string whenever the property is present, so
     // serializing effort:null would turn a valid submission into an
-    // invalid_job failure. dealerJob omits it the same way (#377): Runner
-    // refuses `dealerJob.effort: null` too.
+    // invalid_job failure.
     const nullEffortWire = toRunnerWireJob({ ...baseJob, effort: null }, config);
     assert.equal("effort" in nullEffortWire, false, "null effort is omitted, not sent as effort:null");
-    assert.equal("effort" in (nullEffortWire.dealerJob as object), false, "null effort is omitted from dealerJob too");
     const blankEffortWire = toRunnerWireJob({ ...baseJob, effort: "" }, config);
     assert.equal("effort" in blankEffortWire, false, "blank effort is omitted, not sent as an empty string");
-    assert.equal("effort" in (blankEffortWire.dealerJob as object), false, "blank effort is omitted from dealerJob too");
-    // Whitespace-only is unset in both positions: the fake dispatcher
-    // rejects a present-but-blank effort in either spot as invalid_job, so
-    // shipping "   " there would fail an otherwise valid submission.
+    // Whitespace-only is unset: the fake dispatcher rejects a
+    // present-but-blank effort as invalid_job, so shipping "   " there
+    // would fail an otherwise valid submission.
     const spaceEffortWire = toRunnerWireJob({ ...baseJob, effort: "   " }, config);
     assert.equal("effort" in spaceEffortWire, false, "whitespace-only effort is omitted from the wire job");
-    assert.equal("effort" in (spaceEffortWire.dealerJob as object), false, "whitespace-only effort is omitted from dealerJob too");
     assert.ok(!JSON.stringify(nullEffortWire).includes('"effort"'), "serialized wire job carries no effort key at all for null effort");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: null }, config), /deck/, "missing deck is a submit error");
     assert.throws(() => toRunnerWireJob({ ...baseJob, deckId: "  " }, config), /deck/, "blank deck is a submit error");

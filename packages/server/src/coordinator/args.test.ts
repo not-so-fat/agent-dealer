@@ -11,12 +11,29 @@ test("buildDeveloperArgs for claude_code allows Bash and Write/Edit", () => {
   assert.ok(args[toolsIdx + 1].includes("Write"));
 });
 
-test("buildReviewerArgs for claude_code excludes Write/Edit/Bash and denies the send tool", () => {
+test("buildReviewerArgs for claude_code exposes Bash only for the nine read-only git prefixes and denies the send tool", () => {
+  // NOT-1414: local read-only Claude takes Runner's profile — Bash is available
+  // (--tools) so reviewers can run `git diff --no-ext-diff -M <base> <head>`, but
+  // --permission-mode dontAsk plus an allow-list of exactly the nine read-only
+  // git prefixes is the only Bash pre-approval; no plain `Bash` approval.
   const args = buildReviewerArgs("claude_code", "review the diff");
-  const toolsIdx = args.indexOf("--allowedTools");
-  assert.ok(!args[toolsIdx + 1].includes("Write"));
-  assert.ok(!args[toolsIdx + 1].includes("Edit"));
-  assert.ok(!args[toolsIdx + 1].split(",").includes("Bash"));
+  const allowed = args[args.indexOf("--allowedTools") + 1];
+  assert.ok(!allowed.includes("Write"));
+  assert.ok(!allowed.includes("Edit"));
+  assert.ok(!allowed.split(",").includes("Bash"), "no blanket Bash approval");
+  const gitRules = allowed.split(",").filter((entry) => entry.startsWith("Bash(git "));
+  assert.deepEqual(gitRules, [
+    "Bash(git status:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(git merge-base:*)",
+    "Bash(git diff:*)",
+    "Bash(git show:*)",
+    "Bash(git log:*)",
+    "Bash(git cat-file:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git blame:*)",
+  ]);
+  assert.equal(args[args.indexOf("--permission-mode") + 1], "dontAsk");
   assert.ok(args.includes("--disallowedTools"));
 });
 
@@ -59,7 +76,10 @@ test("buildReviewerArgs for claude_code hard-removes write tools via --tools and
   const hardTools = args[args.indexOf("--tools") + 1].split(",");
   assert.ok(!hardTools.includes("Write"));
   assert.ok(!hardTools.includes("Edit"));
-  assert.ok(!hardTools.includes("Bash"));
+  // NOT-1414: Bash is available for the nine read-only git prefixes only —
+  // dontAsk (below) denies every other Bash command, and --allowedTools carries
+  // no blanket Bash approval (asserted in the git-prefix test above).
+  assert.ok(hardTools.includes("Bash"));
   assert.ok(args.includes("--restricted"));
   assert.equal(args[args.indexOf("--permission-mode") + 1], "dontAsk");
   assert.equal(args[args.indexOf("--permission-prompts") + 1], "none");

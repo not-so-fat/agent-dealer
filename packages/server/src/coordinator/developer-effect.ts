@@ -48,8 +48,10 @@ import { developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult
 import {
   developerSpawnDispatcher,
   importSpawnedRunnerRef,
+  isRunnerUnschedulableError,
   portableCodingAttemptFields,
   resolveRunnerBaseSha,
+  runnerUnschedulableReason,
 } from "./runner-spawn.js";
 import {
   ensureWorktreeDeps,
@@ -3181,6 +3183,13 @@ export async function runDeveloperEffect(
     // adapter_failure: the session did start, run, and possibly commit, so calling
     // it "could not start" would feed a false reason into the retry prompt.
     if (!sessionStarted) {
+      // NOT-1414: a Runner `unschedulable` submit rejection holds the issue
+      // (routing) with Runner's reason instead of retrying the same job.
+      if (isRunnerUnschedulableError(err)) {
+        const reason = `run setup failed: unschedulable: ${runnerUnschedulableReason(err).slice(0, 500)}`;
+        console.error("[coordinator] developer attempt unschedulable on Runner", { issueId: issue.id, sessionId, round, err });
+        return { kind: "session_failed", reason };
+      }
       const message = err instanceof Error ? err.message : String(err);
       const reason = `Developer session could not start: ${message.slice(0, 300)}`;
       console.error("[coordinator] developer session could not start", { issueId: issue.id, sessionId, round, err });

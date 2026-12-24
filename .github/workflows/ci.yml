@@ -106,6 +106,12 @@ jobs:
       - name: Version consistency
         run: npm run release:check
 
+      # NOT-1414: Dealer's copied Runner contract v2 (contract/) must match
+      # the pinned Runner package hash once it ships contract/; until then
+      # the check prints a visible warning and verifies the recorded hash.
+      - name: Runner contract v2 copy
+        run: npm run check:runner-contract
+
       # NOT-1085 r3: no separate Type check step. Every workspace build runs
       # tsc over the same program a typecheck would (shared and server emit
       # via tsc, web via tsc -b), and tsc exits non-zero on any type error,

@@ -26,11 +26,37 @@ const DENY_SEND_TOOL = "mcp__agent-deck__call_service_tool";
 // load-bearing restriction; --allowedTools below is kept so --permission-mode dontAsk
 // (which denies anything not pre-approved) still lets the legitimate calls through.
 const WRITE_BUILTIN_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
-const READ_ONLY_BUILTIN_TOOLS = "Read,Glob,Grep,Skill";
+// NOT-1414: local read-only Claude takes the same profile as Runner's
+// read-only adapter — Bash is available (--tools) and the review contract
+// can run `git diff --no-ext-diff --no-textconv -M <base> <head>`, but
+// --permission-mode dontAsk denies every Bash command except the nine
+// read-only git prefixes pre-approved in --allowedTools below. There is
+// deliberately no blanket `Bash` entry in the read-only allow-list.
+const READ_ONLY_BUILTIN_TOOLS = "Read,Glob,Grep,Skill,Bash";
+const READ_ONLY_ALLOWED_BUILTIN_TOOLS = "Read,Glob,Grep,Skill";
+export const READ_ONLY_GIT_PREFIXES = [
+  "status",
+  "rev-parse",
+  "merge-base",
+  "diff",
+  "show",
+  "log",
+  "cat-file",
+  "ls-files",
+  "blame",
+] as const;
+export const READ_ONLY_GIT_BASH_RULES: string[] = READ_ONLY_GIT_PREFIXES.map(
+  (sub) => `Bash(git ${sub}:*)`
+);
 
 function claudeToolSets(policy: PermissionPolicy): { builtins: string; allowed: string } {
-  const builtins = policy.worktreeWrite ? WRITE_BUILTIN_TOOLS : READ_ONLY_BUILTIN_TOOLS;
-  return { builtins, allowed: `${builtins},${DECK_READ_TOOLS}` };
+  if (policy.worktreeWrite) {
+    return { builtins: WRITE_BUILTIN_TOOLS, allowed: `${WRITE_BUILTIN_TOOLS},${DECK_READ_TOOLS}` };
+  }
+  return {
+    builtins: READ_ONLY_BUILTIN_TOOLS,
+    allowed: `${READ_ONLY_ALLOWED_BUILTIN_TOOLS},${READ_ONLY_GIT_BASH_RULES.join(",")},${DECK_READ_TOOLS}`,
+  };
 }
 
 function claudeDisallowedTools(policy: PermissionPolicy): string[] {

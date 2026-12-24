@@ -257,6 +257,23 @@ export function infraAttemptsRemain(
 }
 
 /**
+ * NOT-1414: Runner rejected the submit as `unschedulable` — no node can run
+ * this attempt's runtime/model/placement. Retrying the same job content
+ * would only resubmit into the same rejection, so both role routes hold
+ * for a human (policy_escalation) immediately, with Runner's reason shown,
+ * instead of spending the infra-retry budget.
+ */
+export const RUNNER_UNSCHEDULABLE_REASON_PREFIX = "run setup failed: unschedulable:";
+
+export function isRunnerUnschedulableReason(reason: string | null | undefined): boolean {
+  return typeof reason === "string" && reason.startsWith(RUNNER_UNSCHEDULABLE_REASON_PREFIX);
+}
+
+function runnerUnschedulableHoldReason(reason: string): string {
+  return `${reason} Runner cannot schedule this attempt on any node for its runtime; holding for a human instead of retrying it.`;
+}
+
+/**
  * NOT-313: the one definition of "is there CI-repair budget left", mirroring
  * {@link infraAttemptsRemain}. Absent counters read as a fresh default budget.
  */
@@ -440,9 +457,18 @@ export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLi
       // gate so we do not burn attempts 3–4 on a branch that never moved.
       // NOT-368: a high-confidence runtime auth failure with a still-failing (or already
       // spent) probe parks for login remediation instead of charging infra.
+      // NOT-1414: an unschedulable Runner submit holds immediately — no
+      // retry can change which nodes exist.
+      const reason = infraFailureReason(outcome);
+      if (isRunnerUnschedulableReason(reason)) {
+        return {
+          next: "human_action",
+          actionType: "policy_escalation",
+          reason: runnerUnschedulableHoldReason(reason),
+        };
+      }
       const authPark = routeHighConfidenceAuthFailure(limits);
       if (authPark) return authPark;
-      const reason = infraFailureReason(outcome);
       if (!infraAttemptsRemain(limits)) {
         return {
           next: "human_action",
@@ -725,6 +751,14 @@ export function routeReviewerOutcome(
           ? (outcome.reason ??
             "Reviewer session failed, timed out, its worktree checkout failed, or its output was unparseable.")
           : (outcome.reason ?? "Review publication to GitHub failed.");
+      // NOT-1414: same unschedulable hold as the developer route.
+      if (outcome.kind === "session_failed" && isRunnerUnschedulableReason(reason)) {
+        return {
+          next: "human_action",
+          actionType: "policy_escalation",
+          reason: runnerUnschedulableHoldReason(reason),
+        };
+      }
       return infraAttemptsRemain(limits)
         ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason }
         : { next: "human_action", actionType: "policy_escalation", reason: `${reason} (infra-attempt limit reached).` };
