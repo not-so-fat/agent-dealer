@@ -157,7 +157,19 @@ test("NOT-1442: deck health rows — missing, offline, Runner-refused, cleared, 
   const r6 = await healthForAgent(fresh, true, new Map(), true, null, NO_GITHUB);
   assert.deepEqual(deckCodes(r6.issues), []);
 
-  for (const r of [r1, r2, r3, r4, r5, r6]) {
+  // Row 7 (repair round 2): a non-deck failure whose text merely mentions a
+  // refusal code (e.g. in an appended stderr tail) is NOT a deck refusal —
+  // only a leading `<code>:` (NOT-1361 format) or a structured code counts.
+  const mentionDeck = randomUUID();
+  const mentionAgent = createAgent({ name: "stderr-mention", runtime: "claude_code", deckId: mentionDeck });
+  addAgentSession(mentionAgent, mentionDeck, {
+    kind: "refused",
+    reason: "adapter_exit: worker crashed; stderr mentioned deck_key_missing: no key here",
+  });
+  const r7 = await healthForAgent(mentionAgent, true, new Map(), true, null, NO_GITHUB);
+  assert.deepEqual(deckCodes(r7.issues), [], "a mid-text mention of a refusal code is not deck_refused");
+
+  for (const r of [r1, r2, r3, r4, r5, r6, r7]) {
     assert.equal(
       r.issues.some((i) => (i.code as string) === "deck_unauthorized"),
       false,

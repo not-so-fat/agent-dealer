@@ -27,7 +27,7 @@ import {
   checkAgentDeckMcpRegistration,
   type AgentDeckMcpRegistration,
 } from "./agent-deck.js";
-import { listWorkerSessionsForAgent } from "../repository/worker-sessions.js";
+import { listWorkerSessionDeckEvidenceForAgent } from "../repository/worker-sessions.js";
 import { parseProfileSnapshot } from "@agent-dealer/shared";
 import { isCapacityRecheckReason } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
@@ -740,11 +740,15 @@ const RUNNER_DECK_REFUSAL_CODES = ["deck_bind_failed", "deck_key_missing"] as co
 type RunnerDeckRefusalCode = (typeof RUNNER_DECK_REFUSAL_CODES)[number];
 
 function refusalFromText(text: string): { code: RunnerDeckRefusalCode; reason: string } | null {
+  // Repair round 2: only a LEADING `<code>:` counts (the NOT-1361 persisted
+  // format) — a code merely mentioned later in the text (e.g. in an appended
+  // stderr tail of an unrelated failure) is not a Runner deck refusal.
+  const trimmed = text.trimStart();
   for (const code of RUNNER_DECK_REFUSAL_CODES) {
-    const at = text.indexOf(code);
-    if (at === -1) continue;
-    const rest = text
-      .slice(at + code.length)
+    if (!trimmed.startsWith(code)) continue;
+    const after = trimmed.slice(code.length);
+    if (after !== "" && !/^\s*:/.test(after)) continue;
+    const rest = after
       .replace(/^\s*:\s*/, "")
       .split(/["\n]/)[0]!
       .trim();
@@ -808,7 +812,7 @@ export function deckRefusedIssueForAgent(agent: AgentProfile): AgentHealthIssue 
   if (!agent.deckId) return null;
   let sessions;
   try {
-    sessions = listWorkerSessionsForAgent(agent.id);
+    sessions = listWorkerSessionDeckEvidenceForAgent(agent.id);
   } catch {
     return null;
   }
