@@ -368,6 +368,15 @@ node --import ./scripts/test/preload.mjs --import tsx --test \
 ```
 
 (or `npm test -w @agent-dealer/server -- runner-real-outcomes`.)
+Red-first proof (recorded in the PR): with the classification fixes
+reverted to the pre-fix base (`15c9fdb`, the head test file kept), row 4
+fails — actual `session_failed` (`adapter_exit: adapter exited 1`),
+expected `usage_capped` — and row 11 fails — `runnerSetupFailed` actual
+`undefined`, expected `true`. At head both rows pass (12/12). The
+reviewer effect carries the same coded-setup-failure classification
+(`isRunnerSetupFailureCode`) but no fixture row drives a readonly job to
+a workspace-prep failure; that half is untested against the real Runner
+under the one-fixture scope.
 It needs Node ≥ 22.5 (Runner persists via `node:sqlite`); CI's
 `setup-node` 22.x satisfies this. The Runner package resolves like
 `scripts/check-runner-contract.mjs`: `AGENT_DEALER_RUNNER_PACKAGE_DIR`,
