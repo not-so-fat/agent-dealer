@@ -232,8 +232,14 @@ left alone (origin is the better artifact), and a rejected push surfaces as the 
 
 ## "Waiting for Agent Deck" — a deck outage is a wait, not a failed attempt (NOT-136)
 
-Every deck-bound session preflights Agent Deck (`get_bound_deck` + every configured
-playbook) before it spawns. That preflight used to have one failure mode, so a deck that was
+> Developer and reviewer jobs run through the Runner and no longer preflight Agent Deck from
+> the coordinator: the Runner job carries the agent's deck and the worker binds it through the
+> local MCP header, with no grant (Agent Deck 4.0.0, NOT-1393). A deck the worker cannot bind
+> surfaces as the Runner failure `deck_bind_failed`. The preflight below now runs only for the
+> coordinator-local probes (Muse capability check, reviewer browser probe).
+
+A coordinator-side preflight checks Agent Deck (`get_bound_deck` + every configured
+playbook) before a session spawns. That preflight used to have one failure mode, so a deck that was
 merely *restarting* looked identical to a deck that had rejected the session. On 2026-09-16
 that cost a healthy round its entire infra budget in nine seconds: four reviewer attempts at
 `12:01:55`–`12:02:04`, all `preflight failed: fetch failed`, none with a pid or a log path —

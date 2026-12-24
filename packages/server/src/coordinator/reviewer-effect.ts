@@ -78,7 +78,6 @@ import {
   roleWorktreePathForResolution,
   resolveCheckoutBaseBranch,
 } from "../adapters/managed-repo.js";
-import { prepareWorkerDeckConnection, releaseWorkerDeckConnection, type DeckToolCaller } from "../adapters/agent-deck-bind.js";
 import { pollPrChecksDetailed, realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
 import { getOrAssignSessionCorrelationId, getWorkerSession, patchRunningSession } from "../repository/worker-sessions.js";
 import { sessionIdleTimeoutMs } from "./session-timeouts.js";
@@ -170,11 +169,6 @@ export interface ReviewerEffectDeps {
   diffShortstat?: typeof diffShortstat;
   spawn: ReviewerSpawn;
   github: GithubAdapter;
-  /** Test-only seam: fake `get_bound_deck` so a deckId-bearing profile can exercise the
-   * real deck-connection path without a reachable Agent Deck. */
-  deckCallTool?: DeckToolCaller;
-  /** NOT-1338: grant issuer override (tests inject a fake authority; production defaults). */
-  grantIssuer?: import("../runners/scoped-grant.js").WorkerDeckGrantIssuer;
   /** Test-only seam: fake Visual run lookup + artifact downloads so tests stage
    * fixture files without a reachable GitHub. Defaults to the `github`
    * adapter's NOT-384 methods. */
@@ -535,11 +529,6 @@ export async function runReviewerEffect(
 
   let worktreePath: string;
   let result: ReviewerResult;
-  let workerAuthority: {
-    mcpConfigPath: string;
-    mcpEnv?: Record<string, string>;
-    deckGrant?: import("../runners/scoped-grant.js").ScopedDeckGrant;
-  } | null = null;
   let repoPath: string;
   let baseBranch: string;
   // NOT-1087 operator round: this attempt's evidence resolution, lifted out
@@ -594,7 +583,6 @@ export async function runReviewerEffect(
     }
   };
   try {
-   try {
     const checkout = await ensureIssueRepoCheckout(issue.repo);
     repoPath = checkout.repoPath;
     baseBranch = resolveCheckoutBaseBranch(issue.baseBranch, checkout);
@@ -625,36 +613,15 @@ export async function runReviewerEffect(
         reason: "Agent profile has no Agent Deck — workers never start without one",
       };
     }
-    {
-      const prepared = await prepareWorkerDeckConnection({
-        deckId: snapshot.deckId,
-        worktreePath,
-        runtime,
-        policy,
-        correlationId: deckCorrelationId,
-        verifyCallTool: deps.deckCallTool,
-        // NOT-1338: requested from Deck locally.
-        profile: "readonly",
-        sessionId,
-        grantIssuer: deps.grantIssuer,
-      });
-      if (!prepared.ok) {
-        await bestEffortRemove(repoPath, worktreePath);
-        // NOT-136: see developer-effect — unreachable deck defers, deck errors still fail.
-        return prepared.kind === "deck_unavailable"
-          ? { kind: "deck_unavailable", reason: prepared.reason }
-          : { kind: "deck_failure", reason: prepared.reason };
-      }
-      workerAuthority = {
-        mcpConfigPath: prepared.mcpConfigPath,
-        mcpEnv: prepared.mcpEnv,
-        // NOT-1338: scoped grant — headers carry it, spawn consumes it, release revokes it.
-        deckGrant: prepared.deckGrant,
-      };
-      milestone("deck.connected", `Reviewer · deck connected (round ${round})`, {
-        deckId: snapshot.deckId,
-      });
-    }
+    // NOT-1392 / NOT-1393: no coordinator-side deck setup on the Runner path —
+    // the same as the developer. The Runner job carries the assigned deck
+    // (the profile's deckId) and the worker binds it through the local MCP
+    // header; Agent Deck 4.0.0 retired per-run grants, so there is no grant
+    // mint, preflight, per-attempt MCP config, or grant cleanup here. The
+    // reviewer asserts the fixed binding in-session (get_bound_deck ID check).
+    milestone("deck.connected", `Reviewer · deck connected (round ${round})`, {
+      deckId: snapshot.deckId,
+    });
 
     if (taskBriefIsComplete(taskSnapshot)) {
       milestone("brief.resolved", `Reviewer · brief ready (Task/AC complete)`, {
@@ -889,14 +856,8 @@ export async function runReviewerEffect(
         prompt,
         cwd: worktreePath,
         timeoutMs: reviewerEffectConfig.sessionTimeoutMs,
-        mcpConfigPath: workerAuthority?.mcpConfigPath,
-        mcpEnv: workerAuthority?.mcpEnv,
-        // NOT-1338: scoped grant — spawn validates + terminally consumes it.
         deckId: snapshot.deckId,
-        deckGrant: workerAuthority?.deckGrant,
-        grantIssuer: deps.grantIssuer,
-        requireDeckGrant: true,
-        deckGrantProfile: "readonly",
+        jobProfile: "readonly",
         // NOT-1302: remote leased-job context (ignored by the local spawn).
         // A reviewer publishes nothing, so no ref import follows a remote
         // review — the fenced outbox transcript carries the verdict.
@@ -1010,15 +971,6 @@ export async function runReviewerEffect(
       durationMs: Date.now() - spawnStartedAt,
       ...usage,
     });
-
-    // See developer-effect.ts's identical release: the worker's own subprocess has
-    // exited, so its deck MCP config has no further legitimate use, and (cursor) its
-    // worktree-local MCP config must be gone well before this worktree could ever be
-    // reused — don't wait for this function's own return to clean it up.
-    if (workerAuthority) {
-      await releaseWorkerDeckConnection(workerAuthority);
-      workerAuthority = null;
-    }
 
     const usageCap = recordUsageCapFromLog(spawned.logPath, runtime, Date.now(), {
       observedAccountKey: workerAccountKey,
@@ -1244,11 +1196,5 @@ export async function runReviewerEffect(
   } catch {
     await bestEffortRemove(repoPath, worktreePath);
     return { kind: "publish_failed" };
-  }
-  } finally {
-    // See developer-effect.ts's identical finally: the worker's subprocess is done (or
-    // never started) by every path through this function, so its per-attempt MCP config
-    // is cleaned up here.
-    if (workerAuthority) await releaseWorkerDeckConnection(workerAuthority);
   }
 }

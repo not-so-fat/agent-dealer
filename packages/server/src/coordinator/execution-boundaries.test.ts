@@ -80,10 +80,6 @@ after(() => {
 });
 
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-}));
 
 async function makeIssue(opts: { devDeckId?: string | null } = {}): Promise<string> {
   const dev = createAgent({
@@ -196,7 +192,7 @@ test("developer happy path: one setup, one agent-process, one validation interva
   const issueId = await makeIssue();
   const github = fakeGithub();
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: committingSpawn, github }));
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn(), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn(), github }));
   startWorkflow(issueId);
   await runCoordinatorTick({ leaseOwner: "pump-dev" });
   await drainCoordinator();
@@ -240,7 +236,7 @@ test("reviewer happy path: one setup, one agent-process, one validation interval
   const issueId = await makeIssue();
   const github = fakeGithub();
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: committingSpawn, github }));
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn(), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn(), github }));
   startWorkflow(issueId);
   await runCoordinatorTick({ leaseOwner: "pump-dev" });
   await drainCoordinator();

@@ -137,8 +137,6 @@ const devSpawn: SpawnFn = async (input) => {
   // assertion here is what a skipped-CI draft head hid (repair round 2).
   assert.equal(input.mcpConfigPath, undefined, "no MCP config material on the developer spawn");
   assert.equal(input.mcpEnv, undefined, "no MCP env material on the developer spawn");
-  assert.equal(input.deckGrant, undefined, "no scoped grant on the developer spawn");
-  assert.equal(input.deckGrantPayload, undefined, "no Runner grant payload on the developer spawn");
   fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented v1\n");
   git(input.cwd, "add", ".");
   git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement widget");
@@ -165,7 +163,11 @@ function reviewerTranscript(baseSha: string, headSha: string): string {
 }
 
 const reviewerSpawn: ReviewerSpawnFn = async (input) => {
-  assert.ok(input.mcpConfigPath, "a deckId-bearing profile must hand the worker a materialized Agent Deck MCP config");
+  // Agent Deck 4.0.0 (NOT-1393): like the developer, the reviewer spawn carries
+  // only the profile deckId — the Runner job binds it by the local MCP header.
+  assert.equal(input.deckId, DECK_ID, "the reviewer spawn carries the profile deckId");
+  assert.equal(input.mcpConfigPath, undefined, "no MCP config material on the reviewer spawn");
+  assert.equal(input.mcpEnv, undefined, "no MCP env material on the reviewer spawn");
   const { baseSha, headSha } = shasFromPrompt(input.prompt);
   return { exitCode: 0, transcript: reviewerTranscript(baseSha, headSha), logPath: "/dev/null", timedOut: false };
 };
@@ -202,18 +204,6 @@ function fakeGithub(): GithubFn {
     }};
   return adapter;
 }
-
-/** Tracks every get_bound_deck verify so the test can prove the profile's deckId reached
- * the launch deck-connection path, not just the profile snapshot. */
-const deckVerifyCalls: string[] = [];
-import { deckGrantChannelResult } from "./test-support/deck-grant-channel.js";
-const fixtureDeckCallTool = async (name: string, args: Record<string, unknown> = {}) => {
-  const grant = deckGrantChannelResult(name, args);
-  if (grant) return grant;
-  assert.equal(name, "get_bound_deck");
-  deckVerifyCalls.push(name);
-  return { content: [{ type: "text", text: JSON.stringify({ id: DECK_ID }) }] };
-};
 
 async function getEphemeralPort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -287,7 +277,7 @@ test(
       runDeveloperEffect(ctx, { spawn: devSpawn, github })
     );
     registerEffectHandler("reviewer", (ctx) =>
-      runReviewerEffect(ctx, { spawn: reviewerSpawn, github, deckCallTool: fixtureDeckCallTool })
+      runReviewerEffect(ctx, { spawn: reviewerSpawn, github })
     );
 
     const app = Fastify({ logger: false });
@@ -410,15 +400,6 @@ test(
     const branch = `issue-${issueId}`;
     const remoteHead = git(remote, "rev-parse", branch);
     assert.equal(final.issue.headSha, remoteHead);
-
-    // Agent Deck bind evidence: the reviewer session's coordinator-side
-    // get_bound_deck verify ran exactly once (NOT-106 launch-fixed path).
-    // NOT-1392: the developer session no longer runs a coordinator preflight
-    // — its fixed binding is asserted in-session via the prompt's
-    // get_bound_deck gate (covered in prompts.test.ts/developer-effect.test.ts),
-    // so only the reviewer call lands here.
-    assert.equal(deckVerifyCalls.length, 1);
-    assert.ok(deckVerifyCalls.every((n) => n === "get_bound_deck"));
 
     // Sanity: the work items this scenario actually created are exactly one developer
     // round and one reviewer round — a genuine single-pass happy path, no repair loop.

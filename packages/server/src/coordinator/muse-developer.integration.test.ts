@@ -608,8 +608,6 @@ test("NOT-1392: developer spawn carries only the profile deckId — no grant/MCP
   assert.equal(seen.input?.deckId, TEST_DECK_ID, "profile deckId is the only Deck input");
   assert.equal(seen.input?.mcpConfigPath, undefined, "no MCP config material");
   assert.equal(seen.input?.mcpEnv, undefined, "no MCP env material");
-  assert.equal(seen.input?.deckGrant, undefined, "no scoped grant minted or sent");
-  assert.equal(seen.input?.deckGrantPayload, undefined, "no Runner grant payload");
   assert.match(seen.input?.prompt ?? "", /call the approved get_bound_deck first/);
   assert.match(seen.input?.prompt ?? "", /Stop before inspecting or changing the task on a wrong or missing ID/);
   assert.doesNotMatch(seen.input?.prompt ?? "", /bind_workspace\(\{/);

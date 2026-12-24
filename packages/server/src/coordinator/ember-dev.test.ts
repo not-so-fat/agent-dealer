@@ -144,14 +144,14 @@ test("NOT-1256/NOT-1315: the Ember Dev profile submits as a Runner job with no c
   assert.equal(captured.length, 1);
   const job = captured[0] as {
     runtime: string; model: string | null; role: string; prompt: string;
-    permissionPolicy: unknown; deckGrantProfile: string;
+    permissionPolicy: unknown; jobProfile: string;
   };
   assert.equal(job.runtime, "claude_code");
   assert.equal(job.model, MUSE_CODE_EMBER_MODEL, "Ember model rides the job (Runner applies the Meta overlay)");
   assert.equal(job.role, "developer");
   assert.equal(job.prompt, "ember prompt\n");
   assert.deepEqual(job.permissionPolicy, snapshot.permissionPolicy);
-  assert.equal(job.deckGrantProfile, "edit");
+  assert.equal(job.jobProfile, "edit");
   const wire = JSON.stringify(job);
   assert.ok(!wire.includes(FAKE_META_KEY), "Meta key never reaches the wire");
   assert.ok(!wire.includes("ambient-anthropic-sentinel-NOT1256"), "ambient Anthropic key never reaches the wire");

@@ -44,12 +44,13 @@ import { RunnerSilence } from "./session-timeouts.js";
 //
 // Every signed-in runtime attempt goes through its permitted per-job
 // profile: runtime/model/effort/policy/deckId come from the frozen profile
-// snapshot the effect already passes to spawn, the Deck grant profile is
+// snapshot the effect already passes to spawn, the job profile is
 // `edit` for developer/operator and `readonly` for reviewer, and `repo`
 // restricts the job's credentials to the attempt's repository. NOT-1392:
-// the Runner passes the assigned deck (profile deckId — the only Deck
-// input) directly; no scoped grant token, grant payload, or MCP material
-// is ever put on the job and the job builder makes no grant call.
+// the Runner job carries the assigned deck (profile deckId — the only Deck
+// input) and the worker binds it through the local MCP header. Dealer does
+// no Deck authorization (Agent Deck 4.0.0, NOT-1393): no grant and no MCP
+// material ever rides the job.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -77,7 +78,6 @@ import type {
   DeveloperSpawnResult,
   ReviewerSpawn,
 } from "./spawn.js";
-import type { DeckJobGrantProfile } from "../adapters/agent-deck-grant.js";
 
 const runGit = promisify(execFile);
 
@@ -300,7 +300,7 @@ export interface RunnerJobV1 {
   permissionPolicy: PermissionPolicy;
   deckId: string | null;
   deckCorrelationId: string | null;
-  deckGrantProfile: DeckJobGrantProfile;
+  jobProfile: "readonly" | "edit";
   prompt: string;
   timeoutMs: number;
   /** Verification jobs only (NOT-1303): the exact SHA the commands must run —
@@ -653,7 +653,7 @@ function runnerTempRefContract(job: RunnerJobV1): string {
     // jobs); kept fail-closed so no wire job can claim otherwise.
     throw new RunnerVerificationUnsupportedError();
   }
-  if (job.deckGrantProfile === "edit") {
+  if (job.jobProfile === "edit") {
     return [
       "",
       "---",
@@ -713,7 +713,7 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
   // (NOT-1401): the host routes to Macs and Runner's placement evaluator
   // enforces each node's live client/model capabilities (NOT-1400).
   assertRunnerCapabilities(job.capabilities, placement === "host:mac");
-  const mode: "edit" | "readonly" = job.deckGrantProfile === "edit" ? "edit" : "readonly";
+  const mode: "edit" | "readonly" = job.jobProfile === "edit" ? "edit" : "readonly";
   const repository = canonicalRunnerRepository(job.repo);
   const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
   const pinnedShaRaw = job.expectedSha ?? job.baseSha;
@@ -1459,10 +1459,10 @@ export function resolveRunnerBaseSha(
 function assertRemoteProfile(input: DeveloperSpawnInput, role: RunnerJobRole): void {
   if (!input.issueId) throw new Error("remote runner spawn requires the issue id (temp-ref fence)");
   if (!input.repo) throw new Error("remote runner spawn requires the attempt repo (credential scope)");
-  const expected: DeckJobGrantProfile = role === "reviewer" ? "readonly" : "edit";
-  if (input.deckGrantProfile && input.deckGrantProfile !== expected) {
+  const expected: "readonly" | "edit" = role === "reviewer" ? "readonly" : "edit";
+  if (input.jobProfile && input.jobProfile !== expected) {
     throw new Error(
-      `remote runner spawn profile mismatch: role ${role} requires the ${expected} per-job profile, got ${input.deckGrantProfile}`
+      `remote runner spawn profile mismatch: role ${role} requires the ${expected} per-job profile, got ${input.jobProfile}`
     );
   }
 }
@@ -1495,7 +1495,7 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     permissionPolicy: input.policy,
     deckId: input.deckId ?? null,
     deckCorrelationId: input.deckCorrelationId ?? null,
-    deckGrantProfile: role === "reviewer" ? "readonly" : "edit",
+    jobProfile: role === "reviewer" ? "readonly" : "edit",
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
     placement,

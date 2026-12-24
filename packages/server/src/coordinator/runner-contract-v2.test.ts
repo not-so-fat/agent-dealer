@@ -64,7 +64,7 @@ function dealerJobFromVector(vector: any): any {
     permissionPolicy: dj.permissionPolicy,
     deckId: input.deckId,
     deckCorrelationId: dj.deckCorrelationId ?? null,
-    deckGrantProfile: input.mode === "edit" ? "edit" : "readonly",
+    jobProfile: input.mode === "edit" ? "edit" : "readonly",
     prompt: input.prompt,
     timeoutMs: 60_000,
     placement: input.constraints?.labels?.host === "mac" ? "host:mac" : "host:vps",
@@ -206,7 +206,7 @@ test("an attempt with no model produces a job with no model key and no null anyw
     permissionPolicy: roleCeiling("reviewer"),
     deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
     deckCorrelationId: null,
-    deckGrantProfile: "readonly",
+    jobProfile: "readonly",
     prompt: "Review the change.",
     timeoutMs: 60_000,
   };

@@ -430,7 +430,7 @@ interface VJob {
   commands: string[];
   runtime?: string | null;
   permissionPolicy?: { worktreeWrite: boolean; publishReview: boolean; outboundMutation: boolean; resolveHumanAction: boolean };
-  deckGrantProfile?: string;
+  jobProfile?: string;
   prompt?: string;
   timeoutMs: number;
 }
@@ -662,7 +662,7 @@ test("NOT-1303: verification offloads to a Runner job pinned to SHA; matching re
     { worktreeWrite: false, publishReview: false, outboundMutation: false, resolveHumanAction: false },
     "verification job cannot write the worktree or publish"
   );
-  assert.equal(job.deckGrantProfile, "readonly");
+  assert.equal(job.jobProfile, "readonly");
   assert.match(job.prompt ?? "", /verification/, "verification job prompt names its job");
   assert.ok(virtualSleeps.length > 0 && virtualSleeps.every((ms) => ms === 250), "polling waits go through the injected virtual scheduler, never real timers");
   assert.deepEqual(okRunner.gets.map((g) => g.cursor), [0, 1, 2], "stream resumes from the event cursor without refetching delivered events");

@@ -89,7 +89,6 @@ const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js"
 const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import("../capacity/live-probe.js");
 const { clearAllRuntimeAvailability } = await import("../repository/runtime-availability.js");
 const { managedRepoPath } = await import("../adapters/managed-repo.js");
-const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
 
 type DeveloperOutcome = Awaited<ReturnType<typeof runDeveloperEffect>>;
 type ReviewerOutcome = Awaited<ReturnType<typeof runReviewerEffect>>;
@@ -540,9 +539,6 @@ function fakeGithub() {
 
 type FakeGithub = ReturnType<typeof fakeGithub>;
 
-const okDeckCallTool = withDeckGrantChannel(async () => ({
-  content: [{ type: "text" as const, text: JSON.stringify({ id: DECK_UUID, name: "test-deck" }) }],
-}));
 
 let agentCounter = 0;
 function makeEffectIssue(opts: { model?: string | null } = {}): string {
@@ -844,7 +840,7 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     const { spawn, capture } = remoteSpawnForRow();
     let outcome: ReviewerOutcome | undefined;
     registerEffectHandler("reviewer", async (ctx) => {
-      outcome = await runReviewerEffect(ctx, { spawn: spawn as never, github: github as never, deckCallTool: okDeckCallTool as never });
+      outcome = await runReviewerEffect(ctx, { spawn: spawn as never, github: github as never });
       return outcome;
     });
     await pump(1);

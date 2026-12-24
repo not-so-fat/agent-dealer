@@ -26,7 +26,7 @@ interface RunnerJobV1 {
   permissionPolicy: unknown;
   deckId: string | null;
   deckCorrelationId: string | null;
-  deckGrantProfile: string;
+  jobProfile: string;
   prompt: string;
   timeoutMs: number;
 }
@@ -1890,7 +1890,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         timeoutMs: 60_000,
         logPath: path.join(root, `${sessionId}.ndjson`),
         signal: ctx.signal,
-        deckGrantProfile: "edit" as const,
+        jobProfile: "edit" as const,
       };
       let spawned;
       try {
@@ -1938,7 +1938,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
     assert.equal(job.version, 1);
     assert.equal(job.repo, "acme/app", "credentials are restricted to the attempt repo");
     assert.equal(job.runtime, "claude_code");
-    assert.equal(job.deckGrantProfile, "edit");
+    assert.equal(job.jobProfile, "edit");
     assert.match(job.ref, /^refs\/heads\/runner\//);
     assert.equal((job as unknown as Record<string, unknown>).deckGrant, undefined, "no local bearer is sent to the Runner");
     const devItem = listWorkItemsForIssue(issueId).find((w) => w.kind === "developer")!;
@@ -2063,7 +2063,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         cwd: worker2,
         timeoutMs: 60_000,
         logPath: predLog,
-        deckGrantProfile: "edit" as const,
+        jobProfile: "edit" as const,
       };
       const predSpawn = remoteSpawn(predInput);
       await waitFor(() => fake.submits.some((j) => j.jobId === `dealer:${predSession.id}`), "predecessor submit", 5000);
@@ -2137,7 +2137,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         cwd: worker2,
         timeoutMs: 60_000,
         logPath: succLog,
-        deckGrantProfile: "edit" as const,
+        jobProfile: "edit" as const,
         runnerJobId: payload2.runnerResume?.jobId ?? predJobId,
         runnerCursor: payload2.runnerResume?.cursor ?? 2,
         runnerPriorLogPath: payload2.runnerResume?.priorLogPath ?? predLog,
@@ -2257,12 +2257,12 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       timeoutMs: 60_000,
       logPath: path.join(root, "cancel.ndjson"),
       signal: cancelController.signal,
-      deckGrantProfile: "edit" as const,
+      jobProfile: "edit" as const,
     };
     const cancelSpawn = remoteSpawn(cancelInput);
     await waitFor(() => fake.submits.length === submitsBeforeCancel + 1, "operator submit");
     assert.equal(fake.submits[submitsBeforeCancel]!.role, "operator");
-    assert.equal(fake.submits[submitsBeforeCancel]!.deckGrantProfile, "edit");
+    assert.equal(fake.submits[submitsBeforeCancel]!.jobProfile, "edit");
     cancelController.abort();
     const cancelled = await cancelSpawn;
     assert.equal(runnerOf(cancelled)?.cancelled, true);
@@ -2282,11 +2282,11 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       cwd: worker,
       timeoutMs: 60_000,
       logPath: path.join(root, "review.ndjson"),
-      deckGrantProfile: "readonly" as const,
+      jobProfile: "readonly" as const,
     };
     const reviewerPromise = remoteSpawn(reviewerInput);
     await waitFor(() => fake.submits.length === submitsBeforeReviewer + 1, "reviewer submit");
-    assert.equal(fake.submits[submitsBeforeReviewer]!.deckGrantProfile, "readonly");
+    assert.equal(fake.submits[submitsBeforeReviewer]!.jobProfile, "readonly");
     const reviewerJob = fake.jobs.get(fake.submits[submitsBeforeReviewer]!.jobId)!;
     reviewerJob.status = "succeeded";
     reviewerJob.result = { ref: reviewerJob.job.ref, headSha, baseSha, exitCode: 0 };
@@ -2322,7 +2322,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         cwd: worker,
         timeoutMs: 60_000,
         logPath: path.join(root, "drop.ndjson"),
-        deckGrantProfile: "edit" as const,
+        jobProfile: "edit" as const,
       });
       void dropPromise.catch(() => undefined);
       await waitFor(() => fake.jobs.has(dropJobId), "dropped-response job accepted at runner", 5000);
@@ -2354,11 +2354,7 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
         queuedProfileSnapshot: (issue: unknown, kind: string) => string | null;
       };
       const { runReviewerEffect } = await import("./reviewer-effect.js");
-      const { withDeckGrantChannel } = await import("../test-support/deck-grant-channel.js");
       const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-      const okDeckCallTool = withDeckGrantChannel(async () => ({
-        content: [{ type: "text" as const, text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }) }],
-      }));
       const revAgent = createAgent({ name: `rev-not1302-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
       const devAgent = createAgent({ name: `dev-not1302-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
       const revIssueId = createIssue({
@@ -2459,7 +2455,6 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
               return { ok: true, event, usedCommentFallback: false };
             },
           } as never,
-          deckCallTool: okDeckCallTool,
         }
       );
       assert.deepEqual(

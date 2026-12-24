@@ -242,7 +242,7 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
     cwd: process.env.AGENT_DEALER_HOME!,
     timeoutMs: 60_000,
     logPath: path.join(process.env.AGENT_DEALER_HOME!, `${session.id}-runner.ndjson`),
-    deckGrantProfile: "edit",
+    jobProfile: "edit",
   } as never);
   spawnPromise.catch(() => undefined);
 
@@ -481,7 +481,7 @@ test("NOT-1308: feed reconnect, snapshot match, resync after retention, and auth
       prompt: "do the work",
       cwd: process.env.AGENT_DEALER_HOME!,
       timeoutMs: 60_000,
-      deckGrantProfile: "edit",
+      jobProfile: "edit",
     };
     const predAbort = new AbortController();
     const predPromise = csSpawn({

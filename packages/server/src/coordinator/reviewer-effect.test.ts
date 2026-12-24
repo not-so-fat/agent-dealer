@@ -59,7 +59,6 @@ function stubUnknownLiveProbe(): void {
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
-const { ScopedDeckGrant } = await import("../runners/scoped-grant.js");
 const { realDeveloperSpawn, localReviewerSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
 type SpawnFn = typeof realDeveloperSpawn;
@@ -143,15 +142,6 @@ function issueBranchName(issueId: string): string {
 /** NOT-149: agents always carry a deckId; effect tests that do not exercise Deck failures
  * inject a get_bound_deck stub that reports the test deck as bound. */
 const TEST_DECK_ID = "00000000-0000-4000-a000-000000000099";
-import { withDeckGrantChannel, deckGrantChannelResult } from "../test-support/deck-grant-channel.js";
-const okDeckCallTool = withDeckGrantChannel(async (_name: string, _args: Record<string, unknown>) => ({
-  content: [
-    {
-      type: "text" as const,
-      text: JSON.stringify({ id: TEST_DECK_ID, name: "test-deck" }),
-    },
-  ],
-}));
 
 /** NOT-1117: one shared dev/reviewer agent pair for the plain makeIssue path
  * (created once, reused by every test — agents are read-only during a run).
@@ -377,24 +367,21 @@ test("approved: the coordinator verifies the pinned SHA, publishes the review, a
   const issueId = await makeIssue();
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  let gateError: unknown;
+  let spawnInput: Parameters<ReviewerSpawnFn>[0] | undefined;
   const spawn: ReviewerSpawnFn = async (input) => {
-    const grant = input.deckGrant!;
-    const wrongDeck = new ScopedDeckGrant({ ...grant.grant, defaultDeck: "another-deck" }, grant.issuer);
-    // Stop before any child even if the real adapter accidentally accepts the wrong deck.
-    wrongDeck.consume = () => { throw new Error("wrong deck reached consumption"); };
-    try {
-      // NOT-1315: the local grant gate lives in localReviewerSpawn (probe path);
-      // production reviewer attempts are Runner jobs and never reach it.
-      await localReviewerSpawn({ ...input, deckGrant: wrongDeck });
-    } catch (error) {
-      gateError = error;
-    }
+    spawnInput = input;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
   await pump(1);
-  assert.match(String(gateError), /defaultDeck does not match the requested scope/);
+  // Agent Deck 4.0.0 (NOT-1393): Dealer does no Deck authorization. The
+  // reviewer job carries only the profile deckId (the Runner job binds it by
+  // the local MCP header) — no coordinator preflight, grant or MCP config.
+  assert.ok(spawnInput, "the reviewer job reaches spawn with no coordinator-side Deck call");
+  assert.equal(spawnInput.deckId, TEST_DECK_ID, "the reviewer job carries the profile deckId");
+  assert.equal(spawnInput.mcpConfigPath, undefined, "no MCP config material on the reviewer spawn");
+  assert.equal(spawnInput.mcpEnv, undefined, "no MCP env material on the reviewer spawn");
+  assert.equal("deckGrant" in spawnInput, false, "no grant on the reviewer spawn");
 
   const issue = getIssue(issueId)!;
   assert.equal(issue.status, "final_review");
@@ -425,7 +412,7 @@ test("NOT-575: the reviewer prompt carries the PR's live body as evidence", asyn
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
 
   assert.match(captured, /## PR body \(live — evidence pasted there counts\)/);
@@ -488,7 +475,7 @@ test("NOT-1251: reviewer-effect passes the latest red_first_proof artifact into 
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
 
   assert.match(captured, /## Red-first proof/);
@@ -539,7 +526,7 @@ test("NOT-1251: reviewer-effect renders coordinator-verified changed files for a
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
 
   assert.match(captured, /## Red-first proof/);
@@ -573,7 +560,7 @@ test("NOT-575: the reviewer prompt carries recorded operator attestations as evi
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
 
   assert.match(captured, /## Operator attestations \(recorded results count as evidence\)/);
@@ -615,7 +602,7 @@ test("draft-skip CI runs before review and the reviewer sees the result for the 
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
   const head = getIssue(issueId)!.headSha!.slice(0, 8);
   assert.ok(captured.includes(`success (at ${head})`), `expected CI success for ${head}, draft=${draft}`);
@@ -662,7 +649,7 @@ test("NOT-1403: an existing draft PR is marked ready before review and the revie
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
 
   assert.ok(
@@ -713,7 +700,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     throw new Error("gh pr ready failed");
   };
   const failedReady = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: spySpawn,
     github,
   });
@@ -734,7 +720,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
   };
   github.checksSnapshot = async () => "skipped";
   const skippedWait = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: spySpawn,
     github,
   });
@@ -756,7 +741,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     throw new Error("gh pr view failed");
   };
   const unpinnedWait = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: spySpawn,
     github,
   });
@@ -782,7 +766,7 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
       checksWaitStartedAt: waitStartedAt,
     }),
   };
-  const retried = await runReviewerEffect(retryCtx, { deckCallTool: okDeckCallTool, spawn: capturing, github });
+  const retried = await runReviewerEffect(retryCtx, { spawn: capturing, github });
   assert.equal(retried.kind, "verdict");
   assert.ok(
     captured.includes(`success (at ${headSha.slice(0, 8)})`),
@@ -813,7 +797,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     return verdictSpawn({ verdict: "approved" })(input);
   };
   const readyOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: capturingReady,
     github,
   });
@@ -853,7 +836,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     return verdictSpawn({ verdict: "approved" })(input);
   };
   const unpinnedReadyOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: spyReadySpawn,
     github,
   });
@@ -878,7 +860,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     return verdictSpawn({ verdict: "approved" })(input);
   };
   const readyRetryOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: capturingReadyRetry,
     github,
   });
@@ -914,7 +895,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     return verdictSpawn({ verdict: "approved" })(input);
   };
   const pinnedSkippedOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: spyPinnedSkippedSpawn,
     github,
   });
@@ -932,7 +912,6 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     return verdictSpawn({ verdict: "approved" })(input);
   };
   const pinnedSkippedRetryOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
-    deckCallTool: okDeckCallTool,
     spawn: capturingPinnedSkipped,
     github,
   });
@@ -965,7 +944,7 @@ test("NOT-1106: a skipped-on-draft checks poll hands off to review and the revie
     captured = input.prompt;
     return verdictSpawn({ verdict: "approved" })(input);
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturing, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: capturing, github }));
   await pump(1);
 
   const headSha = getIssue(issueId)!.headSha!;
@@ -982,7 +961,7 @@ test("same-identity fallback: GitHub rejecting APPROVE as a self-review still re
   const issueId = await makeIssue();
   const github = fakeGithub({ rejectSelfReview: true });
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
   assert.equal(getIssue(issueId)!.status, "final_review", "the internal verdict is the workflow authority, not the GitHub event");
@@ -995,7 +974,7 @@ test("session_failed: a verdict reporting SHAs that don't match the coordinator-
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: wrongShaSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: wrongShaSpawn, github }));
   await pump(1);
 
   const issue = getIssue(issueId)!;
@@ -1009,7 +988,7 @@ test("session_failed: bounded infra retry re-queues a fresh reviewer session at 
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
   const before = getIssue(issueId)!;
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: garbageSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: garbageSpawn, github }));
   await pump(1);
 
   const issue = getIssue(issueId)!;
@@ -1027,53 +1006,6 @@ test("session_failed: bounded infra retry re-queues a fresh reviewer session at 
   assert.equal(listUsageEventsForIssue(issueId).filter((u) => u.role === "reviewer").length, 1);
 });
 
-test("deck_failure: reviewer preflight preserves and routes the failing deck bind reason", async () => {
-  const deckId = "11111111-1111-4111-a111-111111111111";
-  const issueId = await makeIssue({
-    reviewerDeck: { deckId },
-  });
-  const github = fakeGithub();
-  await advanceToReviewing(issueId, github);
-  const workItem = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
-  const ctxWithLease = reviewerCtxFactory(issueId);
-  setWorkItemLease(workItem.id, "token-deck-failure");
-
-  let spawnCalled = false;
-  const outcome = await runReviewerEffect(ctxWithLease("token-deck-failure"), {
-    spawn: async (input) => {
-      spawnCalled = true;
-      return verdictSpawn({ verdict: "approved" })(input);
-    },
-    github,
-    deckCallTool: async (name, args) => {
-      const grant = deckGrantChannelResult(name, args);
-      if (grant) return grant;
-      return {
-        isError: true,
-        content: [{ type: "text", text: "deck bind refused" }],
-      };
-    },
-  });
-
-  assert.equal(spawnCalled, false, "failed deck preflight must stop before reviewer spawn");
-  assert.equal(outcome.kind, "deck_failure");
-  if (outcome.kind === "deck_failure") {
-    assert.match(outcome.reason ?? "", /deck bind refused|get_bound_deck/);
-    const routed = routeReviewerOutcome(
-      outcome,
-      { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3 },
-      getIssue(issueId)!.headSha!
-    );
-    assert.equal(routed.next, "retry_reviewer");
-    if (routed.next === "retry_reviewer") {
-      assert.equal(
-        routed.reason,
-        "Agent Deck preflight failed: get_bound_deck returned an error: deck bind refused"
-      );
-    }
-  }
-});
-
 test("publish is idempotent: re-running the effect for the same PR/head (simulating a crash before the work item's completion CAS, then recovery) does not submit a second review", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();
@@ -1085,13 +1017,13 @@ test("publish is idempotent: re-running the effect for the same PR/head (simulat
   // Realistic: the first attempt holds "token-1" while it actually runs; recovery only
   // reclaims to "token-2" for the retry afterward (simulating the crash-and-recover).
   setWorkItemLease(workItem.id, "token-1");
-  const first = await runReviewerEffect(ctxWithLease("token-1"), { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github });
+  const first = await runReviewerEffect(ctxWithLease("token-1"), { spawn: verdictSpawn({ verdict: "approved" }), github });
 
   setWorkItemLease(workItem.id, "token-2");
   // Two genuinely independent reviewer sessions can disagree (they're two separate model
   // calls over the same diff) — this is exactly what round 3 found unhandled: the loser
   // must report what the winner actually published, not its own different verdict.
-  const second = await runReviewerEffect(ctxWithLease("token-2"), { deckCallTool: okDeckCallTool,
+  const second = await runReviewerEffect(ctxWithLease("token-2"), {
     spawn: verdictSpawn({
       verdict: "changes_requested",
       findings: [{ fingerprint: "disagreement", severity: "blocking", title: "Second session found this", rationale: "..." }]}),
@@ -1120,11 +1052,11 @@ test("publish claim: a zombie holding a stale lease token can never win the publ
   const zombieCtx = ctxWithLease("old-token");
   setWorkItemLease(workItem.id, "new-token");
 
-  const zombieOutcome = await runReviewerEffect(zombieCtx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github });
+  const zombieOutcome = await runReviewerEffect(zombieCtx, { spawn: verdictSpawn({ verdict: "approved" }), github });
   assert.equal(zombieOutcome.kind, "publish_failed", "a zombie whose lease was already reclaimed must never win the claim");
   assert.equal(github.publishCallCount(), 0, "the zombie must never actually call gh, no matter how the wall-clock timing falls");
 
-  const currentOutcome = await runReviewerEffect(ctxWithLease("new-token"), { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github });
+  const currentOutcome = await runReviewerEffect(ctxWithLease("new-token"), { spawn: verdictSpawn({ verdict: "approved" }), github });
   assert.equal(currentOutcome.kind, "verdict", "the current lease holder — not the zombie — is the one that actually publishes");
   assert.equal(github.publishCallCount(), 1);
 });
@@ -1140,7 +1072,7 @@ test("publish claim: a lease that has expired but recovery hasn't swept yet is n
   // Recovery's sweep hasn't run yet, so nothing has moved this row off 'leased', but the
   // lease itself is no longer actually held by anyone.
   setWorkItemLease(workItem.id, "expired-token", -60_000);
-  const outcome = await runReviewerEffect(ctxWithLease("expired-token"), { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github });
+  const outcome = await runReviewerEffect(ctxWithLease("expired-token"), { spawn: verdictSpawn({ verdict: "approved" }), github });
 
   assert.equal(outcome.kind, "publish_failed", "an expired lease must never be treated as live, even with a matching token and status");
   assert.equal(github.publishCallCount(), 0, "an attempt resuming on an expired lease must never actually call gh");
@@ -1160,7 +1092,7 @@ test("publish claim: a stuck in-flight claim (prior holder never settles) is wai
   assert.equal(claimReviewPublication(workItem.id, "old-token"), true);
   setWorkItemLease(workItem.id, "new-token");
 
-  const outcome = await runReviewerEffect(ctxWithLease("new-token"), { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github });
+  const outcome = await runReviewerEffect(ctxWithLease("new-token"), { spawn: verdictSpawn({ verdict: "approved" }), github });
   assert.equal(outcome.kind, "publish_failed", "a claim that never settles must escalate, never silently approve");
   assert.equal(github.publishCallCount(), 0, "this attempt must never call gh while the claim is held elsewhere");
 });
@@ -1180,7 +1112,7 @@ test("publish claim: a prior claimant that recorded failure is safely reclaimed 
   recordReviewPublishFailed(workItem.id);
   setWorkItemLease(workItem.id, "new-token");
 
-  const outcome = await runReviewerEffect(ctxWithLease("new-token"), { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github });
+  const outcome = await runReviewerEffect(ctxWithLease("new-token"), { spawn: verdictSpawn({ verdict: "approved" }), github });
   assert.equal(outcome.kind, "verdict", "reclaiming a failed prior claim must let publication proceed normally");
   assert.equal(github.publishCallCount(), 1);
 });
@@ -1201,7 +1133,7 @@ test("large change follows normal approval without an operator hold", async () =
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
 
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
   assert.notEqual(getIssue(issueId)!.status, "final_review");
@@ -1235,7 +1167,6 @@ test("large change with a blocking finding still goes to repair", async () => {
   // Fixture B: model reported approved despite blocking.
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, {
-      deckCallTool: okDeckCallTool,
       spawn: verdictSpawn({ verdict: "approved", findings: [finding] }),
       github,
     })
@@ -1262,7 +1193,7 @@ test("NOT-1377: a checkout failure retries without publishing a change request",
     response.transcript = response.transcript.replace("Assessed.", "not reviewed: checkout failure — wrong HEAD");
     return response;
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
   await pump(1);
   assert.equal(github.publishCallCount(), 0);
   assert.equal(getIssue(issueId)!.infraAttempts, 1);
@@ -1280,7 +1211,7 @@ for (const operation of ["listChangedFiles", "diffShortstat"] as const) {
     setWorkItemLease(item.id, "change-set");
     let spawned = false;
     const outcome = await runReviewerEffect(ctx("change-set"), {
-      github, deckCallTool: okDeckCallTool,
+      github,
       [operation]: async () => { throw new Error("git failed"); },
       spawn: async () => { spawned = true; throw new Error("unexpected spawn"); },
     });
@@ -1309,7 +1240,7 @@ test("changes_requested: findings thread onto the issue and a fresh developer re
     return { exitCode: 0, transcript, logPath: "/dev/null", timedOut: false };
   };
   registerEffectHandler("reviewer", async (ctx) => {
-    const outcome = await runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn, github });
+    const outcome = await runReviewerEffect(ctx, { spawn, github });
     assert.equal(outcome.kind, "verdict");
     if (outcome.kind === "verdict") assert.equal(outcome.result.verdict, "changes_requested");
     return outcome;
@@ -1332,7 +1263,7 @@ test("escalated with a product scope question opens product_scope_decision", asy
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
   registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "escalated", productScopeQuestion: "Should this support X?" }), github })
+    runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "escalated", productScopeQuestion: "Should this support X?" }), github })
   );
   await pump(1);
 
@@ -1347,7 +1278,7 @@ test("escalated with no product scope question remaps to automatic repair (NOT-1
   const issueId = await makeIssue();
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "escalated" }), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "escalated" }), github }));
   await pump(1);
 
   const issue = getIssue(issueId)!;
@@ -1373,7 +1304,7 @@ test("stale: a head that moved since the reviewer was queued is re-reviewed at t
   const newHead = git(other, "rev-parse", "HEAD");
   fs.rmSync(other, { recursive: true, force: true });
 
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
   const issue = getIssue(issueId)!;
@@ -1388,7 +1319,7 @@ test("session_failed: an unparseable transcript escalates without consuming a ro
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: garbageSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: garbageSpawn, github }));
   await pump(1);
 
   const issue = getIssue(issueId)!;
@@ -1403,7 +1334,7 @@ test("session_failed: the reviewer process exits non-zero", async () => {
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: crashingReviewerSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: crashingReviewerSpawn, github }));
   await pump(1);
 
   assert.equal(getIssue(issueId)!.status, "needs_human");
@@ -1436,7 +1367,7 @@ test("NOT-733 round 7: an old-account cap result after a mid-session switch is d
       return { exitCode: 1, transcript: "boom", logPath: capLog, timedOut: false };
     };
     registerEffectHandler("reviewer", (ctx) =>
-      runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: switchThenCapCrash, github })
+      runReviewerEffect(ctx, { spawn: switchThenCapCrash, github })
     );
     await pump(1);
 
@@ -1457,7 +1388,7 @@ test("session_failed: the reviewer's own wall-clock timeout is folded into sessi
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: timedOutReviewerSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: timedOutReviewerSpawn, github }));
   await pump(1);
 
   const rev = listWorkerSessionsForIssue(issueId).find((s) => s.role === "reviewer")!;
@@ -1469,7 +1400,7 @@ test("publish_failed: gh pr review itself fails — escalates as infrastructure,
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub({ publishFails: true });
   await advanceToReviewing(issueId, github);
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
   const issue = getIssue(issueId)!;
@@ -1483,7 +1414,7 @@ test("publish_failed: the PR cannot be re-verified after the reviewer session en
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
   github.viewPr = async () => null;
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
   assert.equal(getIssue(issueId)!.status, "needs_human");
@@ -1510,7 +1441,7 @@ test("NOT-83 review: a reviewer item cancelled during worktree/deck-bind setup (
     return verdictSpawn({ verdict: "approved" })(input);
   };
 
-  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { deckCallTool: okDeckCallTool, spawn: spySpawn, github });
+  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { spawn: spySpawn, github });
   assert.equal(spawnCalled, false, "a cancelled item must never reach the real spawn");
   assert.deepEqual(outcome, { kind: "session_failed" });
 });
@@ -1530,7 +1461,7 @@ test("NOT-225: a reviewer setup/spawn throw surfaces as session_failed with a 'c
   const throwingSpawn: ReviewerSpawnFn = async () => {
     throw new Error("boom");
   };
-  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { deckCallTool: okDeckCallTool, spawn: throwingSpawn, github });
+  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { spawn: throwingSpawn, github });
 
   assert.equal(outcome.kind, "session_failed");
   const reason = (outcome as { reason?: string }).reason ?? "";
@@ -1545,7 +1476,7 @@ test("NOT-225: the worker.failed timeline event for a reviewer spawn throw carri
   const throwingSpawn: ReviewerSpawnFn = async () => {
     throw new Error("boom");
   };
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: throwingSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: throwingSpawn, github }));
   await pump(1);
 
   const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
@@ -1564,7 +1495,7 @@ test("NOT-225 regression: an unparseable reviewer transcript keeps its reason-le
   const ctxWithLease = reviewerCtxFactory(issueId);
   setWorkItemLease(workItem.id, "token-1");
 
-  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { deckCallTool: okDeckCallTool, spawn: garbageSpawn, github });
+  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { spawn: garbageSpawn, github });
   assert.equal(outcome.kind, "session_failed");
   const parseReason = (outcome as { reason?: string }).reason ?? "";
   assert.ok(!parseReason.includes("could not start"), "a parse failure ran fine — it is not a setup failure");
@@ -1578,7 +1509,7 @@ test("NOT-225 regression: a non-zero reviewer exit keeps its session_failed beha
   const ctxWithLease = reviewerCtxFactory(issueId);
   setWorkItemLease(workItem.id, "token-1");
 
-  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { deckCallTool: okDeckCallTool, spawn: crashingReviewerSpawn, github });
+  const outcome = await runReviewerEffect(ctxWithLease("token-1"), { spawn: crashingReviewerSpawn, github });
   assert.equal(outcome.kind, "session_failed");
   const crashReason = (outcome as { reason?: string }).reason ?? "";
   assert.ok(!crashReason.includes("could not start"), "a spawned-then-crashed session is not a setup failure");
@@ -1603,7 +1534,7 @@ test("NOT-1361: a failed Runner reviewer job surfaces failure.code and failure.r
       failure: { code: "deck_bind_failed", reason: "LAUNCH_DECK_INVALID: Deck not found" },
     },
   });
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: deckBindSpawn, github }));
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: deckBindSpawn, github }));
   await pump(1);
 
   const generic = "Reviewer session failed, timed out";
@@ -1679,7 +1610,7 @@ test("NOT-384: available visual evidence stages CI artifacts under the reviewer 
     return verdictSpawn({ verdict: "approved" })(input);
   };
   registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+    runReviewerEffect(ctx, { spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
   );
   await pump(1);
 
@@ -1738,7 +1669,7 @@ test("NOT-1087: approved required review with only 1440+390 captures persists an
     return verdictSpawn({ verdict: "approved" })(input);
   };
   registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+    runReviewerEffect(ctx, { spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
   );
   await pump(1);
 
@@ -1804,7 +1735,6 @@ test("NOT-1087 operator round: a losing attempt cannot overwrite the winner's un
 
   setWorkItemLease(workItem.id, "token-1");
   const first = await runReviewerEffect(ctxWithLease("token-1"), {
-    deckCallTool: okDeckCallTool,
     spawn: verdictSpawn({ verdict: "approved" }),
     github,
     visualEvidenceFetcher: makeFetcher(false),
@@ -1814,7 +1744,6 @@ test("NOT-1087 operator round: a losing attempt cannot overwrite the winner's un
 
   setWorkItemLease(workItem.id, "token-2");
   const second = await runReviewerEffect(ctxWithLease("token-2"), {
-    deckCallTool: okDeckCallTool,
     spawn: verdictSpawn({ verdict: "approved" }),
     github,
     visualEvidenceFetcher: makeFetcher(true),
@@ -1867,7 +1796,7 @@ test("NOT-1404: backend-only head with screenshots mention gets no visual-review
     async downloadArtifact(): Promise<void> {},
   };
   registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { deckCallTool: okDeckCallTool, spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+    runReviewerEffect(ctx, { spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
   );
   await pump(1);
 
