@@ -18,19 +18,21 @@ They carry fields the frozen NOT-1414 Dealer builder must not send —
 placement stamp, and `audit.dealerJob` with its second
 runtime/model/effort copies and a null `deckCorrelationId` — and their
 `prompt` lacks the temp-ref contract suffix Dealer appends. Verified
-2026-12-23: no Runner revision yet ships Dealer vectors in Dealer's
-narrowed shape (agent-runner `origin/main` at the commit above and the
-open NOT-1410 branch head `d027aeb` both leave `contract/` unchanged).
-Dealer's expected wire jobs therefore live OUTSIDE this copy, as
-Dealer-owned fixtures in
-`packages/server/src/coordinator/runner-contract-v2.test.ts`, derived
-from the frozen NOT-1414 builder spec; that test asserts exact equality
-against those fixtures and cross-checks the wire job field-by-field
-against these verbatim vectors (core fields equal, only the mandated
-deletions/narrowings differ). When a Runner release ships `contract/`
-whose Dealer vectors already express the frozen shape, re-copy
-verbatim, update this hash, and switch that test to direct equality
-with `vector.job` — do not re-align the copy by hand.
+2026-12-23 and re-verified 2026-12-24 against agent-runner `main`
+(`b08617a`, NOT-1410): `contract/` is unchanged (empty diff from the
+source commit above), so no Runner revision yet ships Dealer vectors
+in Dealer's narrowed shape. The expected Dealer wire job in
+`packages/server/src/coordinator/runner-contract-v2.test.ts` is
+therefore DERIVED from these verbatim vectors: the test applies only
+the frozen NOT-1414 narrowings (delete `wakeTarget`/`outboxReturn`,
+delete non-Mac `placement`, slim `audit.dealerJob` to
+`{role, issueId, attemptId}`, append Dealer's temp-ref prompt suffix
+reconstructed from the vector's workspace/mode) to `vector.job` and
+asserts exact deep equality with `toRunnerWireJob(vector.input)`.
+There is no second Dealer-authored expected job. When a Runner
+release ships `contract/` whose Dealer vectors already express the
+frozen shape, re-copy verbatim, update this hash, and drop the
+narrowing derivation — do not re-align the copy by hand.
 
 The copy hash is sha256 over, for every file in this directory except this
 `SOURCE.md` (sorted by relative path): the relative path, a NUL byte, the

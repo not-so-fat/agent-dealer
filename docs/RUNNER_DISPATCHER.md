@@ -43,16 +43,18 @@ agent-runner commit recorded in `contract/SOURCE.md` (hash over the
 actual copy; nothing in it is edited to match Dealer). Runner's Dealer
 vectors are its generic v1→v2 converter outputs — they carry
 `wakeTarget`/`outboxReturn`, the `host: vps` stamp, and the full
-`audit.dealerJob` record that Dealer must not send, and no Runner
-revision yet ships Dealer vectors in Dealer's narrowed shape. The
-expected Dealer wire jobs therefore live outside the copy, as
-Dealer-owned fixtures in `runner-contract-v2.test.ts` derived from the
-frozen builder spec above; that test asserts `toRunnerWireJob` output
-equals those fixtures exactly (no rewriting of any expected job) and
-cross-checks the wire job field-by-field against the verbatim
-`vector.job` (core fields equal; only the mandated deletions above —
-wakeTarget/outboxReturn, vps placement stamp, slim audit, temp-ref
-prompt suffix — may differ). `npm run check:runner-contract` (a CI step)
+`audit.dealerJob` record that Dealer must not send (re-verified against
+agent-runner `main` `b08617a`/NOT-1410: `contract/` unchanged, empty
+diff from the pinned commit). The vector-equality test in
+`runner-contract-v2.test.ts` therefore DERIVES its expected job from
+the verbatim `vector.job` by applying only those frozen narrowings —
+delete `wakeTarget`/`outboxReturn`, delete non-Mac `placement`, slim
+`audit.dealerJob` to `{role, issueId, attemptId}`, append the temp-ref
+prompt suffix reconstructed from the vector's workspace/mode — and
+asserts exact deep equality with `toRunnerWireJob(vector.input)`.
+There is no second Dealer-authored expected job, and no
+per-field "permitted differences" list: the derivation is the only
+permitted difference, pinned exhaustively by the deepEqual. `npm run check:runner-contract` (a CI step)
 compares its hash with the pinned Runner package — a mismatch fails the
 build once the pin ships `contract/`, and until then the check prints a
 visible warning and verifies the recorded hash (see `contract/SOURCE.md`).

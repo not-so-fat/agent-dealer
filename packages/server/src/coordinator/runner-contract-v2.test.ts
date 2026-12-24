@@ -1,23 +1,22 @@
 // packages/server/src/coordinator/runner-contract-v2.test.ts
 //
 // NOT-1414 acceptance tests for building Runner jobs to contract v2:
-//  - toRunnerWireJob(vector.input) equals the frozen Dealer wire job for
-//    every Dealer vector in contract/vectors (developer VPS, developer
-//    Mac, reviewer). contract/ is a VERBATIM copy of Runner's contract at
-//    the commit recorded in contract/SOURCE.md; its Dealer vectors are
-//    Runner's generic v1->v2 converter outputs, which carry fields
-//    NOT-1414 forbids Dealer sending (wakeTarget from the v1 callback,
-//    outboxReturn, the host:vps placement stamp, and the audit.dealerJob
-//    record with its second runtime/model/effort copies and a null
-//    deckCorrelationId). No Runner revision yet ships Dealer vectors in
-//    Dealer's narrowed shape (see contract/SOURCE.md), so the expected
-//    Dealer jobs below are Dealer-owned fixtures derived from the frozen
-//    NOT-1414 builder spec — they live in this test, NOT in contract/.
-//    The expected job is never rewritten at runtime, and the wire job is
-//    additionally cross-checked field-by-field against the verbatim
-//    Runner vector.job (core fields equal; only the ticket-mandated
-//    deletions/narrowings may differ), so drift from Runner's contract
-//    fails this test in either direction.
+//  - toRunnerWireJob(vector.input) equals vector.job for every Dealer
+//    vector in contract/vectors (developer VPS, developer Mac, reviewer),
+//    after applying ONLY the frozen NOT-1414 narrowings to the verbatim
+//    Runner vector.job (see dealerWireJobFromRunnerVector). contract/ is
+//    a VERBATIM copy of Runner's contract at the commit recorded in
+//    contract/SOURCE.md; its Dealer vectors are Runner's generic
+//    v1->v2 converter outputs, which carry fields NOT-1414 forbids
+//    Dealer sending (wakeTarget from the v1 callback, outboxReturn, the
+//    host:vps placement stamp, and the audit.dealerJob record with its
+//    second runtime/model/effort copies and a null deckCorrelationId).
+//    The expected job is DERIVED from that authoritative vector.job —
+//    there is no second Dealer-authored expected job anywhere in this
+//    repo — so drift from Runner's contract fails this test, and the
+//    only differences permitted between wire job and vector.job are the
+//    ticket's own deletions/narrowings, applied exhaustively by the
+//    derivation below and pinned by the exact deepEqual.
 //  - an attempt with no model produces no `model` key and no null anywhere.
 //  - the copied contract/'s hash is checked against a pinned Runner package
 //    by scripts/check-runner-contract.mjs (match passes, mismatch fails).
@@ -80,124 +79,91 @@ function dealerJobFromVector(vector: any): any {
 }
 
 /**
- * Dealer-owned expected wire jobs (NOT copied from Runner): the frozen
- * NOT-1414 v2 builder output for each Dealer vector's input — `id` =
- * dealer:<attemptId>, placement only for the Mac developer attempt,
- * audit slimmed to {role, issueId, attemptId}, no wakeTarget /
- * outboxReturn / dealerJob copies, prompt carrying the temp-ref
- * contract suffix Dealer appends. Keyed by Runner vector name; the
- * vector's `input` supplies the internal Dealer job (dealerJobFromVector).
+ * A dispatcher config for direct builder calls. The v2 builder ignores
+ * it (no owner/grant wire fields), but the pre-NOT-1414 builder required
+ * it — passing it keeps this test invocable against the issue base, so
+ * the red-first run fails on the v1 job shape itself rather than on a
+ * missing-config TypeError.
  */
-const DEALER_EXPECTED_WIRE_JOBS: Record<string, unknown> = {
-  "dealer-developer-vps": {
-    contractVersion: "2.0.0",
-    id: "dealer:11111111-1111-4111-8111-111111111111",
-    clientId: "claude",
-    mode: "edit",
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
-    workspace: {
-      repository: "not-so-fat/agent-dealer",
-      ref: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    },
-    prompt:
-      "Implement the ticket in agent-dealer.\n---\nRunner attempt contract:\n- This is a disposable checkout of aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa on branch aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; commit your work there.\n- On successful completion the Runner node publishes your HEAD to exactly refs/heads/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa through its fenced credential; do not push any ref yourself.\n- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.\n- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
-    model: "claude-opus-5-5",
-    effort: "high",
-    audit: {
-      role: "developer",
-      issueId: "b1495873-10f1-42f2-a67a-291f7ab72a05",
-      attemptId: "11111111-1111-4111-8111-111111111111",
-    },
-  },
-  "dealer-developer-mac": {
-    contractVersion: "2.0.0",
-    id: "dealer:22222222-2222-4222-8222-222222222222",
-    clientId: "claude",
-    mode: "edit",
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
-    workspace: {
-      repository: "not-so-fat/agent-dealer",
-      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    },
-    prompt:
-      "Implement the ticket in agent-dealer on the Mac.\n---\nRunner attempt contract:\n- This is a disposable checkout of bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb on branch bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; commit your work there.\n- On successful completion the Runner node publishes your HEAD to exactly refs/heads/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb through its fenced credential; do not push any ref yourself.\n- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.\n- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
-    model: "claude-opus-5-5",
-    effort: "high",
-    placement: {
-      host: "mac",
-      remote: true,
-    },
-    audit: {
-      role: "developer",
-      issueId: "b1495873-10f1-42f2-a67a-291f7ab72a05",
-      attemptId: "22222222-2222-4222-8222-222222222222",
-    },
-  },
-  "dealer-reviewer": {
-    contractVersion: "2.0.0",
-    id: "dealer:2d8495ab-458f-4241-875f-e2518c74010d",
-    clientId: "codex",
-    mode: "readonly",
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
-    workspace: {
-      repository: "not-so-fat/agent-dealer",
-      ref: "52f90ef3738735e1d09cf5023d0e599461714de0",
-      sha: "52f90ef3738735e1d09cf5023d0e599461714de0",
-    },
-    prompt:
-      "<redacted prompt>\n---\nRunner attempt contract:\n- This is a disposable checkout of 52f90ef3738735e1d09cf5023d0e599461714de0; work only there.\n- Publish nothing: never push, merge or otherwise write the real branch, main, or any other ref.",
-    model: "gpt-5.6-sol",
-    effort: "medium",
-    audit: {
-      role: "reviewer",
-      issueId: "ebdd997b-852a-41b0-9279-de52300b656c",
-      attemptId: "2d8495ab-458f-4241-875f-e2518c74010d",
-    },
-  },
+const DIRECT_CONFIG: any = {
+  bin: "agent-runner",
+  ownerId: "dealer:fixture",
+  grantId: "grant-fixture",
+  accountId: "account-fixture",
 };
 
-/** Fields where Dealer's wire job must equal Runner's verbatim vector.job. */
-const CORE_VECTOR_FIELDS = [
-  "contractVersion", "id", "clientId", "mode", "deckId", "workspace", "model", "effort",
-] as const;
+/**
+ * Dealer's temp-ref prompt suffix (the pre-existing Runner attempt
+ * contract the builder appends to every prompt), reconstructed from the
+ * vector job's own workspace/mode. The format is pinned here in the
+ * test so a builder change to it fails loudly.
+ */
+function tempRefSuffix(vectorJob: any): string {
+  const { ref, sha } = vectorJob.workspace;
+  if (vectorJob.mode === "edit") {
+    return [
+      "",
+      "---",
+      "Runner attempt contract:",
+      `- This is a disposable checkout of ${sha} on branch ${ref}; commit your work there.`,
+      `- On successful completion the Runner node publishes your HEAD to exactly refs/heads/${ref} through its fenced credential; do not push any ref yourself.`,
+      "- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.",
+      "- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
+    ].join("\n");
+  }
+  return [
+    "",
+    "---",
+    "Runner attempt contract:",
+    `- This is a disposable checkout of ${sha}; work only there.`,
+    "- Publish nothing: never push, merge or otherwise write the real branch, main, or any other ref.",
+  ].join("\n");
+}
+
+/**
+ * The expected Dealer wire job, DERIVED from Runner's verbatim
+ * vector.job by applying only the frozen NOT-1414 narrowings:
+ *  - delete wakeTarget and outboxReturn (Runner derives wake/outbox
+ *    facts from the authenticated grant, never from the job);
+ *  - delete placement unless host is "mac" (placement rides only a Mac
+ *    developer attempt; absent means Runner's default host — the
+ *    vector's host:vps stamp is the retired v1 label);
+ *  - slim audit.dealerJob to audit {role, issueId, attemptId} (the
+ *    dealerJob runtime/model/effort/permission copies and the null
+ *    deckCorrelationId are deleted — model/effort ride top-level only);
+ *  - append Dealer's temp-ref prompt suffix.
+ * Every remaining field and value is vector.job verbatim. There is no
+ * Dealer-authored expected job: this derivation is the ONLY permitted
+ * difference between the wire job and vector.job, and the deepEqual
+ * below pins it exhaustively.
+ */
+function dealerWireJobFromRunnerVector(vector: any): any {
+  const expected = structuredClone(vector.job);
+  delete expected.wakeTarget;
+  delete expected.outboxReturn;
+  if (expected.placement?.host !== "mac") delete expected.placement;
+  const dealerJob = expected.audit.dealerJob;
+  expected.audit = {
+    role: dealerJob.role,
+    issueId: dealerJob.issueId,
+    attemptId: dealerJob.attemptId,
+  };
+  expected.prompt = vector.job.prompt + tempRefSuffix(vector.job);
+  return expected;
+}
 
 test("toRunnerWireJob(vector.input) equals vector.job for every Dealer vector", () => {
   const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
   for (const name of ["dealer-developer-vps", "dealer-developer-mac", "dealer-reviewer"]) {
     const vector = readVector(name);
     const job = dealerJobFromVector(vector);
-    const wire = toRunnerWireJob(job);
-    // Exact equality against the Dealer-owned frozen expectation (no
-    // rewriting of any expected job, here or in contract/).
-    assert.deepEqual(wire, DEALER_EXPECTED_WIRE_JOBS[name], `${name}: wire job equals the frozen Dealer v2 job exactly`);
-    // Drift check against Runner's verbatim vector.job: core fields must
-    // agree; only NOT-1414-mandated Dealer narrowings may differ —
-    // wakeTarget/outboxReturn deleted, host:vps placement stamp deleted
-    // (Mac placement kept verbatim), audit.dealerJob slimmed to
-    // role/issueId/attemptId, and Dealer's temp-ref suffix appended to
-    // the prompt (vector.job.prompt is a prefix of the wire prompt).
-    for (const field of CORE_VECTOR_FIELDS) {
-      assert.deepEqual(wire[field], vector.job[field], `${name}: ${field} matches Runner vector.job`);
-    }
-    assert.ok(
-      typeof wire.prompt === "string" && wire.prompt.startsWith(vector.job.prompt),
-      `${name}: prompt carries Runner vector.job.prompt plus Dealer's temp-ref suffix`
-    );
-    if (vector.job.placement?.host === "mac") {
-      assert.deepEqual(wire.placement, vector.job.placement, `${name}: Mac placement matches Runner vector.job`);
-    } else {
-      assert.ok(!("placement" in wire), `${name}: no host:vps placement stamp (Runner default host)`);
-    }
+    const wire = toRunnerWireJob(job, DIRECT_CONFIG);
+    // Exact equality: wire job === vector.job with only the frozen
+    // NOT-1414 narrowings applied (dealerWireJobFromRunnerVector).
     assert.deepEqual(
-      wire.audit,
-      {
-        role: vector.job.audit.dealerJob.role,
-        issueId: vector.job.audit.dealerJob.issueId,
-        attemptId: vector.job.audit.dealerJob.attemptId,
-      },
-      `${name}: audit is vector.job.audit.dealerJob slimmed to role/issueId/attemptId`
+      wire,
+      dealerWireJobFromRunnerVector(vector),
+      `${name}: wire job equals Runner vector.job narrowed by the frozen NOT-1414 deletions`
     );
     assert.equal(wire.contractVersion, "2.0.0", `${name}: contractVersion 2.0.0`);
     for (const field of V1_FIELDS) {
@@ -244,8 +210,12 @@ test("an attempt with no model produces a job with no model key and no null anyw
     prompt: "Review the change.",
     timeoutMs: 60_000,
   };
-  const wire = toRunnerWireJob(job);
+  const wire = toRunnerWireJob(job, DIRECT_CONFIG);
   assert.ok(!("model" in wire), "unset model is omitted, never sent as model:null");
+  assert.ok(
+    !JSON.stringify(wire).includes('"model":null'),
+    "serialized wire job carries no model:null anywhere (the pre-v2 builder sent dealerJob.model:null for an unset model)"
+  );
   assert.ok(!("effort" in wire), "unset effort is omitted, never sent as effort:null");
   assertNoNulls(wire, "wire");
 });
