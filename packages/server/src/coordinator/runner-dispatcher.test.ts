@@ -1293,8 +1293,13 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
       expectedVersion,
       `real Runner binary must be pinned to ${expectedVersion} (AGENT_DEALER_RUNNER_REAL_EXPECTED_VERSION overrides for local development only)`,
     );
-    Object.assign(process.env, fixture.dealerEnv);
-    delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+    // The file-level beforeEach re-runs before every subtest and restores
+    // the fake-CLI env; re-apply the real fixture env at each subtest start.
+    const applyRealEnv = () => {
+      Object.assign(process.env, fixture.dealerEnv);
+      delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+    };
+    applyRealEnv();
 
     const tempRefFor = (issueId: string, sessionId: string) =>
       `refs/heads/runner/${issueId}/${sessionId}`;
@@ -1319,6 +1324,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
       JSON.parse(fs.readFileSync(path.join(fixture.captureDir, `dealer:${sessionId}.json`), "utf8"));
 
     await t.test("edit with commit: succeeded, fenced push resolves the head, wrapped cursor record decodes", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1348,6 +1354,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("edit without commit: succeeded on the pin, nothing new published", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1364,6 +1371,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("test command: codex stub runs a real test command and commits, succeeded", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1382,6 +1390,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("cap/reset: usage-cap stub surface fails the job with the cap reason", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1397,6 +1406,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("nonzero exit: stub exiting 3 fails the job, no resubmit", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1412,6 +1422,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("killed node: heartbeat lease expires and Dealer sees lost", { timeout: 180_000 }, async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const input = spawnInputFor(session.id, issue.id, {
         prompt: "FIXTURE1398:killed-node hang until killed",
@@ -1438,6 +1449,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("fenced reviewer verdict: readonly succeeded, verdict in transcript, nothing published", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession("reviewer");
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1461,6 +1473,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("conflict repair: marker-free resolution imports; the marked base itself is rejected", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const ref = tempRefFor(issue.id, session.id);
       execFileSync("git", ["branch", "-f", "issue/fixture-branch", fixture.markedSha], { cwd: fixture.cloneCwd });
@@ -1473,7 +1486,9 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
         ref,
         expectedIssueId: issue.id,
         expectedAttemptId: session.id,
-        expectedBaseSha: fixture.markedSha,
+        // Scan the clean->marked change: the marked file is in the changed
+        // set, so its unresolved markers must reject the import.
+        expectedBaseSha: fixture.baseSha,
         expectedHeadSha: fixture.markedSha,
         realBranch: "issue/fixture-branch",
       });
@@ -1506,6 +1521,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("Meta tool profile: Ember model routes through the Meta env with the deck binding", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1528,6 +1544,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("missing checkout: unpublished temp branch fails closed at workspace preparation", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       // No publishBasePin: the node's authorized-branch clone cannot exist.
       const result: any = await createRemoteSpawn(getRunnerJobClient(), { pollIntervalMs: 200 } as any)(
@@ -1543,6 +1560,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("git add/commit permissions: read-only object store fails the commit and the job", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const result: any = await realSpawn()(
         spawnInputFor(session.id, issue.id, {
@@ -1553,11 +1571,12 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
       );
       assert.equal(result.runner?.status, "failed", combined(result));
       assert.equal(result.exitCode, 1);
-      assert.match(combined(result), /permission denied/i);
+      assert.match(combined(result), /insufficient permission|permission denied/i);
       assert.equal(result.runner?.headSha, null);
     });
 
     await t.test("E2BIG guard: a large prompt rides stdin/file, never argv, and still succeeds", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       const prompt = `FIXTURE1398:large-prompt\n${"x".repeat(768 * 1024)}\n`;
       const result: any = await realSpawn()(
@@ -1574,6 +1593,7 @@ test("NOT-1398: real pinned Runner dispatcher + node contract", { timeout: 300_0
     });
 
     await t.test("wrong Deck binding: a deck outside the leader grant is refused at submit", async () => {
+      applyRealEnv();
       const { issue, session } = attemptSession();
       await assert.rejects(
         realSpawn()(
