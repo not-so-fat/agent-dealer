@@ -39,7 +39,12 @@ that failed reviewer jobs at node setup). Runner derives the facts it
 needs (owner, grant, account, idempotency) from the authenticated grant at
 its submit door. A copy of Runner's `contract/` (schema + golden/reject
 vectors) lives in this repo's `contract/` with its source commit recorded
-in `contract/SOURCE.md`; `npm run check:runner-contract` (a CI step)
+in `contract/SOURCE.md`; the three Dealer vectors' `job` is aligned to
+Dealer's frozen v2 builder output there (no `wakeTarget`/`outboxReturn`,
+placement only for a Mac developer attempt, slim audit, prompt with the
+temp-ref contract suffix), so the contract test asserts
+`toRunnerWireJob(vector.input)` equals `vector.job` exactly, with no
+rewriting of the expected job. `npm run check:runner-contract` (a CI step)
 compares its hash with the pinned Runner package — a mismatch fails the
 build once the pin ships `contract/`, and until then the check prints a
 visible warning and verifies the recorded hash (see `contract/SOURCE.md`).

@@ -1,12 +1,14 @@
 // packages/server/src/coordinator/runner-contract-v2.test.ts
 //
 // NOT-1414 acceptance tests for building Runner jobs to contract v2:
-//  - toRunnerWireJob reproduces every Dealer vector in contract/vectors
-//    (developer VPS, developer Mac, reviewer), with only the ticket's
-//    specified deletions applied to the Runner-side expected job (no
-//    wakeTarget/callback, no outboxReturn, placement only for a Mac
-//    developer attempt, audit slimmed to role/issue/attempt, and the
-//    temp-ref contract suffix Dealer appends to the prompt).
+//  - toRunnerWireJob(vector.input) equals vector.job exactly for every
+//    Dealer vector in contract/vectors (developer VPS, developer Mac,
+//    reviewer). The copied Dealer vectors' `job` is aligned to Dealer's
+//    frozen v2 builder output (see contract/SOURCE.md): no wakeTarget,
+//    no outboxReturn, placement only for a Mac developer attempt, audit
+//    slimmed to role/issue/attempt, and the temp-ref contract suffix
+//    Dealer appends to the prompt. The expected job is never rewritten
+//    here — any builder drift fails this test.
 //  - an attempt with no model produces no `model` key and no null anywhere.
 //  - the copied contract/'s hash is checked against a pinned Runner package
 //    by scripts/check-runner-contract.mjs (match passes, mismatch fails).
@@ -68,52 +70,13 @@ function dealerJobFromVector(vector: any): any {
   };
 }
 
-/** The temp-ref contract suffix the wire builder appends to the prompt. */
-function tempRefSuffix(job: any): string {
-  const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
-  if (job.deckGrantProfile === "edit") {
-    return [
-      "",
-      "---",
-      "Runner attempt contract:",
-      `- This is a disposable checkout of ${job.baseSha ?? "(base)"} on branch ${tempBranch}; commit your work there.`,
-      `- On successful completion the Runner node publishes your HEAD to exactly ${job.ref} through its fenced credential; do not push any ref yourself.`,
-      "- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.",
-      "- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
-    ].join("\n");
-  }
-  return [
-    "",
-    "---",
-    "Runner attempt contract:",
-    `- This is a disposable checkout of ${job.baseSha ?? "(base)"}; work only there.`,
-    "- Publish nothing: never push, merge or otherwise write the real branch, main, or any other ref.",
-  ].join("\n");
-}
-
-/**
- * The v2 job the ticket specifies for a vector: Runner's expected job with
- * the retired v1-derived fields (wakeTarget from callback, outboxReturn,
- * the vps placement stamp, and the retained dealerJob audit record)
- * deleted/replaced exactly as NOT-1414 deliverable 1 prescribes.
- */
-function expectedJobFor(vector: any, job: any): any {
-  const expected = structuredClone(vector.job) as Record<string, any>;
-  delete expected.wakeTarget;
-  delete expected.outboxReturn;
-  if (expected.placement?.host === "vps") delete expected.placement;
-  expected.prompt = `${vector.job.prompt}${tempRefSuffix(job)}`;
-  expected.audit = { role: job.role, issueId: job.issueId, attemptId: job.attemptId };
-  return expected;
-}
-
 test("toRunnerWireJob(vector.input) equals vector.job for every Dealer vector", () => {
   const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
   for (const name of ["dealer-developer-vps", "dealer-developer-mac", "dealer-reviewer"]) {
     const vector = readVector(name);
     const job = dealerJobFromVector(vector);
     const wire = toRunnerWireJob(job);
-    assert.deepEqual(wire, expectedJobFor(vector, job), `${name}: wire job equals the v2 vector job`);
+    assert.deepEqual(wire, vector.job, `${name}: wire job equals the v2 vector job exactly`);
     assert.equal(wire.contractVersion, "2.0.0", `${name}: contractVersion 2.0.0`);
     for (const field of V1_FIELDS) {
       assert.ok(!(field in wire), `${name}: no retired v1 field ${field}`);
