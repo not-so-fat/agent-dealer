@@ -283,7 +283,12 @@ function parseEventsForRuntime(raw: string, runtime: Runtime): StreamEvent[] {
   if (raw.includes('"kind"')) {
     const events: StreamEvent[] = [];
     for (const record of sessionRecords(raw)) {
-      if (typeof record.kind !== "string" || typeof record.runtime !== "string") break;
+      // NOT-1416: real Runner transcripts interleave records that carry no
+      // runtime (the node's `{"kind":"workspace",…}` preparation record
+      // leads every code-job transcript). Skipping them — not breaking —
+      // keeps the later log/error/result records readable; a transcript
+      // with no collectable events still falls through to NDJSON parsing.
+      if (typeof record.kind !== "string" || typeof record.runtime !== "string") continue;
       if (typeof record.text !== "string") continue;
       if (record.kind === "log") {
         const parsed = tryParseJson(record.text);
@@ -294,6 +299,11 @@ function parseEventsForRuntime(raw: string, runtime: Runtime): StreamEvent[] {
         if (runtime === "codex_local") events.push({ type: "error", message: record.text });
         else if (/^billing error\b/i.test(record.text)) events.push({ type: "system", subtype: "error", error: "billing_error" });
         else events.push({ type: "result", is_error: true, result: record.text });
+      } else if (record.kind === "result" && record.is_error === true) {
+        // NOT-1416: the node normalizes a CLI error result into a
+        // `kind:"result"` session record; surface it like an error record
+        // so a cap carried only there still classifies.
+        events.push({ type: "result", is_error: true, result: record.text });
       }
     }
     if (events.length) return events;

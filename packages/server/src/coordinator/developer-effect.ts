@@ -582,6 +582,30 @@ function loadPriorVerificationReceipt(
  * exit. A non-draft PR whose branch/base/number/head all verify proceeds; the
  * identity-drift cases above still fail exactly as before.
  */
+/**
+ * NOT-1416: the crash diagnostic for a failed Runner terminal. Runner's
+ * v2 terminal carries `{ status, failure: { code, reason }, … }` plus the
+ * adapter tails; the effect's session-failure reason must surface the
+ * failure CODE (e.g. `adapter_exit`) alongside Runner's reason and the
+ * stderr tail — before this, only reason + tail were joined, so the code
+ * Runner classified the failure with never reached Dealer's record.
+ * Pure: exported for the real-Runner outcome fixture
+ * (`runner-real-outcomes.test.ts`).
+ */
+export function runnerFailureDiagnostic(
+  runner: DeveloperSpawnResult["runner"] | undefined | null
+): string {
+  if (!runner) return "";
+  const failure = runner.failure ?? {};
+  const code = typeof failure.code === "string" && failure.code.trim() ? failure.code.trim() : null;
+  const failureReason =
+    typeof failure.reason === "string" && failure.reason.trim() && failure.reason.trim() !== runner.reason?.trim()
+      ? failure.reason.trim()
+      : null;
+  const stderr = typeof failure.stderrTail === "string" ? failure.stderrTail.trim() : null;
+  return [code, runner.reason ?? null, failureReason, stderr].filter(Boolean).join(": ");
+}
+
 async function validatePrIdentity(
   prView: PrView,
   opts: { branchName: string; baseBranch: string; priorPrNumber: number | null; localHead: string }
@@ -2523,8 +2547,7 @@ export async function runDeveloperEffect(
     }
 
     if (spawned.timedOut || spawned.exitCode !== 0) {
-      const stderr = runner?.failure?.stderrTail;
-      const diagnostic = [runner?.reason, typeof stderr === "string" ? stderr.trim() : null].filter(Boolean).join(": ");
+      const diagnostic = runnerFailureDiagnostic(runner);
       const crashReason = diagnostic ? redactSensitive(diagnostic).slice(0, 1000) : reasonForSessionCrash({
         timedOut: Boolean(spawned.timedOut),
         logPath: spawned.logPath,
