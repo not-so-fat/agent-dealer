@@ -2538,7 +2538,8 @@ export async function runDeveloperEffect(
       // NOT-1361: a coded Runner failure leads with `<failure.code>:
       // <failure.reason>` followed by its bounded stderr tail; without a
       // coded failure (older Runner, or a tail-only failure) the legacy
-      // `reason: stderrTail` join stands byte-for-byte.
+      // `reason: stderrTail` join stands byte-for-byte. (This supersedes
+      // the NOT-1416 diagnostic the real-Runner fixture first forced.)
       const diagnostic =
         runnerFailureDiagnostic(runner?.failure) ??
         [runner?.reason, typeof stderr === "string" ? stderr.trim() : null].filter(Boolean).join(": ");
