@@ -2152,7 +2152,7 @@ function applyDeveloper(
     updateOperatorRound(issue.id, { outcome: "needs_human", holdReason: effect.reason });
     ev.emit("operator_round.held", { payload: { reason: effect.reason, stage: "session" } });
   }
-  return applyEffect(issue, instance, effect, route, issueNow, ev, item.id);
+  return applyEffect(issue, instance, effect, route, issueNow, ev, item.id, undefined, null, outcome);
 }
 
 /**
@@ -2673,7 +2673,10 @@ function applyEffect(
   ev: EventEmitter,
   causativeItemId: string,
   reviewerOutcome?: ReviewerOutcome,
-  nonConvergence?: NonConvergence | null
+  nonConvergence?: NonConvergence | null,
+  // NOT-1361: developer counterpart of reviewerOutcome, read only for the
+  // setup-failure backoff flag below.
+  developerOutcome?: DeveloperOutcome
 ): ApplyResult {
   const base = {
     applied: true as const,
@@ -2741,8 +2744,13 @@ function applyEffect(
     }
     // Setup failures spend the existing bounded infra budget. Persist
     // the wait on the successor so a coordinator restart cannot skip it.
+    // NOT-1361: a coded Runner setup failure's reason leads with
+    // `<failure.code>: …`, so the outcome's runnerSetupFailed flag carries
+    // the setup signal the `run setup failed:` prefix used to.
+    const setupOutcome = reviewerOutcome ?? developerOutcome;
     const setupRetry = (route.next === "retry_developer" || route.next === "retry_reviewer")
-      && route.reason.startsWith("run setup failed:");
+      && (route.reason.startsWith("run setup failed:")
+        || (setupOutcome !== undefined && "runnerSetupFailed" in setupOutcome && setupOutcome.runnerSetupFailed === true));
     const next = enqueueWorkItem({
       issueId: issue.id,
       workflowInstanceId: instance.id,

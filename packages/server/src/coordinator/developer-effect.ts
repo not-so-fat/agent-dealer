@@ -51,6 +51,7 @@ import {
   isRunnerUnschedulableError,
   portableCodingAttemptFields,
   resolveRunnerBaseSha,
+  runnerFailureDiagnostic,
   runnerUnschedulableReason,
 } from "./runner-spawn.js";
 import {
@@ -2261,7 +2262,17 @@ export async function runDeveloperEffect(
     // checkout as evidence that an agent made no coding progress.
     if (runner?.status === "failed" && runner.reason?.startsWith("run setup failed:")) {
       await bestEffortRemove(repoPath, worktreePath);
-      return { kind: "session_failed", reason: redactSensitive(runner.reason).slice(0, 1000) };
+      // NOT-1361: a coded Runner failure leads with `<failure.code>:
+      // <failure.reason>` (+ tail) instead of the bare setup reason; without a
+      // failure object (older Runner) the setup reason stands byte-for-byte.
+      // `runnerSetupFailed` preserves the setup-failure retry backoff, which
+      // keyed off the `run setup failed:` prefix this text no longer carries.
+      const setupReason = runnerFailureDiagnostic(runner.failure) ?? runner.reason;
+      return {
+        kind: "session_failed",
+        reason: redactSensitive(setupReason).slice(0, 1000),
+        runnerSetupFailed: true,
+      };
     }
     // NOT-1390: salvage a failed/timed-out attempt's published head (above)
     // before the success-only import below and the timeout/crash handling
@@ -2524,7 +2535,13 @@ export async function runDeveloperEffect(
 
     if (spawned.timedOut || spawned.exitCode !== 0) {
       const stderr = runner?.failure?.stderrTail;
-      const diagnostic = [runner?.reason, typeof stderr === "string" ? stderr.trim() : null].filter(Boolean).join(": ");
+      // NOT-1361: a coded Runner failure leads with `<failure.code>:
+      // <failure.reason>` followed by its bounded stderr tail; without a
+      // coded failure (older Runner, or a tail-only failure) the legacy
+      // `reason: stderrTail` join stands byte-for-byte.
+      const diagnostic =
+        runnerFailureDiagnostic(runner?.failure) ??
+        [runner?.reason, typeof stderr === "string" ? stderr.trim() : null].filter(Boolean).join(": ");
       const crashReason = diagnostic ? redactSensitive(diagnostic).slice(0, 1000) : reasonForSessionCrash({
         timedOut: Boolean(spawned.timedOut),
         logPath: spawned.logPath,

@@ -492,6 +492,29 @@ export function runnerUnschedulableReason(err: unknown): string {
   return message.replace(/^unschedulable:\s*/, "").trim();
 }
 
+/**
+ * NOT-1361: render a Runner terminal `failure: { code, reason, stderrTail }`
+ * as one Dealer failure line leading with `<code>: <reason>`, followed by the
+ * bounded stderr tail when present. Returns null when the failure carries
+ * neither a code nor a reason (older Runner, or a tail-only failure) so
+ * callers keep their legacy reason text byte-for-byte. Callers redact and
+ * bound the result before persisting it.
+ */
+export function runnerFailureDiagnostic(
+  failure: Record<string, unknown> | undefined | null
+): string | null {
+  if (!failure || typeof failure !== "object" || Array.isArray(failure)) return null;
+  const code = typeof failure.code === "string" && failure.code.trim() ? failure.code.trim() : null;
+  const reason = typeof failure.reason === "string" && failure.reason.trim() ? failure.reason.trim() : null;
+  const head = code && reason ? `${code}: ${reason}` : (code ?? reason);
+  if (!head) return null;
+  const tail =
+    typeof failure.stderrTail === "string" && failure.stderrTail.trim()
+      ? failure.stderrTail.trim()
+      : null;
+  return tail ? `${head}: ${tail}` : head;
+}
+
 export const RUNNER_BIN_ENV = "AGENT_DEALER_RUNNER_BIN";
 const RUNNER_OWNER_ENV = "AGENT_RUNNER_OWNER_ID";
 const RUNNER_GRANT_ID_ENV = "AGENT_RUNNER_GRANT_ID";

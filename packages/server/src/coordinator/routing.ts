@@ -144,6 +144,11 @@ export type DeveloperOutcome =
       commitsAhead?: number;
       worktreePath?: string;
       logPath?: string;
+      /** NOT-1361: the Runner job died in setup (`run setup failed:`) before any
+       * agent ran. Carried separately from `reason` because a coded Runner
+       * failure (`<failure.code>: <failure.reason>`) no longer starts with that
+       * prefix, but the setup-failure retry backoff still keys off it. */
+      runnerSetupFailed?: boolean;
     }
   /** Runtime account usage cap — defer until unavailable_until, not an infra failure (NOT-111).
    * Optional `resume.retryReason` frames the next developer prompt when commits remain (NOT-117).
@@ -167,7 +172,7 @@ export type ReviewerOutcome =
       result: ReviewerResult;
     }
   | { kind: "stale"; currentHeadSha: string }
-  | { kind: "session_failed"; reason?: string }
+  | { kind: "session_failed"; reason?: string; runnerSetupFailed?: boolean }
   | { kind: "deck_failure"; reason: string }
   /** NOT-136 — see DeveloperOutcome's deck_unavailable. */
   | { kind: "deck_unavailable"; reason: string }
@@ -266,7 +271,13 @@ export function infraAttemptsRemain(
 export const RUNNER_UNSCHEDULABLE_REASON_PREFIX = "run setup failed: unschedulable:";
 
 export function isRunnerUnschedulableReason(reason: string | null | undefined): boolean {
-  return typeof reason === "string" && reason.startsWith(RUNNER_UNSCHEDULABLE_REASON_PREFIX);
+  // NOT-1361: a coded Runner failure renders as `unschedulable: <reason>`
+  // (failure.code leading) instead of the legacy `run setup failed:
+  // unschedulable: <reason>` effect text — both are the same hold.
+  return (
+    typeof reason === "string" &&
+    (reason.startsWith(RUNNER_UNSCHEDULABLE_REASON_PREFIX) || reason.startsWith("unschedulable:"))
+  );
 }
 
 function runnerUnschedulableHoldReason(reason: string): string {
