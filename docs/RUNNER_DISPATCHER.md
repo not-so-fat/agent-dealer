@@ -18,18 +18,45 @@ The Dealer-side `RunnerJobClient` interface, the persisted attempt identity
 (`dealer:<sessionId>`), the stream cursor, and the temp-ref import contract
 are unchanged.
 
+## Job contract v2 (NOT-1414)
+
+Dealer builds exactly the v2 job in Runner's contract: `contractVersion:
+"2.0.0"`, `id` (`dealer:<attemptId>`), `clientId` (the launch runtime),
+`mode` (`edit` for developer/operator, `readonly` for reviewer — permission
+narrowing is implied by `mode`), `deckId` (the frozen profile's deck UUID),
+`workspace {repository, ref, sha}`, `prompt` (with the temp-ref contract
+suffix), `model`/`effort` **omitted when unset** (never `null` — Runner
+rejects a present-but-empty value), `placement` only for a portable Mac
+developer attempt, and `audit {role, issueId, attemptId}`. There is no
+`result` field: Dealer judges its own reports.
+
+Retired v1 fields are never sent: `owner`, `grantId`, `accountId`,
+`profileId`, `requiredScopes`, `outbox`, `callback`, `createdAt`,
+`resumeAffinity`, `idempotencyKey`, `constraints` (including the `host`
+label stamp and capabilities), and the `dealerJob` record with its second
+runtime/model/effort/permission-policy copies (the two-places model rule
+that failed reviewer jobs at node setup). Runner derives the facts it
+needs (owner, grant, account, idempotency) from the authenticated grant at
+its submit door. A copy of Runner's `contract/` (schema + golden/reject
+vectors) lives in this repo's `contract/` with its source commit recorded
+in `contract/SOURCE.md`; `npm run check:runner-contract` (a CI step)
+compares its hash with the pinned Runner package — a mismatch fails the
+build once the pin ships `contract/`, and until then the check prints a
+visible warning and verifies the recorded hash (see `contract/SOURCE.md`).
+
 ## Authenticated configuration
 
 Dealer enables remote attempts only with `AGENT_DEALER_RUNNER_ENABLED=1`.
 Dispatcher authentication is the CLI's own owner/grant contract; Dealer
-reads the same environment to stamp owner isolation onto the v1 job:
+reads the same environment and fails closed when it is missing (the v2 job
+itself carries no owner/grant fields — see Job contract v2 above):
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `AGENT_RUNNER_OWNER_ID` | yes | Authenticated owner stamped as `job.owner.id` (e.g. `leader:<name>` or a provisioned owner id). |
+| `AGENT_RUNNER_OWNER_ID` | yes | Authenticated owner presented by the CLI (e.g. `leader:<name>` or a provisioned owner id). |
 | `AGENT_RUNNER_GRANT_REFERENCE` | yes (by the CLI) | Opaque grant credential presented by the CLI to the dispatcher. Never logged by Dealer. |
-| `AGENT_RUNNER_GRANT_ID` | unless `leader:<name>` owner | Grant id stamped as `job.grantId`. For `leader:<name>` owners Dealer derives `grant-leader-<name>-edit-1` (the same derivation the Runner CLI uses) when unset. Leader owners also need `AGENT_RUNNER_LEADERS` provisioning as documented by the CLI. |
-| `AGENT_RUNNER_ACCOUNT_ID` | no | `job.accountId`; defaults to the owner id. |
+| `AGENT_RUNNER_GRANT_ID` | unless `leader:<name>` owner | Grant id the CLI authenticates with. For `leader:<name>` owners Dealer derives `grant-leader-<name>-edit-1` (the same derivation the Runner CLI uses) when unset. Leader owners also need `AGENT_RUNNER_LEADERS` provisioning as documented by the CLI. |
+| `AGENT_RUNNER_ACCOUNT_ID` | no | Forwarded to the CLI child environment when set; the v2 job carries no account field. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
 | `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
@@ -65,26 +92,30 @@ next 2s tick rather than the next 250 ms tick.
 
 ## Placement
 
-Attempts are pinned to `host:vps` by default. Portable placement is an
+Attempts carry no placement by default (Runner's default host). Portable
+placement is an
 explicit operator opt-in (`AGENT_DEALER_RUNNER_PORTABLE=1`): the production
 developer effect supplies the portable spawn fields
 (`portableCodingAttemptFields`) only for a developer coding attempt whose
 coordinator checkout is a managed disposable repo — operator rounds, the
 reviewer effect (control work, explicitly `portable: false`), local-path
 checkouts, and the deck-bound `muse_code` runtime never receive them and
-stay on `host:vps`. A portable attempt matches `host:mac` only when **all**
+stay unplaced (Dealer's internal `host:vps` default; the wire job carries
+no placement). A portable attempt matches `host:mac` only when **all**
 of the following hold; unsafe portable inputs supplied directly on a spawn
 input are rejected before submission:
 
 - role is `developer` (coding attempt) — reviewer/operator/verification
-  (control, queue and stall work) stays on `host:vps`;
+  (control, queue and stall work) stays unplaced;
 - the workspace is a disposable repo workspace: canonical `owner/repo`
   repository plus an exact 40-hex base SHA (no coordinator local path rides
   the job);
 - compatible capabilities are declared (`runnerCapabilities`, subset of
   `read`/`write` — exactly what production nodes advertise; requesting
   `agent`/`shell` or anything else is unsafe input, rejected pre-submit,
-  because the placement evaluator would leave the job unclaimable);
+  because the placement evaluator would leave the job unclaimable). The
+  declared capabilities stay a Dealer-side eligibility guard; the v2 wire
+  job itself carries no capabilities field;
 - the runtime runs as a node CLI attempt (`muse_code` is deck-bound and is
   not portable).
 
@@ -101,17 +132,18 @@ example Meta credentials appearing on a Mac) enables Ember there with no
 Dealer config change. Dealer sends no node pin:
 `AGENT_DEALER_RUNNER_PORTABLE=1` on an eligible managed developer attempt
 supplies only the portable fields (`portable: true`, disposable-repo
-workspace, read/write capabilities), the `host:mac` label, and the remote
-opt-in. Explicit host labels are never broadened — a `host:mac` job is
+workspace, read/write capabilities) and the wire placement
+`{host: "mac", remote: true}` — the only placement Dealer ever sends.
+Explicit host placement is never broadened — a Mac-placed job is
 never placed on a VPS node (even a model-capable one), and control,
-reviewer, operator, verification, and local-path work stays on
-`host:vps` exactly as above. If no live node currently advertises a
+reviewer, operator, verification, and local-path work carries no
+placement. If no live node currently advertises a
 job's client/model, Runner leaves it queued; Dealer does not retry it
 onto an incapable node.
 
-`host:mac` jobs carry `constraints.labels.host=mac` and the remote opt-in
-flag the dispatcher requires for tailnet Mac nodes; `host:vps` is the
-explicit label otherwise.
+`host:mac` jobs carry placement `{host: "mac", remote: true}` (the remote
+opt-in the dispatcher requires for tailnet Mac nodes); every other attempt
+sends no placement and takes Runner's default host.
 
 ## Runner setup failures
 
@@ -119,6 +151,16 @@ A terminal `run setup failed:` reason spends the issue's infrastructure
 retry budget. The successor waits 15 seconds, doubling per prior infra
 retry up to 10 minutes. The queue persists that wait across restarts.
 Exhausting `maxInfraAttempts` routes the issue to human action.
+
+A submit Runner rejects with code `unschedulable` is different (NOT-1414):
+no node can run that job's client/model/placement, so retrying the same
+job content would only resubmit into the same rejection. The adapter
+surfaces it immediately as a typed `RunnerUnschedulableError` carrying
+Runner's reason (exactly one submit, no resubmit loop), the effect records
+it as a `run setup failed: unschedulable: …` session failure, and routing
+holds the issue for a human (`policy_escalation`, no infra attempt spent)
+with Runner's reason shown on the issue. Resuming after a capability
+change (a node that can now run the job) re-queues the attempt normally.
 
 ## Unavailable-dispatcher behavior
 
@@ -136,8 +178,10 @@ included in error messages. The one recoverable exception is
 `job_not_found` on a resumed, persisted job: the dispatcher never accepted
 that job (a coordinator exit or outage between the pre-dispatch persist and
 acceptance), so the resume path resubmits the identical deterministic job
-once — the dispatcher dedupes on its idempotency key — and then polls by
-cursor as usual. A job the dispatcher did accept never reaches that path.
+once — the dispatcher dedupes on the job id — and then polls by cursor as
+usual. A job the dispatcher did accept never reaches that path.
+(`unschedulable` rejections are terminal and immediate — see Runner setup
+failures above.)
 
 ## Temp-ref return contract
 
@@ -177,21 +221,22 @@ real branch pinned at the marked merge can never be accepted unverified.
 The Runner node selects its launch adapter from `job.clientId` (a value
 naming `claude`/`codex`/`cursor`/`muse` wins; anything else uses the
 node default) and reads `job.model` for the model pin and the top-level
-`job.effort` for the reasoning-effort pin (NOT-1389). Top-level `effort`
-is sent **only when set to a non-empty string** (after trimming; a
-blank/whitespace-only value counts as unset, and a set value is sent
-trimmed): agent-runner requires effort to be a non-empty string whenever
-the property is present, so
-serializing `effort: null` (or `""`) would turn an otherwise valid
-submission into an `invalid_job` failure. Unset effort is therefore
-**omitted** from the wire job — the node then applies its runtime
-default — and from `dealerJob` as well, since Runner refuses
-`dealerJob.effort: null` too (#377). The wire mapping therefore
+`job.effort` for the reasoning-effort pin (NOT-1389). `model` and `effort`
+each ride the wire **once**, at the top level, and only when set to a
+non-empty string (after trimming; a blank/whitespace-only value counts as
+unset): v2 requires a non-empty string whenever the property is present, so
+serializing `model: null` (or `""`) would turn an otherwise valid
+submission into an `invalid_job` failure — the failure that killed eight
+reviewer jobs at node setup (NOT-1414). Unset values are **omitted** from
+the wire job — the node then applies its runtime default — and there is no
+second audit copy. The wire mapping therefore
 sets `clientId` from the Dealer runtime — `claude_code→claude`,
 `codex_local→codex`, `cursor_local→cursor`, `muse_code→muse` — and fails
 closed for an unmappable runtime instead of silently running the attempt
-through the node default adapter. The Dealer runtime/effort/permission
-policy still ride losslessly in `dealerJob` for dispatcher storage/audit.
+through the node default adapter. The audit record carries only the
+attempt identity (`role`, `issueId`, `attemptId`); runtime, model, effort
+and permission policy are not duplicated there (permission narrowing is
+implied by `mode`).
 
 The wire `deckId` is the attempt's frozen-profile deck, sent as-is. A
 missing or blank deck is a **submit error** (`runner_missing_deck`,
@@ -218,14 +263,28 @@ when the Runner sent no reason. Terminal views are unchanged: terminal
 failure detail still arrives via the terminal event's `failure` tail /
 `reason`, and only a succeeded view can carry a result for import.
 
-Runner validates `dealerJob` against a closed, typed schema
-(agent-runner `SCHEMAS.dealerJob`): an unset effort is therefore omitted
-from `dealerJob`, never sent as `null`, which Runner refuses at submit.
+The v2 schema is closed (`contract/job.schema.json`): an unknown top-level
+field is rejected by name at Runner's door, so a retired v1 field can
+never queue silently.
+
+## Local read-only Claude (NOT-1414)
+
+The coordinator-local read-only Claude launcher (`coordinator/args.ts`)
+takes the same profile as Runner's read-only adapter: `--tools
+Read,Glob,Grep,Skill,Bash` with `--permission-mode dontAsk`, and an
+allow-list whose only Bash approvals are the nine read-only git prefixes
+(`git status`, `git rev-parse`, `git merge-base`, `git diff`, `git show`,
+`git log`, `git cat-file`, `git ls-files`, `git blame`) — so a reviewer can
+run the review contract's `git diff --no-ext-diff --no-textconv -M <base>
+<head>` while every other Bash command is auto-denied. The write built-ins
+stay absent from `--tools`, and `assertReviewerReadOnly`
+(`coordinator/permissions.ts`) rejects any reviewer argv that pre-approves
+`Bash` more broadly. Developer argv is unchanged.
 
 ## Verification jobs
 
 The agent-runner node has **no trusted command-executor role**: it
-ignores `dealerJob` and launches an agent from `job.prompt`. Trusted
+ignores the audit record and launches an agent from `job.prompt`. Trusted
 `VerificationJobV1` execution therefore cannot ride this transport —
 per-command outcomes derived from an agent's log text (markers included)
 would be the agent grading its own homework. The production CLI client

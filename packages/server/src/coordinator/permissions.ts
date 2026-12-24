@@ -7,6 +7,7 @@
 import type { PermissionPolicy, WorkerSessionRole } from "@agent-dealer/shared";
 import { parsePermissionPolicyOverride, resolvePermissionPolicy } from "@agent-dealer/shared";
 import { codexScopedConfigDeniesSendGate } from "../adapters/codex-scoped-config.js";
+import { READ_ONLY_GIT_BASH_RULES } from "./args.js";
 
 export { resolvePermissionPolicy };
 
@@ -18,7 +19,7 @@ export function resolveSessionPermissionPolicy(
   return resolvePermissionPolicy(role, parsePermissionPolicyOverride(permissionPolicyJson));
 }
 
-const WRITE_TOOL_NAMES = ["Write", "Edit", "Bash", "MultiEdit", "NotebookEdit"];
+const WRITE_TOOL_NAMES = ["Write", "Edit", "MultiEdit", "NotebookEdit"];
 const OUTBOUND_MUTATION_TOOL = "mcp__agent-deck__call_service_tool";
 
 function flagValue(args: string[], flag: string): string | null {
@@ -71,7 +72,8 @@ export function assertReviewerReadOnly(args: string[], ctx: ReviewerSpawnContext
   // ambient .claude/settings.json would otherwise grant it (confirmed against
   // https://code.claude.com/docs/en/agent-sdk/permissions after a PR review round found
   // exactly this gap). So the load-bearing checks are: --tools (a hard availability
-  // list) excludes every write tool, --restricted is present (ignores ambient settings
+  // list) excludes every write tool (Bash, when present, is narrowed below to the
+  // nine read-only git prefixes), --restricted is present (ignores ambient settings
   // files, refuses bypassPermissions), and --permission-mode is dontAsk (auto-denies
   // anything not pre-approved instead of falling through). --allowedTools/
   // --disallowedTools are checked too, but only as defense-in-depth on top of those.
@@ -82,6 +84,24 @@ export function assertReviewerReadOnly(args: string[], ctx: ReviewerSpawnContext
     for (const tool of WRITE_TOOL_NAMES) {
       if (hardTools.includes(tool)) throw new Error(`reviewer args make a write tool available: ${tool}`);
       if (allowedTools.includes(tool)) throw new Error(`reviewer args pre-approve a write tool: ${tool}`);
+    }
+    // NOT-1414: Bash may be AVAILABLE to a read-only Claude reviewer (the
+    // review contract runs read-only git), but only under dontAsk with an
+    // allow-list of exactly the nine read-only git prefixes — never a
+    // blanket Bash approval, and never any other Bash(...) rule.
+    const bashRules = allowedTools.filter((entry) => entry.startsWith("Bash("));
+    if (hardTools.includes("Bash")) {
+      if (allowedTools.includes("Bash")) {
+        throw new Error("reviewer args pre-approve a write tool: Bash");
+      }
+      if (
+        bashRules.length !== READ_ONLY_GIT_BASH_RULES.length ||
+        !READ_ONLY_GIT_BASH_RULES.every((rule) => bashRules.includes(rule))
+      ) {
+        throw new Error("reviewer args grant Bash beyond the nine read-only git prefixes");
+      }
+    } else if (bashRules.some((rule) => !READ_ONLY_GIT_BASH_RULES.includes(rule))) {
+      throw new Error("reviewer args grant Bash beyond the nine read-only git prefixes");
     }
     if (!args.includes("--restricted")) {
       throw new Error("reviewer claude args do not isolate ambient settings (missing --restricted)");

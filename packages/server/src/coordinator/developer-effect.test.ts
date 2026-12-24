@@ -3475,6 +3475,29 @@ test("Runner setup failure backs off on durable infra retries and stops at the i
   assert.ok(!listWorkItemsForIssue(issueId).some(i => i.status === "pending"));
 });
 
+test("Runner unschedulable submit holds the issue for a human with Runner's reason and does not resubmit", async () => {
+  const issueId = await makeIssue({ maxInfraAttempts: 3 });
+  let spawns = 0;
+  const spawn: SpawnFn = async () => {
+    spawns += 1;
+    throw new Error("unschedulable: no node can run claude_code with model fixture-x");
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(spawns, 1, "an unschedulable submit is not resubmitted in a retry loop");
+  assert.equal(getIssue(issueId)!.status, "needs_human", "the issue is held, not queued for another attempt");
+  assert.ok(
+    !listWorkItemsForIssue(issueId).some((i) => i.status === "pending"),
+    "no pending retry work item remains"
+  );
+  const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation");
+  assert.ok(action, "expected a policy_escalation hold");
+  assert.match(action!.reason, /unschedulable/);
+  assert.match(action!.reason, /no node can run claude_code with model fixture-x/, "Runner's reason is shown on the issue");
+});
+
 test("NOT-225: the worker.failed timeline event for a developer spawn throw carries the 'could not start' reason", async () => {
   const issueId = await makeIssue();
   const throwingSpawn: SpawnFn = async () => {

@@ -39,7 +39,7 @@
 // in-process executor, which spawns commands on the coordinator host and
 // belongs on the Runner side only. NOTE: the agent-runner CLI transport
 // (`runnerCliJobClient`) has no trusted command-executor role — its nodes
-// ignore `dealerJob` and launch an agent from the prompt — so it refuses
+// ignore the audit record and launch an agent from the prompt — so it refuses
 // verification jobs fail-closed (`runner_verification_unsupported`) and
 // `runVerificationCommands` blocks rather than fabricating a receipt,
 // until the Runner ships a trusted executor role.
