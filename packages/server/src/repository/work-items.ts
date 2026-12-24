@@ -184,6 +184,39 @@ export function listWorkItemsForIssue(issueId: string): WorkItem[] {
 
 export interface ClaimOpts {
   leaseMs: number;
+  /** NOT-1448: work items to leave out of this claim (e.g. an expired capped
+   * review still waiting for an admission slot) so later items can proceed. */
+  excludeIds?: string[];
+}
+
+/** Builds the `id NOT IN (...)` exclusion for claim/peek (internal ids only). */
+function exclusionClause(excludeIds: string[]): { sql: string; params: Record<string, string> } {
+  const ids = [...new Set(excludeIds.filter(Boolean))];
+  if (ids.length === 0) return { sql: "", params: {} };
+  const params: Record<string, string> = {};
+  ids.forEach((id, i) => {
+    params[`exclude_${i}`] = id;
+  });
+  return { sql: ` AND id NOT IN (${ids.map((_, i) => `@exclude_${i}`).join(", ")})`, params };
+}
+
+/**
+ * NOT-1448: the oldest claimable item (same ordering/gate as `claimWorkItem`)
+ * without leasing it — lets the worker loop apply its admission gate before
+ * claiming, so a gated item never spends an attempt bump.
+ */
+export function peekClaimableWorkItem(opts?: { excludeIds?: string[]; nowMs?: number }): WorkItem | null {
+  const nowIso = new Date(opts?.nowMs ?? Date.now()).toISOString();
+  const exclusion = exclusionClause(opts?.excludeIds ?? []);
+  const row = getDb()
+    .prepare(
+      `SELECT * FROM work_items
+       WHERE status = 'pending' AND available_at <= @now${exclusion.sql}
+       ORDER BY created_at ASC
+       LIMIT 1`
+    )
+    .get({ now: nowIso, ...exclusion.params }) as WorkItemRow | undefined;
+  return row ? rowToWorkItem(row) : null;
 }
 
 /**
@@ -197,6 +230,7 @@ export function claimWorkItem(leaseOwner: string, opts: ClaimOpts): WorkItem | n
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const expiresIso = new Date(now + opts.leaseMs).toISOString();
+  const exclusion = exclusionClause(opts.excludeIds ?? []);
   const row = getDb()
     .prepare(`
       UPDATE work_items SET
@@ -209,13 +243,13 @@ export function claimWorkItem(leaseOwner: string, opts: ClaimOpts): WorkItem | n
         updated_at = @now
       WHERE id = (
         SELECT id FROM work_items
-        WHERE status = 'pending' AND available_at <= @now
+        WHERE status = 'pending' AND available_at <= @now${exclusion.sql}
         ORDER BY created_at ASC
         LIMIT 1
       ) AND status = 'pending'
       RETURNING *
     `)
-    .get({ lease_owner: leaseOwner, lease_token: uuid(), expires: expiresIso, now: nowIso }) as
+    .get({ lease_owner: leaseOwner, lease_token: uuid(), expires: expiresIso, now: nowIso, ...exclusion.params }) as
     | WorkItemRow
     | undefined;
   return row ? rowToWorkItem(row) : null;

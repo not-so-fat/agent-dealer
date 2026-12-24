@@ -389,9 +389,11 @@ function deferExpiredLeaseForCap(
       },
     });
     const untilLabel = new Date(avail.until!).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    // NOT-1448: a capped reviewer releases its admission slot while deferred.
+    const slotReleased = role === "reviewer" ? " — slot released" : "";
     transitionIssue(issue.id, issue.status, {
       currentOwner: role,
-      currentIntent: `${role === "developer" ? "Developer" : "Reviewer"} deferred — ${avail.reason} (until ${untilLabel})`,
+      currentIntent: `${role === "developer" ? "Developer" : "Reviewer"} deferred — ${avail.reason} (until ${untilLabel})${slotReleased}`,
     });
   }
   return true;

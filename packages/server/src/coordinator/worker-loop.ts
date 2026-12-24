@@ -30,6 +30,7 @@ import {
   claimWorkItem,
   finishWorkItem,
   getWorkItem,
+  peekClaimableWorkItem,
   refreshHeartbeat,
   requeueWorkItem,
   type WorkItem,
@@ -42,7 +43,7 @@ import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapsh
 import type { DeveloperOutcome, ReviewerOutcome } from "./routing.js";
 import { recoverCoordinator } from "./recovery.js";
 import { observeClockJump } from "./clock-jump.js";
-import { admitNext, checkRoleAgentHealthy } from "./admission.js";
+import { admitNext, cappedReviewAwaitingAdmissionSlot, checkRoleAgentHealthy } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { availabilityBlocksRouting } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
@@ -432,8 +433,21 @@ export async function runCoordinatorTick(opts?: {
   }
   const leaseOwner = opts?.leaseOwner ?? `loop-${process.pid}-${uuid().slice(0, 8)}`;
   let started = 0;
+  // NOT-1448: an expired capped review resumes only through normal admission.
+  // Peek before claiming so a gated review never spends its claim attempt bump;
+  // gated items are excluded for this tick and later claimable work proceeds.
+  const awaitingSlot = new Set<string>();
   while (true) {
-    const item = claimWorkItem(leaseOwner, { leaseMs: coordinatorConfig.leaseMs });
+    const candidate = peekClaimableWorkItem({ excludeIds: [...awaitingSlot] });
+    if (!candidate) break;
+    if (cappedReviewAwaitingAdmissionSlot(candidate)) {
+      awaitingSlot.add(candidate.id);
+      continue;
+    }
+    const item = claimWorkItem(leaseOwner, {
+      leaseMs: coordinatorConfig.leaseMs,
+      excludeIds: [...awaitingSlot],
+    });
     if (!item || !item.leaseToken) break;
     const key = item.leaseToken;
     const job = processWorkItem(item)
