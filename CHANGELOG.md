@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.7.6 — 2026-12-24
+
+Dealer honours Runner-reported usage caps instead of leaving jobs queued
+
+### Changes
+
+- Honour Runner-reported usage caps instead of leaving jobs queued (#398)
+
 ## 1.7.5 — 2026-12-24
 
 Drop the dead Deck wait, surface Runner refusals, pin base-sync checks to the pushed head
