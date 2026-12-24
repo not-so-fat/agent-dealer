@@ -75,6 +75,8 @@ const {
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
+const { findUnresolvedConflictMarkers } = await import("../adapters/git-worktree.js");
+const { listWorkflowEventsForSessionOrdered } = await import("../repository/workflow-events.js");
 
 let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
@@ -156,6 +158,10 @@ function nodePrepare(job) {
 function nodePush(prep) {
   if (!prep.branch) throw new Error("workspace_push_denied: detached workspace has no authorized branch");
   xgit(["push", "-q", "origin", "HEAD:refs/heads/" + prep.branch], prep.checkout);
+}
+function nodeCommitAll(prep, message) {
+  xgit(["add", "."], prep.checkout);
+  xgit(["-c", "user.email=node@fixture", "-c", "user.name=Node", "commit", "-q", "-m", message || "runner attempt"], prep.checkout);
 }
 // Advertised fleet, mirroring the production node service enrolment plus
 // the NOT-1400 live capability contract: capabilities read+write only, the
@@ -245,6 +251,53 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
     }
     return [queued, running, mk(3, "log", { stream: "stdout", text: "boom\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 1", exitCode: 1, failure: { stderrTail: "bad model" } })];
   }
+  if (script === "nonzero") return [queued, running, mk(3, "log", { stream: "stdout", text: "agent died\\n" }), mk(4, "terminal", { status: "failed", reason: "handler exited 7", exitCode: 7, failure: { exitCode: 7, stderrTail: "segfault-ish agent crash" } })];
+  if (script === "edit-no-commit") {
+    try {
+      const prep = nodePrepare(job);
+      return [queued, running, mk(3, "log", { stream: "stdout", text: "nothing to commit\\n" }), mk(4, "terminal", { status: "completed", exitCode: 0 })];
+    } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+  }
+  if (script === "test-fail") {
+    try {
+      const prep = nodePrepare(job);
+      fs.writeFileSync(path.join(prep.checkout, "runner-output.txt"), job.id + "\\n");
+      nodeCommitAll(prep);
+      nodePush(prep);
+    } catch {}
+    return [queued, running, mk(3, "log", { stream: "stderr", text: "1 failing test\\n" }), mk(4, "terminal", { status: "failed", reason: "test command exited 3", exitCode: 3, failure: { exitCode: 3, stderrTail: "1 failing test" } })];
+  }
+  if (script === "missing-checkout") {
+    // The coordinator's base pin expired before the node claimed the job:
+    // the authorized branch is gone, so the clone itself must fail.
+    try { xgit(["update-ref", "-d", "refs/heads/" + (job.workspace && job.workspace.ref)], REMOTE); } catch {}
+    return [queued, running, mk(3, "terminal", { status: "failed", reason: "workspace_clone_failed: authorized branch checkout failed", exitCode: 1 })];
+  }
+  if (script === "git-permission") {
+    let prep = null;
+    try {
+      prep = nodePrepare(job);
+      fs.chmodSync(prep.checkout, 0o500);
+      fs.writeFileSync(path.join(prep.checkout, "runner-output.txt"), job.id + "\\n");
+      try { fs.chmodSync(prep.checkout, 0o700); } catch {}
+      nodeCommitAll(prep);
+      return [queued, running, mk(3, "terminal", { status: "failed", reason: "git commit failed", exitCode: 1 })];
+    } catch (e) {
+      if (prep) { try { xe("chmod", ["-R", "u+w", prep.checkout]); } catch {} }
+      return [queued, running, mk(3, "terminal", { status: "failed", reason: "workspace_setup_failed: " + String(e && e.message || e), exitCode: 1 })];
+    }
+  }
+  if (script === "conflict-resolved" || script === "conflict-unresolved") {
+    try {
+      const prep = nodePrepare(job);
+      const readme = path.join(prep.checkout, "README.md");
+      if (script === "conflict-resolved") fs.writeFileSync(readme, "hello resolved\\n");
+      else fs.writeFileSync(readme, "hello\\n<<<<<<< HEAD\\nours\\n=======\\ntheirs\\n>>>>>>> base\\n");
+      nodeCommitAll(prep, script);
+      nodePush(prep);
+      return [queued, running, mk(3, "log", { stream: "stdout", text: script + "\\n" }), mk(4, "terminal", { status: "completed", exitCode: 0 })];
+    } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+  }
   // No verification special case: the node launches an agent from
   // job.prompt (simulated here) and never executes dealerJob.commands.
   if (job.mode === "edit") {
@@ -260,6 +313,10 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
   }
   // readonly (reviewer): detached/pinned checkout, publishes nothing.
   try { nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+  if (script === "reviewer-verdict") {
+    const verdict = "Review complete.\\n\\n\`\`\`json\\n" + JSON.stringify({ verdict: "approved", summary: "contract fixture" }) + "\\n\`\`\`\\n";
+    return [queued, running, mk(3, "log", { stream: "stdout", text: verdict }), mk(4, "terminal", { status: "completed", exitCode: 0 })];
+  }
   return [queued, running, mk(3, "log", { stream: "stdout", text: "reviewed\\n" }), mk(4, "terminal", { status: "completed", exitCode: 0 })];
 }
 const state = load("state.json", { runs: {}, calls: [] });
@@ -287,6 +344,11 @@ if (command === "submit") {
   if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
+  // Deck binding: the dispatcher rebuilds the deck binding from the grant
+  // registry, never from the request — a job naming a deck the grant does
+  // not cover is refused before it can queue.
+  const boundDecks = load("decks.json", ["deck-fixture-1"]);
+  if (Array.isArray(boundDecks) && boundDecks.length && !boundDecks.includes(job.deckId)) fail("deck_binding_mismatch", "job deckId is not bound to this grant");
   const scripts = load("scripts.json", {});
   const script = scripts[job.id] ?? scripts.default ?? "success";
   const placedNodeId = evaluatePlacement(job);
@@ -322,7 +384,10 @@ if (command === "submit") {
   const events = visible.filter((e) => e.seq > afterSeq);
   const snap = snapshot(jobId, run.cancelled ? { ...run, status: "canceled" } : (!run.cancelled && run.script === "staged" ? { ...run, status: undefined } : run), visible);
   const body = cursorFlag >= 0 ? { ...snap, events, cursor: encodeCursor(jobId, events.length ? events[events.length - 1].seq : afterSeq) } : snap;
-  process.stdout.write(JSON.stringify(body) + "\\n");
+  // NOT-1398 wrapped-record variant: nest the snapshot under a record key
+  // (outer events/cursor stay beside it, as resume-style replies do).
+  const outBody = fs.existsSync(path.join(STATE_DIR, "WRAP")) ? { record: snap, events, cursor: body.cursor } : body;
+  process.stdout.write(JSON.stringify(outBody) + "\\n");
 } else if (command === "cancel") {
   const jobId = argv[1];
   const run = state.runs[jobId];
@@ -1254,4 +1319,225 @@ test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", (
     () => execFileSync(fakeBin, ["status", "dealer:missing", "--cursor", cursor], { encoding: "utf8", env: { ...process.env } }),
     (err: any) => typeof err?.stderr === "string" && err.stderr.includes("job_not_found")
   );
+});
+
+// NOT-1398: one parameterized contract matrix over the production adapter
+// (`createRemoteSpawn` + CLI client) against the fake dispatcher/node
+// above, asserting the Dealer-visible outcome kind + reason per scenario.
+// The env-gated real-binary tier lives in runner-real-contract.test.ts.
+test("NOT-1398 contract matrix: outcome kind and reason per Runner scenario", async (t) => {
+  const outcomeOf = (r: any) => ({
+    status: r.runner?.status ?? null,
+    reason: r.runner?.reason ?? null,
+    exitCode: r.exitCode,
+    lost: r.runner?.lost ?? false,
+    cancelled: r.runner?.cancelled ?? false,
+    timedOut: r.timedOut ?? false,
+  });
+
+  await t.test("edit with commit publishes past the base pin", async () => {
+    const { issue, session } = attemptSession();
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.deepEqual(outcomeOf(r), { status: "succeeded", reason: null, exitCode: 0, lost: false, cancelled: false, timedOut: false });
+    assert.equal(r.runner?.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`));
+    assert.notEqual(r.runner?.headSha, BASE_SHA);
+  });
+
+  await t.test("edit without commit succeeds with no published head past base", async () => {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "edit-no-commit" });
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.equal(outcomeOf(r).status, "succeeded");
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.runner?.headSha, BASE_SHA, "only the stale base pin exists — no work published");
+  });
+
+  await t.test("test command failure is a terminal failure with the command reason, WIP head salvaged", async () => {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "test-fail" });
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.equal(outcomeOf(r).status, "failed");
+    assert.match(String(r.runner?.reason), /test command exited 3/);
+    assert.equal(r.exitCode, 1, "spawn-level exitCode normalizes terminal failure to 1; the wire code rides the reason/failure");
+    assert.equal(r.runner?.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`), "committed WIP was fenced-pushed before the failure (NOT-1390 salvage head)");
+    assert.notEqual(r.runner?.headSha, BASE_SHA);
+  });
+
+  await t.test("cap: unclaimable job queues with reason, then succeeds after capacity reset", async () => {
+    const capped = attemptSession();
+    const model = "muse-ember-99-unadvertised";
+    const controller = new AbortController();
+    const input = spawnInputFor(capped.session.id, capped.issue.id, { model, signal: controller.signal });
+    let sleeps = 0;
+    const r = await remoteSpawn({
+      pollSleep: async () => { sleeps += 1; if (sleeps >= 3) controller.abort(); },
+    })(input);
+    assert.equal(outcomeOf(r).cancelled, true, "queued forever ends by abort, never a local fallback");
+    const run = readState().runs[`dealer:${capped.session.id}`];
+    assert.equal(run.placedNodeId, null, "no node advertised the capped model");
+    const queuedEvents = listWorkflowEventsForSessionOrdered(capped.session.id)
+      .map((e: any) => e.event)
+      .filter((e: any) => e.type === "runner.queued");
+    assert.ok(queuedEvents.length >= 1, "runner.queued recorded");
+    const queuedPayload: any = (() => {
+      const p: any = (queuedEvents[0] as any).payload ?? (queuedEvents[0] as any).payloadJson;
+      return typeof p === "string" ? JSON.parse(p) : p;
+    })();
+    assert.equal(queuedPayload.queuedReason ?? queuedPayload.reason, "awaiting-capacity");
+
+    // Capacity reset: the VPS node now advertises the model (live refresh).
+    fs.writeFileSync(path.join(stateDir, "fleet.json"), JSON.stringify([
+      { nodeId: "node-vps-1", capabilities: ["read", "write"], labels: { host: "vps" }, tailnet: false, clients: ["claude", "codex", "cursor", "muse"], models: [null, model] },
+    ]));
+    const { issue, session } = attemptSession();
+    const r2 = await remoteSpawn()(spawnInputFor(session.id, issue.id, { model }));
+    assert.equal(outcomeOf(r2).status, "succeeded");
+    assert.equal(readState().runs[`dealer:${session.id}`].placedNodeId, "node-vps-1");
+  });
+
+  await t.test("nonzero exit surfaces exitCode and failure tail", async () => {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "nonzero" });
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.equal(outcomeOf(r).status, "failed");
+    assert.equal(r.runner?.reason, "handler exited 7");
+    assert.equal(r.exitCode, 1, "spawn-level exitCode normalizes; wire exitCode 7 is in reason/failure");
+    assert.equal((r.runner?.failure as any)?.stderrTail, "segfault-ish agent crash");
+    assert.equal(readState().runs[`dealer:${session.id}`].submitAttempts, 1, "terminal failure never resubmits");
+  });
+
+  await t.test("killed node (lost lease) classifies lost with its reason, one submit", async () => {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "lost" });
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.equal(outcomeOf(r).lost, true);
+    assert.equal(r.runner?.status, "lost");
+    assert.equal(r.runner?.reason, "node heartbeat expired");
+    assert.equal(r.exitCode, 1);
+    assert.equal(readState().runs[`dealer:${session.id}`].submitAttempts, 1);
+  });
+
+  await t.test("fenced reviewer verdict: readonly detached pin, verdict in transcript, nothing published", async () => {
+    const { issue, session } = attemptSession("reviewer");
+    writeScripts({ [`dealer:${session.id}`]: "reviewer-verdict" });
+    const input = spawnInputFor(session.id, issue.id, {
+      role: "reviewer", deckGrantProfile: "readonly", runtime: "cursor_local", policy: roleCeiling("reviewer"),
+    });
+    const r = await remoteSpawn()(input);
+    assert.equal(outcomeOf(r).status, "succeeded");
+    assert.equal(r.runner?.headSha, BASE_SHA, "reviewer head is the reviewed tip (detached pin)");
+    assert.match(r.transcript, /"verdict":\s*"approved"/, "fenced verdict rides the transcript");
+    const wire = readState().runs[`dealer:${session.id}`].job;
+    assert.equal(wire.mode, "readonly");
+    assert.equal(wire.workspace.ref, BASE_SHA, "readonly workspace scope is the exact detached SHA");
+    assert.equal(wire.clientId, "cursor");
+    assert.throws(() => remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`), /unknown revision|ambiguous/, "reviewer created no temp ref on the remote (no pin publish, no push)");
+  });
+
+  await t.test("Meta tool profile: muse runtime + Ember model routes by live capabilities", async () => {
+    const { issue, session } = attemptSession();
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id, { runtime: "muse_code", model: "muse-ember-1.1" }));
+    assert.equal(outcomeOf(r).status, "succeeded");
+    const run = readState().runs[`dealer:${session.id}`];
+    assert.equal(run.job.clientId, "muse");
+    assert.equal(run.job.model, "muse-ember-1.1");
+    assert.equal(run.adapterRuntime, "muse", "node selected the muse launch adapter");
+    assert.equal(run.placedNodeId, "node-vps-1", "only the Ember-advertising node claims it");
+    assert.match(r.transcript, /hello from runner \(muse\)/);
+    assert.ok(!run.job.dealerJob || !JSON.stringify(run.job).includes(SENTINEL_SECRET), "ambient Meta secret never forwarded");
+  });
+
+  await t.test("missing checkout fails terminally naming the clone failure", async () => {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "missing-checkout" });
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.equal(outcomeOf(r).status, "failed");
+    assert.match(String(r.runner?.reason), /workspace_clone_failed/);
+    assert.equal(readState().runs[`dealer:${session.id}`].submitAttempts, 1);
+  });
+
+  await t.test("unwritable checkout (git add/commit permission) fails terminally", async () => {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "git-permission" });
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+    assert.equal(outcomeOf(r).status, "failed");
+    assert.notEqual(r.exitCode, 0);
+    assert.match(String(r.runner?.reason), /workspace_setup_failed|git commit failed|permission/i);
+  });
+
+  await t.test("oversized prompt travels by job file, never argv (no E2BIG)", async () => {
+    const { issue, session } = attemptSession();
+    const big = "x".repeat(512 * 1024);
+    const beforeCalls = readState().calls.length;
+    const r = await remoteSpawn()(spawnInputFor(session.id, issue.id, { prompt: `Implement. ${big}` }));
+    assert.equal(r.exitCode, 0);
+    const newCalls = readState().calls.slice(beforeCalls);
+    assert.ok(newCalls.length >= 1);
+    for (const c of newCalls) {
+      assert.ok(c.argv.join(" ").length < 4096, `argv stayed small: agent-runner ${c.argv[0]}`);
+      assert.ok(!c.argv.join(" ").includes(big.slice(0, 1024)), "prompt bytes never ride argv");
+    }
+    assert.ok(readState().runs[`dealer:${session.id}`].job.prompt.includes(big.slice(0, 1024)), "full prompt arrived in the job file");
+  });
+
+  await t.test("wrong Deck binding is refused at submit by code", async () => {
+    const { issue, session } = attemptSession();
+    await assert.rejects(
+      getRunnerJobClient().submit({
+        version: 1, jobId: `dealer:${session.id}`, issueId: issue.id, attemptId: session.id,
+        role: "developer", repo: "github.com/acme/app", baseSha: BASE_SHA,
+        ref: `refs/heads/runner/${issue.id}/${session.id}`, realBranch: null,
+        runtime: "claude_code", model: null, effort: null, permissionPolicy: roleCeiling("developer"),
+        deckId: "deck-not-bound-to-grant", deckCorrelationId: null, deckGrantProfile: "edit",
+        prompt: "direct", timeoutMs: 5000,
+      } as any),
+      /deck_binding_mismatch/,
+    );
+    assert.equal(readState().runs[`dealer:${session.id}`], undefined, "misbound job never queued");
+  });
+
+  await t.test("wrapped status record is decoded (record/snapshot/status wrappers)", async () => {
+    const { issue, session } = attemptSession();
+    fs.writeFileSync(path.join(stateDir, "WRAP"), "1");
+    try {
+      const r = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+      assert.equal(outcomeOf(r).status, "succeeded", "wrapped record decodes to the terminal view");
+      assert.equal(r.runner?.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`));
+    } finally {
+      fs.rmSync(path.join(stateDir, "WRAP"), { force: true });
+    }
+  });
+
+  await t.test("conflict repair: resolved markers import clean, unresolved markers are caught", async () => {
+    // Build a real merge commit carrying conflict markers in the fixture
+    // remote (the coordinator's marked-merge shape, NOT-1384).
+    const work = fs.mkdtempSync(path.join(scratch, "conflict-seed-"));
+    execFileSync("git", ["clone", "-q", remoteGit, work]);
+    gitOut(work, "config", "user.email", "fixture@example.com");
+    gitOut(work, "config", "user.name", "Fixture");
+    gitOut(work, "checkout", "-q", "-b", "fixture-side");
+    fs.writeFileSync(path.join(work, "README.md"), "hello side\n");
+    gitOut(work, "commit", "-q", "-am", "side");
+    gitOut(work, "checkout", "-q", "main");
+    fs.writeFileSync(path.join(work, "README.md"), "hello main\n");
+    gitOut(work, "commit", "-q", "-am", "main move");
+    try { execFileSync("git", ["merge", "fixture-side"], { cwd: work, encoding: "utf8" }); } catch { /* conflict expected */ }
+    fs.writeFileSync(path.join(work, "README.md"), "hello\n<<<<<<< HEAD\nmain\n=======\nside\n>>>>>>> fixture-side\n");
+    gitOut(work, "add", "README.md");
+    gitOut(work, "-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-q", "-m", "merge fixture-side (marked)");
+    const mergeSha = gitOut(work, "rev-parse", "HEAD");
+    gitOut(work, "push", "-q", "origin", "HEAD:refs/heads/fixture-conflict-base");
+    gitOut(cloneCwd, "fetch", "-q", "origin", "fixture-conflict-base");
+
+    for (const [script, expectMarkers] of [["conflict-resolved", false], ["conflict-unresolved", true]] as const) {
+      const { issue, session } = attemptSession();
+      writeScripts({ [`dealer:${session.id}`]: script });
+      const r = await remoteSpawn()(spawnInputFor(session.id, issue.id, { baseSha: mergeSha }));
+      assert.equal(outcomeOf(r).status, "succeeded", script);
+      gitOut(cloneCwd, "fetch", "-q", "origin", `refs/heads/runner/${issue.id}/${session.id}`);
+      const markers = await findUnresolvedConflictMarkers({ repo: cloneCwd, baseSha: mergeSha, headSha: r.runner!.headSha! });
+      assert.equal(markers.length > 0, expectMarkers, `${script}: markers=${JSON.stringify(markers)}`);
+      if (expectMarkers) assert.ok(markers.includes("README.md"), "unresolved markers caught before import");
+    }
+  });
 });

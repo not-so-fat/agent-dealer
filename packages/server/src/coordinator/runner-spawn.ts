@@ -964,6 +964,26 @@ function viewFromWire(
   fallbackCursor: number,
   submitted: SubmittedRunnerJobContext | null
 ): RunnerJobView {
+  // NOT-1398: Runner records may arrive wrapped — the typed client
+  // unwraps `p.status ?? p` (client.js #snapshotResult) and resume-style
+  // replies nest the snapshot under `status`/`record`/`snapshot` beside
+  // the events/cursor. Decode the wrapped record (outer events/cursor
+  // win) instead of feeding the wrapper object to the status mapper,
+  // which would misreport a healthy terminal as an unknown status.
+  const wrapped =
+    (payload.record as Record<string, unknown> | undefined) ??
+    (payload.snapshot as Record<string, unknown> | undefined) ??
+    (typeof payload.status === "object" && payload.status !== null
+      ? (payload.status as Record<string, unknown>)
+      : undefined);
+  if (wrapped && typeof wrapped === "object") {
+    payload = {
+      ...wrapped,
+      ...(Array.isArray(payload.events) ? { events: payload.events } : {}),
+      ...(payload.cursor !== undefined ? { cursor: payload.cursor } : {}),
+      ...(typeof payload.seq === "number" ? { seq: payload.seq } : {}),
+    };
+  }
   const events = wireEventsOf(payload);
   const mappedEvents = events
     .filter((e) => Number.isInteger(e.seq))
