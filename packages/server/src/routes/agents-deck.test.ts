@@ -117,6 +117,40 @@ test("NOT-1442: agent create/update/list/health/status and Muse check never requ
   }
 });
 
+test("NOT-1442 repair: a deck-less agent can be created and edited (health reports deck_missing)", async () => {
+  getDb().exec("DELETE FROM agents;");
+  clearAgentHealthCaches();
+  setRuntimeIssuesUncachedForTests(async () => []);
+  const app = await buildApp();
+  try {
+    const created = await app.inject({
+      method: "POST",
+      url: "/api/agents",
+      payload: { name: "deck-less", runtime: "cursor_local", deckId: null },
+    });
+    assert.equal(created.statusCode, 201, created.body);
+    assert.equal(created.json().deckId, null);
+    assert.equal(created.json().deckName, null);
+    assert.ok(
+      created.json().issues.some((i: { code: string }) => i.code === "deck_missing"),
+      "health surfaces deck_missing for the deck-less agent"
+    );
+
+    const updated = await app.inject({
+      method: "PATCH",
+      url: `/api/agents/${created.json().id}`,
+      payload: { name: "deck-less-renamed", defaultModel: "some-model" },
+    });
+    assert.equal(updated.statusCode, 200, updated.body);
+    assert.equal(updated.json().name, "deck-less-renamed", "deck-less agent is editable (Save reachable)");
+    assert.equal(updated.json().deckId, null);
+  } finally {
+    await app.close();
+    setRuntimeIssuesUncachedForTests(null);
+    clearAgentHealthCaches();
+  }
+});
+
 test("NOT-1442: the removed deck-list proxy routes answer 404", async () => {
   const app = await buildApp();
   try {

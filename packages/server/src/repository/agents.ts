@@ -152,7 +152,7 @@ export function createAgent(input: CreateAgentInput, deckName?: string | null): 
     id,
     input.name.trim(),
     input.runtime,
-    input.deckId,
+    input.deckId ?? null,
     // NOT-1442: the deck name is caller-supplied (box setup), stored exactly as
     // sent — never looked up from Agent Deck. The explicit parameter wins when
     // the caller passes one; otherwise the input's `deckName`.

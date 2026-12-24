@@ -208,8 +208,14 @@ export type AgentWithHealth = z.infer<typeof AgentWithHealth>;
 export const CreateAgentInput = z.object({
   name: z.string().min(1),
   runtime: Runtime,
-  /** Exactly one Agent Deck — required; workers never start in no-Deck/degraded mode. */
-  deckId: z.string().uuid(),
+  /**
+   * Exactly one Agent Deck for execution — but nullable at creation (repair
+   * round 2): the deck is set by box setup and read-only in the web UI, so a
+   * deck-less agent must still be creatable/editable there. Health reports
+   * `deck_missing` and workers never start until a deck is set. UUID
+   * validated when present.
+   */
+  deckId: z.string().uuid().nullable().optional(),
   /**
    * NOT-1442: display label for `deckId`, set by the caller (an admin, via box setup).
    * Dealer never looks the name up from Agent Deck; stored exactly as sent.

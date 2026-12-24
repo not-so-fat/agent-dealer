@@ -16,7 +16,7 @@ register("../test-helpers/asset-stub-hooks.mjs", import.meta.url);
 
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { MemoryRouter } = await import("react-router-dom");
-const { default: AgentsPage, recheckNoteFor } = await import("./AgentsPage.js");
+const { default: AgentsPage, recheckNoteFor, canSubmitAgentForm } = await import("./AgentsPage.js");
 const { default: AgentConfigFields } = await import("../AgentConfigFields.js");
 import type { AgentWithHealth } from "@agent-dealer/shared";
 
@@ -151,6 +151,17 @@ test("deck renders as read-only text (name or UUID) with the box-setup line and 
   assert.ok(!form.includes("Select a deck"), "no deck picker remains");
   assert.doesNotMatch(form, /playbook/i, "no playbook picker");
   assert.doesNotMatch(withoutName, /playbook/i, "no playbook picker on the page");
+});
+
+// Repair round 2 (NOT-1442): the read-only deck field can no longer set a
+// deck, so create/save must not be gated on deckId — a deck-less agent
+// (e.g. a built-in with no deck) stays creatable/editable and health reports
+// `deck_missing` until box setup sets the deck.
+test("create and save are reachable for a deck-less agent (no deckId gate)", () => {
+  assert.equal(canSubmitAgentForm("Claude · Work", false), true, "named form submits with no deck");
+  assert.equal(canSubmitAgentForm("  built-in  ", false), true, "edit of a deck-less agent submits");
+  assert.equal(canSubmitAgentForm("", false), false, "a name is still required");
+  assert.equal(canSubmitAgentForm("Claude · Work", true), false, "busy still blocks");
 });
 
 // NOT-733 round 4: an unknown probe claims the stored wait was kept only when

@@ -56,6 +56,16 @@ test("NOT-80: create/update agent inputs only accept role-neutral model/budget f
   assert.equal("defaultPlanBudget" in created, false);
   assert.equal("defaultExecuteBudget" in created, false);
 
+  // Repair round 2 (NOT-1442): a deck-less agent can be created/edited from
+  // the Agents page (deck is set by box setup, read-only in the UI) — the
+  // create input accepts `deckId: null` instead of requiring a UUID.
+  const deckless = CreateAgentInput.parse({
+    name: "deck-less",
+    runtime: "cursor_local",
+    deckId: null,
+  } as unknown);
+  assert.equal(deckless.deckId, null, "create accepts a null deckId (deck set later by box setup)");
+
   const updated = UpdateAgentInput.parse({
     defaultModel: "claude-opus-5",
     defaultPlanModel: "ignored",
