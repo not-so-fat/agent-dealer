@@ -4,6 +4,16 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.7.5 — 2026-12-24
+
+Drop the dead Deck wait, surface Runner refusals, pin base-sync checks to the pushed head
+
+### Changes
+
+- Pin the base-sync checks poll to the head it just pushed (#396)
+- Show Runner refusal messages alongside submit error codes (#395)
+- Remove the obsolete Agent Deck wait from developer and reviewer jobs (#394)
+
 ## 1.7.4 — 2026-12-24
 
 Dealer requests no per-run Deck grant
