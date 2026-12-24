@@ -424,22 +424,12 @@ export const AgentDeckConfig = z.object({
 });
 export type AgentDeckConfig = z.infer<typeof AgentDeckConfig>;
 
-/** Typed outcomes for deck-metadata discovery — never collapse to an empty list. */
-export const DeckAccessErrorCode = z.enum([
-  "UNAUTHORIZED",
-  "DECK_UNAVAILABLE",
-]);
-export type DeckAccessErrorCode = z.infer<typeof DeckAccessErrorCode>;
-
 export const AgentDeckStatus = z.object({
   connected: z.boolean(),
   apiUrl: z.string(),
   mcpUrl: z.string(),
-  deckCount: z.number().optional(),
   envOverride: z.boolean(),
   error: z.string().optional(),
-  deckAccessError: DeckAccessErrorCode.optional(),
-  deckAccessErrorMessage: z.string().optional(),
 });
 export type AgentDeckStatus = z.infer<typeof AgentDeckStatus>;
 

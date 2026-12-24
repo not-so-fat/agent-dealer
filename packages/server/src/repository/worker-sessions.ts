@@ -151,6 +151,22 @@ export function listWorkerSessionsForIssue(issueId: string): WorkerSession[] {
   return rows.map(rowToSession);
 }
 
+/**
+ * NOT-1442: every worker session bound to one agent profile, newest activity
+ * first — agent health reads the most recent Runner job to surface a Runner
+ * deck refusal (`deck_refused`) without listing Deck's decks.
+ */
+export function listWorkerSessionsForAgent(agentId: string): WorkerSession[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT * FROM worker_sessions
+       WHERE agent_id = ?
+       ORDER BY COALESCE(completed_at, started_at, created_at) DESC, created_at DESC, rowid DESC`
+    )
+    .all(agentId) as WorkerSessionRow[];
+  return rows.map(rowToSession);
+}
+
 // NOT-59: the worker-session execution-record lifecycle. The durable lease/retry contract
 // lives on `work_items` (repository/work-items.ts) — this is the evidence record the effect
 // worker updates alongside it: running → done/failed, with heartbeat while it runs.

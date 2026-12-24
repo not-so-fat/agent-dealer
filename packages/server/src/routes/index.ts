@@ -12,7 +12,6 @@ import {
 import { invalidateRuntimeHealthCache, listAgentsWithHealth } from "../adapters/agent-health.js";
 import { forceMuseCapabilityRecheckForAgent } from "../adapters/muse-capability.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
-import { fetchDecks } from "../adapters/agent-deck.js";
 import { testAgentDeckConnection } from "../adapters/agent-deck.js";
 import {
   listLinearCandidates,
@@ -37,13 +36,6 @@ import {
 import { registerVersionRoute } from "./version.js";
 import { registerIntakeLinearConfigRoutes } from "./intake-linear-config.js";
 import { getHostPowerStatus } from "../power/status.js";
-
-async function resolveDeckName(deckId?: string): Promise<string | null> {
-  if (!deckId) return null;
-  const result = await fetchDecks();
-  if (!result.ok) return null;
-  return result.decks.find((d) => d.id === deckId)?.name ?? null;
-}
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get("/health", async () => ({ ok: true }));
@@ -207,11 +199,12 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post("/api/agents", async (req, reply) => {
     const input = CreateAgentInput.parse(req.body);
-    const deckName = await resolveDeckName(input.deckId);
     // NOT-919: an unsupported Muse model is refused before anything is stored.
     const modelError = museModelSelectionError(input.runtime, input.defaultModel);
     if (modelError) return reply.status(400).send({ error: modelError });
-    const agent = createAgent(input, deckName);
+    // NOT-1442: `deckName` is stored exactly as sent by the caller (box setup);
+    // there is no Deck lookup.
+    const agent = createAgent(input, input.deckName ?? null);
     const [withHealth] = await listAgentsWithHealth([agent]);
     return reply.status(201).send(withHealth);
   });
@@ -219,10 +212,11 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.patch("/api/agents/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
     const input = UpdateAgentInput.parse(req.body);
-    const deckName = input.deckId ? await resolveDeckName(input.deckId ?? undefined) : undefined;
     let agent: ReturnType<typeof updateAgent>;
     try {
-      agent = updateAgent(id, input, deckName);
+      // NOT-1442: pass `deckName` through exactly as sent (undefined when the
+      // caller omitted it — the repository clears the name on a deck change).
+      agent = updateAgent(id, input, input.deckName);
     } catch (err) {
       // NOT-919: an unsupported Muse model is refused before anything is stored.
       if (err instanceof AgentModelSelectionError) return reply.status(400).send({ error: err.message });
@@ -282,41 +276,6 @@ export async function registerRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get("/api/agent-deck/status", async () => testAgentDeckConnection());
-
-  app.get("/api/agent-deck/decks", async (_req, reply) => {
-    const result = await fetchDecks();
-    if (!result.ok) {
-      const status = result.code === "DECK_UNAVAILABLE" ? 502 : 403;
-      return reply.status(status).send({ error: result.message, code: result.code, data: [] });
-    }
-    return { data: result.decks };
-  });
-
-  app.get("/api/agent-deck/decks/:deckId/playbooks", async (req, reply) => {
-    const { deckId } = req.params as { deckId: string };
-    const { getAgentDeckApiUrl } = await import("../adapters/agent-deck.js");
-    const { fetchDeckAllowed } = await import("../test-support/deck-isolation.js");
-    const base = getAgentDeckApiUrl();
-    try {
-      // NOT-802 R1: redirect-aware Deck fetch — global fetch would follow a
-      // 302 to the live Deck without re-checking the next hop under tests.
-      const res = await fetchDeckAllowed(
-        `${base}/api/launch/decks/${encodeURIComponent(deckId)}/playbooks`,
-        {
-          signal: AbortSignal.timeout(5000),
-        },
-      );
-      if (!res.ok) throw new Error(`Agent Deck API error: ${res.status}`);
-      const json = (await res.json()) as {
-        success?: boolean;
-        data?: Array<{ id: string; title: string }> | { playbooks?: Array<{ id: string; title: string }> };
-        message?: string;
-      };
-      if (json.success === false) throw new Error(json.message ?? "Agent Deck playbooks request failed");
-      const playbooks = Array.isArray(json.data) ? json.data : (json.data?.playbooks ?? []);
-      return { data: playbooks };
-    } catch (e) {
-      return reply.status(502).send({ error: String(e), data: [] });
-    }
-  });
+  // NOT-1442: the two Deck deck-list proxy routes (`GET /api/agent-deck/decks…`)
+  // are removed — Dealer no longer reads Deck's deck lists. They now 404.
 }

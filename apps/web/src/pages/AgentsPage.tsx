@@ -26,6 +26,7 @@ type Props = {
 const emptyConfig = (): AgentConfigValue => ({
   runtime: "claude_code",
   deckId: "",
+  deckName: "",
   purpose: "",
   defaultModel: "",
   defaultEffort: "",
@@ -74,6 +75,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
         name: name.trim(),
         runtime: config.runtime,
         deckId: config.deckId,
+        deckName: config.deckName.trim() || null,
         defaultModel: config.defaultModel.trim() || null,
         defaultEffort: config.defaultEffort || null,
         defaultBudget: phaseBudgetFromForm(config.defaultBudget),
@@ -98,6 +100,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
     setEditConfig({
       runtime: agent.runtime,
       deckId: agent.deckId ?? "",
+      deckName: agent.deckName ?? "",
       purpose: agent.purpose ?? "",
       // Effective values, not just the role-neutral columns: a profile written before
       // NOT-71 keeps its defaults in the legacy plan/execute columns, and showing blank
@@ -123,6 +126,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
         name: editName.trim(),
         runtime: editConfig.runtime,
         deckId: editConfig.deckId,
+        deckName: editConfig.deckName.trim() || null,
         defaultModel: editConfig.defaultModel.trim() || null,
         defaultEffort: editConfig.defaultEffort || null,
         defaultBudget: phaseBudgetFromForm(editConfig.defaultBudget),
@@ -222,6 +226,10 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
                     <Badge className="bg-[#92E4DD]/10 text-[#92E4DD] border-[#92E4DD]/25 normal-case">
                       ◆ {agent.deckName}
                     </Badge>
+                  ) : agent.deckId ? (
+                    <Badge className="bg-white/5 text-white/55 border-white/10 normal-case">
+                      ◆ {agent.deckId}
+                    </Badge>
                   ) : (
                     <Badge className="bg-white/5 text-white/40 border-white/10 normal-case">No deck</Badge>
                   )}
@@ -244,11 +252,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
                         onChange={(e) => setEditName(e.target.value)}
                       />
                     </label>
-                    <AgentConfigFields
-                      value={editConfig}
-                      onChange={setEditConfig}
-                      agentDeckOnline={agentDeckOnline}
-                    />
+                    <AgentConfigFields value={editConfig} onChange={setEditConfig} />
                     <div className="flex gap-2 pt-1">
                       <button
                         type="button"
@@ -371,7 +375,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
               onChange={(e) => setName(e.target.value)}
             />
           </label>
-          <AgentConfigFields value={config} onChange={setConfig} agentDeckOnline={agentDeckOnline} />
+          <AgentConfigFields value={config} onChange={setConfig} />
           <div className="flex gap-2">
             <button
               type="submit"

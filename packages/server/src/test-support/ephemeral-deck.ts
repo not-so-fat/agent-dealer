@@ -23,11 +23,8 @@ export async function startEphemeralDeck(home?: string): Promise<EphemeralDeck> 
       res.end(JSON.stringify({ ok: true }));
       return;
     }
-    if (url === "/api/launch/decks") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ success: true, data: { decks: [{ id: "fixture-deck", name: "fixture" }] } }));
-      return;
-    }
+    // NOT-1442: no deck-list route — Dealer must never depend on Deck listing
+    // its decks for a caller holding neither a key nor the admin secret.
     res.writeHead(404);
     res.end();
   });

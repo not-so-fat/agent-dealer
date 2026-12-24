@@ -106,7 +106,12 @@ export const AgentHealthIssue = z.object({
      */
     "capacity_recheck",
     "deck_offline",
-    "deck_unauthorized",
+    /**
+     * NOT-1442: the most recent Runner job for this agent's current deck was refused by
+     * Runner (`deck_bind_failed` / `deck_key_missing`). Replaces `deck_unauthorized`,
+     * which came from reading Deck's deck list — Dealer no longer does that.
+     */
+    "deck_refused",
     /** @deprecated NOT-149 — no longer emitted; workspace is not an Agent concept. */
     "workspace_missing",
     /** Agent has no Deck — Dealer workers are fail-closed without one (NOT-149). */
@@ -205,6 +210,11 @@ export const CreateAgentInput = z.object({
   runtime: Runtime,
   /** Exactly one Agent Deck — required; workers never start in no-Deck/degraded mode. */
   deckId: z.string().uuid(),
+  /**
+   * NOT-1442: display label for `deckId`, set by the caller (an admin, via box setup).
+   * Dealer never looks the name up from Agent Deck; stored exactly as sent.
+   */
+  deckName: z.string().nullable().optional(),
   defaultModel: z.string().nullable().optional(),
   defaultEffort: ReasoningEffort.nullable().optional(),
   defaultBudget: PhaseBudget.nullable().optional(),
@@ -218,6 +228,11 @@ export const UpdateAgentInput = z.object({
   runtime: Runtime.optional(),
   /** Null clears the deck (unhealthy until set again); omit leaves unchanged. */
   deckId: z.string().uuid().nullable().optional(),
+  /**
+   * NOT-1442: display label for `deckId`, stored exactly as sent. Omitting it while
+   * changing `deckId` clears the stored name; omitting both leaves the name unchanged.
+   */
+  deckName: z.string().nullable().optional(),
   defaultModel: z.string().nullable().optional(),
   defaultEffort: ReasoningEffort.nullable().optional(),
   defaultBudget: PhaseBudget.nullable().optional(),
