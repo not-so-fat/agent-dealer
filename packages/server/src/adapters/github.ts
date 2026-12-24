@@ -608,7 +608,10 @@ export interface GithubAdapter {
    * the PR's identity is known, so the checks-polling phase can't regress to the same bare
    * current-branch inference `viewPr`/`createDraftPr` were fixed for (NOT-82).
    */
-  checksSnapshot(opts: { cwd: string; number?: number; branch?: string }): Promise<ChecksSnapshot>;
+  /** NOT-1373: with `expectedHeadSha`, a PR whose head has not caught up to
+   * that SHA yet (just after a push) reads `pending`, never the previous
+   * head's verdict. */
+  checksSnapshot(opts: { cwd: string; number?: number; branch?: string; expectedHeadSha?: string }): Promise<ChecksSnapshot>;
   /**
    * NOT-252 terminal-failure enrichment: re-reads `headRefOid,statusCheckRollup` and
    * builds bounded, sanitized failure evidence for a poll that already returned
@@ -842,10 +845,11 @@ function formatChecksUnreadableMessage(
 async function readStatusCheckRollup(
   exec: GhExec,
   cwd: string,
-  selector?: string
+  selector?: string,
+  withHead = false
 ): Promise<Record<string, unknown> | null> {
   try {
-    return await ghPrView(exec, cwd, "statusCheckRollup", selector);
+    return await ghPrView(exec, cwd, withHead ? "headRefOid,statusCheckRollup" : "statusCheckRollup", selector);
   } catch (err) {
     throwAsChecksPermissionError(err, "checks");
   }
@@ -888,7 +892,10 @@ async function readCommitStatuses(exec: GhExec, cwd: string, path: string): Prom
  * handoff through past an invisible failure. Non-permission errors propagate
  * exactly as the rollup read's would.
  */
-async function checksSnapshotFallback(exec: GhExec, opts: { cwd: string; selector?: string }): Promise<ChecksSnapshot> {
+async function checksSnapshotFallback(
+  exec: GhExec,
+  opts: { cwd: string; selector?: string; expectedHeadSha?: string }
+): Promise<ChecksSnapshot> {
   let head: Record<string, unknown> | null;
   try {
     head = await ghPrView(exec, opts.cwd, "headRefOid,url", opts.selector);
@@ -909,6 +916,9 @@ async function checksSnapshotFallback(exec: GhExec, opts: { cwd: string; selecto
   if (!head) return "none";
   const headSha = typeof head.headRefOid === "string" && head.headRefOid ? head.headRefOid : "";
   if (!headSha) throw new Error("gh pr view returned no headRefOid for the checks fallback");
+  // NOT-1373: right after a push the PR can still report the previous head;
+  // its runs are not this head's checks.
+  if (opts.expectedHeadSha && headSha !== opts.expectedHeadSha) return "pending";
   const slug = parseRepoSlugFromPrUrl(head.url);
   const runsPath = slug
     ? `repos/${slug.owner}/${slug.repo}/actions/runs?head_sha=${headSha}&per_page=100`
@@ -978,17 +988,19 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       await exec(["pr", "edit", String(number), "--body-file", bodyFilePath], { cwd });
     },
 
-    async checksSnapshot({ cwd, number, branch }) {
+    async checksSnapshot({ cwd, number, branch, expectedHeadSha }) {
       const selector = number != null ? String(number) : branch;
       try {
-        const raw = await readStatusCheckRollup(exec, cwd, selector);
+        const raw = await readStatusCheckRollup(exec, cwd, selector, Boolean(expectedHeadSha));
+        // NOT-1373: a PR still reporting the previous head is pending for the pushed one.
+        if (expectedHeadSha && raw && raw.headRefOid !== expectedHeadSha) return "pending";
         const rollup = (raw?.statusCheckRollup as RawCheck[] | undefined) ?? [];
         return summarizeChecks(rollup);
       } catch (err) {
         // NOT-670: only a permission denial takes the Actions/statuses fallback —
         // every other `gh` failure (network, 5xx) throws exactly as before.
         if (!(err instanceof ChecksPermissionError)) throw err;
-        return checksSnapshotFallback(exec, { cwd, selector });
+        return checksSnapshotFallback(exec, { cwd, selector, expectedHeadSha });
       }
     },
 
@@ -1333,7 +1345,7 @@ export async function pollPrChecks(
   // NOT-310: narrowed to what the poll actually calls — the merge-conflict sync
   // passes only a checks reader, and full adapters still satisfy this shape.
   adapter: Pick<GithubAdapter, "checksSnapshot">,
-  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean }
+  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean; expectedHeadSha?: string }
 ): Promise<PollChecksResult> {
   return (await pollPrChecksDetailed(adapter, opts)).result;
 }
@@ -1352,14 +1364,19 @@ export async function pollPrChecks(
  */
 export async function pollPrChecksDetailed(
   adapter: Pick<GithubAdapter, "checksSnapshot">,
-  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean }
+  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean; expectedHeadSha?: string }
 ): Promise<PollChecksDetail> {
   const deadline = Date.now() + opts.timeoutMs;
   let noneStreak = 0;
   let lastSnapshot: ChecksSnapshot | null = null;
   for (;;) {
     if (opts.signal?.aborted) return { result: "timeout", lastSnapshot, aborted: true };
-    const snapshot = await adapter.checksSnapshot({ cwd: opts.cwd, number: opts.number, branch: opts.branch });
+    const snapshot = await adapter.checksSnapshot({
+      cwd: opts.cwd,
+      number: opts.number,
+      branch: opts.branch,
+      ...(opts.expectedHeadSha ? { expectedHeadSha: opts.expectedHeadSha } : {}),
+    });
     lastSnapshot = snapshot;
     if (snapshot === "failure" || snapshot === "success" || (snapshot === "skipped" && opts.acceptSkipped !== false))
       return { result: snapshot, lastSnapshot, aborted: false };
