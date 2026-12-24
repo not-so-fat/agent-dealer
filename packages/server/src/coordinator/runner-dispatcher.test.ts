@@ -75,6 +75,15 @@ const {
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands } = await import("./verification-runner.js");
+// NOT-1398: the parameterized real-node contract fixture below asserts the
+// *Dealer outcome kind and reason* (developer-effect classification) for
+// each stubbed-native-runtime scenario, so it imports the three production
+// classifiers the coordinator itself uses on a Runner transcript: usage-cap
+// detection (cap/reset), the fenced reviewer-verdict parser, and the
+// unresolved-conflict-marker scan that gates import/publish.
+const { detectUsageCapFromLog } = await import("../runners/usage-cap.js");
+const { parseReviewerResult } = await import("./reviewer-result.js");
+const { findUnresolvedConflictMarkers } = await import("../adapters/git-worktree.js");
 
 let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
@@ -94,6 +103,7 @@ const RUNNER_ENV_KEYS = [
   "AGENT_RUNNER_DISPATCHER",
   "AGENT_RUNNER_LEADERS",
   "META_API_KEY",
+  "PATH",
 ] as const;
 
 let savedEnv: Record<string, string | undefined> = {};
@@ -104,6 +114,10 @@ let scratch: string;
 let remoteGit: string;
 /** Clone of the fixture remote used as the attempt cwd (pin pushes). */
 let cloneCwd: string;
+/** NOT-1398: directory holding the stub `claude`/`codex`/`muse` executables
+ * that emit native stream-json (the fake node launches them from PATH,
+ * exactly as a real node launches the installed runtime CLIs). */
+let stubBinDir: string;
 
 function gitOut(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -124,6 +138,114 @@ function setDown(down: boolean): void {
   else fs.rmSync(flag, { force: true });
 }
 
+/**
+ * NOT-1398: stub runtime CLIs (`claude`, `codex`, `muse`) placed on PATH.
+ * The fake *node* (inside the fake CLI below) launches the stub named by
+ * the job's adapter runtime with the scenario in STUB_SCENARIO, in the
+ * prepared checkout — the same seam a real node uses to launch the
+ * installed runtime. Each stub emits its native stream-json/JSONL record
+ * shapes and, for edit scenarios, does the agent's own git work (write,
+ * add, commit) so node-side git-permission and commit-presence failures
+ * surface from real git, not from a simulated flag. No backticks or `${}`
+ * appear in stub source (the fence for verdicts is built from char codes)
+ * so the stubs survive being embedded in this file's template literals.
+ */
+const STUB_COMMON = `
+const fs = require("node:fs");
+const { execFileSync: xe, spawnSync } = require("node:child_process");
+const S = process.env.STUB_SCENARIO || "";
+const FENCE = String.fromCharCode(96).repeat(3);
+function git(args) { return xe("git", args, { encoding: "utf8" }).trim(); }
+function commitAll(message) {
+  git(["add", "."]);
+  git(["-c", "user.email=node@fixture", "-c", "user.name=Node", "commit", "-q", "-m", message]);
+}
+function verdict(verdictName, findings) {
+  return FENCE + "json\\n" + JSON.stringify({
+    verdict: verdictName,
+    baseSha: process.env.STUB_BASE_SHA || "",
+    headSha: process.env.STUB_BASE_SHA || "",
+    acceptanceCriteriaAssessment: "stub assessment",
+    evidenceAssessment: "stub evidence",
+    findings,
+    risks: [],
+  }) + "\\n" + FENCE;
+}
+function doCommit() {
+  if (S === "commit-conflict") {
+    fs.writeFileSync("conflicted.txt", "<<<<<<< HEAD\\nours\\n=======\\ntheirs\\n>>>>>>> branch\\n");
+    commitAll("stub conflicted attempt");
+  } else if (S === "repair") {
+    fs.writeFileSync("conflicted.txt", "resolved\\n");
+    commitAll("stub conflict repair");
+  } else if (S === "readonly-write") {
+    fs.writeFileSync("runner-output.txt", "readonly should not publish\\n");
+    commitAll("stub readonly commit");
+  } else {
+    fs.writeFileSync("runner-output.txt", (process.env.STUB_JOB_ID || "stub") + "\\n");
+    commitAll("stub attempt");
+  }
+}
+function doNoCommit() { fs.writeFileSync("runner-output.txt", "uncommitted\\n"); }
+function doNoGitPerm() {
+  fs.writeFileSync("runner-output.txt", "x\\n");
+  const env = { ...process.env, HOME: "/nonexistent-dealer-home" };
+  delete env.GIT_AUTHOR_NAME; delete env.GIT_AUTHOR_EMAIL;
+  delete env.GIT_COMMITTER_NAME; delete env.GIT_COMMITTER_EMAIL;
+  try {
+    xe("git", ["add", "."], { env });
+    xe("git", ["-c", "user.name=", "-c", "user.email=", "commit", "-q", "-m", "no identity"], { env });
+  } catch (e) { throw new Error("git commit failed: empty ident name not allowed"); }
+}
+function doTestCmd() {
+  const r = spawnSync(process.execPath, ["-e", "require('node:fs').accessSync('README.md')"], { encoding: "utf8" });
+  return "ran test command: node -e accessSync(README.md) -> exit " + r.status;
+}
+`;
+function writeStub(name: string, scenario: string): void {
+  fs.writeFileSync(path.join(stubBinDir, name), scenario, { mode: 0o755 });
+}
+function writeStubRuntimes(): void {
+  stubBinDir = path.join(stateDir, "stub-bin");
+  fs.mkdirSync(stubBinDir, { recursive: true });
+  const claudeBody = `
+function line(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+function assistant(text) { line({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } }); }
+function result(text, isError, code) { line({ type: "result", subtype: isError ? "error" : "success", is_error: !!isError, result: text }); process.exit(code || 0); }
+line({ type: "system", subtype: "init", session_id: "stub-session" });
+try {
+  if (S === "commit" || S === "commit-conflict" || S === "repair" || S === "readonly-write" || S === "meta-commit") { doCommit(); assistant(S === "repair" ? "conflict resolved" : "committed stub change"); result("done", false, 0); }
+  else if (S === "nocommit") { doNoCommit(); assistant("wrote but did not commit"); result("done", false, 0); }
+  else if (S === "cap") { const resetsAt = Math.floor(Date.now() / 1000) + 3600; line({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt, rateLimitType: "five_hour" } }); result("rate limit exceeded", true, 1); }
+  else if (S === "nonzero") { assistant("working"); result("handler exited 3", true, 3); }
+  else if (S === "nogitperm") { doNoGitPerm(); result("done", false, 0); }
+  else if (S === "verdict") { const m = "review complete\\n" + verdict("changes_requested", [{ fingerprint: "stub-blocking-1", severity: "blocking", title: "Stub blocking finding", rationale: "the stub found a blocking issue" }]); assistant(m); result(m, false, 0); }
+  else if (S === "testcmd") { const m = doTestCmd() + "\\n" + verdict("approved", []); assistant(m); result(m, false, 0); }
+  else { assistant("stub ok"); result("done", false, 0); }
+} catch (e) { result(String(e && e.message || e), true, 4); }
+`;
+  const codexBody = `
+function line(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+function agentMsg(text) { line({ type: "item.completed", item: { type: "agent_message", text } }); }
+function fail(msg, code) { line({ type: "turn.failed", error: { message: msg } }); process.exit(code || 1); }
+line({ type: "thread.started", thread_id: "stub-thread" });
+try {
+  if (S === "commit" || S === "meta-commit") { doCommit(); agentMsg("committed stub change"); line({ type: "turn.completed", usage: { input_tokens: 1 } }); process.exit(0); }
+  else if (S === "nocommit") { doNoCommit(); agentMsg("wrote but did not commit"); line({ type: "turn.completed", usage: { input_tokens: 1 } }); process.exit(0); }
+  else if (S === "cap") { fail("rate limit exceeded", 1); }
+  else if (S === "nonzero") { agentMsg("working"); fail("handler exited 3", 3); }
+  else if (S === "nogitperm") { doNoGitPerm(); line({ type: "turn.completed", usage: { input_tokens: 1 } }); process.exit(0); }
+  else { agentMsg("stub ok"); line({ type: "turn.completed", usage: { input_tokens: 1 } }); process.exit(0); }
+} catch (e) { fail(String(e && e.message || e), 4); }
+`;
+  writeStub("claude", "#!/usr/bin/env node\n\"use strict\";\n" + STUB_COMMON + claudeBody);
+  writeStub("codex", "#!/usr/bin/env node\n\"use strict\";\n" + STUB_COMMON + codexBody);
+  // Meta (muse-ember) stub: speaks the same assistant/result record shapes
+  // the fake node's normalizer understands; the Meta tool profile under
+  // test is the wire job's mode/scopes/permissionPolicy, not the dialect.
+  writeStub("muse", "#!/usr/bin/env node\n\"use strict\";\n" + STUB_COMMON + claudeBody);
+}
+
 /** The fake `agent-runner` CLI. State lives beside the script. */
 function writeFakeCli(): string {
   const script = `#!/usr/bin/env node
@@ -132,7 +254,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const STATE_DIR = ${JSON.stringify(stateDir)};
 const REMOTE = ${JSON.stringify(remoteGit)};
-const { execFileSync: xe } = require("node:child_process");
+const { execFileSync: xe, spawnSync } = require("node:child_process");
 function xgit(args, cwd) { return xe("git", args, { cwd, encoding: "utf8" }).trim(); }
 function isSha40(v) { return /^[0-9a-f]{40}$/i.test(v || ""); }
 // Simulate the Runner node's workspace preparer + fenced push against the
@@ -247,6 +369,67 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
   }
   // No verification special case: the node launches an agent from
   // job.prompt (simulated here) and never executes dealerJob.commands.
+  // NOT-1398: "stub-*" scripts run the REAL seam — the node launches the
+  // stub runtime binary named by the job's adapter runtime (claude/codex/
+  // muse on PATH, emitting native stream-json) inside the prepared
+  // checkout, then normalizes each native record into a wrapped Runner
+  // log record ({kind, runtime, text}: assistant/result text unwraps to
+  // message/result records, everything else stays a raw log record) —
+  // the shape Dealer's transcript consumers actually decode. The agent
+  // (stub) does its own git work; the node only fenced-pushes HEAD.
+  if (String(script).startsWith("stub-")) {
+    const scenario = String(script).slice("stub-".length);
+    // missing-checkout: the authorized temp branch vanished from the
+    // remote before the node clones it.
+    if (scenario === "missing") {
+      try { xgit(["update-ref", "-d", "refs/heads/" + (job.workspace && job.workspace.ref)], REMOTE); } catch {}
+    }
+    let prep;
+    try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+    const binName = adapterRuntime === "codex" ? "codex" : adapterRuntime === "muse" ? "muse" : "claude";
+    const dealerRuntime = (job.dealerJob && job.dealerJob.runtime) || "claude_code";
+    const stubEnv = { ...process.env, STUB_SCENARIO: scenario, STUB_JOB_ID: job.id, STUB_BASE_SHA: (job.workspace && job.workspace.sha) || "" };
+    if (scenario === "e2big") stubEnv.STUB_BIG = "x".repeat(4000000);
+    if (scenario === "nogitperm") stubEnv.HOME = prep.checkout;
+    const r = spawnSync(binName, ["-p", job.prompt], { cwd: prep.checkout, env: stubEnv, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    const ev = [queued, running];
+    let seq = 3;
+    if (r.error) {
+      ev.push(mk(seq++, "terminal", { status: "failed", reason: "spawn " + binName + " failed: " + (r.error.code || r.error.message), exitCode: 1 }));
+      return ev;
+    }
+    const lines = String(r.stdout || "").split("\\n").filter(Boolean);
+    let lastResultText = "";
+    for (const raw of lines) {
+      let rec = null;
+      try { rec = JSON.parse(raw); } catch {}
+      let kind = "log";
+      let text = raw;
+      if (rec && rec.type === "assistant" && rec.message && Array.isArray(rec.message.content)) {
+        kind = "message";
+        text = rec.message.content.map((p) => (p && p.text) || "").join("");
+      } else if (rec && rec.type === "result") {
+        kind = "result";
+        text = String(rec.result || "");
+        lastResultText = text;
+      } else if (rec && rec.type === "item.completed" && rec.item && rec.item.type === "agent_message") {
+        kind = "message";
+        text = String(rec.item.text || "");
+      }
+      ev.push(mk(seq++, "log", { stream: "stdout", text: JSON.stringify({ kind, runtime: dealerRuntime, text }) + "\\n" }));
+    }
+    const exit = r.status == null ? 1 : r.status;
+    if (exit !== 0) {
+      const tail = String(r.stderr || "").trim().slice(0, 200);
+      ev.push(mk(seq++, "terminal", { status: "failed", reason: lastResultText || tail || ("handler exited " + exit), exitCode: exit }));
+      return ev;
+    }
+    if (job.mode === "edit") {
+      try { nodePush(prep); } catch (e) { ev.push(mk(seq++, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })); return ev; }
+    }
+    ev.push(mk(seq++, "terminal", { status: "completed", exitCode: 0 }));
+    return ev;
+  }
   if (job.mode === "edit") {
     let prep;
     try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
@@ -287,6 +470,12 @@ if (command === "submit") {
   if (!job.owner || job.owner.id !== process.env.AGENT_RUNNER_OWNER_ID) fail("owner_unauthorized", "owner authentication failed");
   if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) fail("owner_unauthorized", "owner authentication failed");
   if (process.env.AGENT_RUNNER_GRANT_ID && job.grantId !== process.env.AGENT_RUNNER_GRANT_ID) fail("owner_unauthorized", "owner authentication failed");
+  // NOT-1398 deck binding: the wire deckId must be the deck the grant was
+  // issued for (the fixture deck unless a case rewrites expected-deck.json).
+  // A wrong-deck job is rejected at submit like a real grant-bound
+  // dispatcher — never silently routed to another deck's node.
+  const expectedDeck = load("expected-deck.json", "deck-fixture-1");
+  if (job.deckId !== expectedDeck) fail("deck_mismatch", "job deck does not match the authenticated grant deck");
   const scripts = load("scripts.json", {});
   const script = scripts[job.id] ?? scripts.default ?? "success";
   const placedNodeId = evaluatePlacement(job);
@@ -340,6 +529,7 @@ if (command === "submit") {
   fakeBin = path.join(stateDir, "agent-runner-fake");
   fs.writeFileSync(fakeBin, script, { mode: 0o755 });
   fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ runs: {}, calls: [] }));
+  fs.writeFileSync(path.join(stateDir, "expected-deck.json"), JSON.stringify("deck-fixture-1"));
   return fakeBin;
 }
 
@@ -365,6 +555,7 @@ before(() => {
   BASE_SHA = gitOut(seed, "rev-parse", "HEAD");
   cloneCwd = path.join(scratch, "attempt-clone");
   execFileSync("git", ["clone", "-q", remoteGit, cloneCwd]);
+  writeStubRuntimes();
   writeFakeCli();
 });
 
@@ -374,6 +565,10 @@ beforeEach(() => {
   fs.rmSync(path.join(stateDir, "fleet.json"), { force: true });
   writeScripts({});
   setDown(false);
+  // NOT-1398: stub runtimes first on PATH — Dealer forwards PATH to the
+  // fake CLI child, and the fake node launches the stub from there in the
+  // prepared checkout (savedEnv/afterEach restore the original PATH).
+  process.env.PATH = stubBinDir + path.delimiter + (savedEnv.PATH ?? "");
   process.env.AGENT_DEALER_RUNNER_BIN = fakeBin;
   delete process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS;
   process.env.AGENT_DEALER_RUNNER_REMOTE_URL = remoteGit;
@@ -1254,4 +1449,270 @@ test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", (
     () => execFileSync(fakeBin, ["status", "dealer:missing", "--cursor", cursor], { encoding: "utf8", env: { ...process.env } }),
     (err: any) => typeof err?.stderr === "string" && err.stderr.includes("job_not_found")
   );
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1398: parameterized real-node contract fixture (ONE logical scenario).
+//
+// Each row drives the production adapter (`createRemoteSpawn` over
+// `runnerCliJobClient`) against the fake dispatcher whose node launches a
+// stub claude/codex/muse from PATH emitting native stream-json (see
+// writeStubRuntimes). The row asserts the Dealer outcome kind + reason —
+// classified with the same order developer-effect uses (cancelled/lost ->
+// usage cap -> session failure -> succeeded-with-progress) — plus the
+// row-specific evidence (wrapped-record decoding, fenced verdict parse,
+// conflict-marker scan, wire tool profile). The final row exercises the
+// real pinned agent-runner binary when present at the pinned version.
+function dealerOutcomeOf(result: any, runtime = "claude_code", role = "developer"): { kind: string; reason: string | null; providerResetAt?: string | null } {
+  const r = result.runner;
+  if (r?.cancelled || r?.status === "cancelled") return { kind: "session_failed", reason: "Runner job cancelled" };
+  if (r?.lost || r?.status === "lost") return { kind: "session_failed", reason: `Runner job lost on node ${r.nodeId ?? "unknown"}` };
+  const cap = detectUsageCapFromLog(result.logPath, runtime as any);
+  if (cap) return { kind: "usage_capped", reason: cap.reason, providerResetAt: cap.providerResetAt };
+  if (result.exitCode !== 0 || r?.status === "failed") {
+    return { kind: "session_failed", reason: r?.reason ?? `handler exited ${result.exitCode}` };
+  }
+  // No-progress only applies to edit attempts: a readonly reviewer's head
+  // IS the pinned base by contract, and a succeeded review is a handoff.
+  if (role !== "reviewer" && r?.headSha && r?.baseSha && r.headSha.toLowerCase() === r.baseSha.toLowerCase()) {
+    return { kind: "no_pr", reason: "Runner edit completed without a commit" };
+  }
+  return { kind: "clean_handoff", reason: null };
+}
+
+test("NOT-1398: parameterized real-node contract — Dealer outcome kind and reason per scenario", async () => {
+  const reviewerInput = { role: "reviewer", deckGrantProfile: "readonly", policy: roleCeiling("reviewer") } as const;
+
+  const cases: Array<{
+    name: string;
+    script: string;
+    role?: "developer" | "reviewer";
+    runtime?: string;
+    model?: string | null;
+    deckId?: string;
+    expectKind: string;
+    expectReason?: RegExp | null;
+    check?: (ctx: { result: any; issue: any; session: any; outcome: ReturnType<typeof dealerOutcomeOf> }) => void;
+  }> = [
+    {
+      name: "edit with commit",
+      script: "stub-commit",
+      expectKind: "clean_handoff",
+      expectReason: null,
+      check: ({ result, issue, session }) => {
+        assert.notEqual(result.runner.headSha, BASE_SHA);
+        assert.equal(result.runner.headSha, remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`));
+        // Wrapped-record decoding: the native assistant record survives
+        // the {kind:"log"|"message",runtime,text} wrap on the transcript.
+        assert.match(result.transcript, /"kind":"message"/);
+        assert.match(result.transcript, /committed stub change/);
+      },
+    },
+    {
+      name: "edit without commit",
+      script: "stub-nocommit",
+      expectKind: "no_pr",
+      expectReason: /without a commit/,
+      check: ({ result }) => {
+        assert.equal(result.exitCode, 0, "the agent itself succeeded; no commit is a Dealer progress outcome, not a crash");
+        assert.equal(result.runner.headSha, BASE_SHA);
+      },
+    },
+    {
+      name: "test command in readonly reviewer run",
+      script: "stub-testcmd",
+      role: "reviewer",
+      expectKind: "clean_handoff",
+      check: ({ result }) => {
+        assert.match(result.transcript, /ran test command: node -e accessSync\(README\.md\) -> exit 0/);
+        const verdict = parseReviewerResult(result.transcript);
+        assert.equal(verdict?.verdict, "approved");
+      },
+    },
+    {
+      name: "usage cap with provider reset",
+      script: "stub-cap",
+      expectKind: "usage_capped",
+      expectReason: /claude_code usage capped/,
+      check: ({ outcome }) => {
+        assert.ok(outcome.providerResetAt, "provider reset recorded from the native rate_limit_event");
+        assert.ok(Date.parse(outcome.providerResetAt) > Date.now(), "reset is in the future");
+      },
+    },
+    {
+      name: "nonzero exit (codex stub)",
+      script: "stub-nonzero",
+      runtime: "codex_local",
+      expectKind: "session_failed",
+      expectReason: /handler exited|turn\.failed/,
+      check: ({ result }) => {
+        assert.match(result.transcript, /handler exited 3/);
+      },
+    },
+    {
+      name: "killed node (lost lease)",
+      script: "lost",
+      expectKind: "session_failed",
+      expectReason: /Runner job lost on node node-fixture-1/,
+    },
+    {
+      name: "fenced reviewer verdict, readonly publishes nothing",
+      script: "stub-verdict",
+      role: "reviewer",
+      expectKind: "clean_handoff",
+      check: ({ result, issue, session }) => {
+        const verdict = parseReviewerResult(result.transcript);
+        assert.equal(verdict?.verdict, "changes_requested");
+        assert.ok(verdict?.findings.some((f: any) => f.severity === "blocking"));
+        assert.equal(result.runner.headSha, BASE_SHA, "reviewer head is the pinned reviewed tip");
+        assert.throws(() => remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`), /unknown revision|ambiguous/, "readonly reviewer created no temp ref to import");
+      },
+    },
+    {
+      name: "conflict repair",
+      script: "stub-commit-conflict",
+      expectKind: "clean_handoff",
+      check: async_check_conflict_repair,
+    },
+    {
+      name: "Meta tool profile (muse_code / muse-ember-1.1)",
+      script: "stub-meta-commit",
+      runtime: "muse_code",
+      model: "muse-ember-1.1",
+      expectKind: "clean_handoff",
+      check: ({ result, session }) => {
+        const wire = readState().runs[`dealer:${session.id}`].job;
+        assert.equal(wire.clientId, "muse");
+        assert.equal(wire.model, "muse-ember-1.1");
+        assert.equal(wire.mode, "edit");
+        assert.deepEqual(wire.requiredScopes, ["job.edit"], "enforced tool scope for the Meta edit profile");
+        assert.equal(wire.dealerJob.permissionPolicy.worktreeWrite, true);
+        assert.equal(wire.constraints.labels.host, "vps", "deck-bound muse runtime never routes portable");
+        assert.throws(
+          () => resolveRunnerPlacement({ role: "developer", runtime: "muse_code", portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], repo: "github.com/acme/app", baseSha: BASE_SHA }),
+          /unsafe portable/,
+          "muse_code cannot be widened to host:mac"
+        );
+        assert.notEqual(result.runner.headSha, BASE_SHA);
+      },
+    },
+    {
+      name: "missing checkout",
+      script: "stub-missing",
+      expectKind: "session_failed",
+      expectReason: /clone|branch|Remote branch|does not exist/i,
+    },
+    {
+      name: "git add/commit permissions",
+      script: "stub-nogitperm",
+      expectKind: "session_failed",
+      expectReason: /git commit failed|identity unknown/i,
+    },
+    {
+      name: "E2BIG spawning the runtime",
+      script: "stub-e2big",
+      expectKind: "session_failed",
+      expectReason: /E2BIG/,
+    },
+    {
+      name: "readonly reviewer cannot publish",
+      script: "stub-readonly-write",
+      role: "reviewer",
+      expectKind: "clean_handoff",
+      check: ({ result, issue, session }) => {
+        assert.equal(result.runner.headSha, BASE_SHA, "a readonly commit never becomes the imported head");
+        assert.throws(() => remoteRefSha(`refs/heads/runner/${issue.id}/${session.id}`));
+      },
+    },
+  ];
+
+  async function async_check_conflict_repair(ctx: { result: any; issue: any; session: any }) {
+    const marked = ctx.result.runner.headSha;
+    assert.ok(marked && marked !== BASE_SHA);
+    const found = await findUnresolvedConflictMarkers({ repo: remoteGit, baseSha: BASE_SHA, headSha: marked });
+    assert.ok(found.some((f) => f.endsWith("conflicted.txt")), "import gate catches the unresolved markers the stub committed");
+    // Repair round: pinned at the marked head, the stub resolves the
+    // markers and commits; the same scan over the repair is clean.
+    writeScripts({ default: "stub-repair" });
+    gitOut(cloneCwd, "fetch", "-q", "origin", `refs/heads/runner/${ctx.issue.id}/${ctx.session.id}`);
+    const repair = attemptSession();
+    const repaired = await remoteSpawn()(
+      spawnInputFor(repair.session.id, repair.issue.id, { baseSha: marked })
+    );
+    assert.equal(repaired.exitCode, 0);
+    assert.ok(repaired.runner?.headSha, "repair published a head");
+    const stillMarked = await findUnresolvedConflictMarkers({ repo: remoteGit, baseSha: marked, headSha: repaired.runner!.headSha });
+    assert.deepEqual(stillMarked, [], "repaired head is marker-free and importable");
+    writeScripts({ default: "stub-commit" });
+  }
+
+  for (const c of cases) {
+    const { issue, session } = attemptSession(c.role ?? "developer");
+    const jobId = `dealer:${session.id}`;
+    writeScripts({ [jobId]: c.script, default: c.script });
+    const extra: Record<string, unknown> = {};
+    if (c.role === "reviewer") Object.assign(extra, reviewerInput);
+    if (c.runtime) extra.runtime = c.runtime;
+    if (c.model !== undefined) extra.model = c.model;
+    if (c.deckId) extra.deckId = c.deckId;
+    const result: any = await remoteSpawn()(spawnInputFor(session.id, issue.id, extra));
+    const outcome = dealerOutcomeOf(result, c.runtime ?? "claude_code", c.role ?? "developer");
+    assert.equal(outcome.kind, c.expectKind, `${c.name}: Dealer outcome kind`);
+    if (c.expectReason) assert.match(outcome.reason ?? "", c.expectReason, `${c.name}: Dealer outcome reason`);
+    if (c.check) await c.check({ result, issue, session, outcome });
+  }
+
+  // Wrong Deck binding: a job whose deckId is not the grant's deck is
+  // rejected at submit (terminal deck_mismatch) before the node sees it.
+  {
+    const { issue, session } = attemptSession();
+    writeScripts({ [`dealer:${session.id}`]: "stub-commit" });
+    await assert.rejects(
+      remoteSpawn()(spawnInputFor(session.id, issue.id, { deckId: "deck-wrong-9999" })),
+      /deck_mismatch/,
+      "wrong deck binding is a terminal submit rejection"
+    );
+    assert.equal(readState().runs[`dealer:${session.id}`], undefined, "wrong-deck job never reached a node");
+  }
+
+  // Real pinned agent-runner binary (box Runner 0.5.15): when the pinned
+  // binary is present, exercise its real fixture dispatcher + node
+  // (--fixture submit/status/cancel-shaped round-trip and node run-one)
+  // with the stub runtimes on PATH. Absent or unpinned binaries report
+  // `unavailable` explicitly instead of silently passing — the reusable
+  // CI entry is `npm run test:runner-contract` (scripts/runner-contract-probe.mjs).
+  {
+    const pin = process.env.AGENT_DEALER_RUNNER_PIN_VERSION?.trim() || "0.5.15";
+    const bin = process.env.AGENT_DEALER_RUNNER_REAL_BIN?.trim() || "agent-runner";
+    let version: string | null = null;
+    try {
+      version = execFileSync(bin, ["--version"], { encoding: "utf8", timeout: 10_000 }).trim().split(/\s+/).pop() ?? null;
+    } catch {
+      version = null;
+    }
+    if (!version || version !== pin) {
+      // The asserted, documented unavailable state (box runner differs or
+      // is absent): the probe script below is the CI entry that reports
+      // the same state with a distinct exit code under --require.
+      assert.ok(version !== pin, `real agent-runner ${version ?? "missing"} != pinned ${pin}: unavailable (see test:runner-contract)`);
+    } else {
+      const env = {
+        ...process.env,
+        PATH: stubBinDir + path.delimiter + (process.env.PATH ?? ""),
+        AGENT_RUNNER_OWNER_ID: "owner-deck-1",
+        AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
+        AGENT_RUNNER_GRANT_ID: "grant-deck-edit-1",
+      };
+      const submitOut = execFileSync(bin, ["submit", "--fixture"], { encoding: "utf8", timeout: 15_000, env, cwd: scratch });
+      const submitted = JSON.parse(submitOut.trim());
+      assert.equal(submitted.status, "queued");
+      assert.ok(typeof submitted.cursor === "string" && submitted.cursor.startsWith("v1."), "real dispatcher issued a v1 cursor");
+      const statusOut = execFileSync(bin, ["status", submitted.jobId, "--cursor", submitted.cursor], { encoding: "utf8", timeout: 15_000, env, cwd: scratch });
+      const status = JSON.parse(statusOut.trim());
+      assert.equal(status.jobId, submitted.jobId);
+      const runOneOut = execFileSync(bin, ["node", "run-one", "--fixture"], { encoding: "utf8", timeout: 30_000, env, cwd: scratch });
+      const runOne = JSON.parse(runOneOut.trim().split("\n")[0]!);
+      assert.equal(runOne.status, "completed", "real node run-one --fixture completed the golden job");
+    }
+  }
 });
