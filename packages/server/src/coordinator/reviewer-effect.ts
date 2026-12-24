@@ -50,6 +50,7 @@ import { guidanceForNextSession } from "./guidance.js";
 import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
 import {
   isRunnerUnschedulableError,
+  isRunnerSetupFailureCode,
   reviewerSpawnDispatcher,
   runnerFailureDiagnostic,
   runnerUnschedulableReason,
@@ -1062,8 +1063,10 @@ export async function runReviewerEffect(
       // off the `run setup failed:` prefix the coded text no longer carries.
       const runner = spawned.runner;
       const failureText = runnerFailureDiagnostic(runner?.failure);
+      // NOT-1416: coded workspace-prep failures carry no prefix either.
       const runnerSetupFailed = Boolean(
-        runner?.status === "failed" && runner.reason?.startsWith("run setup failed:")
+        runner?.status === "failed" &&
+          (runner.reason?.startsWith("run setup failed:") || isRunnerSetupFailureCode(runner?.failure?.code))
       );
       const reason =
         failureText !== null

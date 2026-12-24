@@ -515,6 +515,20 @@ export function runnerFailureDiagnostic(
   return tail ? `${head}: ${tail}` : head;
 }
 
+/**
+ * NOT-1416: a coded Runner setup failure — the job died before any agent
+ * ran (workspace preparation/checkout, credential scope, launch setup).
+ * Runner reports workspace-prep failures as `failure.code:
+ * workspace_*` with a `<code>: <message>` reason and NO `run setup
+ * failed:` prefix (node.js workspace-preparer path), so the legacy
+ * prefix test alone misreads them as ordinary crashes and loses the
+ * setup-failure retry backoff. The derived `run_setup_failed` code
+ * covers the prefixed path's coded form.
+ */
+export function isRunnerSetupFailureCode(code: unknown): boolean {
+  return typeof code === "string" && (code === "run_setup_failed" || code.startsWith("workspace_"));
+}
+
 export const RUNNER_BIN_ENV = "AGENT_DEALER_RUNNER_BIN";
 const RUNNER_OWNER_ENV = "AGENT_RUNNER_OWNER_ID";
 const RUNNER_GRANT_ID_ENV = "AGENT_RUNNER_GRANT_ID";
