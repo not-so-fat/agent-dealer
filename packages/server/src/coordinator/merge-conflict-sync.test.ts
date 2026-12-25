@@ -1578,3 +1578,89 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1539: the issue's own finished developer checkout still holding the
+// branch is released by the post-approval sync — only when its owner is dead,
+// the tree is clean and HEAD is origin's tip. Every other holder fails closed
+// and is left untouched.
+
+test("NOT-1539: post-approval sync releases this issue's finished clean developer checkout; live, dirty, ahead or foreign holders fail closed untouched", async () => {
+  const { createWorkerSession, startSession, completeSession } = await import("../repository/worker-sessions.js");
+  const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  type Holder = "finished" | "live" | "dirty" | "ahead" | "other_issue";
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  /** Park a developer checkout of `issue-1` for `kind`, run the merge-entry sync. */
+  async function runWithHolder(
+    repos: { origin: string; local: string },
+    issue: { issueId: string; instanceId: string },
+    kind: Holder
+  ) {
+    const { origin, local } = repos;
+    const ownerIssue = kind === "other_issue" ? developingIssueIn(local).issueId : issue.issueId;
+    const session = createWorkerSession({
+      issueId: ownerIssue, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: null,
+    });
+    startSession(session.id);
+    if (kind !== "live") completeSession(session.id, { status: "done" });
+    const holder = path.join(local, ".agent-dealer-worktrees", `${session.id}-developer`);
+    fs.mkdirSync(path.dirname(holder), { recursive: true });
+    g(local, "worktree", "add", "-q", holder, "issue-1");
+    if (kind === "dirty") fs.writeFileSync(path.join(holder, "wip.txt"), "unsaved\n");
+    if (kind === "ahead") {
+      fs.writeFileSync(path.join(holder, "unpushed.txt"), "x\n");
+      g(holder, "add", ".");
+      g(holder, "-c", "user.email=t@e", "-c", "user.name=T", "commit", "-q", "-m", "unpushed");
+    }
+    const calls = recordGit();
+    setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+    try {
+      const result = await runMergeConflictSync({
+        ...issue,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: "Pull request #7 is not mergeable",
+        mergePr: async () => ({ ok: true }),
+        approvedHeadSha: g(origin, "rev-parse", "issue-1"),
+      });
+      const outcomes = listWorkflowEventsForIssue(issue.issueId)
+        .filter((e) => e.type === "auto_merge.conflict_sync")
+        .map((e) => (JSON.parse(e.payloadJson!) as { outcome?: string }).outcome);
+      assertSafeGit(calls);
+      return { result, outcomes, holder };
+    } finally {
+      setConflictSyncGitExecForTests(null);
+      setConflictSyncGithubForTests(null);
+    }
+  }
+
+  const okRepos = initChecksWaitRepos(false);
+  const ok = await runWithHolder(okRepos, developingIssueIn(okRepos.local), "finished");
+  assert.notEqual(ok.result.outcome, "skipped", JSON.stringify(ok.result));
+  assert.notEqual(ok.result.outcome, "escalate", JSON.stringify(ok.result));
+  assert.ok(ok.outcomes.includes("holder_released"), `audits: ${ok.outcomes.join(",")}`);
+  assert.ok(ok.outcomes.includes("base_update_pushed"), `audits: ${ok.outcomes.join(",")}`);
+  assert.equal(fs.existsSync(ok.holder), false, "the finished developer checkout is released");
+  assert.equal(contains(okRepos.origin, okRepos.baseMovedSha, "issue-1"), true, "origin now contains the moved base");
+
+  // Fail-closed holders never push, so one repo + issue serves all four.
+  const heldRepos = initChecksWaitRepos(false);
+  const heldIssue = developingIssueIn(heldRepos.local);
+  for (const kind of ["live", "dirty", "ahead", "other_issue"] as const) {
+    const held = await runWithHolder(heldRepos, heldIssue, kind);
+    assert.equal(held.result.outcome, "skipped", `${kind}: ${JSON.stringify(held.result)}`);
+    assert.match(
+      held.result.outcome === "skipped" ? held.result.reason : "",
+      new RegExp(`^branch already checked out at ${escape(held.holder)}`),
+      kind
+    );
+    assert.equal(fs.existsSync(held.holder), true, `${kind}: the holder is left untouched`);
+    assert.ok(!held.outcomes.includes("base_update_pushed"), `${kind}: no push`);
+    assert.equal(contains(heldRepos.origin, heldRepos.baseMovedSha, "issue-1"), false, `${kind}: origin unchanged`);
+    g(heldRepos.local, "worktree", "remove", "--force", held.holder);
+  }
+});
