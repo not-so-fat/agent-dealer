@@ -30,6 +30,7 @@ import {
   claimWorkItem,
   finishWorkItem,
   getWorkItem,
+  peekClaimableWorkItem,
   refreshHeartbeat,
   requeueWorkItem,
   type WorkItem,
@@ -42,7 +43,7 @@ import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapsh
 import type { DeveloperOutcome, ReviewerOutcome } from "./routing.js";
 import { recoverCoordinator } from "./recovery.js";
 import { observeClockJump } from "./clock-jump.js";
-import { admitNext, checkRoleAgentHealthy } from "./admission.js";
+import { admitNext, cappedReviewAwaitingAdmissionSlot, checkRoleAgentHealthy, noteCappedReviewAwaitingAdmissionSlot } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { availabilityBlocksRouting } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
@@ -432,9 +433,34 @@ export async function runCoordinatorTick(opts?: {
   }
   const leaseOwner = opts?.leaseOwner ?? `loop-${process.pid}-${uuid().slice(0, 8)}`;
   let started = 0;
+  // NOT-1448: an expired capped review resumes only through normal admission.
+  // Peek before claiming so a gated review never spends its claim attempt bump;
+  // gated items are excluded for this tick and later claimable work proceeds.
+  const awaitingSlot = new Set<string>();
   while (true) {
-    const item = claimWorkItem(leaseOwner, { leaseMs: coordinatorConfig.leaseMs });
-    if (!item || !item.leaseToken) break;
+    const candidate = peekClaimableWorkItem({ excludeIds: [...awaitingSlot] });
+    if (!candidate) break;
+    if (cappedReviewAwaitingAdmissionSlot(candidate)) {
+      awaitingSlot.add(candidate.id);
+      // NOT-1448 (repair): replace the stale "slot released" intent so the
+      // expired review reads as waiting for a slot, not released.
+      noteCappedReviewAwaitingAdmissionSlot(candidate);
+      continue;
+    }
+    // Claim exactly the peeked (and gated) item: re-selecting the oldest
+    // claimable item here could claim a different, older capped reviewer
+    // item whose available_at passed between peek and claim, bypassing the gate.
+    const item = claimWorkItem(leaseOwner, {
+      leaseMs: coordinatorConfig.leaseMs,
+      excludeIds: [...awaitingSlot],
+      id: candidate.id,
+    });
+    if (!item || !item.leaseToken) {
+      // Lost the race for this id (a peer claimed it) or it became
+      // unclaimable — exclude it for this tick and peek the next item.
+      awaitingSlot.add(candidate.id);
+      continue;
+    }
     const key = item.leaseToken;
     const job = processWorkItem(item)
       .catch((err) => console.error("[coordinator] processWorkItem", item.id, err))
