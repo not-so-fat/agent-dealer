@@ -6,7 +6,7 @@ import { VisualConfigError, type VisualRoute, type VisualViewport } from "./rout
 
 const VIEWPORTS: VisualViewport[] = [
   { width: 1440, height: 900 },
-  { width: 390, height: 800 },
+  { width: 375, height: 800 },
 ];
 
 const ROUTES: VisualRoute[] = [
@@ -28,9 +28,9 @@ test("builds one shot per (route, viewport) with height and unique filenames", (
     plan.map((shot) => shot.filename),
     [
       "issues-home-1440x900.png",
-      "issues-home-390x800.png",
+      "issues-home-375x800.png",
       "issue-detail-1440x900.png",
-      "issue-detail-390x800.png",
+      "issue-detail-375x800.png",
     ]
   );
   assert.deepEqual(plan[0], {
@@ -48,9 +48,9 @@ test("builds one shot per (route, viewport) with height and unique filenames", (
   assert.deepEqual(plan[2]?.steps, [{ action: "click", by: "testid", value: "more-actions-toggle" }]);
   assert.deepEqual(plan[2]?.expectText, ["Sync base"]);
   assert.deepEqual(plan[2]?.forbidText, ["Another repair round"]);
-  assert.equal(plan[3]?.width, 390);
+  assert.equal(plan[3]?.width, 375);
   assert.equal(plan[3]?.height, 800);
-  assert.equal(plan[3]?.viewport, "390x800");
+  assert.equal(plan[3]?.viewport, "375x800");
 });
 
 test("duplicate viewports fail the plan", () => {
@@ -80,7 +80,7 @@ test("invalid viewports fail the plan", () => {
   assert.throws(() => buildScreenshotPlan(ROUTES, []), VisualConfigError);
   assert.throws(() => buildScreenshotPlan(ROUTES, [{ width: 0, height: 900 }]), VisualConfigError);
   assert.throws(() => buildScreenshotPlan(ROUTES, [{ width: 1440, height: 0 }]), VisualConfigError);
-  assert.throws(() => buildScreenshotPlan(ROUTES, [{ width: -390, height: 800 }]), VisualConfigError);
+  assert.throws(() => buildScreenshotPlan(ROUTES, [{ width: -375, height: 800 }]), VisualConfigError);
   assert.throws(() => buildScreenshotPlan(ROUTES, [{ width: 1439.5, height: 900 }]), VisualConfigError);
 });
 

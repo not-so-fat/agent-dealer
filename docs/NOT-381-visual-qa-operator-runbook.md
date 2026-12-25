@@ -2,7 +2,7 @@
 
 Proves the `[operator]` acceptance criterion: a real Dealer Claude Code
 developer session on a UI change runs the real backend and frontend without
-mocks, captures the affected path at `1440x900` and `390x800`, and the
+mocks, captures the affected path at `1440x900` and `375x800`, and the
 persisted receipt names the exact PR head and both artifacts.
 
 Run on a host where the Claude Code runtime can launch headless Chromium and
@@ -44,7 +44,7 @@ independent PR-head check) record:
 - the `visual_qa_receipt` artifact: `status: verified`,
   `headSha` equal to the PR head SHA above
 - the two screenshot blob references (`desktop-1440x900.png`,
-  `mobile-390x800.png`), their viewport sizes, and the receipt's
+  `mobile-375x800.png`), their viewport sizes, and the receipt's
   `commands` + `scenario` lines proving the real app ran without mocks
 
 ## 4. Pass / fail

@@ -56,7 +56,7 @@ export class VisualConfigError extends Error {
 /** Required evidence viewports (NOT-383) when the config omits `viewports`. */
 export const DEFAULT_VIEWPORTS: VisualViewport[] = [
   { width: 1440, height: 900 },
-  { width: 390, height: 800 },
+  { width: 375, height: 800 },
 ];
 
 function parseViewports(raw: unknown): VisualViewport[] {

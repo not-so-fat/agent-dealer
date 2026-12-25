@@ -7,7 +7,7 @@ test("loads a valid config with viewports and steps passed through", () => {
   const list = loadRouteList({
     viewports: [
       { width: 1440, height: 900 },
-      { width: 390, height: 800 },
+      { width: 375, height: 800 },
     ],
     routes: [
       { name: "issues-home", path: "/issues" },
@@ -24,7 +24,7 @@ test("loads a valid config with viewports and steps passed through", () => {
   });
   assert.deepEqual(list.viewports, [
     { width: 1440, height: 900 },
-    { width: 390, height: 800 },
+    { width: 375, height: 800 },
   ]);
   assert.deepEqual(list.routes, [
     { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [], expectText: [], forbidText: [] },
@@ -47,7 +47,7 @@ test("omitted viewports fall back to the NOT-383 required viewports", () => {
   assert.deepEqual(list.viewports, DEFAULT_VIEWPORTS);
   assert.deepEqual(DEFAULT_VIEWPORTS, [
     { width: 1440, height: 900 },
-    { width: 390, height: 800 },
+    { width: 375, height: 800 },
   ]);
 });
 

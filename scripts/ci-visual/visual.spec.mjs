@@ -84,7 +84,7 @@ for (const shot of plan) {
       console.log(`[steps] ${shot.filename}: ${describeStep(step)}`);
     }
     // NOT-1167 head-only text checks (see header): normalized textContent so
-    // wrapped lines at 390px cannot split an expected sentence.
+    // wrapped lines at 375px cannot split an expected sentence.
     if (label !== "baseline") {
       const pageText = (
         await page.evaluate(() => (document.body && document.body.textContent) || "")
