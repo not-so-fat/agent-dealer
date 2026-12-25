@@ -210,17 +210,78 @@ function numEnv(name: string, fallback: number): number {
 }
 
 /**
- * Sync bounds. The checks poll reads the same env as `developerEffectConfig`
- * (one operator-facing knob for "how long CI may take"); the import is not
- * shared because merge-conflict-sync → developer-effect would cycle through
- * commands/auto-merge.
+ * NOT-1467: default bound for the post-sync checks wait. Mirrors
+ * `READY_CI_DEFAULT_TIMEOUT_MS` in auto-merge.ts (45 min; kept local because
+ * auto-merge imports this module, so a runtime import back would cycle).
+ * Orchard's PR CI takes ~21 min, so the old shared 10-minute default always
+ * parked a cleanly synced PR as `needs_human` with checks still pending.
+ */
+export const MERGE_SYNC_CHECKS_DEFAULT_TIMEOUT_MS = 45 * 60_000;
+
+/** Normalize a repo key for the per-repo map: drop scheme/trailing slash/.git, lowercase. */
+function normalizeRepoKey(repo: string): string {
+  return repo
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "")
+    .toLowerCase();
+}
+
+/** Parse `MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS` (JSON repo → ms). An unset,
+ * malformed, or non-object value yields an empty map; non-positive or
+ * non-numeric entries are ignored — a bad entry never disables the bound. */
+function checksTimeoutByRepoMs(): Map<string, number> {
+  const out = new Map<string, number>();
+  const raw = process.env.MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS;
+  if (!raw?.trim()) return out;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return out;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const n = typeof value === "number" ? value : Number(value);
+    if (Number.isFinite(n) && n > 0) out.set(normalizeRepoKey(key), n);
+  }
+  return out;
+}
+
+/**
+ * NOT-1467: the post-sync checks-wait bound for one issue repo. Precedence,
+ * highest first:
+ *   1. `MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS` — a JSON repo → ms map keyed by
+ *      the issue repo (e.g. `github.com/not-so-fat/orchard`), read per call.
+ *   2. `CHECKS_POLL_TIMEOUT_MS` — the legacy global override, kept working
+ *      for repos with no per-repo entry.
+ *   3. {@link MERGE_SYNC_CHECKS_DEFAULT_TIMEOUT_MS} (45 min).
+ */
+export function mergeSyncChecksTimeoutMs(repo: string): number {
+  const perRepo = checksTimeoutByRepoMs().get(normalizeRepoKey(repo));
+  if (perRepo !== undefined) return perRepo;
+  return numEnv("CHECKS_POLL_TIMEOUT_MS", MERGE_SYNC_CHECKS_DEFAULT_TIMEOUT_MS);
+}
+
+/**
+ * Sync bounds. The checks poll interval reads the same env as
+ * `developerEffectConfig` (one operator-facing knob for "how long CI may
+ * take"); the import is not shared because merge-conflict-sync →
+ * developer-effect would cycle through commands/auto-merge. The checks poll
+ * *timeout* is per-repo since NOT-1467 — see {@link mergeSyncChecksTimeoutMs}
+ * for the precedence; `checksPollTimeoutMs` remains the repo-less fallback
+ * (legacy global override, then the 45-minute default).
  */
 export const mergeSyncConfig = {
   get syncGitTimeoutMs(): number {
     return numEnv("MERGE_SYNC_GIT_TIMEOUT_MS", DEFAULT_BASE_FETCH_TIMEOUT_MS);
   },
   get checksPollTimeoutMs(): number {
-    return numEnv("CHECKS_POLL_TIMEOUT_MS", 10 * 60_000);
+    return numEnv("CHECKS_POLL_TIMEOUT_MS", MERGE_SYNC_CHECKS_DEFAULT_TIMEOUT_MS);
+  },
+  checksPollTimeoutMsForRepo(repo: string): number {
+    return mergeSyncChecksTimeoutMs(repo);
   },
   get checksPollIntervalMs(): number {
     return numEnv("CHECKS_POLL_INTERVAL_MS", 15_000);
@@ -1496,7 +1557,9 @@ export async function runMergeConflictSync(opts: {
       // NOT-1373: pin to the head just pushed; the PR can still report the
       // previous head (and its red checks) for a moment after the push.
       expectedHeadSha: headAfterMerge,
-      timeoutMs: mergeSyncConfig.checksPollTimeoutMs,
+      // NOT-1467: per-repo bound (default 45 min) — a repo whose CI legitimately
+      // runs past the old shared 10 minutes must not park with checks pending.
+      timeoutMs: mergeSyncConfig.checksPollTimeoutMsForRepo(opts.repo),
       intervalMs: mergeSyncConfig.checksPollIntervalMs,
     });
   } catch (err) {
