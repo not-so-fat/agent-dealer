@@ -1049,7 +1049,7 @@ function visualEvidenceSection(
     }
     lines.push(
       `### Diff summary (\`SUMMARY.md\`${staged?.summaryPath ? ` at \`${displayStagedPath(staged.summaryPath, worktreePath, stagedPathsRelative)}\`` : ""})`,
-      evidence.summary ?? "(the staged ui-diff directory has no SUMMARY.md — judge the diff PNGs directly)",
+      evidence.summary ? redactCoordinatorLocalPaths(evidence.summary) : evidence.summary ?? "(the staged ui-diff directory has no SUMMARY.md — judge the diff PNGs directly)",
       ``,
       `Read the PNGs with your file tools — every path above is inside your read-only checkout. Record \`visual QA: verified (<n> shots at ${head8})\` in \`evidenceAssessment\`, naming the shots you judged.`,
       ``
@@ -1100,7 +1100,11 @@ function capText(text: string, maxChars: number, what: string): string {
  * commands, or verification notes in the PR body is invisible to it unless
  * the coordinator embeds the body here. Pasted output that matches the
  * criterion IS the evidence — never escalate only because it lives in the PR
- * body instead of the diff. Blank/absent renders nothing.
+ * body instead of the diff. Blank/absent renders nothing. Coordinator roots
+ * naming this host's home/data directories are redacted before truncation
+ * (NOT-1533): the live PR body is carried text, and a literal home/data path
+ * pasted into it must not fail the self-contained prompt guard — the
+ * original PR is never modified, only this embedded copy is neutralized.
  */
 export function prBodyEvidenceSection(prBody: string | null | undefined): string[] {
   if (!prBody?.trim()) return [];
@@ -1108,7 +1112,7 @@ export function prBodyEvidenceSection(prBody: string | null | undefined): string
     `## PR body (live — evidence pasted there counts)`,
     `Your sandbox cannot read the PR body, so the coordinator fetched it live for this review. When a criterion's stated evidence says to paste output, a command, or verification notes in the PR body, that pasted text IS the evidence — judge it like any other evidence and never escalate only because it lives here instead of in the diff.`,
     ``,
-    capText(prBody, PR_BODY_EVIDENCE_MAX_CHARS, "PR body"),
+    capText(redactCoordinatorLocalPaths(prBody), PR_BODY_EVIDENCE_MAX_CHARS, "PR body"),
     ``,
   ];
 }
@@ -1144,7 +1148,7 @@ export function operatorAttestationsSection(
     }
     lines.push(
       attestation.note.trim()
-        ? capText(attestation.note, OPERATOR_ATTESTATION_NOTE_MAX_CHARS, "attestation note")
+        ? capText(redactCoordinatorLocalPaths(attestation.note), OPERATOR_ATTESTATION_NOTE_MAX_CHARS, "attestation note")
         : "(no note recorded)",
       ``
     );

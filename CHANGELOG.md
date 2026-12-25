@@ -4,6 +4,17 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.9.1 — 2026-12-25
+
+Reviewers get portable PR evidence and staged screenshots as inputs (NOT-1533)
+
+### Changes
+
+- Keep PR evidence portable for self-contained reviews (NOT-1533) (#424)
+- Keep visual uploads non-blocking and retain artifacts for one day (#423)
+- Run CI on PRs and manual dispatch only, avoiding a second pass on main (#422)
+- Deliver staged visual evidence to self-contained reviewers as inputFiles (#421)
+
 ## 1.9.0 — 2026-12-25
 
 Standalone workers bind their own deck and retry cleanly, ticket files travel as inputs, never-startable issues ask for a decision
