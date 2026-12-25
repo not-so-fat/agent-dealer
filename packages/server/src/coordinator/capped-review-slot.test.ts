@@ -215,6 +215,63 @@ function reassignedEvents(issueId: string) {
   return listWorkflowEventsForIssue(issueId).filter((e) => e.type === "issue.reassigned");
 }
 
+/**
+ * NOT-1454: a round-2 `developing` issue whose pending developer item is
+ * available now, assigned to Ember Dev (developer), with Claude Dev as the
+ * issue's reviewer and a third Cursor profile that can take the round over.
+ * The frozen snapshot in the item payload is Ember Dev's, exactly as queued
+ * before Ember's Meta cap was recorded.
+ */
+function developingWithPendingCappedDeveloper(suffix: string) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), `dealer-capped-dev-repo-${suffix}-`));
+  const emberDev = createAgent({
+    name: `Ember Dev ${suffix}`,
+    runtime: "claude_code",
+    deckId: DECK,
+    defaultModel: "muse-ember-1.1",
+  });
+  const claudeRev = createAgent({ name: `Claude Dev ${suffix}`, runtime: "claude_code", deckId: DECK });
+  const fallbackDev = createAgent({ name: `Fallback Dev ${suffix}`, runtime: "cursor_local", deckId: DECK });
+  const issue = createIssue({
+    title: `Capped developer ${suffix}`,
+    description: "d",
+    acceptanceCriteria: "It works",
+    repo,
+    baseBranch: "main",
+    developerAgentId: emberDev.id,
+    reviewerAgentId: claudeRev.id,
+    maxReviewRounds: 3,
+    maxInfraAttempts: 2,
+    autoMerge: false,
+    source: "manual",
+  });
+  assert.equal(startWorkflow(issue.id).ok, true);
+  for (const item of listWorkItemsForIssue(issue.id)) {
+    if (item.status === "pending") cancelWorkItem(item.id);
+  }
+  getDb()
+    .prepare("UPDATE issues SET branch = ?, head_sha = ?, current_round = 2 WHERE id = ?")
+    .run("dealer-cap-review", "head1", issue.id);
+  const instance = getActiveWorkflowInstance(issue.id)!;
+  const item = enqueueWorkItem({
+    issueId: issue.id,
+    workflowInstanceId: instance.id,
+    kind: "developer",
+    round: 2,
+    payload: {
+      inputSha: "head1",
+      profileSnapshot: queuedProfileSnapshot(getIssue(issue.id)!, "developer"),
+    },
+  });
+  return { issueId: issue.id, item, emberDev, claudeRev, fallbackDev };
+}
+
+const EMBER_CAP_REASON = "claude_code_meta usage capped — NOT-1454 test";
+
+function recordEmberCap(until: string): void {
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: until, reason: EMBER_CAP_REASON });
+}
+
 test("NOT-1448: five capped reviews release all five slots; a ready issue admits", async () => {
   setMaxActiveIssues(5);
   const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
@@ -594,4 +651,241 @@ test("NOT-1450: with no eligible reviewer the claimed review defers with its slo
   assert.equal(error.until, until);
   assert.equal(error.reason, CAP_REASON);
   assert.equal(countOccupyingIssues(), 0, "the deferred review releases its admission slot");
+});
+
+test("NOT-1454: a developer item claimed on an already-capped developer reroutes to the healthy developer in the same round, once", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  // Ember Dev's Meta cap is already stored when the worker loop claims the item.
+  recordEmberCap(until);
+  const { issueId, item, emberDev, claudeRev, fallbackDev } =
+    developingWithPendingCappedDeveloper("reroute");
+  const instanceId = getActiveWorkflowInstance(issueId)!.id;
+  // Prior tests in this file leave other profiles in the shared agent table;
+  // only this test's fallback is a healthy candidate, so selection is
+  // deterministic regardless of fallback order over those leftovers. Claude
+  // Dev (the reviewer) is deliberately unhealthy here: even a healthy
+  // reviewer profile must never receive the developer round.
+  setAdmissionHealthCheckerForTests(async (agent) =>
+    agent.id === fallbackDev.id
+      ? { ok: true }
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — NOT-1454 test gate` }
+  );
+
+  let developerCalls = 0;
+  registerEffectHandler("developer", async () => {
+    developerCalls += 1;
+    return {
+      kind: "clean_handoff" as const,
+      branch: "dealer-cap-review",
+      headSha: "head1",
+      baseSha: "base1",
+      prNumber: 7,
+      prUrl: "https://example.test/pr/7",
+    };
+  });
+  registerEffectHandler("reviewer", async () => ({
+    kind: "verdict" as const,
+    result: ReviewerResult.parse({
+      verdict: "approved",
+      baseSha: "base1",
+      headSha: "head1",
+      acceptanceCriteriaAssessment: "ok",
+      evidenceAssessment: "ok",
+      findings: [],
+      risks: [],
+    }),
+  }));
+
+  await runCoordinatorTick({ leaseOwner: "not1454-reroute-1" });
+  await drainCoordinator();
+
+  const rerouted = getIssue(issueId)!;
+  assert.equal(rerouted.developerAgentId, fallbackDev.id, "developer switches to the healthy eligible developer at claim");
+  assert.equal(rerouted.reviewerAgentId, claudeRev.id, "reviewer assignment is untouched");
+  assert.equal(rerouted.currentRound, 2, "round unchanged");
+  assert.equal(rerouted.branch, "dealer-cap-review", "branch unchanged");
+  assert.equal(rerouted.headSha, "head1", "pinned head unchanged");
+  assert.equal(getWorkItem(item.id)!.status, "done", "the capped claimed item finished instead of deferring");
+
+  const events = reassignedEvents(issueId);
+  assert.equal(events.length, 1, "exactly one issue.reassigned event");
+  const payload = JSON.parse(events[0]!.payloadJson!) as Record<string, unknown>;
+  assert.equal(payload.reason, "usage_capped");
+  assert.equal(payload.fromDeveloperAgentId, emberDev.id);
+  assert.equal(payload.toDeveloperAgentId, fallbackDev.id);
+  assert.equal(payload.until, until);
+
+  const pending = listWorkItemsForIssue(issueId).filter(
+    (i) => i.kind === "developer" && i.status === "pending"
+  );
+  assert.equal(pending.length, 1, "the reroute re-enqueues exactly one developer item");
+  assert.equal(pending[0]!.round, 2, "continuation stays in the same round");
+  assert.equal(
+    pending[0]!.idempotencyKey,
+    `${instanceId}:developer:2:cap-reroute:${item.id}`,
+    "continuation carries the NOT-1257 cap-reroute idempotency key"
+  );
+  const pendingPayload = JSON.parse(pending[0]!.payloadJson!) as { inputSha?: string; profileSnapshot?: string };
+  assert.equal(pendingPayload.inputSha, "head1", "pinned head rides the reroute");
+  const snapshot = pendingPayload.profileSnapshot
+    ? (JSON.parse(pendingPayload.profileSnapshot) as { agentId?: string; runtime?: string })
+    : null;
+  assert.equal(snapshot?.agentId, fallbackDev.id, "continuation snapshot is the healthy developer's");
+  assert.equal(snapshot?.runtime, "cursor_local");
+  assert.equal(developerCalls, 0, "the reroute itself does not spawn a session");
+
+  // Re-claiming the rerouted item runs it on the fallback and must not
+  // reroute a second time.
+  setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  await runCoordinatorTick({ leaseOwner: "not1454-reroute-2" });
+  await drainCoordinator();
+  assert.equal(developerCalls, 1, "the round starts on the healthy developer instead of deferring");
+  assert.equal(getIssue(issueId)!.developerAgentId, fallbackDev.id);
+  assert.equal(reassignedEvents(issueId).length, 1, "re-claiming the rerouted item does not reroute twice");
+});
+
+test("NOT-1454: a capped developer never reroutes onto the reviewer's profile — it defers unchanged", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  recordEmberCap(until);
+  const { issueId, item, emberDev, claudeRev, fallbackDev } =
+    developingWithPendingCappedDeveloper("onto-reviewer");
+  // The only healthy, uncapped candidate is the issue's reviewer profile.
+  // Record every health consultation so the assertions below can prove the
+  // pre-spawn reroute was actually attempted (fallback selection consulted
+  // non-reviewer candidates) and that the reviewer profile was filtered out
+  // before selection (never consulted as a developer). On 4f0491c no
+  // developer selection ran at all, so this test fails there even though
+  // the deferral outcome below coincidentally matches.
+  const developerHealthConsultations: string[] = [];
+  setAdmissionHealthCheckerForTests(async (agent, role) => {
+    if (role === "developer") developerHealthConsultations.push(agent.id);
+    return agent.id === claudeRev.id
+      ? { ok: true }
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — NOT-1454 test gate` };
+  });
+
+  let developerCalls = 0;
+  registerEffectHandler("developer", async () => {
+    developerCalls += 1;
+    return { kind: "no_pr" as const };
+  });
+
+  await runCoordinatorTick({ leaseOwner: "not1454-onto-reviewer" });
+  await drainCoordinator();
+
+  // Red-first proof (fails on 4f0491c, where no developer pre-spawn
+  // selection ran): fallback selection was attempted — a non-reviewer
+  // developer candidate was health-checked — and the reviewer's profile
+  // was excluded before that selection, never health-checked as a
+  // developer fallback even though it is the only healthy profile.
+  assert.ok(
+    developerHealthConsultations.includes(fallbackDev.id),
+    "pre-spawn reroute was attempted: fallback selection health-checked a non-reviewer developer candidate"
+  );
+  assert.equal(
+    developerHealthConsultations.includes(claudeRev.id),
+    false,
+    "reviewer profile was never health-checked as a developer fallback (excluded before selection)"
+  );
+  assert.equal(developerCalls, 0, "no session spawns on a capped developer");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, emberDev.id, "assignment is unchanged — never the reviewer's profile");
+  assert.equal(issue.reviewerAgentId, claudeRev.id, "reviewer assignment is unchanged");
+  assert.equal(issue.status, "developing", "the issue keeps today's developer deferral status");
+  assert.equal(reassignedEvents(issueId).length, 0, "no reassignment event is written");
+
+  const deferred = getWorkItem(item.id)!;
+  assert.equal(deferred.status, "pending", "the claimed item defers back to pending");
+  assert.equal(deferred.availableAt, until, "deferred until the cap reset");
+  assert.equal(deferred.attemptCount, 0, "the deferral spends no claim attempt");
+  const error = JSON.parse(deferred.errorJson!) as { kind?: string; until?: string; reason?: string };
+  assert.equal(error.kind, "usage_capped");
+  assert.equal(error.until, until);
+  assert.equal(error.reason, EMBER_CAP_REASON);
+  const deferredEvents = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.deferred");
+  assert.equal(deferredEvents.length, 1, "today's worker.deferred usage_capped event is written");
+  assert.equal(countOccupyingIssues(), 1, "a deferred developer keeps its admission slot (no NOT-1448 release)");
+});
+
+test("NOT-1454: a capped reviewer never reroutes onto the developer's profile — it defers with its slot released", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: until, reason: CAP_REASON });
+  const { issueId, item, codexRevId } = reviewingWithPendingCappedReviewer("not1454-onto-developer");
+  const devId = getIssue(issueId)!.developerAgentId!;
+  // The only healthy, uncapped candidate is the issue's developer profile.
+  setAdmissionHealthCheckerForTests(async (agent) =>
+    agent.id === devId
+      ? { ok: true }
+      : { ok: false, reason: `reviewer unhealthy: ${agent.name} — NOT-1454 test gate` }
+  );
+
+  let reviewerCalls = 0;
+  registerEffectHandler("reviewer", async () => {
+    reviewerCalls += 1;
+    return { kind: "verdict" as const, result: ReviewerResult.parse({
+      verdict: "approved", baseSha: "base1", headSha: "head1",
+      acceptanceCriteriaAssessment: "ok", evidenceAssessment: "ok", findings: [], risks: [] }) };
+  });
+
+  await runCoordinatorTick({ leaseOwner: "not1454-onto-developer" });
+  await drainCoordinator();
+
+  assert.equal(reviewerCalls, 0, "no session spawns on a capped reviewer");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.reviewerAgentId, codexRevId, "assignment is unchanged — never the developer's profile");
+  assert.equal(issue.developerAgentId, devId, "developer assignment is unchanged");
+  assert.equal(issue.status, "reviewing", "the issue keeps the NOT-1448 deferral status, not a park");
+  assert.match(issue.currentIntent ?? "", /slot released/, "NOT-1448 slot-released intent");
+  assert.equal(reassignedEvents(issueId).length, 0, "no reassignment event is written");
+
+  const deferred = getWorkItem(item.id)!;
+  assert.equal(deferred.status, "pending", "the claimed item defers back to pending");
+  assert.equal(deferred.availableAt, until, "deferred until the cap reset");
+  assert.equal(deferred.attemptCount, 0, "the deferral spends no claim attempt");
+  const error = JSON.parse(deferred.errorJson!) as { kind?: string; until?: string; reason?: string };
+  assert.equal(error.kind, "usage_capped");
+  assert.equal(error.until, until);
+  assert.equal(countOccupyingIssues(), 0, "the deferred review releases its admission slot");
+});
+
+test("NOT-1454: with every developer candidate capped, unhealthy or excluded the developer item defers exactly as today", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  recordEmberCap(until);
+  recordRuntimeAvailability({ runtime: "claude_code", unavailableUntil: until, reason: "claude_code usage capped — NOT-1454 test" });
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: until, reason: "codex_local usage capped — NOT-1454 test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: until, reason: "cursor_local usage capped — NOT-1454 test" });
+  const { issueId, item, emberDev, claudeRev } = developingWithPendingCappedDeveloper("all-excluded");
+  setAdmissionHealthCheckerForTests(async (agent) => ({
+    ok: false,
+    reason: `developer unhealthy: ${agent.name} — NOT-1454 test gate`,
+  }));
+
+  let developerCalls = 0;
+  registerEffectHandler("developer", async () => {
+    developerCalls += 1;
+    return { kind: "no_pr" as const };
+  });
+
+  await runCoordinatorTick({ leaseOwner: "not1454-all-excluded" });
+  await drainCoordinator();
+
+  assert.equal(developerCalls, 0, "no session spawns when no candidate qualifies");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, emberDev.id, "assignment is unchanged");
+  assert.equal(issue.reviewerAgentId, claudeRev.id, "reviewer assignment is unchanged");
+  assert.equal(issue.status, "developing", "today's developer deferral status");
+  assert.doesNotMatch(issue.currentIntent ?? "", /slot released/, "developer deferral keeps today's intent (no slot release)");
+  assert.equal(reassignedEvents(issueId).length, 0, "no reassignment event is written");
+
+  const deferred = getWorkItem(item.id)!;
+  assert.equal(deferred.status, "pending", "the claimed item defers back to pending");
+  assert.equal(deferred.availableAt, until, "deferred until the cap reset");
+  assert.equal(deferred.attemptCount, 0, "the deferral spends no claim attempt");
+  const error = JSON.parse(deferred.errorJson!) as { kind?: string; until?: string; reason?: string };
+  assert.equal(error.kind, "usage_capped");
+  assert.equal(error.until, until);
+  assert.equal(error.reason, EMBER_CAP_REASON);
+  const deferredEvents = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.deferred");
+  assert.equal(deferredEvents.length, 1, "today's worker.deferred usage_capped event is written");
+  assert.equal(countOccupyingIssues(), 1, "a deferred developer keeps its admission slot");
 });
