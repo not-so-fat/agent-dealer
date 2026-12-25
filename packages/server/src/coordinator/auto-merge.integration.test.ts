@@ -535,6 +535,17 @@ test("success txn dismisses stale needs_human policy_escalation from a racing fa
         { choice: "close", label: "Close" },
       ],
     });
+    createHumanAction({
+      issueId,
+      workflowInstanceId: inst.id,
+      actionType: "policy_escalation",
+      reason: "Auto-merge failed: diverged base sync",
+      question: "Auto-merge failed: diverged Resume development, or close the issue?",
+      responseOptions: [
+        { choice: "resume", label: "Resume development" },
+        { choice: "close", label: "Close" },
+      ],
+    });
     return { ok: true };
   });
 
@@ -554,6 +565,15 @@ test("success txn dismisses stale needs_human policy_escalation from a racing fa
     (a) => a.actionType === "policy_escalation" && a.status === "resolved"
   );
   assert.ok(resolved, "expected the racing escalation to be marked resolved");
+  const resolvedAll = listHumanActionsForIssue(issueId).filter(
+    (a) => a.actionType === "policy_escalation" && a.status === "resolved"
+  );
+  assert.equal(resolvedAll.length, 2, "both stacked holds must be dismissed on merge");
+  for (const a of resolvedAll) {
+    const resolution = JSON.parse(a.resolutionJson!) as { choice: string; note: string };
+    assert.equal(resolution.choice, "dismissed");
+    assert.match(resolution.note, /moved to done via auto-merge finalize/);
+  }
 });
 
 /** NOT-310: origin + local clone where branch `issue-1` (commit B) is behind a moved

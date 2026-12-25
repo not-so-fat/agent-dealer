@@ -66,6 +66,7 @@ import {
   staleBaseMergeFailureEscalation,
 } from "./stale-base-merge-hold.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
+import { dismissOpenHumanActionsForTerminalIssue } from "./terminal-human-actions.js";
 import { startBaseAdvancedScan } from "./base-advanced-scan.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
 import {
@@ -1526,6 +1527,9 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     }
     // Already completed by a concurrent recovery tick — do not double-complete.
     if (current.status === "done") {
+      dismissOpenHumanActionsForTerminalIssue(issueId, {
+        note: "dismissed by system: issue moved to done via auto-merge finalize",
+      });
       return {
         applied: true,
         issueStatus: "done",
@@ -1535,17 +1539,12 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         triggerReflect: false,
       };
     }
-    // A racing failure path may have escalated first; a real merge success must still
-    // land on done and dismiss the obsolete policy_escalation (needs_human → done is legal).
-    if (current.status === "needs_human") {
-      const open = findOpenHumanAction(issueId, "policy_escalation");
-      if (open) {
-        resolveHumanAction(open.id, "system", {
-          choice: "dismissed",
-          note: "auto-merge succeeded after concurrent failure escalation",
-        });
-      }
-    }
+    // A done issue never keeps an open human action: a racing failure may
+    // have stacked several holds before the merge landed — dismiss every
+    // non-exempt one in this transaction (needs_human → done is legal).
+    dismissOpenHumanActionsForTerminalIssue(issueId, {
+      note: "dismissed by system: issue moved to done via auto-merge finalize",
+    });
     // NOT-961: only a confirmed merge marks the operator round merged.
     // NOT-1323 repair: the completed row reports the head actually merged —
     // the latest recorded approval, which a clean operator carry-over has
