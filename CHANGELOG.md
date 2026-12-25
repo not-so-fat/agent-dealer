@@ -6,6 +6,8 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ### Breaking changes
 
+- **Dealer declares self-contained jobs; there is no placement setting.** `AGENT_DEALER_RUNNER_PORTABLE` now has no effect (the variable is retired and ignored). Eligible developer and reviewer jobs carry placement `{remote: true}` and Runner decides where they run — Dealer never sends a host. Standalone Dealer (no Runner configured) runs attempts locally again on its own host through the in-process Runner dispatcher and worker, with nothing to set and no extra service (NOT-1452). Standalone attempts use the host's existing `gh` login token in any format a default `gh auth login` issues (the token never leaves the host), and require Node >= 22.5.0 (the local durable job queue uses `node:sqlite`); `engines` now says so.
+
 - **Removed `GET /api/agent-deck/decks` and `GET /api/agent-deck/decks/:deckId/playbooks`** (now `404`). Dealer no longer reads Agent Deck's deck lists: an agent's deck (UUID plus a caller-supplied `deckName` on `POST`/`PATCH /api/agents`) is set by an admin through box setup (`DEALER_AGENT_DECK`) and is read-only on the Agents page. Agent health replaces `deck_unauthorized` with `deck_refused`, derived from Runner's `deck_bind_failed` / `deck_key_missing` refusals, and `GET /api/agent-deck/status` no longer reports `deckCount` / `deckAccessError` fields (NOT-1442).
 
 ## 1.7.6 — 2026-12-24

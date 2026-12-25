@@ -17,9 +17,10 @@
 // the remote, exactly as in production. The fake also runs the real
 // Runner placement + adapter-selection contract at submit: advertised
 // nodes carry only `read`/`write` capabilities (as the production node
-// service enrolls), a job is claimable only when its host placement
-// matches the node's (absent placement defaults to vps; tailnet
-// Mac nodes additionally require the remote opt-in), and the node's
+// service enrolls), a job is claimable only when its placement matches
+// the node (a self-contained job's {remote: true} placement makes it
+// eligible on any capable node; tailnet nodes additionally require the
+// remote opt-in), and the node's
 // launch adapter is selected from `job.clientId` when it names a launch
 // runtime (`claude`/`codex`/`cursor`/`muse`), otherwise the node default
 // (`claude`). There is NO verification special case: like the real node,
@@ -39,9 +40,10 @@
 // local fallback), missing-auth fail-closed, authentication (the fake
 // rejects submissions when the grant-reference env is absent, and
 // the adapter never forwards ambient secret env to the CLI child), the
-// placement matrix (explicit portable coding attempts -> placement
-// host:mac; control, role-pinned and local-path work -> no placement;
-// unsafe portable inputs rejected before any submission), an
+// placement matrix (self-contained developer/reviewer attempts ->
+// placement {remote: true} with no host; operator rounds, local-path
+// checkouts and muse_code -> no placement; a self-contained prompt
+// naming a coordinator-local directory rejected before submission), an
 // `unschedulable` submit rejection surfacing Runner's reason exactly once
 // (NOT-1414), and that only the fenced temp ref
 // `refs/heads/runner/<issue>/<attempt>` is returned for coordinator import.
@@ -61,7 +63,6 @@ const { createIssue } = await import("../repository/issues.js");
 const { createWorkerSession, getWorkerSession } = await import("../repository/worker-sessions.js");
 const {
   DEFAULT_RUNNER_POLL_INTERVAL_MS,
-  PORTABLE_RUNNER_CAPABILITIES,
   RUNNER_POLL_INTERVAL_ENV,
   RunnerConfigError,
   RunnerTransientError,
@@ -70,14 +71,12 @@ const {
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   getRunnerJobClient,
-  portableCodingAttemptFields,
   publishRunnerBasePin,
   readRunnerState,
-  resolveRunnerPlacement,
   resolveRunnerPollIntervalMs,
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
-const { runVerificationCommands } = await import("./verification-runner.js");
+const { runVerificationCommands, getVerificationRunnerClient } = await import("./verification-runner.js");
 
 let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
@@ -88,7 +87,6 @@ const SENTINEL_SECRET = "fixture-ambient-secret-do-not-forward";
 const RUNNER_ENV_KEYS = [
   "AGENT_DEALER_RUNNER_BIN",
   "AGENT_DEALER_RUNNER_POLL_INTERVAL_MS",
-  "AGENT_DEALER_RUNNER_PORTABLE",
   "AGENT_DEALER_RUNNER_REMOTE_URL",
   "AGENT_RUNNER_OWNER_ID",
   "AGENT_RUNNER_GRANT_ID",
@@ -166,8 +164,7 @@ function nodePush(prep) {
 // and models it can actually run (models: [null] = CLI default only).
 // node-mac-1 has no Meta credentials, so it can run supported (default
 // model) work but never an Ember-pinned job; node-mac-meta can. The VPS
-// node advertises Ember too, but its host label keeps it out of host:mac
-// placement. A test may drop a fleet.json beside the fake to simulate a
+// node advertises Ember too. A test may drop a fleet.json beside the fake to simulate a
 // live capability refresh (same nodes, new advertisements) with no Dealer
 // config change.
 const FLEET_NODES = [
@@ -187,22 +184,17 @@ const LAUNCH_RUNTIMES = ["claude", "codex", "cursor", "muse"];
 // when it advertises every requested capability AND the job's launch
 // client + model (NOT-1400 live capabilities; an absent job model is the
 // CLI default, advertised as null); tailnet nodes also require the remote
-// opt-in and an exact effective-label match (job labels over the
-// host:vps default) — explicit host labels are never broadened, so a
-// model-capable VPS node never claims a host:mac job. Returns the claiming
-// node id or null.
+// opt-in. NOT-1451: a placement host, when present, pins the job to that
+// host; {remote: true} with no host — or no placement at all — makes the
+// job eligible on any capable node. Returns the claiming node id or null.
 function evaluatePlacement(job) {
-  // v2 (NOT-1414): placement is the only routing label; capabilities ride
-  // no longer (every fixture node advertises read/write). The effective
-  // host defaults to vps when placement is absent — explicit host labels
-  // are never broadened.
-  const jobHost = job.placement && job.placement.host ? job.placement.host : "vps";
+  const pinnedHost = job.placement && job.placement.host ? job.placement.host : null;
   const jobModel = job.model === undefined ? null : job.model;
   for (const node of fleetNodes()) {
     if (node.clients && !node.clients.includes(job.clientId)) continue;
     if (node.models && !node.models.includes(jobModel)) continue;
     if (node.tailnet && !(job.placement && job.placement.remote === true)) continue;
-    if (node.labels.host !== jobHost) continue;
+    if (pinnedHost && node.labels.host !== pinnedHost) continue;
     return node.nodeId;
   }
   return null;
@@ -383,7 +375,6 @@ beforeEach(() => {
   process.env.AGENT_DEALER_RUNNER_BIN = fakeBin;
   delete process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS;
   process.env.AGENT_DEALER_RUNNER_REMOTE_URL = remoteGit;
-  delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
   process.env.AGENT_RUNNER_OWNER_ID = OWNER_ID;
   process.env.AGENT_RUNNER_GRANT_ID = GRANT_ID;
   process.env.AGENT_RUNNER_GRANT_REFERENCE = GRANT_REFERENCE;
@@ -501,7 +492,8 @@ test("submit, cursor poll and success drive the production adapter with stable i
   // hard-coded fallback) and a top-level effort field.
   assert.equal(wire.deckId, "deck-fixture-1");
   assert.equal("effort" in wire, false, "unset effort is omitted from the wire job (agent-runner rejects effort:null)");
-  assert.equal(run.placedNodeId, "node-vps-1", "placement evaluator claimed the job on the VPS node");
+  assert.deepEqual(wire.placement, { remote: true }, "a managed-repo developer attempt is self-contained: Dealer declares {remote: true} and Runner decides where it runs");
+  assert.equal(run.placedNodeId, "node-mac-1", "the first capable node claimed the self-contained job");
   assert.equal(wire.workspace.repository, "acme/app");
   // Real workspace contract: ref is the credential/publish scope (the temp
   // branch the node may push to); sha pins the checkout. Never both=base SHA.
@@ -525,7 +517,6 @@ test("submit, cursor poll and success drive the production adapter with stable i
   assert.doesNotMatch(JSON.stringify(wire), /x-agent-deck-grant/, "no Deck grant header material on the wire");
   assert.equal(wire.workspace.path, undefined, "no coordinator local path rides the wire job");
   assert.equal("weight" in wire, false);
-  assert.equal("placement" in wire, false, "default attempts carry no placement (Runner default host)");
   // Only the fenced temp ref is an authorized publish target in the prompt contract.
   assert.match(wire.prompt, new RegExp(`refs/heads/runner/${issue.id}/${session.id}`));
   assert.match(wire.prompt, /never push/i);
@@ -575,10 +566,10 @@ test("an unschedulable submit rejection surfaces Runner's reason once, with no r
 });
 
 test("runtime mapping: codex, cursor and muse attempts select their node launch adapter via clientId", async () => {
-  const cases: Array<{ runtime: string; launch: string }> = [
-    { runtime: "codex_local", launch: "codex" },
-    { runtime: "cursor_local", launch: "cursor" },
-    { runtime: "muse_code", launch: "muse" },
+  const cases: Array<{ runtime: string; launch: string; placed: string }> = [
+    { runtime: "codex_local", launch: "codex", placed: "node-mac-1" },
+    { runtime: "cursor_local", launch: "cursor", placed: "node-mac-1" },
+    { runtime: "muse_code", launch: "muse", placed: "node-vps-1" },
   ];
   for (const c of cases) {
     const { issue, session } = attemptSession();
@@ -588,7 +579,7 @@ test("runtime mapping: codex, cursor and muse attempts select their node launch 
     assert.equal(run.job.clientId, c.launch, `${c.runtime} names launch runtime ${c.launch} in clientId`);
     assert.equal(run.adapterRuntime, c.launch, `node selected the ${c.launch} adapter`);
     assert.equal("dealerJob" in run.job, false, "v2 carries no dealerJob runtime copy");
-    assert.equal(run.placedNodeId, "node-vps-1");
+    assert.equal(run.placedNodeId, c.placed, `${c.runtime} placement claim`);
   }
   // A pinned model rides the wire as the node's model pin.
   {
@@ -883,135 +874,124 @@ test("missing grant reference fails closed with runner_auth_not_configured namin
   assert.equal(readState().calls.length, before2, "no CLI invocation without a grant id");
 });
 
-const portableEnv = {
-  AGENT_DEALER_RUNNER_PORTABLE: "1",
-} as NodeJS.ProcessEnv;
-// NOT-1401: the former static inventory must have no effect on placement.
-const bogusMacModelsEnv = {
-  AGENT_DEALER_RUNNER_PORTABLE: "1",
-  AGENT_DEALER_RUNNER_MAC_MODELS: JSON.stringify([
-    { nodeId: "node-mac-1", account: "claude_code", model: null },
-    { nodeId: "ember-node", account: "claude_code_meta", model: "muse-ember-1.1" },
-  ]),
-} as NodeJS.ProcessEnv;
+test("placement matrix: self-contained developer/reviewer attempts carry {remote: true}; operator, local-path and muse work carry no placement", async () => {
+  // NOT-1452: Dealer declares a self-contained job and Runner decides
+  // where it runs. No placement setting exists: the same managed-repo
+  // developer attempt is self-contained regardless of any environment.
 
-test("placement matrix: portable coding attempt matches host:mac; control and local-path work stay host:vps", async () => {
-  // Pure resolution matrix. Compatible capabilities are exactly what the
-  // production nodes advertise (read/write).
-  const base = {
-    role: "developer" as const,
-    runtime: "claude_code",
-    repo: "github.com/acme/app",
-    baseSha: BASE_SHA,
-    runnerWorkspace: "disposable-repo" as const,
-    runnerCapabilities: ["read", "write"],
-  };
-  assert.equal(resolveRunnerPlacement({ ...base, portable: true }), "host:mac");
-  assert.equal(resolveRunnerPlacement({ ...base }), "host:vps");
-  assert.equal(resolveRunnerPlacement({ ...base, role: "reviewer" }), "host:vps");
-  assert.equal(resolveRunnerPlacement({ ...base, role: "operator" }), "host:vps");
-  assert.equal(resolveRunnerPlacement({ ...base, role: "verification" }), "host:vps");
-  assert.equal(resolveRunnerPlacement({ ...base, runnerWorkspace: "local-path" }), "host:vps");
-  // Portable placement requires the explicit disposable-repo marker: an
-  // omitted (null) workspace must not pass on repo/SHA/capabilities alone.
-  assert.throws(
-    () => resolveRunnerPlacement({ ...base, portable: true, runnerWorkspace: null }),
-    /unsafe portable/,
-    "missing disposable-repo workspace marker is rejected"
-  );
+  // Managed-repo developer coding attempt: self-contained, claimed by
+  // the first capable node (the Mac without Meta credentials remains
+  // eligible for supported default-model work). Dealer sends no host
+  // and no node pin.
+  const dev = attemptSession();
+  const devResult = await remoteSpawn()(spawnInputFor(dev.session.id, dev.issue.id));
+  assert.equal(devResult.exitCode, 0);
+  assert.equal(devResult.runner?.headSha, remoteRefSha(`refs/heads/runner/${dev.issue.id}/${dev.session.id}`));
+  const devRun = readState().runs[`dealer:${dev.session.id}`];
+  assert.deepEqual(devRun.job.placement, { remote: true }, "self-contained placement is exactly {remote: true} — Dealer never sends a host");
+  assert.equal("constraints" in devRun.job, false, "v2 carries no constraints block");
+  assert.equal(devRun.placedNodeId, "node-mac-1", "the first capable node claimed the self-contained job");
+  assert.equal(devRun.adapterRuntime, "claude");
 
-  // Production wire-level: the fields the production portable opt-in
-  // supplies drive a real spawn that the fake placement evaluator claims
-  // on a Mac node — capabilities are a subset of what that node
-  // advertises, labels match, and the remote opt-in is present. No node
-  // is pinned by Dealer (NOT-1401): Runner routes by the host label and
-  // each node's live client/model capabilities (NOT-1400).
-  const portable = attemptSession();
-  const portableInput = { checkoutKind: "managed", repo: "github.com/acme/app", baseSha: BASE_SHA, runtime: "claude_code" } as const;
-  const fields = portableCodingAttemptFields(portableInput, portableEnv);
-  assert.deepEqual(fields, { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"] });
-  const portableResult = await remoteSpawn()(
-    spawnInputFor(portable.session.id, portable.issue.id, { ...fields })
-  );
-  assert.equal(portableResult.exitCode, 0);
-  assert.equal(portableResult.runner?.headSha, remoteRefSha(`refs/heads/runner/${portable.issue.id}/${portable.session.id}`));
-  const portableRun = readState().runs[`dealer:${portable.session.id}`];
-  const portableWire = portableRun.job;
-  assert.deepEqual(portableWire.placement, { host: "mac", remote: true });
-  assert.equal(portableWire.placement.nodeId, undefined, "Dealer sends no static node pin");
-  assert.equal("constraints" in portableWire, false, "v2 carries no constraints block");
-  assert.equal(portableRun.placedNodeId, "node-mac-1", "the Mac without Meta remains eligible for supported (default-model) work");
-  assert.equal(portableRun.adapterRuntime, "claude");
-
-  // Ember work routes to the capable Mac (node-mac-meta), never to the
-  // Mac without Meta credentials and never broadened onto the
-  // model-capable VPS node its host label excludes.
+  // Ember work routes to a capable node (node-mac-meta advertises the
+  // Meta key; node-mac-1 does not). Runner enforces live client/model
+  // eligibility against the job's client/model — Dealer adds nothing.
   const ember = attemptSession();
   const emberResult = await remoteSpawn()(
-    spawnInputFor(ember.session.id, ember.issue.id, { ...fields, model: "muse-ember-1.1" })
+    spawnInputFor(ember.session.id, ember.issue.id, { model: "muse-ember-1.1" })
   );
   assert.equal(emberResult.exitCode, 0);
   const emberRun = readState().runs[`dealer:${ember.session.id}`];
-  assert.equal(emberRun.job.placement.host, "mac");
+  assert.deepEqual(emberRun.job.placement, { remote: true });
   assert.equal(emberRun.job.model, "muse-ember-1.1");
-  assert.equal(emberRun.placedNodeId, "node-mac-meta", "Runner placed Ember on the eligible Meta-capable Mac");
+  assert.equal(emberRun.placedNodeId, "node-mac-meta", "Runner placed Ember on the eligible Meta-capable node");
 
   // A live capability refresh (node-mac-1 now advertises Ember) enables
-  // Ember on that Mac with no Dealer config change: same fields, same
-  // env — only the node's advertised capabilities moved.
+  // Ember there with no Dealer change: only the nodes' advertised
+  // capabilities moved.
   fs.writeFileSync(path.join(stateDir, "fleet.json"), JSON.stringify([
     { nodeId: "node-mac-1", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1"] },
     { nodeId: "node-mac-meta", capabilities: ["read", "write"], labels: { host: "mac" }, tailnet: true, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1"] },
     { nodeId: "node-vps-1", capabilities: ["read", "write"], labels: { host: "vps" }, tailnet: false, clients: ["claude", "codex", "cursor", "muse"], models: [null, "muse-ember-1.1", "gpt-5.6-sol"] },
   ]));
-  assert.deepEqual(portableCodingAttemptFields(portableInput, portableEnv), fields, "refresh needed no Dealer config change");
   const refreshed = attemptSession();
   const refreshedResult = await remoteSpawn()(
-    spawnInputFor(refreshed.session.id, refreshed.issue.id, { ...fields, model: "muse-ember-1.1" })
+    spawnInputFor(refreshed.session.id, refreshed.issue.id, { model: "muse-ember-1.1" })
   );
   assert.equal(refreshedResult.exitCode, 0);
+  assert.deepEqual(readState().runs[`dealer:${refreshed.session.id}`].job.placement, { remote: true });
   assert.equal(
     readState().runs[`dealer:${refreshed.session.id}`].placedNodeId,
     "node-mac-1",
-    "after the capability refresh the first Mac claims Ember work"
+    "after the capability refresh the first capable node claims Ember work"
   );
   fs.rmSync(path.join(stateDir, "fleet.json"), { force: true });
 
-  // Wire-level: reviewer (control) work stays pinned even if portable is requested
-  // through the pure resolver default path — no, portable reviewer is unsafe:
-  // covered as rejection below. Operator (queue/stall control) defaults to vps.
+  // Reviewer attempt on a managed repo: also self-contained.
+  const reviewer = attemptSession("reviewer");
+  const revInput = spawnInputFor(reviewer.session.id, reviewer.issue.id, {
+    role: "reviewer",
+    jobProfile: "readonly",
+    runtime: "claude_code",
+    policy: roleCeiling("reviewer"),
+  });
+  const revResult = await remoteSpawn()(revInput);
+  assert.equal(revResult.exitCode, 0);
+  const revRun = readState().runs[`dealer:${reviewer.session.id}`];
+  assert.deepEqual(revRun.job.placement, { remote: true }, "a managed-repo reviewer attempt is self-contained too");
+
+  // Operator rounds are control work: no placement, claimed on the
+  // non-tailnet node exactly as before.
   const operator = attemptSession("operator");
   const opInput = spawnInputFor(operator.session.id, operator.issue.id, { role: "operator", jobProfile: "edit" });
   const opResult = await remoteSpawn()(opInput);
   assert.equal(opResult.exitCode, 0);
   const opRun = readState().runs[`dealer:${operator.session.id}`];
-  assert.equal(opRun.job.placement, undefined, "control work carries no placement (Runner default host)");
+  assert.equal("placement" in opRun.job, false, "operator rounds carry no placement key");
   assert.equal(opRun.placedNodeId, "node-vps-1", "placement evaluator claimed control work on the VPS node");
+
+  // Local-path checkout (no canonical owner/repo): no placement.
+  const local = attemptSession();
+  const localResult = await remoteSpawn()(
+    spawnInputFor(local.session.id, local.issue.id, { repo: "/srv/local/checkout" })
+  );
+  assert.equal(localResult.exitCode, 0);
+  assert.equal("placement" in readState().runs[`dealer:${local.session.id}`].job, false, "local-path checkouts carry no placement key");
+
+  // Deck-bound muse runtime: no placement.
+  const muse = attemptSession();
+  const museResult = await remoteSpawn()(
+    spawnInputFor(muse.session.id, muse.issue.id, { runtime: "muse_code" })
+  );
+  assert.equal(museResult.exitCode, 0);
+  assert.equal("placement" in readState().runs[`dealer:${muse.session.id}`].job, false, "muse_code attempts carry no placement key");
 });
 
-test("unsafe portable inputs are rejected before any submission", async () => {
-  const cases: Array<{ name: string; input: Record<string, unknown> }> = [
-    { name: "reviewer control work", input: { role: "reviewer", jobProfile: "readonly", portable: true, runnerCapabilities: ["read", "write"] } },
-    { name: "local-path workspace", input: { portable: true, runnerWorkspace: "local-path", runnerCapabilities: ["read", "write"] } },
-    { name: "missing disposable-repo workspace marker", input: { portable: true, runnerCapabilities: ["read", "write"] } },
-    { name: "unknown capability", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["gpu"] } },
-    { name: "capability no node advertises (agent)", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["agent"] } },
-    { name: "capability no node advertises (shell)", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "shell"] } },
-    { name: "missing capabilities", input: { portable: true, runnerWorkspace: "disposable-repo" } },
-    { name: "non-repo workspace", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], repo: "/srv/local/checkout" } },
-    { name: "missing base sha", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], baseSha: null } },
-    { name: "deck-bound muse runtime", input: { portable: true, runnerWorkspace: "disposable-repo", runnerCapabilities: ["read", "write"], runtime: "muse_code" } },
-  ];
-  for (const c of cases) {
-    const { issue, session } = attemptSession();
-    const input = spawnInputFor(session.id, issue.id, c.input);
+test("a self-contained job whose prompt names a coordinator-local directory fails before submit", async () => {
+  let submits = 0;
+  const spyClient: any = {
+    async submit() {
+      submits += 1;
+      throw new Error("spy submit must not be called");
+    },
+    async get() {
+      throw new Error("spy get must not be called");
+    },
+    async cancel() {},
+  };
+  const { issue, session } = attemptSession();
+  for (const dir of [os.homedir(), process.env.AGENT_DEALER_HOME as string]) {
+    assert.ok(dir && dir.length > 1, "guard directory fixture resolves");
     await assert.rejects(
-      remoteSpawn()(input),
-      /unsafe portable/,
-      c.name
+      createRemoteSpawn(spyClient, { pollIntervalMs: 1 })(spawnInputFor(session.id, issue.id, {
+        prompt: `Work in ${dir}/somewhere and implement.`,
+      })),
+      (err: any) => err?.code === "self_contained_prompt_local_path" && /self_contained_prompt_local_path/.test(String(err?.message ?? err)),
+      `prompt naming ${dir === os.homedir() ? "the home directory" : "Dealer's data directory"} fails with the coded guard error`
     );
-    assert.equal(readState().runs[`dealer:${session.id}`], undefined, `${c.name}: nothing submitted`);
   }
+  assert.equal(submits, 0, "the guard fires before any submission");
+  assert.equal(readState().runs[`dealer:${session.id}`], undefined, "nothing reached the dispatcher");
 });
 
 test("verification over the production CLI client fails closed: agent-runner has no trusted command executor", async () => {
@@ -1023,6 +1003,14 @@ test("verification over the production CLI client fails closed: agent-runner has
   // CLI invocation, and runVerificationCommands surfaces a blocked
   // outcome (no receipt, no fabricated pass) — the fake dispatcher, which
   // likewise has no verification-income path, never sees the job.
+  // NOT-1452 transport selection: with a Runner configured (this file
+  // sets AGENT_DEALER_RUNNER_ENABLED=1) getRunnerJobClient() is the
+  // production CLI client and getVerificationRunnerClient() steers to
+  // that same client — never the standalone in-process local client,
+  // which runs developer/reviewer attempts only. The standalone-side
+  // steering assertion lives in runner-standalone.test.ts.
+  assert.equal(getVerificationRunnerClient(), getRunnerJobClient(), "with a Runner configured, verification rides the production CLI client");
+  assert.equal((getVerificationRunnerClient() as any).localStandalone, undefined, "verification never rides the standalone local client");
   const { issue, session } = attemptSession();
   const commands = ["test -f README.md", "grep -q hello README.md"];
   const submitsBefore = readState().calls.filter((c: any) => c.argv[0] === "submit").length;
@@ -1078,40 +1066,6 @@ test("verification over the production CLI client fails closed: agent-runner has
     } as any),
     (err: any) => /runner_verification_unsupported/.test(String(err?.message ?? err)) && !(err instanceof RunnerTransientError)
   );
-});
-
-test("production portable opt-in helper supplies fields only for eligible managed developer attempts", () => {
-  const eligible = {
-    checkoutKind: "managed" as const,
-    repo: "github.com/acme/app",
-    baseSha: BASE_SHA,
-    runtime: "claude_code",
-  };
-  const on = portableEnv;
-  // Exactly the capabilities production nodes advertise (read/write):
-  // requesting more would leave the job unclaimable on every node.
-  // NOT-1401: no static Mac/model inventory gates portable placement —
-  // the former AGENT_DEALER_RUNNER_MAC_MODELS variable has no effect
-  // (valid, invalid, or pinning values all yield the same fields, with
-  // no node pin), and Dealer does not gate on the model at all: Runner
-  // enforces live client/model eligibility (NOT-1400).
-  const expectedFields = {
-    portable: true as const,
-    runnerWorkspace: "disposable-repo" as const,
-    runnerCapabilities: ["read", "write"],
-  };
-  assert.deepEqual(portableCodingAttemptFields(eligible, { AGENT_DEALER_RUNNER_PORTABLE: "1" }), expectedFields);
-  assert.deepEqual(portableCodingAttemptFields(eligible, { ...on, AGENT_DEALER_RUNNER_MAC_MODELS: "bad" }), expectedFields, "former MAC_MODELS var (invalid) has no effect");
-  assert.deepEqual(portableCodingAttemptFields(eligible, bogusMacModelsEnv), expectedFields, "former MAC_MODELS var (pinning list) has no effect");
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "muse-ember-1.1" } as any, on), expectedFields, "Ember is routed by Runner capabilities, not a Dealer list");
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, model: "unknown" } as any, on), expectedFields, "Dealer does not second-guess Runner eligibility");
-  assert.deepEqual(portableCodingAttemptFields(eligible, on), expectedFields);
-  assert.deepEqual([...PORTABLE_RUNNER_CAPABILITIES].sort(), ["read", "write"]);
-  assert.deepEqual(portableCodingAttemptFields(eligible, {}), {}, "env opt-in off keeps host:vps");
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, operatorRound: true }, on), {}, "operator/control rounds stay pinned");
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, checkoutKind: "legacy_local" as const }, on), {}, "local-path work stays pinned");
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, runtime: "muse_code" }, on), {}, "deck-bound muse runtime is not portable");
-  assert.deepEqual(portableCodingAttemptFields({ ...eligible, baseSha: null }, on), {}, "no exact base SHA, no portable placement");
 });
 
 test("NOT-1391: Runner poll interval defaults to at least 2s and is configurable", async () => {

@@ -1677,6 +1677,8 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
     isRemoteRunnerEnabled?: (env?: NodeJS.ProcessEnv) => boolean;
     persistRunnerState?: (sessionId: string, patch: { jobId?: string; cursor?: number; state?: RunnerJobStatus }) => void;
     setRunnerJobClientForTests?: (client: RunnerJobClient | null) => void;
+    getRunnerJobClient?: () => RunnerJobClient & { localStandalone?: boolean };
+    runnerCliJobClient?: RunnerJobClient;
     resolveRunnerBaseSha?: (tipSha: string | null, fallbackSha: string | null) => string | null;
     RunnerTransientError?: new (message: string) => Error;
   } | null;
@@ -2466,23 +2468,21 @@ test("NOT-1302: remote Runner job queues without timeout as dead pid, restart re
       assert.equal(publishCalls, 1, "adopted reviewer verdict publishes exactly once");
     }
 
-    // NOT-1315: flag off fails closed — the dispatcher rejects runner_required
-    // before any spawn and submits nothing to the Runner (no local fallback).
+    // NOT-1452: flag off no longer fails closed. With no Runner
+    // configured the dispatcher selects the standalone in-process local
+    // client (attempts run on Dealer's own host); with the flag on it
+    // selects the configured-Runner CLI client exactly as before.
     delete process.env.AGENT_DEALER_RUNNER_ENABLED;
-    const submitsBefore = fake.submits.length;
-    await assert.rejects(
-      developerSpawnDispatcher({
-        sessionId: "33333333-3333-4333-8333-333333333333",
-        runtime: "claude_code",
-        policy: roleCeiling("developer"),
-        model: null,
-        prompt: "local",
-        cwd: "/tmp/not-a-managed-worktree",
-        timeoutMs: 1000,
-      }),
-      /runner_required/
-    );
-    assert.equal(fake.submits.length, submitsBefore);
+    setRunnerJobClientForTests(null);
+    try {
+      const standaloneClient: any = runnerSpawnModule!.getRunnerJobClient?.();
+      assert.equal(standaloneClient?.localStandalone, true, "standalone Dealer selects the in-process local Runner client — no runner_required failure");
+      process.env.AGENT_DEALER_RUNNER_ENABLED = "1";
+      const remoteClient: any = runnerSpawnModule!.getRunnerJobClient?.();
+      assert.equal(remoteClient, runnerSpawnModule!.runnerCliJobClient, "with the Runner enabled the configured CLI client is selected");
+    } finally {
+      setRunnerJobClientForTests(fake);
+    }
   } finally {
     setRunnerJobClientForTests(null);
     if (prevFlag === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;

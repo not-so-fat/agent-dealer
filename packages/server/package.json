@@ -9,7 +9,7 @@
     "worker-bin"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "publishConfig": {
     "access": "public"
@@ -33,10 +33,10 @@
     "fastify": "^5.3.3",
     "smol-toml": "^1.8.0",
     "uuid": "^11.1.0",
-    "yaml": "^2.9.1"
+    "yaml": "^2.9.1",
+    "@not-so-fat/agent-runner": "git+https://github.com/not-so-fat/agent-runner#610a01a7083366544926a8fb27e85cf89783e8df"
   },
   "devDependencies": {
-    "@not-so-fat/agent-runner": "git+https://github.com/not-so-fat/agent-runner#0c7d4ff66cc1185f2f0fdf518e08128cba3d8730",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.15.3",
     "tsx": "^4.19.3",

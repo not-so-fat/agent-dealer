@@ -64,7 +64,7 @@ Developer and reviewer workers require [Agent Deck](https://github.com/not-so-fa
 
 ## Quick start
 
-Prerequisites: Node.js 20+ · [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude` on PATH) · [GitHub CLI](https://cli.github.com) (`gh`, authenticated — draft PRs + auto-merge) · [Agent Deck](https://github.com/not-so-fat/agent-deck) for developer and reviewer workers · `LINEAR_API_KEY` optional (manual issues work without it)
+Prerequisites: Node.js 22.5+ · [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude` on PATH) · [GitHub CLI](https://cli.github.com) (`gh`, authenticated — draft PRs + auto-merge) · [Agent Deck](https://github.com/not-so-fat/agent-deck) for developer and reviewer workers · `LINEAR_API_KEY` optional (manual issues work without it)
 
 **Friend path (required host tools before first issue kick):**
 

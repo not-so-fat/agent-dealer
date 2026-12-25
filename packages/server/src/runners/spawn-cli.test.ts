@@ -820,11 +820,12 @@ test("spawnCli without sessionId leaves the child environment unchanged", async 
   assert.ok(result.transcript.includes(`TMPDIR=${process.env.TMPDIR ?? ""}`));
 });
 
-// NOT-1315: local worker execution is removed. One boundary scenario over the
-// production dispatch seams (doubles + a gated virtual poll scheduler, no
-// live service, no wall-clock waits): (1) with the Runner disabled, dispatch
-// fails closed `runner_required` — no Runner contact, no local child, no
-// pid; (2) during a Runner outage the attempt stays queued/recoverable on
+// One boundary scenario over the production dispatch seams (doubles + a
+// gated virtual poll scheduler, no live service, no wall-clock waits):
+// (1) with no Runner configured (standalone), dispatch still goes through
+// the RunnerJobClient seam — the in-process local client serves it, so a
+// recording client observes exactly one submit and no local child exists;
+// (2) during a Runner outage the attempt stays queued/recoverable on
 // its persisted job id (transient submit retries driven step-by-step through
 // the injected `pollSleep` gate, cancel forwarded on abort, resume polls
 // the same job without resubmitting) still with no local child; (3) the
@@ -911,19 +912,46 @@ test("NOT-1315: Runner outage queues without a local child, drained migration re
     realBranch: `issue-${issue.id}`,
   };
 
-  // (1) Runner disabled: fail closed, no contact, no child, no pid.
+  // (1) Standalone (no Runner configured): dispatch runs through the
+  // RunnerJobClient seam — never a coded rejection, never a local child.
+  // The recording client stands in for the in-process local client the
+  // dispatcher selects with the flag off (selection itself is asserted in
+  // worker-loop.test.ts, and the real local client end-to-end in
+  // runner-standalone.test.ts).
   delete process.env.AGENT_DEALER_RUNNER_ENABLED;
   let submitCalls = 0;
+  const succeededView = (jobId: string) => ({
+    jobId,
+    status: "succeeded" as const,
+    cursor: 1,
+    events: [{ seq: 1, chunk: "{\"type\":\"result\"}\n" }],
+    queuedAtRunner: null,
+    result: {
+      ref: `refs/heads/runner/${issue.id}/${session.id}`,
+      headSha: "a".repeat(40),
+      baseSha: "a".repeat(40),
+      exitCode: 0,
+    },
+    error: null,
+  });
   const recordingClient = {
-    async submit() { submitCalls += 1; throw new Error("must not be contacted while disabled"); },
-    async get() { throw new Error("must not be contacted while disabled"); },
+    async submit(job: any) { submitCalls += 1; return succeededView(job.jobId); },
+    async get(jobId: string) { return succeededView(jobId); },
     async cancel() {},
   };
   runnerMod.setRunnerJobClientForTests(recordingClient);
   t.after(() => runnerMod.setRunnerJobClientForTests(null));
-  await assert.rejects(spawnMod.realDeveloperSpawn({ ...baseInput }), /runner_required/, "disabled Runner rejects instead of spawning locally");
-  assert.equal(submitCalls, 0, "no Runner contact while disabled (remote access stays off by default)");
-  assert.equal(getWorkerSession(session.id)?.processPid ?? null, null, "no local pid was recorded");
+  // A throwaway session for (1): a completed standalone job persists
+  // runner state on its session, and (2) below must start from a clean,
+  // never-submitted session to drive the outage-resume path.
+  const standaloneSession = createWorkerSession({
+    issueId: issue.id, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: "claude_code",
+  });
+  startSession(standaloneSession.id);
+  const standaloneResult = await spawnMod.realDeveloperSpawn({ ...baseInput, sessionId: standaloneSession.id });
+  assert.equal(standaloneResult.exitCode, 0, "standalone dispatch completes through the job client instead of rejecting runner_required");
+  assert.equal(submitCalls, 1, "exactly one submit through the job client");
+  assert.equal(getWorkerSession(standaloneSession.id)?.processPid ?? null, null, "no local pid was recorded");
 
   // (2) Runner outage: transient retries keep the attempt queued on its
   // persisted job id; abort forwards cancel; resume polls the same job.
