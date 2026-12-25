@@ -245,6 +245,27 @@ function writeStubClaude(): void {
     "      init();",
     '      say({ type: "assistant", message: { content: [{ type: "text", text }] }, session_id: "standalone-fixture" });',
     "      result(text); return 0; }",
+    '    case "fail-then-commit": {',
+    // First developer invocation ends cleanly (exit 0) with sc.concludeText
+    // as its conclusion but makes no commit, so the attempt fails as no_pr
+    // and exactly that conclusion is carried into the retry prompt as the
+    // prior implementation conclusion. Later developer invocations commit.
+    // Readonly (reviewer) invocations never touch the counter — a leftover
+    // reviewer job from an earlier test in this file must not consume the
+    // first-attempt failure.
+    '      if (!argv.join(" ").includes("acceptEdits")) return 0;',
+    '      let count = 0;',
+    '      try { count = Number(fs.readFileSync(sc.counterFile, "utf8")) || 0; } catch {}',
+    '      fs.writeFileSync(sc.counterFile, String(count + 1));',
+    '      if (count === 0) {',
+    "        init();",
+    '        say({ type: "assistant", message: { content: [{ type: "text", text: String(sc.concludeText) }] }, session_id: "standalone-fixture" });',
+    '        result(String(sc.concludeText)); return 0; }',
+    '      fs.writeFileSync("feature.txt", "implemented\\n"); git(["add", "."]);',
+    '      git(["-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-q", "-m", "fixture implement"]);',
+    "      init();",
+    '      say({ type: "assistant", message: { content: [{ type: "text", text: "Implemented." }] }, session_id: "standalone-fixture" });',
+    '      result("done"); return 0; }',
     '    default: process.stderr.write("unknown fixture scenario " + sc.name + "\\n"); return 9;',
     "  }",
     "}",
@@ -595,6 +616,90 @@ test("standalone NOT-1458: with no Runner configured, a ticket file attachment i
   );
 });
 
+test("standalone retry: a first-attempt conclusion naming the home directory retries and commits, never self_contained_prompt_local_path", async () => {
+  // The first developer attempt ends with a conclusion naming the
+  // coordinator home directory and Dealer's data directory but makes no
+  // commit (no_pr), so that conclusion rides the retry prompt as the prior
+  // implementation conclusion. Before the carried-text redaction it tripped
+  // the self-contained prompt guard before submit, so the retry never ran
+  // and the issue burned its infra budget to needs_human. Now the retry is
+  // submitted (paths neutralized) and its second stub run commits.
+  const github = fakeGithub();
+  const outcomes: DeveloperOutcome[] = [];
+  registerEffectHandler("developer", async (ctx) => {
+    const outcome = await runDeveloperEffect(ctx, { spawn: developerSpawnDispatcher as never, github: github as never });
+    outcomes.push(outcome);
+    return outcome;
+  });
+
+  const dev = createAgent({ name: "standalone-retry-dev", runtime: "claude_code", deckId: DECK_UUID });
+  const rev = createAgent({ name: "standalone-retry-rev", runtime: "claude_code", deckId: DECK_UUID });
+  const issueId = createIssue({
+    title: "Standalone retry after home-naming failure fixture",
+    description: "The first developer attempt fails naming coordinator-local paths; the retry must still run.",
+    acceptanceCriteria: "The retry is submitted and commits with no self_contained_prompt_local_path error",
+    repo: `github.com/${REPO}`,
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    autoMerge: false,
+    source: "manual",
+  }).id;
+
+  // The isolated test HOME is a long tmp path, which the transcript
+  // redactor mangles into [REDACTED] before it can ever reach a retry
+  // prompt. A short HOME like a real coordinator's survives redaction
+  // verbatim — which is exactly the production shape that tripped the
+  // guard — so run this attempt under a short, nonexistent one (restored
+  // below; the worker's own HOME is pinned by the fixture parentEnv either
+  // way, and AGENT_DEALER_HOME keeps Dealer state in scratch). Never a real
+  // operator home: code that reads HOME/os.homedir() during the pump must
+  // not resolve under one (AGENTS.md test isolation).
+  const savedHome = process.env.HOME;
+  process.env.HOME = "/nonexistent-dealer-home";
+  const homeDir = os.homedir();
+  const dataDir = process.env.AGENT_DEALER_HOME ?? path.join(homeDir, ".agent-dealer");
+  const counterFile = path.join(scratch, "fail-then-commit-count.txt");
+  fs.rmSync(counterFile, { force: true });
+  writeScenario("fail-then-commit", {
+    counterFile,
+    concludeText: `Implemented the fix; scratch lived under ${homeDir}/work and state under ${dataDir}/dealer.db.`,
+  });
+
+  const recordsBefore = stubRecords().length;
+  startWorkflow(issueId);
+  // Poll real conditions: the retry outcome lands within a few ticks after
+  // the first attempt's crash; needs_human (the pre-fix guard loop) is the
+  // terminal failure state to stop on.
+  try {
+    for (let i = 0; i < 40; i++) {
+      await pump(1);
+      if (outcomes.some((o) => o.kind === "clean_handoff")) break;
+      if (getIssue(issueId)?.status === "needs_human") break;
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+  }
+
+  assert.equal(
+    JSON.stringify(outcomes).includes("self_contained_prompt_local_path"),
+    false,
+    `no self_contained_prompt_local_path error in standalone mode: ${JSON.stringify(outcomes)}`
+  );
+  const handoff = outcomes.find((o) => o.kind === "clean_handoff");
+  assert.ok(handoff, `retry was submitted and ran to a clean handoff: ${JSON.stringify(outcomes)}`);
+  const devHead = (handoff as Extract<DeveloperOutcome, { kind: "clean_handoff" }>).headSha;
+  assert.ok(devHead && devHead !== BASE_SHA, "the retry produced a new commit");
+  const retryRecords = stubRecords().slice(recordsBefore);
+  const developerRecords = retryRecords.filter((r) => r.argv.includes("acceptEdits"));
+  assert.ok(
+    developerRecords.filter((r) => r.head === BASE_SHA).length >= 2,
+    `the stub CLI ran for both the failed first attempt and the committed retry: ${JSON.stringify(developerRecords)} outcomes=${JSON.stringify(outcomes)}`
+  );
+});
 // ---------------------------------------------------------------------------
 // NOT-1471: the standalone local worker binds the agent's own deck.
 // ---------------------------------------------------------------------------
@@ -807,4 +912,3 @@ test("standalone NOT-1471: with AGENT_DEALER_DECK_KEY unset the attempt is refus
     await client.close().catch(() => undefined);
   }
 });
-

@@ -35,6 +35,7 @@ import {
   type OperatorCriterion,
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput } from "./reviewer-visual-evidence.js";
+import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 export interface TaskSnapshot {
   title: string;
@@ -178,17 +179,19 @@ function guidanceSection(guidance: string[] | undefined): string[] {
     `## Guidance from the team (added since your last session)`,
     `Apply this unless it would require changing the frozen acceptance criteria, scope, or round limits — if it would, say so in your conclusion instead of deviating.`,
     ``,
-    ...guidance.flatMap((g) => [g.trim(), ``]),
+    // Carried from an earlier session: neutralize coordinator-local paths so
+    // a self-contained retry is not rejected by the prompt guard for them.
+    ...guidance.flatMap((g) => [redactCoordinatorLocalPaths(g.trim()), ``]),
   ];
 }
 
 /** NOT-310: the merge-conflict repair directive. Empty/absent renders nothing so
  * ordinary rounds produce byte-for-byte the prompt they always did. */
 function conflictRepairSection(directive: ConflictRepairDirective | undefined): string[] {
-  const base = directive?.baseBranch?.trim();
-  const branch = directive?.branch?.trim();
+  const base = directive?.baseBranch?.trim() ? redactCoordinatorLocalPaths(directive.baseBranch.trim()) : undefined;
+  const branch = directive?.branch?.trim() ? redactCoordinatorLocalPaths(directive.branch.trim()) : undefined;
   if (!base || !branch) return [];
-  const files = (directive?.files ?? []).map((f) => f.trim()).filter((f) => f.length > 0);
+  const files = (directive?.files ?? []).map((f) => redactCoordinatorLocalPaths(f.trim())).filter((f) => f.length > 0);
   const mergeCommitSha = directive?.mergeCommitSha?.trim();
   const lines = [
     `## Merge conflict with ${base} — resolve it first`,
@@ -246,7 +249,7 @@ function operatorRepairSection(note: string | undefined): string[] {
     `## Operator verification feedback`,
     `A human reviewed the operator-gated criteria and sent the work back instead of verifying. Address this before anything else, and do not ask the operator to re-verify the same head without fixing it:`,
     ``,
-    note.trim(),
+    redactCoordinatorLocalPaths(note.trim()),
     ``,
   ];
 }
@@ -349,7 +352,7 @@ function scopeDecisionSection(note: string | undefined): string[] {
     `## Human decision`,
     `A human resolved the product-scope question that was holding this work. This is the decision — follow it. Do not re-derive it, do not re-escalate the same question, and do not write this decision into source comments; it is recorded on the human action.`,
     ``,
-    note.trim(),
+    redactCoordinatorLocalPaths(note.trim()),
     ``,
   ];
 }
@@ -505,15 +508,20 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   ];
 
   if (input.retryReason && !isReportReask) {
+    // Carried text from the earlier attempt: neutralize coordinator-local
+    // paths (home directory, Dealer data directory) so a self-contained
+    // retry is not rejected by the NOT-1452 prompt guard for naming paths
+    // only this coordinator can resolve. The task text below is NOT
+    // redacted — that still fails the guard as intended.
     parts.push(
       `## Previous attempt`,
-      `- **Last failure:** ${input.retryReason}`,
+      `- **Last failure:** ${redactCoordinatorLocalPaths(input.retryReason)}`,
       `- Check \`git status\` / \`git log\` on the branch off ${input.taskSnapshot.baseBranch}. Commits from that attempt may already be there — **continue; do not re-implement from scratch**.`,
       `- If the failure was only coordinator GitHub verification (PR create / checks) after work was already committed or pushed, verify acceptance criteria on the existing commits, fix only gaps, commit if needed, then end. Do not open a PR yourself.`,
       ``
     );
     if (input.priorConclusion?.trim()) {
-      parts.push(`### Prior implementation conclusion`, input.priorConclusion.trim(), ``);
+      parts.push(`### Prior implementation conclusion`, redactCoordinatorLocalPaths(input.priorConclusion.trim()), ``);
     }
     if (input.priorVerificationReceipt) {
       parts.push(...formatVerificationReceiptSection(input.priorVerificationReceipt));
@@ -559,8 +567,8 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   if (input.findings?.length && !isReportReask) {
     parts.push(`## Findings to address`);
     for (const f of input.findings) {
-      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-      parts.push(`- [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+      const loc = f.file ? ` (${redactCoordinatorLocalPaths(f.file)}${f.line ? `:${f.line}` : ""})` : "";
+      parts.push(`- [${f.severity}] ${redactCoordinatorLocalPaths(f.title)}${loc}: ${redactCoordinatorLocalPaths(f.rationale)}`);
     }
     parts.push(``);
   }
@@ -637,8 +645,8 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
   ];
   if (op.findings.length === 0) lines.push(`- (the reviewer reported no findings)`);
   for (const f of op.findings) {
-    const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-    lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+    const loc = f.file ? ` (${redactCoordinatorLocalPaths(f.file)}${f.line ? `:${f.line}` : ""})` : "";
+    lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${redactCoordinatorLocalPaths(f.title)}${loc}: ${redactCoordinatorLocalPaths(f.rationale)}`);
   }
   // NOT-1008: the one re-ask turn. The work from the first turn already stands on
   // this branch/head — this turn only resubmits a corrected report block.
@@ -1389,10 +1397,10 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   ];
 
   if (input.implementationConclusion) {
-    parts.push(`## Developer's implementation conclusion`, input.implementationConclusion, ``);
+    parts.push(`## Developer's implementation conclusion`, redactCoordinatorLocalPaths(input.implementationConclusion), ``);
   }
   if (input.checksSummary) {
-    parts.push(`## CI checks`, input.checksSummary, ``);
+    parts.push(`## CI checks`, redactCoordinatorLocalPaths(input.checksSummary), ``);
   }
   // NOT-1251: the recorded red-first proof, right after the implementation
   // conclusion and CI checks — feature/bug-fix contracts only (the section
@@ -1415,8 +1423,8 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   if (input.findings?.length) {
     parts.push(`## Findings from prior rounds (verify each is actually resolved)`);
     for (const f of input.findings) {
-      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-      parts.push(`- [${f.status}/${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+      const loc = f.file ? ` (${redactCoordinatorLocalPaths(f.file)}${f.line ? `:${f.line}` : ""})` : "";
+      parts.push(`- [${f.status}/${f.severity}] ${redactCoordinatorLocalPaths(f.title)}${loc}: ${redactCoordinatorLocalPaths(f.rationale)}`);
     }
     parts.push(``);
   }

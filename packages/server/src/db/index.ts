@@ -1,9 +1,9 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { resolveDataDir } from "../data-dir.js";
 import {
   BUILTIN_AGENT_CLAUDE_ID,
   BUILTIN_AGENT_CURSOR_ID,
@@ -17,7 +17,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function getDataDir(): string {
-  const home = process.env.AGENT_DEALER_HOME ?? path.join(os.homedir(), ".agent-dealer");
+  const home = resolveDataDir();
   fs.mkdirSync(home, { recursive: true });
   return home;
 }

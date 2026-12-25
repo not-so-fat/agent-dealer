@@ -15,7 +15,7 @@ const list = loadRouteList(raw);
 const plan = buildScreenshotPlan(list.routes, list.viewports);
 
 test("the visual config requires the desktop and narrow viewports", () => {
-  for (const [width, height] of [[1440, 900], [390, 800]] as const) {
+  for (const [width, height] of [[1440, 900], [375, 800]] as const) {
     assert.ok(
       list.viewports.some((v) => v.width === width && v.height === height),
       `viewport ${width}x${height} is captured`
@@ -31,7 +31,7 @@ test("the Issues route is captured newest-first and oldest-first", () => {
     "populated Issues route in the oldest-first state is captured"
   );
   const filenames = plan.map((s) => s.filename);
-  for (const viewport of ["1440x900", "390x800"]) {
+  for (const viewport of ["1440x900", "375x800"]) {
     assert.ok(
       filenames.includes(`issues-home-${viewport}.png`),
       `newest-first screenshot at ${viewport}`
@@ -61,7 +61,7 @@ test("NOT-1167: both stale-base holds are captured at both viewports with Sync b
   assert.ok(spent?.forbidText.includes("Another repair round"), "budget-spent capture forbids the repair round");
   const filenames = plan.map((s) => s.filename);
   for (const name of ["issue-detail-stale-base-sync", "issue-detail-stale-base-spent"]) {
-    for (const viewport of ["1440x900", "390x800"]) {
+    for (const viewport of ["1440x900", "375x800"]) {
       assert.ok(filenames.includes(`${name}-${viewport}.png`), `${name} at ${viewport}`);
     }
   }
@@ -80,7 +80,7 @@ test("NOT-490: queued and active pre-decision issue details are captured at both
   assert.deepEqual(byName.get("issue-detail-active-auto-merge")?.steps, []);
   const filenames = plan.map((s) => s.filename);
   for (const name of ["issue-detail-queued-auto-merge", "issue-detail-active-auto-merge"]) {
-    for (const viewport of ["1440x900", "390x800"]) {
+    for (const viewport of ["1440x900", "375x800"]) {
       assert.ok(filenames.includes(`${name}-${viewport}.png`), `${name} at ${viewport}`);
     }
   }

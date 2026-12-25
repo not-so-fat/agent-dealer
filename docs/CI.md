@@ -9,7 +9,7 @@ temp `AGENT_DEALER_HOME`, seeds one deterministic draft issue through the
 public `POST /api/issues` API plus a guidance timeline event through
 `POST /api/issues/:id/guidance`, and captures every route listed in
 `ui-screenshots.json` with Playwright (chromium) at the required `1440x900`
-and `390x800` viewports — running each route's `steps` (if any) before the
+and `375x800` viewports — running each route's `steps` (if any) before the
 screenshot. The same plan is captured twice in one run: once against the PR
 head and once against the PR base commit (built in a detached worktree; the
 baseline tree is never edited), using the head config and scripts both times
@@ -77,7 +77,7 @@ carries the desktop/375 obligation in the prompt.
 ### Tagging a visual AC `[ci]`
 
 Write the AC so the route and viewport are explicit, e.g.
-`[ci] CI job `visual` uploads a screenshot of /reports/execution at 390x800`.
+`[ci] CI job `visual` uploads a screenshot of /reports/execution at 375x800`.
 The evidence is the Actions run link plus the artifact file list in the job
 summary — no browser is ever required inside the builder sandbox.
 

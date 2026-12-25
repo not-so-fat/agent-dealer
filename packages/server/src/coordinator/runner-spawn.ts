@@ -58,6 +58,7 @@ import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import { getDataDir } from "../db/index.js";
+import { coordinatorLocalPaths } from "./coordinator-local-paths.js";
 import {
   cleanupRunnerAttemptForCheckout,
   importRunnerAttemptForCheckout,
@@ -172,9 +173,12 @@ export function assertSelfContainedPrompt(
   }
 }
 
-/** Directories a self-contained prompt must never name (NOT-1452 guard). */
+/** Directories a self-contained prompt must never name (NOT-1452 guard).
+ * Resolved through the same pure resolver redaction uses (via
+ * `coordinatorLocalPaths`), so the guard forbids exactly the paths
+ * `redactCoordinatorLocalPaths` removes — no mkdir side effect here. */
 function runnerPromptGuardDirs(): { homeDir: string; dataDir: string } {
-  return { homeDir: os.homedir(), dataDir: getDataDir() };
+  return coordinatorLocalPaths();
 }
 
 export type RunnerJobStatus =
