@@ -39,6 +39,7 @@ import path from "node:path";
 import type { Runtime } from "@agent-dealer/shared";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { getVisualQaDir } from "../paths.js";
+import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 /** Worktree-relative directory carrying the worker's screenshots (transient). */
 export const VISUAL_QA_DIR_NAME = ".agent-dealer-visual-qa";
@@ -714,13 +715,13 @@ export function visualQaReviewerSection(
     if (expected !== pinned) {
       return [
         `## Visual QA (superseded rejection — not this head)`,
-        `A prior attempt's Visual QA receipt was rejected (${record.content.reason}) for head \`${record.content.expectedHeadSha.slice(0, 8)}\`, not the pinned head \`${pinnedHeadSha.slice(0, 8)}\`. Judge this head's visual evidence on its own.`,
+        `A prior attempt's Visual QA receipt was rejected (${redactCoordinatorLocalPaths(record.content.reason)}) for head \`${record.content.expectedHeadSha.slice(0, 8)}\`, not the pinned head \`${pinnedHeadSha.slice(0, 8)}\`. Judge this head's visual evidence on its own.`,
         ``,
       ];
     }
     return [
       `## Visual QA (INVALID receipt — the claimed verification is rejected)`,
-      `The developer claimed visual verification for this head, but the coordinator rejected the receipt: ${record.content.reason}. Judge this head as if no visual evidence exists — a rejected receipt is never verification.`,
+      `The developer claimed visual verification for this head, but the coordinator rejected the receipt: ${redactCoordinatorLocalPaths(record.content.reason)}. Judge this head as if no visual evidence exists — a rejected receipt is never verification.`,
       ``,
     ];
   }
@@ -742,10 +743,10 @@ export function visualQaReviewerSection(
         : `The developer's coordinator-validated receipt names this exact head. Treat it as evidence for the UI-visible criteria — not as your own verification: you still review the code. The screenshots are archived as Dealer blobs (you cannot view them); judge the binding, the real-app declaration, and whether the scenario covers the UI-visible acceptance criteria.`,
       ``,
       `- status: verified at \`${c.headSha}\``,
-      `- app: ${c.realApp ?? "(undeclared)"}`,
-      `- scenario: ${c.scenario ?? "(undeclared)"}`,
+      `- app: ${c.realApp ? redactCoordinatorLocalPaths(c.realApp) : "(undeclared)"}`,
+      `- scenario: ${c.scenario ? redactCoordinatorLocalPaths(c.scenario) : "(undeclared)"}`,
       `- viewports: ${c.viewports.length ? c.viewports.join(", ") : "(undeclared)"}`,
-      `- commands: ${c.commands ?? "(undeclared)"}`,
+      `- commands: ${c.commands ? redactCoordinatorLocalPaths(c.commands) : "(undeclared)"}`,
     ];
     if (c.screenshots.length > 0) {
       lines.push(`- screenshots (${c.screenshots.length} archived):`);
@@ -753,7 +754,7 @@ export function visualQaReviewerSection(
         lines.push(`  - ${s.fileName} (${s.sizeBytes.toLocaleString("en-US")} bytes, sha256:${s.sha256.slice(0, 16)}…)`);
       }
     }
-    if (c.note) lines.push(`- note: ${c.note}`);
+    if (c.note) lines.push(`- note: ${redactCoordinatorLocalPaths(c.note)}`);
     lines.push(``);
     return lines;
   }
@@ -761,7 +762,7 @@ export function visualQaReviewerSection(
   if (c.status === "unavailable") {
     return [
       `## Visual QA (UNAVAILABLE — not verified)`,
-      `The developer runtime could not produce rendered evidence in-session. Failed capability: ${c.capability ?? "(undeclared)"}. This is a verification-routing state, never a pass: judge UI-visible criteria from the code and route rendered verification to CI or operator evidence. Missing runtime capability is not itself a defect.`,
+      `The developer runtime could not produce rendered evidence in-session. Failed capability: ${c.capability ? redactCoordinatorLocalPaths(c.capability) : "(undeclared)"}. This is a verification-routing state, never a pass: judge UI-visible criteria from the code and route rendered verification to CI or operator evidence. Missing runtime capability is not itself a defect.`,
       ``,
     ];
   }

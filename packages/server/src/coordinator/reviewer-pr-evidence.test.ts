@@ -82,6 +82,95 @@ test("PR-body path: long bodies cap with an explicit truncation marker", () => {
   assert.ok(section.length < body.length + 1000);
 });
 
+test("PR-body path: home and data-root literals redact before truncation through final job construction; task text still fails the guard", async () => {
+  const { coordinatorLocalPaths } = await import("./coordinator-local-paths.js");
+  const { assertSelfContainedPrompt, toRunnerWireJob } = await import("./runner-spawn.js");
+  const { roleCeiling } = await import("@agent-dealer/shared");
+  const { homeDir, dataDir } = coordinatorLocalPaths();
+  assert.ok(homeDir.length > 1 && dataDir.length > 1, "coordinator roots resolve");
+  const body = [
+    "before-home evidence",
+    `probe ran under ${homeDir}/work/agent-dealer-checkout and passed`,
+    `state written to ${dataDir}/dealer.db (sqlite ok)`,
+    "after-data evidence tail",
+  ].join("\n");
+  const prompt = buildReviewerPrompt({ ...reviewerBase, prBody: body });
+  assert.equal(body.includes(homeDir), true, "the original PR body text is not mutated by prompt building");
+  assert.equal(prompt.includes(homeDir), false, "embedded PR text names no coordinator home root");
+  assert.equal(prompt.includes(dataDir), false, "embedded PR text names no Dealer data root");
+  assert.match(prompt, /before-home evidence/);
+  assert.match(prompt, /probe ran under ~\/work\/agent-dealer-checkout and passed/);
+  assert.match(prompt, /state written to <dealer-data>\/dealer\.db \(sqlite ok\)/);
+  assert.match(prompt, /after-data evidence tail/, "surrounding evidence is preserved");
+
+  const reviewerJob: any = {
+    version: 1,
+    jobId: "dealer:44444444-4444-4444-8444-444444444444",
+    issueId: "b1495873-10f1-42f2-a67a-291f7ab72a05",
+    attemptId: "44444444-4444-4444-8444-444444444444",
+    role: "reviewer",
+    repo: "acme/app",
+    baseSha: reviewerBase.headSha,
+    ref: "refs/heads/runner/b1495873-10f1-42f2-a67a-291f7ab72a05/44444444-4444-4444-8444-444444444444",
+    realBranch: null,
+    runtime: "claude_code",
+    model: null,
+    effort: null,
+    permissionPolicy: roleCeiling("reviewer"),
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    deckCorrelationId: null,
+    jobProfile: "readonly",
+    prompt,
+    timeoutMs: 60_000,
+  };
+  assert.doesNotThrow(
+    () => assertSelfContainedPrompt(reviewerJob, { homeDir, dataDir }),
+    "final job construction accepts the redacted PR evidence"
+  );
+  const wire = toRunnerWireJob(reviewerJob);
+  assert.deepEqual(wire.placement, { remote: true });
+  assert.equal(String(wire.prompt).includes(homeDir), false);
+  assert.equal(String(wire.prompt).includes(dataDir), false);
+
+  // Unsafe-path control: the task's own text is NOT globally substituted — a
+  // prompt whose task description names a coordinator root still fails the
+  // guard at job construction (before any client contact, by construction).
+  const unsafePrompt = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: { ...taskSnapshot, description: `Work under ${homeDir}/checkout.` },
+  });
+  assert.equal(unsafePrompt.includes(homeDir), true, "task text is deliberately not redacted");
+  assert.throws(
+    () => assertSelfContainedPrompt({ ...reviewerJob, prompt: unsafePrompt }, { homeDir, dataDir }),
+    (err: any) => err?.code === "self_contained_prompt_local_path"
+  );
+  assert.throws(
+    () => toRunnerWireJob({ ...reviewerJob, prompt: unsafePrompt }),
+    (err: any) => err?.code === "self_contained_prompt_local_path"
+  );
+
+  // Developer attachments ride the wire unchanged (path/sha256/sizeBytes only;
+  // the Dealer-local storedPath never rides the wire job).
+  const devWire = toRunnerWireJob({
+    ...reviewerJob,
+    role: "developer",
+    jobProfile: "edit",
+    permissionPolicy: roleCeiling("developer"),
+    prompt: "Implement.",
+    inputFiles: [
+      {
+        path: ".agent-dealer-inputs/linear/spec.pdf",
+        sha256: "a".repeat(64),
+        sizeBytes: 12,
+        storedPath: "/dealer-only/stored/spec.pdf",
+      },
+    ],
+  });
+  assert.deepEqual(devWire.inputFiles, [
+    { path: ".agent-dealer-inputs/linear/spec.pdf", sha256: "a".repeat(64), sizeBytes: 12 },
+  ]);
+});
+
 test("attestation path: verified and waived results render with heads, criteria, and notes", () => {
   const section = operatorAttestationsSection(
     [

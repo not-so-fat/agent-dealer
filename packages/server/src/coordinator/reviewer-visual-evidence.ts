@@ -503,7 +503,9 @@ export const DEVELOPER_SCREENSHOTS_STAGING_SUBDIR = "developer-screenshots";
  * `.agent-dealer-visual/` staging tree (ignored by `isWorktreeClean`, removed
  * by `cleanupStagedVisualArtifacts`) with destinations built from sanitized
  * basenames, symlinks never followed, files chmodded 0444; the prompt names
- * only the staged in-worktree paths, never Dealer storage paths. Best-effort:
+ * only the staged in-worktree paths, never Dealer storage paths. A blob whose
+ * bytes no longer match the receipt's pinned SHA-256/size is skipped as
+ * mismatched evidence (NOT-1533); originals are only read, never mutated. Best-effort:
  * unreadable blobs are skipped individually and any failure degrades to null
  * (partial copies already staged still count) — never throws.
  */
@@ -528,12 +530,22 @@ export function stageDeveloperVisualQaScreenshots(opts: {
         if (!ref.blobPath) return;
         const stat = fs.lstatSync(ref.blobPath);
         if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return;
+        // NOT-1533: the pinned receipt digest is the contract — a blob whose
+        // bytes (or declared size) no longer match it is mismatched evidence
+        // and never stages as verified. Refs without a recorded digest keep
+        // the legacy copy behaviour. The original blob is only read.
+        const bytes = fs.readFileSync(ref.blobPath);
+        if (ref.sizeBytes != null && ref.sizeBytes > 0 && bytes.byteLength !== ref.sizeBytes) return;
+        if (ref.sha256) {
+          const digest = createHash("sha256").update(bytes).digest("hex");
+          if (digest !== ref.sha256.trim().toLowerCase()) return;
+        }
         const rawName = path.posix.basename((ref.fileName || ref.blobPath).replace(/\\/g, "/"));
         let name = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120);
         if (!name || name === "." || name === "..") name = `screenshot-${i}.png`;
         if (used.has(name)) name = `${i}-${name}`;
         const dest = path.join(stagedDir, name);
-        fs.copyFileSync(ref.blobPath, dest);
+        fs.writeFileSync(dest, bytes);
         fs.chmodSync(dest, 0o444);
         used.add(name);
         files.push(name);
@@ -617,6 +629,18 @@ export function collectStagedVisualInputFiles(opts: {
   const files: StagedVisualInputFile[] = [];
   const seen = new Set<string>();
   let totalBytes = 0;
+  // NOT-1533 containment: every collected file's real location must sit
+  // inside the real worktree (a symlinked staged subdir pointing outside
+  // resolves there and is refused), and its repo-relative path must stay
+  // under the reviewer staging root the prompt names — an escaping input
+  // is skipped, never delivered as verified evidence.
+  let worktreeReal: string;
+  try {
+    worktreeReal = fs.realpathSync(opts.worktreePath);
+  } catch {
+    worktreeReal = path.resolve(opts.worktreePath);
+  }
+  const stagingPrefix = `${REVIEWER_VISUAL_STAGING_DIR_NAME}/`;
   for (const root of roots) {
     for (const storedPath of listFilesRecursive(root)) {
       if (files.length >= VISUAL_INPUT_FILES_MAX_COUNT) return files;
@@ -629,6 +653,9 @@ export function collectStagedVisualInputFiles(opts: {
         if (totalBytes + stat.size > VISUAL_INPUT_FILES_MAX_TOTAL_BYTES) continue;
         const rel = path.relative(opts.worktreePath, storedPath).split(path.sep).join("/");
         if (!isSafeInputFilePath(rel)) continue;
+        if (!rel.startsWith(stagingPrefix)) continue;
+        const real = fs.realpathSync(storedPath);
+        if (real !== worktreeReal && !real.startsWith(worktreeReal + path.sep)) continue;
         const bytes = fs.readFileSync(storedPath);
         if (bytes.byteLength === 0) continue;
         files.push({
