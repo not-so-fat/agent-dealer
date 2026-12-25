@@ -914,6 +914,67 @@ test("in-flight cap with no fallback parks immediately instead of deferring to t
   assert.equal(events.filter((e) => e.type === "worker.deferred").length, 1, "exactly one deferred record");
 });
 
+test("in-flight cap never automatically falls back to Muse Dev — it parks visibly (NOT-1466)", async () => {
+  const capUntil = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+  // Exhaust every other account (Claude Code is capped by the handler below,
+  // as in the ceiling test above); a healthy Muse Dev profile with a Deck is
+  // the only remaining fallback candidate and must never be selected.
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — test" });
+  setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-muse-"));
+  const dev = createAgent({ name: "dev-not1466", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
+  const rev = createAgent({ name: "rev-not1466", runtime: "claude_code", deckId: "00000000-0000-4000-a000-000000000099"});
+  const museDev = createAgent({ name: "zzz-muse-dev-not1466", runtime: "muse_code", deckId: "00000000-0000-4000-a000-000000000099"});
+  const issueId = createIssue({
+    title: "Cap muse fallback",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo,
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 3,
+    source: "manual"}).id;
+
+  registerEffectHandler("developer", async () => {
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: capUntil,
+      reason: "claude_code usage capped — five_hour limit rejected"});
+    return {
+      kind: "usage_capped",
+      until: capUntil,
+      reason: "claude_code usage capped — five_hour limit rejected"} satisfies DeveloperOutcome;
+  });
+
+  const started = startWorkflow(issueId);
+  assert.equal(started.ok, true);
+
+  await pump(1); // first cap observation — parks now, never onto Muse Dev
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "needs_human", "no idle active status behind a cap wait");
+  assert.equal(issue.currentOwner, "human");
+  assert.match(issue.currentIntent ?? "", new RegExp(`^developer usage-capped until ${capUntil.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.equal(issue.infraAttempts, 0);
+  assert.equal(issue.developerAgentId, dev.id, "developer is not reassigned to Muse Dev");
+  assert.notEqual(issue.developerAgentId, museDev.id);
+  const escalation = listHumanActionsForIssue(issueId).find((a) => a.status === "open");
+  assert.equal(escalation?.actionType, "policy_escalation");
+
+  const items = listWorkItemsForIssue(issueId);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.status, "done", "the park finishes the capped item rather than deferring it");
+  assert.deepEqual(capWaitForIssue(issueId), { kind: "usage_capped", until: capUntil, reason: "claude_code usage capped — five_hour limit rejected" }, "the API exposes the wait while parked");
+
+  const events = listWorkflowEventsForIssue(issueId);
+  assert.equal(events.filter((e) => e.type === "worker.deferred").length, 1, "exactly one deferred record");
+  assert.equal(events.filter((e) => e.type === "issue.reassigned").length, 0, "no reassignment to Muse Dev");
+});
+
 test("fixture log records runtime_availability with resetsAt", () => {
   const cap = recordUsageCapFromLog(fixturePath, "claude_code", Date.parse("2026-01-01T00:00:00.000Z"));
   assert.ok(cap);
