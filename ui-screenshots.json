@@ -1,7 +1,7 @@
 {
   "viewports": [
     { "width": 1440, "height": 900 },
-    { "width": 390, "height": 800 }
+    { "width": 375, "height": 800 }
   ],
   "routes": [
     { "name": "issues-home", "path": "/issues" },

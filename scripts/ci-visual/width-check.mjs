@@ -10,7 +10,7 @@
  * @param {number} args.scrollWidth `document.documentElement.scrollWidth` after steps run
  * @param {number} args.viewportWidth viewport width in CSS pixels
  * @param {string} args.route configured route template, e.g. "/issues/{{issueId}}"
- * @param {string} args.viewport viewport label, e.g. "390x800"
+ * @param {string} args.viewport viewport label, e.g. "375x800"
  * @returns {{ ok: boolean, scrollWidth: number, viewportWidth: number, route: string, viewport: string, message: string }}
  */
 export function checkFitsViewport({ scrollWidth, viewportWidth, route, viewport }) {
