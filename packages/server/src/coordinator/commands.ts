@@ -137,6 +137,7 @@ import {
   OPERATOR_VERIFICATION_INTENT,
   finalizeAutoMerge,
   recordMergeApproval,
+  resolveAutoMergeCwd,
   runHumanStaleBaseSync,
 } from "./auto-merge.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
@@ -146,7 +147,14 @@ import {
   isTerminalExemptHumanAction,
 } from "./terminal-human-actions.js";
 import { latestUnboundRedFirstProofSessionId } from "./red-first.js";
-import { conflictRepairSpent, postApprovalSyncBudget, queueConflictRepairRound } from "./merge-conflict-sync.js";
+import {
+  conflictRepairSpent,
+  parsePostSyncCiRepairMarker,
+  postApprovalSyncBudget,
+  prDiffPreservedBeyondBaseMerge,
+  queueConflictRepairRound,
+  type PostSyncCiRepairMarker,
+} from "./merge-conflict-sync.js";
 import {
   allowedMergeFailureChoicesForHold,
   isPureStaleBaseMergeFailureHold,
@@ -968,6 +976,31 @@ export async function applyCompletion(
     }
   }
 
+  // NOT-1534: a post-sync CI-repair round that handed off cleanly — compare
+  // the repaired work with the approved change accounting for the base merge,
+  // outside the write txn (real git reads). Preserved means the approval
+  // carries onto the repaired head with no re-review; anything else (beyond-
+  // merge changes, unreadable objects) takes the normal re-review route. The
+  // handoff itself already required green checks on this exact head.
+  let postSyncPreserved: PostSyncCiRepairMarker | null = null;
+  if (outcome.kind === "clean_handoff" && authKind === "developer") {
+    const itemNow = getWorkItem(workItemId);
+    const marker = itemNow ? parsePostSyncCiRepairMarker(itemNow.payloadJson) : null;
+    if (marker && itemNow) {
+      const issueNow = getIssue(itemNow.issueId);
+      const cwd = issueNow ? resolveAutoMergeCwd(issueNow.repo) : null;
+      if (cwd?.ok) {
+        const preserved = await prDiffPreservedBeyondBaseMerge({
+          cwd: cwd.cwd,
+          approvedHeadSha: marker.approvedHeadSha,
+          syncedHeadSha: marker.syncedHeadSha,
+          repairedHeadSha: outcome.headSha,
+        }).catch(() => false);
+        if (preserved) postSyncPreserved = marker;
+      }
+    }
+  }
+
   const routed = getDb().transaction((): ApplyResult => {
     const before = getWorkItem(workItemId);
     if (!before) return { applied: false, reason: "not_found" };
@@ -985,7 +1018,7 @@ export async function applyCompletion(
     const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: outcome });
     if (!item) return { applied: false, reason: "lease_lost" };
 
-    return routeAppliedOutcome(issue, instance, item, outcome, authFailure);
+    return routeAppliedOutcome(issue, instance, item, outcome, authFailure, postSyncPreserved);
   })();
 
   if (routed.applied && routed.pendingAutoMerge) {
@@ -2111,10 +2144,11 @@ export function routeAppliedOutcome(
   instance: WorkflowInstance,
   item: WorkItem,
   outcome: DeveloperOutcome | ReviewerOutcome,
-  authFailure?: AuthFailureRouting
+  authFailure?: AuthFailureRouting,
+  postSyncPreserved?: PostSyncCiRepairMarker | null
 ): ApplyResult {
   return item.kind === "developer"
-    ? applyDeveloper(issue, instance, item, outcome as DeveloperOutcome, authFailure)
+    ? applyDeveloper(issue, instance, item, outcome as DeveloperOutcome, authFailure, postSyncPreserved ?? null)
     : applyReviewer(issue, instance, item, outcome as ReviewerOutcome, authFailure);
 }
 
@@ -2183,7 +2217,8 @@ function applyDeveloper(
   instance: WorkflowInstance,
   item: WorkItem,
   outcome: DeveloperOutcome,
-  authFailure?: AuthFailureRouting
+  authFailure?: AuthFailureRouting,
+  postSyncPreserved?: PostSyncCiRepairMarker | null
 ): ApplyResult {
   // NOT-961: the operator round's handoff never goes back to a reviewer, and its red CI
   // never spends a CI-repair round — both resolve here. Every other outcome (crash,
@@ -2192,6 +2227,70 @@ function applyDeveloper(
   const operatorItem = isOperatorRoundPayload(item.payloadJson);
   if (operatorItem && (outcome.kind === "clean_handoff" || outcome.kind === "checks_failed")) {
     return applyOperatorHandoff(issue, instance, item, outcome);
+  }
+  // NOT-1534: the post-sync CI repair changed nothing beyond the base merge
+  // (proven pre-txn in applyCompletion; the handoff already required green
+  // checks on this exact head) — preserve the approval onto the repaired
+  // head and park for the pinned finalize instead of spending a re-review.
+  // The finalize's ready gate re-verifies green checks on the exact head
+  // before any merge in production.
+  if (postSyncPreserved && outcome.kind === "clean_handoff") {
+    const evPreserve = eventEmitter(issue, instance, item.workerSessionId, "repairing", issue.currentRound);
+    evPreserve.emit("worker.completed", {
+      actorType: "developer",
+      payload: { outcome: outcome.kind, postSyncCiRepairPreserved: true },
+    });
+    evPreserve.emit("pull_request.opened", {
+      actorType: "system",
+      payload: {
+        prNumber: outcome.prNumber,
+        prUrl: outcome.prUrl,
+        headSha: outcome.headSha,
+        baseSha: outcome.baseSha,
+        branch: outcome.branch,
+      },
+      artifactRef: outcome.prUrl,
+    });
+    transitionIssue(issue.id, "final_review", {
+      currentOwner: "system",
+      currentIntent: AUTO_MERGE_INTENT,
+      branch: outcome.branch,
+      headSha: outcome.headSha,
+      baseSha: outcome.baseSha,
+      prNumber: outcome.prNumber,
+      prUrl: outcome.prUrl,
+    });
+    recordMergeApproval({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      headSha: outcome.headSha,
+      source: postSyncPreserved.approvedSource,
+      stage: "final_review",
+      round: issue.currentRound,
+      actorType: "system",
+    });
+    appendWorkflowEvent({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      workerSessionId: null,
+      type: "auto_merge.post_sync_ci_approval_preserved",
+      actorType: "system",
+      stage: "final_review",
+      round: issue.currentRound,
+      payload: {
+        approvedHeadSha: postSyncPreserved.approvedHeadSha,
+        syncedHeadSha: postSyncPreserved.syncedHeadSha,
+        repairedHeadSha: outcome.headSha,
+      },
+    });
+    return {
+      applied: true,
+      issueStatus: "final_review",
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: false,
+      pendingAutoMerge: true,
+    };
   }
   const route = routeDeveloperOutcome(outcome, {
     currentRound: issue.currentRound,
