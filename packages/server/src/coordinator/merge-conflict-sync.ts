@@ -90,7 +90,7 @@ import {
 } from "./human-resolution.js";
 import { getAgent } from "../repository/agents.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
-import { getActiveWorkerSessionForIssue } from "../repository/worker-sessions.js";
+import { getActiveWorkerSessionForIssue, getWorkerSession } from "../repository/worker-sessions.js";
 import { getDb } from "../db/index.js";
 import { getIssue, incrementIssueCiAttempts, incrementIssueRound, transitionIssue } from "../repository/issues.js";
 import {
@@ -117,6 +117,7 @@ import {
   removeWorktree,
   revParseHead,
   safeRemoveWorktree,
+  sessionIdFromRoleWorktreePath,
 } from "../adapters/git-worktree.js";
 import {
   classifyIssueRepo,
@@ -1161,6 +1162,55 @@ export function queueChecksWaitAfterBaseSync(input: {
   })();
 }
 
+/**
+ * NOT-1539: whether `holder` is one of this issue's own developer checkouts —
+ * a `<sessionId>-developer` directory directly under the coordinator's
+ * worktrees root whose session row belongs to `issueId`. Operator checkouts,
+ * other issues' sessions and reviewer checkouts never qualify.
+ */
+function isIssueDeveloperWorktree(holder: string, issueId: string, worktreesRoot: string): boolean {
+  if (tryRealpath(path.dirname(holder)) !== tryRealpath(worktreesRoot)) return false;
+  if (!path.basename(holder).endsWith("-developer")) return false;
+  const sessionId = sessionIdFromRoleWorktreePath(holder);
+  const session = sessionId ? getWorkerSession(sessionId) : null;
+  return session !== null && session.issueId === issueId && session.role === "developer";
+}
+
+/**
+ * NOT-1539: remove a finished developer checkout that still holds the issue
+ * branch so the post-approval sync can check the branch out. Requires HEAD to
+ * equal the fetched origin tip (nothing unpushed is lost) and re-checks owner
+ * liveness and cleanliness under the repo lock; the plain `git worktree
+ * remove` (never `--force`) refuses any dirt that appeared in between.
+ */
+async function releaseFinishedDeveloperWorktree(opts: {
+  repoPath: string;
+  holder: string;
+  branch: string;
+  remoteSha: string;
+}): Promise<{ ok: true; sessionId: string | null } | { ok: false; reason: string }> {
+  const head = await revParseHead(opts.holder).catch(() => null);
+  if (head !== opts.remoteSha) {
+    return { ok: false, reason: `its HEAD ${head ?? "(unreadable)"} is not origin/${opts.branch} ${opts.remoteSha}` };
+  }
+  try {
+    return await withRepoLock(opts.repoPath, async () => {
+      const liveness = checkDeveloperWorktreeOwnerLiveness(opts.holder);
+      if (liveness.state === "alive") {
+        return { ok: false as const, reason: `owner session ${liveness.sessionId} is live` };
+      }
+      if (!(await isWorktreeClean(opts.holder).catch(() => false))) {
+        return { ok: false as const, reason: "the checkout is dirty" };
+      }
+      await removeWorktree({ repo: opts.repoPath, path: opts.holder });
+      await pruneWorktrees(opts.repoPath);
+      return { ok: true as const, sessionId: liveness.sessionId ?? null };
+    });
+  } catch (err) {
+    return { ok: false, reason: `release failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 function tryRealpath(p: string): string {
   try {
     return fs.realpathSync(p);
@@ -1651,13 +1701,15 @@ export async function runMergeConflictSync(opts: {
   if (!opts.branch.trim()) return skip("issue has no branch to sync");
   let repoPath: string;
   let syncPath: string;
+  let worktreesRoot: string;
   let managedIdentity: string | null = null;
   try {
     const resolution = classifyIssueRepo(opts.repo);
     if (resolution.kind === "managed") managedIdentity = resolution.identity;
     repoPath = resolution.repoPath;
+    worktreesRoot = worktreesRootForResolution(resolution);
     syncPath = path.join(
-      worktreesRootForResolution(resolution),
+      worktreesRoot,
       `${SYNC_PATH_INFIX}${opts.issueId.slice(0, 8)}`
     );
   } catch (err) {
@@ -1675,10 +1727,21 @@ export async function runMergeConflictSync(opts: {
     return skip(`could not list worktrees: ${err instanceof Error ? err.message : String(err)}`);
   }
   let adopted = false;
-  if (existing) {
-    if (tryRealpath(existing) !== tryRealpath(syncPath)) {
-      return skip(`branch already checked out at ${existing}`);
+  // NOT-1539: this issue's own finished developer checkout (dead owner, clean
+  // tree) is released below once its HEAD is proven equal to the fetched
+  // origin tip. Anything else holding the branch still fails closed.
+  let releaseHolder: string | null = null;
+  if (existing && tryRealpath(existing) !== tryRealpath(syncPath)) {
+    const held = `branch already checked out at ${existing}`;
+    if (!isIssueDeveloperWorktree(existing, opts.issueId, worktreesRoot)) return skip(held);
+    const liveness = checkDeveloperWorktreeOwnerLiveness(existing);
+    if (liveness.state === "alive") {
+      return skip(`${held} (owner session ${liveness.sessionId} is live)`);
     }
+    const clean = await isWorktreeClean(existing).catch(() => false);
+    if (!clean) return skip(`${held} (the checkout is dirty)`);
+    releaseHolder = existing;
+  } else if (existing) {
     const liveness = checkDeveloperWorktreeOwnerLiveness(existing);
     if (liveness.state === "alive") {
       return skip(
@@ -1706,6 +1769,16 @@ export async function runMergeConflictSync(opts: {
       `origin/${opts.branch} moved to ${reused.remoteSha} (expected ${opts.expectedHeadSha})`,
       "tip_moved"
     );
+  }
+  if (releaseHolder) {
+    const released = await releaseFinishedDeveloperWorktree({
+      repoPath,
+      holder: releaseHolder,
+      branch: opts.branch,
+      remoteSha: reused.remoteSha,
+    });
+    if (!released.ok) return skip(`branch already checked out at ${releaseHolder} (${released.reason})`);
+    auditSync(auditInput, "holder_released", { path: releaseHolder, sessionId: released.sessionId });
   }
   if (!adopted) {
     const ff = await fastForwardLocalBranchToSha({
