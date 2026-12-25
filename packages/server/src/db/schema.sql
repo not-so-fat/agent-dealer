@@ -172,6 +172,8 @@ CREATE TABLE IF NOT EXISTS worker_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_worker_sessions_issue ON worker_sessions(issue_id);
 CREATE INDEX IF NOT EXISTS idx_worker_sessions_status ON worker_sessions(status);
+-- Repair round 2: backs agent health's per-agent deck-evidence read.
+CREATE INDEX IF NOT EXISTS idx_worker_sessions_agent ON worker_sessions(agent_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS workflow_instances (
   id TEXT PRIMARY KEY,

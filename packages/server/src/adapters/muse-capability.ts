@@ -62,8 +62,14 @@ export type MuseCapabilityProbeResult =
  * NOT-1191: a probe receives the exact model resolved once for this check (see
  * `resolveCapabilityProbeModel`) and must launch with it — never re-resolve a profile, so the
  * persisted verdict's `model` always names the model that actually launched.
+ * NOT-1442: it also receives the checked agent's own `deckId` (null when that agent has
+ * no deck) and must bind that deck — never a deck picked from a Deck deck list.
  */
-export type MuseCapabilityProbe = (version: string, probedModel: string) => Promise<MuseCapabilityProbeResult>;
+export type MuseCapabilityProbe = (
+  version: string,
+  probedModel: string,
+  probedDeckId?: string | null
+) => Promise<MuseCapabilityProbeResult>;
 
 /** How a caller associates a capability check with a Muse developer profile. */
 export type MuseCapabilityModelSource = {
@@ -71,6 +77,11 @@ export type MuseCapabilityModelSource = {
   model?: string | null;
   /** Agent profile whose configured model to resolve when `model` is not supplied. */
   agentId?: string;
+  /**
+   * NOT-1442: the associated profile's deck to bind. Explicit `null` = that agent has
+   * no deck (`deck_missing`, no model session spent); omitted = resolve from `agentId`.
+   */
+  deckId?: string | null;
 };
 
 type CheckedVersion = {
@@ -122,7 +133,7 @@ const CAPABILITY = "shell/write access";
 
 let state: PersistedState | null = null;
 /** At most one probe at a time (serialized); a newer version is chained after it settles. */
-let inFlight: { version: string; model: string; promise: Promise<void> } | null = null;
+let inFlight: { version: string; model: string; deckId: string | null; promise: Promise<void> } | null = null;
 /**
  * Repair (NOT-1191 round 3): the caller queued behind `inFlight`. Concurrent health reads
  * (one per Muse profile) race to `museCapabilityIssues`; without this slot the loser's
@@ -136,19 +147,19 @@ let inFlight: { version: string; model: string; promise: Promise<void> } | null 
  * Consumed when the running probe settles: it launches only if still due (or forced) for
  * that exact version/model, so a conclusive first verdict never spends a second probe.
  */
-let pendingCheck: { version: string; model: string; force: boolean } | null = null;
+let pendingCheck: { version: string; model: string; deckId: string | null; force: boolean } | null = null;
 
-function queuePendingCheck(version: string, model: string, force: boolean): void {
+function queuePendingCheck(version: string, model: string, deckId: string | null, force: boolean): void {
   if (pendingCheck?.version === version) {
     // A forced recheck is an explicit operator action for THIS profile: its model
     // supersedes any stale same-version pending source. An ordinary read keeps the
     // queued model (first source wins) and never clears a queued force.
     pendingCheck = force
-      ? { version, model, force: true }
-      : { version, model: pendingCheck.model, force: pendingCheck.force };
+      ? { version, model, deckId, force: true }
+      : { version, model: pendingCheck.model, deckId: pendingCheck.deckId, force: pendingCheck.force };
     return;
   }
-  pendingCheck = { version, model, force };
+  pendingCheck = { version, model, deckId, force };
 }
 /** Bumped whenever a check settles, so callers can tell a result landed mid-read. */
 let settledCount = 0;
@@ -250,6 +261,40 @@ export function resolveCapabilityProbeModel(source: MuseCapabilityModelSource = 
     }
   }
   return resolveMuseDeveloperModel(null);
+}
+
+/**
+ * NOT-1442: the deck the probe must bind — the checked agent's own deck. An
+ * explicit `deckId` (including `null` for "that agent has no deck") wins;
+ * otherwise the deck is read from the profile named by `agentId`. No associated
+ * agent resolves to null, which the probe reports as `deck_missing` without
+ * spending a model session. Dealer never picks a deck from Deck's deck list.
+ */
+export function resolveCapabilityProbeDeckId(source: MuseCapabilityModelSource = {}): string | null {
+  if (source.deckId !== undefined) return source.deckId;
+  if (source.agentId) {
+    try {
+      const agent = getAgent(source.agentId);
+      if (agent) return agent.deckId ?? null;
+    } catch {
+      // Fall through to null — reported as deck_missing, never a guessed deck.
+    }
+  }
+  return null;
+}
+
+/**
+ * Repair round 2: true when the check is associated with a specific agent
+ * that has no deck (explicit `deckId: null`, or an `agentId` whose profile
+ * has none). Such a check must never start: the probe's `deck_missing`
+ * error is that agent's health issue, not a version-global verdict — three
+ * deck-less reads would otherwise exhaust the shared error attempts and
+ * escalate the version for agents that do have decks. A source with no
+ * associated agent at all is the legacy unscoped path and is not affected.
+ */
+function probeDeckKnownMissing(source: MuseCapabilityModelSource, probedDeckId: string | null): boolean {
+  if (probedDeckId) return false;
+  return source.deckId !== undefined || !!source.agentId;
 }
 
 /**
@@ -415,7 +460,7 @@ function checkDue(s: PersistedState, configuredModel: string = resolveCapability
   );
 }
 
-function startCheck(version: string, probedModel: string): void {
+function startCheck(version: string, probedModel: string, probedDeckId: string | null = null): void {
   const gen = generation;
   const startedAt = Date.now();
   const promise = (async () => {
@@ -425,7 +470,7 @@ function startCheck(version: string, probedModel: string): void {
     // profile change can bypass backoff before exhaustion (see checkDue).
     let result: MuseCapabilityProbeResult;
     try {
-      result = await probeImpl(version, probedModel);
+      result = await probeImpl(version, probedModel, probedDeckId);
     } catch (err) {
       result = { status: "error", detail: err instanceof Error ? err.message : String(err) };
     }
@@ -434,6 +479,12 @@ function startCheck(version: string, probedModel: string): void {
     // Muse moved on while this probe ran: its verdict is about a build no longer reported, so it
     // must not overwrite state for the newer one (which is checked next, below).
     if (prev.current?.version !== version) return;
+    // Repair round 2: a `deck_missing` error says nothing about this binary's
+    // capability — the checked agent simply has no deck. Never persist it as
+    // the version-global verdict (no attempts, no backoff, no escalation);
+    // `deck_missing` is surfaced per-agent by agent health instead. The
+    // settle path below still chains any queued check for another agent.
+    if (result.status === "error" && result.detail.startsWith("deck_missing:")) return;
     // Only consecutive errors accumulate: a conclusive verdict resets the budget, and a
     // safety-net forced probe past exhaustion just keeps the version exhausted.
     const prevAttempts =
@@ -495,11 +546,11 @@ function startCheck(version: string, probedModel: string): void {
     const pend = pendingCheck;
     pendingCheck = null;
     if (!inFlight && pend && s.current?.version === pend.version && (pend.force || checkDue(s, pend.model))) {
-      startCheck(pend.version, pend.model);
+      startCheck(pend.version, pend.model, pend.deckId);
     }
     settledHook();
   });
-  inFlight = { version, model: probedModel, promise };
+  inFlight = { version, model: probedModel, deckId: probedDeckId, promise };
 }
 
 /**
@@ -529,9 +580,15 @@ export function museCapabilityIssues(
   // discarded — competing concurrent health reads keep their associated model, and a
   // version observed mid-probe chains with the observing caller's model (see startCheck).
   const probedModel = resolveCapabilityProbeModel(source);
+  // NOT-1442: the probe binds the checked agent's own deck (resolved once here,
+  // exactly like the model) — never a deck from Deck's deck list.
+  const probedDeckId = resolveCapabilityProbeDeckId(source);
+  // Repair round 2: a deck-less agent starts no check and queues none — its
+  // only capability-surface issue is agent health's `deck_missing`.
+  if (probeDeckKnownMissing(source, probedDeckId)) return [];
   if (checkDue(s, probedModel)) {
-    if (!inFlight) startCheck(version, probedModel);
-    else queuePendingCheck(version, probedModel, false);
+    if (!inFlight) startCheck(version, probedModel, probedDeckId);
+    else queuePendingCheck(version, probedModel, probedDeckId, false);
   }
   const checked = s.lastChecked;
   // Unchecked (including a retry already running): a baseline means "verify in the
@@ -582,8 +639,12 @@ export function recheckMuseCapability(
   settledHook = onSettled;
   observe(version);
   const model = resolveCapabilityProbeModel(source);
+  const deckId = resolveCapabilityProbeDeckId(source);
+  // Repair round 2: a deck-less agent has nothing legitimate to probe —
+  // start/queue nothing (and record no version-global `deck_missing` error).
+  if (probeDeckKnownMissing(source, deckId)) return false;
   if (inFlight) {
-    if (inFlight.version === version && inFlight.model === model) {
+    if (inFlight.version === version && inFlight.model === model && inFlight.deckId === deckId) {
       // Repair round 4: this in-flight probe IS the recheck, so a queued ORDINARY entry
       // for the same version under a different model is superseded (dropped) — otherwise
       // the chained probe would launch and persist the other profile's model as this
@@ -597,16 +658,16 @@ export function recheckMuseCapability(
       // probed and each settling caller waits for the chain (settle loops on inFlight).
       if (
         pendingCheck?.version === version &&
-        pendingCheck.model !== model &&
+        (pendingCheck.model !== model || pendingCheck.deckId !== deckId) &&
         !pendingCheck.force
       )
         pendingCheck = null;
       return true;
     }
-    queuePendingCheck(version, model, true);
+    queuePendingCheck(version, model, deckId, true);
     return true;
   }
-  startCheck(version, model);
+  startCheck(version, model, deckId);
   return true;
 }
 
@@ -623,10 +684,11 @@ export function recheckMuseCapability(
 export async function forceMuseCapabilityRecheckForAgent(agent: {
   id: string;
   runtime: string;
+  deckId?: string | null;
 }): Promise<boolean> {
   const version = reportedMuseVersion();
   if (!version) return false;
-  const started = recheckMuseCapability(version, undefined, { agentId: agent.id });
+  const started = recheckMuseCapability(version, undefined, { agentId: agent.id, deckId: agent.deckId });
   if (!started) return false;
   await settleMuseCapabilityCheckForTests();
   return true;
@@ -1030,17 +1092,30 @@ export function museCapabilitySafetyNetAfterSession(input: {
       ensureMuseCapabilityEscalation(input.issueId);
       return "escalated";
     }
+    // Repair round 2: a deck-less agent's session triggers no check — probing
+    // it could only record a version-global `deck_missing` error.
+    const deckId = resolveCapabilityProbeDeckId({ agentId: input.agentId });
+    if (input.agentId && !deckId) return "skipped";
     addMissWatcher(version, input.issueId);
     // Repair round 3: queue this session's model source behind the running probe instead
     // of dropping it — it launches next only if still due for that model/version.
     if (inFlight) {
-      queuePendingCheck(version, resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }), false);
+      queuePendingCheck(
+        version,
+        resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }),
+        deckId,
+        false
+      );
       return "watching";
     }
     // The suspicion (dirty + shell-less) outranks the error backoff timer: probe now
     // instead of waiting it out. Exhaustion does not stop this — the session is fresh
     // evidence, and a `missing` verdict escalates while an `error` just stays exhausted.
-    startCheck(version, resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }));
+    startCheck(
+      version,
+      resolveCapabilityProbeModel({ model: input.model, agentId: input.agentId }),
+      deckId
+    );
     return "probed";
   } catch (err) {
     console.warn(`[muse-capability] safety net skipped: ${String(err)}`);
@@ -1118,22 +1193,24 @@ function reportedMuseVersion(): string | null {
  * file only exists if the shell could write the workspace.
  *
  * NOT-278: the probe is not a deck session, but the exec lane always carries the
- * selected deck's required server, so the probe binds a real listed deck and preflights it
- * with `get_bound_deck` before spawning — a synthetic id could never pass that identity
- * check. The probe verdict is about the binary's shell/write capability, not about deck
- * reachability: a cheap `/health` check, the deck list, and the preflight run first, and
- * when the deck is down or rejects the probe deck the probe fails closed WITHOUT spending
- * a model session (admission already waits on the deck gate meanwhile; the retry is a
- * cheap health check, not a paid turn). The probe repo lives under the Dealer data dir,
+ * selected deck's required server, so the probe binds the checked agent's own
+ * deck and preflights it with `get_bound_deck` before spawning — a synthetic id
+ * could never pass that identity check. The probe verdict is about the binary's
+ * shell/write capability, not about deck reachability: a cheap `/health` check
+ * and the preflight run first, and when the deck is down or rejects the probe
+ * deck the probe fails closed WITHOUT spending a model session (admission
+ * already waits on the deck gate meanwhile; the retry is a cheap health check,
+ * not a paid turn). The probe repo lives under the Dealer data dir,
  * never OS temp (the attempt rejects temp dirs) and never the operator home root.
  */
 export type MuseCapabilityProbeHooks = {
   timeoutMs?: number;
-  /** Tests: substitute deck discovery (defaults to the live `fetchDecks`). */
-  listDecks?: () => Promise<
-    | { ok: true; decks: Array<{ id: string; name: string }> }
-    | { ok: false; code: string; message: string }
-  >;
+  /**
+   * NOT-1442: the deck the probe session must bind — the checked agent's own
+   * `deckId`. `null`/omitted = no deck (`deck_missing`, no model session spent).
+   * Tests pass a fixture deck id here instead of stubbing a deck list.
+   */
+  deckId?: string | null;
   /** Tests: substitute the live `get_bound_deck` preflight (defaults to `verifyWorkerDeckConnection`). */
   verifyDeck?: (args: { deckId: string; worktreePath: string; sessionId: string }) => Promise<
     | { ok: true }
@@ -1159,21 +1236,25 @@ export type MuseCapabilityProbeHooks = {
 export async function defaultMuseCapabilityProbe(
   version: string,
   probedModelOrOpts?: string | MuseCapabilityProbeHooks | null,
-  maybeOpts: MuseCapabilityProbeHooks = {}
+  maybeOpts: MuseCapabilityProbeHooks | string | null | undefined = {}
 ): Promise<MuseCapabilityProbeResult> {
   const opts: MuseCapabilityProbeHooks =
-    probedModelOrOpts && typeof probedModelOrOpts === "object" ? probedModelOrOpts : maybeOpts;
+    probedModelOrOpts && typeof probedModelOrOpts === "object" ? probedModelOrOpts : maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {};
   const explicitModel =
     typeof probedModelOrOpts === "string" || probedModelOrOpts === null
       ? probedModelOrOpts
       : opts.model;
-  const [{ runMuseDeveloperSession }, { getAgentDeckMcpUrl, checkAgentDeckHealth, fetchDecks }] =
+  // NOT-1442: the deck to bind comes from the caller (the checked agent's own
+  // deckId), never from Deck's deck list. A bare string third argument is the
+  // deckId the check path resolved for this probe.
+  const probeDeckId: string | null =
+    typeof maybeOpts === "string" ? maybeOpts : (opts.deckId ?? null);
+  const [{ runMuseDeveloperSession }, { getAgentDeckMcpUrl, checkAgentDeckHealth }] =
     await Promise.all([
       import("../coordinator/muse-spawn.js"),
       import("./agent-deck.js"),
     ]);
   const { verifyWorkerDeckConnection } = await import("./agent-deck-bind.js");
-  const listDecks = opts.listDecks ?? fetchDecks;
   const verifyDeck =
     opts.verifyDeck ??
     ((args: { deckId: string; worktreePath: string; sessionId: string }) =>
@@ -1192,6 +1273,15 @@ export async function defaultMuseCapabilityProbe(
       : opts.resolveModel
         ? resolveMuseDeveloperModel(await opts.resolveModel())
         : resolveMuseDeveloperModel(null);
+  // NOT-1442: the checked agent must have a deck — without one there is nothing
+  // legitimate to bind, so fail closed as `deck_missing` before any session (or
+  // even a health call) is spent on a paid turn that could only fail on its deck.
+  if (!probeDeckId) {
+    return {
+      status: "error",
+      detail: `deck_missing: the Muse agent being checked has no Agent Deck set — capability check for ${version} not run (no model session spent)`,
+    };
+  }
   // Decouple the paid capability check from deck reachability: when the deck is down, fail
   // closed here — before any child exists — instead of burning a model session that could
   // only fail on its required deck server. The deck gate (`deck_offline`) already blocks
@@ -1214,25 +1304,12 @@ export async function defaultMuseCapabilityProbe(
       path.join(dir, "probe.sh"),
       `#!/bin/sh\nprintf '%s' '${nonce}' | git hash-object --stdin > result.txt\n`
     );
-    // The probe session must bind a real deck: a synthetic id could never pass the
-    // production `get_bound_deck` identity check, so it would either burn a paid turn
-    // that only fails on its required deck server, or run on an unselected deck. List
-    // the live decks and preflight the bound one before spawning — a deck that answers
-    // but rejects this id fails closed here, with no model session spent.
-    const listed = await listDecks();
-    if (!listed.ok) {
-      return {
-        status: "error",
-        detail: `Agent Deck deck list unavailable (${listed.message}) — capability check for ${version} not run (no model session spent)`,
-      };
-    }
-    const probeDeckId = listed.decks[0]?.id;
-    if (!probeDeckId) {
-      return {
-        status: "error",
-        detail: `Agent Deck listed no decks — capability check for ${version} not run (no model session spent)`,
-      };
-    }
+    // The probe session binds the checked agent's own deck (NOT-1442): a
+    // synthetic id could never pass the production `get_bound_deck` identity
+    // check, so it would either burn a paid turn that only fails on its
+    // required deck server, or run on an unselected deck. Preflight the bound
+    // deck before spawning — a deck that answers but rejects this id fails
+    // closed here, with no model session spent.
     const probeSessionId = randomUUID();
     const verified = await verifyDeck({ deckId: probeDeckId, worktreePath: dir, sessionId: probeSessionId });
     if (!verified.ok) {

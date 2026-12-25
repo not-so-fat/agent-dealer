@@ -7,7 +7,6 @@ import type {
   CreateIssueResult,
   CursorIndividualBilling,
   CursorTeamBilling,
-  DeckAccessErrorCode,
   ExecuteIssueResponse,
   ExecutionReportResponse,
   Finding,
@@ -213,25 +212,6 @@ export async function fetchHostPower(): Promise<HostPowerStatus> {
   const res = await fetch(`${API}/api/host-power`);
   if (!res.ok) throw new Error(await res.text());
   return res.json();
-}
-
-export type DeckListResult =
-  | { ok: true; decks: Array<{ id: string; name: string }> }
-  | { ok: false; code?: DeckAccessErrorCode; message: string };
-
-export async function fetchDecks(): Promise<DeckListResult> {
-  try {
-    const res = await fetch(`${API}/api/agent-deck/decks`);
-    const json = (await res.json().catch(() => null)) as
-      | { data?: Array<{ id: string; name: string }>; error?: string; code?: DeckAccessErrorCode }
-      | null;
-    if (!res.ok) {
-      return { ok: false, code: json?.code, message: json?.error ?? `Agent Deck error (${res.status})` };
-    }
-    return { ok: true, decks: json?.data ?? [] };
-  } catch (e) {
-    return { ok: false, message: e instanceof Error ? e.message : String(e) };
-  }
 }
 
 export interface IssueListRow {

@@ -4,6 +4,10 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+### Breaking changes
+
+- **Removed `GET /api/agent-deck/decks` and `GET /api/agent-deck/decks/:deckId/playbooks`** (now `404`). Dealer no longer reads Agent Deck's deck lists: an agent's deck (UUID plus a caller-supplied `deckName` on `POST`/`PATCH /api/agents`) is set by an admin through box setup (`DEALER_AGENT_DECK`) and is read-only on the Agents page. Agent health replaces `deck_unauthorized` with `deck_refused`, derived from Runner's `deck_bind_failed` / `deck_key_missing` refusals, and `GET /api/agent-deck/status` no longer reports `deckCount` / `deckAccessError` fields (NOT-1442).
+
 ## 1.7.6 — 2026-12-24
 
 Dealer honours Runner-reported usage caps instead of leaving jobs queued

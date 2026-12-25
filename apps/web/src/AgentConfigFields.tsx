@@ -1,13 +1,13 @@
-import { useEffect, useState } from "react";
 import type { PermissionPolicyOverride, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { CURSOR_DEFAULT_MODEL, MUSE_CODE_CONTRIBUTOR_MODEL } from "@agent-dealer/shared";
-import { fetchDecks } from "./api";
 import ModelSelect from "./components/agents/ModelSelect";
 import { type BudgetFormValue } from "./lib/budgetForm";
 
 export type AgentConfigValue = {
   runtime: Runtime;
   deckId: string;
+  /** NOT-1442: display label for `deckId` when box setup supplied one (read-only here). */
+  deckName: string;
   // Issue-centric (developer/reviewer) session defaults — snapshotted per session.
   // NOT-80: only these role-neutral fields appear on the form. NOT-71 retired the legacy
   // plan→execute queue, so there is no collapsed "Legacy queue settings" section — the
@@ -46,31 +46,13 @@ export function permissionFlagsFromJson(json: string | null | undefined): {
   return { allowWorktreeWrite: ov.worktreeWrite !== false };
 }
 
-type Deck = { id: string; name: string };
-
 type Props = {
   value: AgentConfigValue;
   onChange: (v: AgentConfigValue) => void;
-  agentDeckOnline: boolean;
   disabled?: boolean;
 };
 
-export default function AgentConfigFields({ value, onChange, agentDeckOnline, disabled }: Props) {
-  const [decks, setDecks] = useState<Deck[]>([]);
-  const [deckError, setDeckError] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetchDecks().then((result) => {
-      if (result.ok) {
-        setDecks(result.decks);
-        setDeckError(null);
-      } else {
-        setDecks([]);
-        setDeckError(result.message);
-      }
-    });
-  }, []);
-
+export default function AgentConfigFields({ value, onChange, disabled }: Props) {
   const set = (patch: Partial<AgentConfigValue>) => onChange({ ...value, ...patch });
   const supportsEffort = value.runtime === "codex_local" || value.runtime === "claude_code";
 
@@ -103,30 +85,16 @@ export default function AgentConfigFields({ value, onChange, agentDeckOnline, di
         <option value="codex_local">Codex local (codex exec)</option>
         <option value="muse_code">Muse Code (muse exec) — developer only, trial</option>
       </select>
-      <label className="text-xs text-[#A8C4C0] uppercase">Agent Deck (required)</label>
-      <select
-        className="field"
-        disabled={disabled || !agentDeckOnline || !!deckError}
-        value={value.deckId}
-        onChange={(e) => set({ deckId: e.target.value })}
-        required
-      >
-        <option value="" disabled={!!value.deckId}>
-          {!agentDeckOnline
-            ? "Agent Deck offline"
-            : deckError
-              ? "Agent Deck error — see below"
-              : "Select a deck…"}
-        </option>
-        {decks.map((d) => (
-          <option key={d.id} value={d.id}>
-            ◆ {d.name}
-          </option>
-        ))}
-      </select>
-      {agentDeckOnline && deckError && (
-        <p className="text-xs text-amber-300/90">{deckError}</p>
-      )}
+      <label className="text-xs text-[#A8C4C0] uppercase">Agent Deck</label>
+      {/* NOT-1442: the deck is read-only — choosing a deck is an admin act done
+          by box setup (DEALER_AGENT_DECK); Dealer no longer lists Deck's decks.
+          Show the stored name, or the UUID when box setup sent no name. */}
+      <p className="field text-sm" aria-readonly="true">
+        {value.deckName || value.deckId || "No deck set"}
+      </p>
+      <p className="text-xs text-white/40">
+        Set by box setup (DEALER_AGENT_DECK) — read-only here.
+      </p>
 
       <div className="pt-2 mt-2 border-t border-white/10 space-y-2">
         <div className="font-ui-display text-xs uppercase tracking-wide text-white/40">

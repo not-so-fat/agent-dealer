@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { OutboundToolCall, DeckAccessErrorCode } from "@agent-dealer/shared";
+import type { OutboundToolCall } from "@agent-dealer/shared";
 import type { ReflectProposal } from "@agent-dealer/shared";
 import { getAgentDeckConfig } from "../repository/intake-settings.js";
 import {
@@ -82,17 +82,17 @@ export async function testAgentDeckConnection(): Promise<{
   connected: boolean;
   apiUrl: string;
   mcpUrl: string;
-  deckCount?: number;
   envOverride: boolean;
   error?: string;
-  deckAccessError?: DeckAccessErrorCode;
-  deckAccessErrorMessage?: string;
 }> {
   const apiUrl = getAgentDeckApiUrl();
   const mcpUrl = getAgentDeckMcpUrl();
   const envOverride = Boolean(process.env.AGENT_DECK_API_URL);
 
   try {
+    // NOT-1442: `connected` comes from Deck `/health` alone — Dealer no longer
+    // reads Deck's deck list (Deck refuses callers with neither a key nor the
+    // admin secret, and Dealer holds neither).
     const health = await fetchDeckAllowed(`${apiUrl}/health`, { signal: AbortSignal.timeout(2000) });
     if (!health.ok) {
       return {
@@ -103,18 +103,7 @@ export async function testAgentDeckConnection(): Promise<{
         error: `HTTP ${health.status}`,
       };
     }
-    const decksResult = await fetchDecks();
-    if (decksResult.ok) {
-      return { connected: true, apiUrl, mcpUrl, deckCount: decksResult.decks.length, envOverride };
-    }
-    return {
-      connected: true,
-      apiUrl,
-      mcpUrl,
-      envOverride,
-      deckAccessError: decksResult.code,
-      deckAccessErrorMessage: decksResult.message,
-    };
+    return { connected: true, apiUrl, mcpUrl, envOverride };
   } catch (e) {
     return {
       connected: false,
@@ -125,38 +114,6 @@ export async function testAgentDeckConnection(): Promise<{
     };
   }
 }
-
-export type DeckAccessResult =
-  | { ok: true; decks: Array<{ id: string; name: string }> }
-  | { ok: false; code: DeckAccessErrorCode; message: string };
-
-/**
- * Unauthenticated launch deck-metadata discovery (NOT-106) — `GET /api/launch/decks`.
- * A network/parse failure is reported as a typed outcome, never as an empty deck list.
- */
-export async function fetchDecks(): Promise<DeckAccessResult> {
-  try {
-    const res = await fetchDeckAllowed(`${getAgentDeckApiUrl()}/api/launch/decks`, {
-      signal: AbortSignal.timeout(5000),
-    });
-    const json = (await res.json().catch(() => null)) as
-      | { success?: boolean; data?: { decks?: Array<{ id: string; name: string }> }; message?: string }
-      | null;
-    if (!res.ok || !json || json.success === false) {
-      return {
-        ok: false,
-        code: "DECK_UNAVAILABLE",
-        message: json?.message ?? `Agent Deck API error: ${res.status}`,
-      };
-    }
-    return { ok: true, decks: json.data?.decks ?? [] };
-  } catch (e) {
-    return { ok: false, code: "DECK_UNAVAILABLE", message: String(e) };
-  }
-}
-
-/** @deprecated Prefer `fetchDecks` — alias kept for existing call sites. */
-export const fetchAuthorizedDecks = fetchDecks;
 
 const DASHBOARD_HEADERS = { "x-agent-deck-client": "dashboard" };
 const DEALER_HEADERS = { "x-agent-deck-client": "dealer" };

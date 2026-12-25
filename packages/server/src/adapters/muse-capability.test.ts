@@ -1077,6 +1077,56 @@ describe("muse-capability", { concurrency: false }, () => {
     }
   });
 
+  // Repair round 2 (NOT-1442): a deck-less Muse agent must not spend (or
+  // record) a version-global capability check — its `deck_missing` is that
+  // agent's health issue, never an `error` verdict that exhausts attempts
+  // and stops verification for agents that do have decks.
+  test("a deck-less Muse agent starts no capability check and records no global error", async () => {
+    const agentId = insertMuseAgent(EMBER);
+    getDb().prepare("UPDATE agents SET deck_id = NULL WHERE id = ?").run(agentId);
+    let calls = 0;
+    setMuseCapabilityProbeForTests(async () => {
+      calls += 1;
+      return { status: "error" as const, detail: "deck_missing: no deck" };
+    });
+    try {
+      const version = "1.9.9-R1442.2";
+      for (let i = 0; i < 3; i++) {
+        assert.deepEqual(
+          museCapabilityIssues(version, undefined, { agentId, deckId: null }),
+          [],
+          "no capability issue for the deck-less agent (deck_missing is surfaced by agent health)"
+        );
+      }
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(calls, 0, "no probe session is spent for a deck-less agent");
+      assert.equal(
+        recheckMuseCapability(version, undefined, { agentId, deckId: null }),
+        false,
+        "a forced recheck for a deck-less agent starts nothing"
+      );
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(calls, 0);
+      assert.equal(museCapabilityCheckInFlight(), false);
+      const persisted = fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE, "utf8")) : null;
+      assert.equal(persisted?.lastChecked ?? null, null, "no version-global verdict was recorded");
+
+      // The same version still verifies normally for an agent that has a deck.
+      const deckId = randomUUID();
+      setMuseCapabilityProbeForTests(async () => {
+        calls += 1;
+        return { status: "capable" as const };
+      });
+      museCapabilityIssues(version, undefined, { agentId, deckId });
+      await settleMuseCapabilityCheckForTests();
+      assert.equal(calls, 1, "an agent with a deck still triggers the check for the version");
+      assert.deepEqual(museCapabilityIssues(version, undefined, { agentId, deckId }), []);
+    } finally {
+      setMuseCapabilityProbeForTests(null);
+      deleteAgentRow(agentId);
+    }
+  });
+
 });
 
 // The real probe: one developer-posture session against the fake Muse, always a fresh `muse exec`.
@@ -1105,9 +1155,9 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     return DEAD_DECK_URL;
   }
 
-  // The probe binds a real listed deck and preflights it before spawning; there is no
-  // live deck/MCP here, so tests substitute both steps (production defaults hit the live
-  // `fetchDecks` + `verifyWorkerDeckConnection`). Overrides exercise the fail-closed paths.
+  // The probe binds the checked agent's deck and preflights it before spawning; there is no
+  // live deck/MCP here, so tests substitute the preflight (production default hits the live
+  // `verifyWorkerDeckConnection`). Overrides exercise the fail-closed paths.
   const PROBE_DECK_ID = "11111111-1111-4111-8111-111111111111";
   async function probeWith(
     scenario: string,
@@ -1118,10 +1168,8 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
       /** NOT-1191: exact probed model passed through the launch path (undefined = none). */
       model?: string | null;
       resolveModel?: () => string | null | Promise<string | null>;
-      listDecks?: () => Promise<
-        | { ok: true; decks: Array<{ id: string; name: string }> }
-        | { ok: false; code: string; message: string }
-      >;
+      /** NOT-1442: the deck the probe must bind (defaults to PROBE_DECK_ID; null = no deck). */
+      deckId?: string | null;
       verifyDeck?: (args: { deckId: string; worktreePath: string }) => Promise<
         | { ok: true }
         | { ok: false; kind: "infra_failure" | "deck_unavailable"; reason: string }
@@ -1154,7 +1202,7 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
         timeoutMs: opts.timeoutMs,
         resolveModel: opts.resolveModel,
         checkDeckHealth,
-        listDecks: opts.listDecks ?? (async () => ({ ok: true as const, decks: [{ id: PROBE_DECK_ID, name: "probe" }] })),
+        deckId: opts.deckId !== undefined ? opts.deckId : PROBE_DECK_ID,
         verifyDeck: opts.verifyDeck ?? (async () => ({ ok: true as const })),
       };
       return opts.model !== undefined
@@ -1184,14 +1232,21 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     const version = "1.5.0-R11039.1";
     const record = path.join(process.env.AGENT_DEALER_HOME!, `launch-${randomUUID()}.json`);
     // Forward the scheduler's arguments to the real probe with offline Deck hooks.
-    setMuseCapabilityProbeForTests((version, model) =>
-      probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { version, model })
-    );
+    // NOT-1442: also capture the deckId the check path resolved for this agent.
+    let probedDeckId: string | null | undefined;
+    setMuseCapabilityProbeForTests((version, model, deckId) => {
+      probedDeckId = deckId;
+      return probeWith("capability-shell", { FAKE_MUSE_RECORD: record }, { version, model, deckId });
+    });
     try {
       resetMuseCapabilityStateForTests();
       museCapabilityIssues(version, undefined, { agentId });
       await settleMuseCapabilityCheckForTests();
       assert.equal(recordedLaunchModel(record), EMBER);
+      const agentDeck = (
+        getDb().prepare("SELECT deck_id FROM agents WHERE id = ?").get(agentId) as { deck_id: string }
+      ).deck_id;
+      assert.equal(probedDeckId, agentDeck, "the probe binds the checked agent's own deckId");
       assert.equal(JSON.parse(fs.readFileSync(STATE, "utf8")).confirmedVersion, version);
 
       setMuseAgentModel(agentId, null);
@@ -1249,12 +1304,17 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     assert.equal(fs.existsSync(record), false, "no child spawned, so the fixture never recorded");
   });
 
-  test("the probe binds the listed real deck id, never a synthetic one", async () => {
+  test("the probe binds the checked agent's deck id, never a synthetic one", async () => {
     const record = path.join(process.env.AGENT_DEALER_HOME!, `deck-id-${randomUUID()}.json`);
-    const result = await probeWith("capability-shell", { FAKE_MUSE_RECORD: record });
+    const agentDeckId = randomUUID();
+    const result = await probeWith(
+      "capability-shell",
+      { FAKE_MUSE_RECORD: record },
+      { deckId: agentDeckId }
+    );
     assert.deepEqual(result, { status: "capable" });
     const seen = JSON.parse(fs.readFileSync(record, "utf8")) as { settings: string };
-    assert.match(seen.settings, new RegExp(PROBE_DECK_ID));
+    assert.match(seen.settings, new RegExp(agentDeckId));
     assert.doesNotMatch(seen.settings, /00000000-0000-4000-a000-000000000000/);
   });
 
@@ -1271,15 +1331,15 @@ describe("defaultMuseCapabilityProbe (fake muse)", { concurrency: false }, () =>
     assert.equal(fs.existsSync(record), false, "no child spawned, so the fixture never recorded");
   });
 
-  test("an empty deck list fails closed without a model session", async () => {
-    const record = path.join(process.env.AGENT_DEALER_HOME!, `no-decks-${randomUUID()}.json`);
+  test("a checked agent with no deck fails closed as deck_missing without a model session", async () => {
+    const record = path.join(process.env.AGENT_DEALER_HOME!, `no-deck-${randomUUID()}.json`);
     const result = await probeWith(
       "capability-shell",
       { FAKE_MUSE_RECORD: record },
-      { listDecks: async () => ({ ok: true, decks: [] }) }
+      { deckId: null }
     );
     assert.equal(result.status, "error");
-    assert.match((result as { detail: string }).detail, /no decks/);
+    assert.match((result as { detail: string }).detail, /deck_missing/);
     assert.match((result as { detail: string }).detail, /no model session spent/);
     assert.equal(fs.existsSync(record), false, "no child spawned, so the fixture never recorded");
   });

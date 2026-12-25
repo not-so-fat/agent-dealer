@@ -152,8 +152,11 @@ export function createAgent(input: CreateAgentInput, deckName?: string | null): 
     id,
     input.name.trim(),
     input.runtime,
-    input.deckId,
-    deckName ?? null,
+    input.deckId ?? null,
+    // NOT-1442: the deck name is caller-supplied (box setup), stored exactly as
+    // sent — never looked up from Agent Deck. The explicit parameter wins when
+    // the caller passes one; otherwise the input's `deckName`.
+    deckName ?? input.deckName ?? null,
     null, // playbook_id — dead legacy (NOT-149)
     null, // workspace_root — dead legacy (NOT-149)
     pinnedModel(input.runtime, input.defaultModel),
@@ -202,8 +205,18 @@ export function updateAgent(id: string, input: UpdateAgentInput, deckName?: stri
     input.permissionPolicy !== undefined
       ? serializePermissionPolicyOverride(input.permissionPolicy)
       : existing.permissionPolicyJson;
+  // NOT-1442: `deckName` is caller-supplied and stored exactly as sent. An
+  // explicit `deckName` (input first, then the parameter) always wins; changing
+  // `deckId` without one clears the stored name; leaving `deckId` alone (or
+  // re-sending the same id) keeps the existing name.
   const resolvedDeckName =
-    input.deckId !== undefined ? (input.deckId ? (deckName ?? null) : null) : existing.deckName;
+    input.deckName !== undefined
+      ? input.deckName
+      : deckName !== undefined
+        ? deckName
+        : input.deckId !== undefined && input.deckId !== existing.deckId
+          ? null
+          : existing.deckName;
 
   getDb()
     .prepare(`
