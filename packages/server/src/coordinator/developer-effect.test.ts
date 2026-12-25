@@ -494,6 +494,19 @@ test("NOT-1458: stored bytes failing the frozen checksum end the attempt adapter
   );
 });
 
+test("NOT-1470: a frozen zero-byte file ends the attempt adapter_failure with no spawn", async () => {
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1470-blob-"));
+  const blobPath = path.join(blobDir, "repro.txt");
+  fs.writeFileSync(blobPath, Buffer.alloc(0));
+  const record = fileRecord(blobPath, Buffer.alloc(0));
+  const issueId = await makeIssueWithAttachments([record]);
+  await expectAdapterFailureNoSpawn(
+    issueId,
+    `Cannot materialize attachment "repro.txt": the frozen file is empty (0 bytes) and cannot be declared as a job input file.`,
+    "zero-byte frozen file"
+  );
+});
+
 test("NOT-1458: only link attachments call the spawn seam exactly as before, with no input files", async () => {
   const issueId = await makeIssueWithAttachments([
     { linearAttachmentId: "att-link-1", kind: "link", title: "Design doc", url: "https://docs.example.com/spec" },
