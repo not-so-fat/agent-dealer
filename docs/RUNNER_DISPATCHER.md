@@ -51,8 +51,12 @@ self-contained job (see Self-contained jobs below),
 ticket snapshot carries files (NOT-1458: the bytes travel with the job —
 the CLI client passes one `--input-file <path>=<stored file>` per entry and
 the standalone in-process dispatcher stages them via `stageInputFile`, so
-the node delivers them into its checkout before the agent starts; reviewer,
-operator and file-free jobs carry no `inputFiles` key), and
+the node delivers them into its checkout before the agent starts), and on a
+self-contained reviewer job whose head has staged visual evidence (the
+read-only CI/developer screenshot copies under `.agent-dealer-visual/`,
+delivered at those repo-relative paths so the prompt names no
+coordinator-local path); operator and file-free jobs carry no `inputFiles`
+key, and
 `audit {role, issueId, attemptId}`. There is no
 `result` field: Dealer judges its own reports.
 

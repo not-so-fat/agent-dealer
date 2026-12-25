@@ -39,6 +39,7 @@
 // Reviewers gain no browser, shell, or write grant — they judge staged PNGs
 // and the SUMMARY.md with the file tools they already have.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
@@ -545,6 +546,104 @@ export function stageDeveloperVisualQaScreenshots(opts: {
   } catch {
     return null;
   }
+}
+
+/** One staged visual file carried to a reviewer job as a Runner inputFile:
+ * `path` is repo-relative inside the reviewer's own checkout (the exact path
+ * the self-contained prompt names); `storedPath` is the coordinator-local
+ * staged bytes handed to Runner at submit and never rides the wire job. */
+export interface StagedVisualInputFile {
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+  storedPath: string;
+}
+
+/** Runner contract limits for inputFiles (contract/job.schema.json). */
+const VISUAL_INPUT_FILE_MAX_BYTES = 100 * 1024 * 1024;
+const VISUAL_INPUT_FILES_MAX_TOTAL_BYTES = 250 * 1024 * 1024;
+const VISUAL_INPUT_FILES_MAX_COUNT = 1000;
+
+function isSafeInputFilePath(relPosix: string): boolean {
+  if (!relPosix || relPosix.startsWith("/") || relPosix.startsWith(".git/") || relPosix === ".git") return false;
+  return relPosix
+    .split("/")
+    .every((seg) => seg.length > 0 && seg !== "." && seg !== ".." && /^[A-Za-z0-9._-]+$/.test(seg));
+}
+
+function listFilesRecursive(root: string): string[] {
+  const out: string[] = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile()) out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * Collects the staged CI/developer visual files as Runner job inputFiles for
+ * a self-contained reviewer: the reviewer node materializes each at its
+ * repo-relative `path` under its own checkout, so the prompt can name those
+ * relative paths instead of coordinator-local absolute ones (NOT-1452 guard).
+ * Judged images come first (CI screenshots, then developer screenshots, then
+ * diffs/summary, then baseline) so the contract size/count budgets keep the
+ * shots a reviewer must open. Symlinks, empty files, oversize files, unsafe
+ * paths, and unreadable files are skipped individually; never throws.
+ */
+export function collectStagedVisualInputFiles(opts: {
+  worktreePath: string;
+  staged?: StagedVisualPaths | null;
+  developerScreenshots?: StagedVisualQaScreenshots | null;
+}): StagedVisualInputFile[] {
+  const roots: string[] = [];
+  if (opts.staged) roots.push(opts.staged.screenshotsDir);
+  if (opts.developerScreenshots && opts.developerScreenshots.files.length > 0) {
+    roots.push(opts.developerScreenshots.stagedDir);
+  }
+  if (opts.staged) roots.push(opts.staged.diffDir, opts.staged.baselineDir);
+  const files: StagedVisualInputFile[] = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
+  for (const root of roots) {
+    for (const storedPath of listFilesRecursive(root)) {
+      if (files.length >= VISUAL_INPUT_FILES_MAX_COUNT) return files;
+      if (seen.has(storedPath)) continue;
+      seen.add(storedPath);
+      try {
+        const stat = fs.lstatSync(storedPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) continue;
+        if (stat.size <= 0 || stat.size > VISUAL_INPUT_FILE_MAX_BYTES) continue;
+        if (totalBytes + stat.size > VISUAL_INPUT_FILES_MAX_TOTAL_BYTES) continue;
+        const rel = path.relative(opts.worktreePath, storedPath).split(path.sep).join("/");
+        if (!isSafeInputFilePath(rel)) continue;
+        const bytes = fs.readFileSync(storedPath);
+        if (bytes.byteLength === 0) continue;
+        files.push({
+          path: rel,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          sizeBytes: bytes.byteLength,
+          storedPath,
+        });
+        totalBytes += bytes.byteLength;
+      } catch {
+        // Skip this file; the remaining staged copies still travel.
+      }
+    }
+  }
+  return files;
 }
 
 /** Bounded `SUMMARY.md` text, or null when the file is absent/unreadable. */

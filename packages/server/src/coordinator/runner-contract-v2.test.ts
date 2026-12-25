@@ -330,7 +330,7 @@ test("the contract copy hash is compared with the pinned Runner package and a mi
   }
 });
 
-test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest order; reviewer, operator and file-free jobs carry no key", () => {
+test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest order; reviewer jobs list staged visual evidence; operator and file-free jobs carry no key", () => {
   const validate = loadSchemaValidator();
   const sha = (c: string) => c.repeat(64);
   const twoFiles = [
@@ -348,15 +348,35 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   );
   assert.ok(validate(dev), "the two-file developer wire job validates against copied contract/job.schema.json");
 
+  // A reviewer job carrying staged visual evidence (delivered under its own
+  // checkout for a self-contained review) lists those files the same way.
+  const visualFiles = [
+    { path: ".agent-dealer-visual/ui-screenshots/issues-home-375x812.png", sha256: sha("c"), sizeBytes: 33, storedPath: "/staged/issues-home-375x812.png" },
+    { path: ".agent-dealer-visual/developer-screenshots/1-mobile-375x812.png", sha256: sha("d"), sizeBytes: 44, storedPath: "/staged/1-mobile-375x812.png" },
+  ];
   const reviewer = toRunnerWireJob(baseDealerJob({
     role: "reviewer",
     runtime: "codex_local",
     jobProfile: "readonly",
     permissionPolicy: roleCeiling("reviewer"),
-    inputFiles: twoFiles,
+    inputFiles: visualFiles,
   }));
-  assert.equal("inputFiles" in reviewer, false, "a reviewer job carries no inputFiles key even when files are offered");
-  assert.ok(validate(reviewer), "reviewer wire job validates against the schema");
+  assert.deepEqual(
+    reviewer.inputFiles,
+    visualFiles.map((f) => ({ path: f.path, sha256: f.sha256, sizeBytes: f.sizeBytes })),
+    "a reviewer job lists its staged visual files as inputFiles (storedPath never rides the wire)"
+  );
+  assert.ok(validate(reviewer), "reviewer wire job with visual inputFiles validates against the schema");
+  assert.equal(
+    "inputFiles" in toRunnerWireJob(baseDealerJob({
+      role: "reviewer",
+      runtime: "codex_local",
+      jobProfile: "readonly",
+      permissionPolicy: roleCeiling("reviewer"),
+    })),
+    false,
+    "a reviewer job with no staged visual files carries no inputFiles key"
+  );
 
   const operator = toRunnerWireJob(baseDealerJob({ role: "operator", inputFiles: twoFiles }));
   assert.equal("inputFiles" in operator, false, "an operator round carries no inputFiles key");

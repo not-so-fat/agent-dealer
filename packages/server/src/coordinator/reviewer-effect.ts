@@ -29,6 +29,7 @@ import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operato
 import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
+  collectStagedVisualInputFiles,
   effectiveReviewerVisualReviewRequirement,
   evidenceAssessmentRecordsVisualNotRun,
   persistVisualReviewHold,
@@ -49,6 +50,7 @@ import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
 import {
   isRunnerUnschedulableError,
   isRunnerSetupFailureCode,
+  isSelfContainedRunnerJob,
   reviewerSpawnDispatcher,
   runnerFailureDiagnostic,
   runnerUnschedulableReason,
@@ -761,6 +763,26 @@ export async function runReviewerEffect(
       record: visualQaRecord,
       pinnedHeadSha: headSha,
     });
+    // Self-contained reviewer (NOT-1452): the job may run on any node, where
+    // this coordinator worktree and its staged copies do not exist — and the
+    // prompt guard rejects its absolute paths. Instead the staged CI +
+    // developer screenshots travel with the job as inputFiles, materialize
+    // under the reviewer's own checkout at repo-relative paths, and the
+    // prompt names those relative paths. Non-self-contained reviews keep
+    // the absolute staged paths (and the coordinator-local staged files).
+    const reviewerSelfContained = isSelfContainedRunnerJob({
+      role: "reviewer",
+      repo: issue.repo,
+      baseSha: headSha,
+      runtime,
+    });
+    const visualInputFiles = reviewerSelfContained
+      ? collectStagedVisualInputFiles({
+          worktreePath,
+          staged: resolvedVisualEvidence?.staged ?? null,
+          developerScreenshots: developerVisualScreenshots ?? null,
+        })
+      : [];
     // NOT-575: the PR's live body and recorded operator attestations — best
     // effort, never failing the review. A lookup failure (or an adapter
     // without the read) yields no section, and the reviewer judges without
@@ -809,6 +831,7 @@ export async function runReviewerEffect(
       changedFiles,
       repoHasWebSurface,
       developerVisualScreenshots,
+      ...(reviewerSelfContained ? { visualStagedPathsRelative: true } : {}),
       visualQa: visualQaRecord ? { record: visualQaRecord, pinnedHeadSha: headSha } : undefined,
       prBody: prBody ?? undefined,
       operatorAttestations: operatorAttestations.length > 0 ? operatorAttestations : undefined,
@@ -863,6 +886,10 @@ export async function runReviewerEffect(
         issueId: issue.id,
         repo: issue.repo,
         baseSha: headSha ?? null,
+        // Self-contained reviews: staged visual evidence rides the job and
+        // materializes under the reviewer's checkout at the repo-relative
+        // paths the prompt names (see visualInputFiles above).
+        ...(visualInputFiles.length > 0 ? { inputFiles: visualInputFiles } : {}),
         // NOT-1452: no placement is supplied here — the wire builder
         // declares managed-repo reviewer jobs self-contained, and the
         // local worktree workspace stays off the wire job.

@@ -224,10 +224,11 @@ export interface RunnerJobV1 {
   /** Verification jobs only: the coordinator-decided command list. */
   commands?: string[];
   /**
-   * NOT-1458: developer jobs only — the frozen ticket files the node
-   * delivers into its checkout before the agent starts. `storedPath` is
-   * Dealer-local bytes handed to Runner at submit; only
-   * `{path, sha256, sizeBytes}` rides the wire job.
+   * NOT-1458: developer jobs carry the frozen ticket files; reviewer jobs
+   * carry staged visual evidence (screenshots/summary) for a self-contained
+   * review. The node delivers each into its checkout at `path` before the
+   * agent starts. `storedPath` is Dealer-local bytes handed to Runner at
+   * submit; only `{path, sha256, sizeBytes}` rides the wire job.
    */
   inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
 }
@@ -713,10 +714,11 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     // No `result`: Dealer judges its own reports. Permission narrowing
     // is implied by `mode`.
     ...(selfContained ? { placement: { remote: true } } : {}),
-    // NOT-1458: a developer job lists its frozen ticket files; Runner
-    // delivers the staged bytes into the node's checkout at these paths.
-    // Reviewer, operator and file-free jobs carry no `inputFiles` key.
-    ...(job.role === "developer" && job.inputFiles && job.inputFiles.length > 0
+    // NOT-1458: a developer job lists its frozen ticket files and a
+    // reviewer job lists its staged visual evidence; Runner delivers the
+    // staged bytes into the node's checkout at these paths. Operator and
+    // file-free jobs carry no `inputFiles` key.
+    ...((job.role === "developer" || job.role === "reviewer") && job.inputFiles && job.inputFiles.length > 0
       ? {
           inputFiles: job.inputFiles.map((f) => ({
             path: f.path,
@@ -1203,7 +1205,7 @@ export const runnerCliJobClient: RunnerJobClient = {
       // `--input-file <path>=<stored file>` per declared entry; the CLI
       // stages the local bytes with the dispatcher under its claim fence.
       const submitArgs = ["submit", "--job", jobPath];
-      if (job.role === "developer" && job.inputFiles) {
+      if ((job.role === "developer" || job.role === "reviewer") && job.inputFiles) {
         for (const f of job.inputFiles) {
           if (!f.storedPath) {
             throw new Error(`runner input file ${f.path} has no stored bytes to submit`);
@@ -1663,7 +1665,7 @@ export function createLocalRunnerJobClient(opts: LocalRunnerJobClientOpts = {}):
         // in-process dispatcher (chunked at the Runner's per-call limit)
         // before submit; the local worker delivers them into its checkout.
         // A standalone user sets nothing — Dealer hands the bytes to the job.
-        if (job.role === "developer" && job.inputFiles) {
+        if ((job.role === "developer" || job.role === "reviewer") && job.inputFiles) {
           for (const f of job.inputFiles) {
             if (!f.storedPath) {
               throw new Error(`runner input file ${f.path} has no stored bytes to submit`);
@@ -1971,8 +1973,9 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     jobProfile: role === "reviewer" ? "readonly" : "edit",
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
-    // NOT-1458: only a developer job lists the ticket's frozen files.
-    ...(role === "developer" && input.inputFiles && input.inputFiles.length > 0
+    // NOT-1458: developer jobs list the ticket's frozen files; reviewer
+    // jobs list staged visual evidence for a self-contained review.
+    ...((role === "developer" || role === "reviewer") && input.inputFiles && input.inputFiles.length > 0
       ? { inputFiles: input.inputFiles }
       : {}),
   };
