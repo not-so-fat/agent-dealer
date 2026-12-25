@@ -114,6 +114,16 @@ export const WorkflowEventType = z.enum([
    * head to judge it (payload: headSha, workItemId). Re-read so the same head
    * never earns a second same-head review. */
   "auto_merge.visual_refresh_review",
+  /** NOT-1534: terminally failed checks on a Dealer-synced merged head queued
+   * one developer CI-repair round (payload: failedHeadSha, syncedHeadSha,
+   * approvedHeadSha, baseSha, details, ciAttemptsUsed/Allowed, workItemId).
+   * Append-only dedupe bound: a duplicate callback for the same failed SHA
+   * re-reads this event instead of charging or queueing again. */
+  "auto_merge.post_sync_ci_repair_queued",
+  /** NOT-1534: a post-sync CI repair changed nothing beyond the base merge,
+   * so the prior approval was preserved onto the repaired head (payload:
+   * approvedHeadSha, syncedHeadSha, repairedHeadSha). Audit only. */
+  "auto_merge.post_sync_ci_approval_preserved",
   /** NOT-779: startup recovery's verdict for one in-flight issue (payload: `verdict`
    * — held_worker | awaiting_lease_reclaim | unknown_worker | pending_next_step |
    * requeued | human_wait | auto_merge_wait | queued | not_queued | escalated |

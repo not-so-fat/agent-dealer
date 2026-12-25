@@ -171,6 +171,11 @@ export interface ConflictRepairDirective {
   branch: string;
   files: string[];
   mergeCommitSha?: string;
+  /** NOT-1534: present when this round repairs terminally failed checks on the
+   * coordinator-synced merged head instead of a textual conflict. */
+  failedHeadSha?: string;
+  syncedHeadSha?: string;
+  failureDetails?: string;
 }
 
 function guidanceSection(guidance: string[] | undefined): string[] {
@@ -193,6 +198,26 @@ function conflictRepairSection(directive: ConflictRepairDirective | undefined): 
   if (!base || !branch) return [];
   const files = (directive?.files ?? []).map((f) => redactCoordinatorLocalPaths(f.trim())).filter((f) => f.length > 0);
   const mergeCommitSha = directive?.mergeCommitSha?.trim();
+  // NOT-1534: post-sync CI failure — the base already merged cleanly and was
+  // pushed; required checks on that exact merged head failed terminally.
+  if (directive?.failedHeadSha?.trim()) {
+    const failedHeadSha = directive.failedHeadSha.trim();
+    const lines = [
+      `## Checks failed on the synced head — repair them first`,
+      `Dealer synced ${base} into this PR's branch \`${branch}\` and pushed the merged head \`${failedHeadSha}\`; required checks on that exact SHA failed. Do this before any other work in this round:`,
+      ``,
+      `1. Reproduce the failing checks on the current head and fix them, preserving both this PR's intent and the merged base work.`,
+    ];
+    if (directive.failureDetails?.trim()) {
+      lines.push(`2. Failure details from CI:`, ``, redactCoordinatorLocalPaths(directive.failureDetails.trim()), ``);
+    }
+    lines.push(
+      `3. Run the full verification suite on the repaired tree, then commit the fix.`,
+      `4. Never rebase this published branch and never force-push — the coordinator publishes your tip with a plain push.`,
+      ``
+    );
+    return lines;
+  }
   const lines = [
     `## Merge conflict with ${base} — resolve it first`,
     `This PR's branch \`${branch}\` cannot merge into \`${base}\`: the base moved and merging it conflicts. Do this before any other work in this round:`,
