@@ -179,17 +179,19 @@ function guidanceSection(guidance: string[] | undefined): string[] {
     `## Guidance from the team (added since your last session)`,
     `Apply this unless it would require changing the frozen acceptance criteria, scope, or round limits — if it would, say so in your conclusion instead of deviating.`,
     ``,
-    ...guidance.flatMap((g) => [g.trim(), ``]),
+    // Carried from an earlier session: neutralize coordinator-local paths so
+    // a self-contained retry is not rejected by the prompt guard for them.
+    ...guidance.flatMap((g) => [redactCoordinatorLocalPaths(g.trim()), ``]),
   ];
 }
 
 /** NOT-310: the merge-conflict repair directive. Empty/absent renders nothing so
  * ordinary rounds produce byte-for-byte the prompt they always did. */
 function conflictRepairSection(directive: ConflictRepairDirective | undefined): string[] {
-  const base = directive?.baseBranch?.trim();
-  const branch = directive?.branch?.trim();
+  const base = directive?.baseBranch?.trim() ? redactCoordinatorLocalPaths(directive.baseBranch.trim()) : undefined;
+  const branch = directive?.branch?.trim() ? redactCoordinatorLocalPaths(directive.branch.trim()) : undefined;
   if (!base || !branch) return [];
-  const files = (directive?.files ?? []).map((f) => f.trim()).filter((f) => f.length > 0);
+  const files = (directive?.files ?? []).map((f) => redactCoordinatorLocalPaths(f.trim())).filter((f) => f.length > 0);
   const mergeCommitSha = directive?.mergeCommitSha?.trim();
   const lines = [
     `## Merge conflict with ${base} — resolve it first`,
@@ -247,7 +249,7 @@ function operatorRepairSection(note: string | undefined): string[] {
     `## Operator verification feedback`,
     `A human reviewed the operator-gated criteria and sent the work back instead of verifying. Address this before anything else, and do not ask the operator to re-verify the same head without fixing it:`,
     ``,
-    note.trim(),
+    redactCoordinatorLocalPaths(note.trim()),
     ``,
   ];
 }
@@ -350,7 +352,7 @@ function scopeDecisionSection(note: string | undefined): string[] {
     `## Human decision`,
     `A human resolved the product-scope question that was holding this work. This is the decision — follow it. Do not re-derive it, do not re-escalate the same question, and do not write this decision into source comments; it is recorded on the human action.`,
     ``,
-    note.trim(),
+    redactCoordinatorLocalPaths(note.trim()),
     ``,
   ];
 }
@@ -1398,7 +1400,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     parts.push(`## Developer's implementation conclusion`, redactCoordinatorLocalPaths(input.implementationConclusion), ``);
   }
   if (input.checksSummary) {
-    parts.push(`## CI checks`, input.checksSummary, ``);
+    parts.push(`## CI checks`, redactCoordinatorLocalPaths(input.checksSummary), ``);
   }
   // NOT-1251: the recorded red-first proof, right after the implementation
   // conclusion and CI checks — feature/bug-fix contracts only (the section

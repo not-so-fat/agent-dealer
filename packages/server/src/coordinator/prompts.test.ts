@@ -205,7 +205,9 @@ test("NOT-1452: developer and reviewer prompts contain neither the coordinator w
 });
 
 // Carried-over text from an earlier attempt (retry reason, prior conclusion,
-// verification receipt detail/command, reviewer findings) regularly names
+// verification receipt detail/command, reviewer findings, conflict-repair
+// files, scope-decision and operator-repair notes, team guidance, reviewer
+// checks summary) regularly names
 // the coordinator's home directory or Dealer's data directory. A standalone
 // retry carrying that text verbatim tripped the NOT-1452 self-contained
 // prompt guard before submit and burned the infra budget; carried text is
@@ -243,6 +245,14 @@ test("standalone retry: carried attempt text naming home/data dirs is redacted w
         issueId: "i",
       } as never,
     ],
+    conflictRepair: {
+      baseBranch: "main",
+      branch: "fix/home-paths",
+      files: [`${homeDir}/work/conflicted.ts`],
+    },
+    scopeDecisionNote: `Ship it; the brief lives under ${homeDir}/docs and state in ${dataDir}/notes.`,
+    operatorRepairNote: `The probe still reads ${homeDir}/work/probe.out — fix that first.`,
+    guidance: [`Do not re-read ${dataDir}/dealer.db while you work.`],
   });
   assert.equal(prompt.includes(homeDir), false, "prompt must not contain the coordinator home directory");
   assert.equal(prompt.includes(dataDir), false, "prompt must not contain Dealer's data directory");
@@ -253,6 +263,21 @@ test("standalone retry: carried attempt text naming home/data dirs is redacted w
   assert.match(prompt, /711\/711 \(cache <dealer-data>\/cache\)/);
   assert.match(prompt, /Path leak under ~/);
   assert.match(prompt, /Finding text cites <dealer-data>\/dealer\.db as the bad location\./);
+  assert.match(prompt, /Files seen conflicting at merge time: `~\/work\/conflicted\.ts`\./);
+  assert.match(prompt, /Ship it; the brief lives under ~\/docs and state in <dealer-data>\/notes\./);
+  assert.match(prompt, /The probe still reads ~\/work\/probe\.out — fix that first\./);
+  assert.match(prompt, /Do not re-read <dealer-data>\/dealer\.db while you work\./);
+
+  // The reviewer prompt's carried sections get the same treatment.
+  const reviewer = buildReviewerPrompt({
+    ...reviewerBase,
+    implementationConclusion: `Wrote logs to ${homeDir}/work and cache to ${dataDir}/cache.`,
+    checksSummary: `checks passed (runner cwd ${homeDir}/work, db ${dataDir}/dealer.db)`,
+  });
+  assert.equal(reviewer.includes(homeDir), false, "reviewer prompt must not contain the coordinator home directory");
+  assert.equal(reviewer.includes(dataDir), false, "reviewer prompt must not contain Dealer's data directory");
+  assert.match(reviewer, /Wrote logs to ~\/work and cache to <dealer-data>\/cache\./);
+  assert.match(reviewer, /checks passed \(runner cwd ~\/work, db <dealer-data>\/dealer\.db\)/);
 });
 
 test("no deckId: misconfigured stop message, not ambient Agent Deck improvisation", () => {

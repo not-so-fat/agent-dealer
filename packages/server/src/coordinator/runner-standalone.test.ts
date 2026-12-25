@@ -616,7 +616,6 @@ test("standalone NOT-1458: with no Runner configured, a ticket file attachment i
   );
 });
 
-<<<<<<< HEAD
 test("standalone retry: a first-attempt conclusion naming the home directory retries and commits, never self_contained_prompt_local_path", async () => {
   // The first developer attempt ends with a conclusion naming the
   // coordinator home directory and Dealer's data directory but makes no
@@ -651,12 +650,15 @@ test("standalone retry: a first-attempt conclusion naming the home directory ret
 
   // The isolated test HOME is a long tmp path, which the transcript
   // redactor mangles into [REDACTED] before it can ever reach a retry
-  // prompt. A short HOME like a real coordinator's `/home/agent` survives
-  // redaction verbatim — which is exactly the production shape that tripped
-  // the guard — so run this attempt under one (restored below; the worker's
-  // own HOME is pinned by the fixture parentEnv either way).
+  // prompt. A short HOME like a real coordinator's survives redaction
+  // verbatim — which is exactly the production shape that tripped the
+  // guard — so run this attempt under a short, nonexistent one (restored
+  // below; the worker's own HOME is pinned by the fixture parentEnv either
+  // way, and AGENT_DEALER_HOME keeps Dealer state in scratch). Never a real
+  // operator home: code that reads HOME/os.homedir() during the pump must
+  // not resolve under one (AGENTS.md test isolation).
   const savedHome = process.env.HOME;
-  process.env.HOME = "/home/agent";
+  process.env.HOME = "/nonexistent-dealer-home";
   const homeDir = os.homedir();
   const dataDir = process.env.AGENT_DEALER_HOME ?? path.join(homeDir, ".agent-dealer");
   const counterFile = path.join(scratch, "fail-then-commit-count.txt");
@@ -698,7 +700,6 @@ test("standalone retry: a first-attempt conclusion naming the home directory ret
     `the stub CLI ran for both the failed first attempt and the committed retry: ${JSON.stringify(developerRecords)} outcomes=${JSON.stringify(outcomes)}`
   );
 });
-=======
 // ---------------------------------------------------------------------------
 // NOT-1471: the standalone local worker binds the agent's own deck.
 // ---------------------------------------------------------------------------
@@ -911,5 +912,3 @@ test("standalone NOT-1471: with AGENT_DEALER_DECK_KEY unset the attempt is refus
     await client.close().catch(() => undefined);
   }
 });
-
->>>>>>> origin/main

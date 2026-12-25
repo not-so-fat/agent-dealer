@@ -6,7 +6,7 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ### Fixes
 
-- Standalone developer retries no longer fail the self-contained prompt guard when the earlier failure named a coordinator-local path: text carried from a prior attempt (retry reason, prior implementation conclusion, verification receipt command/detail, reviewer findings) now has the coordinator home directory and Dealer's data directory replaced with `~` / `<dealer-data>` before the prompt is built. The guard itself is unchanged — a task description naming those paths still fails before submit.
+- Standalone developer retries no longer fail the self-contained prompt guard when the earlier failure named a coordinator-local path: text carried from a prior attempt (retry reason, prior implementation conclusion, verification receipt command/detail, reviewer findings, conflict-repair files, scope/operator repair notes, team guidance, checks summary) now has the coordinator home directory and Dealer's data directory replaced with `~` / `<dealer-data>` before the prompt is built. The guard itself is unchanged — a task description naming those paths still fails before submit.
 
 ## 1.8.0 — 2026-12-25
 

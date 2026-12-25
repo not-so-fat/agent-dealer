@@ -2,7 +2,9 @@
 //
 // Text Dealer carries from an earlier session into a later prompt (a retry
 // reason, a prior implementation conclusion, a verification receipt, reviewer
-// findings) regularly names this coordinator's own filesystem — an earlier
+// findings, a conflict-repair directive, a scope-decision or operator-repair
+// note, team guidance, or a runner checks summary) regularly names this
+// coordinator's own filesystem — an earlier
 // failure under `/home/agent/work`, a command that ran under Dealer's data
 // directory. A self-contained job may run on any capable node, so
 // `assertSelfContainedPrompt` (runner-spawn.ts, NOT-1452) rejects any prompt
