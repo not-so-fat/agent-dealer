@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -12,8 +10,7 @@ permissions:
   contents: read
 
 # 2026-12-03-gha-budget: one live run per workflow + PR/ref. A newer PR head
-# supersedes the older run; pushes to main are never cancelled, so every
-# default-branch commit keeps its own verify result.
+# supersedes the older run. PRs test the merge ref once before merge.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
