@@ -4,7 +4,7 @@
 # The builder sandbox cannot run a browser, so rendered evidence comes from CI:
 # this workflow boots the real server, seeds fixtures through the public API,
 # captures each route in ui-screenshots.json with Playwright (chromium) at the
-# required 1440x900 and 390x800 viewports — running each route's interaction
+# required 1440x900 and 375x800 viewports — running each route's interaction
 # steps before the screenshot — and uploads three artifacts for reviewers:
 # `ui-screenshots` (head captures), `ui-baseline` (base captures of the same
 # plan), and `ui-diff` (per-route/viewport pixel diffs plus a SUMMARY.md table

@@ -1122,3 +1122,13 @@ test("NOT-1087: pair parsing and gate reader hold/release rules", () => {
   assert.ok(hold, "unjudged pair must hold even when both widths exist");
   assert.equal(hold!.state, "missing");
 });
+
+// The Visual CI head capture now writes exactly-375px mobile shots
+// (`*-375x800.png`, alongside `*-1440x900.png`); those artifact names must
+// satisfy the merge gate's desktop/375 pair with no missing artifact.
+test("Visual CI 375x800 head captures give a complete desktop/375 pair", () => {
+  const pair = visualPairFromNames(["issues-home-1440x900.png", "issues-home-375x800.png"]);
+  assert.equal(pair.has375, true);
+  assert.equal(pair.hasDesktop, true);
+  assert.deepEqual(pair.widths, [375, 1440]);
+});
