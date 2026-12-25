@@ -219,6 +219,17 @@ test("NOT-1465: a blocker closed without merging opens exactly one human action 
   assert.equal(openActionsFor(dependent.id).length, 1, "a re-run opens no second action while the first is open");
   assert.equal(listHumanActionsForIssue(dependent.id).length, 1);
 
+  // Resolving records the operator's out-of-Dealer recovery and never starts the
+  // dependent: the blocker is still dead, so the next pass asks again (level-triggered).
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  const resolved = await resolveHumanActionAndAdvanceAsync(opened[0]!.id, "op", "drop_blocks_relation");
+  assert.equal(resolved.ok, true);
+  assert.equal(getIssue(dependent.id)!.status, "ready", "resolving starts nothing");
+  assert.equal(getActiveWorkflowInstance(dependent.id), null);
+  assert.equal(openActionsFor(dependent.id).length, 0);
+  assert.equal(await admitNext(), null, "the relation was not actually dropped, so still blocked");
+  assert.equal(openActionsFor(dependent.id).length, 1, "a still-dead blocker re-asks after the previous action resolved");
+
   // B `done` (merged): A is admitted and gets no action (fresh fixture, so no stale action
   // from the closed sub-case above can mask the count).
   resetTables();
