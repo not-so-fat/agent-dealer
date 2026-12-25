@@ -30,19 +30,20 @@ import {
   claimWorkItem,
   finishWorkItem,
   getWorkItem,
+  peekClaimableWorkItem,
   refreshHeartbeat,
   requeueWorkItem,
   type WorkItem,
   type WorkItemKind,
 } from "../repository/work-items.js";
-import { applyCompletion, routeAppliedOutcome, routeCapEscalation } from "./commands.js";
+import { applyCompletion, routeAppliedOutcome, routeCapEscalation, tryRerouteCappedPreSpawn } from "./commands.js";
 import { getEffectHandler } from "./effect-registry.js";
 import { parseProfileSnapshot } from "@agent-dealer/shared";
 import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapshot.js";
 import type { DeveloperOutcome, ReviewerOutcome } from "./routing.js";
 import { recoverCoordinator } from "./recovery.js";
 import { observeClockJump } from "./clock-jump.js";
-import { admitNext, checkRoleAgentHealthy } from "./admission.js";
+import { admitNext, cappedReviewAwaitingAdmissionSlot, checkRoleAgentHealthy, noteCappedReviewAwaitingAdmissionSlot } from "./admission.js";
 import { workerSessionPayload } from "./session-progress.js";
 import { availabilityBlocksRouting } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
@@ -227,6 +228,24 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
         until: avail.until!,
         reason: avail.reason!,
       };
+      // NOT-1450/NOT-1454: a claimed item (reviewer or developer) whose
+      // assigned account's cap is already known reroutes to the first
+      // healthy eligible fallback for its role (NOT-1257 fallback path,
+      // never onto the issue's opposite-role profile) in the same round
+      // instead of sitting deferred for the whole cap. Only when no
+      // candidate qualifies does it fall through to the deferral below
+      // (NOT-1448 slot release for reviewers; a deferred developer keeps
+      // its slot, exactly as today).
+      // A probing/transaction error must not strand the leased item on a
+      // reroute that never landed — fall through to today's deferral,
+      // which is fenced on the same lease token.
+      let rerouted = false;
+      try {
+        rerouted = await tryRerouteCappedPreSpawn(claimed.id, leaseToken, cap);
+      } catch (err) {
+        console.error("[coordinator] pre-spawn cap reroute", claimed.id, err);
+      }
+      if (rerouted) return;
       const deferResult = deferLeasedWorkItemForUsageCap(claimed, leaseToken, cap, issue, instance);
       if (deferResult.deferred) return;
       if (deferResult.escalated) {
@@ -432,9 +451,34 @@ export async function runCoordinatorTick(opts?: {
   }
   const leaseOwner = opts?.leaseOwner ?? `loop-${process.pid}-${uuid().slice(0, 8)}`;
   let started = 0;
+  // NOT-1448: an expired capped review resumes only through normal admission.
+  // Peek before claiming so a gated review never spends its claim attempt bump;
+  // gated items are excluded for this tick and later claimable work proceeds.
+  const awaitingSlot = new Set<string>();
   while (true) {
-    const item = claimWorkItem(leaseOwner, { leaseMs: coordinatorConfig.leaseMs });
-    if (!item || !item.leaseToken) break;
+    const candidate = peekClaimableWorkItem({ excludeIds: [...awaitingSlot] });
+    if (!candidate) break;
+    if (cappedReviewAwaitingAdmissionSlot(candidate)) {
+      awaitingSlot.add(candidate.id);
+      // NOT-1448 (repair): replace the stale "slot released" intent so the
+      // expired review reads as waiting for a slot, not released.
+      noteCappedReviewAwaitingAdmissionSlot(candidate);
+      continue;
+    }
+    // Claim exactly the peeked (and gated) item: re-selecting the oldest
+    // claimable item here could claim a different, older capped reviewer
+    // item whose available_at passed between peek and claim, bypassing the gate.
+    const item = claimWorkItem(leaseOwner, {
+      leaseMs: coordinatorConfig.leaseMs,
+      excludeIds: [...awaitingSlot],
+      id: candidate.id,
+    });
+    if (!item || !item.leaseToken) {
+      // Lost the race for this id (a peer claimed it) or it became
+      // unclaimable — exclude it for this tick and peek the next item.
+      awaitingSlot.add(candidate.id);
+      continue;
+    }
     const key = item.leaseToken;
     const job = processWorkItem(item)
       .catch((err) => console.error("[coordinator] processWorkItem", item.id, err))

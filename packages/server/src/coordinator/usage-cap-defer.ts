@@ -217,7 +217,12 @@ export function deferLeasedWorkItemForUsageCap(
         usageCapDeferredAt: firstDeferredAt,
         ...(cap.resume?.retryReason ? { retryReason: cap.resume.retryReason } : {}),
       }),
-      intent: (role, untilLabel) => `${roleNoun(role)} deferred — ${cap.reason} (until ${untilLabel})`,
+      // NOT-1448: a capped *review* releases its admission slot while deferred
+      // (developer caps are unchanged), so the intent says so.
+      intent: (role, untilLabel) =>
+        role === "reviewer"
+          ? `${roleNoun(role)} deferred — ${cap.reason} (until ${untilLabel}) — slot released`
+          : `${roleNoun(role)} deferred — ${cap.reason} (until ${untilLabel})`,
     });
   })();
 }

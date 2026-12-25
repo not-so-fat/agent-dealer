@@ -22,7 +22,7 @@ import { healthForAgent } from "../adapters/agent-health.js";
 import { ensureMuseCapabilityEscalation } from "../adapters/muse-capability.js";
 import { getDb } from "../db/index.js";
 import { getAgent } from "../repository/agents.js";
-import { getIssue, listIssues } from "../repository/issues.js";
+import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
 import {
   enqueueIssue,
   getQueuedEntryForIssue,
@@ -125,6 +125,179 @@ export function isStartable(issue: Issue): boolean {
 export type ActiveIssueRef = { id: string; status: IssueStatus; repo?: string };
 
 /**
+ * NOT-1448: a `reviewing` issue whose only pending work item is a reviewer item
+ * deferred for `usage_capped` until a future time. Both deferral writers
+ * (`deferLeasedWorkItemForUsageCap`, recovery's `deferExpiredLeaseForCap`) persist
+ * exactly this shape — `error.kind = "usage_capped"`, `error.until`, and
+ * `available_at = until` — so one predicate covers both.
+ */
+export interface CappedReviewRelease {
+  issueId: string;
+  workItemId: string;
+  until: string;
+  untilMs: number;
+  reason: string | null;
+  reviewerAgentId: string | null;
+  reviewerName: string | null;
+  /** Work-item updated_at — when the deferral was last written. */
+  deferredAt: string;
+}
+
+function parseWorkItemError(json: string | null): Record<string, unknown> {
+  if (!json) return {};
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * NOT-1448 predicate: the issue is `reviewing`, its single active work item is a
+ * pending reviewer item, and that item's cap deferral is still in the future
+ * (`until` present and future, and `available_at` future so it cannot be claimed
+ * yet). A missing/past `until`, a non-cap deferral, or any leased/other work
+ * means the issue still occupies its slot.
+ */
+export function cappedReviewReleaseForIssue(
+  ref: ActiveIssueRef | Issue | string,
+  nowMs = Date.now()
+): CappedReviewRelease | null {
+  const issueId = typeof ref === "string" ? ref : ref.id;
+  const issue = typeof ref === "string" || !("currentRound" in ref) ? getIssue(issueId) : ref;
+  if (!issue || issue.status !== "reviewing") return null;
+  const active = listWorkItemsForIssue(issue.id).filter(
+    (w) => w.status === "pending" || w.status === "leased"
+  );
+  if (active.length !== 1) return null;
+  const item = active[0]!;
+  if (item.kind !== "reviewer" || item.status !== "pending") return null;
+  const error = parseWorkItemError(item.errorJson);
+  if (error.kind !== "usage_capped") return null;
+  const until = typeof error.until === "string" ? error.until : null;
+  if (!until) return null;
+  const untilMs = Date.parse(until);
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return null;
+  const availableMs = Date.parse(item.availableAt);
+  if (!Number.isFinite(availableMs) || availableMs <= nowMs) return null;
+  const reviewer = issue.reviewerAgentId ? getAgent(issue.reviewerAgentId) : null;
+  return {
+    issueId: issue.id,
+    workItemId: item.id,
+    until,
+    untilMs,
+    reason: typeof error.reason === "string" ? error.reason : null,
+    reviewerAgentId: issue.reviewerAgentId ?? null,
+    reviewerName: reviewer?.name ?? null,
+    deferredAt: item.updatedAt,
+  };
+}
+
+/**
+ * NOT-1448: the single occupancy predicate shared by every admission count
+ * (`listOccupyingIssues`, the capacity policies, `incrementalBounds`, and via
+ * `countOccupyingIssues` the `/api/queue/status` read model) so they cannot
+ * disagree. A released capped review does not occupy; everything else in an
+ * occupying status does.
+ */
+export function issueOccupiesAdmissionSlot(
+  ref: ActiveIssueRef | Issue,
+  nowMs = Date.now()
+): boolean {
+  if (!occupyingStatuses.has(ref.status)) return false;
+  if (ref.status !== "reviewing") return true;
+  return cappedReviewReleaseForIssue(ref, nowMs) === null;
+}
+
+/** NOT-1448: every currently-released capped review, earliest cap first. */
+export function listReleasedCappedReviews(nowMs = Date.now()): CappedReviewRelease[] {
+  return listIssues("reviewing")
+    .map((issue) => cappedReviewReleaseForIssue(issue, nowMs))
+    .filter((release): release is CappedReviewRelease => release !== null)
+    .sort((a, b) => a.untilMs - b.untilMs || a.issueId.localeCompare(b.issueId));
+}
+
+/** NOT-1448: the operator wait reason for a released capped review. */
+export function formatCappedReviewWaitReason(release: CappedReviewRelease): string {
+  const label = new Date(release.untilMs).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const who = release.reviewerName ? ` (${release.reviewerName})` : "";
+  return `Reviewer capped until ${label} — slot released${who}`;
+}
+
+/**
+ * NOT-1448 (repair): an expired capped review that is waiting for a free
+ * admission slot must not keep the stale "slot released" intent — it now
+ * counts as occupying again and is simply waiting. Record that on the issue
+ * intent (the surface operators already read for a reviewing issue) when the
+ * worker loop gates it. Writes only on a change, so per-tick calls are no-ops.
+ */
+export function noteCappedReviewAwaitingAdmissionSlot(item: WorkItem): void {
+  const issue = getIssue(item.issueId);
+  if (!issue || issue.status !== "reviewing") return;
+  const error = parseWorkItemError(item.errorJson);
+  const until = typeof error.until === "string" ? error.until : null;
+  if (!until) return;
+  const untilMs = Date.parse(until);
+  if (!Number.isFinite(untilMs)) return;
+  const label = new Date(untilMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const reviewer = issue.reviewerAgentId ? getAgent(issue.reviewerAgentId) : null;
+  const who = reviewer?.name ? ` (${reviewer.name})` : "";
+  const intent = `Reviewer capped until ${label} — waiting for slot${who}`;
+  if (issue.currentIntent === intent) return;
+  transitionIssue(issue.id, issue.status, { currentIntent: intent });
+}
+
+/** Occupying issues other than `issueId` (the resume-through-admission gate). */
+export function countOccupyingExcluding(issueId: string, nowMs = Date.now()): number {
+  return listIssues([...occupyingStatuses]).filter(
+    (issue) => issue.id !== issueId && issueOccupiesAdmissionSlot(issue, nowMs)
+  ).length;
+}
+
+/**
+ * NOT-1448 resume rule: an expired capped review may start only when a slot is
+ * free for it — occupying others below the owner WIP limit. At expiry the
+ * release predicate no longer applies (the review counts as occupying again),
+ * so this compares the *other* occupants against the limit.
+ */
+export function hasFreeAdmissionSlotFor(issueId: string, nowMs = Date.now()): boolean {
+  // A swapped-in test policy keeps its own bound (evaluated over the other
+  // occupants); the shipping policy's bound here is the owner WIP limit —
+  // the uncapped-runtime term gates new developer starts, not a reviewer
+  // resuming a slot it already held.
+  if (capacityPolicy !== defaultCapacityPolicy) {
+    const others = listIssues([...occupyingStatuses])
+      .filter((issue) => issue.id !== issueId && issueOccupiesAdmissionSlot(issue, nowMs))
+      .map((issue) => ({ id: issue.id, status: issue.status, repo: issue.repo }));
+    return capacityPolicy(others) > 0;
+  }
+  return countOccupyingExcluding(issueId, nowMs) < getMaxActiveIssues();
+}
+
+/**
+ * NOT-1448: true when `item` is a reviewer item whose usage-cap deferral has
+ * expired (its `until` is past, so it is claimable) but no admission slot is
+ * free for it yet — the worker loop must leave it pending. Developer items and
+ * non-cap deferrals are never gated here.
+ */
+export function cappedReviewAwaitingAdmissionSlot(item: WorkItem, nowMs = Date.now()): boolean {
+  if (item.kind !== "reviewer" || item.status !== "pending") return false;
+  const issue = getIssue(item.issueId);
+  if (!issue || issue.status !== "reviewing") return false;
+  const error = parseWorkItemError(item.errorJson);
+  if (error.kind !== "usage_capped") return false;
+  const until = typeof error.until === "string" ? error.until : null;
+  if (!until) return false;
+  const untilMs = Date.parse(until);
+  if (!Number.isFinite(untilMs) || untilMs > nowMs) return false;
+  return !hasFreeAdmissionSlotFor(item.issueId, nowMs);
+}
+
+/**
  * Single swappable capacity function: global free slots = limit − occupying.
  * `sequential` is fixed(1); the shipping default is fixed(N) where N is the
  * persisted NOT-215 operator setting clamped to the worker/spawn ceiling.
@@ -134,14 +307,14 @@ export type ActiveIssueRef = { id: string; status: IssueStatus; repo?: string };
 export type CapacityPolicy = (activeIssues: ActiveIssueRef[]) => number;
 
 export const sequentialCapacityPolicy: CapacityPolicy = (activeIssues) => {
-  const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
+  const occupying = activeIssues.filter((i) => issueOccupiesAdmissionSlot(i)).length;
   return Math.max(0, 1 - occupying);
 };
 
 /** NOT-215: global fixed capacity N. Lowering N never preempts — free slots just go to 0. */
 export function fixedCapacityPolicy(limit: number): CapacityPolicy {
   return (activeIssues) => {
-    const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
+    const occupying = activeIssues.filter((i) => issueOccupiesAdmissionSlot(i)).length;
     return Math.max(0, limit - occupying);
   };
 }
@@ -222,7 +395,7 @@ export function incrementalBounds(
   activeIssues: ActiveIssueRef[],
   extraUncappedEligible = 0
 ): IncrementalStartBounds {
-  const occupying = activeIssues.filter((i) => occupyingStatuses.has(i.status)).length;
+  const occupying = activeIssues.filter((i) => issueOccupiesAdmissionSlot(i)).length;
   return {
     remainingOwnerWip: Math.max(0, getMaxActiveIssues() - occupying),
     uncappedEligibleRuntimes: countUncappedEligibleQueued() + Math.max(0, Math.floor(extraUncappedEligible)),
@@ -275,7 +448,17 @@ export function countOccupyingIssues(): number {
 }
 
 function listOccupyingIssues(): ActiveIssueRef[] {
-  return listIssues([...occupyingStatuses]).map((i) => ({ id: i.id, status: i.status, repo: i.repo }));
+  // NOT-1448: released capped reviews are excluded here so every capacity
+  // consumer (policies, incremental bounds, admission status) shares the
+  // one predicate above.
+  return listIssues([...occupyingStatuses])
+    .filter((i) => issueOccupiesAdmissionSlot(i))
+    .map((i) => ({ id: i.id, status: i.status, repo: i.repo }));
+}
+
+/** NOT-1448: free admission slots under the shipping policy, right now. */
+export function freeAdmissionSlots(nowMs = Date.now()): number {
+  return defaultCapacityPolicy(listOccupyingIssues());
 }
 
 /**
@@ -728,7 +911,7 @@ const staleRepositorySlotReason = /waiting for repository slot/;
  */
 export function listQueuedEntriesForRead(): QueueEntryView[] {
   const waitingForSlot = slotWaitReason() !== null;
-  return listQueuedEntries().map((entry, index) => {
+  const queuedViews = listQueuedEntries().map((entry, index) => {
     let persisted = entry.waitReason;
     if (persisted && staleRepositorySlotReason.test(persisted)) persisted = null;
     // Pre-NOT-921 slot rows carried running titles (`waiting for slot — running: ...`).
@@ -757,6 +940,17 @@ export function listQueuedEntriesForRead(): QueueEntryView[] {
     }
     return { ...entry, position: index + 1, waitReason };
   });
+
+  // NOT-1448 (repair): released capped reviews are NOT queue rows. They have
+  // an active workflow, hold no slot, and cannot be removed/reordered/run-next
+  // like queued entries — injecting synthetic `queued` rows here broke the
+  // dashboard queue panel and made the header count disagree with
+  // getAdmissionStatus().waiting. Their wait reason lives on the issue intent
+  // (written by both cap-deferral writers: "— slot released", naming the cap
+  // reason and until time) and in capWaitForIssue on the issue detail; once
+  // the cap expires and the review waits for a slot, the worker loop rewrites
+  // the intent to "waiting for slot" (noteCappedReviewAwaitingAdmissionSlot).
+  return queuedViews;
 }
 
 export function queueStatusForIssue(
