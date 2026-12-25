@@ -4,6 +4,20 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.9.0 — 2026-12-25
+
+Standalone workers bind their own deck and retry cleanly, ticket files travel as inputs, never-startable issues ask for a decision
+
+### Changes
+
+- Dismiss leftover human actions when an issue reaches done/closed (#418)
+- agent-dealer: A standalone retry passes the self-contained prompt guard when the earlier failure named a home path (#415)
+- Visual CI captures exactly-375px mobile screenshots (#417)
+- NOT-1465: agent-dealer: A queued issue that can never start asks for a decision (#407)
+- NOT-1470: agent-dealer: Zero-byte frozen attachments are refused before Runner submit (#416)
+- NOT-1471: agent-dealer: A standalone local worker binds its agent's own Deck deck, not the default deck (#414)
+- NOT-1458: agent-dealer: Developer jobs list the ticket's files as input files (#412)
+
 ### Fixes
 
 - Standalone developer retries no longer fail the self-contained prompt guard when the earlier failure named a coordinator-local path: text carried from a prior attempt (retry reason, prior implementation conclusion, verification receipt command/detail, reviewer findings, conflict-repair files, scope/operator repair notes, team guidance, checks summary) now has the coordinator home directory and Dealer's data directory replaced with `~` / `<dealer-data>` before the prompt is built. The guard itself is unchanged — a task description naming those paths still fails before submit.
