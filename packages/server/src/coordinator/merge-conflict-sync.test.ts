@@ -1218,3 +1218,91 @@ test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 
     setConflictSyncGithubForTests(null);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1538: decorative `=======` comment rules (agent-box shell tests) were
+// rejected as conflict markers because the grep pattern was not anchored at
+// the start of the line. Only true line-start markers count.
+
+test("NOT-1538: decorative ======= rules and non-line-start markers pass, a real block still rejects, and the runner import accepts the decorative head", async () => {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1538-origin-"));
+  g(origin, "init", "-q", "-b", "main");
+  g(origin, "config", "user.email", "test@example.com");
+  g(origin, "config", "user.name", "Test");
+  fs.writeFileSync(
+    path.join(origin, "quest-board.sh"),
+    "#!/bin/sh\n# === NOT-1231: idle close =============\nplain line\n"
+  );
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "base with decorative rule");
+  const baseSha = g(origin, "rev-parse", "HEAD");
+
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1538-local-"));
+  fs.rmSync(local, { recursive: true, force: true });
+  execFileSync("git", ["clone", "-q", origin, local]);
+  g(local, "config", "user.email", "test@example.com");
+  g(local, "config", "user.name", "Test");
+  g(local, "checkout", "-q", "-b", "issue-1");
+  const { issueId } = developingIssueIn(local);
+  const { findUnresolvedConflictMarkers } = await import("../adapters/git-worktree.js");
+  const scan = (headSha: string) =>
+    findUnresolvedConflictMarkers({ repo: local, baseSha, headSha });
+  const commitFile = (content: string, message: string): string => {
+    fs.writeFileSync(path.join(local, "quest-board.sh"), content);
+    g(local, "add", ".");
+    g(local, "commit", "-q", "-m", message);
+    return g(local, "rev-parse", "HEAD");
+  };
+
+  // Only `=` runs are decorative comment rules / trailing text, never a
+  // line-start marker on its own line.
+  const decorativeSha = commitFile(
+    "#!/bin/sh\n# === NOT-1231: idle close =============\n#=======\nworker change\nnote x =======\n",
+    "worker edits a file carrying decorative rules"
+  );
+  assert.deepEqual(await scan(decorativeSha), [], "decorative ======= rules are not conflict markers");
+
+  // NOT-1507 replay: exporting that head through the runner attempt import
+  // (the `conflict_markers` gate) accepts it instead of parking needs_human.
+  const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
+  g(local, "push", "-q", origin, `HEAD:${runnerRef}`);
+  g(local, "checkout", "-q", "main");
+  g(local, "update-ref", "refs/heads/issue-1", baseSha);
+  const imported = await importRunnerAttemptForCheckout({
+    checkout: { kind: "legacy_local", repoPath: local, identity: null },
+    ref: runnerRef,
+    expectedIssueId: issueId,
+    expectedAttemptId: "attempt-1",
+    expectedBaseSha: baseSha,
+    expectedHeadSha: decorativeSha,
+    realBranch: "issue-1",
+  });
+  assert.equal(imported.ok, true, `decorative-only head imports (${JSON.stringify(imported)})`);
+  assert.equal(g(local, "rev-parse", "refs/heads/issue-1"), decorativeSha);
+
+  g(local, "checkout", "-q", "issue-1");
+  const notAtStartSha = commitFile(
+    "#!/bin/sh\nworker change\nx <<<<<<< HEAD\n  =======\nx >>>>>>> topic\n  ||||||| base\n",
+    "markers not at line start."
+  );
+  assert.deepEqual(await scan(notAtStartSha), [], "markers not at the start of a line are not reported");
+
+  const realSha = commitFile(
+    "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n",
+    "real conflict block"
+  );
+  const realFindings = await scan(realSha);
+  assert.ok(
+    realFindings.length > 0 && realFindings.every((f) => f.endsWith("quest-board.sh")),
+    `a real line-start block is still reported (got ${JSON.stringify(realFindings)})`
+  );
+
+  const pipeOnlySha = commitFile("changed\n||||||| base\n", "diff3 base marker alone");
+  const pipeFindings = await scan(pipeOnlySha);
+  assert.ok(
+    pipeFindings.length > 0 && pipeFindings.every((f) => f.endsWith("quest-board.sh")),
+    `a lone line-start ||||||| marker is still reported (got ${JSON.stringify(pipeFindings)})`
+  );
+});
