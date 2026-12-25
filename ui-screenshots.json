@@ -4,7 +4,7 @@
     { "width": 375, "height": 800 }
   ],
   "routes": [
-    { "name": "issues-home", "path": "/issues" },
+    { "name": "issues-home", "path": "/issues", "expectControls": ["Top", "Bottom", "Remove"] },
     { "name": "issues-oldest-first", "path": "/issues?direction=asc" },
     {
       "name": "issue-detail",

@@ -10,7 +10,7 @@ test("loads a valid config with viewports and steps passed through", () => {
       { width: 375, height: 800 },
     ],
     routes: [
-      { name: "issues-home", path: "/issues" },
+      { name: "issues-home", path: "/issues", expectControls: ["Top", "Bottom", "Remove"] },
       {
         name: "issue-detail",
         path: "/issues/{{issueId}}",
@@ -27,7 +27,7 @@ test("loads a valid config with viewports and steps passed through", () => {
     { width: 375, height: 800 },
   ]);
   assert.deepEqual(list.routes, [
-    { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [], expectText: [], forbidText: [] },
+    { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [], expectText: [], forbidText: [], expectControls: ["Top", "Bottom", "Remove"] },
     {
       name: "issue-detail",
       path: "/issues/{{issueId}}",
@@ -38,6 +38,7 @@ test("loads a valid config with viewports and steps passed through", () => {
       ],
       expectText: [],
       forbidText: [],
+      expectControls: [],
     },
   ]);
 });
@@ -185,6 +186,16 @@ test("malformed expectText/forbidText fail the load", () => {
   assert.throws(
     () => loadRouteList({ routes: [{ name: "agents", path: "/agents", expectText: [42] }] }),
     VisualConfigError
+  );
+  assert.throws(
+    () => loadRouteList({ routes: [{ name: "agents", path: "/agents", expectControls: "Bottom" }] }),
+    (err: unknown) =>
+      err instanceof VisualConfigError && err.message.includes('"expectControls" must be an array of strings')
+  );
+  assert.throws(
+    () => loadRouteList({ routes: [{ name: "agents", path: "/agents", expectControls: ["  "] }] }),
+    (err: unknown) =>
+      err instanceof VisualConfigError && err.message.includes('"expectControls" has an empty entry at index 0')
   );
 });
 

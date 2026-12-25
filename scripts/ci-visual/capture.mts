@@ -290,6 +290,7 @@ async function main(): Promise<void> {
     steps: shot.steps,
     expectText: shot.expectText,
     forbidText: shot.forbidText,
+    expectControls: shot.expectControls,
     filename: shot.filename,
   }));
   fs.writeFileSync(path.join(outDir, "plan.json"), `${JSON.stringify(shots, null, 2)}\n`);

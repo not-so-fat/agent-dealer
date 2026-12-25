@@ -773,7 +773,7 @@ export default function IssuesListPage({
           <div className="divide-y divide-white/5">
             {queue.map((entry, index) => (
               <div key={entry.id}>
-                <div className="px-4 py-2 flex items-start gap-3">
+                <div className="px-4 py-2 flex flex-wrap items-start gap-3">
                 <span className="text-xs text-white/35 w-5 shrink-0 pt-0.5">{entry.position}</span>
                 <Link
                   to={`/issues/${entry.issueId}`}
@@ -790,7 +790,13 @@ export default function IssuesListPage({
                     </span>
                   )}
                 </Link>
-                <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                {/* Narrow viewports: the controls cluster takes its own
+                    full-width line (basis-full below sm) and wraps there.
+                    As a shrink-0 flex item beside the title it could never
+                    wrap, so Bottom/Remove ran past the 375px edge, clipped
+                    by the page's scroll container (document scrollWidth
+                    stayed 375px). At sm+ the row is the original one line. */}
+                <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end basis-full sm:basis-auto">
                   <button
                     type="button"
                     className="font-ui-display text-xs text-white/40 hover:text-cyber-teal disabled:opacity-30"
