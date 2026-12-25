@@ -457,6 +457,55 @@ test("NOT-1458: prepareSourceAttachmentInputs fails closed on a checksum mismatc
   }
 });
 
+// NOT-1470: a Linear-hosted file that downloads as zero bytes must never be
+// frozen with sizeBytes 0 — contract/job.schema.json requires
+// inputFiles[].sizeBytes >= 1, so it would be rejected at Runner submit
+// instead of locally. Refuse it at staging (nothing queued) and, for a
+// legacy frozen snapshot that already carries one, in
+// prepareSourceAttachmentInputs with the materialization error text.
+test("NOT-1470: a zero-byte hosted file is refused at staging and at job preparation", async () => {
+  await assert.rejects(
+    () =>
+      stageSourceAttachments(
+        [{ id: "att-empty", title: "empty.txt", url: "https://uploads.linear.app/abc/empty.txt" }],
+        { fetchImpl: downloadDouble(Buffer.alloc(0), { streamed: false }) }
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof SourceAttachmentError);
+      assert.equal(err.httpStatus, 400);
+      assert.match(err.message, /"empty\.txt" is empty \(0 bytes\)/);
+      assert.match(err.message, /Nothing was queued/);
+      return true;
+    }
+  );
+  const blob = path.join(os.tmpdir(), `dealer-empty-blob-${Date.now()}.txt`);
+  fs.writeFileSync(blob, Buffer.alloc(0));
+  try {
+    const emptySha = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+    assert.throws(
+      () =>
+        prepareSourceAttachmentInputs([
+          {
+            linearAttachmentId: "att-empty",
+            kind: "file",
+            title: "empty.txt",
+            safeFileName: "empty.txt",
+            blobPath: blob,
+            sizeBytes: 0,
+            sha256: emptySha,
+            url: HOSTED,
+          },
+        ]),
+      (err: unknown) =>
+        err instanceof SourceAttachmentError &&
+        err.message ===
+          `Cannot materialize attachment "empty.txt": the frozen file is empty (0 bytes) and cannot be declared as a job input file.`
+    );
+  } finally {
+    fs.rmSync(blob, { force: true });
+  }
+});
+
 test("NOT-1458: prepareSourceAttachmentInputs refuses unsafe names and snapshots with no stored bytes", () => {
   assert.throws(
     () =>
