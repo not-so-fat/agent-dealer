@@ -1206,10 +1206,14 @@ function usageCapAccountKey(before: WorkItem, issue: Issue): CapacityAccountKey 
 
 /**
  * NOT-1257 round 4: every structurally eligible fallback candidate for
- * `role` in Dealer fallback order (`listAgents` order). Only the current
- * assignment is excluded: a profile may hold both assignments (roles run
- * sequentially), and giving it the capped role leaves the opposite field
- * unchanged. A profile needs a Deck (workers are fail-closed without one),
+ * `role` in Dealer fallback order (`listAgents` order). Both current
+ * assignments are excluded: the profile holding the capped role (it is
+ * capped), and — NOT-1454 — the profile holding the opposite role, which
+ * must never take the capped role (a profile must not review its own
+ * work, and symmetrically a reviewer must not pick up the round it is
+ * about to judge). This applies to the in-flight path and the pre-spawn
+ * path alike, since both select through here. A profile needs a Deck
+ * (workers are fail-closed without one),
  * must be able to serve the role, and its capacity account
  * (`capacityAccountKey(agent.runtime, resolveProfileModel(agent))`, as in
  * admission) must not be the just-capped account — an Anthropic
@@ -1230,8 +1234,10 @@ function listUsageCapFallbackCandidates(
   cappedAccount: CapacityAccountKey | null
 ): AgentProfile[] {
   const currentId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
+  const oppositeId = role === "developer" ? issue.reviewerAgentId : issue.developerAgentId;
   return listAgents().filter((agent) => {
     if (agent.id === currentId) return false;
+    if (agent.id === oppositeId) return false;
     if (!agent.deckId) return false;
     if (role === "reviewer" && reviewerIneligibilityReason(agent)) return false;
     const candidateAccount = capacityAccountKey(agent.runtime, resolveProfileModel(agent));
@@ -1305,7 +1311,7 @@ async function selectHealthyUsageCapFallback(
  * transaction is fenced on this token, and a renewed expiry also fails
  * recovery's `onlyIfExpiredBefore` guard. The worker loop's heartbeat covers
  * the in-flight production path; renewing here keeps direct applyCompletion
- * callers (and the NOT-1450 pre-spawn path, which runs before any session
+ * callers (and the NOT-1450/NOT-1454 pre-spawn path, which runs before any session
  * heartbeat exists) fenced too. A lost lease stops the renewal and the CAS
  * then fails as before. Env mirrors coordinatorConfig (worker-loop imports
  * this module, so it cannot be imported back).
@@ -1346,10 +1352,10 @@ async function selectUsageCapFallbackIdForLeasedItem(
  * continues once on the next eligible profile — opposite assignment, branch,
  * pinned head and round preserved — or the issue parks immediately in
  * `needs_human` with a resumable action naming the absolute reset time.
- * NOT-1450 extends the reroute (not the park) to pre-spawn reviewer claims:
- * the worker loop tries `tryRerouteCappedReviewerPreSpawn` first and only
- * defers when no fallback qualifies. Developer pre-spawn deferral and every
- * other deferral keep deferring.
+ * NOT-1450 extends the reroute (not the park) to pre-spawn reviewer claims,
+ * and NOT-1454 extends it to pre-spawn developer claims: the worker loop
+ * tries `tryRerouteCappedPreSpawn` first and only defers when no fallback
+ * qualifies. Every other deferral keeps deferring.
  */
 async function applyUsageCapCompletion(
   workItemId: string,
@@ -1530,18 +1536,21 @@ async function applyUsageCapCompletion(
 /**
  * NOT-1450: pre-spawn counterpart of NOT-1257's reroute, for a reviewer item
  * the worker loop claimed while its assigned reviewer's usage cap was
- * already recorded. Tries the same healthy fallback selection first; on a
- * qualifying reviewer it runs the same reassign-and-re-enqueue transaction
+ * already recorded. NOT-1454 generalises it to developer items claimed
+ * while the developer's cap is already recorded (e.g. a round-2 repair):
+ * both kinds first try the same healthy fallback selection; on a
+ * qualifying candidate it runs the same reassign-and-re-enqueue transaction
  * as the in-flight path (finished capped item, `worker.deferred` evidence,
  * one `issue.reassigned` event with reason `usage_capped`, same round,
  * branch and pinned head, idempotency key `…:cap-reroute:<item>`) and
- * returns true. When no reviewer qualifies — or the pick stops being
+ * returns true. When no candidate qualifies — or the pick stops being
  * eligible in the revalidation — it writes nothing and returns false, so
- * the caller falls through to today's cap deferral (NOT-1448 slot release)
- * untouched. Developer items never enter here (admission already refuses a
- * developer on a capped runtime); the in-flight park arm is not reused.
+ * the caller falls through to today's cap deferral untouched (NOT-1448
+ * slot release for reviewers; a deferred developer keeps its slot). The
+ * in-flight park arm is not reused, and admission-time switching is out
+ * of scope (a queued round-1 issue on a capped developer still waits).
  */
-export async function tryRerouteCappedReviewerPreSpawn(
+export async function tryRerouteCappedPreSpawn(
   workItemId: string,
   leaseToken: string,
   cap: UsageCappedOutcome
@@ -1555,7 +1564,6 @@ export async function tryRerouteCappedReviewerPreSpawn(
   if (
     beforeForSelection &&
     issueForSelection &&
-    beforeForSelection.kind === "reviewer" &&
     beforeForSelection.status !== "done" &&
     beforeForSelection.status !== "dead" &&
     beforeForSelection.status !== "cancelled"
@@ -1564,24 +1572,26 @@ export async function tryRerouteCappedReviewerPreSpawn(
       workItemId,
       leaseToken,
       issueForSelection,
-      "reviewer",
+      beforeForSelection.kind,
       beforeForSelection
     );
   }
   if (!fallbackId) return false;
   return getDb().transaction((): boolean => {
     const before = getWorkItem(workItemId);
-    if (!before || before.kind !== "reviewer") return false;
+    if (!before) return false;
     if (before.status === "done" || before.status === "dead" || before.status === "cancelled") return false;
+    const role = before.kind;
+    const roleLabel = role === "developer" ? "Developer" : "Reviewer";
     const issue = getIssue(before.issueId);
     if (!issue) return false;
     const instance = getActiveWorkflowInstance(before.issueId);
     if (!instance || instance.id !== before.workflowInstanceId) return false;
     const payload = parseWorkItemPayload(before.payloadJson);
-    const assignedId = issue.reviewerAgentId;
+    const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
     const provider: string = usageCapProvider(before, issue);
     const fallbackCandidate =
-      listUsageCapFallbackCandidates(issue, "reviewer", usageCapAccountKey(before, issue)).find(
+      listUsageCapFallbackCandidates(issue, role, usageCapAccountKey(before, issue)).find(
         (a) => a.id === fallbackId
       ) ?? null;
     const fallback =
@@ -1597,14 +1607,15 @@ export async function tryRerouteCappedReviewerPreSpawn(
     const ev = eventEmitter(issue, instance, before.workerSessionId, issue.status, before.round);
     const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
     ev.emit("worker.deferred", {
-      actorType: "reviewer",
+      actorType: role,
       payload: {
         ...workerSessionPayload({
           runtime: session?.runtime ?? provider,
           model: session?.model ?? null,
           sessionId: before.workerSessionId ?? "",
+          worktreePath: session?.worktreePath,
         }),
-        role: "reviewer",
+        role,
         provider,
         reason: cap.reason,
         until: cap.until,
@@ -1612,20 +1623,22 @@ export async function tryRerouteCappedReviewerPreSpawn(
         outcome: "usage_capped",
       },
     });
-    setIssueReviewerAgentId(issue.id, fallback.id);
+    if (role === "developer") setIssueDeveloperAgentId(issue.id, fallback.id);
+    else setIssueReviewerAgentId(issue.id, fallback.id);
     ev.emit("issue.reassigned", {
       actorType: "system",
       payload: {
         reason: "usage_capped",
         provider,
         until: cap.until,
-        fromReviewerAgentId: assignedId,
-        toReviewerAgentId: fallback.id,
+        ...(role === "developer"
+          ? { fromDeveloperAgentId: assignedId, toDeveloperAgentId: fallback.id }
+          : { fromReviewerAgentId: assignedId, toReviewerAgentId: fallback.id }),
       },
     });
     transitionIssue(issue.id, issue.status, {
-      currentOwner: "reviewer",
-      currentIntent: `Reviewer rerouted — ${provider} usage-capped until ${cap.until} (${cap.reason}); continuing on ${fallback.name}`,
+      currentOwner: role,
+      currentIntent: `${roleLabel} rerouted — ${provider} usage-capped until ${cap.until} (${cap.reason}); continuing on ${fallback.name}`,
     });
     const fresh = getIssue(issue.id)!;
     const { usageCapDeferredAt: _dropped, profileSnapshot: _oldSnapshot, ...rest } = payload;
@@ -1638,6 +1651,7 @@ export async function tryRerouteCappedReviewerPreSpawn(
       round: before.round,
       payload: {
         ...rest,
+        ...(cap.resume?.retryReason ? { retryReason: cap.resume.retryReason } : {}),
         profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
       },
       idempotencyKey: `${instance.id}:${before.kind}:${before.round}:cap-reroute:${before.id}`,
@@ -1645,6 +1659,9 @@ export async function tryRerouteCappedReviewerPreSpawn(
     return true;
   })();
 }
+
+/** NOT-1450 name kept as an alias for existing callers/tests. */
+export const tryRerouteCappedReviewerPreSpawn = tryRerouteCappedPreSpawn;
 
 /** NOT-197: no escalation arm — the item waits for the network for as long as it takes. */
 function applyBaseFetchDeferralCompletion(
