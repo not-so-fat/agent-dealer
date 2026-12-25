@@ -8,6 +8,7 @@
 import { test, before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +35,7 @@ const { listWorkItemsForIssue, claimWorkItem, bindWorkItemSession, cancelWorkIte
 const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listUsageEventsForIssue } = await import("../repository/usage-events.js");
+const { replaceSourceAttachments } = await import("../repository/source-attachments.js");
 const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
 const { startWorkflow, resolveHumanActionAndAdvance } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
@@ -380,6 +382,99 @@ test("clean handoff: real worktree, real push, fake GitHub — issue moves to re
   const finished = events.find((e) => e.type === "worker.completed");
   assert.ok(finished);
   assert.equal(finished!.actorType, "developer");
+});
+
+const NOT1455_REASON =
+  "source_attachments_undeliverable: this ticket has 1 file(s) and a Runner job cannot carry them yet; remove the files from the ticket or wait for input-file delivery";
+
+async function makeIssueWithAttachments(
+  records: Parameters<typeof replaceSourceAttachments>[1]
+): Promise<string> {
+  const issueId = await makeIssue();
+  replaceSourceAttachments(issueId, records);
+  return issueId;
+}
+
+test("NOT-1455: a frozen file attachment stops the developer attempt before spawn with the undeliverable reason", async () => {
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1455-blob-"));
+  const blobPath = path.join(blobDir, "repro.txt");
+  const bytes = Buffer.from("repro bytes\n");
+  fs.writeFileSync(blobPath, bytes);
+  const issueId = await makeIssueWithAttachments([
+    {
+      linearAttachmentId: "att-file-1",
+      kind: "file",
+      title: "repro.txt",
+      safeFileName: "repro.txt",
+      blobPath,
+      contentType: "text/plain",
+      sizeBytes: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      url: "https://uploads.linear.app/abc/repro.txt",
+    },
+  ]);
+  let spawnCalls = 0;
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.equal(spawnCalls, 0, "the spawn seam must never be called for a file-carrying ticket");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "developing", "adapter_failure retries on the infra budget");
+  assert.equal(issue.infraAttempts, 1);
+  const failed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.failed");
+  assert.ok(failed.length >= 1, "a worker.failed event records the stop");
+  const payload = JSON.parse(failed[failed.length - 1]!.payloadJson!) as { reason?: string; outcome?: string };
+  assert.equal(payload.outcome, "adapter_failure");
+  assert.equal(payload.reason, NOT1455_REASON);
+  const { latestSessionFailureForIssue } = await import("./latest-failure.js");
+  assert.equal(
+    latestSessionFailureForIssue(issue)?.reason,
+    NOT1455_REASON,
+    "the reason reaches the issue's stored failure reason unchanged"
+  );
+});
+
+test("NOT-1455: only link attachments call the spawn seam exactly as before", async () => {
+  const issueId = await makeIssueWithAttachments([
+    { linearAttachmentId: "att-link-1", kind: "link", title: "Design doc", url: "https://docs.example.com/spec" },
+  ]);
+  let spawnCalls = 0;
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.equal(spawnCalls, 1, "link-only tickets spawn as before");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+});
+
+test("NOT-1455: no attachments call the spawn seam exactly as before", async () => {
+  const issueId = await makeIssueWithAttachments([]);
+  let spawnCalls = 0;
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.equal(spawnCalls, 1, "tickets with no attachments spawn as before");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
 });
 
 // NOT-1250: the last ````red-first block is extracted beside the

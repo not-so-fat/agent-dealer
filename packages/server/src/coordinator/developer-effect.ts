@@ -1802,6 +1802,26 @@ export async function runDeveloperEffect(
     worktreePath: shortWorktreePath(worktreePath),
   });
 
+  // NOT-1455: a Runner job carries only repo, ref, base SHA and prompt — it
+  // cannot carry the frozen source files materialized below into the Runner's
+  // fresh clone, so a developer attempt whose snapshot has file attachments
+  // would run blind while its prompt names `.agent-dealer-inputs/linear/…`
+  // paths that do not exist there. Stop before any job is built or submitted
+  // (the spawn seam further down is the Runner-job submission in production)
+  // with the same adapter_failure the materialization failure below returns.
+  // Link-only and attachment-free tickets are unaffected. Operator rounds are
+  // out of scope for this stop, and a runnerResume adopts an already-submitted
+  // job instead of submitting one.
+  const fileAttachments = (taskSnapshot.sourceAttachments ?? []).filter((a) => a.kind === "file");
+  if (!operatorRound && !payload.runnerResume && fileAttachments.length > 0) {
+    return {
+      kind: "adapter_failure",
+      reason:
+        `source_attachments_undeliverable: this ticket has ${fileAttachments.length} file(s) ` +
+        "and a Runner job cannot carry them yet; remove the files from the ticket or wait for input-file delivery",
+    };
+  }
+
   // NOT-364: re-materialize the FROZEN attachment manifest's durable files
   // under `.agent-dealer-inputs/linear/` for every attempt — first, repair,
   // and retry rounds all see the same bytes at the same prompt-listed,
