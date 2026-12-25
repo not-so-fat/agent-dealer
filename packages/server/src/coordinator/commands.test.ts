@@ -47,6 +47,7 @@ const { deferLeasedWorkItemForUsageCap } = await import("./usage-cap-defer.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
 const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
 const { setMergePrForTests, clearFinalizeInflightForTests } = await import("./auto-merge.js");
+const { dismissOpenHumanActionsOnTerminalIssues } = await import("./terminal-human-actions.js");
 const { stubManagedCloneForTests } = await import("../adapters/managed-repo.js");
 
 before(() => migrate());
@@ -1311,6 +1312,93 @@ test("abortIssue on an already-done issue is a no-op", async () => {
   const result = abortIssue(issueId, "yusuke");
   assert.deepEqual(result, { ok: true, issueStatus: "done", alreadyClosed: true });
   assert.equal(getIssue(issueId)!.status, "done");
+});
+
+test("a resolve landing on closed dismisses every other stacked hold in the same step", () => {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  const mkHold = (reason: string) =>
+    createHumanAction({
+      issueId,
+      workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+      actionType: "policy_escalation",
+      reason,
+      question: reason,
+      responseOptions: [
+        { choice: "resume", label: "Resume development" },
+        { choice: "close", label: "Close" },
+      ],
+    });
+  const older = mkHold("stale-base hold");
+  const newer = mkHold("second hold");
+  const result = resolveHumanActionAndAdvance(newer.id, "yusuke", "close");
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.issueStatus, "closed");
+  assert.equal(getIssue(issueId)!.status, "closed");
+  const olderAfter = getHumanAction(older.id)!;
+  assert.equal(olderAfter.status, "resolved");
+  assert.equal(olderAfter.resolvedBy, "system");
+  const resolution = JSON.parse(olderAfter.resolutionJson!) as { choice: string; note: string };
+  assert.equal(resolution.choice, "dismissed");
+  assert.match(resolution.note, /moved to closed/);
+});
+
+async function doneIssueWithStaleHold(): Promise<{ issueId: string; staleId: string }> {
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  await complete(issueId, cleanHandoff);
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+  const finalReviewAction = listHumanActionsForIssue(issueId).find((a) => a.actionType === "final_review" && a.status === "open")!;
+  const resolved = await resolveHumanActionAndAdvanceAsync(finalReviewAction.id, "yusuke", "complete");
+  assert.equal(resolved.ok, true);
+  assert.equal(getIssue(issueId)!.status, "done");
+  const stale = createHumanAction({
+    issueId,
+    actionType: "policy_escalation",
+    reason: "stale-base hold left behind",
+    question: "Retry?",
+    evidence: { staleBase: true },
+    responseOptions: [{ choice: "close", label: "Close" }],
+  });
+  return { issueId, staleId: stale.id };
+}
+
+test("resolve close on a stale hold of a done issue dismisses it and keeps the issue done", async () => {
+  const { issueId, staleId } = await doneIssueWithStaleHold();
+  const result = await resolveHumanActionAndAdvanceAsync(staleId, "yusuke", "close");
+  assert.equal(result.ok, true, JSON.stringify(result));
+  if (result.ok) assert.equal(result.issueStatus, "done");
+  assert.equal(getIssue(issueId)!.status, "done");
+  const after = getHumanAction(staleId)!;
+  assert.equal(after.status, "resolved");
+  assert.equal((JSON.parse(after.resolutionJson!) as { choice: string }).choice, "dismissed");
+});
+
+test("terminal backfill dismisses stale holds on done issues without changing them, sparing exempt actions", async () => {
+  const { issueId, staleId } = await doneIssueWithStaleHold();
+  const reflection = createHumanAction({
+    issueId,
+    actionType: "reflection_interaction_required",
+    reason: "reflect park",
+    question: "Retry?",
+    responseOptions: [{ choice: "retry", label: "Retry" }],
+  });
+  const linearNotice = createHumanAction({
+    issueId,
+    actionType: "policy_escalation",
+    reason: "Linear stale notice",
+    question: "Acknowledge?",
+    evidence: { linearMergeStale: true },
+    responseOptions: [{ choice: "acknowledge", label: "Acknowledge" }],
+  });
+  const dismissed = dismissOpenHumanActionsOnTerminalIssues();
+  assert.ok(dismissed.includes(staleId));
+  assert.equal(getHumanAction(staleId)!.status, "resolved");
+  assert.equal(getHumanAction(reflection.id)!.status, "open");
+  assert.equal(getHumanAction(linearNotice.id)!.status, "open");
+  assert.equal(getIssue(issueId)!.status, "done");
+  const outcome = (getDb().prepare("SELECT outcome FROM workflow_instances WHERE issue_id = ?").get(issueId) as { outcome: string }).outcome;
+  assert.equal(outcome, "done");
 });
 
 test("abortIssue cancels a running worker session and terminates its registered process", () => {

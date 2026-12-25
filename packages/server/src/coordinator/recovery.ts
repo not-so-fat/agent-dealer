@@ -65,6 +65,7 @@ import { RunnerSilence } from "./session-timeouts.js";
 import { getRunnerJobClient, queryRunnerJob, readRunnerState } from "./runner-spawn.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
 import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
+import { dismissOpenHumanActionsOnTerminalIssues } from "./terminal-human-actions.js";
 import {
   GH_MERGE_TIMEOUT_MS,
   isAutoMergeInFlight,
@@ -475,6 +476,14 @@ export async function recoverCoordinator(opts?: {
 }): Promise<RecoverResult> {
   const now = opts?.now ?? Date.now();
   const nowIso = new Date(now).toISOString();
+  // Backfill: a done/closed issue never keeps an open human action. Clear
+  // non-exempt leftovers from before the terminal sweep existed (or any
+  // that raced it) without changing those issues.
+  try {
+    dismissOpenHumanActionsOnTerminalIssues();
+  } catch (err) {
+    console.error("[coordinator] dismissOpenHumanActionsOnTerminalIssues", err);
+  }
   const backoffMs = num("COORDINATOR_FAIL_BACKOFF_MS", 10_000);
   const leaseMs = num("COORDINATOR_LEASE_MS", 60_000);
   const grace = opts?.clockJump !== undefined ? opts.clockJump : activeClockJumpGrace(now);

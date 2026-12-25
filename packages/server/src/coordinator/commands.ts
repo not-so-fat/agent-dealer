@@ -139,6 +139,11 @@ import {
   runHumanStaleBaseSync,
 } from "./auto-merge.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
+import {
+  dismissHumanActionAsTerminalLeftover,
+  dismissOpenHumanActionsForTerminalIssue,
+  isTerminalExemptHumanAction,
+} from "./terminal-human-actions.js";
 import { latestUnboundRedFirstProofSessionId } from "./red-first.js";
 import { conflictRepairSpent, postApprovalSyncBudget, queueConflictRepairRound } from "./merge-conflict-sync.js";
 import {
@@ -3396,6 +3401,29 @@ export function resolveHumanActionAndAdvance(
   if (!resolution) {
     return { ok: false, code: 400, error: `Invalid choice "${choice}" for ${action.actionType}` };
   }
+  // A done/closed issue never keeps an open human action: a leftover
+  // non-exempt action on a terminal issue has no workflow left to advance,
+  // so any resolve dismisses it (and any siblings) by system and leaves the
+  // issue's status and outcome exactly as they are — a `close` choice never
+  // rewrites a done issue as closed.
+  if (action.issueId && !isTerminalExemptHumanAction(action)) {
+    const terminalIssue = getIssue(action.issueId);
+    if (terminalIssue && (terminalIssue.status === "done" || terminalIssue.status === "closed")) {
+      const note = `dismissed by system: issue is already ${terminalIssue.status} (resolve "${choice}" on a terminal leftover)`;
+      return getDb().transaction((): ResolveResult => {
+        dismissHumanActionAsTerminalLeftover(actionId, note);
+        dismissOpenHumanActionsForTerminalIssue(terminalIssue.id, { note, excludeActionId: actionId });
+        return {
+          ok: true,
+          issueStatus: terminalIssue.status,
+          nextWorkItemId: null,
+          instanceCompleted: false,
+          restarted: false,
+          triggerReflect: false,
+        };
+      })();
+    }
+  }
   // NOT-272: the typed resolution carries the note only for product_scope_decision
   // (parseHumanResolution drops it for every other action type — except
   // operator_verification, whose note is required and always carried).
@@ -3851,6 +3879,12 @@ export function resolveHumanActionAndAdvance(
     if (outcome.workflowOutcome) {
       const finalOutcome = externallyMerged ? "done" : outcome.workflowOutcome;
       completeWorkflowInstance(instance.id, finalOutcome);
+      // A done/closed issue never keeps an open human action: dismiss every
+      // other stacked hold in this same transaction, naming the transition.
+      dismissOpenHumanActionsForTerminalIssue(issue.id, {
+        note: `dismissed by system: issue moved to ${finalOutcome} via human action resolution (${choice})`,
+        excludeActionId: actionId,
+      });
       if (externallyMerged) {
         ev.emit("issue.completed", {
           payload: { externalMerge: true, prNumber: issue.prNumber, prState: "MERGED" },
@@ -4140,6 +4174,37 @@ export async function resolveHumanActionAndAdvanceAsync(
   choice: string,
   opts?: { resumeLiveHeadSha?: string | null; note?: unknown }
 ): Promise<ResolveResult> {
+  // Terminal leftover: no workflow to advance and no git/gh work to run —
+  // dismiss by system up front so push_with_lease / sync_base / close on a
+  // done or closed issue never 409s or rewrites the terminal status. Muse
+  // capability keeps its dedicated branch in the sync core.
+  {
+    const pending = getHumanAction(actionId);
+    if (
+      pending?.status === "open" &&
+      pending.issueId &&
+      pending.actionType !== "muse_capability" &&
+      !isTerminalExemptHumanAction(pending) &&
+      parseHumanResolution(pending.actionType, choice)
+    ) {
+      const terminalIssue = getIssue(pending.issueId);
+      if (terminalIssue && (terminalIssue.status === "done" || terminalIssue.status === "closed")) {
+        const note = `dismissed by system: issue is already ${terminalIssue.status} (resolve "${choice}" on a terminal leftover)`;
+        return getDb().transaction((): ResolveResult => {
+          dismissHumanActionAsTerminalLeftover(actionId, note);
+          dismissOpenHumanActionsForTerminalIssue(terminalIssue.id, { note, excludeActionId: actionId });
+          return {
+            ok: true,
+            issueStatus: terminalIssue.status,
+            nextWorkItemId: null,
+            instanceCompleted: false,
+            restarted: false,
+            triggerReflect: false,
+          };
+        })();
+      }
+    }
+  }
   // NOT-221: the lease push runs before anything resolves — a failed lease must leave
   // the action open with the fresh tip, which the sync core below cannot do.
   if (choice === "push_with_lease") {
@@ -4472,6 +4537,12 @@ function resolveLegacyTerminalAction(
 
   return getDb().transaction((): ResolveResult => {
     resolveHumanAction(action.id, resolvedBy, { choice: resolution.choice });
+    if (nextStatus === "done" || nextStatus === "closed") {
+      dismissOpenHumanActionsForTerminalIssue(issue.id, {
+        note: `dismissed by system: issue moved to ${nextStatus} via legacy terminal resolution (${resolution.choice})`,
+        excludeActionId: action.id,
+      });
+    }
     appendWorkflowEvent({
       issueId: issue.id,
       workflowInstanceId: historicalInstance?.id ?? null,
@@ -4557,6 +4628,12 @@ export function abortIssue(
   const tx = getDb().transaction((): AbortTxResult => {
     const issue = getIssue(issueId)!;
     if (issue.status === "done" || issue.status === "closed") {
+      // A done/closed issue never keeps an open human action: even though
+      // this abort is otherwise a no-op, clear any non-exempt leftovers.
+      dismissOpenHumanActionsForTerminalIssue(issueId, {
+        note: `dismissed by system: issue is already ${issue.status} (abort on a terminal issue)`,
+        extraResolution: { reason: closeReason },
+      });
       return { alreadyClosed: true, issueStatus: issue.status, runningSessionIds: [] };
     }
 
@@ -4565,12 +4642,6 @@ export function abortIssue(
     for (const item of listWorkItemsForIssue(issueId)) {
       if (item.status === "pending" || item.status === "leased") {
         cancelWorkItem(item.id);
-      }
-    }
-
-    for (const action of listHumanActionsForIssue(issueId)) {
-      if (action.status === "open") {
-        resolveHumanAction(action.id, resolvedBy, { reason: closeReason });
       }
     }
 
@@ -4615,6 +4686,11 @@ export function abortIssue(
       opts.externalMergePrNumber !== issue.prNumber;
     const externallyMerged = prMerged && canTransitionIssue(issue.status, "done");
     const finalStatus = externallyMerged ? "done" : "closed";
+    // Dismiss after finalStatus is known so the note names the transition.
+    dismissOpenHumanActionsForTerminalIssue(issueId, {
+      note: `dismissed by system: issue moved to ${finalStatus} via abort (${closeReason})`,
+      extraResolution: { reason: closeReason },
+    });
     transitionIssue(issueId, finalStatus, {
       currentOwner: "system",
       currentIntent: externallyMerged
@@ -4703,6 +4779,10 @@ export function closeReadyIssue(issueId: string, closedBy: string): CloseReadyIs
       if (!issue) coded(404, "Issue not found");
       const fresh = issue as Issue;
       if (fresh.status === "done" || fresh.status === "closed") {
+        dismissOpenHumanActionsForTerminalIssue(issueId, {
+          note: `dismissed by system: issue is already ${fresh.status} (close-ready on a terminal issue)`,
+          extraResolution: { reason: "closed_by_operator" },
+        });
         return { alreadyClosed: true, issueStatus: fresh.status };
       }
       if (fresh.status !== "ready") {
@@ -4728,12 +4808,10 @@ export function closeReadyIssue(issueId: string, closedBy: string): CloseReadyIs
       // A dormant open action (e.g. on an unready `ready` row) must not outlive
       // the issue as still-actionable work — resolve it as closed, not resumed.
       let resolvedActions = 0;
-      for (const action of listHumanActionsForIssue(issueId)) {
-        if (action.status === "open") {
-          resolveHumanAction(action.id, closedBy, { reason: "closed_by_operator" });
-          resolvedActions += 1;
-        }
-      }
+      resolvedActions = dismissOpenHumanActionsForTerminalIssue(issueId, {
+        note: "dismissed by system: issue moved to closed via close-ready (closed_by_operator)",
+        extraResolution: { reason: "closed_by_operator" },
+      }).length;
       transitionIssue(issueId, "closed", {
         currentOwner: "system",
         currentIntent: "Closed by operator — will not execute",
