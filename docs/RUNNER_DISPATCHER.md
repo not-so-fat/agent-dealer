@@ -2,7 +2,7 @@
 
 Dealer attempts are submitted **directly to the agent-runner dispatcher** —
 Agent Deck has no `/api/runner/jobs` route (loopback `:1110` answers 404), so
-the production transport (`runnerCliJobClient` in
+the configured-Runner transport (`runnerCliJobClient` in
 `packages/server/src/coordinator/runner-spawn.ts`) drives the installed
 `agent-runner` CLI:
 
@@ -18,6 +18,25 @@ The Dealer-side `RunnerJobClient` interface, the persisted attempt identity
 (`dealer:<sessionId>`), the stream cursor, and the temp-ref import contract
 are unchanged.
 
+With no Runner configured (`AGENT_DEALER_RUNNER_ENABLED` and every
+`AGENT_RUNNER_*` variable unset) Dealer runs standalone: the same wire job
+is submitted to the Runner package's in-process dispatcher
+(`@not-so-fat/agent-runner/jobs`) and executed on Dealer's own host by its
+local worker, with dispatcher state under Dealer's data directory. A
+standalone user runs no extra service for this, but Dealer does need one
+Agent Deck key: set `AGENT_DEALER_DECK_KEY` (e.g. in `~/.agent-dealer/.env`)
+to a key an Agent Deck admin issued whose deck list covers every agent
+profile's deck (see "Running standalone (no Runner)" in the README). The
+local runtime stores that key in its in-process dispatcher for each job's
+deck, builds the worker with `nodeDeckOptions` against Dealer's Deck MCP
+URL so the launch entry and the pre-launch bind check carry the job's deck
+scope with the claim key, and scrubs inherited `AGENT_DECK_*` scope
+variables from the worker's parent env. With no key configured, a
+standalone submit is refused before any launch with a coded
+`deck_key_missing` error naming the deck and the fix — it never launches
+bound to Agent Deck's default deck. The attempt, import and publish paths
+are identical to the Runner path.
+
 ## Job contract v2 (NOT-1414)
 
 Dealer builds exactly the v2 job in Runner's contract: `contractVersion:
@@ -26,8 +45,15 @@ Dealer builds exactly the v2 job in Runner's contract: `contractVersion:
 narrowing is implied by `mode`), `deckId` (the frozen profile's deck UUID),
 `workspace {repository, ref, sha}`, `prompt` (with the temp-ref contract
 suffix), `model`/`effort` **omitted when unset** (never `null` — Runner
-rejects a present-but-empty value), `placement` only for a portable Mac
-developer attempt, and `audit {role, issueId, attemptId}`. There is no
+rejects a present-but-empty value), `placement: {remote: true}` only for a
+self-contained job (see Self-contained jobs below),
+`inputFiles [{path, sha256, sizeBytes}]` on a developer job whose frozen
+ticket snapshot carries files (NOT-1458: the bytes travel with the job —
+the CLI client passes one `--input-file <path>=<stored file>` per entry and
+the standalone in-process dispatcher stages them via `stageInputFile`, so
+the node delivers them into its checkout before the agent starts; reviewer,
+operator and file-free jobs carry no `inputFiles` key), and
+`audit {role, issueId, attemptId}`. There is no
 `result` field: Dealer judges its own reports.
 
 Retired v1 fields are never sent: `owner`, `grantId`, `accountId`,
@@ -41,20 +67,20 @@ its submit door. A copy of Runner's `contract/` (schema + golden/reject
 vectors) lives in this repo's `contract/` as a verbatim copy of the
 agent-runner commit recorded in `contract/SOURCE.md` (hash over the
 actual copy; nothing in it is edited to match Dealer). Runner's Dealer
-vectors are its generic v1→v2 converter outputs — they carry
-`wakeTarget`/`outboxReturn`, the `host: vps` stamp, and the full
-`audit.dealerJob` record that Dealer must not send (re-verified against
-agent-runner `main` `b08617a`/NOT-1410: `contract/` unchanged, empty
-diff from the pinned commit). The vector-equality test in
+vectors are its generic v2 shapes — they carry
+`wakeTarget`/`outboxReturn` and the full `audit.dealerJob` record that
+Dealer must not send. The vector-equality test in
 `runner-contract-v2.test.ts` therefore DERIVES its expected job from
 the verbatim `vector.job` by applying only those frozen narrowings —
-delete `wakeTarget`/`outboxReturn`, delete non-Mac `placement`, slim
-`audit.dealerJob` to `{role, issueId, attemptId}`, append the temp-ref
-prompt suffix reconstructed from the vector's workspace/mode — and
-asserts exact deep equality with `toRunnerWireJob(vector.input)`.
-There is no second Dealer-authored expected job, and no
-per-field "permitted differences" list: the derivation is the only
-permitted difference, pinned exhaustively by the deepEqual. `npm run check:runner-contract` (a CI step)
+delete `wakeTarget`/`outboxReturn`, slim `audit.dealerJob` to
+`{role, issueId, attemptId}`, append the temp-ref prompt suffix
+reconstructed from the vector's workspace/mode — and asserts exact deep
+equality with `toRunnerWireJob(vector.input)`. Both Dealer vectors are
+self-contained jobs, so their `placement: {remote: true}` survives the
+derivation unchanged. There is no second Dealer-authored expected job,
+and no per-field "permitted differences" list: the derivation is the
+only permitted difference, pinned exhaustively by the deepEqual.
+`npm run check:runner-contract` (a CI step)
 compares its hash with the pinned Runner package — a mismatch fails the
 build once the pin ships `contract/`, and until then the check prints a
 visible warning and verifies the recorded hash (see `contract/SOURCE.md`).
@@ -74,7 +100,6 @@ itself carries no owner/grant fields — see Job contract v2 above):
 | `AGENT_RUNNER_ACCOUNT_ID` | no | Forwarded to the CLI child environment when set; the v2 job carries no account field. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
-| `AGENT_DEALER_RUNNER_PORTABLE` | no | Explicit opt-in for portable (`host:mac`) placement of eligible developer coding attempts (see Placement). Off by default. |
 | `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS` | no | Runner CLI poll cadence in milliseconds, per active attempt (see Polling cadence). Default `2000`; invalid (non-numeric, non-finite, or non-positive) values fall back to the default. |
 | `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
 
@@ -105,60 +130,34 @@ poll interval, with event order and delivery intact. No attempt, silence,
 or dispatcher timeout changed; at most, timeout detection now lands on the
 next 2s tick rather than the next 250 ms tick.
 
-## Placement
+## Self-contained jobs
 
-Attempts carry no placement by default (Runner's default host). Portable
-placement is an
-explicit operator opt-in (`AGENT_DEALER_RUNNER_PORTABLE=1`): the production
-developer effect supplies the portable spawn fields
-(`portableCodingAttemptFields`) only for a developer coding attempt whose
-coordinator checkout is a managed disposable repo — operator rounds, the
-reviewer effect (control work, explicitly `portable: false`), local-path
-checkouts, and the deck-bound `muse_code` runtime never receive them and
-stay unplaced (Dealer's internal `host:vps` default; the wire job carries
-no placement). A portable attempt matches `host:mac` only when **all**
-of the following hold; unsafe portable inputs supplied directly on a spawn
-input are rejected before submission:
+Dealer holds no placement setting and never names a node or a host.
+Dealer marks a job self-contained — the wire job carries placement
+`{remote: true}` and nothing else — when the job needs no
+coordinator-local path and runs as a node CLI attempt anywhere:
 
-- role is `developer` (coding attempt) — reviewer/operator/verification
-  (control, queue and stall work) stays unplaced;
+- role is `developer` or `reviewer` (operator rounds are control work
+  and carry no placement);
 - the workspace is a disposable repo workspace: canonical `owner/repo`
-  repository plus an exact 40-hex base SHA (no coordinator local path rides
-  the job);
-- compatible capabilities are declared (`runnerCapabilities`, subset of
-  `read`/`write` — exactly what production nodes advertise; requesting
-  `agent`/`shell` or anything else is unsafe input, rejected pre-submit,
-  because the placement evaluator would leave the job unclaimable). The
-  declared capabilities stay a Dealer-side eligibility guard; the v2 wire
-  job itself carries no capabilities field;
-- the runtime runs as a node CLI attempt (`muse_code` is deck-bound and is
-  not portable).
+  repository plus an exact 40-hex base SHA (local-path checkouts carry
+  no placement);
+- the runtime is `claude_code`, `codex_local` or `cursor_local`
+  (`muse_code` is deck-bound and carries no placement).
 
-Dealer holds **no static Mac/model list** (NOT-1401 removed
-`AGENT_DEALER_RUNNER_MAC_MODELS`; setting it now has no effect). Which
-clients and models a node can run is Runner's live capability contract
-(NOT-1400): each node reports the clients/models it can actually run —
-credentials stay on the node — and Runner's placement evaluator enforces
-that eligibility against the job's launch client (`clientId`) and model
-pin. So a Mac without Meta credentials never claims an Ember
-(`muse-ember-*`) job but remains eligible for supported work, Ember jobs
-go to a capable eligible Mac, and a capability refresh on a node (for
-example Meta credentials appearing on a Mac) enables Ember there with no
-Dealer config change. Dealer sends no node pin:
-`AGENT_DEALER_RUNNER_PORTABLE=1` on an eligible managed developer attempt
-supplies only the portable fields (`portable: true`, disposable-repo
-workspace, read/write capabilities) and the wire placement
-`{host: "mac", remote: true}` — the only placement Dealer ever sends.
-Explicit host placement is never broadened — a Mac-placed job is
-never placed on a VPS node (even a model-capable one), and control,
-reviewer, operator, verification, and local-path work carries no
-placement. If no live node currently advertises a
-job's client/model, Runner leaves it queued; Dealer does not retry it
-onto an incapable node.
+Runner decides where a self-contained job runs: it is eligible on any
+capable node (leaving capability and least-busy assignment to Runner's
+live advertised client/model contract), never pinned by Dealer to a
+host or a node. If no live node currently advertises a job's
+client/model, Runner leaves it queued; Dealer does not retry it onto
+an incapable node.
 
-`host:mac` jobs carry placement `{host: "mac", remote: true}` (the remote
-opt-in the dispatcher requires for tailnet Mac nodes); every other attempt
-sends no placement and takes Runner's default host.
+Because a self-contained job may run anywhere, a build-time guard
+fails the job before submission with a coded
+`self_contained_prompt_local_path` error when its prompt contains the
+coordinator's home directory or Dealer's data directory. Developer
+and reviewer prompts therefore never print coordinator-local paths;
+they say "this checkout".
 
 ## Runner setup failures
 
@@ -219,7 +218,7 @@ polling: the reason is read from the status polls Dealer already makes.
 
 ## Unavailable-dispatcher behavior
 
-There is **no local spawn fallback**. With the dispatcher unreachable
+With a Runner configured there is **no local spawn fallback**. With the dispatcher unreachable
 (binary missing, endpoint down, CLI transport failure), submit/poll surface
 as transient errors and the existing attempt state machine keeps retrying
 the *same* deterministic job id — identity, cursor, and the full
@@ -354,9 +353,10 @@ tick — each row's `deps.spawn` is the production remote transport
 (`createRemoteSpawn` over `runnerCliJobClient` + the `agent-runner` CLI)
 submitting Dealer's real v2 jobs into the **real** pinned
 agent-runner dispatcher and node — the `@not-so-fat/agent-runner`
-devDependency pinned at `0c7d4ff66cc1185f2f0fdf518e08128cba3d8730`
-(agent-runner main, NOT-1412 #79; contains #74 contract v2, #78
-eligibility, #79 failure codes — the same commit as `contract/SOURCE.md`)
+dependency pinned at `610a01a7083366544926a8fb27e85cf89783e8df`
+(agent-runner NOT-1451 #93; contains #74 contract v2, #78 eligibility,
+#79 failure codes and self-contained placement — the same commit as
+`contract/SOURCE.md`)
 — with only the agent CLI (`claude`) stubbed on `PATH`, emitting native
 stream-json records and doing real git work in the node's real
 checkout. Each row captures the `DeveloperOutcome`/`ReviewerOutcome`
@@ -412,7 +412,7 @@ under the one-fixture scope.
 It needs Node ≥ 22.5 (Runner persists via `node:sqlite`); CI's
 `setup-node` 22.x satisfies this. The Runner package resolves like
 `scripts/check-runner-contract.mjs`: `AGENT_DEALER_RUNNER_PACKAGE_DIR`,
-else the installed devDependency, else the `agent-runner` binary on
+else the installed dependency, else the `agent-runner` binary on
 `PATH`.
 
 ## Local read-only Claude (NOT-1414)

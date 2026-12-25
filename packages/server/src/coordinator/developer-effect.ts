@@ -32,7 +32,7 @@ import {
 } from "./merge-conflict-sync.js";
 import { abortIssue, getTaskSnapshot } from "./commands.js";
 import {
-  materializeSourceAttachments,
+  prepareSourceAttachmentInputs,
   SourceAttachmentError,
 } from "./source-attachments.js";
 import { operatorCriteriaForSnapshot } from "./operator-criteria.js";
@@ -50,7 +50,6 @@ import {
   importSpawnedRunnerRef,
   isRunnerUnschedulableError,
   isRunnerSetupFailureCode,
-  portableCodingAttemptFields,
   resolveRunnerBaseSha,
   runnerFailureDiagnostic,
   runnerUnschedulableReason,
@@ -1802,24 +1801,26 @@ export async function runDeveloperEffect(
     worktreePath: shortWorktreePath(worktreePath),
   });
 
-  // NOT-364: re-materialize the FROZEN attachment manifest's durable files
-  // under `.agent-dealer-inputs/linear/` for every attempt — first, repair,
-  // and retry rounds all see the same bytes at the same prompt-listed,
-  // git-ignored path. A missing or corrupt blob fails closed (no spawn on
-  // partial inputs) instead of running the session without its ticket files.
-  try {
-    const materialized = materializeSourceAttachments(worktreePath, taskSnapshot.sourceAttachments);
-    if (materialized.length > 0) {
-      milestone("inputs.materialized", `Developer · source attachments ready (round ${round})`, {
-        files: materialized.map((m) => m.relativePath),
-      });
+  // NOT-1458: a developer attempt is submitted as a Runner job listing the
+  // frozen ticket files as input files — Dealer hands the verified stored
+  // bytes to the job at submit and never copies them into its own worktree
+  // (the node delivers them into its checkout). Every file is checked
+  // against its frozen SHA-256 here, before any job is built or submitted,
+  // with the same checks and error texts materialization always raised; a
+  // failure fails the attempt closed with no spawn. Operator rounds carry
+  // no files, and a runnerResume adopts an already-submitted job instead
+  // of submitting one.
+  let preparedInputFiles: ReturnType<typeof prepareSourceAttachmentInputs> = [];
+  if (!operatorRound && !payload.runnerResume) {
+    try {
+      preparedInputFiles = prepareSourceAttachmentInputs(taskSnapshot.sourceAttachments);
+    } catch (err) {
+      const reason =
+        err instanceof SourceAttachmentError
+          ? err.message
+          : `source attachment materialization failed: ${String(err)}`;
+      return { kind: "adapter_failure", reason };
     }
-  } catch (err) {
-    const reason =
-      err instanceof SourceAttachmentError
-        ? err.message
-        : `source attachment materialization failed: ${String(err)}`;
-    return { kind: "adapter_failure", reason };
   }
 
   // NOT-381: git-ignore the transient visual-QA directory before the session
@@ -2096,22 +2097,18 @@ export async function runDeveloperEffect(
         issueId: issue.id,
         repo: issue.repo,
         baseSha: runnerBaseSha,
-        // Runner-dispatcher placement: explicitly portable only for an
-        // eligible managed disposable-repo developer coding attempt when
-        // AGENT_DEALER_RUNNER_PORTABLE is on; every other attempt (operator
-        // rounds, local-path checkouts, muse runtime) stays host:vps.
-        ...portableCodingAttemptFields({
-          operatorRound: Boolean(operatorRound),
-          checkoutKind: checkoutResolution?.kind ?? null,
-          repo: issue.repo,
-          baseSha: runnerBaseSha,
-          runtime,
-        }),
+        // NOT-1452: Dealer holds no placement setting. The wire builder
+        // declares this job self-contained (placement {remote: true})
+        // when it is a managed-repo coding attempt on a node CLI
+        // runtime; operator rounds, local-path checkouts and muse_code
+        // carry no placement.
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,
         runnerCursor: payload.runnerResume?.cursor ?? null,
         runnerPriorLogPath: payload.runnerResume?.priorLogPath ?? null,
         runnerSawQueued: payload.runnerResume?.sawQueued ?? null,
+        // NOT-1458: the frozen ticket files ride this developer job.
+        ...(preparedInputFiles.length > 0 ? { inputFiles: preparedInputFiles } : {}),
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
@@ -2175,6 +2172,13 @@ export async function runDeveloperEffect(
     // here on (usage, receipt, push, PR verify, checks poll) is post-spawn and must
     // not be mislabeled as a session that could not start.
     sessionStarted = true;
+    // NOT-1458: the job was accepted with its frozen files — record the
+    // inputs milestone now (Dealer no longer materializes them locally).
+    if (preparedInputFiles.length > 0) {
+      milestone("inputs.materialized", `Developer · source attachments ready (round ${round})`, {
+        files: preparedInputFiles.map((m) => m.path),
+      });
+    }
     // NOT-1315 repair: fence publication on the current lease token BEFORE
     // importing the Runner ref (or any later push/PR). A lease lost while the
     // Runner job ran — heartbeat abort still pending — makes this completion

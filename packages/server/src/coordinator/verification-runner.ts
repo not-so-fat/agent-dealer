@@ -120,7 +120,18 @@ export function setVerificationRunnerClientForTests(client: VerificationRunnerCl
  */
 export function getVerificationRunnerClient(_repoPath?: string | null): VerificationRunnerClient {
   if (verificationClientOverride) return verificationClientOverride;
-  return getRunnerJobClient();
+  // NOT-1452: `getRunnerJobClient` now selects the in-process standalone
+  // client when no Runner is configured — but that client runs
+  // developer/reviewer/operator *attempt* jobs only (its worker launches
+  // an agent from the prompt; it has no trusted command-executor role).
+  // Verification jobs must never ride it: they would either launch an
+  // agent to grade its own homework or spawn build commands on the
+  // coordinator host, both of which NOT-1303 forbids. Verification stays
+  // on the shared remote transport (fail-closed until Runner ships a
+  // trusted executor role); only an injected test double — never the
+  // standalone local client — is honoured from `getRunnerJobClient`.
+  const client = getRunnerJobClient();
+  return client.localStandalone ? httpVerificationRunnerClient : client;
 }
 
 // ---------------------------------------------------------------------------

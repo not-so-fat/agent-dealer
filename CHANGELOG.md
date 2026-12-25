@@ -4,6 +4,30 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.8.0 — 2026-12-25
+
+Dealer declares self-contained jobs and runs standalone with no Runner; capped-account rerouting and merge-sync fixes
+
+### Changes
+
+- ci: keep visual.yml artifacts for 7 days (#411)
+- NOT-1452: agent-dealer: Dealer declares self-contained jobs, holds no placement setting, and runs standalone with no Runner (#410)
+- NOT-1455: stop file-attached developer attempts before the Runner job (#406)
+- NOT-1442: agent-dealer: Stop reading Agent Deck's deck lists; an agent's deck is set by an admin (#401)
+- NOT-1467: per-repo post-sync checks bound for merge-conflict sync (#409)
+- NOT-1466: Dealer: automatic developer fallback never selects Muse Dev (#408)
+- NOT-1454: Dealer: a developer item claimed while its developer's cap is already known switches to a healthy developer, never onto the reviewer's profile (#405)
+- NOT-1450: reroute pre-spawn capped reviewer claims to healthy fallback (#404)
+- NOT-1448: Dealer: a review deferred on a usage-capped reviewer releases its admission slot (#403)
+- Re-sync a clean stale base after the one post-approval sync instead of holding (#402)
+- Serialize auto-merge finalizers FIFO per repository (NOT-1422) (#400)
+
+### Breaking changes
+
+- **Dealer declares self-contained jobs; there is no placement setting.** `AGENT_DEALER_RUNNER_PORTABLE` now has no effect (the variable is retired and ignored). Eligible developer and reviewer jobs carry placement `{remote: true}` and Runner decides where they run — Dealer never sends a host. Standalone Dealer (no Runner configured) runs attempts locally again on its own host through the in-process Runner dispatcher and worker, with nothing to set and no extra service (NOT-1452). Standalone attempts use the host's existing `gh` login token in any format a default `gh auth login` issues (the token never leaves the host), and require Node >= 22.5.0 (the local durable job queue uses `node:sqlite`); `engines` now says so.
+
+- **Removed `GET /api/agent-deck/decks` and `GET /api/agent-deck/decks/:deckId/playbooks`** (now `404`). Dealer no longer reads Agent Deck's deck lists: an agent's deck (UUID plus a caller-supplied `deckName` on `POST`/`PATCH /api/agents`) is set by an admin through box setup (`DEALER_AGENT_DECK`) and is read-only on the Agents page. Agent health replaces `deck_unauthorized` with `deck_refused`, derived from Runner's `deck_bind_failed` / `deck_key_missing` refusals, and `GET /api/agent-deck/status` no longer reports `deckCount` / `deckAccessError` fields (NOT-1442).
+
 ## 1.7.6 — 2026-12-24
 
 Dealer honours Runner-reported usage caps instead of leaving jobs queued

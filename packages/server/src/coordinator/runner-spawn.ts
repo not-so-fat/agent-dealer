@@ -2,16 +2,16 @@ import { RunnerSilence } from "./session-timeouts.js";
 // packages/server/src/coordinator/runner-spawn.ts
 //
 // NOT-1302: run Dealer attempts via leased Runner jobs behind a flag.
-// NOT-1315: the flag now gates *remote access*, not local fallback. Attempts
-// require the Runner: with `AGENT_DEALER_RUNNER_ENABLED=1` the developer /
-// reviewer / operator `deps.spawn` seam submits a contract-v2 Runner job
-// (NOT-1414); without it
-// the dispatchers fail closed with a coded `runner_required` error and no
-// local child is ever spawned (remote access stays OFF by default —
-// NOT-1288's posture — but local worker execution no longer exists as a
-// fallback). An enabled-but-unreachable Runner leaves the attempt queued /
-// recoverable on its persisted job id (transient submit/poll retries below),
-// never silently local.
+// NOT-1452: Dealer declares jobs and holds no placement setting. With
+// `AGENT_DEALER_RUNNER_ENABLED=1` the developer / reviewer / operator
+// `deps.spawn` seam submits a contract-v2 Runner job to the configured
+// Runner (NOT-1414); with no Runner configured (standalone Dealer) the
+// same job runs on Dealer's own host through the in-process
+// `@not-so-fat/agent-runner` dispatcher + local worker
+// (`createLocalRunnerJobClient` below) — no setting, no extra service.
+// A self-contained job (managed-repo developer/reviewer attempt on a
+// node CLI runtime) carries `placement: {remote: true}` and Runner
+// decides where it runs; Dealer never sends a host.
 //
 // Dispatcher transport (direct Runner submission): Deck 3.0.0 has no
 // `/api/runner/jobs` route (loopback :1110 answers 404), so the production
@@ -20,10 +20,9 @@ import { RunnerSilence } from "./session-timeouts.js";
 // `runnerCliJobClient` below and docs/RUNNER_DISPATCHER.md). The Dealer
 // `RunnerJobClient` interface and the attempt state machine are unchanged;
 // only the wire mapping to the Runner v2 job contract (`contract/` in this
-// repo, copied from agent-runner) is new. Placement: attempts default to
-// the Runner's default host; an explicitly portable developer coding
-// attempt with a disposable repo workspace and compatible capabilities
-// matches `host:mac` (see `resolveRunnerPlacement`).
+// repo, copied from agent-runner) is new. Dealer marks a self-contained
+// job with placement `{remote: true}` and Runner decides where it runs
+// (NOT-1451/NOT-1452); every other job carries no placement.
 //
 // The job carries the temp-ref contract from NOT-1301: the disposable worker
 // may write only `refs/heads/runner/<issue>/<attempt>` — the Runner node's
@@ -58,11 +57,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
+import { getDataDir } from "../db/index.js";
 import {
   cleanupRunnerAttemptForCheckout,
   importRunnerAttemptForCheckout,
   type IssueRepoResolution,
 } from "../adapters/managed-repo.js";
+import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
 import {
   RUNNER_PLACEMENT_METADATA_KEY,
   RUNNER_REQUIRED_PLACEMENT,
@@ -83,48 +84,14 @@ const runGit = promisify(execFile);
 
 export const RUNNER_ENABLED_ENV = "AGENT_DEALER_RUNNER_ENABLED";
 
-/** Remote placement is opt-in; anything but an explicit truthy value is off. */
+/** Remote placement is opt-in; anything but an explicit truthy value is off.
+ * With it off, Dealer runs attempts on its own host (standalone). */
 export function isRemoteRunnerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[RUNNER_ENABLED_ENV]?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
-/** NOT-1315: coded failure for an attempt dispatched with the Runner off. */
-export const RUNNER_REQUIRED_CODE = "runner_required";
-
-/**
- * NOT-1315: attempts require the Runner. Thrown before any child exists and
- * before any Runner contact when `AGENT_DEALER_RUNNER_ENABLED` is not an
- * explicit truthy value — the attempt stays queued/recoverable at Dealer
- * policy level instead of falling back to a local CLI spawn.
- */
-export class RunnerRequiredError extends Error {
-  readonly code = RUNNER_REQUIRED_CODE;
-  constructor(
-    message = `runner_required: attempts require the Runner (${RUNNER_ENABLED_ENV}=1); local worker execution was removed (NOT-1315)`
-  ) {
-    super(message);
-    this.name = "RunnerRequiredError";
-  }
-}
-
-/** Fail closed unless remote placement was explicitly enabled. */
-export function assertRemoteRunnerEnabled(env: NodeJS.ProcessEnv = process.env): void {
-  if (!isRemoteRunnerEnabled(env)) throw new RunnerRequiredError();
-}
-
 export type RunnerJobRole = "developer" | "reviewer" | "operator" | "verification";
-export type RunnerPlacement = "host:mac" | "host:vps";
-
-/** Capabilities a portable (`host:mac`) attempt may declare. Anything else is
- * unsafe portable input: a node advertises a fixed capability set, and an
- * undeclared/unknown requirement would either never fit or silently widen
- * the job beyond a disposable coding attempt. The production node service
- * enrolls with exactly `read`/`write` (agent-runner `service.js`), and the
- * Runner placement evaluator rejects a job when any requested capability
- * is absent — so `agent`/`shell` here would make a portable attempt
- * unclaimable on every real node. */
-export const PORTABLE_RUNNER_CAPABILITIES: readonly string[] = ["read", "write"];
 
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
@@ -159,114 +126,57 @@ export function canonicalRunnerRepository(repo: string | null | undefined): stri
   return `${match[1]}/${match[2]}`.toLowerCase();
 }
 
-export interface RunnerPlacementInput {
-  role: RunnerJobRole;
-  portable?: boolean | null;
-  runnerWorkspace?: "disposable-repo" | "local-path" | null;
-  runnerCapabilities?: string[] | null;
-  runtime?: Runtime | string | null;
-  repo?: string | null;
-  baseSha?: string | null;
-}
+/**
+ * NOT-1452: a job is self-contained when Dealer can declare it without any
+ * coordinator-local path and it runs as a node CLI attempt anywhere:
+ * developer or reviewer role (operator rounds are control work on the
+ * dispatcher's host), a canonical `owner/repo` workspace at an exact
+ * 40-hex SHA, and a node-runnable runtime (`muse_code` is deck-bound).
+ * Self-contained jobs carry placement `{remote: true}` — Dealer declares
+ * the job self-contained and Runner decides where it runs. Dealer never
+ * sends a host and holds no placement setting.
+ */
+export const SELF_CONTAINED_RUNTIMES: readonly string[] = ["claude_code", "codex_local", "cursor_local"];
 
-function assertRunnerCapabilities(capabilities: string[] | null | undefined, portable: boolean): string[] {
-  const caps = capabilities ?? [];
-  if (portable && caps.length === 0) {
-    throw new Error(
-      "unsafe portable runner placement: portable attempts must declare compatible capabilities (runnerCapabilities)"
-    );
-  }
-  for (const cap of caps) {
-    if (typeof cap !== "string" || !PORTABLE_RUNNER_CAPABILITIES.includes(cap)) {
-      throw new Error(`unsafe portable runner placement: incompatible capability ${JSON.stringify(cap)}`);
-    }
-  }
-  return [...caps];
+export function isSelfContainedRunnerJob(job: Pick<RunnerJobV1, "role" | "repo" | "baseSha" | "runtime">): boolean {
+  if (job.role !== "developer" && job.role !== "reviewer") return false;
+  if (!job.runtime || !SELF_CONTAINED_RUNTIMES.includes(job.runtime)) return false;
+  if (!canonicalRunnerRepository(job.repo ?? null)) return false;
+  if (!job.baseSha || !SHA40_RE.test(job.baseSha)) return false;
+  return true;
 }
 
 /**
- * Resolve the Runner placement label for an attempt. Default (and every
- * control-plane shape) is `host:vps`: reviewer/operator/verification work,
- * queue/stall handling, and anything touching a coordinator local path stay
- * on the VPS. Only an *explicitly portable* developer coding attempt — a
- * disposable repo workspace (canonical repo + exact base SHA) with declared
- * compatible capabilities on a node-runnable runtime — matches `host:mac`;
- * unsafe portable inputs throw before any submission instead of silently
- * widening or misplacing the attempt.
+ * NOT-1452 build-time guard: a self-contained job may run on any capable
+ * node, so its prompt must not name this coordinator's home directory or
+ * Dealer data directory — a node elsewhere could not resolve such a path,
+ * and a prompt that depends on one is not self-contained. Throws a coded
+ * error before the job is submitted (no dispatcher contact).
  */
-export function resolveRunnerPlacement(input: RunnerPlacementInput): RunnerPlacement {
-  if (input.portable !== true) {
-    assertRunnerCapabilities(input.runnerCapabilities, false);
-    return "host:vps";
+export class SelfContainedPromptLocalPathError extends Error {
+  readonly code = "self_contained_prompt_local_path";
+  constructor(detail: string) {
+    super(`self_contained_prompt_local_path: self-contained job prompt contains ${detail}`);
+    this.name = "SelfContainedPromptLocalPathError";
   }
-  const unsafe = (reason: string): never => {
-    throw new Error(`unsafe portable runner placement: ${reason}`);
-  };
-  if (input.role !== "developer") unsafe(`only developer coding attempts may be portable, got role ${input.role}`);
-  if (input.runnerWorkspace !== "disposable-repo") {
-    unsafe(
-      `portable attempts require runnerWorkspace="disposable-repo" (got ${input.runnerWorkspace ?? "missing"}); local-path work stays pinned to host:vps`
-    );
+}
+
+export function assertSelfContainedPrompt(
+  job: Pick<RunnerJobV1, "role" | "repo" | "baseSha" | "runtime" | "prompt">,
+  dirs: { homeDir: string; dataDir: string }
+): void {
+  if (!isSelfContainedRunnerJob(job)) return;
+  const prompt = job.prompt ?? "";
+  for (const [label, dir] of [["the coordinator home directory", dirs.homeDir], ["Dealer's data directory", dirs.dataDir]] as const) {
+    if (dir && prompt.includes(dir)) throw new SelfContainedPromptLocalPathError(label);
   }
-  if (!canonicalRunnerRepository(input.repo ?? null)) unsafe("portable attempts require a disposable repo workspace (canonical owner/repo)");
-  if (!input.baseSha || !SHA40_RE.test(input.baseSha)) unsafe("portable attempts require an exact 40-hex base SHA for the disposable checkout");
-  if (!input.runtime || input.runtime === "muse_code") unsafe(`runtime ${input.runtime ?? "null"} does not run as a portable node CLI attempt`);
-  assertRunnerCapabilities(input.runnerCapabilities, true);
-  return "host:mac";
 }
 
-export const RUNNER_PORTABLE_ENV = "AGENT_DEALER_RUNNER_PORTABLE";
-
-/** Portable (`host:mac`) placement is an explicit operator opt-in. */
-export function isPortableRunnerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = env[RUNNER_PORTABLE_ENV]?.trim().toLowerCase();
-  return raw === "1" || raw === "true" || raw === "yes";
+/** Directories a self-contained prompt must never name (NOT-1452 guard). */
+function runnerPromptGuardDirs(): { homeDir: string; dataDir: string } {
+  return { homeDir: os.homedir(), dataDir: getDataDir() };
 }
 
-export interface PortableCodingAttemptInput {
-  /** Operator rounds are control work and stay pinned to host:vps. */
-  operatorRound?: boolean | null;
-  /** Coordinator checkout class: only a managed (disposable repo) checkout is portable. */
-  checkoutKind?: "managed" | "legacy_local" | null;
-  repo?: string | null;
-  baseSha?: string | null;
-  runtime?: Runtime | string | null;
-}
-
-/**
- * Production portable opt-in for the developer effect: returns the spawn
- * fields that explicitly request `host:mac` placement only when the
- * operator enabled portable attempts AND this attempt is an eligible
- * developer coding attempt (managed disposable-repo checkout, canonical
- * repo, exact base SHA, node-runnable runtime). Anything else returns no
- * fields, so the attempt stays pinned to `host:vps` — portable fields are
- * never supplied for reviewer/operator/control or local-path work.
- *
- * NOT-1401: Dealer carries no per-node model inventory. Which Macs can run
- * which client/model is Runner's live advertised capability contract
- * (NOT-1400): nodes report the clients/models they can actually run and
- * the Runner placement evaluator enforces eligibility, so a Mac without
- * Meta credentials simply never claims an Ember job but stays eligible
- * for supported work, and a capability refresh on that Mac enables Ember
- * there with no Dealer config change. Dealer therefore sends no node pin;
- * the `host:mac` label plus the job's client/model are the routing inputs.
- */
-export function portableCodingAttemptFields(
-  input: PortableCodingAttemptInput,
-  env: NodeJS.ProcessEnv = process.env
-): { portable: true; runnerWorkspace: "disposable-repo"; runnerCapabilities: string[] } | Record<string, never> {
-  if (!isPortableRunnerEnabled(env) || input.operatorRound === true) return {};
-  if (input.checkoutKind !== "managed") return {};
-  if (!canonicalRunnerRepository(input.repo ?? null)) return {};
-  if (!input.baseSha || !SHA40_RE.test(input.baseSha)) return {};
-  const { runtime } = input;
-  if (runtime !== "claude_code" && runtime !== "codex_local" && runtime !== "cursor_local") return {};
-  return {
-    portable: true,
-    runnerWorkspace: "disposable-repo",
-    runnerCapabilities: [...PORTABLE_RUNNER_CAPABILITIES],
-  };
-}
 export type RunnerJobStatus =
   | "queued"
   | "running"
@@ -309,10 +219,13 @@ export interface RunnerJobV1 {
   expectedSha?: string;
   /** Verification jobs only: the coordinator-decided command list. */
   commands?: string[];
-  /** Dispatcher placement label resolved at build time (default host:vps). */
-  placement?: RunnerPlacement;
-  /** Declared Runner capabilities (required for host:mac placement). */
-  capabilities?: string[];
+  /**
+   * NOT-1458: developer jobs only — the frozen ticket files the node
+   * delivers into its checkout before the agent starts. `storedPath` is
+   * Dealer-local bytes handed to Runner at submit; only
+   * `{path, sha256, sizeBytes}` rides the wire job.
+   */
+  inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
 }
 
 export interface RunnerJobResult {
@@ -351,8 +264,13 @@ export interface RunnerJobView {
   error: string | null;
 }
 
-/** The Runner transport. Tests inject a double; production uses HTTP below. */
+/** The Runner transport. Tests inject a double; production uses the CLI
+ * client (Runner configured) or the in-process local client (standalone). */
 export interface RunnerJobClient {
+  /** True only for the standalone in-process client (NOT-1452): its jobs
+   * run on this host, so the base-pin publish applies exactly as for the
+   * configured-Runner CLI client. Injected test doubles never set it. */
+  readonly localStandalone?: boolean;
   submit(job: RunnerJobV1): Promise<RunnerJobView>;
   get(jobId: string, cursor: number): Promise<RunnerJobView>;
   cancel(jobId: string): Promise<void>;
@@ -746,16 +664,12 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
       `unsupported runtime ${JSON.stringify(job.runtime ?? null)}: cannot map to a Runner launch runtime (clientId)`
     );
   }
-  const placement: RunnerPlacement = job.placement ?? "host:vps";
-  if (placement === "host:mac" && job.role !== "developer") {
-    throw new Error(`unsafe portable runner placement: only developer coding attempts may target host:mac, got role ${job.role}`);
-  }
-  // Declared capabilities still guard unsafe portable inputs at build
-  // time (see resolveRunnerPlacement); v2 carries no capabilities field —
-  // placement is the only routing input beyond client/model. No node pin
-  // (NOT-1401): the host routes to Macs and Runner's placement evaluator
-  // enforces each node's live client/model capabilities (NOT-1400).
-  assertRunnerCapabilities(job.capabilities, placement === "host:mac");
+  // NOT-1452: Dealer declares a self-contained job by carrying
+  // placement {remote: true} — Runner then runs it on any capable node
+  // (least busy first, NOT-1451). Dealer never sends a host. Every other
+  // job carries no placement and takes Runner's default host.
+  const selfContained = isSelfContainedRunnerJob(job);
+  assertSelfContainedPrompt(job, runnerPromptGuardDirs());
   const mode: "edit" | "readonly" = job.jobProfile === "edit" ? "edit" : "readonly";
   const repository = canonicalRunnerRepository(job.repo);
   const tempBranch = job.ref.startsWith("refs/heads/") ? job.ref.slice("refs/heads/".length) : job.ref;
@@ -790,10 +704,23 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     prompt: job.prompt + runnerTempRefContract(job),
     ...(wireModel ? { model: wireModel } : {}),
     ...(wireEffort ? { effort: wireEffort } : {}),
-    // Placement rides only a Mac developer attempt; every other attempt
-    // takes Runner's default host. No `result`: Dealer judges its own
-    // reports. Permission narrowing is implied by `mode`.
-    ...(placement === "host:mac" ? { placement: { host: "mac", remote: true } } : {}),
+    // Placement rides only a self-contained job (NOT-1452): Dealer
+    // declares the job self-contained and Runner decides where it runs.
+    // No `result`: Dealer judges its own reports. Permission narrowing
+    // is implied by `mode`.
+    ...(selfContained ? { placement: { remote: true } } : {}),
+    // NOT-1458: a developer job lists its frozen ticket files; Runner
+    // delivers the staged bytes into the node's checkout at these paths.
+    // Reviewer, operator and file-free jobs carry no `inputFiles` key.
+    ...(job.role === "developer" && job.inputFiles && job.inputFiles.length > 0
+      ? {
+          inputFiles: job.inputFiles.map((f) => ({
+            path: f.path,
+            sha256: f.sha256,
+            sizeBytes: f.sizeBytes,
+          })),
+        }
+      : {}),
     audit: {
       role: job.role,
       issueId: job.issueId,
@@ -1254,7 +1181,8 @@ async function enrichRunnerView(
  * codes only — never the job prompt or any credential material. An
  * unavailable dispatcher surfaces as `RunnerTransientError` so the existing
  * state machine keeps the attempt queued/recoverable on its persisted job
- * id; there is no local spawn fallback.
+ * id. (Standalone Dealer never reaches this client: with no Runner
+ * configured, `getRunnerJobClient` returns the in-process local client.)
  */
 export const runnerCliJobClient: RunnerJobClient = {
   async submit(job) {
@@ -1267,7 +1195,19 @@ export const runnerCliJobClient: RunnerJobClient = {
       // The job file carries the prompt: private (0600) and removed after
       // the invocation, passsed by path in argv — never via a shell string.
       fs.writeFileSync(jobPath, JSON.stringify(wire), { mode: 0o600 });
-      const { stdout } = await runRunnerCli(config, ["submit", "--job", jobPath]);
+      // NOT-1458: the frozen ticket files travel with the job — one
+      // `--input-file <path>=<stored file>` per declared entry; the CLI
+      // stages the local bytes with the dispatcher under its claim fence.
+      const submitArgs = ["submit", "--job", jobPath];
+      if (job.role === "developer" && job.inputFiles) {
+        for (const f of job.inputFiles) {
+          if (!f.storedPath) {
+            throw new Error(`runner input file ${f.path} has no stored bytes to submit`);
+          }
+          submitArgs.push("--input-file", `${f.path}=${f.storedPath}`);
+        }
+      }
+      const { stdout } = await runRunnerCli(config, submitArgs);
       const payload = parseCliJson(stdout, "submit");
       return enrichRunnerView(viewFromWire(job.jobId, payload, 0, submittedContextOf(job)), submittedContextOf(job));
     } finally {
@@ -1302,6 +1242,496 @@ export const runnerCliJobClient: RunnerJobClient = {
  */
 export const httpRunnerJobClient: RunnerJobClient = runnerCliJobClient;
 
+// ---------------------------------------------------------------------------
+// NOT-1452 standalone mode: with no Runner configured, the same contract-v2
+// job runs on Dealer's own host through the Runner package's in-process
+// JobDispatcher (`@not-so-fat/agent-runner/jobs`) and local worker
+// (`createLocalWorker`) — no sockets, no grants, no dispatcher address to
+// configure. State (dispatcher DB, node scratch) lives under Dealer's data
+// directory. One job shape serves both paths: `toRunnerWireJob` builds the
+// wire job, the dispatcher validates/stores it, a pull node enrolled on the
+// in-process dispatcher claims it, and the local worker prepares the
+// disposable workspace, runs the runtime CLI adapter, and fenced-pushes
+// the temp ref exactly as a configured-Runner node does — so the
+// coordinator's import/publish path is identical. The Runner package is
+// loaded lazily (dynamic import) so importing this module never requires
+// it; it is a server dependency and the modules' construction is the
+// first touch of `node:sqlite`.
+// ---------------------------------------------------------------------------
+
+/** Options for the standalone local client. Production passes none;
+ * fixtures inject their git transport / credential provider / env. */
+export interface LocalRunnerJobClientOpts {
+  /** Root for dispatcher DB + worker scratch (default: `<dataDir>/runner-local`). */
+  rootDir?: string;
+  /** Environment the launch adapters and capability discovery read
+   * (default: `process.env`). */
+  parentEnv?: NodeJS.ProcessEnv;
+  /** Enrolled capability view (default: real discovery over `parentEnv`). */
+  capabilitiesView?: unknown;
+  /** Workspace-preparer credential provider (default: the host's
+   * `gh auth token` provider, `defaultLocalRunnerCredentialProvider`). */
+  credentialProvider?: unknown;
+  /** Workspace-preparer git runner (default: the production spawn runner). */
+  runGit?: unknown;
+  /** Claim poll cadence while idle (default 100ms). */
+  pollMs?: number;
+  /** NOT-1471: the standalone Deck key — one Agent Deck key whose deck
+   * list covers every agent's deck. Default: `AGENT_DEALER_DECK_KEY` in
+   * the client environment (`~/.agent-dealer/.env` in production). The
+   * key is stored only in the local dispatcher's key store and reaches
+   * the worker on the claim; it never rides the wire job. */
+  deckKey?: string;
+  /** NOT-1471: Deck MCP endpoint for the local worker's Deck binding.
+   * Default: Dealer's own Deck MCP URL (`getAgentDeckMcpUrl()`). */
+  deckMcpUrl?: string;
+}
+
+/** NOT-1471: where standalone Dealer reads its one Agent Deck key. */
+export const DEALER_DECK_KEY_ENV = "AGENT_DEALER_DECK_KEY";
+
+/**
+ * NOT-1471: Deck scope variables a standalone worker must never inherit
+ * from Dealer's own process env. When Dealer itself runs inside a Deck
+ * session (started from a leader/worker shell), `AGENT_DECK_ID` /
+ * `AGENT_DECK_WORKSPACE_ROOT` name THAT session's deck — inheriting them
+ * bound the worker to the wrong deck. The launch adapter sets the
+ * correct job-scope values itself from the job spec; these names are
+ * scrubbed from the parent env handed to discovery/adapters so the
+ * inherited values can never win.
+ */
+export const STANDALONE_DECK_SCOPE_ENV_KEYS = [
+  "AGENT_DECK_ID",
+  "AGENT_DECK_DECK_ID",
+  "AGENT_DECK_WORKSPACE",
+  "AGENT_DECK_WORKSPACE_ROOT",
+  "AGENT_DECK_RUN_TOKEN",
+] as const;
+
+export function scrubStandaloneDeckScopeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const scrubbed: NodeJS.ProcessEnv = { ...env };
+  for (const key of STANDALONE_DECK_SCOPE_ENV_KEYS) delete scrubbed[key];
+  return scrubbed;
+}
+
+/**
+ * NOT-1471: the configured standalone Deck key — explicit option first,
+ * then `AGENT_DEALER_DECK_KEY` in the client environment. Null when unset
+ * (blank counts as unset). The value is a secret: callers must never log
+ * it or place it on the wire job/prompt/events.
+ */
+export function resolveStandaloneDeckKey(opts: LocalRunnerJobClientOpts = {}): string | null {
+  const direct = typeof opts.deckKey === "string" ? opts.deckKey.trim() : "";
+  if (direct) return direct;
+  const env = opts.parentEnv ?? process.env;
+  const fromEnv = typeof env[DEALER_DECK_KEY_ENV] === "string" ? env[DEALER_DECK_KEY_ENV]!.trim() : "";
+  return fromEnv || null;
+}
+
+/**
+ * NOT-1471: standalone Dealer has no Deck key for the job's deck. The
+ * attempt is refused before any CLI launch — launching anyway would bind
+ * whatever deck the host's Agent Deck defaults to, which is how the
+ * 1.8.0 smoke silently ran against the wrong deck. The message names
+ * the deck UUID and the fix; it never carries key material (there is
+ * none configured).
+ */
+export class StandaloneDeckKeyMissingError extends Error {
+  readonly code = "deck_key_missing";
+  readonly deckId: string;
+  constructor(deckId: string) {
+    super(
+      `deck_key_missing: standalone Dealer holds no Deck key for deck ${deckId}; ` +
+      `set ${DEALER_DECK_KEY_ENV} in Dealer's environment (e.g. ~/.agent-dealer/.env) to an Agent Deck key ` +
+      `whose deck list covers ${deckId} — refusing to launch a worker bound to Agent Deck's default deck`
+    );
+    this.name = "StandaloneDeckKeyMissingError";
+    this.deckId = deckId;
+  }
+}
+
+interface LocalRunnerRuntime {
+  dispatcher: any;
+  pull: any;
+  workers: Map<string, any>;
+  running: Set<Promise<unknown>>;
+  timer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+  /** Largest single stageInputFile piece the pinned Runner accepts. */
+  inputFileChunkBytes: number;
+}
+
+const LOCAL_PRINCIPAL = { ownerId: "dealer-local" } as const;
+const LOCAL_NODE_ID = "dealer-local-node";
+
+async function importRunnerModule(spec: string): Promise<any> {
+  // Variable specifier: resolved by Node from this package's
+  // node_modules at runtime; keeps the (untyped) JS package out of the
+  // type-checker's module graph.
+  return import(/* @vite-ignore */ spec);
+}
+
+/**
+ * The standalone local runtime loads `@not-so-fat/agent-runner/jobs`,
+ * whose durable queue persists through `node:sqlite` (added in Node
+ * 22.5.0). Dealer's `engines` floor says so; this guard turns a runtime
+ * that ignored `engines` (e.g. `--ignore-engines`, a tarball install)
+ * into a coded, actionable error at first standalone use instead of an
+ * opaque module-load failure deep inside the Runner package.
+ */
+export function assertLocalRunnerNodeSupported(nodeVersion: string = process.version): void {
+  const parts = /^v?(\d+)\.(\d+)\.(\d+)/.exec(nodeVersion.trim());
+  const actual: [number, number, number] = parts
+    ? [Number(parts[1]), Number(parts[2]), Number(parts[3])]
+    : [0, 0, 0];
+  const minimum: [number, number, number] = [22, 5, 0];
+  const tooOld = actual[0] !== minimum[0]
+    ? actual[0] < minimum[0]
+    : actual[1] !== minimum[1]
+      ? actual[1] < minimum[1]
+      : actual[2] < minimum[2];
+  if (tooOld) {
+    const err = new Error(
+      `standalone local Runner requires Node >= 22.5.0 (node:sqlite durable job queue); ` +
+      `this runtime is ${nodeVersion} — upgrade Node or configure a Runner (AGENT_DEALER_RUNNER_ENABLED=1) so attempts submit remotely`
+    ) as Error & { code?: string };
+    err.code = "runner_local_node_unsupported";
+    throw err;
+  }
+}
+
+export function defaultLocalRunnerCredentialProvider(env: NodeJS.ProcessEnv): (req: any) => Promise<any> {
+  // The host's own `gh` login token, used only by this host's local
+  // workspace preparer (clone + fenced push) — in standalone mode the
+  // token never leaves the host, so any token format a default
+  // `gh auth login` yields is accepted: the OAuth `gho_…` token it
+  // issues by default, a classic `ghp_…` PAT (accepted everywhere else
+  // in Dealer), the other `gh[pousr]_` families, and fine-grained
+  // `github_pat_…` PATs. (A remote Runner node narrows this to
+  // fine-grained tokens because its credential crosses to the node;
+  // standalone has no crossing to guard.)
+  return async ({ repository, ref, sha, mode }: any) => {
+    const canPush = mode === "edit";
+    if (canPush && !/^runner\/[^/]+\/[^/]+$/.test(ref)) {
+      const err = new Error("edit jobs require a runner/<issue>/<session> branch") as Error & { code?: string };
+      err.code = "workspace_push_denied";
+      throw err;
+    }
+    const ghEnv: NodeJS.ProcessEnv = { GH_PROMPT_DISABLED: "1" };
+    for (const key of ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) {
+      if (env[key]) ghEnv[key] = env[key];
+    }
+    let token = "";
+    try {
+      const { stdout } = await promisify(execFile)("gh", ["auth", "token", "--hostname", "github.com"], { env: ghEnv, encoding: "utf8" });
+      token = String(stdout).trim();
+    } catch {
+      token = "";
+    }
+    if (!/^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+$/.test(token)) {
+      const err = new Error("configure the host's gh login (`gh auth login`) so a GitHub token is available to standalone attempts") as Error & { code?: string };
+      err.code = "workspace_auth_failed";
+      throw err;
+    }
+    return { repository, ref, sha, canPush, token };
+  };
+}
+
+async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<LocalRunnerRuntime> {
+  assertLocalRunnerNodeSupported();
+  const [jobsMod, leasesMod, nodeMod, adaptersMod, workspaceMod, protocolMod, serviceMod] = await Promise.all([
+    importRunnerModule("@not-so-fat/agent-runner/jobs"),
+    importRunnerModule("@not-so-fat/agent-runner/leases"),
+    importRunnerModule("@not-so-fat/agent-runner/node"),
+    importRunnerModule("@not-so-fat/agent-runner/adapters"),
+    importRunnerModule("@not-so-fat/agent-runner/workspace"),
+    importRunnerModule("@not-so-fat/agent-runner/protocol"),
+    importRunnerModule("@not-so-fat/agent-runner/service"),
+  ]);
+  // NOT-1471: scrub Dealer's own Deck scope env before it reaches
+  // capability discovery or any launch adapter — inherited
+  // AGENT_DECK_ID / AGENT_DECK_WORKSPACE_ROOT would bind the worker to
+  // Dealer's deck instead of the job's deck.
+  const parentEnv = scrubStandaloneDeckScopeEnv(opts.parentEnv ?? process.env);
+  const rootDir = opts.rootDir ?? path.join(getDataDir(), "runner-local");
+  const scratchRoot = path.join(rootDir, "scratch");
+  fs.mkdirSync(scratchRoot, { recursive: true });
+  const dispatcher = jobsMod.createJobDispatcher({ path: path.join(rootDir, "dispatcher.db") });
+  const capabilitiesView =
+    opts.capabilitiesView ?? adaptersMod.discoverLocalCapabilities({ env: parentEnv });
+  const enrolment = await dispatcher.createEnrolmentToken({ nodeId: LOCAL_NODE_ID });
+  const snapshot = () => ({
+    os: `${process.platform}/${process.arch}`,
+    labels: {},
+    runnerVersion: protocolMod.PROTOCOL_VERSION,
+    runtimeCapabilities: capabilitiesView,
+  });
+  const pull = leasesMod.createPullNode({
+    dispatcher,
+    nodeId: LOCAL_NODE_ID,
+    enrolmentToken: enrolment.enrolmentToken,
+    enrol: {
+      capabilities: ["read", "write"],
+      labels: {},
+      os: `${process.platform}/${process.arch}`,
+      runnerVersion: protocolMod.PROTOCOL_VERSION,
+      runtimeCapabilities: capabilitiesView,
+    },
+    snapshot,
+  });
+  await pull.enrol();
+  pull.start();
+  const workspacePreparer = workspaceMod.createWorkspacePreparer({
+    credentialProvider: opts.credentialProvider ?? defaultLocalRunnerCredentialProvider(parentEnv),
+    ...(opts.runGit ? { runGit: opts.runGit } : {}),
+    scratchRoot,
+  });
+  const workers = new Map<string, any>();
+  // NOT-1471: the local worker's Deck binding. The endpoint is Dealer's
+  // own Deck MCP URL, resolved through agent-runner's endpoint resolver
+  // (which normalizes it to .../mcp); `nodeDeckOptions` then supplies
+  // the per-job Deck launch entry (job deck + workspace scope headers,
+  // Authorization bearer template when the claim carries the key) and
+  // the pre-launch bind check that runs before any CLI spawn. Without
+  // these options the CLI fell back to the host's global agent-deck
+  // registration and bound Agent Deck's default deck.
+  const deckMcpUrl = opts.deckMcpUrl ?? getAgentDeckMcpUrl();
+  const deckEndpoint =
+    typeof serviceMod?.resolveNodeDeckEndpoint === "function"
+      ? serviceMod.resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: deckMcpUrl })
+      : null;
+  const workerFor = (runtime: string): any => {
+    let worker = workers.get(runtime);
+    if (!worker) {
+      const deckOptions: Record<string, any> =
+        deckEndpoint && typeof serviceMod?.nodeDeckOptions === "function"
+          ? { ...serviceMod.nodeDeckOptions(runtime, deckEndpoint) }
+          : {};
+      // Name the deck on a refused bind: Deck's own refusal text (already
+      // key-sanitized by agent-runner) rarely states which deck was
+      // refused, and the attempt must say. The key value is never added.
+      if (typeof deckOptions.deckPreflightFor === "function") {
+        const innerPreflightFor = deckOptions.deckPreflightFor as (ctx: any) => any;
+        deckOptions.deckPreflightFor = (ctx: any) => {
+          const deckClient = innerPreflightFor(ctx);
+          const innerVerify = typeof deckClient?.verify === "function" ? deckClient.verify.bind(deckClient) : null;
+          if (innerVerify) {
+            deckClient.verify = async (verifyOpts: any) => {
+              try {
+                return await innerVerify(verifyOpts);
+              } catch (err: any) {
+                const deckId = ctx?.deckId ?? ctx?.job?.deckId ?? "unknown";
+                const named = `deck ${deckId}: ${String(err?.deckMessage ?? err?.message ?? err)}`;
+                try {
+                  err.message = named;
+                  err.deckMessage = named;
+                } catch {
+                  // The worker's failure path re-reads reason text; a
+                  // frozen error object keeps its original message.
+                }
+                throw err;
+              }
+            };
+          }
+          return deckClient;
+        };
+      }
+      worker = nodeMod.createLocalWorker({
+        pullNode: pull,
+        adapter: adaptersMod.createLaunchAdapter(runtime, { parentEnv }),
+        dispatcher,
+        workspaces: [scratchRoot],
+        scratchRoot,
+        workspacePreparer,
+        ...deckOptions,
+        capabilityCheck: (spec: any) => {
+          let missing = adaptersMod.missingCapabilities(
+            adaptersMod.capabilityStringsForView(capabilitiesView),
+            adaptersMod.requiredCapabilitiesForLaunch(spec.runtime, spec.model ?? null)
+          );
+          const client = (capabilitiesView as any)?.clients?.[spec.runtime];
+          if (client?.state === "unknown") {
+            missing = missing.filter((c: string) => c !== `runtime:${spec.runtime}` && !c.startsWith("provider:"));
+          }
+          return { ok: missing.length === 0, missing, capabilities: capabilitiesView };
+        },
+      });
+      workers.set(runtime, worker);
+    }
+    return worker;
+  };
+  const runtime: LocalRunnerRuntime = {
+    dispatcher, pull, workers, running: new Set(), timer: null, closed: false,
+    inputFileChunkBytes:
+      typeof protocolMod.INPUT_FILE_CHUNK_BYTES === "number" && protocolMod.INPUT_FILE_CHUNK_BYTES > 0
+        ? protocolMod.INPUT_FILE_CHUNK_BYTES
+        : 4_194_304,
+  };
+  const LAUNCH_RUNTIMES: string[] = adaptersMod.LAUNCH_RUNTIMES ?? ["claude", "codex", "cursor", "muse"];
+  const pump = async (): Promise<void> => {
+    if (runtime.closed) return;
+    try {
+      const claim = await pull.claimNext();
+      if (claim) {
+        const requested = claim.job?.clientId;
+        const launchRuntime = LAUNCH_RUNTIMES.includes(requested) ? requested : "claude";
+        const task = Promise.resolve()
+          .then(() => workerFor(launchRuntime).runClaimed(claim))
+          .catch(() => undefined)
+          .finally(() => {
+            runtime.running.delete(task);
+          });
+        runtime.running.add(task);
+      }
+    } catch {
+      // A failed claim tick (node draining, transient dispatcher state)
+      // retries on the next tick; the job stays queued/durable.
+    }
+    if (!runtime.closed) {
+      runtime.timer = setTimeout(() => {
+        void pump();
+      }, opts.pollMs ?? 100);
+      runtime.timer.unref?.();
+    }
+  };
+  runtime.timer = setTimeout(() => {
+    void pump();
+  }, 0);
+  runtime.timer.unref?.();
+  return runtime;
+}
+
+function localRunnerError(err: unknown, jobId?: string): Error {
+  const code = (err as { code?: unknown })?.code;
+  if (code === "unschedulable") {
+    return new RunnerUnschedulableError(err instanceof Error ? err.message.replace(/^unschedulable:\s*/, "") : "Runner cannot schedule this job on any node");
+  }
+  if (code === "not_found") {
+    return new RunnerJobNotFoundError("runner job failed: job_not_found", jobId ?? null);
+  }
+  if (err instanceof Error) return err;
+  return new Error(`runner local job failed: ${String(code ?? "unknown")}`);
+}
+
+/**
+ * The standalone transport: submits the identical wire job to the
+ * in-process dispatcher and polls its event stream. Error messages carry
+ * codes only — never prompt or credential material.
+ */
+export function createLocalRunnerJobClient(opts: LocalRunnerJobClientOpts = {}): RunnerJobClient {
+  let runtimePromise: Promise<LocalRunnerRuntime> | null = null;
+  const runtime = (): Promise<LocalRunnerRuntime> => {
+    runtimePromise ??= startLocalRunnerRuntime(opts);
+    return runtimePromise;
+  };
+  const viewFromRuntime = async (rt: LocalRunnerRuntime, jobId: string, cursor: number): Promise<RunnerJobView> => {
+    let payload: any;
+    try {
+      payload = await rt.dispatcher.readEvents({ principal: LOCAL_PRINCIPAL, jobId, afterSeq: cursor });
+    } catch (err) {
+      throw localRunnerError(err, jobId);
+    }
+    const context = submittedContextFor(jobId);
+    return enrichRunnerView(viewFromWire(jobId, payload, cursor, context), context);
+  };
+  const client: RunnerJobClient & { close(): Promise<void> } = {
+    localStandalone: true,
+    async submit(job) {
+      const wire = toRunnerWireJob(job);
+      const deckId = String(wire.deckId);
+      // NOT-1471: standalone Dealer binds the local worker with its one
+      // configured Deck key. No key configured -> refuse BEFORE the
+      // runtime starts or any CLI launches: a keyless launch bound
+      // Agent Deck's default deck instead of the agent's deck. The key
+      // is stored only in the local dispatcher's key store (read fresh
+      // onto each claim); it never rides the wire job, prompt or events.
+      const deckKey = resolveStandaloneDeckKey(opts);
+      if (!deckKey) throw new StandaloneDeckKeyMissingError(deckId);
+      rememberSubmittedJob(job);
+      const rt = await runtime();
+      try {
+        rt.dispatcher.setDeckKey({ deckId, key: deckKey });
+      } catch (err) {
+        throw localRunnerError(err, job.jobId);
+      }
+      try {
+        // NOT-1458: stage the developer job's frozen ticket files with the
+        // in-process dispatcher (chunked at the Runner's per-call limit)
+        // before submit; the local worker delivers them into its checkout.
+        // A standalone user sets nothing — Dealer hands the bytes to the job.
+        if (job.role === "developer" && job.inputFiles) {
+          for (const f of job.inputFiles) {
+            if (!f.storedPath) {
+              throw new Error(`runner input file ${f.path} has no stored bytes to submit`);
+            }
+            const bytes = fs.readFileSync(f.storedPath);
+            for (let offset = 0; offset < bytes.byteLength; offset += rt.inputFileChunkBytes) {
+              const piece = bytes.subarray(offset, offset + rt.inputFileChunkBytes);
+              await rt.dispatcher.stageInputFile({
+                principal: LOCAL_PRINCIPAL,
+                sha256: f.sha256,
+                sizeBytes: f.sizeBytes,
+                offset,
+                dataBase64: piece.toString("base64"),
+              });
+            }
+          }
+        }
+        await rt.dispatcher.submit({ principal: LOCAL_PRINCIPAL, job: wire });
+      } catch (err) {
+        throw localRunnerError(err, job.jobId);
+      }
+      return viewFromRuntime(rt, job.jobId, 0);
+    },
+    async get(jobId, cursor) {
+      const rt = await runtime();
+      return viewFromRuntime(rt, jobId, cursor);
+    },
+    async cancel(jobId) {
+      try {
+        const rt = await runtime();
+        for (const worker of rt.workers.values()) {
+          try {
+            worker.cancel?.(jobId);
+          } catch {
+            // Best-effort local abort; the dispatcher cancel below is authoritative.
+          }
+        }
+        await rt.dispatcher.cancel({ principal: LOCAL_PRINCIPAL, jobId });
+      } catch {
+        // Best-effort by contract: cancellation forwarding never fails the attempt.
+      }
+    },
+    async close() {
+      const rt = await runtimePromise?.catch(() => null);
+      if (!rt) return;
+      rt.closed = true;
+      if (rt.timer) clearTimeout(rt.timer);
+      try {
+        rt.pull.stop?.();
+      } catch {
+        // already stopped
+      }
+      await Promise.allSettled([...rt.running]);
+      try {
+        rt.dispatcher.close?.();
+      } catch {
+        // already closed
+      }
+      runtimePromise = null;
+    },
+  };
+  return client;
+}
+
+let localStandaloneClient: RunnerJobClient | null = null;
+
+/** Process-lifetime standalone client (state under Dealer's data dir). */
+export function getLocalStandaloneRunnerJobClient(): RunnerJobClient {
+  localStandaloneClient ??= createLocalRunnerJobClient();
+  return localStandaloneClient;
+}
+
 let runnerClientOverride: RunnerJobClient | null = null;
 
 /** Test seam: replace the production Runner transport (and clear with null). */
@@ -1310,7 +1740,11 @@ export function setRunnerJobClientForTests(client: RunnerJobClient | null): void
 }
 
 export function getRunnerJobClient(): RunnerJobClient {
-  return runnerClientOverride ?? httpRunnerJobClient;
+  if (runnerClientOverride) return runnerClientOverride;
+  // NOT-1452: with a Runner configured, attempts submit to it exactly as
+  // before; with no Runner configured (standalone Dealer) the same job
+  // runs on this host through the in-process dispatcher + local worker.
+  return isRemoteRunnerEnabled() ? runnerCliJobClient : getLocalStandaloneRunnerJobClient();
 }
 
 // ---------------------------------------------------------------------------
@@ -1514,16 +1948,7 @@ function assertRemoteProfile(input: DeveloperSpawnInput, role: RunnerJobRole): v
 function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 {
   const issueId = input.issueId!;
   const ref = runnerAttemptRef(issueId, input.sessionId);
-  const placement = resolveRunnerPlacement({
-    role,
-    portable: input.portable,
-    runnerWorkspace: input.runnerWorkspace,
-    runnerCapabilities: input.runnerCapabilities,
-    runtime: input.runtime,
-    repo: input.repo,
-    baseSha: input.baseSha ?? null,
-  });
-  return {
+  const job: RunnerJobV1 = {
     version: 1,
     jobId: `dealer:${input.sessionId}`,
     issueId,
@@ -1542,9 +1967,16 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     jobProfile: role === "reviewer" ? "readonly" : "edit",
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
-    placement,
-    capabilities: [...(input.runnerCapabilities ?? [])],
+    // NOT-1458: only a developer job lists the ticket's frozen files.
+    ...(role === "developer" && input.inputFiles && input.inputFiles.length > 0
+      ? { inputFiles: input.inputFiles }
+      : {}),
   };
+  // NOT-1452: the self-contained prompt guard runs at build time, before
+  // any client contact, for every transport (configured Runner or
+  // standalone local) — injected doubles included.
+  assertSelfContainedPrompt(job, runnerPromptGuardDirs());
+  return job;
 }
 
 /**
@@ -2024,27 +2456,29 @@ export function createRemoteSpawn(
 }
 
 /**
- * Runner-required dispatchers used as the effects' default `deps.spawn`
- * (NOT-1315). There is no local fallback: with the Runner disabled the
- * dispatch fails closed (`runner_required`, no child, no Runner contact);
- * with it enabled the attempt is always a leased Runner job, and a Runner
- * outage leaves it queued/recoverable on its persisted job id.
+ * Production dispatchers used as the effects' default `deps.spawn`
+ * (NOT-1452). With a Runner configured the attempt is a leased Runner
+ * job submitted through the CLI client, and a Runner outage leaves it
+ * queued/recoverable on its persisted job id. With no Runner configured
+ * (standalone Dealer) the identical job runs on this host through the
+ * in-process local client — nothing to set, no extra service.
  */
 export const developerSpawnDispatcher: DeveloperSpawn = async (input) => {
-  assertRemoteRunnerEnabled();
   const client = getRunnerJobClient();
-  // The base-pin export is production CLI-client wiring only: injected test
-  // doubles receive jobs directly and must not trigger coordinator git work.
+  // The base-pin export applies to both real transports (configured
+  // Runner CLI client and standalone local client): the node's
+  // authorized workspace branch must exist at the pinned SHA before
+  // first submit. Injected test doubles receive jobs directly and must
+  // not trigger coordinator git work.
   return createRemoteSpawn(
     client,
-    client === runnerCliJobClient
+    client === runnerCliJobClient || client.localStandalone
       ? { publishBasePin: (job, inp) => publishRunnerBasePin(job, inp.cwd) }
       : {}
   )(input);
 };
 
 export const reviewerSpawnDispatcher: ReviewerSpawn = async (input) => {
-  assertRemoteRunnerEnabled();
   return createRemoteSpawn(getRunnerJobClient())({ ...input, role: input.role ?? "reviewer" });
 };
 

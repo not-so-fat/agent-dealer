@@ -405,8 +405,9 @@ function positiveIntEnv(name: string, fallback: number): number {
  * repo routinely take 11–13 minutes (NOT-1015 passed at 12m 27s after a
  * 10-minute hold), so the old shared 10-minute fallback held healthy PRs
  * for a human. The ready-head wait now defaults to 45 minutes; the
- * developer / merge-sync checks polls keep their own 10-minute defaults in
- * their modules (unrelated polling is unchanged).
+ * developer checks poll keeps its own 10-minute default, and the
+ * merge-sync post-sync checks wait uses a per-repo bound defaulting to
+ * the same 45 minutes (NOT-1467, in merge-conflict-sync.ts).
  */
 export const READY_CI_DEFAULT_TIMEOUT_MS = 45 * 60_000;
 

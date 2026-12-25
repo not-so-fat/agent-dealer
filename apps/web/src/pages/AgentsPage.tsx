@@ -26,6 +26,7 @@ type Props = {
 const emptyConfig = (): AgentConfigValue => ({
   runtime: "claude_code",
   deckId: "",
+  deckName: "",
   purpose: "",
   defaultModel: "",
   defaultEffort: "",
@@ -54,6 +55,17 @@ function agentCapacityBlocked(agent: AgentWithHealth): boolean {
   return agent.issues.some((i) => i.code === "usage_capped" || i.code === "capacity_recheck");
 }
 
+/**
+ * Repair round 2 (NOT-1442): create/save are gated on name (and busy) only —
+ * deliberately NOT on deckId. The deck field is read-only (set by box setup),
+ * so gating on it made "Create agent" unreachable and left deck-less agents
+ * (e.g. built-ins) un-editable. A deck-less save succeeds and health reports
+ * `deck_missing` until box setup sets the deck.
+ */
+export function canSubmitAgentForm(name: string, busy: boolean): boolean {
+  return !busy && !!name.trim();
+}
+
 export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgentUpdated }: Props) {
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
@@ -67,13 +79,14 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !config.deckId) return;
+    if (!canSubmitAgentForm(name, busy)) return;
     setBusy(true);
     try {
       const body: CreateAgentInput = {
         name: name.trim(),
         runtime: config.runtime,
-        deckId: config.deckId,
+        deckId: config.deckId || null,
+        deckName: config.deckId ? config.deckName.trim() || null : null,
         defaultModel: config.defaultModel.trim() || null,
         defaultEffort: config.defaultEffort || null,
         defaultBudget: phaseBudgetFromForm(config.defaultBudget),
@@ -98,6 +111,7 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
     setEditConfig({
       runtime: agent.runtime,
       deckId: agent.deckId ?? "",
+      deckName: agent.deckName ?? "",
       purpose: agent.purpose ?? "",
       // Effective values, not just the role-neutral columns: a profile written before
       // NOT-71 keeps its defaults in the legacy plan/execute columns, and showing blank
@@ -116,13 +130,14 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
   };
 
   const saveEdit = async (agent: AgentWithHealth) => {
-    if (!editName.trim() || !editConfig.deckId) return;
+    if (!canSubmitAgentForm(editName, busy)) return;
     setBusy(true);
     try {
       const body: UpdateAgentInput = {
         name: editName.trim(),
         runtime: editConfig.runtime,
-        deckId: editConfig.deckId,
+        deckId: editConfig.deckId || null,
+        deckName: editConfig.deckId ? editConfig.deckName.trim() || null : null,
         defaultModel: editConfig.defaultModel.trim() || null,
         defaultEffort: editConfig.defaultEffort || null,
         defaultBudget: phaseBudgetFromForm(editConfig.defaultBudget),
@@ -222,6 +237,10 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
                     <Badge className="bg-[#92E4DD]/10 text-[#92E4DD] border-[#92E4DD]/25 normal-case">
                       ◆ {agent.deckName}
                     </Badge>
+                  ) : agent.deckId ? (
+                    <Badge className="bg-white/5 text-white/55 border-white/10 normal-case">
+                      ◆ {agent.deckId}
+                    </Badge>
                   ) : (
                     <Badge className="bg-white/5 text-white/40 border-white/10 normal-case">No deck</Badge>
                   )}
@@ -244,15 +263,17 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
                         onChange={(e) => setEditName(e.target.value)}
                       />
                     </label>
-                    <AgentConfigFields
-                      value={editConfig}
-                      onChange={setEditConfig}
-                      agentDeckOnline={agentDeckOnline}
-                    />
+                    <AgentConfigFields value={editConfig} onChange={setEditConfig} />
+                    {!editConfig.deckId && (
+                      <p className="text-xs text-white/45">
+                        No deck set — you can still save; this agent stays unhealthy (deck_missing)
+                        until box setup sets DEALER_AGENT_DECK.
+                      </p>
+                    )}
                     <div className="flex gap-2 pt-1">
                       <button
                         type="button"
-                        disabled={busy || !editName.trim() || !editConfig.deckId}
+                        disabled={!canSubmitAgentForm(editName, busy)}
                         onClick={() => saveEdit(agent)}
                         className="btn-gold text-sm px-3 py-1.5"
                       >
@@ -371,11 +392,17 @@ export default function AgentsPage({ agents, agentDeckOnline, onRefresh, onAgent
               onChange={(e) => setName(e.target.value)}
             />
           </label>
-          <AgentConfigFields value={config} onChange={setConfig} agentDeckOnline={agentDeckOnline} />
+          <AgentConfigFields value={config} onChange={setConfig} />
+          {!config.deckId && (
+            <p className="text-xs text-white/45">
+              No deck set — you can still create this agent; it stays unhealthy (deck_missing)
+              until box setup sets DEALER_AGENT_DECK.
+            </p>
+          )}
           <div className="flex gap-2">
             <button
               type="submit"
-              disabled={busy || !name.trim() || !config.deckId}
+              disabled={!canSubmitAgentForm(name, busy)}
               className="btn-gold px-4 py-2"
             >
               {busy ? "Saving…" : "Create agent"}

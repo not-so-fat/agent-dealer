@@ -106,6 +106,37 @@ Whenever a runtime reworded one of these strings, add its capture to `packages/s
 
 Related: NOT-114 (keychain branch), NOT-113 (failure strip), NOT-128 (runtime-auth failures should not spend developer attempts), NOT-368 (mid-run auth park).
 
+## Agent shows `deck_refused` (NOT-1442)
+
+### Symptoms
+
+The Agents page marks an agent unhealthy with a `deck_refused` issue whose
+message carries a Runner failure code and reason, e.g.
+`deck_bind_failed: LAUNCH_DECK_INVALID: Deck not found` or a
+`deck_key_missing` refusal.
+
+### Meaning
+
+Dealer no longer reads Agent Deck's deck lists, so it cannot check a deck
+against Deck directly. Instead, `deck_refused` means the most recent Runner
+job for that agent and its current deck was refused by Runner:
+
+- `deck_bind_failed` — Deck preflight refused the job's deck (the deck id does
+  not exist, or is not launchable).
+- `deck_key_missing` — Runner holds no key for that deck.
+
+An agent with no Runner jobs yet shows no `deck_refused` issue (that is not
+proof the deck is valid — it only means nothing has tried it). The issue
+clears when a later Runner job for the same agent and deck starts
+successfully, or when the agent's `deckId` changes.
+
+### Recovery
+
+Either fix the deck's key in Runner (for `deck_key_missing`), or correct the
+deck id in box setup (`DEALER_AGENT_DECK`) and re-run box setup so the agent
+profile carries the right `deckId` (for `deck_bind_failed` / a wrong deck).
+Then start work again; a successful job start clears the issue.
+
 ## Coordinator lease / heartbeat (NOT-113)
 
 | Env | Default | Role |

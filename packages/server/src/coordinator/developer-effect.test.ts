@@ -8,6 +8,7 @@
 import { test, before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +35,7 @@ const { listWorkItemsForIssue, claimWorkItem, bindWorkItemSession, cancelWorkIte
 const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listUsageEventsForIssue } = await import("../repository/usage-events.js");
+const { replaceSourceAttachments } = await import("../repository/source-attachments.js");
 const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
 const { startWorkflow, resolveHumanActionAndAdvance } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
@@ -380,6 +382,152 @@ test("clean handoff: real worktree, real push, fake GitHub — issue moves to re
   const finished = events.find((e) => e.type === "worker.completed");
   assert.ok(finished);
   assert.equal(finished!.actorType, "developer");
+});
+
+async function makeIssueWithAttachments(
+  records: Parameters<typeof replaceSourceAttachments>[1]
+): Promise<string> {
+  const issueId = await makeIssue();
+  replaceSourceAttachments(issueId, records);
+  return issueId;
+}
+
+function fileRecord(blobPath: string, bytes: Buffer) {
+  return {
+    linearAttachmentId: "att-file-1",
+    kind: "file" as const,
+    title: "repro.txt",
+    safeFileName: "repro.txt",
+    blobPath,
+    contentType: "text/plain",
+    sizeBytes: bytes.byteLength,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    url: "https://uploads.linear.app/abc/repro.txt",
+  };
+}
+
+test("NOT-1458: a frozen file attachment rides the developer job as an input file; nothing is materialized into Dealer's worktree", async () => {
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1458-blob-"));
+  const blobPath = path.join(blobDir, "repro.txt");
+  const bytes = Buffer.from("repro bytes\n");
+  fs.writeFileSync(blobPath, bytes);
+  const record = fileRecord(blobPath, bytes);
+  const issueId = await makeIssueWithAttachments([record]);
+  let seen: any = null;
+  const capturingSpawn: SpawnFn = async (input) => {
+    seen = input;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: capturingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.ok(seen, "the spawn seam was called for the file-carrying ticket");
+  assert.deepEqual(seen.inputFiles, [
+    {
+      path: ".agent-dealer-inputs/linear/repro.txt",
+      sha256: record.sha256,
+      sizeBytes: bytes.byteLength,
+      storedPath: blobPath,
+    },
+  ]);
+  assert.equal(
+    fs.existsSync(path.join(seen.cwd, ".agent-dealer-inputs")),
+    false,
+    "Dealer no longer copies the files into its own worktree"
+  );
+  assert.equal(getIssue(issueId)!.status, "reviewing", "the attempt ran and handed off cleanly");
+  const milestones = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "inputs.materialized");
+  assert.equal(milestones.length, 1, "inputs.materialized recorded when the job was accepted with its files");
+});
+
+async function expectAdapterFailureNoSpawn(
+  issueId: string,
+  expectedReason: string,
+  label: string
+): Promise<void> {
+  let spawnCalls = 0;
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.equal(spawnCalls, 0, `${label}: no spawn call`);
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "developing", "adapter_failure retries on the infra budget");
+  const failed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.failed");
+  assert.ok(failed.length >= 1, "a worker.failed event records the stop");
+  const payload = JSON.parse(failed[failed.length - 1]!.payloadJson!) as { reason?: string; outcome?: string };
+  assert.equal(payload.outcome, "adapter_failure");
+  assert.equal(payload.reason, expectedReason);
+}
+
+test("NOT-1458: a missing stored file ends the attempt adapter_failure with the materialization text and no spawn", async () => {
+  const missing = path.join(os.tmpdir(), `dealer-not1458-missing-${Date.now()}.txt`);
+  const record = fileRecord(missing, Buffer.from("repro bytes\n"));
+  const issueId = await makeIssueWithAttachments([record]);
+  await expectAdapterFailureNoSpawn(
+    issueId,
+    `Cannot materialize attachment "repro.txt": stored bytes are missing (${missing}).`,
+    "missing stored file"
+  );
+});
+
+test("NOT-1458: stored bytes failing the frozen checksum end the attempt adapter_failure with the materialization text and no spawn", async () => {
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1458-corrupt-"));
+  const blobPath = path.join(blobDir, "repro.txt");
+  fs.writeFileSync(blobPath, Buffer.from("tampered bytes\n"));
+  const record = fileRecord(blobPath, Buffer.from("repro bytes\n"));
+  const issueId = await makeIssueWithAttachments([record]);
+  const got = createHash("sha256").update(Buffer.from("tampered bytes\n")).digest("hex");
+  await expectAdapterFailureNoSpawn(
+    issueId,
+    `Cannot materialize attachment "repro.txt": stored bytes fail checksum (expected ${record.sha256.slice(0, 16)}…, got ${got.slice(0, 16)}…).`,
+    "checksum mismatch"
+  );
+});
+
+test("NOT-1458: only link attachments call the spawn seam exactly as before, with no input files", async () => {
+  const issueId = await makeIssueWithAttachments([
+    { linearAttachmentId: "att-link-1", kind: "link", title: "Design doc", url: "https://docs.example.com/spec" },
+  ]);
+  let spawnCalls = 0;
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.equal(spawnCalls, 1, "link-only tickets spawn as before");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+});
+
+test("NOT-1458: no attachments call the spawn seam exactly as before, with no input files", async () => {
+  const issueId = await makeIssueWithAttachments([]);
+  let spawnCalls = 0;
+  const countingSpawn: SpawnFn = async (input) => {
+    spawnCalls++;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: countingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.equal(spawnCalls, 1, "tickets with no attachments spawn as before");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
 });
 
 // NOT-1250: the last ````red-first block is extracted beside the
@@ -4395,7 +4543,7 @@ test("NOT-975: developer-worktree preparation excludes sandbox mountpoint marker
   assert.doesNotMatch(tree, /tbh-sandbox-mountpoint/, "the pushed branch never carries the marker");
 });
 
-test("production developer spawn supplies portable placement fields for a managed disposable-repo attempt when opted in", async () => {
+test("production developer spawn supplies no placement fields for a managed disposable-repo attempt (Dealer declares self-contained jobs at the wire)", async () => {
   const { managedRepoPath } = await import("../adapters/managed-repo.js");
   const { isoRemote } = freshIsoPair("dealer-portable-");
   const dest = managedRepoPath("github.com/acme/widget");
@@ -4407,9 +4555,9 @@ test("production developer spawn supplies portable placement fields for a manage
   const dev = createAgent({ name: `dev-portable-${Math.random()}`, runtime: "claude_code", defaultModel: "muse-ember-1.1", deckId: TEST_DECK_ID });
   const rev = createAgent({ name: `rev-portable-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
   const issueId = createIssue({
-    title: "Portable placement capture",
+    title: "Placement-fields capture",
     description: "Capture the production spawn input.",
-    acceptanceCriteria: "Portable fields are supplied for a managed attempt.",
+    acceptanceCriteria: "No placement fields ride the spawn input; the wire builder declares the job self-contained.",
     repo: "github.com/acme/widget",
     baseBranch: "main",
     developerAgentId: dev.id,
@@ -4423,9 +4571,9 @@ test("production developer spawn supplies portable placement fields for a manage
   let capturedWorkspace: unknown;
   let capturedCapabilities: unknown;
   const spawn: SpawnFn = async (input) => {
-    capturedPortable = input.portable;
-    capturedWorkspace = input.runnerWorkspace;
-    capturedCapabilities = input.runnerCapabilities;
+    capturedPortable = (input as any).portable;
+    capturedWorkspace = (input as any).runnerWorkspace;
+    capturedCapabilities = (input as any).runnerCapabilities;
     fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
     git(input.cwd, "add", ".");
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
@@ -4433,26 +4581,14 @@ test("production developer spawn supplies portable placement fields for a manage
   };
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
-  // NOT-1401: the former static Mac inventory must have no effect — even
-  // a list that would have pinned this Ember attempt to "ember-mac"
-  // under the old contract. Runner routes by live capabilities instead.
-  const priorModels = process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
-  process.env.AGENT_DEALER_RUNNER_MAC_MODELS = JSON.stringify([
-    { nodeId: "ember-mac", account: "claude_code_meta", model: "muse-ember-1.1" },
-  ]);
-  const previous = process.env.AGENT_DEALER_RUNNER_PORTABLE;
-  process.env.AGENT_DEALER_RUNNER_PORTABLE = "1";
-  try {
-    await pump(2);
-  } finally {
-    if (priorModels === undefined) delete process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
-    else process.env.AGENT_DEALER_RUNNER_MAC_MODELS = priorModels;
-    if (previous === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
-    else process.env.AGENT_DEALER_RUNNER_PORTABLE = previous;
-  }
-  assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
-  assert.equal(capturedWorkspace, "disposable-repo");
-  assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");
+  await pump(2);
+  // NOT-1452: Dealer holds no placement setting — the effect supplies no
+  // placement fields at all. Self-contained declaration (placement
+  // {remote: true}) happens in the wire builder from the job's role,
+  // canonical repo, base SHA and runtime (runner-contract-v2.test.ts).
+  assert.equal(capturedPortable, undefined, "no portable flag rides the spawn input");
+  assert.equal(capturedWorkspace, undefined, "no runner workspace rides the spawn input");
+  assert.equal(capturedCapabilities, undefined, "no runner capabilities ride the spawn input");
 });
 
 test("Runner developer and repair answers expose named evidence blocks", async () => {

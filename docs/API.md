@@ -220,3 +220,25 @@ Only once the round is spent does the limit park on `attempts_exhausted`.
 `outcome` is `merged` only after GitHub confirmed the merge; `followUpIds` is
 always an array (possibly empty) and excludes a spec-exception replacement.
 `issue.operatorParentId` is set on the detail of a filed child as well.
+
+## Agents and their Deck (NOT-1442)
+
+An agent's deck is identified by its UUID and is set by an admin (box setup,
+`DEALER_AGENT_DECK`), never read back from Agent Deck. Dealer makes no
+`GET /api/launch/decks` (or playbooks) requests.
+
+- `POST /api/agents` accepts `deckId` (UUID, or `null`/omitted for a
+  deck-less agent) and an optional
+  `deckName` (string or `null`). `deckName` is stored exactly as sent — there
+  is no Deck lookup — and returned unchanged on the created agent. A
+  deck-less agent is saved unhealthy (`deck_missing`) until box setup sets
+  its deck; workers never start without one.
+- `PATCH /api/agents/:id` accepts `deckName` the same way. Changing `deckId`
+  without a `deckName` clears the stored name (`deckName: null`); omitting
+  both leaves the name unchanged. `deckId` keeps its UUID validation.
+- **Breaking:** `GET /api/agent-deck/decks` and
+  `GET /api/agent-deck/decks/:deckId/playbooks` are removed and answer `404`.
+- `GET /api/agent-deck/status` answers
+  `{ "connected", "apiUrl", "mcpUrl", "envOverride", "error?" }` where
+  `connected` comes from Deck's `/health` alone. `deckCount`,
+  `deckAccessError` and `deckAccessErrorMessage` are removed from the response.

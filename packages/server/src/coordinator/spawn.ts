@@ -2,14 +2,14 @@
 //
 // The per-runtime developer/reviewer attempt spawn seam.
 //
-// NOT-1315: local worker execution was removed. `realDeveloperSpawn` /
-// `realReviewerSpawn` (the production attempt spawns) delegate to the
-// Runner-required dispatchers in runner-spawn.ts — attempts are leased
-// Runner jobs, never local CLI children, and dispatch fails closed
-// (`runner_required`) when the Runner is not enabled. The local spawnWorker
-// body survives only as `localReviewerSpawn`, the coordinator-local
-// browser-probe tool's spawn (reviewer-browser-probe.ts), which must drive a
-// browser against a coordinator-host preview and is not an attempt path.
+// NOT-1452: `realDeveloperSpawn` / `realReviewerSpawn` (the production
+// attempt spawns) delegate to the dispatchers in runner-spawn.ts —
+// attempts are Runner jobs (submitted to a configured Runner, or run
+// in-process on Dealer's own host when standalone), never direct local
+// CLI children. The local spawnWorker body survives only as
+// `localReviewerSpawn`, the coordinator-local browser-probe tool's spawn
+// (reviewer-browser-probe.ts), which must drive a browser against a
+// coordinator-host preview and is not an attempt path.
 //
 // `DeveloperSpawn`/`ReviewerSpawn` are the injectable seams — production code
 // uses `realDeveloperSpawn`/`realReviewerSpawn`, tests inject a fake (or a
@@ -164,22 +164,12 @@ export interface DeveloperSpawnInput {
    */
   runnerSawQueued?: boolean | null;
   /**
-   * Runner-dispatcher placement (portable attempts): `portable: true` is an
-   * explicit opt-in to `host:mac` placement, honored only for a developer
-   * coding attempt with a disposable repo workspace (canonical
-   * `owner/repo` + exact base SHA) and compatible declared capabilities
-   * (`runnerCapabilities`, subset of the read/write capabilities production
-   * nodes advertise); unsafe
-   * portable inputs are rejected before submission. Absent/false keeps the
-   * attempt pinned to `host:vps` (control, queue/stall, reviewer/operator,
-   * verification and local-path work). NOT-1401: no node pin is carried —
-   * Runner enforces each node's live client/model capabilities (NOT-1400)
-   * against the job's `host:mac` label, client and model. See
-   * runner-spawn.ts.
+   * NOT-1458: frozen ticket files for a developer attempt submitted as a
+   * Runner job (path/sha256/sizeBytes declared on the job; `storedPath` is
+   * Dealer-local bytes handed to Runner at submit and never rides the wire
+   * job). Absent for reviewer/operator attempts and file-free tickets.
    */
-  portable?: boolean;
-  runnerWorkspace?: "disposable-repo" | "local-path";
-  runnerCapabilities?: string[];
+  inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
 }
 
 export function developerSessionLogPath(sessionId: string): string {
@@ -204,11 +194,11 @@ const BIN_FOR: Record<Exclude<Runtime, "muse_code">, () => string> = {
 };
 
 /**
- * NOT-1315: production developer attempts are leased Runner jobs. The
- * worktree-cwd guard still runs first (NOT-273: never dispatch an attempt
- * outside a managed worktree — the coordinator imports its result there);
- * the dispatcher then fails closed with `runner_required` when the Runner
- * is not enabled, instead of spawning a local CLI.
+ * Production developer attempts are Runner jobs: submitted to the
+ * configured Runner when one is, otherwise run on Dealer's own host by
+ * the standalone in-process client (NOT-1452). The worktree-cwd guard
+ * still runs first (NOT-273: never dispatch an attempt outside a managed
+ * worktree — the coordinator imports its result there).
  */
 export const realDeveloperSpawn: DeveloperSpawn = async (input) => {
   assertWorktreeCwd(input.cwd);

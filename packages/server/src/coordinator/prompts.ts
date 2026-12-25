@@ -421,7 +421,7 @@ function agentDeckSection(
   // the assigned deck, then every required playbook — all before inspecting
   // or changing the task. A wrong or missing ID stops the bootstrap.
   return [
-    `This session was already launched with a fixed deck and worktree — deckId "${deckId}", workspace "${worktreePath}" — via the launch headers that fix both. Skip bind_workspace: do not call bind_workspace for this session, and do not bind a different deck or workspace.`,
+    `This session was already launched with a fixed deck and worktree — deckId "${deckId}", workspace "this checkout" — via the launch headers that fix both. Skip bind_workspace: do not call bind_workspace for this session, and do not bind a different deck or workspace.`,
     `When Agent Deck MCP tools are present, call the approved get_bound_deck first, before inspecting or changing the task. Verify the ID it returns equals the assigned deck ID "${deckId}" exactly.`,
     `Only after that match, fetch every required playbook via get_playbook before inspecting or changing the task — every required playbook, not only the first one.`,
     `Then list_service_tools / call_service_tool as needed. Ticket detail (Linear, etc.) is only available through Agent Deck service tools — do not web-fetch Linear URLs. If Task/Acceptance criteria only reference a ticket id, fetch that ticket via Agent Deck before implementing; otherwise treat the Task/Acceptance criteria above as authoritative and use Linear only to enrich.`,
@@ -470,7 +470,7 @@ function agentDeckReviewerSection(
   const gateStillApplies =
     `If the tools are present but get_bound_deck or any required get_playbook call fails, or the returned ID is wrong or missing, or if the task and acceptance criteria only reference a ticket id or otherwise require Deck context or playbooks, the bootstrap gate still applies — stop before reviewing and report the bootstrap failure instead of improvising.`;
   return [
-    `This read-only review session was already launched with a fixed deck and worktree — deckId "${deckId}", workspace "${worktreePath}" — via the launch headers that fix both. Skip bind_workspace: do not call bind_workspace for this review, and do not bind a different deck or workspace.`,
+    `This read-only review session was already launched with a fixed deck and worktree — deckId "${deckId}", workspace "this checkout" — via the launch headers that fix both. Skip bind_workspace: do not call bind_workspace for this review, and do not bind a different deck or workspace.`,
     `When Agent Deck MCP tools are present, call the approved get_bound_deck first, before reviewing. Verify the ID it returns equals the assigned deck ID "${deckId}" exactly.`,
     `Only after that match, fetch every required playbook via get_playbook before review — every required playbook, not only the first one.`,
     `Then list_service_tools / call_service_tool as needed. Ticket detail (Linear, etc.) is only available through Agent Deck service tools — do not web-fetch Linear URLs. If Task/Acceptance criteria only reference a ticket id, fetch that ticket via Agent Deck before reviewing; otherwise treat the Task/Acceptance criteria above as authoritative and use Linear only to enrich.`,

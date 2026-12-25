@@ -151,6 +151,66 @@ export function listWorkerSessionsForIssue(issueId: string): WorkerSession[] {
   return rows.map(rowToSession);
 }
 
+/**
+ * NOT-1442: every worker session bound to one agent profile, newest activity
+ * first — agent health reads the most recent Runner job to surface a Runner
+ * deck refusal (`deck_refused`) without listing Deck's decks.
+ */
+export function listWorkerSessionsForAgent(agentId: string): WorkerSession[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT * FROM worker_sessions
+       WHERE agent_id = ?
+       ORDER BY COALESCE(completed_at, started_at, created_at) DESC, created_at DESC, rowid DESC`
+    )
+    .all(agentId) as WorkerSessionRow[];
+  return rows.map(rowToSession);
+}
+
+/** The only columns agent health's `deck_refused` check reads (repair round 2). */
+export interface WorkerSessionDeckEvidence {
+  profileSnapshotJson: string | null;
+  errorJson: string | null;
+  metadataJson: string | null;
+  startedAt: string | null;
+  queuedAtRunner: string | null;
+}
+
+/**
+ * Repair round 2: bounded, column-narrowed evidence read for agent health —
+ * newest first, at most `limit` rows, only the columns the refusal check
+ * uses. (The full-history `SELECT *` per agent on every health read grew
+ * with session history; `idx_worker_sessions_agent` backs the filter.)
+ */
+export function listWorkerSessionDeckEvidenceForAgent(
+  agentId: string,
+  limit = 100
+): WorkerSessionDeckEvidence[] {
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const rows = getDb()
+    .prepare(
+      `SELECT profile_snapshot_json, error_json, metadata_json, started_at, queued_at_runner
+       FROM worker_sessions
+       WHERE agent_id = ?
+       ORDER BY COALESCE(completed_at, started_at, created_at) DESC, created_at DESC, rowid DESC
+       LIMIT ?`
+    )
+    .all(agentId, safeLimit) as Array<{
+    profile_snapshot_json: string | null;
+    error_json: string | null;
+    metadata_json: string | null;
+    started_at: string | null;
+    queued_at_runner: string | null;
+  }>;
+  return rows.map((row) => ({
+    profileSnapshotJson: row.profile_snapshot_json,
+    errorJson: row.error_json,
+    metadataJson: row.metadata_json,
+    startedAt: row.started_at,
+    queuedAtRunner: row.queued_at_runner,
+  }));
+}
+
 // NOT-59: the worker-session execution-record lifecycle. The durable lease/retry contract
 // lives on `work_items` (repository/work-items.ts) — this is the evidence record the effect
 // worker updates alongside it: running → done/failed, with heartbeat while it runs.

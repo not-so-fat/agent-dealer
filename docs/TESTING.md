@@ -43,8 +43,7 @@ walls (NOT-1085 local A/B, identical tree and counts: full-suite wall
 workspace runner keeps tsx for its `.tsx` tests. The runner probes the
 running node for `--experimental-transform-types` support
 (`scripts/test/native-ts-support.mjs`) and falls back to tsx
-automatically when it is absent (Node 20/21, which this repo still
-supports via `engines`); `AGENT_DEALER_TEST_NO_NATIVE_TS=1` forces the
+automatically when it is absent (older Node); `AGENT_DEALER_TEST_NO_NATIVE_TS=1` forces the
 tsx fallback on any Node.
 
 `AGENT_DEALER_SKIP_SHARED_BUILD=1 npm run test:unit` skips the shared

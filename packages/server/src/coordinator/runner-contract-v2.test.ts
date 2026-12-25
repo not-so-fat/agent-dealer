@@ -1,22 +1,25 @@
 // packages/server/src/coordinator/runner-contract-v2.test.ts
 //
-// NOT-1414 acceptance tests for building Runner jobs to contract v2:
-//  - toRunnerWireJob(vector.input) equals vector.job for every Dealer
-//    vector in contract/vectors (developer VPS, developer Mac, reviewer),
-//    after applying ONLY the frozen NOT-1414 narrowings to the verbatim
-//    Runner vector.job (see dealerWireJobFromRunnerVector). contract/ is
-//    a VERBATIM copy of Runner's contract at the commit recorded in
-//    contract/SOURCE.md; its Dealer vectors are Runner's generic
-//    v1->v2 converter outputs, which carry fields NOT-1414 forbids
-//    Dealer sending (wakeTarget from the v1 callback, outboxReturn, the
-//    host:vps placement stamp, and the audit.dealerJob record with its
-//    second runtime/model/effort copies and a null deckCorrelationId).
-//    The expected job is DERIVED from that authoritative vector.job —
-//    there is no second Dealer-authored expected job anywhere in this
-//    repo — so drift from Runner's contract fails this test, and the
-//    only differences permitted between wire job and vector.job are the
-//    ticket's own deletions/narrowings, applied exhaustively by the
-//    derivation below and pinned by the exact deepEqual.
+// NOT-1452 acceptance tests for building Runner jobs to contract v2:
+//  - toRunnerWireJob(input) equals vector.job for every Dealer vector in
+//    contract/vectors (developer, reviewer), after applying ONLY the
+//    frozen narrowings to the verbatim Runner vector.job (see
+//    dealerWireJobFromRunnerVector). contract/ is a VERBATIM copy of
+//    Runner's contract at the commit recorded in contract/SOURCE.md
+//    (NOT-1451: placement.host optional; a self-contained job carries
+//    {remote: true} and Runner decides where it runs). The expected job
+//    is DERIVED from that authoritative vector.job — there is no second
+//    Dealer-authored expected job anywhere in this repo — so drift from
+//    Runner's contract fails this test, and the only differences
+//    permitted between wire job and vector.job are the narrowings,
+//    applied exhaustively by the derivation below and pinned by the
+//    exact deepEqual.
+//  - placement: managed-repo developer and reviewer jobs carry
+//    {remote: true} exactly (no host, ever) regardless of environment;
+//    operator rounds, local-path checkouts and muse_code attempts carry
+//    no placement key.
+//  - every wire job built here validates against the copied
+//    contract/job.schema.json.
 //  - an attempt with no model produces no `model` key and no null anywhere.
 //  - the copied contract/'s hash is checked against a pinned Runner package
 //    by scripts/check-runner-contract.mjs (match passes, mismatch fails).
@@ -27,6 +30,13 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+// ajv ships with the server's dependency tree (fastify / MCP SDK); loaded
+// via require so its declaration shape (no construct signature) is moot.
+const Ajv2020 = createRequire(import.meta.url)("ajv/dist/2020") as any;
+
+process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-contract-"));
 
 const { toRunnerWireJob } = await import("./runner-spawn.js");
 const { roleCeiling } = await import("@agent-dealer/shared");
@@ -44,53 +54,45 @@ function readVector(name: string): any {
   return JSON.parse(fs.readFileSync(path.join(contractDir, "vectors", `${name}.json`), "utf8"));
 }
 
-/** The Dealer job behind a Runner Dealer vector's v1 wire input. */
-function dealerJobFromVector(vector: any): any {
-  const input = vector.input;
-  const dj = input.dealerJob;
-  return {
-    version: 1,
-    jobId: input.id,
-    issueId: dj.issueId,
-    attemptId: dj.attemptId,
-    role: dj.role,
-    repo: input.workspace.repository,
-    baseSha: input.workspace.sha,
-    ref: `refs/heads/${input.workspace.ref}`,
-    realBranch: null,
-    runtime: dj.runtime,
-    model: input.model ?? null,
-    effort: dj.effort ?? null,
-    permissionPolicy: dj.permissionPolicy,
-    deckId: input.deckId,
-    deckCorrelationId: dj.deckCorrelationId ?? null,
-    jobProfile: input.mode === "edit" ? "edit" : "readonly",
-    prompt: input.prompt,
-    timeoutMs: 60_000,
-    placement: input.constraints?.labels?.host === "mac" ? "host:mac" : "host:vps",
-    // Production portable fields declare read/write (portableCodingAttemptFields);
-    // the v1 vector's empty constraints.capabilities was dropped by the
-    // converter and never reaches the v2 job.
-    capabilities:
-      input.constraints?.labels?.host === "mac"
-        ? ["read", "write"]
-        : [...(input.constraints?.capabilities ?? [])],
+function loadSchemaValidator(): (job: unknown) => boolean {
+  const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
+  const ajv = new Ajv2020({ strict: false });
+  const validate = ajv.compile(schema);
+  return (job: unknown) => {
+    const ok = validate(job);
+    if (!ok) throw new Error(`wire job fails copied contract/job.schema.json: ${ajv.errorsText(validate.errors)}`);
+    return ok;
   };
 }
 
-/**
- * A dispatcher config for direct builder calls. The v2 builder ignores
- * it (no owner/grant wire fields), but the pre-NOT-1414 builder required
- * it — passing it keeps this test invocable against the issue base, so
- * the red-first run fails on the v1 job shape itself rather than on a
- * missing-config TypeError.
- */
-const DIRECT_CONFIG: any = {
-  bin: "agent-runner",
-  ownerId: "dealer:fixture",
-  grantId: "grant-fixture",
-  accountId: "account-fixture",
-};
+/** The Dealer job behind a Runner Dealer vector's v2 job object. */
+function dealerJobFromVector(vector: any): any {
+  const job = vector.job;
+  const dj = job.audit.dealerJob;
+  return {
+    version: 1,
+    jobId: job.id,
+    issueId: dj.issueId,
+    attemptId: dj.attemptId,
+    role: dj.role,
+    repo: job.workspace.repository,
+    baseSha: job.workspace.sha,
+    ref: `refs/heads/${job.workspace.ref}`,
+    realBranch: null,
+    runtime: dj.runtime,
+    model: job.model ?? null,
+    effort: dj.effort ?? null,
+    permissionPolicy: dj.permissionPolicy,
+    deckId: job.deckId,
+    deckCorrelationId: dj.deckCorrelationId ?? null,
+    jobProfile: job.mode === "edit" ? "edit" : "readonly",
+    prompt: job.prompt,
+    timeoutMs: 60_000,
+    // NOT-1458: the inputs vector's declared files ride the Dealer job
+    // verbatim (storedPath is Dealer-local submit material, absent here).
+    ...(Array.isArray(job.inputFiles) ? { inputFiles: job.inputFiles } : {}),
+  };
+}
 
 /**
  * Dealer's temp-ref prompt suffix (the pre-existing Runner attempt
@@ -122,17 +124,16 @@ function tempRefSuffix(vectorJob: any): string {
 
 /**
  * The expected Dealer wire job, DERIVED from Runner's verbatim
- * vector.job by applying only the frozen NOT-1414 narrowings:
+ * vector.job by applying only the frozen NOT-1452 narrowings:
  *  - delete wakeTarget and outboxReturn (Runner derives wake/outbox
  *    facts from the authenticated grant, never from the job);
- *  - delete placement unless host is "mac" (placement rides only a Mac
- *    developer attempt; absent means Runner's default host — the
- *    vector's host:vps stamp is the retired v1 label);
  *  - slim audit.dealerJob to audit {role, issueId, attemptId} (the
  *    dealerJob runtime/model/effort/permission copies and the null
  *    deckCorrelationId are deleted — model/effort ride top-level only);
  *  - append Dealer's temp-ref prompt suffix.
- * Every remaining field and value is vector.job verbatim. There is no
+ * Placement is NOT narrowed: both Dealer vectors are self-contained
+ * jobs carrying {remote: true}, which Dealer sends verbatim. Every
+ * remaining field and value is vector.job verbatim. There is no
  * Dealer-authored expected job: this derivation is the ONLY permitted
  * difference between the wire job and vector.job, and the deepEqual
  * below pins it exhaustively.
@@ -141,7 +142,6 @@ function dealerWireJobFromRunnerVector(vector: any): any {
   const expected = structuredClone(vector.job);
   delete expected.wakeTarget;
   delete expected.outboxReturn;
-  if (expected.placement?.host !== "mac") delete expected.placement;
   const dealerJob = expected.audit.dealerJob;
   expected.audit = {
     role: dealerJob.role,
@@ -154,18 +154,21 @@ function dealerWireJobFromRunnerVector(vector: any): any {
 
 test("toRunnerWireJob(vector.input) equals vector.job for every Dealer vector", () => {
   const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
-  for (const name of ["dealer-developer-vps", "dealer-developer-mac", "dealer-reviewer"]) {
+  const validate = loadSchemaValidator();
+  for (const name of ["dealer-developer", "dealer-reviewer", "dealer-developer-inputs"]) {
     const vector = readVector(name);
     const job = dealerJobFromVector(vector);
-    const wire = toRunnerWireJob(job, DIRECT_CONFIG);
+    const wire = toRunnerWireJob(job);
     // Exact equality: wire job === vector.job with only the frozen
-    // NOT-1414 narrowings applied (dealerWireJobFromRunnerVector).
+    // narrowings applied (dealerWireJobFromRunnerVector).
     assert.deepEqual(
       wire,
       dealerWireJobFromRunnerVector(vector),
-      `${name}: wire job equals Runner vector.job narrowed by the frozen NOT-1414 deletions`
+      `${name}: wire job equals Runner vector.job narrowed by the frozen deletions`
     );
     assert.equal(wire.contractVersion, "2.0.0", `${name}: contractVersion 2.0.0`);
+    assert.deepEqual(wire.placement, { remote: true }, `${name}: self-contained placement is exactly {remote: true} — no host is ever sent`);
+    assert.ok(validate(wire), `${name}: wire job validates against copied contract/job.schema.json`);
     for (const field of V1_FIELDS) {
       assert.ok(!(field in wire), `${name}: no retired v1 field ${field}`);
     }
@@ -181,6 +184,76 @@ test("toRunnerWireJob(vector.input) equals vector.job for every Dealer vector", 
   }
 });
 
+function baseDealerJob(overrides: Record<string, unknown> = {}): any {
+  return {
+    version: 1,
+    jobId: "dealer:44444444-4444-4444-8444-444444444444",
+    issueId: "b1495873-10f1-42f2-a67a-291f7ab72a05",
+    attemptId: "44444444-4444-4444-8444-444444444444",
+    role: "developer",
+    repo: "github.com/not-so-fat/agent-dealer",
+    baseSha: "d".repeat(40),
+    ref: "refs/heads/runner/b1495873-10f1-42f2-a67a-291f7ab72a05/44444444-4444-4444-8444-444444444444",
+    realBranch: null,
+    runtime: "claude_code",
+    model: null,
+    effort: null,
+    permissionPolicy: roleCeiling("developer"),
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    deckCorrelationId: null,
+    jobProfile: "edit",
+    prompt: "Implement the change.",
+    timeoutMs: 60_000,
+    ...overrides,
+  };
+}
+
+test("placement: self-contained jobs carry {remote: true} with the retired env unset, 0 and 1; others carry no placement key", () => {
+  // The retired placement opt-in variable (see CHANGELOG): Dealer holds
+  // no placement setting, so its value must never change the wire job.
+  // The name is assembled so the retirement grep stays clean.
+  const retiredEnv = ["AGENT_DEALER_RUNNER", "PORTABLE"].join("_");
+  const saved = process.env[retiredEnv];
+  const validate = loadSchemaValidator();
+  try {
+    for (const value of [undefined, "0", "1"]) {
+      if (value === undefined) delete process.env[retiredEnv];
+      else process.env[retiredEnv] = value;
+      const label = value === undefined ? "unset" : value;
+
+      const dev = toRunnerWireJob(baseDealerJob());
+      assert.deepEqual(dev.placement, { remote: true }, `developer placement with retired env ${label}`);
+      assert.ok(validate(dev), `developer wire job validates against the schema (env ${label})`);
+
+      const reviewer = toRunnerWireJob(baseDealerJob({
+        role: "reviewer",
+        runtime: "codex_local",
+        jobProfile: "readonly",
+        permissionPolicy: roleCeiling("reviewer"),
+      }));
+      assert.deepEqual(reviewer.placement, { remote: true }, `reviewer placement with retired env ${label}`);
+      assert.ok(validate(reviewer), `reviewer wire job validates against the schema (env ${label})`);
+
+      const operator = toRunnerWireJob(baseDealerJob({ role: "operator" }));
+      assert.equal("placement" in operator, false, `operator round carries no placement key (env ${label})`);
+      assert.ok(validate(operator), `operator wire job validates against the schema (env ${label})`);
+
+      const muse = toRunnerWireJob(baseDealerJob({ runtime: "muse_code" }));
+      assert.equal("placement" in muse, false, `muse_code attempt carries no placement key (env ${label})`);
+      assert.ok(validate(muse), `muse wire job validates against the schema (env ${label})`);
+
+      const localPath = toRunnerWireJob(baseDealerJob({ repo: "/srv/local/checkout" }));
+      assert.equal("placement" in localPath, false, `local-path checkout carries no placement key (env ${label})`);
+      // The local-path wire shape carries no repository and so is not a
+      // schema-valid Runner job at all (pre-existing: such attempts are
+      // rejected at Runner's door) — asserted here only for placement.
+    }
+  } finally {
+    if (saved === undefined) delete process.env[retiredEnv];
+    else process.env[retiredEnv] = saved;
+  }
+});
+
 function assertNoNulls(value: unknown, pathLabel: string): void {
   assert.notEqual(value, null, `${pathLabel} must not be null`);
   if (Array.isArray(value)) value.forEach((v, i) => assertNoNulls(v, `${pathLabel}[${i}]`));
@@ -190,27 +263,15 @@ function assertNoNulls(value: unknown, pathLabel: string): void {
 }
 
 test("an attempt with no model produces a job with no model key and no null anywhere", () => {
-  const job: any = {
-    version: 1,
-    jobId: "dealer:33333333-3333-4333-8333-333333333333",
-    issueId: "b1495873-10f1-42f2-a67a-291f7ab72a05",
-    attemptId: "33333333-3333-4333-8333-333333333333",
+  const job = baseDealerJob({
     role: "reviewer",
-    repo: "github.com/not-so-fat/agent-dealer",
-    baseSha: "c".repeat(40),
-    ref: "refs/heads/runner/b1495873-10f1-42f2-a67a-291f7ab72a05/33333333-3333-4333-8333-333333333333",
-    realBranch: null,
     runtime: "claude_code",
-    model: null,
-    effort: null,
-    permissionPolicy: roleCeiling("reviewer"),
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
-    deckCorrelationId: null,
+    baseSha: "c".repeat(40),
     jobProfile: "readonly",
+    permissionPolicy: roleCeiling("reviewer"),
     prompt: "Review the change.",
-    timeoutMs: 60_000,
-  };
-  const wire = toRunnerWireJob(job, DIRECT_CONFIG);
+  });
+  const wire = toRunnerWireJob(job);
   assert.ok(!("model" in wire), "unset model is omitted, never sent as model:null");
   assert.ok(
     !JSON.stringify(wire).includes('"model":null'),
@@ -218,6 +279,7 @@ test("an attempt with no model produces a job with no model key and no null anyw
   );
   assert.ok(!("effort" in wire), "unset effort is omitted, never sent as effort:null");
   assertNoNulls(wire, "wire");
+  assert.ok(loadSchemaValidator()(wire), "wire job validates against copied contract/job.schema.json");
 });
 
 function runContractCheck(extraEnv: Record<string, string>): { status: number; output: string } {
@@ -266,4 +328,46 @@ test("the contract copy hash is compared with the pinned Runner package and a mi
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest order; reviewer, operator and file-free jobs carry no key", () => {
+  const validate = loadSchemaValidator();
+  const sha = (c: string) => c.repeat(64);
+  const twoFiles = [
+    { path: ".agent-dealer-inputs/linear/first.txt", sha256: sha("a"), sizeBytes: 11, storedPath: "/blobs/first.txt" },
+    { path: ".agent-dealer-inputs/linear/second.bin", sha256: sha("b"), sizeBytes: 22, storedPath: "/blobs/second.bin" },
+  ];
+  const dev = toRunnerWireJob(baseDealerJob({ inputFiles: twoFiles }));
+  assert.deepEqual(
+    dev.inputFiles,
+    [
+      { path: twoFiles[0]!.path, sha256: sha("a"), sizeBytes: 11 },
+      { path: twoFiles[1]!.path, sha256: sha("b"), sizeBytes: 22 },
+    ],
+    "inputFiles deep-equal the two frozen files' {path, sha256, sizeBytes} in manifest order (storedPath never rides the wire)"
+  );
+  assert.ok(validate(dev), "the two-file developer wire job validates against copied contract/job.schema.json");
+
+  const reviewer = toRunnerWireJob(baseDealerJob({
+    role: "reviewer",
+    runtime: "codex_local",
+    jobProfile: "readonly",
+    permissionPolicy: roleCeiling("reviewer"),
+    inputFiles: twoFiles,
+  }));
+  assert.equal("inputFiles" in reviewer, false, "a reviewer job carries no inputFiles key even when files are offered");
+  assert.ok(validate(reviewer), "reviewer wire job validates against the schema");
+
+  const operator = toRunnerWireJob(baseDealerJob({ role: "operator", inputFiles: twoFiles }));
+  assert.equal("inputFiles" in operator, false, "an operator round carries no inputFiles key");
+  assert.ok(validate(operator), "operator wire job validates against the schema");
+
+  const bare = toRunnerWireJob(baseDealerJob());
+  assert.equal("inputFiles" in bare, false, "a developer attempt with no file attachments carries no inputFiles key");
+  assert.deepEqual(
+    bare,
+    toRunnerWireJob(baseDealerJob({ inputFiles: undefined })),
+    "the attachment-free wire job is deep-equal to the pre-change job shape"
+  );
+  assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 });

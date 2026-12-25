@@ -863,11 +863,9 @@ export async function runReviewerEffect(
         issueId: issue.id,
         repo: issue.repo,
         baseSha: headSha ?? null,
-        // Runner-dispatcher placement: reviewer (control) work is pinned to
-        // host:vps by construction — portable placement is never supplied
-        // here, and the local worktree workspace stays off the wire job.
-        portable: false,
-        runnerWorkspace: "local-path",
+        // NOT-1452: no placement is supplied here — the wire builder
+        // declares managed-repo reviewer jobs self-contained, and the
+        // local worktree workspace stays off the wire job.
         // NOT-1302: a succeeded predecessor reviewer job is adopted from its
         // durable cursor (transcript seeded from the prior log), never
         // resubmitted — same recovery contract as the developer effect.
