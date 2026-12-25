@@ -55,6 +55,20 @@ export const MERGE_FAILURE_RESPONSE_OPTIONS: Array<{ choice: string; label: stri
 export const MERGE_FAILURE_EVIDENCE_KEY = "mergeFailure";
 
 /**
+ * NOT-1465: the stored response options for a `blocked_by_closed_blocker` action. Both
+ * choices only record which recovery the operator took outside Dealer (re-run the
+ * blocker so a fresh pass can merge, or drop the `blocks` relation in Linear) — Dealer
+ * removes no Linear relations and reopens nothing itself (ticket non-goals), and
+ * resolving never starts the dependent: the next admission pass re-reads the world.
+ * Shared by admission.ts (which raises the action) and commands.ts's
+ * responseOptionsFor so the two can never drift apart.
+ */
+export const DEAD_BLOCKER_RESPONSE_OPTIONS: Array<{ choice: string; label: string }> = [
+  { choice: "rerun_blocker", label: "I re-ran the blocker" },
+  { choice: "drop_blocks_relation", label: "I dropped the blocks relation in Linear" },
+];
+
+/**
  * NOT-310: conflicting file paths (string[]) carried on a merge-failure
  * policy_escalation's evidence once the automatic sync + conflict-repair round are
  * spent. Read by operators, not by routing — choice narrowing still keys off
@@ -177,6 +191,10 @@ const VALID_CHOICES: Record<HumanActionType, readonly string[]> = {
   // below and the only legal resolver is commands.ts's dedicated muse_capability branch
   // (acknowledge records a per-version override; there is no workflow outcome to map).
   muse_capability: ["acknowledge"],
+  // NOT-1465: listed only so the map stays total over `HumanActionType` — parse rejects
+  // it below and the only legal resolver is commands.ts's dedicated blocked_by_closed_blocker
+  // branch (recording the operator's recovery; there is no workflow outcome to map).
+  blocked_by_closed_blocker: ["rerun_blocker", "drop_blocks_relation"],
   operator_verification: ["verified", "waive", "repair"],
 };
 
@@ -194,13 +212,16 @@ const VALID_CHOICES: Record<HumanActionType, readonly string[]> = {
  * `resolveOutboundDeliveryAction` (queue/approve-deliver.ts).
  * `muse_capability` is rejected the same way (NOT-308): acknowledging it records a
  * per-version capability override, not a workflow outcome, and its only legal resolver
- * is commands.ts's dedicated branch.
+ * is commands.ts's dedicated branch. `blocked_by_closed_blocker` (NOT-1465) is rejected
+ * the same way: its choices record the operator's out-of-Dealer recovery, and its only
+ * legal resolver is commands.ts's dedicated branch.
  */
 export function parseHumanResolution(actionType: string, choice: string, note?: string): HumanResolution | null {
   if (
     actionType === "reflection_interaction_required" ||
     actionType === "outbound_delivery_interaction_required" ||
-    actionType === "muse_capability"
+    actionType === "muse_capability" ||
+    actionType === "blocked_by_closed_blocker"
   ) {
     return null;
   }

@@ -49,12 +49,15 @@ import {
 import {
   blockerSnapshotFor,
   blockerUnavailableReason,
+  deadBlockers,
   DEPENDENCY_STATE_UNAVAILABLE,
   isDependencyTracked,
   unsatisfiedBlockerIds,
   unsatisfiedBlockerReason,
   type BlockerSnapshot,
 } from "./dependencies.js";
+import { createHumanAction, findOpenHumanAction } from "../repository/human-actions.js";
+import { DEAD_BLOCKER_RESPONSE_OPTIONS } from "./human-resolution.js";
 
 /**
  * NOT-921: the shared Dealer wait-reason vocabulary. Capacity and unresolved Linear
@@ -661,6 +664,42 @@ function runtimeAvailableRule(issue: Issue): EligibilityResult {
  * not detected — both entries simply park pointing at each other, which is a stalled pair
  * the operator can see and fix, never a wrong run.
  */
+/**
+ * NOT-1465: a queued issue whose dealer-linked blocker ended `closed` without merging
+ * can never be admitted (`blockerVerdict` releases a dealer-linked blocker only on
+ * `done`), so admission asks a human instead of parking it silently forever. Opens
+ * exactly one `blocked_by_closed_blocker` action on the dependent, naming each dead
+ * blocker and its Dealer status, with the two recoveries (re-run the blocker, or drop
+ * the `blocks` relation) as its response options. Idempotent: while an action of this
+ * type is open on the issue no second is raised, however many ticks re-observe the
+ * same dead blocker. Best-effort like the muse-capability escalation — a failed raise
+ * must never stall the tick (the entry simply stays parked and the next tick retries).
+ */
+export function ensureDeadBlockerAction(issue: Issue, blockers: BlockerSnapshot): void {
+  if (!isDependencyTracked(issue)) return;
+  const snapshot = blockers.get(issue.externalId);
+  if (!snapshot) return;
+  const dead = deadBlockers(snapshot);
+  if (dead.length === 0) return;
+  if (findOpenHumanAction(issue.id, "blocked_by_closed_blocker")) return;
+  const named = dead.map((b) => `${b.identifier} (Dealer status: ${b.dealerStatus})`).join(", ");
+  const reason = `Blocked by ${named} — closed without merging, so this issue can never start`;
+  try {
+    createHumanAction({
+      issueId: issue.id,
+      actionType: "blocked_by_closed_blocker",
+      reason,
+      question:
+        `${reason}. Re-run ${dead.map((b) => b.identifier).join(", ")} so a fresh pass can merge, ` +
+        `or drop the blocks relation in Linear.`,
+      evidence: { deadBlockers: dead },
+      responseOptions: DEAD_BLOCKER_RESPONSE_OPTIONS,
+    });
+  } catch (err) {
+    console.error("[coordinator] dead-blocker human action", err);
+  }
+}
+
 function blockedByDependency(issue: Issue, ctx: EligibilityContext): EligibilityResult {
   if (!isDependencyTracked(issue)) return { ok: true };
   const blockers = ctx.blockers.get(issue.externalId);
@@ -770,6 +809,9 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
     const fullBlockers = await blockerSnapshotFor(fullIssues);
     for (const entry of fullEntries) {
       const issue = getIssue(entry.issueId);
+      // NOT-1465: a dead blocker is surfaced even while the system is full — the
+      // snapshot this tick already fetched is the same evidence the wait reason uses.
+      if (issue) ensureDeadBlockerAction(issue, fullBlockers);
       let blockedByIds: string[] = [];
       if (issue && isDependencyTracked(issue)) {
         const snapshot = fullBlockers.get(issue.externalId);
@@ -823,6 +865,10 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       markQueueEntryRemoved(entry.issueId);
       continue;
     }
+
+    // NOT-1465: surface a permanently-dead blocker as one human action on the
+    // dependent, before eligibility parks the entry with its usual wait reason.
+    ensureDeadBlockerAction(issue, ctx.blockers);
 
     const eligibility = await evaluateEligibility(issue, ctx);
     if (!eligibility.ok) {

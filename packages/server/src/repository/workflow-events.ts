@@ -402,6 +402,7 @@ const FEED_REASON_ALLOWLIST = new Set([
   "outbound_delivery_interaction_required",
   "muse_capability",
   "operator_verification",
+  "blocked_by_closed_blocker",
 ]);
 
 function sanitizeFeedReason(value: unknown): string | null {

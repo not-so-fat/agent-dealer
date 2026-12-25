@@ -17,6 +17,7 @@ const ACTION_LABELS: Record<HumanActionType, string> = {
   outbound_delivery_interaction_required: "Outbound delivery interaction required",
   muse_capability: "Muse capability",
   operator_verification: "Operator verification",
+  blocked_by_closed_blocker: "Blocked by closed blocker",
 };
 
 export function actionLabel(actionType: HumanActionType): string {
