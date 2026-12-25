@@ -15,16 +15,17 @@
 // a prompt whose task description names those paths is genuinely not
 // self-contained and the guard must still fail it.
 import os from "node:os";
-import path from "node:path";
+import { resolveDataDir } from "../data-dir.js";
 
-/** The directories the self-contained prompt guard forbids, computed exactly
- * as `getDataDir()` (db/index.ts) computes the data directory — minus its
- * mkdir side effect, since prompt building must never touch the filesystem. */
+/** The directories the self-contained prompt guard forbids. The data
+ * directory comes from the same pure resolver `getDataDir()` (db/index.ts)
+ * uses — minus its mkdir side effect, since prompt building must never
+ * touch the filesystem — so redaction and the guard cannot drift apart. */
 export function coordinatorLocalPaths(): { homeDir: string; dataDir: string } {
   const homeDir = os.homedir();
   return {
     homeDir,
-    dataDir: process.env.AGENT_DEALER_HOME ?? path.join(homeDir, ".agent-dealer"),
+    dataDir: resolveDataDir(process.env, homeDir),
   };
 }
 

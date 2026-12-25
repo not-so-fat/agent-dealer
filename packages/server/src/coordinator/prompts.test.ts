@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import os from "node:os";
-import path from "node:path";
+import { resolveDataDir } from "../data-dir.js";
 import {
   buildDeveloperPrompt,
   buildReviewerPrompt,
@@ -214,7 +214,7 @@ test("NOT-1452: developer and reviewer prompts contain neither the coordinator w
 // now neutralized (`~` / `<dealer-data>`) while the rest of each text survives.
 test("standalone retry: carried attempt text naming home/data dirs is redacted with the rest preserved", () => {
   const homeDir = os.homedir();
-  const dataDir = process.env.AGENT_DEALER_HOME ?? path.join(homeDir, ".agent-dealer");
+  const dataDir = resolveDataDir();
   const prompt = buildDeveloperPrompt({
     taskSnapshot,
     round: 2,
