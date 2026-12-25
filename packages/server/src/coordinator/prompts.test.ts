@@ -151,7 +151,7 @@ test("NOT-1392: deck section skips bind_workspace and asserts the fixed binding 
     worktreePath: "/wt",
     deckId: "deck-1",
   });
-  assert.match(prompt, /fixed deck and worktree — deckId "deck-1", workspace "\/wt"/);
+  assert.match(prompt, /fixed deck and worktree — deckId "deck-1", workspace "this checkout"/);
   assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
   assert.doesNotMatch(prompt, /bind_workspace\(\{/);
   assert.doesNotMatch(prompt, /First equip this agent/);
@@ -184,6 +184,22 @@ test("NOT-1392: developer deck wrong or missing ID stops bootstrap before task w
   assert.match(prompt, /or on any failed required read, including a failed get_bound_deck lookup or a failed get_playbook read/);
   assert.match(prompt, /report the bootstrap failure instead, naming the failed call and why it failed/);
   assert.match(prompt, /do not improvise without the deck/i);
+});
+
+// NOT-1452: developer and reviewer prompts are job content that may run
+// on any capable node, so they must never print the coordinator's
+// worktree path or home directory — they say "this checkout".
+test("NOT-1452: developer and reviewer prompts contain neither the coordinator worktree path nor the home directory", () => {
+  const homeDir = "/home/coordinator";
+  const worktreePath = `${homeDir}/.agent-dealer/execution/worktrees/github.com/acme/app/issue-1-developer`;
+  const deckId = "11111111-2222-4333-8444-555555555555";
+  const developer = buildDeveloperPrompt({ taskSnapshot, round: 1, worktreePath, deckId });
+  const reviewer = buildReviewerPrompt({ ...reviewerBase, worktreePath, deckId });
+  for (const [label, prompt] of [["developer", developer], ["reviewer", reviewer]] as const) {
+    assert.match(prompt, /this checkout/, `${label} prompt says "this checkout"`);
+    assert.equal(prompt.includes(worktreePath), false, `${label} prompt must not contain the coordinator worktree path`);
+    assert.equal(prompt.includes(homeDir), false, `${label} prompt must not contain the coordinator home directory`);
+  }
 });
 
 test("no deckId: misconfigured stop message, not ambient Agent Deck improvisation", () => {
@@ -311,7 +327,7 @@ test("reviewer prompt omits optional sections when absent", () => {
 // fetches every required playbook — in that order, before any review work.
 test("reviewer deck matching fixed deck: get_bound_deck first, bind skipped, every playbook fetched before review", () => {
   const prompt = buildReviewerPrompt({ ...reviewerBase, worktreePath: "/wt", deckId: "deck-1" });
-  assert.match(prompt, /fixed deck and worktree — deckId "deck-1", workspace "\/wt"/);
+  assert.match(prompt, /fixed deck and worktree — deckId "deck-1", workspace "this checkout"/);
   assert.match(prompt, /Skip bind_workspace: do not call bind_workspace/);
   assert.doesNotMatch(prompt, /bind_workspace\(\{/);
   assert.doesNotMatch(prompt, /First equip this agent/);

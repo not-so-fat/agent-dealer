@@ -3,10 +3,11 @@
 // NOT-1416: the outcome fixture for Runner contract-v2 jobs. ONE
 // parameterized scenario drives Dealer's real v2 jobs through the REAL
 // agent-runner dispatcher and the REAL Runner node (both from the pinned
-// devDependency `@not-so-fat/agent-runner` — contract/SOURCE.md's commit
-// 0c7d4ff66cc1185f2f0fdf518e08128cba3d8730, agent-runner main NOT-1412
-// #79, which contains #74 contract v2, #78 eligibility and #79 failure
-// codes/completion), with only the agent CLI (`claude`) stubbed on PATH.
+// dependency `@not-so-fat/agent-runner` — contract/SOURCE.md's commit
+// 610a01a7083366544926a8fb27e85cf89783e8df, agent-runner NOT-1451 #93,
+// which contains #74 contract v2, #78 eligibility, #79 failure
+// codes/completion and self-contained placement), with only the agent
+// CLI (`claude`) stubbed on PATH.
 // The stub emits the CLI's native stream-json records and performs real
 // git work in the node's REAL workspace checkout (the production
 // WorkspacePreparer clones the fixture bare remote and fenced-pushes
@@ -119,8 +120,8 @@ async function pump(max = 1): Promise<void> {
   }
 }
 
-/** Pinned Runner commit (contract/SOURCE.md): #74 + #78 + #79. */
-const PINNED_RUNNER_COMMIT = "0c7d4ff66cc1185f2f0fdf518e08128cba3d8730";
+/** Pinned Runner commit (contract/SOURCE.md): #74 + #78 + #79 + NOT-1451 placement. */
+const PINNED_RUNNER_COMMIT = "610a01a7083366544926a8fb27e85cf89783e8df";
 const DECK_UUID = "11111111-2222-4333-8444-555555555555";
 const LEADER = "fixture";
 const REPO = "acme/app";
@@ -432,6 +433,10 @@ async function startDispatcher(label: string, opts: { nowRef?: { current: number
     ...(opts.nowRef ? { now: () => opts.nowRef!.current } : {}),
   });
   const endpoint = `${service.address.host}:${service.address.port}`;
+  // The pinned dispatcher's submit door requires a standing Deck key for
+  // the job's deck; the fixture node runs no Deck endpoint, so seed a
+  // fixture presence key (never leaves the fixture dispatcher).
+  service.dispatcher.setDeckKey({ deckId: DECK_UUID, key: "fixture-deck-key" });
   const issued = service.grants.issue({ ownerId: `leader:${LEADER}`, deckIds: [DECK_UUID] });
   const d: FixtureDispatcher = { service, endpoint, grantReference: issued.reference, stateDir, nowRef: opts.nowRef };
   dispatchers.push(d);
@@ -652,11 +657,27 @@ async function runDeveloperRow(opts: {
   return { issueId, outcome, capture, github };
 }
 
+/** Rows after the usage-cap row run on a fresh dispatcher+node pair: at
+ * the NOT-1451 pin the shared node's learned usage cap would otherwise
+ * verdict every later job `usage limited (capped)` until the reset. */
+async function withFreshFixtureDispatcher(label: string, fn: () => Promise<void>): Promise<void> {
+  const d = await startDispatcher(label);
+  const node = startNode(d, `node-vps-fixture-${label}`, true);
+  try {
+    useDispatcher(d);
+    await waitNodeReady(node);
+    await fn();
+  } finally {
+    useDispatcher(mainDispatcher);
+    try { node.child.kill("SIGKILL"); } catch { /* already gone */ }
+  }
+}
+
 let mainDispatcher: FixtureDispatcher;
 
 before(async () => {
   for (const k of RUNNER_ENV_KEYS) savedEnv[k] = process.env[k];
-  // Pin assertion: the devDependency is the commit carrying #74/#78/#79.
+  // Pin assertion: the dependency is the commit carrying #74/#78/#79 and NOT-1451 placement.
   const jobsSrc = fs.readFileSync(path.join(runnerPkgRoot, "src/jobs.js"), "utf8");
   const nodeSrc = fs.readFileSync(path.join(runnerPkgRoot, "src/node.js"), "utf8");
   assert.ok(jobsSrc.includes("unschedulable"), `pinned Runner ${PINNED_RUNNER_COMMIT} lacks #78 eligibility`);
@@ -815,6 +836,7 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
   });
 
   await t.test("6. reviewer verdict inside a wrapped stream-json record decodes to a verdict", async () => {
+    await withFreshFixtureDispatcher("reviewer", async () => {
     resetQueueState();
     const github = fakeGithub();
     // Setup only: a local committing spawn advances this issue to reviewing
@@ -850,25 +872,27 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     assert.equal(verdict.result.verdict, "approved");
     assert.equal(verdict.result.baseSha, BASE_SHA);
     assert.equal(verdict.result.headSha, reviewed.headSha);
+    });
   });
-
   await t.test("7. conflict repair producing a two-parent merge commit imports (NOT-1384)", async () => {
+    await withFreshFixtureDispatcher("merge", async () => {
     const run = await runDeveloperRow({ scenario: "merge" });
     assert.equal(run.outcome?.kind, "clean_handoff", JSON.stringify(run.outcome));
     const outcome = run.outcome as Extract<DeveloperOutcome, { kind: "clean_handoff" }>;
     const parents = gitOut(bareRemote, "rev-list", "--parents", "-n", "1", outcome.headSha).split(" ");
     assert.equal(parents.length, 3, "handed-off head is a two-parent merge commit");
+    });
   });
-
   await t.test("8. conflict repair still holding markers is refused, naming the file", async () => {
+    await withFreshFixtureDispatcher("markers", async () => {
     const run = await runDeveloperRow({ scenario: "markers" });
     assert.equal(run.outcome?.kind, "session_failed", JSON.stringify(run.outcome));
     const outcome = run.outcome as Extract<DeveloperOutcome, { kind: "session_failed" }>;
     assert.match(String(outcome.reason ?? ""), /unresolved conflict markers in .*conflicted\.txt/, `refusal names the marked file: ${outcome.reason}`);
     const branch = getIssue(run.issueId)!.branch ?? `issue-${run.issueId}`;
     assert.equal(gitOut(managedClone, "rev-parse", branch), BASE_SHA, "real branch never moved");
+    });
   });
-
   await t.test("9. Ember developer on a Meta-capable node runs like case 1", async () => {
     const run = await runDeveloperRow({ scenario: "commit", model: "muse-ember-1.1" });
     assert.equal(run.outcome?.kind, "clean_handoff", JSON.stringify(run.outcome));

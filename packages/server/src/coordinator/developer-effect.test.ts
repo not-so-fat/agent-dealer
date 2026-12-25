@@ -4490,7 +4490,7 @@ test("NOT-975: developer-worktree preparation excludes sandbox mountpoint marker
   assert.doesNotMatch(tree, /tbh-sandbox-mountpoint/, "the pushed branch never carries the marker");
 });
 
-test("production developer spawn supplies portable placement fields for a managed disposable-repo attempt when opted in", async () => {
+test("production developer spawn supplies no placement fields for a managed disposable-repo attempt (Dealer declares self-contained jobs at the wire)", async () => {
   const { managedRepoPath } = await import("../adapters/managed-repo.js");
   const { isoRemote } = freshIsoPair("dealer-portable-");
   const dest = managedRepoPath("github.com/acme/widget");
@@ -4502,9 +4502,9 @@ test("production developer spawn supplies portable placement fields for a manage
   const dev = createAgent({ name: `dev-portable-${Math.random()}`, runtime: "claude_code", defaultModel: "muse-ember-1.1", deckId: TEST_DECK_ID });
   const rev = createAgent({ name: `rev-portable-${Math.random()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
   const issueId = createIssue({
-    title: "Portable placement capture",
+    title: "Placement-fields capture",
     description: "Capture the production spawn input.",
-    acceptanceCriteria: "Portable fields are supplied for a managed attempt.",
+    acceptanceCriteria: "No placement fields ride the spawn input; the wire builder declares the job self-contained.",
     repo: "github.com/acme/widget",
     baseBranch: "main",
     developerAgentId: dev.id,
@@ -4518,9 +4518,9 @@ test("production developer spawn supplies portable placement fields for a manage
   let capturedWorkspace: unknown;
   let capturedCapabilities: unknown;
   const spawn: SpawnFn = async (input) => {
-    capturedPortable = input.portable;
-    capturedWorkspace = input.runnerWorkspace;
-    capturedCapabilities = input.runnerCapabilities;
+    capturedPortable = (input as any).portable;
+    capturedWorkspace = (input as any).runnerWorkspace;
+    capturedCapabilities = (input as any).runnerCapabilities;
     fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
     git(input.cwd, "add", ".");
     git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
@@ -4528,26 +4528,14 @@ test("production developer spawn supplies portable placement fields for a manage
   };
   registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
   startWorkflow(issueId);
-  // NOT-1401: the former static Mac inventory must have no effect — even
-  // a list that would have pinned this Ember attempt to "ember-mac"
-  // under the old contract. Runner routes by live capabilities instead.
-  const priorModels = process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
-  process.env.AGENT_DEALER_RUNNER_MAC_MODELS = JSON.stringify([
-    { nodeId: "ember-mac", account: "claude_code_meta", model: "muse-ember-1.1" },
-  ]);
-  const previous = process.env.AGENT_DEALER_RUNNER_PORTABLE;
-  process.env.AGENT_DEALER_RUNNER_PORTABLE = "1";
-  try {
-    await pump(2);
-  } finally {
-    if (priorModels === undefined) delete process.env.AGENT_DEALER_RUNNER_MAC_MODELS;
-    else process.env.AGENT_DEALER_RUNNER_MAC_MODELS = priorModels;
-    if (previous === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
-    else process.env.AGENT_DEALER_RUNNER_PORTABLE = previous;
-  }
-  assert.equal(capturedPortable, true, "managed developer coding attempt explicitly opts into portable placement");
-  assert.equal(capturedWorkspace, "disposable-repo");
-  assert.deepEqual(capturedCapabilities, ["read", "write"], "only the capabilities production nodes advertise");
+  await pump(2);
+  // NOT-1452: Dealer holds no placement setting — the effect supplies no
+  // placement fields at all. Self-contained declaration (placement
+  // {remote: true}) happens in the wire builder from the job's role,
+  // canonical repo, base SHA and runtime (runner-contract-v2.test.ts).
+  assert.equal(capturedPortable, undefined, "no portable flag rides the spawn input");
+  assert.equal(capturedWorkspace, undefined, "no runner workspace rides the spawn input");
+  assert.equal(capturedCapabilities, undefined, "no runner capabilities ride the spawn input");
 });
 
 test("Runner developer and repair answers expose named evidence blocks", async () => {
