@@ -747,13 +747,22 @@ test("NOT-1454: a developer item claimed on an already-capped developer reroutes
 test("NOT-1454: a capped developer never reroutes onto the reviewer's profile — it defers unchanged", async () => {
   const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
   recordEmberCap(until);
-  const { issueId, item, emberDev, claudeRev } = developingWithPendingCappedDeveloper("onto-reviewer");
+  const { issueId, item, emberDev, claudeRev, fallbackDev } =
+    developingWithPendingCappedDeveloper("onto-reviewer");
   // The only healthy, uncapped candidate is the issue's reviewer profile.
-  setAdmissionHealthCheckerForTests(async (agent) =>
-    agent.id === claudeRev.id
+  // Record every health consultation so the assertions below can prove the
+  // pre-spawn reroute was actually attempted (fallback selection consulted
+  // non-reviewer candidates) and that the reviewer profile was filtered out
+  // before selection (never consulted as a developer). On 4f0491c no
+  // developer selection ran at all, so this test fails there even though
+  // the deferral outcome below coincidentally matches.
+  const developerHealthConsultations: string[] = [];
+  setAdmissionHealthCheckerForTests(async (agent, role) => {
+    if (role === "developer") developerHealthConsultations.push(agent.id);
+    return agent.id === claudeRev.id
       ? { ok: true }
-      : { ok: false, reason: `developer unhealthy: ${agent.name} — NOT-1454 test gate` }
-  );
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — NOT-1454 test gate` };
+  });
 
   let developerCalls = 0;
   registerEffectHandler("developer", async () => {
@@ -764,6 +773,20 @@ test("NOT-1454: a capped developer never reroutes onto the reviewer's profile �
   await runCoordinatorTick({ leaseOwner: "not1454-onto-reviewer" });
   await drainCoordinator();
 
+  // Red-first proof (fails on 4f0491c, where no developer pre-spawn
+  // selection ran): fallback selection was attempted — a non-reviewer
+  // developer candidate was health-checked — and the reviewer's profile
+  // was excluded before that selection, never health-checked as a
+  // developer fallback even though it is the only healthy profile.
+  assert.ok(
+    developerHealthConsultations.includes(fallbackDev.id),
+    "pre-spawn reroute was attempted: fallback selection health-checked a non-reviewer developer candidate"
+  );
+  assert.equal(
+    developerHealthConsultations.includes(claudeRev.id),
+    false,
+    "reviewer profile was never health-checked as a developer fallback (excluded before selection)"
+  );
   assert.equal(developerCalls, 0, "no session spawns on a capped developer");
   const issue = getIssue(issueId)!;
   assert.equal(issue.developerAgentId, emberDev.id, "assignment is unchanged — never the reviewer's profile");
