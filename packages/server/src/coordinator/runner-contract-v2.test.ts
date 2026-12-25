@@ -2,14 +2,14 @@
 //
 // NOT-1414 acceptance tests for building Runner jobs to contract v2:
 //  - toRunnerWireJob(vector.input) equals vector.job for every Dealer
-//    vector in contract/vectors (developer VPS, developer Mac, reviewer),
-//    after applying ONLY the frozen NOT-1414 narrowings to the verbatim
+//    vector in contract/vectors (developer, reviewer — both self-contained
+//    since NOT-1452),
+//    after applying ONLY the frozen Dealer narrowings to the verbatim
 //    Runner vector.job (see dealerWireJobFromRunnerVector). contract/ is
 //    a VERBATIM copy of Runner's contract at the commit recorded in
-//    contract/SOURCE.md; its Dealer vectors are Runner's generic
-//    v1->v2 converter outputs, which carry fields NOT-1414 forbids
-//    Dealer sending (wakeTarget from the v1 callback, outboxReturn, the
-//    host:vps placement stamp, and the audit.dealerJob record with its
+//    contract/SOURCE.md; its Dealer vectors are Runner's generic v2
+//    jobs, which carry fields Dealer must not send (wakeTarget from the
+//    v1 callback, outboxReturn, and the audit.dealerJob record with its
 //    second runtime/model/effort copies and a null deckCorrelationId).
 //    The expected job is DERIVED from that authoritative vector.job —
 //    there is no second Dealer-authored expected job anywhere in this
@@ -44,37 +44,29 @@ function readVector(name: string): any {
   return JSON.parse(fs.readFileSync(path.join(contractDir, "vectors", `${name}.json`), "utf8"));
 }
 
-/** The Dealer job behind a Runner Dealer vector's v1 wire input. */
+/** The Dealer job behind a Runner Dealer vector's v2 job. */
 function dealerJobFromVector(vector: any): any {
-  const input = vector.input;
-  const dj = input.dealerJob;
+  const job = vector.job;
+  const dj = job.audit.dealerJob;
   return {
     version: 1,
-    jobId: input.id,
+    jobId: job.id,
     issueId: dj.issueId,
     attemptId: dj.attemptId,
     role: dj.role,
-    repo: input.workspace.repository,
-    baseSha: input.workspace.sha,
-    ref: `refs/heads/${input.workspace.ref}`,
+    repo: job.workspace.repository,
+    baseSha: job.workspace.sha,
+    ref: `refs/heads/${job.workspace.ref}`,
     realBranch: null,
     runtime: dj.runtime,
-    model: input.model ?? null,
-    effort: dj.effort ?? null,
+    model: job.model ?? null,
+    effort: job.effort ?? null,
     permissionPolicy: dj.permissionPolicy,
-    deckId: input.deckId,
+    deckId: job.deckId,
     deckCorrelationId: dj.deckCorrelationId ?? null,
-    jobProfile: input.mode === "edit" ? "edit" : "readonly",
-    prompt: input.prompt,
+    jobProfile: job.mode === "edit" ? "edit" : "readonly",
+    prompt: job.prompt,
     timeoutMs: 60_000,
-    placement: input.constraints?.labels?.host === "mac" ? "host:mac" : "host:vps",
-    // Production portable fields declare read/write (portableCodingAttemptFields);
-    // the v1 vector's empty constraints.capabilities was dropped by the
-    // converter and never reaches the v2 job.
-    capabilities:
-      input.constraints?.labels?.host === "mac"
-        ? ["read", "write"]
-        : [...(input.constraints?.capabilities ?? [])],
   };
 }
 
@@ -125,9 +117,8 @@ function tempRefSuffix(vectorJob: any): string {
  * vector.job by applying only the frozen NOT-1414 narrowings:
  *  - delete wakeTarget and outboxReturn (Runner derives wake/outbox
  *    facts from the authenticated grant, never from the job);
- *  - delete placement unless host is "mac" (placement rides only a Mac
- *    developer attempt; absent means Runner's default host — the
- *    vector's host:vps stamp is the retired v1 label);
+ *  - placement rides through verbatim (NOT-1452: both Dealer vectors are
+ *    self-contained jobs carrying `placement: {remote: true}`);
  *  - slim audit.dealerJob to audit {role, issueId, attemptId} (the
  *    dealerJob runtime/model/effort/permission copies and the null
  *    deckCorrelationId are deleted — model/effort ride top-level only);
@@ -141,7 +132,6 @@ function dealerWireJobFromRunnerVector(vector: any): any {
   const expected = structuredClone(vector.job);
   delete expected.wakeTarget;
   delete expected.outboxReturn;
-  if (expected.placement?.host !== "mac") delete expected.placement;
   const dealerJob = expected.audit.dealerJob;
   expected.audit = {
     role: dealerJob.role,
@@ -154,7 +144,7 @@ function dealerWireJobFromRunnerVector(vector: any): any {
 
 test("toRunnerWireJob(vector.input) equals vector.job for every Dealer vector", () => {
   const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
-  for (const name of ["dealer-developer-vps", "dealer-developer-mac", "dealer-reviewer"]) {
+  for (const name of ["dealer-developer", "dealer-reviewer"]) {
     const vector = readVector(name);
     const job = dealerJobFromVector(vector);
     const wire = toRunnerWireJob(job, DIRECT_CONFIG);
@@ -265,5 +255,58 @@ test("the contract copy hash is compared with the pinned Runner package and a mi
     assert.match(bad.output, /does not match/);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("NOT-1452: self-contained jobs carry placement {remote:true} regardless of the retired portable env; operator/local-path/muse jobs carry none", () => {
+  const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
+  const base: any = {
+    version: 1,
+    jobId: "dealer:44444444-4444-4444-8444-444444444444",
+    issueId: "b1495873-10f1-42f2-a67a-291f7ab72a05",
+    attemptId: "44444444-4444-4444-8444-444444444444",
+    role: "developer",
+    repo: "github.com/not-so-fat/agent-dealer",
+    baseSha: "d".repeat(40),
+    ref: "refs/heads/runner/b1495873-10f1-42f2-a67a-291f7ab72a05/44444444-4444-4444-8444-444444444444",
+    realBranch: null,
+    runtime: "claude_code",
+    model: null,
+    effort: null,
+    permissionPolicy: roleCeiling("developer"),
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    deckCorrelationId: null,
+    jobProfile: "edit",
+    prompt: "Implement it inside this checkout.",
+    timeoutMs: 60_000,
+  };
+  const saved = process.env.AGENT_DEALER_RUNNER_PORTABLE;
+  try {
+    for (const value of [undefined, "0", "1"] as const) {
+      if (value === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+      else process.env.AGENT_DEALER_RUNNER_PORTABLE = value;
+      const dev = toRunnerWireJob({ ...base }, DIRECT_CONFIG);
+      assert.deepEqual(dev.placement, { remote: true }, `managed developer placement (portable env ${value ?? "unset"})`);
+      assert.ok(!("host" in (dev.placement as any)), "Dealer never sends placement.host");
+      const rev = toRunnerWireJob(
+        { ...base, role: "reviewer", runtime: "codex_local", jobProfile: "readonly", permissionPolicy: roleCeiling("reviewer") },
+        DIRECT_CONFIG
+      );
+      assert.deepEqual(rev.placement, { remote: true }, `reviewer placement (portable env ${value ?? "unset"})`);
+      const op = toRunnerWireJob({ ...base, role: "operator" }, DIRECT_CONFIG);
+      assert.ok(!("placement" in op), "operator round carries no placement");
+      const local = toRunnerWireJob({ ...base, repo: "/srv/local/checkout" }, DIRECT_CONFIG);
+      assert.ok(!("placement" in local), "local-path checkout carries no placement");
+      const muse = toRunnerWireJob({ ...base, runtime: "muse_code" }, DIRECT_CONFIG);
+      assert.ok(!("placement" in muse), "muse_code attempt carries no placement");
+      // Every emitted placement is schema-shaped: only {remote:true} is allowed.
+      for (const wire of [dev, rev]) {
+        assert.deepEqual(Object.keys(wire.placement as any), ["remote"]);
+        assert.ok("placement" in schema.properties);
+      }
+    }
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_DEALER_RUNNER_PORTABLE;
+    else process.env.AGENT_DEALER_RUNNER_PORTABLE = saved;
   }
 });
