@@ -35,6 +35,7 @@ import {
   type OperatorCriterion,
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput } from "./reviewer-visual-evidence.js";
+import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 export interface TaskSnapshot {
   title: string;
@@ -505,15 +506,20 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   ];
 
   if (input.retryReason && !isReportReask) {
+    // Carried text from the earlier attempt: neutralize coordinator-local
+    // paths (home directory, Dealer data directory) so a self-contained
+    // retry is not rejected by the NOT-1452 prompt guard for naming paths
+    // only this coordinator can resolve. The task text below is NOT
+    // redacted — that still fails the guard as intended.
     parts.push(
       `## Previous attempt`,
-      `- **Last failure:** ${input.retryReason}`,
+      `- **Last failure:** ${redactCoordinatorLocalPaths(input.retryReason)}`,
       `- Check \`git status\` / \`git log\` on the branch off ${input.taskSnapshot.baseBranch}. Commits from that attempt may already be there — **continue; do not re-implement from scratch**.`,
       `- If the failure was only coordinator GitHub verification (PR create / checks) after work was already committed or pushed, verify acceptance criteria on the existing commits, fix only gaps, commit if needed, then end. Do not open a PR yourself.`,
       ``
     );
     if (input.priorConclusion?.trim()) {
-      parts.push(`### Prior implementation conclusion`, input.priorConclusion.trim(), ``);
+      parts.push(`### Prior implementation conclusion`, redactCoordinatorLocalPaths(input.priorConclusion.trim()), ``);
     }
     if (input.priorVerificationReceipt) {
       parts.push(...formatVerificationReceiptSection(input.priorVerificationReceipt));
@@ -559,8 +565,8 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   if (input.findings?.length && !isReportReask) {
     parts.push(`## Findings to address`);
     for (const f of input.findings) {
-      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-      parts.push(`- [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+      const loc = f.file ? ` (${redactCoordinatorLocalPaths(f.file)}${f.line ? `:${f.line}` : ""})` : "";
+      parts.push(`- [${f.severity}] ${redactCoordinatorLocalPaths(f.title)}${loc}: ${redactCoordinatorLocalPaths(f.rationale)}`);
     }
     parts.push(``);
   }
@@ -637,8 +643,8 @@ export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]):
   ];
   if (op.findings.length === 0) lines.push(`- (the reviewer reported no findings)`);
   for (const f of op.findings) {
-    const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-    lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+    const loc = f.file ? ` (${redactCoordinatorLocalPaths(f.file)}${f.line ? `:${f.line}` : ""})` : "";
+    lines.push(`- \`${f.fingerprint}\` [${f.severity}] ${redactCoordinatorLocalPaths(f.title)}${loc}: ${redactCoordinatorLocalPaths(f.rationale)}`);
   }
   // NOT-1008: the one re-ask turn. The work from the first turn already stands on
   // this branch/head — this turn only resubmits a corrected report block.
@@ -1389,7 +1395,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   ];
 
   if (input.implementationConclusion) {
-    parts.push(`## Developer's implementation conclusion`, input.implementationConclusion, ``);
+    parts.push(`## Developer's implementation conclusion`, redactCoordinatorLocalPaths(input.implementationConclusion), ``);
   }
   if (input.checksSummary) {
     parts.push(`## CI checks`, input.checksSummary, ``);
@@ -1415,8 +1421,8 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   if (input.findings?.length) {
     parts.push(`## Findings from prior rounds (verify each is actually resolved)`);
     for (const f of input.findings) {
-      const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : "";
-      parts.push(`- [${f.status}/${f.severity}] ${f.title}${loc}: ${f.rationale}`);
+      const loc = f.file ? ` (${redactCoordinatorLocalPaths(f.file)}${f.line ? `:${f.line}` : ""})` : "";
+      parts.push(`- [${f.status}/${f.severity}] ${redactCoordinatorLocalPaths(f.title)}${loc}: ${redactCoordinatorLocalPaths(f.rationale)}`);
     }
     parts.push(``);
   }

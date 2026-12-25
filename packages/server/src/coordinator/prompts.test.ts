@@ -1,6 +1,8 @@
 // packages/server/src/coordinator/prompts.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import {
   buildDeveloperPrompt,
   buildReviewerPrompt,
@@ -200,6 +202,57 @@ test("NOT-1452: developer and reviewer prompts contain neither the coordinator w
     assert.equal(prompt.includes(worktreePath), false, `${label} prompt must not contain the coordinator worktree path`);
     assert.equal(prompt.includes(homeDir), false, `${label} prompt must not contain the coordinator home directory`);
   }
+});
+
+// Carried-over text from an earlier attempt (retry reason, prior conclusion,
+// verification receipt detail/command, reviewer findings) regularly names
+// the coordinator's home directory or Dealer's data directory. A standalone
+// retry carrying that text verbatim tripped the NOT-1452 self-contained
+// prompt guard before submit and burned the infra budget; carried text is
+// now neutralized (`~` / `<dealer-data>`) while the rest of each text survives.
+test("standalone retry: carried attempt text naming home/data dirs is redacted with the rest preserved", () => {
+  const homeDir = os.homedir();
+  const dataDir = process.env.AGENT_DEALER_HOME ?? path.join(homeDir, ".agent-dealer");
+  const prompt = buildDeveloperPrompt({
+    taskSnapshot,
+    round: 2,
+    retryReason: `Runner crashed reading ${homeDir}/work/feature.txt and ${dataDir}/dealer.db (ENOENT)`,
+    priorConclusion: `Committed the fix; logs under ${homeDir}/work and state in ${dataDir}/state.`,
+    priorVerificationReceipt: {
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      commands: [
+        {
+          command: `npm test -- --root ${homeDir}/work`,
+          outcome: "passed",
+          detail: `711/711 (cache ${dataDir}/cache)`,
+        },
+      ],
+      recordedAt: "2026-12-24T00:00:00.000Z",
+    },
+    findings: [
+      {
+        fingerprint: "f-home",
+        severity: "blocking",
+        title: `Path leak under ${homeDir}`,
+        rationale: `Finding text cites ${dataDir}/dealer.db as the bad location.`,
+        file: "a.ts",
+        line: 10,
+        status: "open",
+        firstRound: 1,
+        lastRound: 1,
+        issueId: "i",
+      } as never,
+    ],
+  });
+  assert.equal(prompt.includes(homeDir), false, "prompt must not contain the coordinator home directory");
+  assert.equal(prompt.includes(dataDir), false, "prompt must not contain Dealer's data directory");
+  // The rest of each carried text survives, with neutral placeholders.
+  assert.match(prompt, /Runner crashed reading ~\/work\/feature\.txt and <dealer-data>\/dealer\.db \(ENOENT\)/);
+  assert.match(prompt, /Committed the fix; logs under ~\/work and state in <dealer-data>\/state\./);
+  assert.match(prompt, /npm test -- --root ~\/work/);
+  assert.match(prompt, /711\/711 \(cache <dealer-data>\/cache\)/);
+  assert.match(prompt, /Path leak under ~/);
+  assert.match(prompt, /Finding text cites <dealer-data>\/dealer\.db as the bad location\./);
 });
 
 test("no deckId: misconfigured stop message, not ambient Agent Deck improvisation", () => {

@@ -5,6 +5,7 @@
 // without a runtime-level `--resume`. A receipt never instructs the agent to skip — it
 // is evidence. HEAD move (new commits after the checks) invalidates it automatically.
 import { parseNdjsonFile } from "../runners/stream-json.js";
+import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 export const VERIFICATION_RECEIPT_KIND = "verification_receipt";
 
@@ -385,7 +386,11 @@ function receiptIsUniformlyGreen(receipt: VerificationReceipt): boolean {
   return receipt.commands.length > 0 && receipt.commands.every((c) => c.outcome === "passed");
 }
 
-/** Prompt lines under ## Previous attempt — evidence only. */
+/** Prompt lines under ## Previous attempt — evidence only.
+ * Commands, details and artifact names are mined from the prior session's
+ * log, so they can name coordinator-local paths (the home directory, Dealer's
+ * data directory); neutralize those before the text rides a self-contained
+ * retry prompt (the NOT-1452 guard would otherwise reject the retry). */
 export function formatVerificationReceiptSection(receipt: VerificationReceipt): string[] {
   const short = receipt.headSha.slice(0, 8);
   const lines = [
@@ -393,13 +398,13 @@ export function formatVerificationReceiptSection(receipt: VerificationReceipt): 
     `At \`${short}\` (\`${receipt.headSha}\`), HEAD is unchanged. Prior session evidence:`,
   ];
   for (const c of receipt.commands) {
-    const detail = c.detail ? ` (${c.detail})` : "";
-    lines.push(`- \`${c.command}\` ${c.outcome}${detail}`);
+    const detail = c.detail ? ` (${redactCoordinatorLocalPaths(c.detail)})` : "";
+    lines.push(`- \`${redactCoordinatorLocalPaths(c.command)}\` ${c.outcome}${detail}`);
   }
   if (receipt.runner) {
     const weight = receipt.runner.weight ? `, weight ${receipt.runner.weight}` : "";
     const artifacts = receipt.runner.artifacts.length
-      ? `; artifacts: ${receipt.runner.artifacts.join(", ")}`
+      ? `; artifacts: ${receipt.runner.artifacts.map((a) => redactCoordinatorLocalPaths(a)).join(", ")}`
       : "";
     lines.push(
       `- Runner job \`${receipt.runner.jobId}\` cursor ${receipt.runner.cursor}${weight}${artifacts}`
