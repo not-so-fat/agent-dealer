@@ -4,6 +4,16 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.9.2 — 2026-12-25
+
+Failed post-approval syncs return to the developer, golden traces regenerate during base sync, and decorative marker lines no longer trip the conflict scan
+
+### Changes
+
+- NOT-1537: regenerate agent-box golden traces during base sync (#428)
+- Ignore decorative lines ending in marker runs in conflict scan (NOT-1538) (#427)
+- NOT-1534: return failed post-approval syncs to the developer and land green PRs past the sync cap (#425)
+
 ## 1.9.1 — 2026-12-25
 
 Reviewers get portable PR evidence and staged screenshots as inputs (NOT-1533)
