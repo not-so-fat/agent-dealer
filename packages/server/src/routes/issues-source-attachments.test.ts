@@ -1,7 +1,6 @@
 // NOT-364: atomic Linear attachment import and reload reconciliation.
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -725,7 +724,7 @@ test("NOT-422: attachment-only parked reload shows sourceAttachments pending and
     "../coordinator/commands.js"
   );
   const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
-  const { materializeSourceAttachments } = await import("../coordinator/source-attachments.js");
+  const { prepareSourceAttachmentInputs } = await import("../coordinator/source-attachments.js");
 
   const oldBlob = listSourceAttachments(id).find((r) => r.kind === "file")!.blobPath!;
   const snapshotsBefore = listArtifactsForIssue(id).filter((a) => a.kind === TASK_SNAPSHOT_ARTIFACT_KIND).length;
@@ -777,12 +776,12 @@ test("NOT-422: attachment-only parked reload shows sourceAttachments pending and
   const snap = getTaskSnapshot(getIssue(id)!);
   assert.equal(snap.sourceAttachments!.length, 1);
   assert.equal(snap.sourceAttachments![0]!.sha256, createHash("sha256").update(TARBALL_V2).digest("hex"));
-  // The next round materializes the amended bytes — never "stored bytes are missing".
-  const worktree = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-scope-att-only-"));
-  execFileSync("git", ["init", "-q"], { cwd: worktree });
-  const materialized = materializeSourceAttachments(worktree, snap.sourceAttachments);
-  assert.equal(materialized.length, 1);
-  assert.deepEqual(fs.readFileSync(path.join(worktree, materialized[0]!.relativePath)), TARBALL_V2);
+  // The next round prepares the amended bytes as job inputs — never "stored bytes are missing".
+  const prepared = prepareSourceAttachmentInputs(snap.sourceAttachments);
+  assert.equal(prepared.length, 1);
+  assert.equal(prepared[0]!.path, ".agent-dealer-inputs/linear/repro.tar.gz");
+  assert.equal(prepared[0]!.sha256, createHash("sha256").update(TARBALL_V2).digest("hex"));
+  assert.deepEqual(fs.readFileSync(prepared[0]!.storedPath), TARBALL_V2);
   await app.close();
 });
 

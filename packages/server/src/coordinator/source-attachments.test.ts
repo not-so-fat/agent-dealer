@@ -1,16 +1,14 @@
-// NOT-364: Linear source-attachment staging, safe names, materialization, prompts.
+// NOT-364: Linear source-attachment staging, safe names, job input preparation, prompts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  LINEAR_INPUT_EXCLUDE_LINE,
   MAX_SOURCE_ATTACHMENT_FILE_BYTES,
   MAX_SOURCE_ATTACHMENT_TOTAL_BYTES,
-  materializeSourceAttachments,
+  prepareSourceAttachmentInputs,
   safeAttachmentFileName,
   sourceAttachmentsDeveloperSection,
   sourceAttachmentsReviewerSection,
@@ -199,97 +197,6 @@ test("safeAttachmentFileName neutralizes traversal and de-duplicates", () => {
   }
 });
 
-function initWorktree(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-inputs-worktree-"));
-  execFileSync("git", ["init", "-q"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "test"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "init"], { cwd: dir });
-  return dir;
-}
-
-test("materialization writes verified bytes to an ignored, contained path — twice", async () => {
-  process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-inputs-blobs-"));
-  const bytes = Buffer.concat([Buffer.from("tar-bytes-"), randomBytes(64)]);
-  const staged = await stageSourceAttachments([FILE_ATTACHMENT, LINK_ATTACHMENT], {
-    fetchImpl: downloadDouble(bytes, { streamed: false }),
-  });
-  const worktree = initWorktree();
-  try {
-    const records = storeStagedAttachments("issue-1", staged);
-    const manifest = records.filter((r) => r.kind === "file");
-    assert.equal(manifest[0]!.blobPath && fs.existsSync(manifest[0]!.blobPath), true);
-
-    const first = materializeSourceAttachments(worktree, records);
-    assert.equal(first.length, 1);
-    assert.equal(first[0]!.relativePath, ".agent-dealer-inputs/linear/repro.tar.gz");
-    const dest = path.join(worktree, first[0]!.relativePath);
-    assert.deepEqual(fs.readFileSync(dest), bytes);
-    assert.equal(first[0]!.sha256, createHash("sha256").update(bytes).digest("hex"));
-
-    // Repair/retry stability: re-materializing yields identical bytes.
-    const second = materializeSourceAttachments(worktree, records);
-    assert.deepEqual(second, first);
-    assert.deepEqual(fs.readFileSync(dest), bytes);
-
-    // Ignored: the inputs root is in git info/exclude and status stays clean.
-    const excludeOut = execFileSync("git", ["-C", worktree, "rev-parse", "--git-path", "info/exclude"], {
-      encoding: "utf8",
-    });
-    const exclude = fs.readFileSync(path.resolve(worktree, excludeOut.trim()), "utf8");
-    assert.ok(exclude.split("\n").includes(LINEAR_INPUT_EXCLUDE_LINE));
-    assert.equal(execFileSync("git", ["-C", worktree, "status", "--porcelain"], { encoding: "utf8" }), "");
-
-    // Never auto-extracted: exactly one file landed, no directory expansion.
-    const landed = fs.readdirSync(path.join(worktree, ".agent-dealer-inputs", "linear"));
-    assert.deepEqual(landed, ["repro.tar.gz"]);
-  } finally {
-    discardStaged(staged);
-    fs.rmSync(worktree, { recursive: true, force: true });
-  }
-});
-
-test("materialization fails closed on missing or corrupt blobs", () => {
-  const worktree = initWorktree();
-  try {
-    assert.throws(
-      () =>
-        materializeSourceAttachments(worktree, [
-          {
-            linearAttachmentId: "a",
-            kind: "file",
-            title: "gone.bin",
-            safeFileName: "gone.bin",
-            blobPath: path.join(worktree, "no-such-blob"),
-            sha256: "0".repeat(64),
-            url: HOSTED,
-          },
-        ]),
-      /missing/
-    );
-    const blob = path.join(os.tmpdir(), `dealer-corrupt-blob-${Date.now()}.bin`);
-    fs.writeFileSync(blob, Buffer.from("tampered"));
-    assert.throws(
-      () =>
-        materializeSourceAttachments(worktree, [
-          {
-            linearAttachmentId: "a",
-            kind: "file",
-            title: "evil.bin",
-            safeFileName: "evil.bin",
-            blobPath: blob,
-            sha256: "1".repeat(64),
-            url: HOSTED,
-          },
-        ]),
-      /checksum/
-    );
-    fs.rmSync(blob, { force: true });
-  } finally {
-    fs.rmSync(worktree, { recursive: true, force: true });
-  }
-});
-
 test("developer prompt section lists local paths and links with the trust boundary", () => {
   const lines = sourceAttachmentsDeveloperSection([
     {
@@ -455,4 +362,129 @@ test("reviewer prompt section carries manifest metadata, never paths or bytes", 
   assert.ok(text.includes("18 bytes"));
   assert.ok(!text.includes(".agent-dealer-inputs"), "no worktree path is promised to reviewers");
   assert.ok(!text.includes("/blobs/"), "server blob paths stay server-side");
+});
+
+// NOT-1458: job input preparation verifies the same frozen bytes with the
+// same checks and error texts as materialization, in manifest order, and
+// declares the prompt's paths — links carry no bytes and are skipped.
+test("NOT-1458: prepareSourceAttachmentInputs declares verified files in manifest order", async () => {
+  process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-inputs-prepare-"));
+  const bytes1 = Buffer.from("first file bytes\n");
+  const bytes2 = Buffer.from("second file bytes\n");
+  const staged = await stageSourceAttachments(
+    [
+      { id: "att-1", title: "first.txt", url: "https://uploads.linear.app/abc/first.txt" },
+      LINK_ATTACHMENT,
+      { id: "att-2", title: "second.txt", url: "https://uploads.linear.app/abc/second.txt" },
+    ],
+    {
+      fetchImpl: async (url: string) =>
+        downloadDouble(url.includes("first") ? bytes1 : bytes2, { streamed: false })(url),
+    }
+  );
+  try {
+    const records = storeStagedAttachments("issue-prepare", staged);
+    const prepared = prepareSourceAttachmentInputs(records);
+    assert.deepEqual(
+      prepared.map((p) => ({ path: p.path, sha256: p.sha256, sizeBytes: p.sizeBytes })),
+      [
+        {
+          path: ".agent-dealer-inputs/linear/first.txt",
+          sha256: createHash("sha256").update(bytes1).digest("hex"),
+          sizeBytes: bytes1.byteLength,
+        },
+        {
+          path: ".agent-dealer-inputs/linear/second.txt",
+          sha256: createHash("sha256").update(bytes2).digest("hex"),
+          sizeBytes: bytes2.byteLength,
+        },
+      ],
+      "two files declared in manifest order at the prompt's paths; the link is skipped"
+    );
+    for (const p of prepared) assert.ok(p.storedPath && fs.existsSync(p.storedPath), `${p.path} names stored bytes`);
+  } finally {
+    discardStaged(staged);
+  }
+});
+
+test("NOT-1458: prepareSourceAttachmentInputs fails closed on a missing stored file with the materialization error text", () => {
+  const missing = path.join(os.tmpdir(), `dealer-missing-blob-${Date.now()}.bin`);
+  assert.throws(
+    () =>
+      prepareSourceAttachmentInputs([
+        {
+          linearAttachmentId: "a",
+          kind: "file",
+          title: "gone.bin",
+          safeFileName: "gone.bin",
+          blobPath: missing,
+          sha256: "0".repeat(64),
+          url: HOSTED,
+        },
+      ]),
+    (err: unknown) =>
+      err instanceof SourceAttachmentError &&
+      err.message === `Cannot materialize attachment "gone.bin": stored bytes are missing (${missing}).`
+  );
+});
+
+test("NOT-1458: prepareSourceAttachmentInputs fails closed on a checksum mismatch with the materialization error text", () => {
+  const blob = path.join(os.tmpdir(), `dealer-prepare-corrupt-${Date.now()}.bin`);
+  fs.writeFileSync(blob, Buffer.from("tampered"));
+  try {
+    const expected = "1".repeat(64);
+    const got = createHash("sha256").update(Buffer.from("tampered")).digest("hex");
+    assert.throws(
+      () =>
+        prepareSourceAttachmentInputs([
+          {
+            linearAttachmentId: "a",
+            kind: "file",
+            title: "evil.bin",
+            safeFileName: "evil.bin",
+            blobPath: blob,
+            sha256: expected,
+            url: HOSTED,
+          },
+        ]),
+      (err: unknown) =>
+        err instanceof SourceAttachmentError &&
+        err.message ===
+          `Cannot materialize attachment "evil.bin": stored bytes fail checksum (expected ${expected.slice(0, 16)}…, got ${got.slice(0, 16)}…).`
+    );
+  } finally {
+    fs.rmSync(blob, { force: true });
+  }
+});
+
+test("NOT-1458: prepareSourceAttachmentInputs refuses unsafe names and snapshots with no stored bytes", () => {
+  assert.throws(
+    () =>
+      prepareSourceAttachmentInputs([
+        {
+          linearAttachmentId: "a",
+          kind: "file",
+          title: "../evil.bin",
+          safeFileName: "../evil.bin",
+          blobPath: "/blobs/evil.bin",
+          sha256: "0".repeat(64),
+          url: HOSTED,
+        },
+      ]),
+    /Refusing to materialize attachment "..\/evil.bin": unsafe file name\./
+  );
+  assert.throws(
+    () =>
+      prepareSourceAttachmentInputs([
+        {
+          linearAttachmentId: "a",
+          kind: "file",
+          title: "nostore.bin",
+          safeFileName: "nostore.bin",
+          sha256: "0".repeat(64),
+          url: HOSTED,
+        },
+      ]),
+    /Cannot materialize attachment "nostore.bin": the snapshot has no stored bytes\./
+  );
 });

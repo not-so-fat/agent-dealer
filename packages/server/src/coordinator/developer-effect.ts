@@ -32,7 +32,7 @@ import {
 } from "./merge-conflict-sync.js";
 import { abortIssue, getTaskSnapshot } from "./commands.js";
 import {
-  materializeSourceAttachments,
+  prepareSourceAttachmentInputs,
   SourceAttachmentError,
 } from "./source-attachments.js";
 import { operatorCriteriaForSnapshot } from "./operator-criteria.js";
@@ -1801,44 +1801,26 @@ export async function runDeveloperEffect(
     worktreePath: shortWorktreePath(worktreePath),
   });
 
-  // NOT-1455: a Runner job carries only repo, ref, base SHA and prompt — it
-  // cannot carry the frozen source files materialized below into the Runner's
-  // fresh clone, so a developer attempt whose snapshot has file attachments
-  // would run blind while its prompt names `.agent-dealer-inputs/linear/…`
-  // paths that do not exist there. Stop before any job is built or submitted
-  // (the spawn seam further down is the Runner-job submission in production)
-  // with the same adapter_failure the materialization failure below returns.
-  // Link-only and attachment-free tickets are unaffected. Operator rounds are
-  // out of scope for this stop, and a runnerResume adopts an already-submitted
-  // job instead of submitting one.
-  const fileAttachments = (taskSnapshot.sourceAttachments ?? []).filter((a) => a.kind === "file");
-  if (!operatorRound && !payload.runnerResume && fileAttachments.length > 0) {
-    return {
-      kind: "adapter_failure",
-      reason:
-        `source_attachments_undeliverable: this ticket has ${fileAttachments.length} file(s) ` +
-        "and a Runner job cannot carry them yet; remove the files from the ticket or wait for input-file delivery",
-    };
-  }
-
-  // NOT-364: re-materialize the FROZEN attachment manifest's durable files
-  // under `.agent-dealer-inputs/linear/` for every attempt — first, repair,
-  // and retry rounds all see the same bytes at the same prompt-listed,
-  // git-ignored path. A missing or corrupt blob fails closed (no spawn on
-  // partial inputs) instead of running the session without its ticket files.
-  try {
-    const materialized = materializeSourceAttachments(worktreePath, taskSnapshot.sourceAttachments);
-    if (materialized.length > 0) {
-      milestone("inputs.materialized", `Developer · source attachments ready (round ${round})`, {
-        files: materialized.map((m) => m.relativePath),
-      });
+  // NOT-1458: a developer attempt is submitted as a Runner job listing the
+  // frozen ticket files as input files — Dealer hands the verified stored
+  // bytes to the job at submit and never copies them into its own worktree
+  // (the node delivers them into its checkout). Every file is checked
+  // against its frozen SHA-256 here, before any job is built or submitted,
+  // with the same checks and error texts materialization always raised; a
+  // failure fails the attempt closed with no spawn. Operator rounds carry
+  // no files, and a runnerResume adopts an already-submitted job instead
+  // of submitting one.
+  let preparedInputFiles: ReturnType<typeof prepareSourceAttachmentInputs> = [];
+  if (!operatorRound && !payload.runnerResume) {
+    try {
+      preparedInputFiles = prepareSourceAttachmentInputs(taskSnapshot.sourceAttachments);
+    } catch (err) {
+      const reason =
+        err instanceof SourceAttachmentError
+          ? err.message
+          : `source attachment materialization failed: ${String(err)}`;
+      return { kind: "adapter_failure", reason };
     }
-  } catch (err) {
-    const reason =
-      err instanceof SourceAttachmentError
-        ? err.message
-        : `source attachment materialization failed: ${String(err)}`;
-    return { kind: "adapter_failure", reason };
   }
 
   // NOT-381: git-ignore the transient visual-QA directory before the session
@@ -2125,6 +2107,8 @@ export async function runDeveloperEffect(
         runnerCursor: payload.runnerResume?.cursor ?? null,
         runnerPriorLogPath: payload.runnerResume?.priorLogPath ?? null,
         runnerSawQueued: payload.runnerResume?.sawQueued ?? null,
+        // NOT-1458: the frozen ticket files ride this developer job.
+        ...(preparedInputFiles.length > 0 ? { inputFiles: preparedInputFiles } : {}),
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
@@ -2188,6 +2172,13 @@ export async function runDeveloperEffect(
     // here on (usage, receipt, push, PR verify, checks poll) is post-spawn and must
     // not be mislabeled as a session that could not start.
     sessionStarted = true;
+    // NOT-1458: the job was accepted with its frozen files — record the
+    // inputs milestone now (Dealer no longer materializes them locally).
+    if (preparedInputFiles.length > 0) {
+      milestone("inputs.materialized", `Developer · source attachments ready (round ${round})`, {
+        files: preparedInputFiles.map((m) => m.path),
+      });
+    }
     // NOT-1315 repair: fence publication on the current lease token BEFORE
     // importing the Runner ref (or any later push/PR). A lease lost while the
     // Runner job ran — heartbeat abort still pending — makes this completion
