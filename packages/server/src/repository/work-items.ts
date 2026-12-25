@@ -187,6 +187,9 @@ export interface ClaimOpts {
   /** NOT-1448: work items to leave out of this claim (e.g. an expired capped
    * review still waiting for an admission slot) so later items can proceed. */
   excludeIds?: string[];
+  /** NOT-1448 (repair): claim exactly this item (the one a peek already gated),
+   * never a different item that became claimable between peek and claim. */
+  id?: string;
 }
 
 /** Builds the `id NOT IN (...)` exclusion for claim/peek (internal ids only). */
@@ -231,6 +234,11 @@ export function claimWorkItem(leaseOwner: string, opts: ClaimOpts): WorkItem | n
   const nowIso = new Date(now).toISOString();
   const expiresIso = new Date(now + opts.leaseMs).toISOString();
   const exclusion = exclusionClause(opts.excludeIds ?? []);
+  // Claim-by-id fences the claim to the peeked item; otherwise the oldest
+  // claimable item is selected in the same atomic UPDATE.
+  const selection = opts.id
+    ? `SELECT id FROM work_items WHERE id = @claim_id AND status = 'pending' AND available_at <= @now${exclusion.sql}`
+    : `SELECT id FROM work_items WHERE status = 'pending' AND available_at <= @now${exclusion.sql} ORDER BY created_at ASC LIMIT 1`;
   const row = getDb()
     .prepare(`
       UPDATE work_items SET
@@ -242,14 +250,11 @@ export function claimWorkItem(leaseOwner: string, opts: ClaimOpts): WorkItem | n
         attempt_count = attempt_count + 1,
         updated_at = @now
       WHERE id = (
-        SELECT id FROM work_items
-        WHERE status = 'pending' AND available_at <= @now${exclusion.sql}
-        ORDER BY created_at ASC
-        LIMIT 1
+        ${selection}
       ) AND status = 'pending'
       RETURNING *
     `)
-    .get({ lease_owner: leaseOwner, lease_token: uuid(), expires: expiresIso, now: nowIso, ...exclusion.params }) as
+    .get({ lease_owner: leaseOwner, lease_token: uuid(), expires: expiresIso, now: nowIso, claim_id: opts.id ?? "", ...exclusion.params }) as
     | WorkItemRow
     | undefined;
   return row ? rowToWorkItem(row) : null;

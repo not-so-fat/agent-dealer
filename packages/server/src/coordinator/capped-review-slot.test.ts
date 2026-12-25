@@ -38,10 +38,12 @@ const {
   admitNext,
   countOccupyingIssues,
   getAdmissionStatus,
+  queueStatusForIssue,
   setAdmissionHealthCheckerForTests,
   resetCapacityPolicyForTests,
   resetEligibilityRulesForTests,
 } = await import("./admission.js");
+const { capWaitForIssue } = await import("./commands.js");
 const { recoverCoordinator } = await import("./recovery.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
@@ -272,6 +274,12 @@ test("NOT-1448: an expired capped review waits for a free slot, then resumes sam
   assert.equal(getIssue(issueId)!.currentRound, roundBefore);
   assert.equal(getIssue(issueId)!.infraAttempts, infraBefore);
   assert.equal(getIssue(issueId)!.branch, branchBefore);
+  // NOT-1448 (repair): the gated expired review says it waits for a slot —
+  // not the stale "slot released" intent — naming the capped reviewer.
+  const waitingIntent = getIssue(issueId)!.currentIntent ?? "";
+  assert.match(waitingIntent, /waiting for slot/, "expired review intent names the slot wait");
+  assert.match(waitingIntent, /Codex Dev/, "intent names the capped reviewer");
+  assert.doesNotMatch(waitingIntent, /slot released/, "stale released intent is replaced");
 
   // One slot frees: the same pending item (same round) now starts.
   getDb().prepare("UPDATE issues SET status = ? WHERE id = ?").run("needs_human", occupants[0]!);
@@ -379,11 +387,12 @@ test("NOT-1448: missing/past until and non-cap deferrals still occupy", () => {
   assert.equal(getAdmissionStatus().active, 4);
 });
 
-test("NOT-1448: queue status excludes released reviews; queue shows the capped-reviewer wait reason", async () => {
+test("NOT-1448: queue status excludes released reviews; no synthetic queue row, intent/capWait show the reason", async () => {
   setMaxActiveIssues(5);
   const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
   const { issueId } = reviewingWithDeferredReviewer("ac6", futureCap(until), "Codex Dev");
-  // Mirror the live deferral writer's intent on the issue row.
+  // Mirror the live deferral writers' intent on the issue row (both
+  // deferLeasedWorkItemForUsageCap and recovery write this shape).
   transitionIssue(issueId, "reviewing", {
     currentIntent: `Reviewer deferred — ${CAP_REASON} (until ${timeLabel(until)}) — slot released`,
   });
@@ -393,18 +402,32 @@ test("NOT-1448: queue status excludes released reviews; queue shows the capped-r
   try {
     const statusRes = await f.inject({ method: "GET", url: "/api/queue/status" });
     assert.equal(statusRes.statusCode, 200);
-    const status = statusRes.json() as { active: number; limit: number };
+    const status = statusRes.json() as { active: number; waiting: number; limit: number };
     assert.equal(status.active, 0, "released capped review is not active");
     assert.equal(status.limit, 5);
+    assert.equal(status.waiting, 0, "a released review is not waiting in the persisted queue");
 
     const queueRes = await f.inject({ method: "GET", url: "/api/queue" });
     assert.equal(queueRes.statusCode, 200);
-    const entries = queueRes.json() as Array<{ issueId: string; waitReason: string | null }>;
-    const entry = entries.find((e) => e.issueId === issueId);
-    assert.ok(entry, "the released review surfaces in the queue read model");
-    assert.match(entry!.waitReason ?? "", new RegExp(`Reviewer capped until ${timeLabel(until).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-    assert.match(entry!.waitReason ?? "", /slot released/);
-    assert.match(entry!.waitReason ?? "", /Codex Dev/, "names the capped reviewer");
+    const entries = queueRes.json() as Array<{ id: string; issueId: string; waitReason: string | null }>;
+    // Repair: released reviews must NOT be injected as synthetic queued rows
+    // (the dashboard renders every row with queue actions that would 404/409,
+    // and the header count would disagree with status.waiting).
+    assert.equal(entries.find((e) => e.issueId === issueId), undefined, "no synthetic queue row for a released review");
+    assert.equal(entries.length, status.waiting, "queue rows and status.waiting agree");
+    assert.equal(queueStatusForIssue(issueId), null, "a reviewing released issue has no queue entry/position");
+
+    // The ticket allows the wait reason on the issue intent: it names the
+    // capped reviewer (cap reason), its until time, and the released slot.
+    const intent = getIssue(issueId)!.currentIntent ?? "";
+    assert.match(intent, /slot released/);
+    assert.match(intent, new RegExp(`until ${timeLabel(until).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+    assert.match(intent, /codex usage limited/, "intent names the capped reviewer runtime");
+    // Issue detail's capWait carries the same until/reason separately.
+    const capWait = capWaitForIssue(issueId);
+    assert.equal(capWait?.kind, "usage_capped");
+    assert.equal(capWait?.until, until);
+    assert.equal(capWait?.reason, CAP_REASON);
   } finally {
     await f.close();
   }

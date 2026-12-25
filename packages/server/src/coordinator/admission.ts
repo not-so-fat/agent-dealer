@@ -22,7 +22,7 @@ import { healthForAgent } from "../adapters/agent-health.js";
 import { ensureMuseCapabilityEscalation } from "../adapters/muse-capability.js";
 import { getDb } from "../db/index.js";
 import { getAgent } from "../repository/agents.js";
-import { getIssue, listIssues } from "../repository/issues.js";
+import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
 import {
   enqueueIssue,
   getQueuedEntryForIssue,
@@ -226,6 +226,29 @@ export function formatCappedReviewWaitReason(release: CappedReviewRelease): stri
   });
   const who = release.reviewerName ? ` (${release.reviewerName})` : "";
   return `Reviewer capped until ${label} — slot released${who}`;
+}
+
+/**
+ * NOT-1448 (repair): an expired capped review that is waiting for a free
+ * admission slot must not keep the stale "slot released" intent — it now
+ * counts as occupying again and is simply waiting. Record that on the issue
+ * intent (the surface operators already read for a reviewing issue) when the
+ * worker loop gates it. Writes only on a change, so per-tick calls are no-ops.
+ */
+export function noteCappedReviewAwaitingAdmissionSlot(item: WorkItem): void {
+  const issue = getIssue(item.issueId);
+  if (!issue || issue.status !== "reviewing") return;
+  const error = parseWorkItemError(item.errorJson);
+  const until = typeof error.until === "string" ? error.until : null;
+  if (!until) return;
+  const untilMs = Date.parse(until);
+  if (!Number.isFinite(untilMs)) return;
+  const label = new Date(untilMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const reviewer = issue.reviewerAgentId ? getAgent(issue.reviewerAgentId) : null;
+  const who = reviewer?.name ? ` (${reviewer.name})` : "";
+  const intent = `Reviewer capped until ${label} — waiting for slot${who}`;
+  if (issue.currentIntent === intent) return;
+  transitionIssue(issue.id, issue.status, { currentIntent: intent });
 }
 
 /** Occupying issues other than `issueId` (the resume-through-admission gate). */
@@ -918,31 +941,16 @@ export function listQueuedEntriesForRead(): QueueEntryView[] {
     return { ...entry, position: index + 1, waitReason };
   });
 
-  // NOT-1448: a released capped review is not in the persisted queue (it has an
-  // active workflow), but operators still need its wait reason where they look
-  // for waits. Surface it after the real queued entries, read-only: it is not
-  // counted in `waiting`, holds no slot, and disappears the moment the cap
-  // expires (the review then waits for a slot through normal admission) or the
-  // issue leaves `reviewing`.
-  const queuedIssueIds = new Set(queuedViews.map((e) => e.issueId));
-  const releasedViews: QueueEntryView[] = [];
-  for (const release of listReleasedCappedReviews()) {
-    if (queuedIssueIds.has(release.issueId)) continue;
-    const issue = getIssue(release.issueId);
-    if (!issue) continue;
-    releasedViews.push({
-      id: `capped-review:${release.issueId}`,
-      issueId: release.issueId,
-      position: queuedViews.length + releasedViews.length + 1,
-      enqueuedAt: release.deferredAt,
-      state: "queued",
-      waitReason: formatCappedReviewWaitReason(release),
-      waitReasonAt: release.deferredAt,
-      title: issue.title,
-      issueStatus: issue.status,
-    });
-  }
-  return [...queuedViews, ...releasedViews];
+  // NOT-1448 (repair): released capped reviews are NOT queue rows. They have
+  // an active workflow, hold no slot, and cannot be removed/reordered/run-next
+  // like queued entries — injecting synthetic `queued` rows here broke the
+  // dashboard queue panel and made the header count disagree with
+  // getAdmissionStatus().waiting. Their wait reason lives on the issue intent
+  // (written by both cap-deferral writers: "— slot released", naming the cap
+  // reason and until time) and in capWaitForIssue on the issue detail; once
+  // the cap expires and the review waits for a slot, the worker loop rewrites
+  // the intent to "waiting for slot" (noteCappedReviewAwaitingAdmissionSlot).
+  return queuedViews;
 }
 
 export function queueStatusForIssue(
