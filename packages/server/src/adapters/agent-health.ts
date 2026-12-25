@@ -25,10 +25,10 @@ import {
 import {
   checkAgentDeckHealth,
   checkAgentDeckMcpRegistration,
-  fetchDecks,
   type AgentDeckMcpRegistration,
-  type DeckAccessResult,
 } from "./agent-deck.js";
+import { listWorkerSessionDeckEvidenceForAgent } from "../repository/worker-sessions.js";
+import { parseProfileSnapshot } from "@agent-dealer/shared";
 import { isCapacityRecheckReason } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import { EMBER_META_AUTH_REMEDIATION, readMetaApiKey } from "../runners/ember-claude.js";
@@ -462,6 +462,8 @@ async function museRuntimeIssues(agent?: AgentProfile): Promise<AgentHealthIssue
   return museCapabilityIssues(version, () => invalidateRuntimeHealthCache("muse_code"), {
     agentId: agent?.id,
     model: agent ? resolveProfileModel(agent) : undefined,
+    // NOT-1442: the probe binds THIS agent's deck (null → deck_missing, no session).
+    deckId: agent ? agent.deckId ?? null : undefined,
   });
 }
 
@@ -728,39 +730,137 @@ function resolveMcpRegistration(
   return mcpRegistered;
 }
 
+/**
+ * NOT-1442: Runner refusal codes for a job's deck — Deck preflight refused the
+ * bind (`deck_bind_failed`) or Runner holds no key for the deck
+ * (`deck_key_missing`). Dealer carries these into worker failure reasons
+ * (NOT-1361), so the persisted session evidence leads with `<code>: <reason>`.
+ */
+const RUNNER_DECK_REFUSAL_CODES = ["deck_bind_failed", "deck_key_missing"] as const;
+type RunnerDeckRefusalCode = (typeof RUNNER_DECK_REFUSAL_CODES)[number];
+
+function refusalFromText(text: string): { code: RunnerDeckRefusalCode; reason: string } | null {
+  // Repair round 2: only a LEADING `<code>:` counts (the NOT-1361 persisted
+  // format) — a code merely mentioned later in the text (e.g. in an appended
+  // stderr tail of an unrelated failure) is not a Runner deck refusal.
+  const trimmed = text.trimStart();
+  for (const code of RUNNER_DECK_REFUSAL_CODES) {
+    if (!trimmed.startsWith(code)) continue;
+    const after = trimmed.slice(code.length);
+    if (after !== "" && !/^\s*:/.test(after)) continue;
+    const rest = after
+      .replace(/^\s*:\s*/, "")
+      .split(/["\n]/)[0]!
+      .trim();
+    return { code, reason: rest.slice(0, 300) };
+  }
+  return null;
+}
+
+function refusalFromJsonValue(value: unknown, depth = 0): { code: RunnerDeckRefusalCode; reason: string } | null {
+  if (depth > 4 || value === null || value === undefined) return null;
+  if (typeof value === "string") return refusalFromText(value);
+  if (typeof value !== "object") return null;
+  const obj = value as Record<string, unknown>;
+  // Structured Runner failure: `{ failure: { code, reason } }` or `{ code, reason }`.
+  const failure = obj.failure as Record<string, unknown> | undefined;
+  const codeRaw = (typeof failure?.code === "string" ? failure.code : undefined) ?? (typeof obj.code === "string" ? obj.code : undefined);
+  if (codeRaw && (RUNNER_DECK_REFUSAL_CODES as readonly string[]).includes(codeRaw)) {
+    const reasonRaw =
+      (typeof failure?.reason === "string" ? failure.reason : undefined) ??
+      (typeof obj.reason === "string" ? obj.reason : undefined) ??
+      (typeof obj.message === "string" ? obj.message : undefined) ??
+      "";
+    const stripped = reasonRaw.trim().startsWith(codeRaw)
+      ? reasonRaw.trim().slice(codeRaw.length).replace(/^\s*:\s*/, "").trim()
+      : reasonRaw.trim();
+    return { code: codeRaw as RunnerDeckRefusalCode, reason: stripped.slice(0, 300) };
+  }
+  for (const key of ["reason", "message", "error", "failure"]) {
+    const hit = refusalFromJsonValue(obj[key], depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function runnerDeckRefusal(session: { errorJson: string | null; metadataJson: string | null }): {
+  code: RunnerDeckRefusalCode;
+  reason: string;
+} | null {
+  for (const raw of [session.errorJson, session.metadataJson]) {
+    if (!raw) continue;
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    const hit = parsed !== null ? refusalFromJsonValue(parsed) : refusalFromText(raw);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * NOT-1442: `deck_refused` when the most recent Runner job for this agent and
+ * its current deck was refused by Runner. A later job for the same agent and
+ * deck that started (session started / queued at Runner) clears it, as does a
+ * deck change (older sessions are attributed to the deck in their frozen
+ * profile snapshot). No Runner jobs yet → no issue.
+ */
+export function deckRefusedIssueForAgent(agent: AgentProfile): AgentHealthIssue | null {
+  if (!agent.deckId) return null;
+  let sessions;
+  try {
+    sessions = listWorkerSessionDeckEvidenceForAgent(agent.id);
+  } catch {
+    return null;
+  }
+  for (const session of sessions) {
+    const snapshot = parseProfileSnapshot(session.profileSnapshotJson);
+    if (!snapshot) continue;
+    if (snapshot.agentId && snapshot.agentId !== agent.id) continue;
+    if (snapshot.deckId !== agent.deckId) continue;
+    const refusal = runnerDeckRefusal(session);
+    if (refusal) {
+      const detail = refusal.reason ? `${refusal.code}: ${refusal.reason}` : refusal.code;
+      return {
+        code: "deck_refused",
+        message:
+          `Runner refused deck ${agent.deckName ?? agent.deckId} (${detail}) — ` +
+          `fix the deck's key in Runner or the deck id in box setup (DEALER_AGENT_DECK)`,
+      };
+    }
+    // A later job for this agent+deck started successfully — the refusal cleared.
+    if (session.startedAt || session.queuedAtRunner) return null;
+  }
+  return null;
+}
+
 function agentSpecificIssues(
   agent: AgentProfile,
   agentDeckOnline: boolean,
-  mcpRegistration: AgentDeckMcpRegistration,
-  deckAccessResult: DeckAccessResult | null
+  mcpRegistration: AgentDeckMcpRegistration
 ): AgentHealthIssue[] {
   const issues: AgentHealthIssue[] = [];
   // NOT-278: a Muse Code developer session receives the selected deck exactly like the other
-  // developer runtimes, so `deck_missing`, `deck_offline`, and `deck_unauthorized` apply to
+  // developer runtimes, so `deck_missing`, `deck_offline`, and `deck_refused` apply to
   // Muse too. Only the Claude-only `mcp_not_registered` check below stays Claude-only.
   if (!agent.deckId) {
     issues.push({
       code: "deck_missing",
-      message: "Set an Agent Deck on the Agents page — workers never start without one",
+      message:
+        "No Agent Deck set — decks are set by box setup (DEALER_AGENT_DECK); workers never start without one",
     });
     return issues;
   }
   if (!agentDeckOnline) {
     issues.push({ code: "deck_offline", message: "Agent Deck offline — deck MCP unavailable" });
-  }
-  // resolveDeckName silently returns null on this same failure elsewhere (route/index.ts) —
-  // surface it here so a bound deck that can no longer be read isn't just a quiet no-op. A
-  // *successful* metadata call that simply doesn't include this deck (deleted) is the same
-  // user-visible failure as the call itself failing.
-  if (agentDeckOnline && deckAccessResult) {
-    if (!deckAccessResult.ok) {
-      issues.push({ code: "deck_unauthorized", message: deckAccessResult.message });
-    } else if (!deckAccessResult.decks.some((d) => d.id === agent.deckId)) {
-      issues.push({
-        code: "deck_unauthorized",
-        message: `Deck ${agent.deckName ?? agent.deckId} is not available from Agent Deck (deleted or unreachable)`,
-      });
-    }
+  } else {
+    // NOT-1442: no deck list is read — a Runner refusal for the current deck is
+    // the only deck-authorization evidence Dealer has.
+    const refused = deckRefusedIssueForAgent(agent);
+    if (refused) issues.push(refused);
   }
   if (agent.runtime === "claude_code" && agentDeckOnline) {
     if (mcpRegistration.status === "endpoint_mismatch") {
@@ -806,7 +906,12 @@ export async function healthForAgent(
   agentDeckOnline: boolean,
   runtimeIssuesByRuntime?: Map<Runtime, AgentHealthIssue[]>,
   mcpRegistered?: boolean | AgentDeckMcpRegistration,
-  deckAccessResult: DeckAccessResult | null = null,
+  /**
+   * @deprecated NOT-1442: formerly the Deck deck-list result. Dealer no longer
+   * reads Deck's deck lists, so this is ignored — kept only so existing
+   * positional callers keep compiling.
+   */
+  _ignoredDeckAccessResult?: unknown,
   githubIssuesList?: AgentHealthIssue[]
 ): Promise<AgentWithHealth> {
   const runtime = isMetaClaudeCodeSession(agent.runtime, resolveProfileModel(agent))
@@ -819,7 +924,7 @@ export async function healthForAgent(
   const issues: AgentHealthIssue[] = [
     ...runtime,
     ...github,
-    ...agentSpecificIssues(agent, agentDeckOnline, mcpRegistration, deckAccessResult),
+    ...agentSpecificIssues(agent, agentDeckOnline, mcpRegistration),
   ];
   // capacity_recheck is informational — admission defers on runtime availability,
   // not agent health; Start / Execute now must stay enabled while capacity re-probes.
@@ -842,8 +947,8 @@ export async function listAgentsWithHealth(agents: AgentProfile[]): Promise<Agen
   }
   const agentDeckOnline = await checkAgentDeckHealth();
   const mcpRegistration = checkAgentDeckMcpRegistration();
-  const needsDeckAccess = agents.some((a) => a.deckId);
-  const deckAccessResult = agentDeckOnline && needsDeckAccess ? await fetchDecks() : null;
+  // NOT-1442: no deck list is fetched — `deck_refused` is read from each
+  // agent's latest Runner sessions inside healthForAgent.
   // NOT-1191: muse_code is NOT precomputed/shared here — its probe launches with the
   // associated agent's configured model, so each Muse agent's health read computes its own
   // runtime issues (healthForAgent with no map) instead of inheriting another profile's.
@@ -871,7 +976,7 @@ export async function listAgentsWithHealth(agents: AgentProfile[]): Promise<Agen
       agentDeckOnline,
       a.runtime === "muse_code" ? undefined : runtimeIssuesByRuntime,
       mcpRegistration,
-      deckAccessResult,
+      undefined,
       githubIssuesList
     ).then((row) => {
       results[index] = row;

@@ -159,6 +159,7 @@ const { execFileSync } = await import("node:child_process");
 const {
   checksWaitSyncSpent,
   defaultSyncGitExec,
+  mergeSyncChecksTimeoutMs,
   queueConflictRepairRound,
   runMergeConflictSync,
   setConflictSyncGitExecForTests,
@@ -1044,6 +1045,175 @@ test("NOT-1050: a replay of the already-charged tip is allowed and still counts 
     assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: [baseMovedSha] });
     assertSafeGit(calls);
   } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1467: the post-sync checks wait uses a per-repo bound. Times are scaled
+// down (5ms poll interval) so "pending past the old bound, then success" runs
+// in milliseconds: the legacy global bound is set to 100ms (standing in for
+// the old 10-minute default) and the per-repo bound must outlive it.
+
+const NOT1467_ENV_KEYS = [
+  "CHECKS_POLL_TIMEOUT_MS",
+  "CHECKS_POLL_INTERVAL_MS",
+  "MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS",
+] as const;
+
+function withNot1467Env(values: Partial<Record<(typeof NOT1467_ENV_KEYS)[number], string>>): () => void {
+  const saved = new Map(NOT1467_ENV_KEYS.map((k) => [k, process.env[k]]));
+  for (const k of NOT1467_ENV_KEYS) delete process.env[k];
+  for (const [k, v] of Object.entries(values)) process.env[k] = v;
+  return () => {
+    for (const k of NOT1467_ENV_KEYS) {
+      const prev = saved.get(k);
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+  };
+}
+
+test("NOT-1467: post-sync checks pending past the old bound (scaled) keep waiting, then pass to re-review", async () => {
+  const { origin, local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  let reads = 0;
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => {
+      reads += 1;
+      // ~150ms of pending at a 5ms interval — past the scaled 100ms old bound.
+      return reads <= 30 ? "pending" : "success";
+    },
+  });
+  const restoreEnv = withNot1467Env({
+    CHECKS_POLL_TIMEOUT_MS: "100",
+    CHECKS_POLL_INTERVAL_MS: "5",
+    MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS: JSON.stringify({ [local]: 5000 }),
+  });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.ok(reads > 30, `checks stayed pending past the old bound (${reads} reads)`);
+    assert.equal(result.outcome, "head_moved", `pending-then-success reaches re-review, got ${JSON.stringify(result)}`);
+    if (result.outcome === "head_moved") {
+      assert.equal(result.headSha, g(origin, "rev-parse", "issue-1"), "reports the pushed merged head");
+      assert.notEqual(result.headSha, approvedHeadSha);
+    }
+  } finally {
+    restoreEnv();
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
+test("NOT-1467: failed checks on the merged head still park with the failed-checks escalation", async () => {
+  const { origin, local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "failure" });
+  const restoreEnv = withNot1467Env({ CHECKS_POLL_INTERVAL_MS: "5" });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.equal(result.outcome, "escalate");
+    assert.match(result.outcome === "escalate" ? result.reason : "", /PR checks failed on the merged head/);
+  } finally {
+    restoreEnv();
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
+test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 min, and pending past the bound times out", async () => {
+  const restoreEnv = withNot1467Env({});
+  try {
+    // No entry and no legacy override: the default covers Orchard's ~21min CI.
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/not-so-fat/orchard"), 45 * 60_000);
+    assert.ok(mergeSyncChecksTimeoutMs("github.com/example/other") >= 30 * 60_000);
+
+    process.env.MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS = JSON.stringify({
+      "github.com/not-so-fat/orchard": 1_260_000,
+      "github.com/example/other": 600_000,
+    });
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/not-so-fat/orchard"), 1_260_000);
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/example/other"), 600_000);
+    // Repo keys normalize case/protocol/trailing slash.
+    assert.equal(mergeSyncChecksTimeoutMs("https://GitHub.com/not-so-fat/orchard/"), 1_260_000);
+    // A repo with no entry keeps the legacy global override when set...
+    process.env.CHECKS_POLL_TIMEOUT_MS = "12345";
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/example/unlisted"), 12_345);
+    // ...but a per-repo entry wins over the legacy global override.
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/not-so-fat/orchard"), 1_260_000);
+    // Invalid map / invalid values fall back instead of disabling the bound.
+    process.env.MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS = "not json";
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/not-so-fat/orchard"), 12_345);
+    process.env.MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS = JSON.stringify({
+      "github.com/not-so-fat/orchard": -5,
+    });
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/not-so-fat/orchard"), 12_345);
+    delete process.env.CHECKS_POLL_TIMEOUT_MS;
+    assert.equal(mergeSyncChecksTimeoutMs("github.com/not-so-fat/orchard"), 45 * 60_000);
+  } finally {
+    restoreEnv();
+  }
+
+  // Behavioural bound: still pending past the configured per-repo bound
+  // returns the existing timeout failure (parks), even when the legacy
+  // global bound would have allowed far longer.
+  const { origin, local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "pending" });
+  const restoreEnv2 = withNot1467Env({
+    CHECKS_POLL_TIMEOUT_MS: "60000",
+    CHECKS_POLL_INTERVAL_MS: "5",
+    MERGE_SYNC_CHECKS_TIMEOUT_BY_REPO_MS: JSON.stringify({ [local]: 120 }),
+  });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.equal(result.outcome, "escalate");
+    assert.match(
+      result.outcome === "escalate" ? result.reason : "",
+      /timed out waiting for PR checks on the merged head/
+    );
+  } finally {
+    restoreEnv2();
     setConflictSyncGitExecForTests(null);
     setConflictSyncGithubForTests(null);
   }
