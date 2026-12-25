@@ -50,7 +50,6 @@ import {
   importSpawnedRunnerRef,
   isRunnerUnschedulableError,
   isRunnerSetupFailureCode,
-  portableCodingAttemptFields,
   resolveRunnerBaseSha,
   runnerFailureDiagnostic,
   runnerUnschedulableReason,
@@ -2116,17 +2115,11 @@ export async function runDeveloperEffect(
         issueId: issue.id,
         repo: issue.repo,
         baseSha: runnerBaseSha,
-        // Runner-dispatcher placement: explicitly portable only for an
-        // eligible managed disposable-repo developer coding attempt when
-        // AGENT_DEALER_RUNNER_PORTABLE is on; every other attempt (operator
-        // rounds, local-path checkouts, muse runtime) stays host:vps.
-        ...portableCodingAttemptFields({
-          operatorRound: Boolean(operatorRound),
-          checkoutKind: checkoutResolution?.kind ?? null,
-          repo: issue.repo,
-          baseSha: runnerBaseSha,
-          runtime,
-        }),
+        // NOT-1452: Dealer holds no placement setting. The wire builder
+        // declares this job self-contained (placement {remote: true})
+        // when it is a managed-repo coding attempt on a node CLI
+        // runtime; operator rounds, local-path checkouts and muse_code
+        // carry no placement.
         realBranch: branchName,
         runnerJobId: payload.runnerResume?.jobId ?? null,
         runnerCursor: payload.runnerResume?.cursor ?? null,
