@@ -39,6 +39,16 @@ export interface VisualRoute {
    */
   expectText: string[];
   forbidText: string[];
+  /**
+   * Accessible names of buttons that must be fully inside the viewport and
+   * clickable (hit-testable at their center) on the head capture. The
+   * document-width check cannot see controls clipped by an inner scroll
+   * container, so a route whose whole point is a row of controls names them
+   * here (e.g. the admission queue's Top/Bottom/Remove on /issues).
+   * Head-only, like expectText: the baseline capture runs the pre-change
+   * build, where the overflow being repaired is expected to still exist.
+   */
+  expectControls: string[];
 }
 
 export interface VisualRouteList {
@@ -127,7 +137,11 @@ function parseSteps(raw: unknown, routeName: string): VisualStep[] {
   });
 }
 
-function parseTextList(raw: unknown, routeName: string, key: "expectText" | "forbidText"): string[] {
+function parseTextList(
+  raw: unknown,
+  routeName: string,
+  key: "expectText" | "forbidText" | "expectControls"
+): string[] {
   if (raw === undefined) return [];
   const where = `route "${routeName}" "${key}"`;
   if (!Array.isArray(raw)) {
@@ -167,6 +181,7 @@ function parseRoute(entry: unknown, index: number): VisualRoute {
     steps: parseSteps(raw.steps, raw.name),
     expectText: parseTextList(raw.expectText, raw.name, "expectText"),
     forbidText: parseTextList(raw.forbidText, raw.name, "forbidText"),
+    expectControls: parseTextList(raw.expectControls, raw.name, "expectControls"),
   };
 }
 

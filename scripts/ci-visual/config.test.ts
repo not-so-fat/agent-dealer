@@ -41,6 +41,15 @@ test("the Issues route is captured newest-first and oldest-first", () => {
       `oldest-first screenshot at ${viewport}`
     );
   }
+  // The queued row rendered on /issues must keep its Top/Bottom/Remove
+  // controls fully on screen and clickable at both viewports — the spec
+  // asserts geometry the document-width check cannot see (375px clipping).
+  const home = list.routes.find((r) => r.name === "issues-home");
+  assert.deepEqual(home?.expectControls, ["Top", "Bottom", "Remove"]);
+  for (const viewport of ["1440x900", "375x800"]) {
+    const shot = plan.find((s) => s.filename === `issues-home-${viewport}.png`);
+    assert.deepEqual(shot?.expectControls, ["Top", "Bottom", "Remove"], `control checks ride into the ${viewport} plan`);
+  }
 });
 
 test("NOT-1167: both stale-base holds are captured at both viewports with Sync base vs manual-sync text checks", () => {

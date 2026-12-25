@@ -457,6 +457,29 @@ test("NOT-643 a 5s poll tick re-requests admission status and the header shows t
   }
 });
 
+// At 375px the queue row's shrink-0 controls cluster (Edit…Remove, ~320px)
+// can never wrap inside its flex row, so Bottom/Remove render past the
+// viewport edge clipped by the page's overflow container (document
+// scrollWidth stays 375px, which is why the Visual width check missed it).
+// The row must wrap below `sm` with the controls on their own full-width
+// line, while `sm+` (desktop) keeps the exact pre-fix single-line layout.
+test("queue row controls wrap onto their own line on narrow viewports and stay inline on desktop", () => {
+  const row = pageSource.match(/<div className="(px-4 py-2 flex[^"]*)">/);
+  assert.ok(row, "queue row container found");
+  assert.ok(row[1].includes("flex-wrap"), `queue row wraps on narrow viewports (got: ${row[1]})`);
+  const controls = pageSource.match(/<div className="(flex items-center gap-2[^"]*)">\s*<button/);
+  assert.ok(controls, "queue row controls cluster found");
+  assert.ok(
+    controls[1].includes("basis-full sm:basis-auto"),
+    `controls take the full row width below sm so they wrap instead of overflowing (got: ${controls[1]})`
+  );
+  assert.ok(controls[1].includes("flex-wrap"), "controls keep wrapping within their line");
+  assert.ok(controls[1].includes("shrink-0"), "desktop keeps the non-shrinking single-line cluster");
+  for (const label of ["Top", "Bottom", "Remove"]) {
+    assert.ok(pageSource.includes(`>\n                    ${label}`) || pageSource.includes(`${label}\n`), `control kept: ${label}`);
+  }
+});
+
 test("cap tooltip compares the live ceiling against the owner WIP setting", async () => {
   const shared = await import("@agent-dealer/shared");
   assert.equal(

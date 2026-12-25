@@ -21,6 +21,12 @@
 // round"). These run on the head capture only — the baseline capture runs
 // the pre-change build, where the new copy necessarily does not exist yet,
 // so asserting it there would fail every baseline leg for the wrong reason.
+// expectControls is the same head-only idea for geometry: named buttons must
+// be fully inside the viewport and hit-testable at their center. The
+// document-width check below cannot see a control clipped by an inner
+// scroll container (the admission-queue row at 375px: document scrollWidth
+// stayed 375px while Remove rendered at x=382..429), so routes whose point
+// is a row of controls name them.
 
 import { test, expect } from "@playwright/test";
 import fs from "node:fs";
@@ -95,6 +101,25 @@ for (const shot of plan) {
       for (const forbidden of shot.forbidText ?? []) {
         expect(pageText, `${shot.filename} must not show ${JSON.stringify(forbidden)}`).not.toContain(forbidden);
       }
+      // Head-only control geometry: each named button must exist, be fully
+      // inside the viewport width, and be the hit target at its own center
+      // (on screen *and* clickable — not clipped under a scroll container).
+      for (const name of shot.expectControls ?? []) {
+        const control = page.getByRole("button", { name, exact: true }).first();
+        await control.scrollIntoViewIfNeeded({ timeout: 15_000 });
+        const box = await control.boundingBox();
+        expect(box, `${shot.filename}: control "${name}" must render`).not.toBeNull();
+        expect(
+          box.x >= 0 && box.x + box.width <= shot.width,
+          `${shot.filename}: control "${name}" must fit viewport ${shot.width}px (got x=${Math.round(box.x)} right=${Math.round(box.x + box.width)})`
+        ).toBe(true);
+        const hitSelf = await control.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === el;
+        });
+        expect(hitSelf, `${shot.filename}: control "${name}" must be clickable at its center`).toBe(true);
+        console.log(`[controls] ${shot.filename}: "${name}" x=${Math.round(box.x)} right=${Math.round(box.x + box.width)} within ${shot.width}px`);
+      }
     }
     // NOT-383 width assertion: after the steps run, the page must be no wider
     // than its viewport. Checked before the fullPage screenshot resizes anything.
@@ -131,6 +156,7 @@ test("summary links every image to its route, viewport, and steps", async () => 
       const checks = [
         ...(shot.expectText ?? []).map((t) => `shows "${t}"`),
         ...(shot.forbidText ?? []).map((t) => `hides "${t}"`),
+        ...((shot.expectControls ?? []).length ? [`controls on-screen: ${(shot.expectControls ?? []).join(", ")}`] : []),
       ].join("; ") || "—";
       return `| \`${shot.filename}\` | \`${shot.route}\` | ${shot.viewport} | ${steps} | ${checks} |`;
     }),

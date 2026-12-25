@@ -21,6 +21,8 @@ export interface ScreenshotShot {
   /** Head-only page-text assertions (see VisualRoute.expectText). */
   expectText: string[];
   forbidText: string[];
+  /** Head-only button names that must be on-screen and clickable (see VisualRoute.expectControls). */
+  expectControls: string[];
   /** Unique per (route, viewport), e.g. "issues-home-1440x900.png". */
   filename: string;
 }
@@ -74,6 +76,7 @@ export function buildScreenshotPlan(routes: VisualRoute[], viewports: VisualView
         steps: route.steps.map((step) => ({ ...step })),
         expectText: [...route.expectText],
         forbidText: [...route.forbidText],
+        expectControls: [...(route.expectControls ?? [])],
         filename: `${route.name}-${label}.png`,
       };
     })

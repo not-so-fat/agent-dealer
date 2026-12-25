@@ -10,7 +10,7 @@ const VIEWPORTS: VisualViewport[] = [
 ];
 
 const ROUTES: VisualRoute[] = [
-  { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [], expectText: [], forbidText: [] },
+  { name: "issues-home", path: "/issues", needsSeededIssue: false, steps: [], expectText: [], forbidText: [], expectControls: ["Top", "Bottom", "Remove"] },
   {
     name: "issue-detail",
     path: "/issues/abc-123",
@@ -18,6 +18,7 @@ const ROUTES: VisualRoute[] = [
     steps: [{ action: "click", by: "testid", value: "more-actions-toggle" }],
     expectText: ["Sync base"],
     forbidText: ["Another repair round"],
+    expectControls: [],
   },
 ];
 
@@ -43,11 +44,13 @@ test("builds one shot per (route, viewport) with height and unique filenames", (
     steps: [],
     expectText: [],
     forbidText: [],
+    expectControls: ["Top", "Bottom", "Remove"],
     filename: "issues-home-1440x900.png",
   });
   assert.deepEqual(plan[2]?.steps, [{ action: "click", by: "testid", value: "more-actions-toggle" }]);
   assert.deepEqual(plan[2]?.expectText, ["Sync base"]);
   assert.deepEqual(plan[2]?.forbidText, ["Another repair round"]);
+  assert.deepEqual(plan[2]?.expectControls, []);
   assert.equal(plan[3]?.width, 375);
   assert.equal(plan[3]?.height, 800);
   assert.equal(plan[3]?.viewport, "375x800");
