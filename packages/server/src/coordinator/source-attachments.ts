@@ -309,6 +309,17 @@ export async function stageSourceAttachments(
         totalSoFar,
         title: a.title,
       });
+      // NOT-1470: the Runner contract requires inputFiles[].sizeBytes >= 1
+      // (contract/job.schema.json), so a zero-byte download can never ride
+      // a job. Refuse it here — at snapshot time, all-or-nothing like the
+      // size limits — instead of freezing a manifest submit must reject.
+      if (bytes.byteLength === 0) {
+        throw new SourceAttachmentError(
+          `Linear-hosted file "${a.title}" is empty (0 bytes) and cannot be snapshotted as a job input file. ` +
+            `Remove or replace the empty file in Linear and retry. Nothing was queued.`,
+          400
+        );
+      }
       totalSoFar += bytes.byteLength;
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       const tempPath = path.join(stagingDir, `part-${part}`);
@@ -544,10 +555,21 @@ export function prepareSourceAttachmentInputs(
   const out: PreparedSourceAttachmentInput[] = [];
   for (const m of (manifest ?? []).filter((entry) => entry.kind === "file")) {
     const blob = readVerifiedAttachmentBytes(m);
+    const sizeBytes = m.sizeBytes ?? blob.byteLength;
+    // NOT-1470: never declare sizeBytes 0 — the Runner contract requires
+    // inputFiles[].sizeBytes >= 1, and the file must not be silently
+    // dropped either (the developer prompt promises it). A legacy frozen
+    // zero-byte snapshot fails closed here, before any job is built; the
+    // caller surfaces this as an adapter_failure with no submit.
+    if (sizeBytes === 0 || blob.byteLength === 0) {
+      throw new SourceAttachmentError(
+        `Cannot materialize attachment "${m.title}": the frozen file is empty (0 bytes) and cannot be declared as a job input file.`
+      );
+    }
     out.push({
       path: path.posix.join(LINEAR_INPUT_DIR, m.safeFileName!),
       sha256: m.sha256!,
-      sizeBytes: m.sizeBytes ?? blob.byteLength,
+      sizeBytes,
       storedPath: m.blobPath!,
     });
   }

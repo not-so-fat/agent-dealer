@@ -111,6 +111,7 @@ import {
   MERGE_CONFLICT_FILES_EVIDENCE_KEY,
   MERGE_FAILURE_EVIDENCE_KEY,
   MERGE_FAILURE_RESPONSE_OPTIONS,
+  DEAD_BLOCKER_RESPONSE_OPTIONS,
   STALE_BASE_EVIDENCE_KEY,
   PUSH_DIVERGENCE_EVIDENCE_KEY,
   PUSH_DIVERGENCE_RESPONSE_OPTIONS,
@@ -3198,6 +3199,11 @@ function questionFor(
       // command (NOT-314). Case exists only so this function stays total over
       // HumanActionType.
       throw new Error("operator_verification is not raised through applyEffect");
+    case "blocked_by_closed_blocker":
+      // Never raised through applyEffect — admission.ts creates this action
+      // directly with its own question text (NOT-1465). Case exists only so this
+      // function stays total over HumanActionType.
+      throw new Error("blocked_by_closed_blocker is not raised through applyEffect");
   }
 }
 
@@ -3252,6 +3258,12 @@ export function responseOptionsFor(
       // shared constant keeps the two from drifting); listed here so the table
       // stays total over HumanActionType.
       return [...OPERATOR_VERIFICATION_RESPONSE_OPTIONS];
+    case "blocked_by_closed_blocker":
+      // NOT-1465: raised by admission.ts with its own stored options (the shared
+      // constant keeps the two from drifting) — both choices only record the
+      // operator's out-of-Dealer recovery. Never raised through applyEffect;
+      // case exists only so the table stays total.
+      return [...DEAD_BLOCKER_RESPONSE_OPTIONS];
   }
 }
 
@@ -3341,6 +3353,44 @@ export function resolveHumanActionAndAdvance(
       code: 400,
       error: 'A non-empty note is required to resolve operator_verification (verified: the result, e.g. pasted output; waive: why it is waived; repair: what the next round must fix)',
     };
+  }
+
+  // NOT-1465: a dead-blocker action on a queued dependent resolves without touching
+  // any workflow — it has no round to spend and no merge to park, and
+  // parseHumanResolution (below) deliberately rejects it since there is no workflow
+  // outcome to map. The choice only records which recovery the operator took outside
+  // Dealer (re-ran the blocker, or dropped the `blocks` relation in Linear); the next
+  // admission pass re-reads the world and admits the dependent once the blocker is
+  // satisfied or gone — and raises this action again if the blocker is still dead.
+  if (action.actionType === "blocked_by_closed_blocker") {
+    if (!DEAD_BLOCKER_RESPONSE_OPTIONS.some((option) => option.choice === choice)) {
+      return { ok: false, code: 400, error: `Invalid choice "${choice}" for blocked_by_closed_blocker` };
+    }
+    if (!action.issueId) return { ok: false, code: 500, error: "Human action has no issue" };
+    const deadBlockerIssue = getIssue(action.issueId);
+    if (!deadBlockerIssue) return { ok: false, code: 404, error: "Issue not found" };
+    const deadBlockerInstance = getActiveWorkflowInstance(action.issueId);
+    return getDb().transaction((): ResolveResult => {
+      resolveHumanAction(actionId, resolvedBy, { choice });
+      appendWorkflowEvent({
+        issueId: deadBlockerIssue.id,
+        ...(deadBlockerInstance ? { workflowInstanceId: deadBlockerInstance.id } : {}),
+        type: "human_action.resolved",
+        actorType: "human",
+        actorRef: resolvedBy,
+        stage: deadBlockerIssue.status,
+        round: deadBlockerIssue.currentRound,
+        payload: { actionType: action.actionType, choice },
+      });
+      return {
+        ok: true,
+        issueStatus: deadBlockerIssue.status,
+        nextWorkItemId: null,
+        instanceCompleted: false,
+        restarted: false,
+        triggerReflect: false,
+      };
+    })();
   }
 
   // NOT-308: a Muse capability escalation resolves without touching the workflow — it
