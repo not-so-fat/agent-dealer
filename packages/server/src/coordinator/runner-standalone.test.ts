@@ -67,14 +67,17 @@ const { migrate } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
 const {
+  assertLocalRunnerNodeSupported,
   clearSubmittedRunnerJobsForTests,
   createLocalRunnerJobClient,
+  defaultLocalRunnerCredentialProvider,
   developerSpawnDispatcher,
   getLocalStandaloneRunnerJobClient,
   getRunnerJobClient,
   reviewerSpawnDispatcher,
   setRunnerJobClientForTests,
 } = await import("./runner-spawn.js");
+const { getVerificationRunnerClient } = await import("./verification-runner.js");
 const { runDeveloperEffect } = await import("./developer-effect.js");
 const { runReviewerEffect } = await import("./reviewer-effect.js");
 const { startWorkflow } = await import("./commands.js");
@@ -363,4 +366,72 @@ test("standalone: with no Runner configured, developer and reviewer attempts run
 
   // No runner_required failure anywhere in the recorded outcomes.
   assert.equal(JSON.stringify([devOutcome, revOutcome]).includes("runner_required"), false, "no runner_required error in standalone mode");
+});
+
+test("standalone: the default credential provider accepts a default gh login token (gho_) and classic/fine-grained PATs", async () => {
+  // A default `gh auth login` yields an OAuth `gho_…` token — the
+  // previous github_pat_-only check made every standalone attempt fail
+  // workspace_auth_failed for exactly the users standalone mode exists
+  // for. In standalone mode the token is used only by this host's local
+  // workspace preparer and never leaves the host, so every gh-issued
+  // token family is accepted; a missing/garbage token still fails
+  // closed with the coded workspace_auth_failed error.
+  const stubDir = path.join(scratch, "stub-gh-bin");
+  fs.mkdirSync(stubDir, { recursive: true });
+  const ghPath = path.join(stubDir, "gh");
+  const writeStubGh = (scriptBody: string): void => {
+    fs.writeFileSync(ghPath, `#!/bin/sh\n${scriptBody}\n`, { mode: 0o755 });
+  };
+  const providerFor = (token: string | null) => {
+    if (token === null) {
+      writeStubGh(`echo "not logged in" >&2; exit 1`);
+    } else {
+      writeStubGh(`printf '%s\\n' ${JSON.stringify(token)}`);
+    }
+    return defaultLocalRunnerCredentialProvider({
+      PATH: [stubDir, "/usr/bin:/bin"].join(path.delimiter),
+      HOME: scratch,
+    });
+  };
+  const request = { repository: "acme/app", ref: "runner/issue-1/session-1", sha: "a".repeat(40), mode: "edit" };
+  for (const token of [
+    "gho_16C7e42F292c6912E7710c838347Ae178B4a", // default `gh auth login` OAuth token
+    "ghp_16C7e42F292c6912E7710c838347Ae178B4a", // classic PAT
+    "github_pat_11ABCDEFG0a1b2c3d4e5f6g7h8i9j0k", // fine-grained PAT
+  ]) {
+    const cred = await providerFor(token)(request);
+    assert.equal(cred.token, token, `provider accepts a ${token.slice(0, 10)}… token from gh`);
+    assert.equal(cred.canPush, true, "edit jobs may push to their fenced runner ref");
+  }
+  for (const bad of [null, "", "not-a-token"]) {
+    await assert.rejects(
+      providerFor(bad)(request),
+      (err: any) => err?.code === "workspace_auth_failed",
+      `missing/garbage gh token (${JSON.stringify(bad)}) fails closed workspace_auth_failed`
+    );
+  }
+});
+
+test("standalone: verification jobs never ride the standalone local client", async () => {
+  // getRunnerJobClient() selects the in-process local client here (no
+  // Runner configured / test override installed in before()), but
+  // getVerificationRunnerClient must steer around it to the shared
+  // remote transport, which refuses verification jobs fail-closed
+  // (runner_verification_unsupported) instead of launching an agent or
+  // spawning build commands on the coordinator host.
+  const verificationClient: any = getVerificationRunnerClient();
+  assert.notEqual(verificationClient, standaloneClient, "verification does not use the standalone client instance");
+  assert.equal(verificationClient.localStandalone, undefined, "verification client is never marked localStandalone");
+});
+
+test("standalone: the local Runner runtime requires Node >= 22.5 (node:sqlite) with a coded error below it", () => {
+  assert.doesNotThrow(() => assertLocalRunnerNodeSupported("22.5.0"), "22.5.0 is the floor (node:sqlite added there)");
+  assert.doesNotThrow(() => assertLocalRunnerNodeSupported(process.version), "the running Node satisfies the floor");
+  for (const version of ["20.11.0", "22.4.9", "18.19.0"]) {
+    assert.throws(
+      () => assertLocalRunnerNodeSupported(version),
+      (err: any) => err?.code === "runner_local_node_unsupported" && /Node >= 22\.5\.0/.test(String(err?.message ?? err)),
+      `${version} fails with the coded, actionable node-version error`
+    );
+  }
 });

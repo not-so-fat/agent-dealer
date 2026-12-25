@@ -1238,8 +1238,8 @@ export interface LocalRunnerJobClientOpts {
   parentEnv?: NodeJS.ProcessEnv;
   /** Enrolled capability view (default: real discovery over `parentEnv`). */
   capabilitiesView?: unknown;
-  /** Workspace-preparer credential provider (default: the same `gh auth
-   * token` provider a Runner node uses). */
+  /** Workspace-preparer credential provider (default: the host's
+   * `gh auth token` provider, `defaultLocalRunnerCredentialProvider`). */
   credentialProvider?: unknown;
   /** Workspace-preparer git runner (default: the production spawn runner). */
   runGit?: unknown;
@@ -1266,10 +1266,45 @@ async function importRunnerModule(spec: string): Promise<any> {
   return import(/* @vite-ignore */ spec);
 }
 
-function defaultLocalRunnerCredentialProvider(env: NodeJS.ProcessEnv): (req: any) => Promise<any> {
-  // Mirrors the Runner node's own workspace credential provider
-  // (agent-runner service.js `nodeWorkspacePreparer`): a fine-grained
-  // GitHub token from the host's `gh` login, scoped to the job's repo.
+/**
+ * The standalone local runtime loads `@not-so-fat/agent-runner/jobs`,
+ * whose durable queue persists through `node:sqlite` (added in Node
+ * 22.5.0). Dealer's `engines` floor says so; this guard turns a runtime
+ * that ignored `engines` (e.g. `--ignore-engines`, a tarball install)
+ * into a coded, actionable error at first standalone use instead of an
+ * opaque module-load failure deep inside the Runner package.
+ */
+export function assertLocalRunnerNodeSupported(nodeVersion: string = process.version): void {
+  const parts = /^v?(\d+)\.(\d+)\.(\d+)/.exec(nodeVersion.trim());
+  const actual: [number, number, number] = parts
+    ? [Number(parts[1]), Number(parts[2]), Number(parts[3])]
+    : [0, 0, 0];
+  const minimum: [number, number, number] = [22, 5, 0];
+  const tooOld = actual[0] !== minimum[0]
+    ? actual[0] < minimum[0]
+    : actual[1] !== minimum[1]
+      ? actual[1] < minimum[1]
+      : actual[2] < minimum[2];
+  if (tooOld) {
+    const err = new Error(
+      `standalone local Runner requires Node >= 22.5.0 (node:sqlite durable job queue); ` +
+      `this runtime is ${nodeVersion} — upgrade Node or configure a Runner (AGENT_DEALER_RUNNER_ENABLED=1) so attempts submit remotely`
+    ) as Error & { code?: string };
+    err.code = "runner_local_node_unsupported";
+    throw err;
+  }
+}
+
+export function defaultLocalRunnerCredentialProvider(env: NodeJS.ProcessEnv): (req: any) => Promise<any> {
+  // The host's own `gh` login token, used only by this host's local
+  // workspace preparer (clone + fenced push) — in standalone mode the
+  // token never leaves the host, so any token format a default
+  // `gh auth login` yields is accepted: the OAuth `gho_…` token it
+  // issues by default, a classic `ghp_…` PAT (accepted everywhere else
+  // in Dealer), the other `gh[pousr]_` families, and fine-grained
+  // `github_pat_…` PATs. (A remote Runner node narrows this to
+  // fine-grained tokens because its credential crosses to the node;
+  // standalone has no crossing to guard.)
   return async ({ repository, ref, sha, mode }: any) => {
     const canPush = mode === "edit";
     if (canPush && !/^runner\/[^/]+\/[^/]+$/.test(ref)) {
@@ -1288,8 +1323,8 @@ function defaultLocalRunnerCredentialProvider(env: NodeJS.ProcessEnv): (req: any
     } catch {
       token = "";
     }
-    if (!/^github_pat_[A-Za-z0-9_]+$/.test(token)) {
-      const err = new Error("configure a fine-grained GitHub token in the host's gh login") as Error & { code?: string };
+    if (!/^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+$/.test(token)) {
+      const err = new Error("configure the host's gh login (`gh auth login`) so a GitHub token is available to standalone attempts") as Error & { code?: string };
       err.code = "workspace_auth_failed";
       throw err;
     }
@@ -1298,6 +1333,7 @@ function defaultLocalRunnerCredentialProvider(env: NodeJS.ProcessEnv): (req: any
 }
 
 async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<LocalRunnerRuntime> {
+  assertLocalRunnerNodeSupported();
   const [jobsMod, leasesMod, nodeMod, adaptersMod, workspaceMod, protocolMod] = await Promise.all([
     importRunnerModule("@not-so-fat/agent-runner/jobs"),
     importRunnerModule("@not-so-fat/agent-runner/leases"),
