@@ -7,7 +7,7 @@ below the recorded hash is byte-for-byte the source commit's file, and the
 hash describes this actual copy.
 
 - Source repository: https://github.com/not-so-fat/agent-runner
-- Source commit: `610a01a7083366544926a8fb27e85cf89783e8df` (agent-runner NOT-1451: a self-contained job runs on any capable node, least busy first; this is also the devDependency pin `runner-real-outcomes.test.ts` drives)
+- Source commit: `610a01a7083366544926a8fb27e85cf89783e8df` (agent-runner NOT-1451: a self-contained job runs on any capable node, least busy first; this is also the `@not-so-fat/agent-runner` dependency pin `runner-real-outcomes.test.ts` drives)
 - Copied: 2026-12-24 (re-copied at NOT-1452 from the pinned commit above. The delta over the NOT-1416 copy (`0c7d4ff66cc1185f2f0fdf518e08128cba3d8730`) is the NOT-1451 placement change: `placement.host` is optional, `{remote: true}` with no host makes a job eligible on any capable node, an empty placement `{}` is rejected, and the Dealer vectors are now v2-native `job` objects — `dealer-developer.json` (placement `{remote: true}`) replaces the old mac/vps pair and `dealer-reviewer.json` gains `{remote: true}` — plus an empty-placement reject vector.)
 - Copy hash (sha256): `72c59e3e6916e38b56e26e35b7d3428eb5070328412e57893882a906f4a3e172`
 
@@ -37,6 +37,19 @@ it and compares it with the pinned Runner package
 (`AGENT_DEALER_RUNNER_PACKAGE_DIR`, else `node_modules/@not-so-fat/agent-runner`,
 else the package root of the `agent-runner` binary on `PATH`).
 
-The pinned devDependency (`@not-so-fat/agent-runner` at the commit above,
+The pinned dependency (`@not-so-fat/agent-runner` at the commit above,
 NOT-1452) ships `contract/`, so `npm run check:runner-contract` compares
 the two hashes for real and a mismatch fails the build.
+
+The pin is a git URL, not a registry version: agent-runner is a private
+package (`"private": true`; the npm registry returns 404 for
+`@not-so-fat/agent-runner`, verified 2026-12-24), so no registry release
+carries this commit yet. It is a runtime dependency (not
+devDependency) because standalone Dealer loads
+`@not-so-fat/agent-runner/jobs` in-process at runtime. Consequence,
+recorded honestly: the staged published package
+(`scripts/stage-npm-package.mjs` copies server dependencies) resolves
+agent-runner from git on install, so `npm install -g agent-dealer`
+needs git plus GitHub access until agent-runner ships a registry
+release — switch this pin to that release version as soon as one
+exists, and re-copy `contract/` from it per the rule above.

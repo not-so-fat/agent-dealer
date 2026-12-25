@@ -76,7 +76,7 @@ const {
   resolveRunnerPollIntervalMs,
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
-const { runVerificationCommands } = await import("./verification-runner.js");
+const { runVerificationCommands, getVerificationRunnerClient } = await import("./verification-runner.js");
 
 let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
@@ -992,6 +992,80 @@ test("a self-contained job whose prompt names a coordinator-local directory fail
   }
   assert.equal(submits, 0, "the guard fires before any submission");
   assert.equal(readState().runs[`dealer:${session.id}`], undefined, "nothing reached the dispatcher");
+});
+
+test("verification over the production CLI client fails closed: agent-runner has no trusted command executor", async () => {
+  // The real agent-runner node ignores the audit record and launches an
+  // agent with job.prompt; it never executes verification commands itself. So a
+  // verification job over this transport could only report whatever the
+  // agent voluntarily emitted — never a trusted VerificationJobV1 result.
+  // The production adapter therefore refuses the submission before any
+  // CLI invocation, and runVerificationCommands surfaces a blocked
+  // outcome (no receipt, no fabricated pass) — the fake dispatcher, which
+  // likewise has no verification-income path, never sees the job.
+  // NOT-1452 transport selection: with a Runner configured (this file
+  // sets AGENT_DEALER_RUNNER_ENABLED=1) getRunnerJobClient() is the
+  // production CLI client and getVerificationRunnerClient() steers to
+  // that same client — never the standalone in-process local client,
+  // which runs developer/reviewer attempts only. The standalone-side
+  // steering assertion lives in runner-standalone.test.ts.
+  assert.equal(getVerificationRunnerClient(), getRunnerJobClient(), "with a Runner configured, verification rides the production CLI client");
+  assert.equal((getVerificationRunnerClient() as any).localStandalone, undefined, "verification never rides the standalone local client");
+  const { issue, session } = attemptSession();
+  const commands = ["test -f README.md", "grep -q hello README.md"];
+  const submitsBefore = readState().calls.filter((c: any) => c.argv[0] === "submit").length;
+  const outcome: any = await runVerificationCommands({
+    client: getRunnerJobClient(),
+    issueId: issue.id,
+    sessionId: session.id,
+    repo: "github.com/acme/app",
+    expectedSha: BASE_SHA,
+    commands,
+    cwd: cloneCwd,
+    pollIntervalMs: 1,
+    publishPin: (job: any) => publishRunnerBasePin(job, cloneCwd),
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "job_failed");
+  assert.match(outcome.reason, /runner_verification_unsupported/);
+  assert.equal(outcome.receipt ?? null, null, "no verification receipt is fabricated from an agent run");
+  assert.equal(
+    readState().calls.filter((c: any) => c.argv[0] === "submit").length,
+    submitsBefore,
+    "no verification job reached the dispatcher CLI"
+  );
+  assert.equal(
+    readState().runs[`dealer-verify:${session.id}:${BASE_SHA.slice(0, 12)}`],
+    undefined,
+    "fake dispatcher never received (or executed) a verification job"
+  );
+  // Direct adapter surface: submitting a verification job is a terminal
+  // coded refusal, not a transient retry.
+  await assert.rejects(
+    getRunnerJobClient().submit({
+      version: 1,
+      jobId: `dealer-verify:${session.id}:${BASE_SHA.slice(0, 12)}`,
+      issueId: issue.id,
+      attemptId: session.id,
+      role: "verification",
+      repo: "github.com/acme/app",
+      baseSha: BASE_SHA,
+      ref: `refs/heads/runner/${issue.id}/${session.id}`,
+      realBranch: null,
+      runtime: null,
+      model: null,
+      effort: null,
+      permissionPolicy: roleCeiling("reviewer"),
+      deckId: "deck-fixture-1",
+      deckCorrelationId: null,
+      jobProfile: "readonly",
+      prompt: "verify",
+      timeoutMs: 5000,
+      expectedSha: BASE_SHA,
+      commands,
+    } as any),
+    (err: any) => /runner_verification_unsupported/.test(String(err?.message ?? err)) && !(err instanceof RunnerTransientError)
+  );
 });
 
 test("NOT-1391: Runner poll interval defaults to at least 2s and is configurable", async () => {
