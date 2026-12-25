@@ -496,6 +496,81 @@ export interface MaterializedSourceFile {
  * when a blob is missing or corrupt so the attempt fails closed instead of
  * running on partial inputs.
  */
+/**
+ * Read one frozen file's stored bytes and verify them against the frozen
+ * manifest (safe name, stored-bytes presence, file presence, SHA-256) —
+ * the exact checks and error texts `materializeSourceAttachments` has
+ * always raised. Shared so a Runner job's declared input files are
+ * verified with the same failures before any bytes are handed to Runner.
+ */
+function readVerifiedAttachmentBytes(m: SourceAttachmentRecordSubset): Buffer {
+  if (!m.safeFileName || path.basename(m.safeFileName) !== m.safeFileName) {
+    throw new SourceAttachmentError(
+      `Refusing to materialize attachment "${m.title}": unsafe file name.`
+    );
+  }
+  if (!m.blobPath || !m.sha256) {
+    throw new SourceAttachmentError(
+      `Cannot materialize attachment "${m.title}": the snapshot has no stored bytes.`
+    );
+  }
+  let blob: Buffer;
+  try {
+    blob = fs.readFileSync(m.blobPath);
+  } catch {
+    throw new SourceAttachmentError(
+      `Cannot materialize attachment "${m.title}": stored bytes are missing (${m.blobPath}).`
+    );
+  }
+  const digest = createHash("sha256").update(blob).digest("hex");
+  if (digest !== m.sha256) {
+    throw new SourceAttachmentError(
+      `Cannot materialize attachment "${m.title}": stored bytes fail checksum (expected ${m.sha256.slice(0, 16)}…, got ${digest.slice(0, 16)}…).`
+    );
+  }
+  return blob;
+}
+
+type SourceAttachmentRecordSubset = Pick<
+  SourceAttachmentRecord,
+  "title" | "safeFileName" | "blobPath" | "sha256"
+>;
+
+/** One frozen file declared as a Runner job input file (NOT-1458). */
+export interface PreparedSourceAttachmentInput {
+  /** Job-relative POSIX path the node delivers into its checkout. */
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+  /** Dealer-local stored bytes to hand to Runner at submit. Never rides the wire job. */
+  storedPath: string;
+}
+
+/**
+ * NOT-1458: declare a frozen manifest's files as Runner job input files.
+ * Every `kind: "file"` record is verified against its frozen SHA-256 with
+ * the same checks and error texts as materialization, in manifest order;
+ * links carry no bytes and are skipped. Dealer decides the paths
+ * (`.agent-dealer-inputs/linear/<safeFileName>`, the same path the
+ * developer prompt prints) and hands the stored bytes to the job — it does
+ * not know which machine receives them.
+ */
+export function prepareSourceAttachmentInputs(
+  manifest: readonly SourceAttachmentRecord[] | undefined
+): PreparedSourceAttachmentInput[] {
+  const out: PreparedSourceAttachmentInput[] = [];
+  for (const m of (manifest ?? []).filter((entry) => entry.kind === "file")) {
+    const blob = readVerifiedAttachmentBytes(m);
+    out.push({
+      path: path.posix.join(".agent-dealer-inputs/linear", m.safeFileName!),
+      sha256: m.sha256!,
+      sizeBytes: m.sizeBytes ?? blob.byteLength,
+      storedPath: m.blobPath!,
+    });
+  }
+  return out;
+}
+
 export function materializeSourceAttachments(
   worktreePath: string,
   manifest: readonly SourceAttachmentRecord[] | undefined
@@ -506,42 +581,19 @@ export function materializeSourceAttachments(
   const inputDir = path.resolve(worktreePath, LINEAR_INPUT_DIR);
   fs.mkdirSync(inputDir, { recursive: true });
   for (const m of files) {
-    if (!m.safeFileName || path.basename(m.safeFileName) !== m.safeFileName) {
-      throw new SourceAttachmentError(
-        `Refusing to materialize attachment "${m.title}": unsafe file name.`
-      );
-    }
-    if (!m.blobPath || !m.sha256) {
-      throw new SourceAttachmentError(
-        `Cannot materialize attachment "${m.title}": the snapshot has no stored bytes.`
-      );
-    }
-    const dest = path.resolve(inputDir, m.safeFileName);
-    if (dest !== path.join(inputDir, m.safeFileName)) {
+    const blob = readVerifiedAttachmentBytes(m);
+    const dest = path.resolve(inputDir, m.safeFileName!);
+    if (dest !== path.join(inputDir, m.safeFileName!)) {
       throw new SourceAttachmentError(
         `Refusing to materialize attachment "${m.title}": path escapes the inputs directory.`
       );
     }
-    let blob: Buffer;
-    try {
-      blob = fs.readFileSync(m.blobPath);
-    } catch {
-      throw new SourceAttachmentError(
-        `Cannot materialize attachment "${m.title}": stored bytes are missing (${m.blobPath}).`
-      );
-    }
-    const digest = createHash("sha256").update(blob).digest("hex");
-    if (digest !== m.sha256) {
-      throw new SourceAttachmentError(
-        `Cannot materialize attachment "${m.title}": stored bytes fail checksum (expected ${m.sha256.slice(0, 16)}…, got ${digest.slice(0, 16)}…).`
-      );
-    }
     fs.writeFileSync(dest, blob);
     out.push({
-      safeFileName: m.safeFileName,
-      relativePath: path.posix.join(".agent-dealer-inputs/linear", m.safeFileName),
+      safeFileName: m.safeFileName!,
+      relativePath: path.posix.join(".agent-dealer-inputs/linear", m.safeFileName!),
       sizeBytes: m.sizeBytes ?? blob.byteLength,
-      sha256: m.sha256,
+      sha256: m.sha256!,
     });
   }
   ensureWorktreeExcluded(worktreePath, LINEAR_INPUT_EXCLUDE_LINE);

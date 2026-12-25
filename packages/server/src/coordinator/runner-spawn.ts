@@ -219,6 +219,13 @@ export interface RunnerJobV1 {
   expectedSha?: string;
   /** Verification jobs only: the coordinator-decided command list. */
   commands?: string[];
+  /**
+   * NOT-1458: developer jobs only — the frozen ticket files the node
+   * delivers into its checkout before the agent starts. `storedPath` is
+   * Dealer-local bytes handed to Runner at submit; only
+   * `{path, sha256, sizeBytes}` rides the wire job.
+   */
+  inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
 }
 
 export interface RunnerJobResult {
@@ -702,6 +709,18 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     // No `result`: Dealer judges its own reports. Permission narrowing
     // is implied by `mode`.
     ...(selfContained ? { placement: { remote: true } } : {}),
+    // NOT-1458: a developer job lists its frozen ticket files; Runner
+    // delivers the staged bytes into the node's checkout at these paths.
+    // Reviewer, operator and file-free jobs carry no `inputFiles` key.
+    ...(job.role === "developer" && job.inputFiles && job.inputFiles.length > 0
+      ? {
+          inputFiles: job.inputFiles.map((f) => ({
+            path: f.path,
+            sha256: f.sha256,
+            sizeBytes: f.sizeBytes,
+          })),
+        }
+      : {}),
     audit: {
       role: job.role,
       issueId: job.issueId,
@@ -1176,7 +1195,19 @@ export const runnerCliJobClient: RunnerJobClient = {
       // The job file carries the prompt: private (0600) and removed after
       // the invocation, passsed by path in argv — never via a shell string.
       fs.writeFileSync(jobPath, JSON.stringify(wire), { mode: 0o600 });
-      const { stdout } = await runRunnerCli(config, ["submit", "--job", jobPath]);
+      // NOT-1458: the frozen ticket files travel with the job — one
+      // `--input-file <path>=<stored file>` per declared entry; the CLI
+      // stages the local bytes with the dispatcher under its claim fence.
+      const submitArgs = ["submit", "--job", jobPath];
+      if (job.role === "developer" && job.inputFiles) {
+        for (const f of job.inputFiles) {
+          if (!f.storedPath) {
+            throw new Error(`runner input file ${f.path} has no stored bytes to submit`);
+          }
+          submitArgs.push("--input-file", `${f.path}=${f.storedPath}`);
+        }
+      }
+      const { stdout } = await runRunnerCli(config, submitArgs);
       const payload = parseCliJson(stdout, "submit");
       return enrichRunnerView(viewFromWire(job.jobId, payload, 0, submittedContextOf(job)), submittedContextOf(job));
     } finally {
@@ -1254,6 +1285,8 @@ interface LocalRunnerRuntime {
   running: Set<Promise<unknown>>;
   timer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
+  /** Largest single stageInputFile piece the pinned Runner accepts. */
+  inputFileChunkBytes: number;
 }
 
 const LOCAL_PRINCIPAL = { ownerId: "dealer-local" } as const;
@@ -1403,7 +1436,13 @@ async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<
     }
     return worker;
   };
-  const runtime: LocalRunnerRuntime = { dispatcher, pull, workers, running: new Set(), timer: null, closed: false };
+  const runtime: LocalRunnerRuntime = {
+    dispatcher, pull, workers, running: new Set(), timer: null, closed: false,
+    inputFileChunkBytes:
+      typeof protocolMod.INPUT_FILE_CHUNK_BYTES === "number" && protocolMod.INPUT_FILE_CHUNK_BYTES > 0
+        ? protocolMod.INPUT_FILE_CHUNK_BYTES
+        : 4_194_304,
+  };
   const LAUNCH_RUNTIMES: string[] = adaptersMod.LAUNCH_RUNTIMES ?? ["claude", "codex", "cursor", "muse"];
   const pump = async (): Promise<void> => {
     if (runtime.closed) return;
@@ -1493,6 +1532,28 @@ export function createLocalRunnerJobClient(opts: LocalRunnerJobClientOpts = {}):
         // dispatcher's own coded refusal if presence is still missing.
       }
       try {
+        // NOT-1458: stage the developer job's frozen ticket files with the
+        // in-process dispatcher (chunked at the Runner's per-call limit)
+        // before submit; the local worker delivers them into its checkout.
+        // A standalone user sets nothing — Dealer hands the bytes to the job.
+        if (job.role === "developer" && job.inputFiles) {
+          for (const f of job.inputFiles) {
+            if (!f.storedPath) {
+              throw new Error(`runner input file ${f.path} has no stored bytes to submit`);
+            }
+            const bytes = fs.readFileSync(f.storedPath);
+            for (let offset = 0; offset < bytes.byteLength; offset += rt.inputFileChunkBytes) {
+              const piece = bytes.subarray(offset, offset + rt.inputFileChunkBytes);
+              await rt.dispatcher.stageInputFile({
+                principal: LOCAL_PRINCIPAL,
+                sha256: f.sha256,
+                sizeBytes: f.sizeBytes,
+                offset,
+                dataBase64: piece.toString("base64"),
+              });
+            }
+          }
+        }
         await rt.dispatcher.submit({ principal: LOCAL_PRINCIPAL, job: wire });
       } catch (err) {
         throw localRunnerError(err, job.jobId);
@@ -1783,6 +1844,10 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     jobProfile: role === "reviewer" ? "readonly" : "edit",
     prompt: input.prompt,
     timeoutMs: input.timeoutMs,
+    // NOT-1458: only a developer job lists the ticket's frozen files.
+    ...(role === "developer" && input.inputFiles && input.inputFiles.length > 0
+      ? { inputFiles: input.inputFiles }
+      : {}),
   };
   // NOT-1452: the self-contained prompt guard runs at build time, before
   // any client contact, for every transport (configured Runner or

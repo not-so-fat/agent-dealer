@@ -163,6 +163,13 @@ export interface DeveloperSpawnInput {
    * rows keyed by the job id's attempt segment.
    */
   runnerSawQueued?: boolean | null;
+  /**
+   * NOT-1458: frozen ticket files for a developer attempt submitted as a
+   * Runner job (path/sha256/sizeBytes declared on the job; `storedPath` is
+   * Dealer-local bytes handed to Runner at submit and never rides the wire
+   * job). Absent for reviewer/operator attempts and file-free tickets.
+   */
+  inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
 }
 
 export function developerSessionLogPath(sessionId: string): string {
