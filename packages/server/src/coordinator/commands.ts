@@ -1298,13 +1298,58 @@ async function selectHealthyUsageCapFallback(
 }
 
 /**
+ * NOT-1257 (repair): select the healthy usage-cap fallback for a leased item
+ * while renewing its lease, so health probing (Deck + sequential per-profile
+ * checks, seconds each, Cursor may retry) cannot outlive the lease and let
+ * recovery reclaim and defer the item mid-probe — the CAS in the routing
+ * transaction is fenced on this token, and a renewed expiry also fails
+ * recovery's `onlyIfExpiredBefore` guard. The worker loop's heartbeat covers
+ * the in-flight production path; renewing here keeps direct applyCompletion
+ * callers (and the NOT-1450 pre-spawn path, which runs before any session
+ * heartbeat exists) fenced too. A lost lease stops the renewal and the CAS
+ * then fails as before. Env mirrors coordinatorConfig (worker-loop imports
+ * this module, so it cannot be imported back).
+ */
+async function selectUsageCapFallbackIdForLeasedItem(
+  workItemId: string,
+  leaseToken: string,
+  issue: Issue,
+  role: "developer" | "reviewer",
+  item: WorkItem
+): Promise<string | null> {
+  const leaseMsRaw = Number(process.env.COORDINATOR_LEASE_MS ?? 60_000);
+  const leaseMs = Number.isFinite(leaseMsRaw) && leaseMsRaw > 0 ? leaseMsRaw : 60_000;
+  const heartbeatMsRaw = Number(process.env.COORDINATOR_HEARTBEAT_MS ?? 15_000);
+  const heartbeatMs = Number.isFinite(heartbeatMsRaw) && heartbeatMsRaw > 0 ? heartbeatMsRaw : 15_000;
+  const renewMs = Math.max(5, Math.min(heartbeatMs, Math.floor(leaseMs / 4) || heartbeatMs));
+  let renewTimer: ReturnType<typeof setInterval> | null = null;
+  const renew = (): void => {
+    if (!refreshHeartbeat(workItemId, leaseToken, { leaseMs }) && renewTimer) {
+      clearInterval(renewTimer);
+      renewTimer = null;
+    }
+  };
+  renew();
+  renewTimer = setInterval(renew, renewMs);
+  try {
+    const selected = await selectHealthyUsageCapFallback(issue, role, usageCapAccountKey(item, issue));
+    return selected?.id ?? null;
+  } finally {
+    if (renewTimer) clearInterval(renewTimer);
+  }
+}
+
+/**
  * NOT-1257: an in-flight usage-capped exit never leaves a silently deferred
  * item behind an active-looking status. The capped item finishes (no infra
  * charge), the cap evidence lands on the timeline, and the same role either
  * continues once on the next eligible profile — opposite assignment, branch,
  * pinned head and round preserved — or the issue parks immediately in
  * `needs_human` with a resumable action naming the absolute reset time.
- * Pre-spawn deferral (worker loop) and every other deferral keep deferring.
+ * NOT-1450 extends the reroute (not the park) to pre-spawn reviewer claims:
+ * the worker loop tries `tryRerouteCappedReviewerPreSpawn` first and only
+ * defers when no fallback qualifies. Developer pre-spawn deferral and every
+ * other deferral keep deferring.
  */
 async function applyUsageCapCompletion(
   workItemId: string,
@@ -1327,39 +1372,13 @@ async function applyUsageCapCompletion(
     beforeForSelection.status !== "cancelled"
   ) {
     const selectionRole = beforeForSelection.kind === "developer" ? "developer" : "reviewer";
-    // NOT-1257 (repair): health probing can outlast the lease (Deck + sequential
-    // per-profile checks, seconds each, Cursor may retry). Renew the lease while
-    // selecting so recovery cannot reclaim and defer this item mid-probe — the
-    // CAS in the transaction below is fenced on this token, and a renewed expiry
-    // also fails recovery's `onlyIfExpiredBefore` guard. The worker loop's
-    // heartbeat covers the production path; renewing here keeps direct
-    // applyCompletion callers fenced too. A lost lease stops the renewal and
-    // the CAS then fails as before. Env mirrors coordinatorConfig (worker-loop
-    // imports this module, so it cannot be imported back).
-    const leaseMsRaw = Number(process.env.COORDINATOR_LEASE_MS ?? 60_000);
-    const leaseMs = Number.isFinite(leaseMsRaw) && leaseMsRaw > 0 ? leaseMsRaw : 60_000;
-    const heartbeatMsRaw = Number(process.env.COORDINATOR_HEARTBEAT_MS ?? 15_000);
-    const heartbeatMs = Number.isFinite(heartbeatMsRaw) && heartbeatMsRaw > 0 ? heartbeatMsRaw : 15_000;
-    const renewMs = Math.max(5, Math.min(heartbeatMs, Math.floor(leaseMs / 4) || heartbeatMs));
-    let renewTimer: ReturnType<typeof setInterval> | null = null;
-    const renew = (): void => {
-      if (!refreshHeartbeat(workItemId, leaseToken, { leaseMs }) && renewTimer) {
-        clearInterval(renewTimer);
-        renewTimer = null;
-      }
-    };
-    renew();
-    renewTimer = setInterval(renew, renewMs);
-    try {
-      const selected = await selectHealthyUsageCapFallback(
-        issueForSelection,
-        selectionRole,
-        usageCapAccountKey(beforeForSelection, issueForSelection)
-      );
-      fallbackId = selected?.id ?? null;
-    } finally {
-      if (renewTimer) clearInterval(renewTimer);
-    }
+    fallbackId = await selectUsageCapFallbackIdForLeasedItem(
+      workItemId,
+      leaseToken,
+      issueForSelection,
+      selectionRole,
+      beforeForSelection
+    );
   }
   return getDb().transaction((): ApplyResult => {
     const before = getWorkItem(workItemId);
@@ -1505,6 +1524,125 @@ async function applyUsageCapCompletion(
       humanActionId: action.id,
       instanceCompleted: false,
     };
+  })();
+}
+
+/**
+ * NOT-1450: pre-spawn counterpart of NOT-1257's reroute, for a reviewer item
+ * the worker loop claimed while its assigned reviewer's usage cap was
+ * already recorded. Tries the same healthy fallback selection first; on a
+ * qualifying reviewer it runs the same reassign-and-re-enqueue transaction
+ * as the in-flight path (finished capped item, `worker.deferred` evidence,
+ * one `issue.reassigned` event with reason `usage_capped`, same round,
+ * branch and pinned head, idempotency key `…:cap-reroute:<item>`) and
+ * returns true. When no reviewer qualifies — or the pick stops being
+ * eligible in the revalidation — it writes nothing and returns false, so
+ * the caller falls through to today's cap deferral (NOT-1448 slot release)
+ * untouched. Developer items never enter here (admission already refuses a
+ * developer on a capped runtime); the in-flight park arm is not reused.
+ */
+export async function tryRerouteCappedReviewerPreSpawn(
+  workItemId: string,
+  leaseToken: string,
+  cap: UsageCappedOutcome
+): Promise<boolean> {
+  // Selection (health probes) runs before the transaction with the lease
+  // renewed, exactly as in applyUsageCapCompletion; the transaction then
+  // re-validates the pick against the live candidate list.
+  let fallbackId: string | null = null;
+  const beforeForSelection = getWorkItem(workItemId);
+  const issueForSelection = beforeForSelection ? getIssue(beforeForSelection.issueId) : null;
+  if (
+    beforeForSelection &&
+    issueForSelection &&
+    beforeForSelection.kind === "reviewer" &&
+    beforeForSelection.status !== "done" &&
+    beforeForSelection.status !== "dead" &&
+    beforeForSelection.status !== "cancelled"
+  ) {
+    fallbackId = await selectUsageCapFallbackIdForLeasedItem(
+      workItemId,
+      leaseToken,
+      issueForSelection,
+      "reviewer",
+      beforeForSelection
+    );
+  }
+  if (!fallbackId) return false;
+  return getDb().transaction((): boolean => {
+    const before = getWorkItem(workItemId);
+    if (!before || before.kind !== "reviewer") return false;
+    if (before.status === "done" || before.status === "dead" || before.status === "cancelled") return false;
+    const issue = getIssue(before.issueId);
+    if (!issue) return false;
+    const instance = getActiveWorkflowInstance(before.issueId);
+    if (!instance || instance.id !== before.workflowInstanceId) return false;
+    const payload = parseWorkItemPayload(before.payloadJson);
+    const assignedId = issue.reviewerAgentId;
+    const provider: string = usageCapProvider(before, issue);
+    const fallbackCandidate =
+      listUsageCapFallbackCandidates(issue, "reviewer", usageCapAccountKey(before, issue)).find(
+        (a) => a.id === fallbackId
+      ) ?? null;
+    const fallback =
+      fallbackCandidate &&
+      !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
+        ? fallbackCandidate
+        : null;
+    if (!fallback) return false;
+
+    const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: cap });
+    if (!item) return false;
+
+    const ev = eventEmitter(issue, instance, before.workerSessionId, issue.status, before.round);
+    const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
+    ev.emit("worker.deferred", {
+      actorType: "reviewer",
+      payload: {
+        ...workerSessionPayload({
+          runtime: session?.runtime ?? provider,
+          model: session?.model ?? null,
+          sessionId: before.workerSessionId ?? "",
+        }),
+        role: "reviewer",
+        provider,
+        reason: cap.reason,
+        until: cap.until,
+        resetAt: cap.until,
+        outcome: "usage_capped",
+      },
+    });
+    setIssueReviewerAgentId(issue.id, fallback.id);
+    ev.emit("issue.reassigned", {
+      actorType: "system",
+      payload: {
+        reason: "usage_capped",
+        provider,
+        until: cap.until,
+        fromReviewerAgentId: assignedId,
+        toReviewerAgentId: fallback.id,
+      },
+    });
+    transitionIssue(issue.id, issue.status, {
+      currentOwner: "reviewer",
+      currentIntent: `Reviewer rerouted — ${provider} usage-capped until ${cap.until} (${cap.reason}); continuing on ${fallback.name}`,
+    });
+    const fresh = getIssue(issue.id)!;
+    const { usageCapDeferredAt: _dropped, profileSnapshot: _oldSnapshot, ...rest } = payload;
+    void _dropped;
+    void _oldSnapshot;
+    enqueueWorkItem({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      kind: before.kind,
+      round: before.round,
+      payload: {
+        ...rest,
+        profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
+      },
+      idempotencyKey: `${instance.id}:${before.kind}:${before.round}:cap-reroute:${before.id}`,
+    });
+    return true;
   })();
 }
 

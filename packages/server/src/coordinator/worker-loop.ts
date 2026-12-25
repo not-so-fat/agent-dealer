@@ -36,7 +36,7 @@ import {
   type WorkItem,
   type WorkItemKind,
 } from "../repository/work-items.js";
-import { applyCompletion, routeAppliedOutcome, routeCapEscalation } from "./commands.js";
+import { applyCompletion, routeAppliedOutcome, routeCapEscalation, tryRerouteCappedReviewerPreSpawn } from "./commands.js";
 import { getEffectHandler } from "./effect-registry.js";
 import { parseProfileSnapshot } from "@agent-dealer/shared";
 import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapshot.js";
@@ -228,6 +228,23 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
         until: avail.until!,
         reason: avail.reason!,
       };
+      // NOT-1450: a reviewer whose cap is already known at claim time reroutes
+      // to the first healthy eligible reviewer (NOT-1257 fallback path) in the
+      // same round instead of sitting deferred for the whole cap. Only when
+      // no reviewer qualifies does it fall through to the deferral below
+      // (NOT-1448 slot release). Developer items keep today's behaviour.
+      if (claimed.kind === "reviewer") {
+        // A probing/transaction error must not strand the leased item on a
+        // reroute that never landed — fall through to today's deferral,
+        // which is fenced on the same lease token.
+        let rerouted = false;
+        try {
+          rerouted = await tryRerouteCappedReviewerPreSpawn(claimed.id, leaseToken, cap);
+        } catch (err) {
+          console.error("[coordinator] pre-spawn cap reroute", claimed.id, err);
+        }
+        if (rerouted) return;
+      }
       const deferResult = deferLeasedWorkItemForUsageCap(claimed, leaseToken, cap, issue, instance);
       if (deferResult.deferred) return;
       if (deferResult.escalated) {

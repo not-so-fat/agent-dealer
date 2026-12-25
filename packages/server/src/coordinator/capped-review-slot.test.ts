@@ -17,7 +17,7 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ca
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue, transitionIssue } = await import("../repository/issues.js");
-const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
 const { enqueueIssue } = await import("../repository/queue-entries.js");
 const { setMaxActiveIssues } = await import("../repository/admission-settings.js");
 const { clearAllRuntimeAvailability, recordRuntimeAvailability } = await import(
@@ -178,6 +178,41 @@ function reviewingWithDeferredReviewer(
 
 function futureCap(until: string, reason = CAP_REASON) {
   return { error: { kind: "usage_capped", until, reason }, availableAt: until };
+}
+
+/**
+ * NOT-1450: a `reviewing` issue whose pending reviewer item is available now
+ * (not deferred), assigned to Codex Dev, plus a second Claude Dev profile
+ * that can take the review over. The frozen snapshot in the item payload is
+ * Codex Dev's, exactly as queued before Codex's cap was recorded.
+ */
+function reviewingWithPendingCappedReviewer(suffix: string) {
+  const issue = makeIssue(suffix);
+  const claudeRev = createAgent({ name: `Claude Dev ${suffix}`, runtime: "claude_code", deckId: DECK });
+  assert.equal(startWorkflow(issue.id).ok, true);
+  for (const item of listWorkItemsForIssue(issue.id)) {
+    if (item.status === "pending") cancelWorkItem(item.id);
+  }
+  transitionIssue(issue.id, "reviewing", {
+    branch: "dealer-cap-review",
+    headSha: "head1",
+  });
+  const instance = getActiveWorkflowInstance(issue.id)!;
+  const item = enqueueWorkItem({
+    issueId: issue.id,
+    workflowInstanceId: instance.id,
+    kind: "reviewer",
+    round: getIssue(issue.id)!.currentRound,
+    payload: {
+      inputSha: "head1",
+      profileSnapshot: queuedProfileSnapshot(getIssue(issue.id)!, "reviewer"),
+    },
+  });
+  return { issueId: issue.id, item, claudeRev, codexRevId: getIssue(issue.id)!.reviewerAgentId! };
+}
+
+function reassignedEvents(issueId: string) {
+  return listWorkflowEventsForIssue(issueId).filter((e) => e.type === "issue.reassigned");
 }
 
 test("NOT-1448: five capped reviews release all five slots; a ready issue admits", async () => {
@@ -431,4 +466,132 @@ test("NOT-1448: queue status excludes released reviews; no synthetic queue row, 
   } finally {
     await f.close();
   }
+});
+
+test("NOT-1450: a review claimed on an already-capped reviewer reroutes to the healthy reviewer in the same round", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  // Codex Dev's cap is already stored when the worker loop claims the item.
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: until, reason: CAP_REASON });
+  const { issueId, item, claudeRev, codexRevId } = reviewingWithPendingCappedReviewer("not1450-reroute");
+  const roundBefore = getIssue(issueId)!.currentRound;
+  const instanceId = getActiveWorkflowInstance(issueId)!.id;
+  // Prior tests in this file leave other profiles in the shared agent table;
+  // only this test's Claude Dev is a healthy fallback, so selection is
+  // deterministic regardless of fallback order over those leftovers.
+  setAdmissionHealthCheckerForTests(async (agent) =>
+    agent.id === claudeRev.id
+      ? { ok: true }
+      : { ok: false, reason: `reviewer unhealthy: ${agent.name} — NOT-1450 test gate` }
+  );
+
+  let reviewerCalls = 0;
+  registerEffectHandler("reviewer", async () => {
+    reviewerCalls += 1;
+    return {
+      kind: "verdict" as const,
+      result: ReviewerResult.parse({
+        verdict: "approved",
+        baseSha: "base1",
+        headSha: "head1",
+        acceptanceCriteriaAssessment: "ok",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+      }),
+    };
+  });
+
+  await runCoordinatorTick({ leaseOwner: "not1450-reroute-1" });
+  await drainCoordinator();
+
+  const rerouted = getIssue(issueId)!;
+  assert.equal(rerouted.reviewerAgentId, claudeRev.id, "reviewer switches to the healthy eligible reviewer at claim");
+  assert.equal(rerouted.currentRound, roundBefore, "round unchanged");
+  assert.equal(rerouted.branch, "dealer-cap-review", "branch unchanged");
+  assert.equal(rerouted.headSha, "head1", "pinned head unchanged");
+  assert.equal(getWorkItem(item.id)!.status, "done", "the capped claimed item finished instead of deferring");
+
+  const events = reassignedEvents(issueId);
+  assert.equal(events.length, 1, "exactly one issue.reassigned event");
+  const payload = JSON.parse(events[0]!.payloadJson!) as Record<string, unknown>;
+  assert.equal(payload.reason, "usage_capped");
+  assert.equal(payload.fromReviewerAgentId, codexRevId);
+  assert.equal(payload.toReviewerAgentId, claudeRev.id);
+  assert.equal(payload.until, until);
+
+  const pending = listWorkItemsForIssue(issueId).filter(
+    (i) => i.kind === "reviewer" && i.status === "pending"
+  );
+  assert.equal(pending.length, 1, "the reroute re-enqueues exactly one reviewer item");
+  assert.equal(pending[0]!.round, item.round, "continuation stays in the same round");
+  assert.equal(
+    pending[0]!.idempotencyKey,
+    `${instanceId}:reviewer:${item.round}:cap-reroute:${item.id}`,
+    "continuation carries the NOT-1257 cap-reroute idempotency key"
+  );
+  const pendingPayload = JSON.parse(pending[0]!.payloadJson!) as { inputSha?: string; profileSnapshot?: string };
+  assert.equal(pendingPayload.inputSha, "head1", "pinned head rides the reroute");
+  const snapshot = pendingPayload.profileSnapshot
+    ? (JSON.parse(pendingPayload.profileSnapshot) as { agentId?: string; runtime?: string })
+    : null;
+  assert.equal(snapshot?.agentId, claudeRev.id, "continuation snapshot is the healthy reviewer's");
+  assert.equal(snapshot?.runtime, "claude_code");
+  assert.equal(reviewerCalls, 0, "the reroute itself does not spawn a session");
+
+  // Second tick: the rerouted item is claimed and runs on Claude Dev; the
+  // reroute happens once (the new snapshot is healthy, and the cap-reroute
+  // key is keyed to the finished original item).
+  await runCoordinatorTick({ leaseOwner: "not1450-reroute-2" });
+  await drainCoordinator();
+  assert.equal(reviewerCalls, 1, "the review starts on the healthy reviewer instead of deferring");
+  assert.equal(getIssue(issueId)!.reviewerAgentId, claudeRev.id);
+  assert.equal(reassignedEvents(issueId).length, 1, "re-claiming the rerouted item does not reroute twice");
+});
+
+test("NOT-1450: with no eligible reviewer the claimed review defers with its slot released and no reassignment", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  // Every reviewer-capable runtime account is capped (Muse, if present,
+  // is reviewer-ineligible and never a fallback), so no fallback qualifies.
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: until, reason: CAP_REASON });
+  recordRuntimeAvailability({ runtime: "claude_code", unavailableUntil: until, reason: "claude_code usage capped — test" });
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: until, reason: "claude_code_meta usage capped — test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: until, reason: "cursor_local usage capped — test" });
+  const { issueId, item, codexRevId } = reviewingWithPendingCappedReviewer("not1450-defer");
+
+  let reviewerCalls = 0;
+  registerEffectHandler("reviewer", async () => {
+    reviewerCalls += 1;
+    return {
+      kind: "verdict" as const,
+      result: ReviewerResult.parse({
+        verdict: "approved",
+        baseSha: "base1",
+        headSha: "head1",
+        acceptanceCriteriaAssessment: "ok",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+      }),
+    };
+  });
+
+  await runCoordinatorTick({ leaseOwner: "not1450-defer" });
+  await drainCoordinator();
+
+  assert.equal(reviewerCalls, 0, "no session spawns on a capped reviewer");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.reviewerAgentId, codexRevId, "assignment is unchanged when no fallback qualifies");
+  assert.equal(issue.status, "reviewing", "the issue keeps today's deferral status, not a park");
+  assert.match(issue.currentIntent ?? "", /slot released/, "NOT-1448 slot-released intent");
+  assert.equal(reassignedEvents(issueId).length, 0, "no reassignment event is written");
+
+  const deferred = getWorkItem(item.id)!;
+  assert.equal(deferred.status, "pending", "the claimed item defers back to pending");
+  assert.equal(deferred.availableAt, until, "deferred until the cap reset");
+  assert.equal(deferred.attemptCount, 0, "the deferral spends no claim attempt");
+  const error = JSON.parse(deferred.errorJson!) as { kind?: string; until?: string; reason?: string };
+  assert.equal(error.kind, "usage_capped");
+  assert.equal(error.until, until);
+  assert.equal(error.reason, CAP_REASON);
+  assert.equal(countOccupyingIssues(), 0, "the deferred review releases its admission slot");
 });
