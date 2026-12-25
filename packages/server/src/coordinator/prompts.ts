@@ -171,6 +171,11 @@ export interface ConflictRepairDirective {
   branch: string;
   files: string[];
   mergeCommitSha?: string;
+  /** NOT-1534: present when this round repairs terminally failed checks on the
+   * coordinator-synced merged head instead of a textual conflict. */
+  failedHeadSha?: string;
+  syncedHeadSha?: string;
+  failureDetails?: string;
 }
 
 function guidanceSection(guidance: string[] | undefined): string[] {
@@ -193,6 +198,26 @@ function conflictRepairSection(directive: ConflictRepairDirective | undefined): 
   if (!base || !branch) return [];
   const files = (directive?.files ?? []).map((f) => redactCoordinatorLocalPaths(f.trim())).filter((f) => f.length > 0);
   const mergeCommitSha = directive?.mergeCommitSha?.trim();
+  // NOT-1534: post-sync CI failure — the base already merged cleanly and was
+  // pushed; required checks on that exact merged head failed terminally.
+  if (directive?.failedHeadSha?.trim()) {
+    const failedHeadSha = directive.failedHeadSha.trim();
+    const lines = [
+      `## Checks failed on the synced head — repair them first`,
+      `Dealer synced ${base} into this PR's branch \`${branch}\` and pushed the merged head \`${failedHeadSha}\`; required checks on that exact SHA failed. Do this before any other work in this round:`,
+      ``,
+      `1. Reproduce the failing checks on the current head and fix them, preserving both this PR's intent and the merged base work.`,
+    ];
+    if (directive.failureDetails?.trim()) {
+      lines.push(`2. Failure details from CI:`, ``, redactCoordinatorLocalPaths(directive.failureDetails.trim()), ``);
+    }
+    lines.push(
+      `3. Run the full verification suite on the repaired tree, then commit the fix.`,
+      `4. Never rebase this published branch and never force-push — the coordinator publishes your tip with a plain push.`,
+      ``
+    );
+    return lines;
+  }
   const lines = [
     `## Merge conflict with ${base} — resolve it first`,
     `This PR's branch \`${branch}\` cannot merge into \`${base}\`: the base moved and merging it conflicts. Do this before any other work in this round:`,
@@ -756,6 +781,12 @@ export interface ReviewerPromptInput {
    * screenshots inside the reviewer worktree. Absent renders no staged
    * developer screenshots (the visual-review obligation still applies). */
   developerVisualScreenshots?: StagedVisualQaScreenshots | null;
+  /** Self-contained Runner reviewer: the staged visual copies travel with the
+   * job as inputFiles and materialize under the reviewer's own checkout, so
+   * the prompt names their repo-relative paths (valid on any node) instead of
+   * coordinator-local absolute paths the NOT-1452 guard rejects. Absent/false
+   * keeps the absolute staged paths byte-for-byte (coordinator-local reviews). */
+  visualStagedPathsRelative?: boolean;
   /** NOT-1251: the developer's recorded red-first proof for this issue (the
    * latest `red_first_proof` artifact, read by the coordinator with NOT-1250's
    * `readRedFirstProof`). Rendered — and gated on — only for `feature` /
@@ -961,7 +992,33 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
  * human operator automatically (a repair round must never start solely for
  * missing visual evidence). Absent renders nothing.
  */
-function visualEvidenceSection(evidence: ReviewerVisualEvidenceInput | undefined): string[] {
+/**
+ * Display form of a staged visual path. Repo-relative mode (self-contained
+ * reviewer whose staged copies arrive as inputFiles under its own checkout)
+ * strips the coordinator worktree prefix — falling back to the
+ * `.agent-dealer-visual/` segment — so no coordinator-local path is named.
+ * Absolute mode returns the path unchanged, byte-for-byte.
+ */
+function displayStagedPath(
+  p: string,
+  worktreePath: string | undefined,
+  relative: boolean | undefined
+): string {
+  if (!relative) return p;
+  if (worktreePath) {
+    const prefix = worktreePath.endsWith("/") ? worktreePath : `${worktreePath}/`;
+    if (p.startsWith(prefix)) return p.slice(prefix.length);
+  }
+  const idx = p.indexOf("/.agent-dealer-visual/");
+  if (idx >= 0) return p.slice(idx + 1);
+  return p;
+}
+
+function visualEvidenceSection(
+  evidence: ReviewerVisualEvidenceInput | undefined,
+  worktreePath?: string,
+  stagedPathsRelative?: boolean
+): string[] {
   if (!evidence) return [];
   const head8 = evidence.headSha.slice(0, 8);
   if (evidence.state === "available") {
@@ -973,9 +1030,9 @@ function visualEvidenceSection(evidence: ReviewerVisualEvidenceInput | undefined
     ];
     if (staged) {
       lines.push(
-        `- Head captures: \`${staged.screenshotsDir}/\``,
-        `- Baseline captures: \`${staged.baselineDir}/\``,
-        `- Diffs and summary: \`${staged.diffDir}/\``,
+        `- Head captures: \`${displayStagedPath(staged.screenshotsDir, worktreePath, stagedPathsRelative)}/\``,
+        `- Baseline captures: \`${displayStagedPath(staged.baselineDir, worktreePath, stagedPathsRelative)}/\``,
+        `- Diffs and summary: \`${displayStagedPath(staged.diffDir, worktreePath, stagedPathsRelative)}/\``,
         ``
       );
     }
@@ -991,8 +1048,8 @@ function visualEvidenceSection(evidence: ReviewerVisualEvidenceInput | undefined
       lines.push(``);
     }
     lines.push(
-      `### Diff summary (\`SUMMARY.md\`${staged?.summaryPath ? ` at \`${staged.summaryPath}\`` : ""})`,
-      evidence.summary ?? "(the staged ui-diff directory has no SUMMARY.md — judge the diff PNGs directly)",
+      `### Diff summary (\`SUMMARY.md\`${staged?.summaryPath ? ` at \`${displayStagedPath(staged.summaryPath, worktreePath, stagedPathsRelative)}\`` : ""})`,
+      evidence.summary ? redactCoordinatorLocalPaths(evidence.summary) : evidence.summary ?? "(the staged ui-diff directory has no SUMMARY.md — judge the diff PNGs directly)",
       ``,
       `Read the PNGs with your file tools — every path above is inside your read-only checkout. Record \`visual QA: verified (<n> shots at ${head8})\` in \`evidenceAssessment\`, naming the shots you judged.`,
       ``
@@ -1010,7 +1067,7 @@ function visualEvidenceSection(evidence: ReviewerVisualEvidenceInput | undefined
   // them as partial evidence without letting them satisfy the missing width.
   if (evidence.staged) {
     lines.push(
-      `Partial staged captures exist at \`${evidence.staged.screenshotsDir}/\` — judge only the widths actually present there; a present shot never substitutes for a missing required width.`,
+      `Partial staged captures exist at \`${displayStagedPath(evidence.staged.screenshotsDir, worktreePath, stagedPathsRelative)}/\` — judge only the widths actually present there; a present shot never substitutes for a missing required width.`,
       ``
     );
   }
@@ -1043,7 +1100,11 @@ function capText(text: string, maxChars: number, what: string): string {
  * commands, or verification notes in the PR body is invisible to it unless
  * the coordinator embeds the body here. Pasted output that matches the
  * criterion IS the evidence — never escalate only because it lives in the PR
- * body instead of the diff. Blank/absent renders nothing.
+ * body instead of the diff. Blank/absent renders nothing. Coordinator roots
+ * naming this host's home/data directories are redacted before truncation
+ * (NOT-1533): the live PR body is carried text, and a literal home/data path
+ * pasted into it must not fail the self-contained prompt guard — the
+ * original PR is never modified, only this embedded copy is neutralized.
  */
 export function prBodyEvidenceSection(prBody: string | null | undefined): string[] {
   if (!prBody?.trim()) return [];
@@ -1051,7 +1112,7 @@ export function prBodyEvidenceSection(prBody: string | null | undefined): string
     `## PR body (live — evidence pasted there counts)`,
     `Your sandbox cannot read the PR body, so the coordinator fetched it live for this review. When a criterion's stated evidence says to paste output, a command, or verification notes in the PR body, that pasted text IS the evidence — judge it like any other evidence and never escalate only because it lives here instead of in the diff.`,
     ``,
-    capText(prBody, PR_BODY_EVIDENCE_MAX_CHARS, "PR body"),
+    capText(redactCoordinatorLocalPaths(prBody), PR_BODY_EVIDENCE_MAX_CHARS, "PR body"),
     ``,
   ];
 }
@@ -1087,7 +1148,7 @@ export function operatorAttestationsSection(
     }
     lines.push(
       attestation.note.trim()
-        ? capText(attestation.note, OPERATOR_ATTESTATION_NOTE_MAX_CHARS, "attestation note")
+        ? capText(redactCoordinatorLocalPaths(attestation.note), OPERATOR_ATTESTATION_NOTE_MAX_CHARS, "attestation note")
         : "(no note recorded)",
       ``
     );
@@ -1296,7 +1357,7 @@ export function reviewerVisualReviewRequirement(opts: {
  */
 function visualReviewRequiredSection(
   requirement: ReviewerVisualReviewRequirement,
-  input: Pick<ReviewerPromptInput, "visualEvidence" | "developerVisualScreenshots">
+  input: Pick<ReviewerPromptInput, "visualEvidence" | "developerVisualScreenshots" | "visualStagedPathsRelative" | "worktreePath">
 ): string[] {
   if (!requirement.required) return [];
   const triggers: string[] = [];
@@ -1324,13 +1385,13 @@ function visualReviewRequiredSection(
   // the reviewer can judge those widths while recording the gap for the rest.
   if (input.visualEvidence?.staged) {
     lines.push(
-      `- CI screenshots (read-only staged copies): \`${input.visualEvidence.staged.screenshotsDir}/\``
+      `- CI screenshots (read-only staged copies): \`${displayStagedPath(input.visualEvidence.staged.screenshotsDir, input.worktreePath, input.visualStagedPathsRelative)}/\``
     );
     namedStagedCopies = true;
   }
   if (input.developerVisualScreenshots && input.developerVisualScreenshots.files.length > 0) {
     lines.push(
-      `- Developer screenshots (read-only staged copies): \`${input.developerVisualScreenshots.stagedDir}/\` — ${input.developerVisualScreenshots.files.map((f) => `\`${f}\``).join(", ")}`
+      `- Developer screenshots (read-only staged copies): \`${displayStagedPath(input.developerVisualScreenshots.stagedDir, input.worktreePath, input.visualStagedPathsRelative)}/\` — ${input.developerVisualScreenshots.files.map((f) => `\`${f}\``).join(", ")}`
     );
     namedStagedCopies = true;
   }
@@ -1409,12 +1470,18 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   parts.push(...redFirstProofSection(input.taskSnapshot.executionContract, input.redFirstProof, input.headSha, input.redFirstProofChangedSinceRecorded));
   // NOT-384: SHA-bound CI captures for this head (or the missing/failed
   // notice) — rendered only when the coordinator resolved visual evidence.
-  parts.push(...visualEvidenceSection(input.visualEvidence));
+  parts.push(...visualEvidenceSection(input.visualEvidence, input.worktreePath, input.visualStagedPathsRelative));
   // NOT-381: the coordinator-validated visual receipt (or loud rejection),
   // SHA-bound to the pinned head — the raw conclusion line above is unverified.
   // NOT-1087: staged read-only developer screenshot copies (when the
   // coordinator staged them) let the reviewer judge the images directly.
-  parts.push(...visualQaReviewerSection(input.visualQa?.record ?? null, input.visualQa?.pinnedHeadSha ?? input.headSha, input.developerVisualScreenshots ?? null));
+  parts.push(...visualQaReviewerSection(
+    input.visualQa?.record ?? null,
+    input.visualQa?.pinnedHeadSha ?? input.headSha,
+    input.developerVisualScreenshots && input.visualStagedPathsRelative
+      ? { ...input.developerVisualScreenshots, stagedDir: displayStagedPath(input.developerVisualScreenshots.stagedDir, input.worktreePath, true) }
+      : input.developerVisualScreenshots ?? null
+  ));
   // NOT-575: the live PR body and recorded operator attestations — evidence
   // the sandbox cannot fetch itself. Absent renders nothing.
   parts.push(...prBodyEvidenceSection(input.prBody));

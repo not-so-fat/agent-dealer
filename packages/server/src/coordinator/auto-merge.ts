@@ -53,10 +53,7 @@ import {
   STALE_BASE_EVIDENCE_KEY,
 } from "./human-resolution.js";
 import {
-  cleanResyncAvailable,
   isMergeConflictFailure,
-  POST_APPROVAL_CLEAN_SYNC_LIMIT,
-  postApprovalSyncBudget,
   runMergeConflictSync,
 } from "./merge-conflict-sync.js";
 import {
@@ -66,6 +63,7 @@ import {
   staleBaseMergeFailureEscalation,
 } from "./stale-base-merge-hold.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
+import { dismissOpenHumanActionsForTerminalIssue } from "./terminal-human-actions.js";
 import { startBaseAdvancedScan } from "./base-advanced-scan.js";
 import { runHeldWork } from "../power/host-awake-lifecycle.js";
 import {
@@ -726,10 +724,11 @@ async function resumeOperatorCleanSync(
  * NOT-1050: the approved head does not contain the latest base tip. Sync it
  * once inside the shared post-approval budget (the same budget NOT-747's
  * mergeSyncRereviewSpent reads): the push invalidates this approval and CI,
- * and the synced head goes to exactly one pinned re-review. A spent budget
- * enters needs_human BEFORE any push, reporting the actual update count
- * against the limit — replaying this finalize re-reads the same durable
- * count and lands on the same single hold, never a second sync or review.
+ * and the synced head goes to exactly one pinned re-review. Past the one
+ * update the sync runs clean-only (NOT-1534): a clean merge onto a new base
+ * tip proceeds at any count, a conflicting one enters needs_human BEFORE any
+ * push. Replaying this finalize re-reads the same durable count and lands on
+ * the same single hold, never a second sync or review.
  * NOT-1323: an operator round no longer holds here either. The same automatic
  * sync runs under the same budget — the operator validation covered the PR's
  * own code, and a clean base merge changes no code beyond what already merged
@@ -754,26 +753,12 @@ async function handleStaleBase(
   // NOT-1323: the operator round takes the same automatic sync below; its
   // stale-base hold text is reserved for the paths where that sync cannot run.
   const operatorRound = mergeableOperatorRound(issue.id, workflowInstanceId);
-  // Clean stale-base re-sync: a spent one-update budget still syncs while the
-  // clean re-sync cap remains — runMergeConflictSync then runs clean-only
-  // (a conflicting base holds there with no push). Hold here only once that
-  // cap is spent too.
-  const budget = postApprovalSyncBudget(issue.id, workflowInstanceId);
-  if (budget.used >= budget.limit && !cleanResyncAvailable(issue.id, workflowInstanceId)) {
-    const limit = Math.max(budget.limit, POST_APPROVAL_CLEAN_SYNC_LIMIT);
-    return {
-      action: "result",
-      result: escalateMergeFailure(
-        issue,
-        workflowInstanceId,
-        operatorRound
-          ? `Operator round held: the ${staleText}, but Dealer already used ${budget.used} of ${limit} ` +
-              `post-approval base sync(s) for this PR, so it will not sync again. A stale green cannot merge and the PR stays unmerged.`
-          : `Auto-merge held: the ${staleText}, but Dealer already used ${budget.used} of ${limit} ` +
-              `post-approval base sync(s) for this PR, so it will not sync again. The PR stays unmerged and no push was made.`
-      ),
-    };
-  }
+  // Clean stale-base re-sync (NOT-1534): a spent one-update budget still
+  // syncs — runMergeConflictSync then runs clean-only (a conflicting base
+  // holds there with no push). No total count cap parks a green PR: this
+  // path only runs when the base actually advanced past the approved head,
+  // and this finalize runs inside the NOT-1422 per-repository serialization,
+  // so the new head is revalidated against current main before merging.
   if (!issue.branch) {
     return {
       action: "result",
@@ -1526,6 +1511,9 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     }
     // Already completed by a concurrent recovery tick — do not double-complete.
     if (current.status === "done") {
+      dismissOpenHumanActionsForTerminalIssue(issueId, {
+        note: "dismissed by system: issue moved to done via auto-merge finalize",
+      });
       return {
         applied: true,
         issueStatus: "done",
@@ -1535,17 +1523,12 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         triggerReflect: false,
       };
     }
-    // A racing failure path may have escalated first; a real merge success must still
-    // land on done and dismiss the obsolete policy_escalation (needs_human → done is legal).
-    if (current.status === "needs_human") {
-      const open = findOpenHumanAction(issueId, "policy_escalation");
-      if (open) {
-        resolveHumanAction(open.id, "system", {
-          choice: "dismissed",
-          note: "auto-merge succeeded after concurrent failure escalation",
-        });
-      }
-    }
+    // A done issue never keeps an open human action: a racing failure may
+    // have stacked several holds before the merge landed — dismiss every
+    // non-exempt one in this transaction (needs_human → done is legal).
+    dismissOpenHumanActionsForTerminalIssue(issueId, {
+      note: "dismissed by system: issue moved to done via auto-merge finalize",
+    });
     // NOT-961: only a confirmed merge marks the operator round merged.
     // NOT-1323 repair: the completed row reports the head actually merged —
     // the latest recorded approval, which a clean operator carry-over has
@@ -2064,15 +2047,9 @@ export async function runHumanStaleBaseSync(issueId: string): Promise<AutoMergeF
       "Cannot sync base: no merge approval is recorded for this workflow."
     );
   }
-  const budget = postApprovalSyncBudget(issueId, instance.id);
-  if (budget.used >= budget.limit) {
-    return escalateStaleBaseSyncFailure(
-      issue,
-      instance.id,
-      `Auto-merge held: Dealer already used ${budget.used} of ${budget.limit} ` +
-        `post-approval base sync(s) for this PR, so it will not sync again. The PR stays unmerged and no push was made.`
-    );
-  }
+  // NOT-1534: no count-only park here either — the sync below runs clean-only
+  // past the one update, so a clean base merge proceeds and a conflicting one
+  // holds inside the sync with no push.
   getDb().transaction(() => {
     const current = getIssue(issueId)!;
     if (current.status === "needs_human") {

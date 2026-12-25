@@ -16,7 +16,7 @@ const { startWorkflow } = await import("./commands.js");
 const { appendWorkflowEvent, getActiveWorkflowInstance } = await import(
   "../repository/workflow-events.js"
 );
-const { conflictRepairSpent, isMergeConflictFailure, postApprovalSyncBudget } = await import(
+const { cleanResyncAvailable, conflictRepairSpent, isMergeConflictFailure, postApprovalSyncBudget } = await import(
   "./merge-conflict-sync.js"
 );
 
@@ -459,6 +459,108 @@ test("NOT-354: checks_wait textual conflict commits a marked merge without pushi
   } finally {
     setConflictSyncGitExecForTests(null);
   }
+});
+
+test("NOT-1538: decorative marker-like lines do not reject, but a real conflict block still does", async () => {
+  // Marker strings are built, never written literally, so this file itself
+  // stays free of marker-shaped lines for the very scan under test.
+  const lt = "<".repeat(7);
+  const gt = ">".repeat(7);
+  const eq = "=".repeat(7);
+  const pipe = "|".repeat(7);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1538-origin-"));
+  git(origin, "init", "-q", "-b", "main");
+  git(origin, "config", "user.email", "test@example.com");
+  git(origin, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(origin, "board.sh"), "echo start\n");
+  git(origin, "add", ".");
+  git(origin, "commit", "-q", "-m", "A base");
+  const baseSha = git(origin, "rev-parse", "HEAD");
+
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1538-local-"));
+  fs.rmSync(local, { recursive: true, force: true });
+  execFileSync("git", ["clone", "-q", origin, local]);
+  git(local, "config", "user.email", "test@example.com");
+  git(local, "config", "user.name", "Test");
+  git(local, "checkout", "-q", "-b", "issue-1");
+  const { issueId } = developingIssueIn(local);
+
+  // Decorative comment rules and marker-like text that is not at the start
+  // of a line: none of these is a conflict marker.
+  fs.writeFileSync(
+    path.join(local, "board.sh"),
+    [
+      `# ${eq.slice(0, 3)} NOT-1231: idle close ${eq.repeat(2)}`,
+      `#${eq}`,
+      `x ${eq}`,
+      `  ${eq}`,
+      `x ${lt} HEAD`,
+      `  ${gt} topic`,
+      `x ${pipe} base`,
+      "echo changed",
+      "",
+    ].join("\n")
+  );
+  git(local, "add", ".");
+  git(local, "commit", "-q", "-m", "B decorative rules only");
+  const decorativeSha = git(local, "rev-parse", "HEAD");
+
+  const { findUnresolvedConflictMarkers } = await import("../adapters/git-worktree.js");
+  assert.deepEqual(
+    await findUnresolvedConflictMarkers({ repo: local, baseSha, headSha: decorativeSha }),
+    [],
+    "decorative/indented/prefixed marker-like lines are not reported"
+  );
+
+  // The NOT-1507 shape: such a head imports through the runner attempt
+  // import instead of a conflict_markers rejection.
+  const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
+  git(local, "push", "-q", origin, `HEAD:${runnerRef}`);
+  const imported = await importRunnerAttemptForCheckout({
+    checkout: { kind: "legacy_local", repoPath: local, identity: null },
+    ref: runnerRef,
+    expectedIssueId: issueId,
+    expectedAttemptId: "attempt-1",
+    expectedBaseSha: baseSha,
+    expectedHeadSha: decorativeSha,
+    realBranch: "issue-1",
+  });
+  assert.equal(imported.ok, true, `decorative-only head imports (${JSON.stringify(imported)})`);
+  assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), decorativeSha);
+
+  // A real block, each marker alone at the start of its line, still rejects.
+  fs.appendFileSync(
+    path.join(local, "board.sh"),
+    `${lt} HEAD\nours\n${eq}\ntheirs\n${gt} topic\n`
+  );
+  git(local, "add", ".");
+  git(local, "commit", "-q", "-m", "C real conflict block");
+  const realSha = git(local, "rev-parse", "HEAD");
+  const realFindings = await findUnresolvedConflictMarkers({ repo: local, baseSha, headSha: realSha });
+  assert.ok(
+    realFindings.includes("board.sh") && realFindings.every((f) => f.endsWith("board.sh")),
+    `a real conflict block is still reported (got ${JSON.stringify(realFindings)})`
+  );
+  git(local, "push", "-q", "-f", origin, `HEAD:${runnerRef}`);
+  // The commit above moved this checkout's issue-1; put it back at the last
+  // imported head so the rejection below is what (not) advances it.
+  git(local, "reset", "-q", "--hard", decorativeSha);
+  const rejected = await importRunnerAttemptForCheckout({
+    checkout: { kind: "legacy_local", repoPath: local, identity: null },
+    ref: runnerRef,
+    expectedIssueId: issueId,
+    expectedAttemptId: "attempt-1",
+    expectedBaseSha: baseSha,
+    expectedHeadSha: realSha,
+    realBranch: "issue-1",
+  });
+  assert.equal(rejected.ok, false, "the marked head must not import");
+  if (!rejected.ok) assert.equal(rejected.code, "conflict_markers");
+  assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), decorativeSha, "rejection never advances the real branch");
 });
 
 // ---------------------------------------------------------------------------
@@ -1216,5 +1318,263 @@ test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 
     restoreEnv2();
     setConflictSyncGitExecForTests(null);
     setConflictSyncGithubForTests(null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1537: agent-box golden regeneration during post-approval base sync.
+// NOT-1536 contract (local fixture): `core/golden-sync.sh <base-ref>` at the
+// pinned base regenerates the declared golden installer trace in place from
+// the merged inputs (base version token + branch module list). Dealer must
+// use the copy from the trusted base SHA — never the PR branch's copy — and
+// only a golden-only conflict may auto-resolve: both parents, pushed head,
+// and CI/review gates preserved, with no conflict-repair round spent. Mixed
+// conflicts, generator errors, a missing helper, and unrelated repos keep
+// the existing sync behaviour exactly.
+
+function initGoldenRepos(opts: {
+  helper: "ok" | "fail" | "missing";
+  mixed: boolean;
+  agentBox: boolean;
+}): { origin: string; local: string; baseMovedSha: string; branchTipSha: string } {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1537-origin-"));
+  g(origin, "init", "-q", "-b", "main");
+  g(origin, "config", "user.email", "test@example.com");
+  g(origin, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(origin, "version.txt"), "1.0.0\n");
+  fs.writeFileSync(path.join(origin, "modules.txt"), "core\n");
+  fs.writeFileSync(path.join(origin, "installer.trace"), "version=1.0.0 modules=core\n");
+  fs.writeFileSync(path.join(origin, "code.txt"), "base code\n");
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "A base");
+  if (opts.helper !== "missing") {
+    fs.mkdirSync(path.join(origin, "core"), { recursive: true });
+    const body =
+      opts.helper === "fail"
+        ? "#!/bin/sh\necho 'golden-sync: cannot regenerate installer.trace' >&2\nexit 3\n"
+        : "#!/bin/sh\n" +
+          'v=$(cat version.txt)\n' +
+          "m=$(tr '\\n' ',' < modules.txt | sed 's/,$//')\n" +
+          "printf 'version=%s modules=%s\\n' \"$v\" \"$m\" > installer.trace\n" +
+          "echo installer.trace\n";
+    fs.writeFileSync(path.join(origin, "core", "golden-sync.sh"), body);
+    g(origin, "add", ".");
+    g(origin, "commit", "-q", "-m", "A2 golden-sync helper at base");
+  }
+
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1537-local-"));
+  fs.rmSync(local, { recursive: true, force: true });
+  execFileSync("git", ["clone", "-q", origin, local]);
+  g(local, "config", "user.email", "test@example.com");
+  g(local, "config", "user.name", "Test");
+  g(local, "checkout", "-q", "-b", "issue-1");
+  // Branch (module) change: new module token in the declared trace.
+  fs.writeFileSync(path.join(local, "modules.txt"), "core\nq18-module\n");
+  fs.writeFileSync(path.join(local, "installer.trace"), "version=1.0.0 modules=core,q18-module\n");
+  if (opts.mixed) fs.writeFileSync(path.join(local, "code.txt"), "branch code\n");
+  g(local, "add", ".");
+  g(local, "commit", "-q", "-m", "B module change");
+  g(local, "push", "-q", "-u", "origin", "issue-1");
+  const branchTipSha = g(local, "rev-parse", "HEAD");
+  g(local, "checkout", "-q", "main");
+
+  // Sibling PR merged to base (version) change: new version token in the trace.
+  fs.writeFileSync(path.join(origin, "version.txt"), "1.1.0\n");
+  fs.writeFileSync(path.join(origin, "installer.trace"), "version=1.1.0 modules=core\n");
+  if (opts.mixed) fs.writeFileSync(path.join(origin, "code.txt"), "sibling code\n");
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "C sibling version change");
+  const baseMovedSha = g(origin, "rev-parse", "HEAD");
+
+  if (opts.agentBox) {
+    // Identity as github.com/not-so-fat/agent-box, transport redirected to the
+    // local fixture origin via insteadOf (raw configured URL stays the identity).
+    g(local, "remote", "set-url", "origin", "https://github.com/not-so-fat/agent-box.git");
+    g(local, "config", `url.${origin}.insteadOf`, "https://github.com/not-so-fat/agent-box.git");
+  }
+  return { origin, local, baseMovedSha, branchTipSha };
+}
+
+test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; mixed/generator/missing/unrelated keep existing sync", async () => {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+  const checksWaitSync = (local: string, issueId: string, instanceId: string) => ({
+    issueId,
+    instanceId,
+    repo: local,
+    branch: "issue-1",
+    baseBranch: "main",
+    prNumber: 7,
+    mergeReason: "PR #7 conflicts with main (mergeable: CONFLICTING), so its CI cannot start.",
+    entry: "checks_wait" as const,
+  });
+
+  // Phase 1 — golden-only: both sibling version and branch module survive a
+  // two-parent sync; no needs_human, no conflict-repair round consumed.
+  {
+    const { origin, local, baseMovedSha, branchTipSha } = initGoldenRepos({ helper: "ok", mixed: false, agentBox: true });
+    const { issueId, instanceId } = developingIssueIn(local);
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+      assert.equal(result.outcome, "synced", `golden-only conflict auto-resolves (${JSON.stringify(result)})`);
+      const headSha = result.outcome === "synced" ? result.headSha : null;
+      assert.ok(headSha);
+      assert.equal(g(origin, "rev-parse", "issue-1"), headSha, "pushed head is the regenerated merge");
+      const parents = g(origin, "rev-list", "--parents", "-n", "1", headSha!).split(/\s+/);
+      assert.deepEqual(parents, [headSha, branchTipSha, baseMovedSha], "two-parent merge: branch tip + pinned base tip");
+      assert.equal(
+        g(origin, "show", "issue-1:installer.trace"),
+        "version=1.1.0 modules=core,q18-module",
+        "both the sibling version token and the branch module token survive"
+      );
+      assert.equal(g(origin, "show", "issue-1:version.txt"), "1.1.0");
+      assert.match(g(origin, "show", "issue-1:modules.txt"), /q18-module/);
+      assert.equal(conflictRepairSpent(issueId, instanceId).spent, false, "no conflict-repair attempt consumed");
+      assert.equal(
+        listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.conflict_repair_queued").length,
+        0,
+        "no repair round queued"
+      );
+      assert.equal(getIssue(issueId)!.status, "developing", "no needs_human");
+      assert.deepEqual(calls.filter((a) => a[0] === "push"), [["push", "-u", "origin", "HEAD:refs/heads/issue-1"]]);
+      assertSafeGit(calls);
+      const root = path.join(local, ".agent-dealer-worktrees");
+      const leftovers = fs.existsSync(root) ? fs.readdirSync(root).filter((e) => e.startsWith("merge-sync-")) : [];
+      assert.deepEqual(leftovers, []);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+
+  // Phase 2 — mixed code conflict: regeneration must not swallow it. Existing
+  // behaviour retained: marked two-parent merge pinned, repair round due,
+  // nothing pushed.
+  {
+    const { origin, local, baseMovedSha, branchTipSha } = initGoldenRepos({ helper: "ok", mixed: true, agentBox: true });
+    const { issueId, instanceId } = developingIssueIn(local);
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+      assert.equal(result.outcome, "repair_needed", `mixed conflict still stops (${JSON.stringify(result)})`);
+      const files = result.outcome === "repair_needed" ? result.files : [];
+      assert.deepEqual([...files].sort(), ["code.txt", "installer.trace"]);
+      const mergeCommitSha = result.outcome === "repair_needed" ? result.mergeCommitSha : undefined;
+      assert.match(mergeCommitSha ?? "", /^[0-9a-f]{40}$/, "marked merge pins the repair round");
+      const parents = g(local, "rev-list", "--parents", "-n", "1", mergeCommitSha!).split(/\s+/);
+      assert.deepEqual(parents, [mergeCommitSha, branchTipSha, baseMovedSha]);
+      assert.match(g(local, "show", `${mergeCommitSha}:code.txt`), /<{7} HEAD/);
+      assert.equal(calls.filter((a) => a[0] === "push").length, 0, "no partial push");
+      assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha, "origin tip unchanged");
+      assertSafeGit(calls);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+
+  // Phase 3 — generator error: normal escalation with the conflicting paths,
+  // no partial push, branch ref untouched.
+  {
+    const { origin, local, branchTipSha } = initGoldenRepos({ helper: "fail", mixed: false, agentBox: true });
+    const { issueId, instanceId } = developingIssueIn(local);
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+      assert.equal(result.outcome, "escalate", `generator error escalates (${JSON.stringify(result)})`);
+      if (result.outcome === "escalate") {
+        assert.match(result.reason, /golden-sync/);
+        assert.match(result.reason, /installer\.trace/);
+        assert.deepEqual(result.evidence.conflictingFiles, ["installer.trace"]);
+      }
+      assert.equal(calls.filter((a) => a[0] === "push").length, 0, "no partial push");
+      assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha, "origin tip unchanged");
+      assert.equal(g(local, "rev-parse", "refs/heads/issue-1"), branchTipSha, "local branch ref untouched");
+      assert.equal(conflictRepairSpent(issueId, instanceId).spent, false);
+      assertSafeGit(calls);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+
+  // Phase 4 — missing helper on the agent-box base: existing sync (repair due).
+  {
+    const { origin, local, branchTipSha } = initGoldenRepos({ helper: "missing", mixed: false, agentBox: true });
+    const { issueId, instanceId } = developingIssueIn(local);
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+      assert.equal(result.outcome, "repair_needed", `missing helper follows existing sync (${JSON.stringify(result)})`);
+      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["installer.trace"]);
+      assert.equal(calls.filter((a) => a[0] === "push").length, 0);
+      assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+
+  // Phase 5 — unrelated repo (helper present, identity is not agent-box):
+  // existing sync, helper never runs.
+  {
+    const { origin, local, branchTipSha } = initGoldenRepos({ helper: "ok", mixed: false, agentBox: false });
+    const { issueId, instanceId } = developingIssueIn(local);
+    const calls = recordGit();
+    try {
+      const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+      assert.equal(result.outcome, "repair_needed", `unrelated repo follows existing sync (${JSON.stringify(result)})`);
+      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["installer.trace"]);
+      assert.equal(calls.filter((a) => a[0] === "push").length, 0);
+      assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha);
+      assertSafeGit(calls);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+
+  // Phase 6 — merge entry past the spent post-approval budget (clean
+  // re-sync): golden regeneration still resolves, charges the new tip at
+  // the push, passes checks pinned to the merged head, and routes to
+  // re-review (`head_moved`) instead of merging on the old approval or
+  // spending the conflict-repair round.
+  {
+    const { origin, local, baseMovedSha, branchTipSha } = initGoldenRepos({ helper: "ok", mixed: false, agentBox: true });
+    const { issueId, instanceId } = developingIssueIn(local);
+    emitBudgetSync(issueId, instanceId, {
+      outcome: "base_update_pushed", baseSha: "earlier-tip",
+      approvedHeadSha: branchTipSha, headSha: "h-earlier", mergeChangedHead: true,
+    });
+    assert.equal(cleanResyncAvailable(issueId, instanceId), true);
+    const calls = recordGit();
+    setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+    let merges = 0;
+    try {
+      const result = await runMergeConflictSync({
+        issueId,
+        instanceId,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: "Pull request #7 is not mergeable",
+        mergePr: async () => {
+          merges += 1;
+          return { ok: true };
+        },
+        approvedHeadSha: branchTipSha,
+      });
+      assert.equal(result.outcome, "head_moved", `golden merge routes to re-review (${JSON.stringify(result)})`);
+      const headSha = result.outcome === "head_moved" ? result.headSha : null;
+      assert.equal(headSha, g(origin, "rev-parse", "issue-1"));
+      const parents = g(origin, "rev-list", "--parents", "-n", "1", headSha!).split(/\s+/);
+      assert.deepEqual(parents, [headSha, branchTipSha, baseMovedSha], "two-parent golden merge");
+      assert.equal(g(origin, "show", "issue-1:installer.trace"), "version=1.1.0 modules=core,q18-module");
+      assert.equal(merges, 0, "never merges on the old approval");
+      assert.deepEqual(postApprovalSyncBudget(issueId, instanceId).tips.sort(), ["earlier-tip", baseMovedSha].sort());
+      assert.equal(conflictRepairSpent(issueId, instanceId).spent, false, "no conflict-repair attempt consumed");
+      assertSafeGit(calls);
+    } finally {
+      setConflictSyncGitExecForTests(null);
+      setConflictSyncGithubForTests(null);
+    }
   }
 });

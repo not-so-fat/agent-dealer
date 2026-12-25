@@ -1281,7 +1281,7 @@ export async function probeBaseConflict(opts: {
 
 /** Line-start conflict-marker shape `git diff --check` reports (7 chars). */
 export const CONFLICT_MARKER_GREP_PATTERN =
-  "(<<<<<<<($|[[:space:]])|>>>>>>>($|[[:space:]])|\\|\\|\\|\\|\\|\\|\\|($|[[:space:]])|=======$)";
+  "^(<<<<<<<( .*)?|>>>>>>>( .*)?|\\|\\|\\|\\|\\|\\|\\|( .*)?|=======)$";
 
 /**
  * NOT-1384: the files still carrying unresolved conflict markers in `headSha`,

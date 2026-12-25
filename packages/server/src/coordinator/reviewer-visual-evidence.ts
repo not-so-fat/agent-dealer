@@ -39,6 +39,7 @@
 // Reviewers gain no browser, shell, or write grant — they judge staged PNGs
 // and the SUMMARY.md with the file tools they already have.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
@@ -502,7 +503,9 @@ export const DEVELOPER_SCREENSHOTS_STAGING_SUBDIR = "developer-screenshots";
  * `.agent-dealer-visual/` staging tree (ignored by `isWorktreeClean`, removed
  * by `cleanupStagedVisualArtifacts`) with destinations built from sanitized
  * basenames, symlinks never followed, files chmodded 0444; the prompt names
- * only the staged in-worktree paths, never Dealer storage paths. Best-effort:
+ * only the staged in-worktree paths, never Dealer storage paths. A blob whose
+ * bytes no longer match the receipt's pinned SHA-256/size is skipped as
+ * mismatched evidence (NOT-1533); originals are only read, never mutated. Best-effort:
  * unreadable blobs are skipped individually and any failure degrades to null
  * (partial copies already staged still count) — never throws.
  */
@@ -527,12 +530,22 @@ export function stageDeveloperVisualQaScreenshots(opts: {
         if (!ref.blobPath) return;
         const stat = fs.lstatSync(ref.blobPath);
         if (stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return;
+        // NOT-1533: the pinned receipt digest is the contract — a blob whose
+        // bytes (or declared size) no longer match it is mismatched evidence
+        // and never stages as verified. Refs without a recorded digest keep
+        // the legacy copy behaviour. The original blob is only read.
+        const bytes = fs.readFileSync(ref.blobPath);
+        if (ref.sizeBytes != null && ref.sizeBytes > 0 && bytes.byteLength !== ref.sizeBytes) return;
+        if (ref.sha256) {
+          const digest = createHash("sha256").update(bytes).digest("hex");
+          if (digest !== ref.sha256.trim().toLowerCase()) return;
+        }
         const rawName = path.posix.basename((ref.fileName || ref.blobPath).replace(/\\/g, "/"));
         let name = rawName.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 120);
         if (!name || name === "." || name === "..") name = `screenshot-${i}.png`;
         if (used.has(name)) name = `${i}-${name}`;
         const dest = path.join(stagedDir, name);
-        fs.copyFileSync(ref.blobPath, dest);
+        fs.writeFileSync(dest, bytes);
         fs.chmodSync(dest, 0o444);
         used.add(name);
         files.push(name);
@@ -545,6 +558,119 @@ export function stageDeveloperVisualQaScreenshots(opts: {
   } catch {
     return null;
   }
+}
+
+/** One staged visual file carried to a reviewer job as a Runner inputFile:
+ * `path` is repo-relative inside the reviewer's own checkout (the exact path
+ * the self-contained prompt names); `storedPath` is the coordinator-local
+ * staged bytes handed to Runner at submit and never rides the wire job. */
+export interface StagedVisualInputFile {
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+  storedPath: string;
+}
+
+/** Runner contract limits for inputFiles (contract/job.schema.json). */
+const VISUAL_INPUT_FILE_MAX_BYTES = 100 * 1024 * 1024;
+const VISUAL_INPUT_FILES_MAX_TOTAL_BYTES = 250 * 1024 * 1024;
+const VISUAL_INPUT_FILES_MAX_COUNT = 1000;
+
+function isSafeInputFilePath(relPosix: string): boolean {
+  if (!relPosix || relPosix.startsWith("/") || relPosix.startsWith(".git/") || relPosix === ".git") return false;
+  return relPosix
+    .split("/")
+    .every((seg) => seg.length > 0 && seg !== "." && seg !== ".." && /^[A-Za-z0-9._-]+$/.test(seg));
+}
+
+function listFilesRecursive(root: string): string[] {
+  const out: string[] = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile()) out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * Collects the staged CI/developer visual files as Runner job inputFiles for
+ * a self-contained reviewer: the reviewer node materializes each at its
+ * repo-relative `path` under its own checkout, so the prompt can name those
+ * relative paths instead of coordinator-local absolute ones (NOT-1452 guard).
+ * Judged images come first (CI screenshots, then developer screenshots, then
+ * diffs/summary, then baseline) so the contract size/count budgets keep the
+ * shots a reviewer must open. Symlinks, empty files, oversize files, unsafe
+ * paths, and unreadable files are skipped individually; never throws.
+ */
+export function collectStagedVisualInputFiles(opts: {
+  worktreePath: string;
+  staged?: StagedVisualPaths | null;
+  developerScreenshots?: StagedVisualQaScreenshots | null;
+}): StagedVisualInputFile[] {
+  const roots: string[] = [];
+  if (opts.staged) roots.push(opts.staged.screenshotsDir);
+  if (opts.developerScreenshots && opts.developerScreenshots.files.length > 0) {
+    roots.push(opts.developerScreenshots.stagedDir);
+  }
+  if (opts.staged) roots.push(opts.staged.diffDir, opts.staged.baselineDir);
+  const files: StagedVisualInputFile[] = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
+  // NOT-1533 containment: every collected file's real location must sit
+  // inside the real worktree (a symlinked staged subdir pointing outside
+  // resolves there and is refused), and its repo-relative path must stay
+  // under the reviewer staging root the prompt names — an escaping input
+  // is skipped, never delivered as verified evidence.
+  let worktreeReal: string;
+  try {
+    worktreeReal = fs.realpathSync(opts.worktreePath);
+  } catch {
+    worktreeReal = path.resolve(opts.worktreePath);
+  }
+  const stagingPrefix = `${REVIEWER_VISUAL_STAGING_DIR_NAME}/`;
+  for (const root of roots) {
+    for (const storedPath of listFilesRecursive(root)) {
+      if (files.length >= VISUAL_INPUT_FILES_MAX_COUNT) return files;
+      if (seen.has(storedPath)) continue;
+      seen.add(storedPath);
+      try {
+        const stat = fs.lstatSync(storedPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) continue;
+        if (stat.size <= 0 || stat.size > VISUAL_INPUT_FILE_MAX_BYTES) continue;
+        if (totalBytes + stat.size > VISUAL_INPUT_FILES_MAX_TOTAL_BYTES) continue;
+        const rel = path.relative(opts.worktreePath, storedPath).split(path.sep).join("/");
+        if (!isSafeInputFilePath(rel)) continue;
+        if (!rel.startsWith(stagingPrefix)) continue;
+        const real = fs.realpathSync(storedPath);
+        if (real !== worktreeReal && !real.startsWith(worktreeReal + path.sep)) continue;
+        const bytes = fs.readFileSync(storedPath);
+        if (bytes.byteLength === 0) continue;
+        files.push({
+          path: rel,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          sizeBytes: bytes.byteLength,
+          storedPath,
+        });
+        totalBytes += bytes.byteLength;
+      } catch {
+        // Skip this file; the remaining staged copies still travel.
+      }
+    }
+  }
+  return files;
 }
 
 /** Bounded `SUMMARY.md` text, or null when the file is absent/unreadable. */

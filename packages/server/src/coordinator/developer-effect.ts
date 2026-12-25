@@ -1581,7 +1581,7 @@ export async function runDeveloperEffect(
     publishOnly?: boolean;
     branch?: string;
     scopeDecisionNote?: string | null;
-    conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; mergeCommitSha?: unknown } | null;
+    conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; mergeCommitSha?: unknown; failedHeadSha?: unknown; syncedHeadSha?: unknown; failureDetails?: unknown } | null;
     operatorRepairNote?: string | null;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
     runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
@@ -1941,6 +1941,16 @@ export async function runDeveloperEffect(
             // NOT-1384: the pinned marked merge, when the queued round carries one.
             ...(typeof payload.conflictRepair.mergeCommitSha === "string" && payload.conflictRepair.mergeCommitSha.trim()
               ? { mergeCommitSha: payload.conflictRepair.mergeCommitSha }
+              : {}),
+            // NOT-1534: post-sync CI-failure repair fields ride the same directive.
+            ...(typeof payload.conflictRepair.failedHeadSha === "string" && payload.conflictRepair.failedHeadSha.trim()
+              ? { failedHeadSha: payload.conflictRepair.failedHeadSha }
+              : {}),
+            ...(typeof payload.conflictRepair.syncedHeadSha === "string" && payload.conflictRepair.syncedHeadSha.trim()
+              ? { syncedHeadSha: payload.conflictRepair.syncedHeadSha }
+              : {}),
+            ...(typeof payload.conflictRepair.failureDetails === "string" && payload.conflictRepair.failureDetails.trim()
+              ? { failureDetails: payload.conflictRepair.failureDetails }
               : {}),
           }
         : undefined;

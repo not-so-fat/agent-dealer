@@ -51,6 +51,23 @@
 // repair round spent → escalate with the files; otherwise `repair_needed`
 // queues the one repair round.
 //
+// NOT-1537: agent-box golden regeneration. When the base merge conflicts
+// ONLY in declared golden installer traces (sibling version change on the
+// base + module change on the branch, both tokens in one trace), Dealer
+// resolves the merge itself instead of spending the one conflict-repair
+// round: it extracts `core/golden-sync.sh` from the trusted pinned base SHA
+// (never the PR branch's copy — PR code never runs from the privileged
+// controller's checkout), runs it in this isolated coordinator sync checkout
+// with the fetched base ref, and commits the resulting two-parent merge
+// only when every conflicted path was regenerated marker-free and nothing
+// else changed. The clean-merge path after that (tip recheck, plain push,
+// checks, re-review/head-moved) is unchanged. A generator failure or a
+// helper that touches non-conflicted files escalates with the conflicting
+// paths and pushes nothing; a mixed conflict restores the conflicted files
+// and follows the existing marked-merge repair path byte-for-byte. A
+// missing helper, and every repo other than
+// `github.com/not-so-fat/agent-box`, follows the existing sync untouched.
+//
 // Safety: the sync checkout starts at exactly what Dealer pushed (NOT-219 reuse
 // semantics) and is removed afterwards; the push is always a plain
 // `git push -u origin HEAD:refs/heads/<branch>` — never force, never a lease
@@ -61,9 +78,10 @@
 // sync only ever adds a self-resolution attempt, never removes an outcome.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { Issue, IssueStatus } from "@agent-dealer/shared";
+import { parseGitHubRepoInput, type Issue, type IssueStatus } from "@agent-dealer/shared";
 import type { MergePr } from "./auto-merge.js";
 import type { ConflictRepairDirective } from "./prompts.js";
 import {
@@ -74,7 +92,7 @@ import { getAgent } from "../repository/agents.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
 import { getActiveWorkerSessionForIssue } from "../repository/worker-sessions.js";
 import { getDb } from "../db/index.js";
-import { getIssue, incrementIssueRound, transitionIssue } from "../repository/issues.js";
+import { getIssue, incrementIssueCiAttempts, incrementIssueRound, transitionIssue } from "../repository/issues.js";
 import {
   cancelWorkItem,
   enqueueWorkItem,
@@ -194,7 +212,7 @@ export function setConflictSyncGitExecForTests(exec: SyncGitExec | null): void {
 /** The checks poll only ever needs `checksSnapshot` — the seam takes that
  * narrow slice so tests inject one function, while production passes the full
  * real adapter. */
-export type ConflictSyncGithub = Pick<GithubAdapter, "checksSnapshot">;
+export type ConflictSyncGithub = Pick<GithubAdapter, "checksSnapshot" | "fetchChecksFailureEvidence">;
 
 let githubImpl: ConflictSyncGithub = realGithubAdapter;
 
@@ -386,24 +404,26 @@ export function conflictRepairSpent(
 export const POST_APPROVAL_SYNC_LIMIT = 1;
 
 /**
- * Clean stale-base re-sync: once the one post-approval update is spent, the
- * merge entry may still sync a stale base again — but only when the base
- * merges into the approved head without conflicts — up to this many
- * post-approval updates in total. Sibling PRs landing in one repo make a
- * clean re-sync the common case, and holding each for a human only to merge
- * main and retry cost an operator run per landing. A conflicting merge past
- * the one update still holds before any push or repair round, and this
- * total cap keeps sync → re-review from cycling while the base keeps moving.
+ * Clean stale-base re-sync (NOT-1534): once the one post-approval update is
+ * spent, the merge entry may still sync a stale base again — but only when the
+ * base merges into the approved head without conflicts. There is no total
+ * count cap on clean re-syncs: parking a green, cleanly-synced PR solely
+ * because the count reached an arbitrary cap forced a human to sync main and
+ * retry_merge while main kept moving (the NOT-1496 3-of-3 park). The bound
+ * against spinning is progress, not count: a sync only runs when the base
+ * actually advanced past the approved head, each charge is keyed to a
+ * distinct base tip, and a conflicting merge past the one update still holds
+ * before any push or repair round.
  */
-export const POST_APPROVAL_CLEAN_SYNC_LIMIT = 3;
 
 /**
  * Whether the merge entry may still run a clean-only re-sync: the one
- * post-approval update is spent but the clean re-sync cap is not.
+ * post-approval update is spent. Clean-only mode (below) is what bounds it —
+ * no count cap applies to a clean merge onto a new base tip.
  */
 export function cleanResyncAvailable(issueId: string, instanceId: string): boolean {
   const budget = postApprovalSyncBudget(issueId, instanceId);
-  return budget.used >= budget.limit && budget.used < POST_APPROVAL_CLEAN_SYNC_LIMIT;
+  return budget.used >= budget.limit;
 }
 
 /**
@@ -787,6 +807,256 @@ export function queueConflictRepairRound(input: {
   })();
 }
 
+/**
+ * NOT-1534: marker carried on the one developer work item queued when checks
+ * fail terminally on a head Dealer itself just synced. `failedHeadSha` is the
+ * exact merged SHA whose required checks failed (the poll is pinned to it, so
+ * pending or prior-head verdicts can never queue this round); commands.ts
+ * reads it back off the repair item's payload to decide whether the repaired
+ * head preserved the approval or needs re-review.
+ */
+export interface PostSyncCiRepairMarker {
+  approvedHeadSha: string;
+  approvedSource: "reviewer" | "final_review" | "operator";
+  syncedHeadSha: string;
+  failedHeadSha: string;
+  baseSha: string;
+  baseBranch: string;
+  branch: string;
+  details: string;
+}
+
+/** Parse a work item's `postSyncCiRepair` payload marker (null when absent/malformed). */
+export function parsePostSyncCiRepairMarker(payloadJson: string | null): PostSyncCiRepairMarker | null {
+  if (!payloadJson) return null;
+  try {
+    const payload = JSON.parse(payloadJson) as { postSyncCiRepair?: unknown };
+    const m = payload.postSyncCiRepair;
+    if (!m || typeof m !== "object") return null;
+    const r = m as Record<string, unknown>;
+    const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+    const approvedHeadSha = str(r.approvedHeadSha);
+    const syncedHeadSha = str(r.syncedHeadSha);
+    const failedHeadSha = str(r.failedHeadSha);
+    const baseSha = str(r.baseSha);
+    const baseBranch = str(r.baseBranch);
+    const branch = str(r.branch);
+    if (!approvedHeadSha || !syncedHeadSha || !failedHeadSha || !baseSha || !baseBranch || !branch) return null;
+    const approvedSource =
+      r.approvedSource === "final_review" || r.approvedSource === "operator" ? r.approvedSource : "reviewer";
+    return {
+      approvedHeadSha,
+      approvedSource,
+      syncedHeadSha,
+      failedHeadSha,
+      baseSha,
+      baseBranch,
+      branch,
+      details: typeof r.details === "string" ? r.details : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The latest recorded approval's source for this instance (defaults to reviewer). */
+function latestApprovalSource(
+  issueId: string,
+  instanceId: string
+): "reviewer" | "final_review" | "operator" {
+  const events = listWorkflowEventsForIssue(issueId).filter(
+    (e) => e.workflowInstanceId === instanceId
+  );
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.type !== "auto_merge.approved") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { source?: unknown };
+      if (payload.source === "final_review" || payload.source === "operator" || payload.source === "reviewer") {
+        return payload.source;
+      }
+      return "reviewer";
+    } catch {
+      return "reviewer";
+    }
+  }
+  return "reviewer";
+}
+
+/**
+ * NOT-1534: queue the one developer repair round for terminally failed checks
+ * on a just-synced head, charging the normal CI-repair budget
+ * (`ci_attempts`, the same budget a `checks_failed` developer retry spends)
+ * exactly once per failed SHA. A duplicate callback for the same synced head
+ * finds the durable `post_sync_ci_repair_queued` audit and returns the same
+ * round without charging or queueing again. At the budget limit it queues
+ * nothing and reports the exhausted counters so the caller can hold for a
+ * human with used/allowed, the failing SHA, and the failure details.
+ */
+export function queuePostSyncCiRepairRound(input: {
+  issueId: string;
+  instanceId: string;
+  baseBranch: string;
+  branch: string;
+  approvedHeadSha: string;
+  syncedHeadSha: string;
+  baseSha: string;
+  details: string;
+}):
+  | { outcome: "repair_queued"; workItemId: string; round: number; deduped?: boolean }
+  | { outcome: "exhausted"; used: number; allowed: number }
+  | null {
+  return getDb().transaction(() => {
+    const current = getIssue(input.issueId);
+    if (!current) return null;
+    const active = getActiveWorkflowInstance(input.issueId);
+    if (!active || active.id !== input.instanceId) return null;
+    // Dedupe: this exact synced head already queued its one repair round.
+    for (const e of listWorkflowEventsForIssue(input.issueId)) {
+      if (e.workflowInstanceId !== active.id || e.type !== "auto_merge.post_sync_ci_repair_queued") continue;
+      try {
+        const payload = JSON.parse(e.payloadJson ?? "{}") as { failedHeadSha?: unknown; workItemId?: unknown; round?: unknown };
+        if (payload.failedHeadSha === input.syncedHeadSha && typeof payload.workItemId === "string") {
+          return {
+            outcome: "repair_queued" as const,
+            workItemId: payload.workItemId,
+            round: typeof payload.round === "number" ? payload.round : current.currentRound,
+            deduped: true,
+          };
+        }
+      } catch {
+        // unreadable audit payload proves nothing — keep scanning
+      }
+    }
+    if (current.status !== "final_review") return null;
+    if (current.ciAttempts >= current.maxCiAttempts) {
+      return { outcome: "exhausted" as const, used: current.ciAttempts, allowed: current.maxCiAttempts };
+    }
+    const marker: PostSyncCiRepairMarker = {
+      approvedHeadSha: input.approvedHeadSha,
+      approvedSource: latestApprovalSource(input.issueId, active.id),
+      syncedHeadSha: input.syncedHeadSha,
+      failedHeadSha: input.syncedHeadSha,
+      baseSha: input.baseSha,
+      baseBranch: input.baseBranch,
+      branch: input.branch,
+      details: input.details,
+    };
+    incrementIssueCiAttempts(input.issueId);
+    transitionIssue(input.issueId, "repairing", {
+      currentOwner: "developer",
+      currentIntent:
+        `Post-sync CI repair: checks failed on synced head ${input.syncedHeadSha.slice(0, 12)}; ` +
+        `developer repair round queued (CI attempt ${current.ciAttempts + 1} of ${current.maxCiAttempts})`,
+      headSha: input.syncedHeadSha,
+    });
+    appendWorkflowEvent({
+      issueId: input.issueId,
+      workflowInstanceId: active.id,
+      workerSessionId: null,
+      type: "repair.started",
+      actorType: "system",
+      stage: "repairing",
+      round: current.currentRound,
+    });
+    const directive: ConflictRepairDirective = {
+      baseBranch: input.baseBranch,
+      branch: input.branch,
+      files: [],
+      failedHeadSha: input.syncedHeadSha,
+      syncedHeadSha: input.syncedHeadSha,
+      failureDetails: input.details,
+    };
+    const taken = new Set(listWorkItemsForIssue(input.issueId).map((w) => w.idempotencyKey));
+    const keyBase = `${active.id}:developer:post-sync-ci-repair:${input.syncedHeadSha}`;
+    let idempotencyKey = keyBase;
+    for (let n = 2; taken.has(idempotencyKey); n++) idempotencyKey = `${keyBase}:${n}`;
+    const item = enqueueWorkItem({
+      issueId: input.issueId,
+      workflowInstanceId: active.id,
+      kind: "developer",
+      round: current.currentRound,
+      payload: {
+        profileSnapshot: queuedDeveloperProfileSnapshot(current),
+        conflictRepair: directive,
+        postSyncCiRepair: marker,
+      },
+      idempotencyKey,
+    });
+    appendWorkflowEvent({
+      issueId: input.issueId,
+      workflowInstanceId: active.id,
+      workerSessionId: null,
+      type: "auto_merge.post_sync_ci_repair_queued",
+      actorType: "system",
+      stage: "repairing",
+      round: current.currentRound,
+      payload: {
+        failedHeadSha: input.syncedHeadSha,
+        syncedHeadSha: input.syncedHeadSha,
+        approvedHeadSha: input.approvedHeadSha,
+        baseSha: input.baseSha,
+        details: input.details,
+        ciAttemptsUsed: current.ciAttempts + 1,
+        ciAttemptsAllowed: current.maxCiAttempts,
+        round: current.currentRound,
+        workItemId: item.id,
+      },
+    });
+    return { outcome: "repair_queued" as const, workItemId: item.id, round: current.currentRound };
+  })();
+}
+
+/**
+ * NOT-1534: whether `repairedHeadSha` carries no change beyond the base merge
+ * Dealer synced onto `approvedHeadSha` — i.e. the approved PR diff, recomputed
+ * against the synced base tip, is unchanged. Fails closed (false → re-review)
+ * on any unreadable object or non-descendant repair: approval is preserved
+ * only on positive proof the PR-side patch is identical.
+ */
+export async function prDiffPreservedBeyondBaseMerge(opts: {
+  cwd: string;
+  approvedHeadSha: string;
+  syncedHeadSha: string;
+  repairedHeadSha: string;
+}): Promise<boolean> {
+  const git = async (...args: string[]): Promise<string> => {
+    const { stdout } = await run("git", args, { cwd: opts.cwd, encoding: "utf8", timeout: 20_000 });
+    return stdout;
+  };
+  try {
+    if (opts.repairedHeadSha === opts.syncedHeadSha) return true;
+    // The repair must descend from the synced head (or be it, handled above).
+    try {
+      await git("merge-base", "--is-ancestor", opts.syncedHeadSha, opts.repairedHeadSha);
+    } catch {
+      return false;
+    }
+    const treeOf = async (sha: string) => (await git("rev-parse", `${sha}^{tree}`)).trim();
+    if (opts.syncedHeadSha === opts.approvedHeadSha) {
+      // No base merge happened (already up to date): only an identical tree
+      // proves no change beyond what was approved.
+      return (await treeOf(opts.repairedHeadSha)) === (await treeOf(opts.syncedHeadSha));
+    }
+    const parents = (await git("rev-list", "--parents", "-n", "1", opts.syncedHeadSha)).trim().split(/\s+/).filter(Boolean);
+    const baseTip = parents[2];
+    if (!baseTip) return false;
+    const normalizePatch = (patch: string) =>
+      patch
+        .split("\n")
+        .filter((line) => !line.startsWith("index "))
+        .join("\n")
+        .trim();
+    const approvedBase = (await git("merge-base", opts.approvedHeadSha, baseTip)).trim();
+    const repairedBase = (await git("merge-base", opts.repairedHeadSha, baseTip)).trim();
+    const approvedPatch = normalizePatch(await git("diff", approvedBase, opts.approvedHeadSha));
+    const repairedPatch = normalizePatch(await git("diff", repairedBase, opts.repairedHeadSha));
+    return approvedPatch !== "" && approvedPatch === repairedPatch;
+  } catch {
+    return false;
+  }
+}
+
 /** NOT-356: the stages an idle sibling PR can be parked in when its base advances. */
 export const BASE_ADVANCED_STATUSES: IssueStatus[] = [
   "developing",
@@ -908,6 +1178,265 @@ async function listUnmergedFiles(syncPath: string, timeoutMs: number): Promise<s
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
+}
+
+// ---------------------------------------------------------------------------
+// NOT-1537: agent-box golden regeneration (see the module doc). The helper
+// contract (NOT-1536): `core/golden-sync.sh <base-ref>` regenerates the
+// declared golden traces in place from the merged inputs and exits nonzero
+// on failure. Dealer extracts the script from the pinned base SHA into a
+// private temp file outside the checkout — the copy in the sync worktree
+// belongs to the PR branch and is never executed — and trusts the result
+// only under postconditions: every conflicted path regenerated
+// marker-free, and no path outside the conflicted set created, deleted, or
+// modified in the worktree.
+
+/** Golden-sync helper path at the pinned base (NOT-1536 contract). */
+export const GOLDEN_SYNC_HELPER_PATH = "core/golden-sync.sh";
+
+/** The only repo golden regeneration applies to (NOT-1537 scope). */
+const GOLDEN_SYNC_REPO_IDENTITY = "github.com/not-so-fat/agent-box";
+
+type GoldenRegenAttempt =
+  /** Every conflict was golden: traces regenerated and the two-parent merge committed. */
+  | { kind: "resolved"; files: string[] }
+  /** Not applicable (unrelated repo, missing helper) or mixed (tree restored): existing sync. */
+  | { kind: "not-applicable" }
+  /** Generator error / contract violation: escalate with paths, push nothing. */
+  | { kind: "failed"; detail: string; files: string[] };
+
+/** path → porcelain XY code. Rename/copy entries report the destination path. */
+function parseStatusPorcelain(stdout: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of stdout.split("\n")) {
+    if (line.length < 4) continue;
+    let p = line.slice(3).trim();
+    if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
+    const arrow = p.indexOf(" -> ");
+    if (arrow >= 0) p = p.slice(arrow + 4);
+    if (p) out.set(p, line.slice(0, 2));
+  }
+  return out;
+}
+
+function readWorktreeFile(syncPath: string, rel: string): Buffer | null {
+  try {
+    return fs.readFileSync(path.join(syncPath, rel));
+  } catch {
+    return null;
+  }
+}
+
+function hasConflictMarkers(content: Buffer): boolean {
+  const text = content.toString("utf8");
+  return (
+    /^<{7}( |$)/m.test(text) ||
+    /^={7}( |$)/m.test(text) ||
+    /^>{7}( |$)/m.test(text) ||
+    /^\|{7}( |$)/m.test(text)
+  );
+}
+
+/**
+ * The issue repo's GitHub identity for the golden gate: the managed identity
+ * when classified, else the RAW configured `remote.origin.url` parsed as a
+ * GitHub identity (config `get` does not apply `url.insteadOf` rewriting,
+ * so a locally-redirected transport still reports its configured identity).
+ * Null when neither resolves — the gate stays closed.
+ */
+async function goldenRepoIdentity(
+  repoPath: string,
+  managedIdentity: string | null,
+  timeoutMs: number
+): Promise<string | null> {
+  if (managedIdentity) return managedIdentity.toLowerCase();
+  try {
+    const { stdout } = await gitExecImpl(["config", "--get", "remote.origin.url"], {
+      cwd: repoPath,
+      timeoutMs,
+    });
+    const raw = stdout.trim();
+    if (!raw) return null;
+    return parseGitHubRepoInput(raw).identity.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * NOT-1537: try to resolve a conflicted base merge by regenerating golden
+ * traces with the helper extracted from the pinned base SHA. Runs in the
+ * coordinator's isolated sync checkout (verified clean at the fetched
+ * origin tip before the merge; the merge's own staged results are the only
+ * other state). On a mixed conflict the conflicted files are restored to
+ * their pre-helper bytes so the caller's marked-merge path sees exactly
+ * the tree it would have seen without this attempt.
+ */
+async function tryGoldenRegeneration(opts: {
+  repoPath: string;
+  syncPath: string;
+  baseSha: string;
+  baseRef: string;
+  managedIdentity: string | null;
+  unmerged: string[];
+  timeoutMs: number;
+}): Promise<GoldenRegenAttempt> {
+  const failed = (detail: string): GoldenRegenAttempt => ({
+    kind: "failed",
+    detail,
+    files: opts.unmerged,
+  });
+
+  const identity = await goldenRepoIdentity(opts.repoPath, opts.managedIdentity, opts.timeoutMs);
+  if (identity !== GOLDEN_SYNC_REPO_IDENTITY) return { kind: "not-applicable" };
+
+  // Trusted pinned base only: presence + content both come from the fetched
+  // base SHA, never from the PR branch's tree or working copy.
+  const helperAtBase = `${opts.baseSha}:${GOLDEN_SYNC_HELPER_PATH}`;
+  try {
+    await gitExecImpl(["cat-file", "-e", helperAtBase], { cwd: opts.repoPath, timeoutMs: opts.timeoutMs });
+  } catch {
+    return { kind: "not-applicable" }; // missing helper → existing sync
+  }
+  let helperScript: string;
+  try {
+    const { stdout } = await gitExecImpl(["show", helperAtBase], {
+      cwd: opts.repoPath,
+      timeoutMs: opts.timeoutMs,
+    });
+    helperScript = stdout;
+  } catch (err) {
+    return failed(
+      `could not read ${GOLDEN_SYNC_HELPER_PATH} from the pinned base ${opts.baseSha.slice(0, 12)}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  if (!helperScript.trim()) {
+    return failed(`${GOLDEN_SYNC_HELPER_PATH} at the pinned base ${opts.baseSha.slice(0, 12)} is empty`);
+  }
+
+  // Snapshot the conflicted tree so a mixed conflict can be handed back to
+  // the existing marked-merge path untouched.
+  const unmergedSet = new Set(opts.unmerged);
+  const snapshot = new Map<string, Buffer | null>();
+  for (const rel of opts.unmerged) snapshot.set(rel, readWorktreeFile(opts.syncPath, rel));
+  const beforeStatus = parseStatusPorcelain(
+    (await gitExecImpl(["status", "--porcelain"], { cwd: opts.syncPath, timeoutMs: opts.timeoutMs })).stdout
+  );
+  const headBeforeHelper = await revParseHead(opts.syncPath).catch(() => null);
+
+  // Run the base-extracted copy from a private temp file outside the
+  // checkout, with the fetched base ref as its sole argument.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-golden-sync-"));
+  try {
+    const helperFile = path.join(tmpDir, "golden-sync.sh");
+    fs.writeFileSync(helperFile, helperScript, { mode: 0o700 });
+    try {
+      await run("bash", [helperFile, opts.baseRef], {
+        cwd: opts.syncPath,
+        encoding: "utf8",
+        timeout: opts.timeoutMs,
+      });
+    } catch (err) {
+      const e = err as { stdout?: unknown; stderr?: unknown; message?: string };
+      const detail =
+        (typeof e.stderr === "string" && e.stderr.trim()) ||
+        (typeof e.stdout === "string" && e.stdout.trim()) ||
+        (err instanceof Error ? err.message : String(err));
+      return failed(`${GOLDEN_SYNC_HELPER_PATH} failed: ${detail}`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Contract postconditions: the helper moved no HEAD and changed nothing
+  // outside the conflicted set (any porcelain change either column, any
+  // creation, any deletion).
+  const headAfterHelper = await revParseHead(opts.syncPath).catch(() => null);
+  if (headBeforeHelper !== null && headAfterHelper !== headBeforeHelper) {
+    await gitExecImpl(["reset", "--hard", headBeforeHelper], {
+      cwd: opts.syncPath,
+      timeoutMs: opts.timeoutMs,
+    }).catch(() => {});
+    return failed(`${GOLDEN_SYNC_HELPER_PATH} moved HEAD (${headBeforeHelper.slice(0, 12)} → ${(headAfterHelper ?? "(unreadable)").slice(0, 12)})`);
+  }
+  const afterStatus = parseStatusPorcelain(
+    (await gitExecImpl(["status", "--porcelain"], { cwd: opts.syncPath, timeoutMs: opts.timeoutMs })).stdout
+  );
+  const violations: string[] = [];
+  for (const [p, xy] of afterStatus) {
+    if (!unmergedSet.has(p) && beforeStatus.get(p) !== xy) violations.push(p);
+  }
+  for (const p of beforeStatus.keys()) {
+    if (!unmergedSet.has(p) && !afterStatus.has(p)) violations.push(p);
+  }
+  if (violations.length > 0) {
+    return failed(
+      `${GOLDEN_SYNC_HELPER_PATH} modified paths outside the conflicted set (beyond the declared golden traces): ${formatFileList([...new Set(violations)])}`
+    );
+  }
+
+  // Golden-only iff every conflicted path now exists, was regenerated
+  // (bytes changed), and is marker-free.
+  const goldenOnly = opts.unmerged.every((rel) => {
+    const after = readWorktreeFile(opts.syncPath, rel);
+    if (after === null) return false;
+    const before = snapshot.get(rel) ?? null;
+    if (before !== null && after.equals(before)) return false;
+    return !hasConflictMarkers(after);
+  });
+  if (!goldenOnly) {
+    // Mixed conflict: restore the exact pre-helper tree (regenerated traces
+    // included) and let the existing marked-merge repair path own it.
+    for (const rel of opts.unmerged) {
+      const before = snapshot.get(rel) ?? null;
+      const target = path.join(opts.syncPath, rel);
+      if (before === null) fs.rmSync(target, { force: true });
+      else {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, before);
+      }
+    }
+    for (const [p, xy] of afterStatus) {
+      if (xy === "??" && !beforeStatus.has(p) && !unmergedSet.has(p)) {
+        fs.rmSync(path.join(opts.syncPath, p), { force: true });
+      }
+    }
+    return { kind: "not-applicable" };
+  }
+
+  // Commit the two-parent merge exactly like a clean merge would: stage
+  // only the regenerated conflicts, commit with MERGE_HEAD still set, and
+  // verify both parents before the caller pushes through the normal gates.
+  try {
+    await gitExecImpl(["add", "--", ...opts.unmerged], { cwd: opts.syncPath, timeoutMs: opts.timeoutMs });
+    const remaining = await listUnmergedFiles(opts.syncPath, opts.timeoutMs);
+    if (remaining.length > 0) {
+      return failed(`conflicted files remain unmerged after regeneration: ${formatFileList(remaining)}`);
+    }
+    await gitExecImpl([...SYNC_GIT_IDENTITY_ARGS, "commit", "-q", "--no-edit"], {
+      cwd: opts.syncPath,
+      timeoutMs: opts.timeoutMs,
+    });
+    const mergeSha = await revParseHead(opts.syncPath).catch(() => null);
+    if (!mergeSha) throw new Error("the golden merge commit did not resolve");
+    const { stdout } = await gitExecImpl(["rev-list", "--parents", "-n", "1", "HEAD"], {
+      cwd: opts.syncPath,
+      timeoutMs: opts.timeoutMs,
+    });
+    const parents = stdout.trim().split(/\s+/).filter(Boolean);
+    if (parents.length !== 3 || parents[0] !== mergeSha) {
+      throw new Error("the golden merge commit does not have both parents");
+    }
+  } catch (err) {
+    return failed(
+      `could not commit the golden-regenerated merge of ${opts.baseRef}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  return { kind: "resolved", files: opts.unmerged };
 }
 
 /**
@@ -1092,14 +1621,16 @@ export async function runMergeConflictSync(opts: {
   // here (the old behavior) let a base landing racing the final ancestry
   // read buy a second automated update + re-review past the 1-of-1 limit.
   //
-  // Clean stale-base re-sync: while the clean re-sync cap remains, the merge
-  // entry proceeds in clean-only mode instead — a conflicting merge below
-  // holds here-equivalently (no push, no repair round), a clean one pushes.
+  // Clean stale-base re-sync (NOT-1534): once the one update is spent, the
+  // merge entry proceeds in clean-only mode instead — a conflicting merge
+  // below holds here-equivalently (no push, no repair round), a clean one
+  // pushes however many distinct base tips were already synced. The
+  // budget_spent hold below is retained as a fail-closed guard for any
+  // caller that reaches the merge entry without clean-only mode.
   const cleanOnly = entry === "merge" && cleanResyncAvailable(opts.issueId, opts.instanceId);
   if (entry === "merge" && !cleanOnly && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
     const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
-    // Reached only once the clean re-sync cap is spent too, so report that cap.
-    const limit = Math.max(budget.limit, POST_APPROVAL_CLEAN_SYNC_LIMIT);
+    const limit = budget.limit;
     auditSync(auditInput, "budget_spent", {
       used: budget.used,
       limit,
@@ -1120,8 +1651,10 @@ export async function runMergeConflictSync(opts: {
   if (!opts.branch.trim()) return skip("issue has no branch to sync");
   let repoPath: string;
   let syncPath: string;
+  let managedIdentity: string | null = null;
   try {
     const resolution = classifyIssueRepo(opts.repo);
+    if (resolution.kind === "managed") managedIdentity = resolution.identity;
     repoPath = resolution.repoPath;
     syncPath = path.join(
       worktreesRootForResolution(resolution),
@@ -1298,10 +1831,55 @@ export async function runMergeConflictSync(opts: {
       await abandonSyncCheckout();
       return failed(`merge failed: ${mergeError.message}`);
     }
+    // NOT-1537: agent-box golden-only conflicts resolve here by regenerating
+    // the declared traces with the helper from the trusted pinned base —
+    // no repair round is spent and the merge below flows through the same
+    // clean-merge gates (tip recheck, plain push, checks, re-review). A
+    // generator failure escalates with the conflicting paths and pushes
+    // nothing; mixed/unrelated/missing-helper falls through untouched.
+    const golden = await tryGoldenRegeneration({
+      repoPath,
+      syncPath,
+      baseSha: base.sha,
+      baseRef: base.ref,
+      managedIdentity,
+      unmerged,
+      timeoutMs,
+    }).catch(
+      (err): GoldenRegenAttempt => ({
+        kind: "failed",
+        files: unmerged,
+        detail: err instanceof Error ? err.message : String(err),
+      })
+    );
+    if (golden.kind === "failed") {
+      await abandonSyncCheckout();
+      auditSync(auditInput, "golden_failed", { files: golden.files, baseSha: base.sha, detail: golden.detail });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ` +
+          `agent-box golden regeneration (${GOLDEN_SYNC_HELPER_PATH} from the pinned ${opts.baseBranch} ${base.sha.slice(0, 12)}) failed for conflicting files ${formatFileList(golden.files)}: ${golden.detail} ` +
+          `No push was made.`,
+        evidence: {
+          ...escalationEvidence,
+          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: golden.files.slice(0, CONFLICTING_FILES_MAX),
+        },
+      };
+    }
+    if (golden.kind === "resolved") {
+      auditSync(auditInput, "golden_synced", {
+        files: golden.files,
+        baseSha: base.sha,
+        headSha: await revParseHead(syncPath).catch(() => null),
+      });
+    }
     // Clean stale-base re-sync: past the one post-approval update only a
     // conflict-free base merge may sync. A conflict holds for a human exactly
     // like the spent budget did — no marked merge, no repair round, no push.
-    if (cleanOnly) {
+    // (A golden-regenerated merge is conflict-free by construction and skips
+    // this hold, flowing into the normal clean-merge gates below.)
+    if (golden.kind !== "resolved" && cleanOnly) {
       await abandonSyncCheckout();
       const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
       auditSync(auditInput, "budget_spent", {
@@ -1329,7 +1907,7 @@ export async function runMergeConflictSync(opts: {
     // spent its conflict-repair round — the bound holds: escalate once with
     // the actual conflicting files, never a second repair round (and no
     // marked merge is pinned for a round that will not run).
-    if (pushOnly && deferred && spent.spent) {
+    if (golden.kind !== "resolved" && pushOnly && deferred && spent.spent) {
       await abandonSyncCheckout();
       auditSync(auditInput, "conflict_spent", { files: unmerged });
       return {
@@ -1351,67 +1929,70 @@ export async function runMergeConflictSync(opts: {
     // neither), resolves the markers in the listed files, runs the suite
     // and commits. The marked merge itself is never pushed; the marker
     // gates (Runner import, developer push) reject a head that still
-    // carries markers before anything publishes.
-    let mergeCommitSha: string | null = null;
-    try {
-      await gitExecImpl(["add", "-A"], { cwd: syncPath, timeoutMs });
-      await gitExecImpl([...SYNC_GIT_IDENTITY_ARGS, "commit", "-q", "--no-edit"], {
-        cwd: syncPath,
-        timeoutMs,
-      });
-      mergeCommitSha = await revParseHead(syncPath).catch(() => null);
-      if (!mergeCommitSha) throw new Error("the marked merge commit did not resolve");
-      const { stdout } = await gitExecImpl(["rev-list", "--parents", "-n", "1", "HEAD"], {
-        cwd: syncPath,
-        timeoutMs,
-      });
-      const parents = stdout.trim().split(/\s+/).filter(Boolean);
-      if (parents.length !== 3 || parents[0] !== mergeCommitSha) {
-        throw new Error("the marked merge commit does not have both parents");
+    // carries markers before anything publishes. Skipped when NOT-1537
+    // golden regeneration already committed the (marker-free) merge above.
+    if (golden.kind !== "resolved") {
+      let mergeCommitSha: string | null = null;
+      try {
+        await gitExecImpl(["add", "-A"], { cwd: syncPath, timeoutMs });
+        await gitExecImpl([...SYNC_GIT_IDENTITY_ARGS, "commit", "-q", "--no-edit"], {
+          cwd: syncPath,
+          timeoutMs,
+        });
+        mergeCommitSha = await revParseHead(syncPath).catch(() => null);
+        if (!mergeCommitSha) throw new Error("the marked merge commit did not resolve");
+        const { stdout } = await gitExecImpl(["rev-list", "--parents", "-n", "1", "HEAD"], {
+          cwd: syncPath,
+          timeoutMs,
+        });
+        const parents = stdout.trim().split(/\s+/).filter(Boolean);
+        if (parents.length !== 3 || parents[0] !== mergeCommitSha) {
+          throw new Error("the marked merge commit does not have both parents");
+        }
+      } catch (err) {
+        await abandonSyncCheckout().catch(() => {});
+        return failed(
+          `could not commit the marked merge of origin/${opts.baseBranch}: ${err instanceof Error ? err.message : String(err)}`
+        );
       }
-    } catch (err) {
-      await abandonSyncCheckout().catch(() => {});
-      return failed(
-        `could not commit the marked merge of origin/${opts.baseBranch}: ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
-    // Pin only while origin is still the tip we merged onto; a moved tip
-    // resets the local branch and falls back to the unpinned repair round.
-    const tipAfterMark = await readRemoteTip(syncPath, opts.branch, timeoutMs);
-    if (!tipAfterMark.ok || tipAfterMark.sha !== reused.remoteSha) {
-      mergeCommitSha = null;
-      await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
-    }
-    const files = unmerged.slice(0, CONFLICTING_FILES_MAX);
-    if (pushOnly) {
+      // Pin only while origin is still the tip we merged onto; a moved tip
+      // resets the local branch and falls back to the unpinned repair round.
+      const tipAfterMark = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+      if (!tipAfterMark.ok || tipAfterMark.sha !== reused.remoteSha) {
+        mergeCommitSha = null;
+        await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
+      }
+      const files = unmerged.slice(0, CONFLICTING_FILES_MAX);
+      if (pushOnly) {
+        await cleanupSyncCheckout(repoPath, syncPath);
+        auditSync(auditInput, "repair_needed", {
+          files: unmerged,
+          ...(mergeCommitSha ? { mergeCommitSha } : {}),
+        });
+        return mergeCommitSha
+          ? { outcome: "repair_needed", files, mergeCommitSha }
+          : { outcome: "repair_needed", files };
+      }
+      const queued = queueConflictRepairRound({
+        issueId: opts.issueId,
+        instanceId: opts.instanceId,
+        baseBranch: opts.baseBranch,
+        branch: opts.branch,
+        files,
+        ...(mergeCommitSha ? { mergeCommitSha } : {}),
+      });
+      if (!queued) {
+        await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
+        await cleanupSyncCheckout(repoPath, syncPath);
+        return skip("issue left the merge park before the repair round queued");
+      }
       await cleanupSyncCheckout(repoPath, syncPath);
-      auditSync(auditInput, "repair_needed", {
+      auditSync(auditInput, "repair_queued", {
         files: unmerged,
         ...(mergeCommitSha ? { mergeCommitSha } : {}),
       });
-      return mergeCommitSha
-        ? { outcome: "repair_needed", files, mergeCommitSha }
-        : { outcome: "repair_needed", files };
+      return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
     }
-    const queued = queueConflictRepairRound({
-      issueId: opts.issueId,
-      instanceId: opts.instanceId,
-      baseBranch: opts.baseBranch,
-      branch: opts.branch,
-      files,
-      ...(mergeCommitSha ? { mergeCommitSha } : {}),
-    });
-    if (!queued) {
-      await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
-      await cleanupSyncCheckout(repoPath, syncPath);
-      return skip("issue left the merge park before the repair round queued");
-    }
-    await cleanupSyncCheckout(repoPath, syncPath);
-    auditSync(auditInput, "repair_queued", {
-      files: unmerged,
-      ...(mergeCommitSha ? { mergeCommitSha } : {}),
-    });
-    return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
   }
   const headAfterMerge = await revParseHead(syncPath).catch(() => null);
   // Null when a rev-parse failed — unknown, never "unchanged". (A successful
@@ -1571,9 +2152,84 @@ export async function runMergeConflictSync(opts: {
     return failed(`checks poll errored: ${detail}`);
   }
   if (checks === "failure") {
+    // NOT-1534: terminal failures on this exact merged head (the poll above is
+    // pinned to `headAfterMerge`, so pending or prior-head verdicts never
+    // reach here) are the developer's to repair, not a human park: queue one
+    // repair round charging the normal CI budget, carrying the failing SHA
+    // and failure details. Only an exhausted budget holds for a human.
+    let details = `PR checks failed on the synced head ${headAfterMerge}`;
+    try {
+      const evidence = await githubImpl.fetchChecksFailureEvidence?.({
+        cwd: syncPath,
+        number: opts.prNumber,
+        branch: opts.branch,
+        expectedHeadSha: headAfterMerge,
+        prNumber: opts.prNumber,
+      });
+      if (evidence?.details?.trim()) details = evidence.details.trim();
+      else if (evidence && evidence.failedChecks.length > 0) {
+        details = `Failed checks on ${headAfterMerge}: ${evidence.failedChecks.map((c) => c.name).join(", ")}`;
+      }
+    } catch {
+      // Best-effort enrichment — the generic detail above still names the SHA.
+    }
+    // The repair round is pinned to the synced head: if the branch tip moved
+    // since the push, that head is no longer what's being repaired.
+    const tipNow = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+    if (!tipNow.ok || tipNow.sha !== headAfterMerge) {
+      await cleanupSyncCheckout(repoPath, syncPath);
+      return failed(
+        `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but the PR tip moved before its failed checks on ${headAfterMerge.slice(0, 12)} could be returned to the developer`
+      );
+    }
     await cleanupSyncCheckout(repoPath, syncPath);
+    const queued = queuePostSyncCiRepairRound({
+      issueId: opts.issueId,
+      instanceId: opts.instanceId,
+      baseBranch: opts.baseBranch,
+      branch: opts.branch,
+      approvedHeadSha: opts.approvedHeadSha!,
+      syncedHeadSha: headAfterMerge,
+      baseSha: base.sha,
+      details,
+    });
+    if (queued?.outcome === "repair_queued") {
+      auditSync(auditInput, "post_sync_ci_repair_queued", {
+        failedHeadSha: headAfterMerge,
+        baseSha: base.sha,
+        deduped: queued.deduped === true,
+      });
+      return { outcome: "repair_queued", workItemId: queued.workItemId, round: queued.round };
+    }
+    if (queued?.outcome === "exhausted") {
+      auditSync(auditInput, "post_sync_ci_repair_exhausted", {
+        failedHeadSha: headAfterMerge,
+        baseSha: base.sha,
+        ciAttemptsUsed: queued.used,
+        ciAttemptsAllowed: queued.allowed,
+      });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but PR checks failed on the merged head ` +
+          `${headAfterMerge}: ${details} The CI repair budget is exhausted ` +
+          `(used ${queued.used} of ${queued.allowed} attempts), so no further repair round was queued. ` +
+          `The PR stays unmerged.`,
+        evidence: {
+          ...escalationEvidence,
+          postSyncCiRepairExhausted: {
+            failedHeadSha: headAfterMerge,
+            syncedHeadSha: headAfterMerge,
+            baseSha: base.sha,
+            ciAttemptsUsed: queued.used,
+            ciAttemptsAllowed: queued.allowed,
+            details,
+          },
+        },
+      };
+    }
     return failed(
-      `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but PR checks failed on the merged head`
+      `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but PR checks failed on the merged head ${headAfterMerge.slice(0, 12)} and the issue left the merge park before a repair round could queue`
     );
   }
   if (checks === "timeout") {

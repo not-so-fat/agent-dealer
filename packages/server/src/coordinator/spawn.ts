@@ -164,10 +164,11 @@ export interface DeveloperSpawnInput {
    */
   runnerSawQueued?: boolean | null;
   /**
-   * NOT-1458: frozen ticket files for a developer attempt submitted as a
-   * Runner job (path/sha256/sizeBytes declared on the job; `storedPath` is
+   * NOT-1458: files a Runner job delivers into its checkout before the agent
+   * starts — frozen ticket files for a developer attempt, staged visual
+   * evidence for a self-contained reviewer attempt (`storedPath` is
    * Dealer-local bytes handed to Runner at submit and never rides the wire
-   * job). Absent for reviewer/operator attempts and file-free tickets.
+   * job). Absent otherwise.
    */
   inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
 }

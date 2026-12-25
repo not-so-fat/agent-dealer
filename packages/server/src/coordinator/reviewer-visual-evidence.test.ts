@@ -40,6 +40,8 @@ const {
   visualPairFromNames,
   persistVisualReviewHold,
   repositoryHasWebSurface,
+  stageDeveloperVisualQaScreenshots,
+  collectStagedVisualInputFiles,
 } = await import("./reviewer-visual-evidence.js");
 
 before(() => migrate());
@@ -1131,4 +1133,262 @@ test("Visual CI 375x800 head captures give a complete desktop/375 pair", () => {
   assert.equal(pair.has375, true);
   assert.equal(pair.hasDesktop, true);
   assert.deepEqual(pair.widths, [375, 1440]);
+});
+
+// Self-contained reviewer (NOT-1452) + staged visual evidence (NOT-384/NOT-1087):
+// the real reviewer prompt built from evidence staged under a home-dir worktree
+// must pass the prompt guard, and the staged files must be collectable as job
+// inputFiles that materialize at the repo-relative paths the prompt names.
+test("self-contained reviewer prompt names no coordinator home path and staged shots arrive as inputFiles", async () => {
+  const { buildReviewerPrompt } = await import("./prompts.js");
+  const { assertSelfContainedPrompt } = await import("./runner-spawn.js");
+  const { createHash } = await import("node:crypto");
+  const issueId = makeIssue();
+  const worktree = fs.mkdtempSync(path.join(os.homedir(), "dealer-visual-selfcontained-"));
+  const targetCheckout = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-reviewer-checkout-"));
+  try {
+    const resolved = await resolveReviewerVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["apps/web/src/app.tsx"],
+      github: {} as never,
+      fetcher: fixtureFetcher({}),
+    });
+    assert.equal(resolved.state, "available");
+    assert.ok(resolved.staged!.stagedDir.startsWith(worktree + path.sep));
+
+    const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-dev-shot-"));
+    const blobPath = path.join(blobDir, "1-mobile-375x812.png");
+    fs.writeFileSync(blobPath, "fake-dev-375-png");
+    const developerVisualScreenshots = stageDeveloperVisualQaScreenshots({
+      worktreePath: worktree,
+      pinnedHeadSha: HEAD,
+      record: {
+        kind: "receipt",
+        createdAt: "2026-12-15T00:00:00.000Z",
+        content: {
+          status: "verified",
+          headSha: HEAD,
+          realApp: "real (no mocks)",
+          scenario: "/widgets/new",
+          viewports: ["1440x900", "375x812"],
+          commands: "npm run dev; capture",
+          capability: null,
+          note: null,
+          recordedAt: "2026-12-15T00:00:00.000Z",
+          screenshots: [
+            {
+              fileName: "1-mobile-375x812.png",
+              blobPath,
+              sizeBytes: fs.statSync(blobPath).size,
+              sha256: createHash("sha256").update(fs.readFileSync(blobPath)).digest("hex"),
+            },
+          ],
+        },
+      } as never,
+    });
+    assert.ok(developerVisualScreenshots);
+
+    const basePromptInput = {
+      taskSnapshot: {
+        title: "UI widget",
+        description: "Build the widget.",
+        acceptanceCriteria: "Widget renders at desktop and mobile widths; attach screenshots.",
+        repo: "acme/app",
+        baseBranch: "main",
+      },
+      round: 1,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      shortstat: "1 file changed",
+      worktreePath: worktree,
+      deckId: "11111111-2222-3333-4444-555555555555",
+      changedFiles: ["apps/web/src/app.tsx"],
+      visualEvidence: toReviewerVisualEvidenceInput(resolved),
+      developerVisualScreenshots,
+      visualQa: {
+        pinnedHeadSha: HEAD,
+        record: {
+          kind: "receipt" as const,
+          createdAt: "2026-12-15T00:00:00.000Z",
+          content: {
+            status: "verified" as const,
+            headSha: HEAD,
+            realApp: "real (no mocks)",
+            scenario: "/widgets/new",
+            viewports: ["1440x900", "375x812"],
+            commands: "npm run dev; capture",
+            capability: null,
+            note: null,
+            recordedAt: "2026-12-15T00:00:00.000Z",
+            screenshots: [
+              {
+                fileName: "1-mobile-375x812.png",
+                blobPath,
+                sizeBytes: fs.statSync(blobPath).size,
+                sha256: createHash("sha256").update(fs.readFileSync(blobPath)).digest("hex"),
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    // AC1: the self-contained reviewer prompt passes the NOT-1452 guard.
+    const prompt = buildReviewerPrompt({ ...basePromptInput, visualStagedPathsRelative: true });
+    assert.doesNotThrow(() =>
+      assertSelfContainedPrompt(
+        { role: "reviewer", repo: "acme/app", baseSha: HEAD, runtime: "claude_code", prompt },
+        { homeDir: os.homedir(), dataDir: path.join(os.homedir(), ".agent-dealer") }
+      )
+    );
+    assert.equal(prompt.includes(worktree), false, "prompt must not name the coordinator worktree");
+    for (const rel of [
+      ".agent-dealer-visual/ui-screenshots/",
+      ".agent-dealer-visual/ui-baseline/",
+      ".agent-dealer-visual/ui-diff/",
+      ".agent-dealer-visual/ui-diff/SUMMARY.md",
+      ".agent-dealer-visual/developer-screenshots/",
+    ]) {
+      assert.ok(prompt.includes("`" + rel + "`") || prompt.includes("`" + rel), `prompt names ${rel}`);
+    }
+
+    // AC3 (coordinator-local): without the relative flag the prompt keeps the
+    // absolute staged paths it has always named.
+    const localPrompt = buildReviewerPrompt(basePromptInput);
+    assert.ok(localPrompt.includes(worktree + path.sep + ".agent-dealer-visual" + path.sep + "ui-screenshots"));
+
+    // AC2: every staged file is collectable as a job inputFile and materializes
+    // under the reviewer's own checkout at the paths the prompt names.
+    const inputFiles = collectStagedVisualInputFiles({
+      worktreePath: worktree,
+      staged: resolved.staged,
+      developerScreenshots: developerVisualScreenshots,
+    });
+    const byPath = new Map(inputFiles.map((f) => [f.path, f]));
+    for (const rel of [
+      ".agent-dealer-visual/ui-screenshots/issues-home-1440x900.png",
+      ".agent-dealer-visual/ui-screenshots/issues-home-375x812.png",
+      ".agent-dealer-visual/ui-diff/SUMMARY.md",
+      ".agent-dealer-visual/developer-screenshots/1-mobile-375x812.png",
+    ]) {
+      assert.ok(byPath.has(rel), `inputFiles carry ${rel}`);
+    }
+    for (const f of inputFiles) {
+      assert.ok(f.path.startsWith(".agent-dealer-visual/"), `${f.path} is repo-relative`);
+      assert.ok(!f.path.includes(worktree), `${f.path} names no coordinator path`);
+      const bytes = fs.readFileSync(f.storedPath);
+      assert.equal(f.sizeBytes, bytes.byteLength, `${f.path} sizeBytes matches stored bytes`);
+      assert.equal(f.sha256, createHash("sha256").update(bytes).digest("hex"), `${f.path} sha256 matches`);
+      const dest = path.join(targetCheckout, f.path);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(f.storedPath, dest);
+    }
+    for (const rel of [
+      ".agent-dealer-visual/ui-screenshots/issues-home-1440x900.png",
+      ".agent-dealer-visual/ui-screenshots/issues-home-375x812.png",
+      ".agent-dealer-visual/developer-screenshots/1-mobile-375x812.png",
+      ".agent-dealer-visual/ui-diff/SUMMARY.md",
+    ]) {
+      assert.ok(fs.existsSync(path.join(targetCheckout, rel)), `materialized ${rel} resolves in reviewer checkout`);
+    }
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+    fs.rmSync(targetCheckout, { recursive: true, force: true });
+  }
+});
+
+// NOT-1533: developer captures stage only when their bytes match the pinned
+// receipt digest (originals intact), and staged input collection never
+// delivers missing or escaping (symlinked-out) files as verified inputs.
+test("developer screenshots with a mismatched digest never stage; escaping staged dirs never collect", async () => {
+  const { createHash } = await import("node:crypto");
+  const sha = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+  const worktree = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visual-integrity-"));
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visual-blobs-"));
+  try {
+    const goodBytes = "good-dev-png-bytes";
+    const badBytes = "tampered-dev-png-bytes";
+    const goodBlob = path.join(blobDir, "0-good-1440x900.png");
+    const badBlob = path.join(blobDir, "1-bad-375x812.png");
+    fs.writeFileSync(goodBlob, goodBytes);
+    fs.writeFileSync(badBlob, badBytes);
+    const record: any = {
+      kind: "receipt",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      content: {
+        status: "verified",
+        headSha: HEAD,
+        realApp: "real (no mocks)",
+        scenario: "/widgets/new",
+        viewports: ["1440x900", "375x812"],
+        commands: "npm run dev; capture",
+        capability: null,
+        note: null,
+        recordedAt: "2026-12-15T00:00:00.000Z",
+        screenshots: [
+          { fileName: "good-1440x900.png", blobPath: goodBlob, sizeBytes: goodBytes.length, sha256: sha(goodBytes) },
+          // Pinned digest is for different bytes: the stored blob mismatches.
+          { fileName: "bad-375x812.png", blobPath: badBlob, sizeBytes: badBytes.length, sha256: sha("pinned-other-bytes") },
+        ],
+      },
+    };
+    const staged = stageDeveloperVisualQaScreenshots({ worktreePath: worktree, record, pinnedHeadSha: HEAD });
+    assert.ok(staged, "the matching capture still stages");
+    assert.deepEqual(staged.files, ["good-1440x900.png"], "the mismatched capture is not staged");
+    assert.equal(fs.readFileSync(goodBlob, "utf8"), goodBytes, "the original blob is intact");
+    assert.equal(fs.readFileSync(badBlob, "utf8"), badBytes, "the mismatched original blob is intact");
+    const stagedBytes = fs.readFileSync(path.join(staged.stagedDir, "good-1440x900.png"), "utf8");
+    assert.equal(sha(stagedBytes), sha(goodBytes), "staged copy matches the pinned digest");
+
+    // Escaping collection: the staged screenshots dir is a symlink out of the
+    // worktree — its files must never be collected as reviewer inputs.
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visual-outside-"));
+    try {
+      fs.writeFileSync(path.join(outsideDir, "escape-1440x900.png"), "outside-bytes");
+      const stagingRoot = reviewerVisualStagingDir(worktree);
+      fs.mkdirSync(stagingRoot, { recursive: true });
+      const shotsLink = path.join(stagingRoot, "ui-screenshots");
+      fs.symlinkSync(outsideDir, shotsLink, "dir");
+      const emptyDir = path.join(stagingRoot, "ui-baseline");
+      fs.mkdirSync(emptyDir, { recursive: true });
+      const diffDir = path.join(stagingRoot, "ui-diff");
+      fs.mkdirSync(diffDir, { recursive: true });
+      // A missing staged file (named but deleted) likewise never collects.
+      fs.writeFileSync(path.join(diffDir, "SUMMARY.md"), "summary");
+      const inputFiles = collectStagedVisualInputFiles({
+        worktreePath: worktree,
+        staged: {
+          stagedDir: stagingRoot,
+          screenshotsDir: shotsLink,
+          baselineDir: emptyDir,
+          diffDir,
+          summaryPath: path.join(diffDir, "SUMMARY.md"),
+        },
+        developerScreenshots: staged,
+      });
+      const paths = inputFiles.map((f) => f.path);
+      assert.ok(!paths.some((p) => p.includes("escape-1440x900")), "escaping symlink-dir file is not collected");
+      assert.ok(
+        paths.includes(".agent-dealer-visual/developer-screenshots/good-1440x900.png"),
+        "the verified developer capture still collects repo-relative"
+      );
+      assert.ok(
+        paths.includes(".agent-dealer-visual/ui-diff/SUMMARY.md"),
+        "contained staged files still collect"
+      );
+      for (const f of inputFiles) {
+        assert.ok(f.path.startsWith(".agent-dealer-visual/"), `${f.path} stays inside the staging root`);
+        const bytes = fs.readFileSync(f.storedPath);
+        assert.equal(f.sha256, createHash("sha256").update(bytes).digest("hex"), `${f.path} digest matches bytes`);
+      }
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+    fs.rmSync(blobDir, { recursive: true, force: true });
+  }
 });

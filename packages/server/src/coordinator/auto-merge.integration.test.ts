@@ -535,6 +535,17 @@ test("success txn dismisses stale needs_human policy_escalation from a racing fa
         { choice: "close", label: "Close" },
       ],
     });
+    createHumanAction({
+      issueId,
+      workflowInstanceId: inst.id,
+      actionType: "policy_escalation",
+      reason: "Auto-merge failed: diverged base sync",
+      question: "Auto-merge failed: diverged Resume development, or close the issue?",
+      responseOptions: [
+        { choice: "resume", label: "Resume development" },
+        { choice: "close", label: "Close" },
+      ],
+    });
     return { ok: true };
   });
 
@@ -554,6 +565,15 @@ test("success txn dismisses stale needs_human policy_escalation from a racing fa
     (a) => a.actionType === "policy_escalation" && a.status === "resolved"
   );
   assert.ok(resolved, "expected the racing escalation to be marked resolved");
+  const resolvedAll = listHumanActionsForIssue(issueId).filter(
+    (a) => a.actionType === "policy_escalation" && a.status === "resolved"
+  );
+  assert.equal(resolvedAll.length, 2, "both stacked holds must be dismissed on merge");
+  for (const a of resolvedAll) {
+    const resolution = JSON.parse(a.resolutionJson!) as { choice: string; note: string };
+    assert.equal(resolution.choice, "dismissed");
+    assert.match(resolution.note, /moved to done via auto-merge finalize/);
+  }
 });
 
 /** NOT-310: origin + local clone where branch `issue-1` (commit B) is behind a moved
@@ -776,6 +796,225 @@ test("NOT-310/NOT-747: clean base sync pushes without force, polls checks, then 
   const root = path.join(local, ".agent-dealer-worktrees");
   const leftovers = fs.existsSync(root) ? fs.readdirSync(root).filter((e) => e.startsWith("merge-sync-")) : [];
   assert.deepEqual(leftovers, []);
+});
+
+// NOT-1534: terminally failed checks on a Dealer-synced merged head return to
+// the developer (one CI-budget repair, SHA + details attached) instead of
+// parking for a human; only an exhausted CI budget holds.
+function postSyncCiScenario() {
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const seenExpectedHeads: Array<string | undefined> = [];
+  setConflictSyncGithubForTests({
+    checksSnapshot: async (opts) => {
+      seenExpectedHeads.push(opts.expectedHeadSha);
+      return "failure";
+    },
+    fetchChecksFailureEvidence: async (opts) => ({
+      headSha: opts.expectedHeadSha,
+      prNumber: 42,
+      failedChecks: [{ name: "CI", conclusion: "failure" }],
+      excerpt: "unit boom",
+      excerptTruncated: false,
+      logsUnavailable: false,
+      details: "CI failed: unit — boom",
+    }),
+  });
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  let merges = 0;
+  let mergeShouldFail = true;
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push(opts);
+    merges += 1;
+    return merges === 1 || mergeShouldFail
+      ? { ok: false, reason: NOT_MERGEABLE }
+      : { ok: true };
+  });
+  return {
+    origin,
+    local,
+    baseMovedSha,
+    handoff,
+    seenExpectedHeads,
+    mergeCalls,
+    merges: () => merges,
+    allowMerge: () => {
+      mergeShouldFail = false;
+    },
+    syncedSha: () =>
+      execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim(),
+  };
+}
+
+test("NOT-1534: failed checks on the synced head queue one charged developer repair; beyond-merge fix re-reviews then merges pinned", async () => {
+  const sc = postSyncCiScenario();
+  const { finalizeAutoMerge } = await import("./auto-merge.js");
+  {
+    const issueId = newIssue({ autoMerge: true, repo: sc.local });
+    startWorkflow(issueId);
+    await complete(issueId, sc.handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+    const syncedSha = sc.syncedSha();
+    assert.notEqual(syncedSha, sc.handoff.headSha);
+    assert.ok(
+      sc.seenExpectedHeads.length >= 1 && sc.seenExpectedHeads.every((h) => h === syncedSha),
+      `checks poll pinned to the exact merged SHA, saw ${JSON.stringify(sc.seenExpectedHeads)}`
+    );
+    assert.equal(getIssue(issueId)!.status, "repairing", getIssue(issueId)!.currentIntent ?? "");
+    assert.equal(getIssue(issueId)!.ciAttempts, 1, "one normal CI repair attempt charged");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, "no human park");
+    let pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "developer");
+    const payload = JSON.parse(pending[0]!.payloadJson!) as {
+      postSyncCiRepair?: { failedHeadSha?: string; syncedHeadSha?: string; approvedHeadSha?: string; details?: string };
+      conflictRepair?: { failedHeadSha?: string; failureDetails?: string };
+    };
+    assert.equal(payload.postSyncCiRepair?.failedHeadSha, syncedSha);
+    assert.equal(payload.postSyncCiRepair?.syncedHeadSha, syncedSha);
+    assert.equal(payload.postSyncCiRepair?.approvedHeadSha, sc.handoff.headSha);
+    assert.match(payload.postSyncCiRepair?.details ?? "", /CI failed: unit/);
+    assert.equal(payload.conflictRepair?.failedHeadSha, syncedSha);
+    const prompt = buildDeveloperPrompt({
+      taskSnapshot: { title: "t", description: "d", acceptanceCriteria: "a", repo: sc.local, baseBranch: "main" },
+      round: pending[0]!.round,
+      conflictRepair: { baseBranch: "main", branch: "issue-1", files: [], ...(payload.conflictRepair ?? {}) },
+    });
+    assert.ok(prompt.includes(syncedSha) && prompt.includes("CI failed: unit"), "repair prompt names SHA + failure");
+
+    // Duplicate callback: replaying finalize charges nothing and queues nothing new.
+    await finalizeAutoMerge(issueId);
+    assert.equal(getIssue(issueId)!.ciAttempts, 1, "duplicate callback charged only once in total");
+    pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending" && i.kind === "developer");
+    assert.equal(pending.length, 1, "duplicate callback queued no second repair");
+
+    // The repair commits a fix beyond the base merge on top of the synced head.
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: sc.local, encoding: "utf8" }).trim();
+    g("fetch", "-q", "origin", "issue-1");
+    g("checkout", "-q", "issue-1");
+    g("reset", "--hard", "-q", "origin/issue-1");
+    assert.equal(g("rev-parse", "HEAD"), syncedSha);
+    fs.writeFileSync(path.join(sc.local, "shared.txt"), "line1\nfeature change\nfix for synced CI\n");
+    g("add", ".");
+    g("commit", "-q", "-m", "fix synced CI");
+    g("push", "-q", "origin", "issue-1");
+    const repairedSha = g("rev-parse", "HEAD");
+    assert.notEqual(repairedSha, syncedSha);
+
+    await complete(issueId, { ...sc.handoff, headSha: repairedSha });
+    assert.equal(getIssue(issueId)!.status, "reviewing", "changes beyond the merge re-review");
+    assert.equal(getIssue(issueId)!.ciAttempts, 1);
+    pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.kind, "reviewer");
+    assert.equal((JSON.parse(pending[0]!.payloadJson!) as { inputSha: string }).inputSha, repairedSha);
+
+    sc.allowMerge();
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(getIssue(issueId)!.headSha, repairedSha);
+    assert.equal(
+      sc.mergeCalls[sc.mergeCalls.length - 1]!.expectedHeadSha,
+      repairedSha,
+      "merged SHA is the repaired head, pinned"
+    );
+  }
+});
+
+test("NOT-1534: a post-sync repair with no changes beyond the base merge preserves approval and merges the synced head", async () => {
+  const sc = postSyncCiScenario();
+  const issueId = newIssue({ autoMerge: true, repo: sc.local });
+  startWorkflow(issueId);
+  await complete(issueId, sc.handoff);
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+  assert.equal(getIssue(issueId)!.status, "repairing");
+  assert.equal(getIssue(issueId)!.ciAttempts, 1);
+  const syncedSha = sc.syncedSha();
+
+  // The repair round hands off the synced head itself: its PR diff against the
+  // synced base is the approved diff, so no reviewer is spent.
+  sc.allowMerge();
+  await complete(issueId, { ...sc.handoff, headSha: syncedSha });
+
+  assert.equal(getIssue(issueId)!.status, "done", getIssue(issueId)!.currentIntent ?? "");
+  assert.equal(getIssue(issueId)!.headSha, syncedSha);
+  assert.equal(
+    listWorkItemsForIssue(issueId).filter((i) => i.kind === "reviewer").length,
+    1,
+    "only the original approval review exists — approval preserved, no re-review"
+  );
+  assert.equal(sc.mergeCalls[sc.mergeCalls.length - 1]!.expectedHeadSha, syncedSha);
+  const approvals = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "auto_merge.approved");
+  const latestApproval = JSON.parse(approvals[approvals.length - 1]!.payloadJson!) as { headSha: string };
+  assert.equal(latestApproval.headSha, syncedSha, "approval carried onto the exact merged head");
+  assert.ok(
+    listWorkflowEventsForIssue(issueId).some((e) => e.type === "auto_merge.post_sync_ci_approval_preserved"),
+    "preservation is audited"
+  );
+});
+
+test("NOT-1534: failed synced CI at the CI budget limit holds for a human with used/allowed, failing SHA, and no extra repair", async () => {
+  const sc = postSyncCiScenario();
+  const { incrementIssueCiAttempts } = await import("../repository/issues.js");
+  const issueId = newIssue({ autoMerge: true, repo: sc.local });
+  startWorkflow(issueId);
+  await complete(issueId, sc.handoff);
+  incrementIssueCiAttempts(issueId);
+  incrementIssueCiAttempts(issueId);
+  incrementIssueCiAttempts(issueId);
+  assert.equal(getIssue(issueId)!.ciAttempts, 3);
+
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  const syncedSha = sc.syncedSha();
+  assert.equal(getIssue(issueId)!.status, "needs_human", getIssue(issueId)!.currentIntent ?? "");
+  assert.equal(getIssue(issueId)!.ciAttempts, 3, "exhaustion itself charges nothing further");
+  assert.equal(
+    listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+    0,
+    "no extra repair after exhaustion"
+  );
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open" && a.actionType === "policy_escalation");
+  assert.equal(open.length, 1);
+  assert.match(open[0]!.reason, /used 3 of 3/);
+  assert.ok(open[0]!.reason.includes(syncedSha), "hold names the failing SHA");
+  assert.match(open[0]!.reason, /CI failed: unit/);
+  const evidence = JSON.parse(open[0]!.evidenceJson!) as {
+    postSyncCiRepairExhausted?: { failedHeadSha?: string; ciAttemptsUsed?: number; ciAttemptsAllowed?: number };
+  };
+  assert.equal(evidence.postSyncCiRepairExhausted?.failedHeadSha, syncedSha);
+  assert.equal(evidence.postSyncCiRepairExhausted?.ciAttemptsUsed, 3);
+  assert.equal(evidence.postSyncCiRepairExhausted?.ciAttemptsAllowed, 3);
+});
+
+test("NOT-1534: pending checks on the synced head never trigger a CI repair", async () => {
+  const { origin, local, handoff } = initNot310Repos({ conflict: false });
+  void origin;
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "pending" });
+  setMergePrForTests(async () => ({ ok: false, reason: NOT_MERGEABLE }));
+  const prevTimeout = process.env.CHECKS_POLL_TIMEOUT_MS;
+  const prevInterval = process.env.CHECKS_POLL_INTERVAL_MS;
+  process.env.CHECKS_POLL_TIMEOUT_MS = "60";
+  process.env.CHECKS_POLL_INTERVAL_MS = "10";
+  try {
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.equal(getIssue(issueId)!.ciAttempts, 0, "pending spent no CI repair attempt");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((i) => i.status === "pending" && i.kind === "developer").length,
+      0,
+      "no repair queued for pending checks"
+    );
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.match(getIssue(issueId)!.currentIntent ?? "", /timed out waiting for PR checks/);
+  } finally {
+    if (prevTimeout === undefined) delete process.env.CHECKS_POLL_TIMEOUT_MS;
+    else process.env.CHECKS_POLL_TIMEOUT_MS = prevTimeout;
+    if (prevInterval === undefined) delete process.env.CHECKS_POLL_INTERVAL_MS;
+    else process.env.CHECKS_POLL_INTERVAL_MS = prevInterval;
+  }
 });
 
 test("conflict sync refuses a PR head that moves while checks are polled", async () => {
@@ -1565,14 +1804,18 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     ]);
   }
 
-  // Budget spent (the one update plus every clean re-sync): finalize holds
-  // before any push, with the operator stale-base reason and only
-  // retry_merge/close offered.
+  // Budget spent (the one update plus three clean re-syncs): NOT-1534 allows
+  // another clean sync onto the new base tip — the operator approval carries
+  // onto the cleanly synced head and the pinned merge runs; no hold.
   {
     const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
     const B = handoff.headSha;
     setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
-    setMergePrForTests(async () => ({ ok: true }));
+    const mergeCalls1534: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+    setMergePrForTests(async (opts) => {
+      mergeCalls1534.push(opts);
+      return { ok: true };
+    });
     const issueId = newIssue({ autoMerge: true, repo: local });
     startWorkflow(issueId);
     await complete(issueId, handoff);
@@ -1597,16 +1840,14 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     gate.use();
 
     const parked = await finalizeAutoMerge(issueId);
-    assert.equal(parked.issueStatus, "needs_human");
-    const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
-    assert.equal(open.length, 1);
-    assert.match(open[0]!.reason, /Operator round held:.*\(stale base\)/);
-    assert.match(open[0]!.reason, /already used 3 of 3 post-approval base sync/);
-    assert.deepEqual(
-      (JSON.parse(open[0]!.responseOptionsJson!) as Array<{ choice: string }>).map((o) => o.choice),
-      ["retry_merge", "close"]
-    );
-    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false, "budget spent: no sync push was made");
+    assert.equal(parked.issueStatus, "done", getIssue(issueId)!.currentIntent ?? "");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, "no stale-base hold past 3 of 3");
+    const syncedPastCap = execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
+    assert.notEqual(syncedPastCap, B);
+    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true, "the fourth clean sync pushed the new base");
+    assert.deepEqual(mergeCalls1534.map((c) => c.expectedHeadSha), [syncedPastCap], "merged pinned to the revalidated synced head");
+    assert.equal(postApprovalSyncBudget(issueId, instanceId).used, 4);
     assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0);
   }
 
@@ -4025,8 +4266,8 @@ test("one CI per PR: stale draft A syncs before promotion with no wait on A; can
 // Clean stale-base re-sync: sibling PRs landing one after another in the same
 // repo leave an approved head stale again after its one post-approval sync.
 // When the new base merges cleanly, Dealer re-syncs and re-reviews it itself
-// (no needs_human) up to POST_APPROVAL_CLEAN_SYNC_LIMIT updates in total; the
-// next stale base after that holds once, stably, with no push.
+// (no needs_human) — at any count (NOT-1534: no total cap on clean re-syncs
+// onto a new base tip); a conflicting resync still holds with no push.
 function cleanLandingScenario() {
   const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
   const B = handoff.headSha;
@@ -4110,11 +4351,8 @@ test("clean stale-base re-sync: a second clean landing after the one post-approv
   }
 });
 
-test("clean stale-base re-sync: clean re-syncs stop at the cap, then a stable hold with no push; a pre-spent cap never pushes", async () => {
-  const { finalizeAutoMerge, recoverStrandedAutoMerges } = await import("./auto-merge.js");
-  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
-  const { POST_APPROVAL_CLEAN_SYNC_LIMIT } = await import("./merge-conflict-sync.js");
-  assert.equal(POST_APPROVAL_CLEAN_SYNC_LIMIT, 3, "scenario below lands one sibling per allowed update");
+test("clean stale-base re-sync: past 3 of 3 a further clean landing re-syncs, re-reviews, and merges the revalidated head (NOT-1534)", async () => {
+  const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
   const sc = cleanLandingScenario();
   try {
     const issueId = newIssue({ autoMerge: true, repo: sc.local });
@@ -4122,6 +4360,7 @@ test("clean stale-base re-sync: clean re-syncs stop at the cap, then a stable ho
     await complete(issueId, sc.handoff);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
     let synced = sc.tip();
+    const instanceId = getActiveWorkflowInstance(issueId)!.id;
     // Landings D and E each re-sync cleanly (updates 2 and 3 of 3).
     for (const name of ["D", "E"]) {
       sc.land(name);
@@ -4132,56 +4371,37 @@ test("clean stale-base re-sync: clean re-syncs stop at the cap, then a stable ho
       synced = sc.tip();
       assertOneReviewerPinnedTo(issueId, synced);
     }
+    assert.equal(postApprovalSyncBudget(issueId, instanceId).used, 3, "3 of 3 syncs spent before landing F");
 
-    // Landing F: the cap is spent — hold before any push.
+    // Landing F advances main again at merge time: no park for the count —
+    // the clean re-sync pushes a fourth update, the re-review approves the
+    // revalidated head, and the merge is pinned to that exact SHA.
     sc.land("F");
     sc.headIs(synced);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
-    assert.equal(getIssue(issueId)!.status, "needs_human");
-    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 3 of 3 post-approval base sync/);
-    assert.match(getIssue(issueId)!.currentIntent ?? "", /no push was made/);
-    assert.equal(sc.tip(), synced, "no push past the cap");
-    assert.deepEqual(sc.gh.mergeCalls(), []);
-    assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no review queued");
-    const open1 = listHumanActionsForIssue(issueId).filter((a) => a.status === "open" && a.actionType === "policy_escalation");
-    assert.equal(open1.length, 1);
-
-    // Replay: repeated finalize + recovery land on the same stable hold.
-    await finalizeAutoMerge(issueId);
-    await recoverStrandedAutoMerges();
-    assert.equal(getIssue(issueId)!.status, "needs_human");
-    assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 3 of 3/);
+    assert.equal(getIssue(issueId)!.status, "reviewing", getIssue(issueId)!.currentIntent ?? "");
+    const syncedF = sc.tip();
+    assert.notEqual(syncedF, synced, "landing F pushed a fourth clean sync past 3 of 3");
+    assert.equal(branchContains(sc.origin, sc.landing.tip, syncedF), true, "the fourth synced head contains F");
+    assertOneReviewerPinnedTo(issueId, syncedF);
     assert.equal(
-      listHumanActionsForIssue(issueId).filter((a) => a.status === "open" && a.actionType === "policy_escalation").length,
-      1,
-      "replay opens no second escalation"
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "never parked solely for the sync count"
     );
-    assert.equal(sc.tip(), synced);
-    assert.deepEqual(sc.gh.mergeCalls(), []);
+    assert.deepEqual(sc.gh.mergeCalls(), [], "the re-synced head is never merged on the old approval");
+    assert.equal(postApprovalSyncBudget(issueId, instanceId).used, 4);
 
-    // A pre-spent cap permits no further push either: seed the durable
-    // rereview_queued audits (one per distinct tip) for a fresh issue.
-    const issueId2 = newIssue({ autoMerge: true, repo: sc.local });
-    startWorkflow(issueId2);
-    const instance2 = getActiveWorkflowInstance(issueId2)!.id;
-    for (const seeded of ["tip-1", "tip-2", "tip-3"]) {
-      appendWorkflowEvent({
-        issueId: issueId2,
-        workflowInstanceId: instance2,
-        workerSessionId: null,
-        type: "auto_merge.conflict_sync",
-        actorType: "system",
-        stage: "final_review",
-        round: 1,
-        payload: { outcome: "rereview_queued", baseSha: seeded, approvedHeadSha: sc.B, headSha: synced },
-      });
-    }
-    await complete(issueId2, { ...sc.handoff, headSha: synced });
-    await complete(issueId2, { kind: "verdict", result: okReview("approved") });
-    assert.equal(getIssue(issueId2)!.status, "needs_human");
-    assert.match(getIssue(issueId2)!.currentIntent ?? "", /already used 3 of 3/);
-    assert.equal(sc.tip(), synced, "pre-spent cap: still no push");
-    assert.deepEqual(sc.gh.mergeCalls(), []);
+    sc.headIs(syncedF);
+    sc.green(syncedF);
+    await complete(issueId, { kind: "verdict", result: okReview("approved") });
+    assert.deepEqual(
+      sc.gh.mergeCalls(),
+      [`pr merge 42 --squash --match-head-commit ${syncedF}`],
+      `${getIssue(issueId)!.status}: ${getIssue(issueId)!.currentIntent ?? ""}`
+    );
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(getIssue(issueId)!.headSha, syncedF, "merged SHA is the revalidated fourth synced head");
   } finally {
     sc.gh.restore();
   }
@@ -4384,13 +4604,13 @@ test("one CI per PR: spent sync budget survives retry_merge resolution; a later 
   }
 });
 
-test("one CI per PR: failed post-push checks charge the sync budget at push; retry review then a second landing holds 1 of 1 with no second push", async () => {
-  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+test("one CI per PR: failed post-push checks charge the sync budget at push and queue a CI repair; a later conflicting landing still holds 1 of 1 with no second push", async () => {
   const { postApprovalSyncBudget } = await import("./merge-conflict-sync.js");
   const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
   const B = handoff.headSha;
   // Post-push checks on the synced head FAIL: the sync pushes first, then
-  // escalates — the pushed base update must already be charged by then.
+  // queues the developer CI repair (NOT-1534) — the pushed base update must
+  // already be charged by then.
   let checksResult: "success" | "failure" = "failure";
   setConflictSyncGithubForTests({ checksSnapshot: async () => checksResult });
   const gh = installStubGh(B);
@@ -4406,15 +4626,14 @@ test("one CI per PR: failed post-push checks charge the sync budget at push; ret
     });
     gate.use();
     const tip1050 = () => execFileSync("git", ["rev-parse", "issue-1"], { cwd: origin, encoding: "utf8" }).trim();
-    const openEscalation1050 = (id: string) =>
-      listHumanActionsForIssue(id).find((a) => a.actionType === "policy_escalation" && a.status === "open")!;
     const syncPayloads1050 = (id: string) =>
       listWorkflowEventsForIssue(id)
         .filter((e) => e.type === "auto_merge.conflict_sync")
         .map((e) => JSON.parse(e.payloadJson!) as Record<string, unknown>);
 
     // First landing (C): the sync pushes the merged head, checks fail, and
-    // the finalize escalates — but the budget is spent at the push.
+    // one developer CI repair is queued (charged) — no human park, and the
+    // budget is spent at the push.
     const issueId = newIssue({ autoMerge: true, repo: local });
     startWorkflow(issueId);
     await complete(issueId, handoff);
@@ -4423,8 +4642,9 @@ test("one CI per PR: failed post-push checks charge the sync budget at push; ret
     const syncedSha = tip1050();
     assert.notEqual(syncedSha, B, "the base update was pushed before checks failed");
     assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
-    assert.equal(getIssue(issueId)!.status, "needs_human");
-    assert.match(getIssue(issueId)!.currentIntent ?? "", /checks failed on the merged head/);
+    assert.equal(getIssue(issueId)!.status, "repairing", "failed synced CI goes to the developer, not a human park");
+    assert.equal(getIssue(issueId)!.ciAttempts, 1, "the CI repair charged one normal attempt");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
     assert.deepEqual(gh.mergeCalls(), []);
     const instanceId = getActiveWorkflowInstance(issueId)!.id;
     assert.deepEqual(
@@ -4434,23 +4654,33 @@ test("one CI per PR: failed post-push checks charge the sync budget at push; ret
     );
     const firstSyncs = syncPayloads1050(issueId);
     assert.equal(firstSyncs.filter((p) => p.outcome === "base_update_pushed").length, 1);
-    assert.equal(firstSyncs.filter((p) => p.outcome === "rereview_queued").length, 0, "no re-review was queued");
+    assert.equal(firstSyncs.filter((p) => p.outcome === "rereview_queued").length, 0, "no re-review was queued yet");
     const pushed = firstSyncs.find((p) => p.outcome === "base_update_pushed")!;
     assert.equal(pushed.baseSha, baseMovedSha);
     assert.equal(pushed.headSha, syncedSha);
     assert.equal(pushed.approvedHeadSha, B);
 
-    // Retry routes the pushed head through review — no second push, no merge.
+    // The repair commits a fix beyond the base merge and hands off; the
+    // repaired head routes through exactly one re-review — no second sync push.
     checksResult = "success";
-    gate.script.head = syncedSha;
-    gh.setHead(syncedSha);
-    const resolved = await resolveHumanActionAndAdvanceAsync(openEscalation1050(issueId).id, "op", "retry_merge");
-    assert.equal(resolved.ok, true);
+    const g1050 = (...args: string[]) => execFileSync("git", args, { cwd: local, encoding: "utf8" }).trim();
+    g1050("fetch", "-q", "origin", "issue-1");
+    g1050("checkout", "-q", "issue-1");
+    g1050("reset", "--hard", "-q", "origin/issue-1");
+    fs.writeFileSync(path.join(local, "ci-fix.txt"), "fix\n");
+    g1050("add", ".");
+    g1050("commit", "-q", "-m", "fix synced CI checks");
+    g1050("push", "-q", "origin", "issue-1");
+    const repairedSha = g1050("rev-parse", "HEAD");
+    g1050("checkout", "-q", "main");
+    gate.script.head = repairedSha;
+    gh.setHead(repairedSha);
+    await complete(issueId, { ...handoff, headSha: repairedSha });
     assert.equal(getIssue(issueId)!.status, "reviewing");
-    assertOneReviewerPinnedTo(issueId, syncedSha);
-    assert.equal(tip1050(), syncedSha, "retry pushes nothing");
+    assertOneReviewerPinnedTo(issueId, repairedSha);
+    assert.equal(tip1050(), repairedSha, "the repair push is the only new push");
 
-    // Second landing (D): approving the synced head must hold at the spent
+    // Second landing (D): approving the repaired head must hold at the spent
     // budget BEFORE any push — the failed-checks push already spent it.
     // D edits the PR's own file, so it conflicts: past the one update only a
     // clean landing re-syncs, and a conflicting one still holds with no push.
@@ -4464,7 +4694,7 @@ test("one CI per PR: failed post-push checks charge the sync budget at push; ret
     assert.equal(getIssue(issueId)!.status, "needs_human");
     assert.match(getIssue(issueId)!.currentIntent ?? "", /already used 1 of 1 post-approval base sync/);
     assert.match(getIssue(issueId)!.currentIntent ?? "", /no push was made/);
-    assert.equal(tip1050(), syncedSha, "no second automatic base-update push");
+    assert.equal(tip1050(), repairedSha, "no second automatic base-update push");
     assert.deepEqual(gh.mergeCalls(), []);
     assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no duplicate review");
     assert.deepEqual(postApprovalSyncBudget(issueId, instanceId), { used: 1, limit: 1, tips: [baseMovedSha] });
