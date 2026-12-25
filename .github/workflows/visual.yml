@@ -209,6 +209,7 @@ jobs:
           name: ui-screenshots
           path: ui-screenshots/*.png
           if-no-files-found: error
+          retention-days: 7
 
       - name: Upload baseline screenshots
         if: always()
@@ -217,6 +218,7 @@ jobs:
           name: ui-baseline
           path: ui-baseline/*.png
           if-no-files-found: error
+          retention-days: 7
 
       - name: Upload diff and summary
         if: always()
@@ -225,6 +227,7 @@ jobs:
           name: ui-diff
           path: ui-diff/**
           if-no-files-found: error
+          retention-days: 7
 
       - name: Stop servers and clean up base worktree
         if: always()
