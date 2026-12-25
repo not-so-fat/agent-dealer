@@ -88,6 +88,22 @@ Open **http://localhost:2222** — dashboard and API on one port. Day to day: `a
 
 Run `agent-dealer doctor` to verify Node, Claude CLI, GitHub CLI auth, Cursor auth (when installed), bundle, and port before first start.
 
+### Running standalone (no Runner)
+
+With no Runner configured (`AGENT_DEALER_RUNNER_ENABLED` and every `AGENT_RUNNER_*` variable unset), Dealer runs attempts on its own host through its in-process local worker — no Runner to install or deploy. The one thing standalone Dealer does need is an **Agent Deck key**, so each worker binds its agent's own deck instead of Agent Deck's default deck:
+
+1. Ask an Agent Deck admin to issue you a Deck key whose **deck list covers every deck your agent profiles use** (each developer and reviewer profile's `deckId`). One key covering all of those decks is enough.
+2. Put it in Dealer's environment file, alongside Dealer's other secrets:
+
+   ```bash
+   # ~/.agent-dealer/.env
+   AGENT_DEALER_DECK_KEY=<your Agent Deck key>
+   ```
+
+3. Restart Dealer (`agent-dealer stop && agent-dealer start --daemon`).
+
+Without `AGENT_DEALER_DECK_KEY`, a standalone attempt is refused before any CLI launches with a coded `deck_key_missing` error naming the deck and this fix — Dealer never silently launches a worker bound to the wrong deck. The key itself never appears in a job, a prompt, or job events; it is stored only in Dealer's local dispatcher state and presented to Agent Deck when the worker binds.
+
 ## Troubleshooting
 
 Host and runtime recovery (Cursor macOS keychain, etc.): [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).

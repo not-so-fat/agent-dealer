@@ -23,8 +23,19 @@ With no Runner configured (`AGENT_DEALER_RUNNER_ENABLED` and every
 is submitted to the Runner package's in-process dispatcher
 (`@not-so-fat/agent-runner/jobs`) and executed on Dealer's own host by its
 local worker, with dispatcher state under Dealer's data directory. A
-standalone user sets no variable and runs no extra service for this; the
-attempt, import and publish paths are identical.
+standalone user runs no extra service for this, but Dealer does need one
+Agent Deck key: set `AGENT_DEALER_DECK_KEY` (e.g. in `~/.agent-dealer/.env`)
+to a key an Agent Deck admin issued whose deck list covers every agent
+profile's deck (see "Running standalone (no Runner)" in the README). The
+local runtime stores that key in its in-process dispatcher for each job's
+deck, builds the worker with `nodeDeckOptions` against Dealer's Deck MCP
+URL so the launch entry and the pre-launch bind check carry the job's deck
+scope with the claim key, and scrubs inherited `AGENT_DECK_*` scope
+variables from the worker's parent env. With no key configured, a
+standalone submit is refused before any launch with a coded
+`deck_key_missing` error naming the deck and the fix — it never launches
+bound to Agent Deck's default deck. The attempt, import and publish paths
+are identical to the Runner path.
 
 ## Job contract v2 (NOT-1414)
 
