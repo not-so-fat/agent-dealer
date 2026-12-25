@@ -1240,6 +1240,8 @@ function listUsageCapFallbackCandidates(
     if (agent.id === oppositeId) return false;
     if (!agent.deckId) return false;
     if (role === "reviewer" && reviewerIneligibilityReason(agent)) return false;
+    // NOT-1466: Muse Dev is never an automatic developer fallback (owner rule — no Muse for queued/new tasks or as a fallback without his say; automatic fallback only, an operator-assigned Muse developer is unchanged).
+    if (role === "developer" && agent.runtime === "muse_code") return false;
     const candidateAccount = capacityAccountKey(agent.runtime, resolveProfileModel(agent));
     if (cappedAccount && candidateAccount === cappedAccount) return false;
     return true;
