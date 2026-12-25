@@ -22,7 +22,6 @@ import {
 } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
 import { getSourceAttachmentsDir } from "../paths.js";
-import { ensureWorktreeExcluded } from "../adapters/worktree-exclude.js";
 import {
   listSourceAttachments,
   replaceSourceAttachments,
@@ -35,10 +34,12 @@ export const MAX_SOURCE_ATTACHMENT_TOTAL_BYTES = 250 * 1024 * 1024;
 /** Per-file streaming download timeout. */
 export const SOURCE_ATTACHMENT_FETCH_TIMEOUT_MS = 30_000;
 
-/** Worktree-local directory (relative) that carries the frozen input files. */
+/** Job-relative POSIX directory that carries the frozen input files: the
+ * path the developer prompt prints and the node delivers into its checkout.
+ * Dealer declares these paths as job input files; it no longer copies the
+ * bytes into its own worktree (no in-worktree agent path remains — every
+ * developer attempt runs as a job, standalone or via Runner). */
 export const LINEAR_INPUT_DIR = ".agent-dealer-inputs/linear";
-/** Root-anchored git info/exclude pattern covering every snapshotted input. */
-export const LINEAR_INPUT_EXCLUDE_LINE = "/.agent-dealer-inputs/";
 
 export class SourceAttachmentError extends Error {
   /** HTTP status the route should answer: 400 for operator-actionable limit /
@@ -478,30 +479,12 @@ export async function reconcileSourceAttachments(
   }
 }
 
-export interface MaterializedSourceFile {
-  safeFileName: string;
-  /** Worktree-relative POSIX path, as listed in the developer prompt. */
-  relativePath: string;
-  sizeBytes: number;
-  sha256: string;
-}
-
-/**
- * Copy the frozen manifest's durable files under
- * `.agent-dealer-inputs/linear/` in the worktree, verify bytes against the
- * frozen SHA-256, and git-ignore the whole inputs root. Idempotent: repair
- * and retry rounds re-materialize the same frozen bytes. Never extracts
- * archives — inspection (and any extraction into a fresh contained directory)
- * is the agent's explicit, contained step. Throws `SourceAttachmentError`
- * when a blob is missing or corrupt so the attempt fails closed instead of
- * running on partial inputs.
- */
 /**
  * Read one frozen file's stored bytes and verify them against the frozen
  * manifest (safe name, stored-bytes presence, file presence, SHA-256) —
- * the exact checks and error texts `materializeSourceAttachments` has
- * always raised. Shared so a Runner job's declared input files are
- * verified with the same failures before any bytes are handed to Runner.
+ * the exact checks and error texts attachment delivery has always raised.
+ * Shared so a job's declared input files are verified with the same
+ * failures before any bytes are handed off.
  */
 function readVerifiedAttachmentBytes(m: SourceAttachmentRecordSubset): Buffer {
   if (!m.safeFileName || path.basename(m.safeFileName) !== m.safeFileName) {
@@ -547,9 +530,9 @@ export interface PreparedSourceAttachmentInput {
 }
 
 /**
- * NOT-1458: declare a frozen manifest's files as Runner job input files.
+ * NOT-1458: declare a frozen manifest's files as job input files.
  * Every `kind: "file"` record is verified against its frozen SHA-256 with
- * the same checks and error texts as materialization, in manifest order;
+ * the same checks and error texts as before, in manifest order;
  * links carry no bytes and are skipped. Dealer decides the paths
  * (`.agent-dealer-inputs/linear/<safeFileName>`, the same path the
  * developer prompt prints) and hands the stored bytes to the job — it does
@@ -562,41 +545,12 @@ export function prepareSourceAttachmentInputs(
   for (const m of (manifest ?? []).filter((entry) => entry.kind === "file")) {
     const blob = readVerifiedAttachmentBytes(m);
     out.push({
-      path: path.posix.join(".agent-dealer-inputs/linear", m.safeFileName!),
+      path: path.posix.join(LINEAR_INPUT_DIR, m.safeFileName!),
       sha256: m.sha256!,
       sizeBytes: m.sizeBytes ?? blob.byteLength,
       storedPath: m.blobPath!,
     });
   }
-  return out;
-}
-
-export function materializeSourceAttachments(
-  worktreePath: string,
-  manifest: readonly SourceAttachmentRecord[] | undefined
-): MaterializedSourceFile[] {
-  const out: MaterializedSourceFile[] = [];
-  const files = (manifest ?? []).filter((m) => m.kind === "file");
-  if (files.length === 0) return out;
-  const inputDir = path.resolve(worktreePath, LINEAR_INPUT_DIR);
-  fs.mkdirSync(inputDir, { recursive: true });
-  for (const m of files) {
-    const blob = readVerifiedAttachmentBytes(m);
-    const dest = path.resolve(inputDir, m.safeFileName!);
-    if (dest !== path.join(inputDir, m.safeFileName!)) {
-      throw new SourceAttachmentError(
-        `Refusing to materialize attachment "${m.title}": path escapes the inputs directory.`
-      );
-    }
-    fs.writeFileSync(dest, blob);
-    out.push({
-      safeFileName: m.safeFileName!,
-      relativePath: path.posix.join(".agent-dealer-inputs/linear", m.safeFileName!),
-      sizeBytes: m.sizeBytes ?? blob.byteLength,
-      sha256: m.sha256!,
-    });
-  }
-  ensureWorktreeExcluded(worktreePath, LINEAR_INPUT_EXCLUDE_LINE);
   return out;
 }
 
@@ -625,7 +579,7 @@ export function sourceAttachmentsDeveloperSection(
   if (files.length > 0) {
     lines.push(`Files (under your worktree; the inputs root is git-ignored, never commit these):`);
     for (const f of files) {
-      const rel = path.posix.join(".agent-dealer-inputs/linear", f.safeFileName ?? f.title);
+      const rel = path.posix.join(LINEAR_INPUT_DIR, f.safeFileName ?? f.title);
       const meta = [`${formatBytes(f.sizeBytes ?? 0)}`, f.sha256 ? `sha256:${f.sha256.slice(0, 16)}…` : null]
         .filter(Boolean)
         .join(", ");

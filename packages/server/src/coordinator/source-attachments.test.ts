@@ -1,16 +1,13 @@
-// NOT-364: Linear source-attachment staging, safe names, materialization, prompts.
+// NOT-364: Linear source-attachment staging, safe names, job input preparation, prompts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  LINEAR_INPUT_EXCLUDE_LINE,
   MAX_SOURCE_ATTACHMENT_FILE_BYTES,
   MAX_SOURCE_ATTACHMENT_TOTAL_BYTES,
-  materializeSourceAttachments,
   prepareSourceAttachmentInputs,
   safeAttachmentFileName,
   sourceAttachmentsDeveloperSection,
@@ -197,97 +194,6 @@ test("safeAttachmentFileName neutralizes traversal and de-duplicates", () => {
   assert.equal(safeAttachmentFileName("repro.tar.gz", "x2", taken), "repro.tar-2.gz");
   for (const name of taken) {
     assert.ok(!name.includes("/") && !name.includes("\\"), name);
-  }
-});
-
-function initWorktree(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-inputs-worktree-"));
-  execFileSync("git", ["init", "-q"], { cwd: dir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
-  execFileSync("git", ["config", "user.name", "test"], { cwd: dir });
-  execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "init"], { cwd: dir });
-  return dir;
-}
-
-test("materialization writes verified bytes to an ignored, contained path — twice", async () => {
-  process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-inputs-blobs-"));
-  const bytes = Buffer.concat([Buffer.from("tar-bytes-"), randomBytes(64)]);
-  const staged = await stageSourceAttachments([FILE_ATTACHMENT, LINK_ATTACHMENT], {
-    fetchImpl: downloadDouble(bytes, { streamed: false }),
-  });
-  const worktree = initWorktree();
-  try {
-    const records = storeStagedAttachments("issue-1", staged);
-    const manifest = records.filter((r) => r.kind === "file");
-    assert.equal(manifest[0]!.blobPath && fs.existsSync(manifest[0]!.blobPath), true);
-
-    const first = materializeSourceAttachments(worktree, records);
-    assert.equal(first.length, 1);
-    assert.equal(first[0]!.relativePath, ".agent-dealer-inputs/linear/repro.tar.gz");
-    const dest = path.join(worktree, first[0]!.relativePath);
-    assert.deepEqual(fs.readFileSync(dest), bytes);
-    assert.equal(first[0]!.sha256, createHash("sha256").update(bytes).digest("hex"));
-
-    // Repair/retry stability: re-materializing yields identical bytes.
-    const second = materializeSourceAttachments(worktree, records);
-    assert.deepEqual(second, first);
-    assert.deepEqual(fs.readFileSync(dest), bytes);
-
-    // Ignored: the inputs root is in git info/exclude and status stays clean.
-    const excludeOut = execFileSync("git", ["-C", worktree, "rev-parse", "--git-path", "info/exclude"], {
-      encoding: "utf8",
-    });
-    const exclude = fs.readFileSync(path.resolve(worktree, excludeOut.trim()), "utf8");
-    assert.ok(exclude.split("\n").includes(LINEAR_INPUT_EXCLUDE_LINE));
-    assert.equal(execFileSync("git", ["-C", worktree, "status", "--porcelain"], { encoding: "utf8" }), "");
-
-    // Never auto-extracted: exactly one file landed, no directory expansion.
-    const landed = fs.readdirSync(path.join(worktree, ".agent-dealer-inputs", "linear"));
-    assert.deepEqual(landed, ["repro.tar.gz"]);
-  } finally {
-    discardStaged(staged);
-    fs.rmSync(worktree, { recursive: true, force: true });
-  }
-});
-
-test("materialization fails closed on missing or corrupt blobs", () => {
-  const worktree = initWorktree();
-  try {
-    assert.throws(
-      () =>
-        materializeSourceAttachments(worktree, [
-          {
-            linearAttachmentId: "a",
-            kind: "file",
-            title: "gone.bin",
-            safeFileName: "gone.bin",
-            blobPath: path.join(worktree, "no-such-blob"),
-            sha256: "0".repeat(64),
-            url: HOSTED,
-          },
-        ]),
-      /missing/
-    );
-    const blob = path.join(os.tmpdir(), `dealer-corrupt-blob-${Date.now()}.bin`);
-    fs.writeFileSync(blob, Buffer.from("tampered"));
-    assert.throws(
-      () =>
-        materializeSourceAttachments(worktree, [
-          {
-            linearAttachmentId: "a",
-            kind: "file",
-            title: "evil.bin",
-            safeFileName: "evil.bin",
-            blobPath: blob,
-            sha256: "1".repeat(64),
-            url: HOSTED,
-          },
-        ]),
-      /checksum/
-    );
-    fs.rmSync(blob, { force: true });
-  } finally {
-    fs.rmSync(worktree, { recursive: true, force: true });
   }
 });
 
