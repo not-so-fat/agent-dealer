@@ -88,6 +88,9 @@ function dealerJobFromVector(vector: any): any {
     jobProfile: job.mode === "edit" ? "edit" : "readonly",
     prompt: job.prompt,
     timeoutMs: 60_000,
+    // NOT-1458: the inputs vector's declared files ride the Dealer job
+    // verbatim (storedPath is Dealer-local submit material, absent here).
+    ...(Array.isArray(job.inputFiles) ? { inputFiles: job.inputFiles } : {}),
   };
 }
 
@@ -152,7 +155,7 @@ function dealerWireJobFromRunnerVector(vector: any): any {
 test("toRunnerWireJob(vector.input) equals vector.job for every Dealer vector", () => {
   const schema = JSON.parse(fs.readFileSync(path.join(contractDir, "job.schema.json"), "utf8"));
   const validate = loadSchemaValidator();
-  for (const name of ["dealer-developer", "dealer-reviewer"]) {
+  for (const name of ["dealer-developer", "dealer-reviewer", "dealer-developer-inputs"]) {
     const vector = readVector(name);
     const job = dealerJobFromVector(vector);
     const wire = toRunnerWireJob(job);
@@ -325,4 +328,46 @@ test("the contract copy hash is compared with the pinned Runner package and a mi
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest order; reviewer, operator and file-free jobs carry no key", () => {
+  const validate = loadSchemaValidator();
+  const sha = (c: string) => c.repeat(64);
+  const twoFiles = [
+    { path: ".agent-dealer-inputs/linear/first.txt", sha256: sha("a"), sizeBytes: 11, storedPath: "/blobs/first.txt" },
+    { path: ".agent-dealer-inputs/linear/second.bin", sha256: sha("b"), sizeBytes: 22, storedPath: "/blobs/second.bin" },
+  ];
+  const dev = toRunnerWireJob(baseDealerJob({ inputFiles: twoFiles }));
+  assert.deepEqual(
+    dev.inputFiles,
+    [
+      { path: twoFiles[0]!.path, sha256: sha("a"), sizeBytes: 11 },
+      { path: twoFiles[1]!.path, sha256: sha("b"), sizeBytes: 22 },
+    ],
+    "inputFiles deep-equal the two frozen files' {path, sha256, sizeBytes} in manifest order (storedPath never rides the wire)"
+  );
+  assert.ok(validate(dev), "the two-file developer wire job validates against copied contract/job.schema.json");
+
+  const reviewer = toRunnerWireJob(baseDealerJob({
+    role: "reviewer",
+    runtime: "codex_local",
+    jobProfile: "readonly",
+    permissionPolicy: roleCeiling("reviewer"),
+    inputFiles: twoFiles,
+  }));
+  assert.equal("inputFiles" in reviewer, false, "a reviewer job carries no inputFiles key even when files are offered");
+  assert.ok(validate(reviewer), "reviewer wire job validates against the schema");
+
+  const operator = toRunnerWireJob(baseDealerJob({ role: "operator", inputFiles: twoFiles }));
+  assert.equal("inputFiles" in operator, false, "an operator round carries no inputFiles key");
+  assert.ok(validate(operator), "operator wire job validates against the schema");
+
+  const bare = toRunnerWireJob(baseDealerJob());
+  assert.equal("inputFiles" in bare, false, "a developer attempt with no file attachments carries no inputFiles key");
+  assert.deepEqual(
+    bare,
+    toRunnerWireJob(baseDealerJob({ inputFiles: undefined })),
+    "the attachment-free wire job is deep-equal to the pre-change job shape"
+  );
+  assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 });

@@ -384,9 +384,6 @@ test("clean handoff: real worktree, real push, fake GitHub — issue moves to re
   assert.equal(finished!.actorType, "developer");
 });
 
-const NOT1455_REASON =
-  "source_attachments_undeliverable: this ticket has 1 file(s) and a Runner job cannot carry them yet; remove the files from the ticket or wait for input-file delivery";
-
 async function makeIssueWithAttachments(
   records: Parameters<typeof replaceSourceAttachments>[1]
 ): Promise<string> {
@@ -395,24 +392,62 @@ async function makeIssueWithAttachments(
   return issueId;
 }
 
-test("NOT-1455: a frozen file attachment stops the developer attempt before spawn with the undeliverable reason", async () => {
-  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1455-blob-"));
+function fileRecord(blobPath: string, bytes: Buffer) {
+  return {
+    linearAttachmentId: "att-file-1",
+    kind: "file" as const,
+    title: "repro.txt",
+    safeFileName: "repro.txt",
+    blobPath,
+    contentType: "text/plain",
+    sizeBytes: bytes.byteLength,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    url: "https://uploads.linear.app/abc/repro.txt",
+  };
+}
+
+test("NOT-1458: a frozen file attachment rides the developer job as an input file; nothing is materialized into Dealer's worktree", async () => {
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1458-blob-"));
   const blobPath = path.join(blobDir, "repro.txt");
   const bytes = Buffer.from("repro bytes\n");
   fs.writeFileSync(blobPath, bytes);
-  const issueId = await makeIssueWithAttachments([
+  const record = fileRecord(blobPath, bytes);
+  const issueId = await makeIssueWithAttachments([record]);
+  let seen: any = null;
+  const capturingSpawn: SpawnFn = async (input) => {
+    seen = input;
+    return commitingSpawn(input);
+  };
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: capturingSpawn, github: fakeGithub() })
+  );
+  startWorkflow(issueId);
+  await pump(1);
+
+  assert.ok(seen, "the spawn seam was called for the file-carrying ticket");
+  assert.deepEqual(seen.inputFiles, [
     {
-      linearAttachmentId: "att-file-1",
-      kind: "file",
-      title: "repro.txt",
-      safeFileName: "repro.txt",
-      blobPath,
-      contentType: "text/plain",
+      path: ".agent-dealer-inputs/linear/repro.txt",
+      sha256: record.sha256,
       sizeBytes: bytes.byteLength,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
-      url: "https://uploads.linear.app/abc/repro.txt",
+      storedPath: blobPath,
     },
   ]);
+  assert.equal(
+    fs.existsSync(path.join(seen.cwd, ".agent-dealer-inputs")),
+    false,
+    "Dealer no longer copies the files into its own worktree"
+  );
+  assert.equal(getIssue(issueId)!.status, "reviewing", "the attempt ran and handed off cleanly");
+  const milestones = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "inputs.materialized");
+  assert.equal(milestones.length, 1, "inputs.materialized recorded when the job was accepted with its files");
+});
+
+async function expectAdapterFailureNoSpawn(
+  issueId: string,
+  expectedReason: string,
+  label: string
+): Promise<void> {
   let spawnCalls = 0;
   const countingSpawn: SpawnFn = async (input) => {
     spawnCalls++;
@@ -424,24 +459,42 @@ test("NOT-1455: a frozen file attachment stops the developer attempt before spaw
   startWorkflow(issueId);
   await pump(1);
 
-  assert.equal(spawnCalls, 0, "the spawn seam must never be called for a file-carrying ticket");
+  assert.equal(spawnCalls, 0, `${label}: no spawn call`);
   const issue = getIssue(issueId)!;
   assert.equal(issue.status, "developing", "adapter_failure retries on the infra budget");
-  assert.equal(issue.infraAttempts, 1);
   const failed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.failed");
   assert.ok(failed.length >= 1, "a worker.failed event records the stop");
   const payload = JSON.parse(failed[failed.length - 1]!.payloadJson!) as { reason?: string; outcome?: string };
   assert.equal(payload.outcome, "adapter_failure");
-  assert.equal(payload.reason, NOT1455_REASON);
-  const { latestSessionFailureForIssue } = await import("./latest-failure.js");
-  assert.equal(
-    latestSessionFailureForIssue(issue)?.reason,
-    NOT1455_REASON,
-    "the reason reaches the issue's stored failure reason unchanged"
+  assert.equal(payload.reason, expectedReason);
+}
+
+test("NOT-1458: a missing stored file ends the attempt adapter_failure with the materialization text and no spawn", async () => {
+  const missing = path.join(os.tmpdir(), `dealer-not1458-missing-${Date.now()}.txt`);
+  const record = fileRecord(missing, Buffer.from("repro bytes\n"));
+  const issueId = await makeIssueWithAttachments([record]);
+  await expectAdapterFailureNoSpawn(
+    issueId,
+    `Cannot materialize attachment "repro.txt": stored bytes are missing (${missing}).`,
+    "missing stored file"
   );
 });
 
-test("NOT-1455: only link attachments call the spawn seam exactly as before", async () => {
+test("NOT-1458: stored bytes failing the frozen checksum end the attempt adapter_failure with the materialization text and no spawn", async () => {
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1458-corrupt-"));
+  const blobPath = path.join(blobDir, "repro.txt");
+  fs.writeFileSync(blobPath, Buffer.from("tampered bytes\n"));
+  const record = fileRecord(blobPath, Buffer.from("repro bytes\n"));
+  const issueId = await makeIssueWithAttachments([record]);
+  const got = createHash("sha256").update(Buffer.from("tampered bytes\n")).digest("hex");
+  await expectAdapterFailureNoSpawn(
+    issueId,
+    `Cannot materialize attachment "repro.txt": stored bytes fail checksum (expected ${record.sha256.slice(0, 16)}…, got ${got.slice(0, 16)}…).`,
+    "checksum mismatch"
+  );
+});
+
+test("NOT-1458: only link attachments call the spawn seam exactly as before, with no input files", async () => {
   const issueId = await makeIssueWithAttachments([
     { linearAttachmentId: "att-link-1", kind: "link", title: "Design doc", url: "https://docs.example.com/spec" },
   ]);
@@ -460,7 +513,7 @@ test("NOT-1455: only link attachments call the spawn seam exactly as before", as
   assert.equal(getIssue(issueId)!.status, "reviewing");
 });
 
-test("NOT-1455: no attachments call the spawn seam exactly as before", async () => {
+test("NOT-1458: no attachments call the spawn seam exactly as before, with no input files", async () => {
   const issueId = await makeIssueWithAttachments([]);
   let spawnCalls = 0;
   const countingSpawn: SpawnFn = async (input) => {

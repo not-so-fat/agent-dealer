@@ -203,7 +203,10 @@ function evaluatePlacement(job) {
 // job.clientId wins; anything else falls back to the node default.
 function adapterRuntimeFor(job) { return LAUNCH_RUNTIMES.includes(job.clientId) ? job.clientId : "claude"; }
 const REQUIRED_JOB_FIELDS = ["contractVersion","id","clientId","prompt","mode","deckId","workspace"];
-const V2_JOB_FIELDS = new Set([...REQUIRED_JOB_FIELDS, "model", "effort", "wakeTarget", "result", "placement", "outboxReturn", "resumeSessionId", "audit"]);
+const V2_JOB_FIELDS = new Set([...REQUIRED_JOB_FIELDS, "model", "effort", "wakeTarget", "result", "placement", "outboxReturn", "resumeSessionId", "audit", "inputFiles"]);
+// NOT-1458: --input-file delivery bookkeeping, filled by eventsFor while
+// the fake node prepares its checkout and read back by the submit branch.
+let pendingDelivery = []; let pendingInputFileArgs = [];
 function load(name, fallback) { try { return JSON.parse(fs.readFileSync(path.join(STATE_DIR, name), "utf8")); } catch { return fallback; } }
 function save(state) { fs.writeFileSync(path.join(STATE_DIR, "state.json"), JSON.stringify(state, null, 2)); }
 function fail(code, message) { process.stderr.write(JSON.stringify({ error: { code, message } }) + "\\n"); process.exit(1); }
@@ -247,6 +250,20 @@ function eventsFor(job, script, placedNodeId, adapterRuntime) {
   if (job.mode === "edit") {
     let prep;
     try { prep = nodePrepare(job); } catch (e) { return [queued, running, mk(3, "terminal", { status: "failed", reason: String(e && e.message || e), exitCode: 1 })]; }
+    // NOT-1458: deliver the job's declared input files into the node
+    // checkout (the real node verifies sha256 and info/exclude's them).
+    pendingDelivery = [];
+    const crypto = require("node:crypto");
+    for (const spec of pendingInputFileArgs) {
+      const eq = spec.indexOf("=");
+      const rel = spec.slice(0, eq); const local = spec.slice(eq + 1);
+      const dest = path.join(prep.checkout, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const bytes = fs.readFileSync(local);
+      fs.writeFileSync(dest, bytes);
+      fs.appendFileSync(path.join(prep.checkout, ".git", "info", "exclude"), "/" + rel + "\\n");
+      pendingDelivery.push({ path: rel, sha256: crypto.createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.byteLength });
+    }
     fs.writeFileSync(path.join(prep.checkout, "runner-output.txt"), job.id + "\\n");
     xgit(["add", "."], prep.checkout);
     xgit(["-c", "user.email=node@fixture", "-c", "user.name=Node", "commit", "-q", "-m", "runner attempt"], prep.checkout);
@@ -289,9 +306,12 @@ if (command === "submit") {
   }
   const placedNodeId = evaluatePlacement(job);
   const adapterRuntime = adapterRuntimeFor(job);
+  // NOT-1458: record the --input-file bindings Dealer passed at submit.
+  pendingInputFileArgs = [];
+  for (let i = 0; i < argv.length; i++) if (argv[i] === "--input-file") pendingInputFileArgs.push(argv[++i]);
   let run = Object.values(state.runs).find((r) => r.job.id === job.id);
   if (!run) {
-    run = { job, script, placedNodeId, adapterRuntime, events: eventsFor(job, script, placedNodeId, adapterRuntime), calls: 0 };
+    run = { job, script, placedNodeId, adapterRuntime, events: eventsFor(job, script, placedNodeId, adapterRuntime), calls: 0, inputFileArgs: pendingInputFileArgs, deliveredInputFiles: pendingDelivery };
     state.runs[job.id] = run;
   }
   run.calls += 1;
@@ -1230,4 +1250,59 @@ test("fake dispatcher rejects unknown jobs with the CLI error shape (sanity)", (
     () => execFileSync(fakeBin, ["status", "dealer:missing", "--cursor", cursor], { encoding: "utf8", env: { ...process.env } }),
     (err: any) => typeof err?.stderr === "string" && err.stderr.includes("job_not_found")
   );
+});
+
+test("NOT-1458: a two-file developer attempt passes exactly two --input-file args and the node checkout receives the bytes", async () => {
+  const { createHash } = await import("node:crypto");
+  const { issue, session } = attemptSession();
+  const blobDir = fs.mkdtempSync(path.join(scratch, "input-blobs-"));
+  const mkBlob = (name: string, text: string) => {
+    const p = path.join(blobDir, name);
+    fs.writeFileSync(p, text);
+    return { path: `.agent-dealer-inputs/linear/${name}`, sha256: createHash("sha256").update(text).digest("hex"), sizeBytes: Buffer.byteLength(text), storedPath: p };
+  };
+  const f1 = mkBlob("notes.txt", "ticket notes\n");
+  const f2 = mkBlob("data.bin", "binary-ish data\n");
+  const input = spawnInputFor(session.id, issue.id, { inputFiles: [f1, f2] });
+  const result = await remoteSpawn()(input);
+  assert.equal(result.exitCode, 0);
+
+  const run = readState().runs[`dealer:${session.id}`];
+  assert.ok(run, "fake dispatcher received the job");
+  assert.deepEqual(
+    run.inputFileArgs,
+    [`${f1.path}=${f1.storedPath}`, `${f2.path}=${f2.storedPath}`],
+    "exactly two --input-file arguments, each mapping a declared path to its stored file"
+  );
+  assert.deepEqual(
+    run.job.inputFiles,
+    [
+      { path: f1.path, sha256: f1.sha256, sizeBytes: f1.sizeBytes },
+      { path: f2.path, sha256: f2.sha256, sizeBytes: f2.sizeBytes },
+    ],
+    "the wire job declares both frozen files in order, without the Dealer-local storedPath"
+  );
+  assert.deepEqual(
+    run.deliveredInputFiles,
+    [
+      { path: f1.path, sha256: f1.sha256, sizeBytes: f1.sizeBytes },
+      { path: f2.path, sha256: f2.sha256, sizeBytes: f2.sizeBytes },
+    ],
+    "the fixture node's checkout received both files with the frozen SHA-256"
+  );
+  assert.equal(
+    fs.existsSync(path.join(cloneCwd, ".agent-dealer-inputs")),
+    false,
+    "nothing is written under .agent-dealer-inputs/ in Dealer's own checkout"
+  );
+});
+
+test("NOT-1458: an attachment-free developer attempt passes no --input-file arguments and declares none", async () => {
+  const { issue, session } = attemptSession();
+  const result = await remoteSpawn()(spawnInputFor(session.id, issue.id));
+  assert.equal(result.exitCode, 0);
+  const run = readState().runs[`dealer:${session.id}`];
+  assert.ok(run, "fake dispatcher received the job");
+  assert.deepEqual(run.inputFileArgs, [], "no --input-file arguments on an attachment-free submit");
+  assert.equal("inputFiles" in run.job, false, "no inputFiles key on the wire job");
 });

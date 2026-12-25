@@ -132,7 +132,13 @@ function writeStubClaude(): void {
     'function head() { try { return git(["rev-parse", "HEAD"]); } catch { return null; } }',
     "async function main() {",
     '  if (argv[0] === "auth" && argv[1] === "status") process.exit(0);',
-    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ argv, cwd: process.cwd(), head: head() }) + "\\n");',
+    // NOT-1458: record the SHA-256 of the ticket file delivered into this
+    // checkout (null when the job carried none), so tests can prove the
+    // node-side delivery point without touching Dealer's worktree.
+    '  let inputFileSha256 = null;',
+    '  const delivered = ".agent-dealer-inputs/linear/ticket-note.txt";',
+    '  if (fs.existsSync(delivered)) inputFileSha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(delivered)).digest("hex");',
+    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ argv, cwd: process.cwd(), head: head(), inputFileSha256 }) + "\\n");',
     "  await new Promise((res) => { process.stdin.on(\"data\", () => {}); process.stdin.on(\"end\", res); process.stdin.resume(); });",
     "  const sc = JSON.parse(fs.readFileSync(SCENARIO_FILE, \"utf8\"));",
     '  const say = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
@@ -434,4 +440,59 @@ test("standalone: the local Runner runtime requires Node >= 22.5 (node:sqlite) w
       `${version} fails with the coded, actionable node-version error`
     );
   }
+});
+
+test("standalone NOT-1458: with no Runner configured, a ticket file attachment is delivered into the local worker checkout", async () => {
+  const { reconcileSourceAttachments } = await import("./source-attachments.js");
+  const { createHash } = await import("node:crypto");
+  const noteBytes = Buffer.from("ticket note bytes\n");
+  const frozenSha = createHash("sha256").update(noteBytes).digest("hex");
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: {
+      get: (name: string) =>
+        name === "content-type" ? "text/plain" : name === "content-length" ? String(noteBytes.byteLength) : null,
+    },
+    arrayBuffer: async () => noteBytes.buffer.slice(noteBytes.byteOffset, noteBytes.byteOffset + noteBytes.byteLength) as ArrayBuffer,
+  });
+
+  const github = fakeGithub();
+  let devOutcome: DeveloperOutcome | undefined;
+  registerEffectHandler("developer", async (ctx) => {
+    devOutcome = await runDeveloperEffect(ctx, { spawn: developerSpawnDispatcher as never, github: github as never });
+    return devOutcome;
+  });
+
+  const dev = createAgent({ name: "standalone-files-dev", runtime: "claude_code", deckId: DECK_UUID });
+  const rev = createAgent({ name: "standalone-files-rev", runtime: "claude_code", deckId: DECK_UUID });
+  const issueId = createIssue({
+    title: "Standalone file delivery fixture",
+    description: "The developer attempt must find its ticket file in the worker checkout.",
+    acceptanceCriteria: "The stub CLI reads the delivered file with the frozen SHA-256",
+    repo: `github.com/${REPO}`,
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    autoMerge: false,
+    source: "manual",
+  }).id;
+  await reconcileSourceAttachments(
+    issueId,
+    [{ id: "att-note-1", title: "ticket-note.txt", url: "https://uploads.linear.app/abc/ticket-note.txt" } as never],
+    { fetchImpl: fetchImpl as never }
+  );
+
+  writeScenario("commit");
+  startWorkflow(issueId);
+  await pump(1);
+  assert.equal(devOutcome?.kind, "clean_handoff", `developer attempt handed off standalone: ${JSON.stringify(devOutcome)}`);
+
+  const matching = stubRecords().filter((r) => (r as { inputFileSha256?: string | null }).inputFileSha256 === frozenSha);
+  assert.ok(
+    matching.length >= 1,
+    "the stub CLI read .agent-dealer-inputs/linear/ticket-note.txt from its working directory with the frozen SHA-256"
+  );
 });
