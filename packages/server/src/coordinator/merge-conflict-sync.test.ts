@@ -461,6 +461,108 @@ test("NOT-354: checks_wait textual conflict commits a marked merge without pushi
   }
 });
 
+test("NOT-1538: decorative marker-like lines do not reject, but a real conflict block still does", async () => {
+  // Marker strings are built, never written literally, so this file itself
+  // stays free of marker-shaped lines for the very scan under test.
+  const lt = "<".repeat(7);
+  const gt = ">".repeat(7);
+  const eq = "=".repeat(7);
+  const pipe = "|".repeat(7);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1538-origin-"));
+  git(origin, "init", "-q", "-b", "main");
+  git(origin, "config", "user.email", "test@example.com");
+  git(origin, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(origin, "board.sh"), "echo start\n");
+  git(origin, "add", ".");
+  git(origin, "commit", "-q", "-m", "A base");
+  const baseSha = git(origin, "rev-parse", "HEAD");
+
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1538-local-"));
+  fs.rmSync(local, { recursive: true, force: true });
+  execFileSync("git", ["clone", "-q", origin, local]);
+  git(local, "config", "user.email", "test@example.com");
+  git(local, "config", "user.name", "Test");
+  git(local, "checkout", "-q", "-b", "issue-1");
+  const { issueId } = developingIssueIn(local);
+
+  // Decorative comment rules and marker-like text that is not at the start
+  // of a line: none of these is a conflict marker.
+  fs.writeFileSync(
+    path.join(local, "board.sh"),
+    [
+      `# ${eq.slice(0, 3)} NOT-1231: idle close ${eq.repeat(2)}`,
+      `#${eq}`,
+      `x ${eq}`,
+      `  ${eq}`,
+      `x ${lt} HEAD`,
+      `  ${gt} topic`,
+      `x ${pipe} base`,
+      "echo changed",
+      "",
+    ].join("\n")
+  );
+  git(local, "add", ".");
+  git(local, "commit", "-q", "-m", "B decorative rules only");
+  const decorativeSha = git(local, "rev-parse", "HEAD");
+
+  const { findUnresolvedConflictMarkers } = await import("../adapters/git-worktree.js");
+  assert.deepEqual(
+    await findUnresolvedConflictMarkers({ repo: local, baseSha, headSha: decorativeSha }),
+    [],
+    "decorative/indented/prefixed marker-like lines are not reported"
+  );
+
+  // The NOT-1507 shape: such a head imports through the runner attempt
+  // import instead of a conflict_markers rejection.
+  const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
+  git(local, "push", "-q", origin, `HEAD:${runnerRef}`);
+  const imported = await importRunnerAttemptForCheckout({
+    checkout: { kind: "legacy_local", repoPath: local, identity: null },
+    ref: runnerRef,
+    expectedIssueId: issueId,
+    expectedAttemptId: "attempt-1",
+    expectedBaseSha: baseSha,
+    expectedHeadSha: decorativeSha,
+    realBranch: "issue-1",
+  });
+  assert.equal(imported.ok, true, `decorative-only head imports (${JSON.stringify(imported)})`);
+  assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), decorativeSha);
+
+  // A real block, each marker alone at the start of its line, still rejects.
+  fs.appendFileSync(
+    path.join(local, "board.sh"),
+    `${lt} HEAD\nours\n${eq}\ntheirs\n${gt} topic\n`
+  );
+  git(local, "add", ".");
+  git(local, "commit", "-q", "-m", "C real conflict block");
+  const realSha = git(local, "rev-parse", "HEAD");
+  const realFindings = await findUnresolvedConflictMarkers({ repo: local, baseSha, headSha: realSha });
+  assert.ok(
+    realFindings.includes("board.sh") && realFindings.every((f) => f.endsWith("board.sh")),
+    `a real conflict block is still reported (got ${JSON.stringify(realFindings)})`
+  );
+  git(local, "push", "-q", "-f", origin, `HEAD:${runnerRef}`);
+  // The commit above moved this checkout's issue-1; put it back at the last
+  // imported head so the rejection below is what (not) advances it.
+  git(local, "reset", "-q", "--hard", decorativeSha);
+  const rejected = await importRunnerAttemptForCheckout({
+    checkout: { kind: "legacy_local", repoPath: local, identity: null },
+    ref: runnerRef,
+    expectedIssueId: issueId,
+    expectedAttemptId: "attempt-1",
+    expectedBaseSha: baseSha,
+    expectedHeadSha: realSha,
+    realBranch: "issue-1",
+  });
+  assert.equal(rejected.ok, false, "the marked head must not import");
+  if (!rejected.ok) assert.equal(rejected.code, "conflict_markers");
+  assert.equal(git(local, "rev-parse", "refs/heads/issue-1"), decorativeSha, "rejection never advances the real branch");
+});
+
 // ---------------------------------------------------------------------------
 // NOT-356: the `base_advanced` entry — no merge failure triggered it; Dealer just
 // merged a sibling PR and the probe says this idle PR now conflicts.
