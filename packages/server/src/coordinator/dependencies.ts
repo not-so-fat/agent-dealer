@@ -378,4 +378,40 @@ export function unsatisfiedBlockerReason(blockers: BlockerState[]): string | nul
   return `Blocked by ${ids.join(", ")}`;
 }
 
+/** NOT-1465: a dealer-linked blocker that can never satisfy its dependent. */
+export interface DeadBlockerRef {
+  /** Linear identifier of the blocker (e.g. `NOT-123`). */
+  identifier: string;
+  /** Dealer status of the deciding (newest) pass — `closed` for a dead blocker. */
+  dealerStatus: string;
+  /** Linear id of the blocker ticket, as served in the snapshot. */
+  blockerId: string;
+}
+
+/**
+ * NOT-1465: the subset of `blockers` that permanently prevents admission — dealer-linked
+ * (the blocker resolves to local issues), every dealer pass terminal, and none of them
+ * `done` (merged). This is exactly the `blockerVerdict` unsatisfied-forever case: an
+ * active pass can still land, a merged pass satisfies, and an *unlinked* blocker is
+ * satisfied by its Linear state — none of those ask for a human decision. The verdict
+ * rule itself is unchanged (NOT-104/NOT-141); this only names the hopeless subset so
+ * admission can surface it instead of parking silently forever.
+ */
+export function deadBlockers(blockers: BlockerState[]): DeadBlockerRef[] {
+  const dead: DeadBlockerRef[] = [];
+  for (const blocker of blockers) {
+    if (!blocker.id) continue;
+    const dealerPasses = listIssuesByExternalId("linear", blocker.id);
+    if (dealerPasses.length === 0) continue;
+    if (dealerPasses.some((issue) => !isTerminalIssueStatus(issue.status))) continue;
+    if (dealerPasses.some((issue) => issue.status === "done")) continue;
+    dead.push({
+      identifier: blocker.identifier,
+      dealerStatus: dealerPasses[0]!.status,
+      blockerId: blocker.id,
+    });
+  }
+  return dead;
+}
+
 export const DEPENDENCY_STATE_UNAVAILABLE = "dependency state unavailable";
