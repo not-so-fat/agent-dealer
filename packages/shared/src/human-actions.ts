@@ -39,6 +39,14 @@ export const HumanActionType = z.enum([
    * `waive` (explicit waiver, note required, recorded as a workflow event), or
    * `repair` (another developer round with the note threaded to its prompt). */
   "operator_verification",
+  /** NOT-1465: a queued issue's Dealer-linked `blocks` blocker ended `closed` without
+   * merging, so the dependent can never be admitted (blockerVerdict releases a
+   * dealer-linked blocker only on `done`). Raised by the admission pass on the
+   * *dependent*, naming the dead blocker(s) and their Dealer status; the recovery is
+   * the operator's — re-run the blocker (a fresh pass) or drop the `blocks` relation
+   * in Linear. Resolving records which recovery was taken and never touches the
+   * dependent's workflow (same dedicated-resolver pattern as `muse_capability`). */
+  "blocked_by_closed_blocker",
 ]);
 export type HumanActionType = z.infer<typeof HumanActionType>;
 

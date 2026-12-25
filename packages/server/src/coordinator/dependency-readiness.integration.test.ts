@@ -19,6 +19,7 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-no
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
+const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
 const { enqueueIssue, getQueuedEntryForIssue, listQueuedEntries } = await import(
   "../repository/queue-entries.js"
@@ -183,6 +184,56 @@ test("satisfaction (decision 2): unlinked blocker needs completed/canceled; deal
   getDb().prepare("UPDATE issues SET status = 'closed' WHERE id = ?").run(abandoned.id);
   assert.equal(await admitNext(), null, "dealer `closed` is not `done` either");
   assert.equal(waitReason(downstream.id), "Blocked by NOT-AB");
+});
+
+test("NOT-1465: a blocker closed without merging opens exactly one human action on the dependent; a merged done blocker admits with none", async () => {
+  const openActionsFor = (issueId: string) =>
+    listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+
+  // B still active (non-terminal): A stays queued and gets no action.
+  const blockerIssue = seedIssue({ source: "linear", externalId: "lin-n1465-b" });
+  const dependent = seedIssue({ source: "linear", externalId: "lin-n1465-a" });
+  enqueueIssue(dependent.id);
+  provideBlockers({
+    "lin-n1465-a": [
+      blocker({ id: "lin-n1465-b", identifier: "NOT-B1465", stateName: "In Progress", stateType: "started" }),
+    ]});
+
+  assert.equal(await admitNext(), null, "active blocker still parks the dependent");
+  assert.equal(getQueuedEntryForIssue(dependent.id)?.state, "queued");
+  assert.equal(openActionsFor(dependent.id).length, 0, "an active blocker asks for no decision");
+
+  // B ends `closed` without a merge: every dealer pass is terminal and none is `done`, so
+  // the dependent can never be admitted — one admission pass opens exactly one action on A
+  // naming B, and a re-run opens no second while the first is open.
+  getDb().prepare("UPDATE issues SET status = 'closed' WHERE id = ?").run(blockerIssue.id);
+  assert.equal(await admitNext(), null, "closed-without-merge still does not satisfy the blocker");
+  assert.equal(getQueuedEntryForIssue(dependent.id)?.state, "queued");
+  const opened = openActionsFor(dependent.id);
+  assert.equal(opened.length, 1, "exactly one open human action on the dependent");
+  const text = `${opened[0]!.reason} ${opened[0]!.question} ${opened[0]!.evidenceJson ?? ""}`;
+  assert.match(text, /NOT-B1465/, "the action names the blocker identifier");
+  assert.match(text, /closed/, "the action names the blocker's Dealer status");
+
+  assert.equal(await admitNext(), null);
+  assert.equal(openActionsFor(dependent.id).length, 1, "a re-run opens no second action while the first is open");
+  assert.equal(listHumanActionsForIssue(dependent.id).length, 1);
+
+  // B `done` (merged): A is admitted and gets no action (fresh fixture, so no stale action
+  // from the closed sub-case above can mask the count).
+  resetTables();
+  const mergedBlocker = seedIssue({ source: "linear", externalId: "lin-n1465-b2" });
+  const dependent2 = seedIssue({ source: "linear", externalId: "lin-n1465-a2" });
+  enqueueIssue(dependent2.id);
+  provideBlockers({
+    "lin-n1465-a2": [
+      blocker({ id: "lin-n1465-b2", identifier: "NOT-B1465", stateName: "Done", stateType: "completed" }),
+    ]});
+  getDb().prepare("UPDATE issues SET status = 'done' WHERE id = ?").run(mergedBlocker.id);
+
+  assert.equal((await admitNext())?.issueId, dependent2.id, "a merged blocker admits the dependent");
+  assert.equal(getIssue(dependent2.id)!.status, "developing");
+  assert.equal(listHumanActionsForIssue(dependent2.id).length, 0, "a satisfied blocker opens no action");
 });
 
 test("NOT-141: a blocker's live pass decides; a merged pass only answers once none is live", async () => {
