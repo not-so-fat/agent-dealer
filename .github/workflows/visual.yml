@@ -205,29 +205,32 @@ jobs:
       - name: Upload head screenshots
         if: always()
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: ui-screenshots
           path: ui-screenshots/*.png
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
       - name: Upload baseline screenshots
         if: always()
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: ui-baseline
           path: ui-baseline/*.png
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
       - name: Upload diff and summary
         if: always()
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: ui-diff
           path: ui-diff/**
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
       - name: Stop servers and clean up base worktree
         if: always()
