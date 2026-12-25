@@ -53,7 +53,6 @@ import { RunnerSilence } from "./session-timeouts.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
@@ -64,6 +63,7 @@ import {
   importRunnerAttemptForCheckout,
   type IssueRepoResolution,
 } from "../adapters/managed-repo.js";
+import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
 import {
   RUNNER_PLACEMENT_METADATA_KEY,
   RUNNER_REQUIRED_PLACEMENT,
@@ -1276,6 +1276,78 @@ export interface LocalRunnerJobClientOpts {
   runGit?: unknown;
   /** Claim poll cadence while idle (default 100ms). */
   pollMs?: number;
+  /** NOT-1471: the standalone Deck key — one Agent Deck key whose deck
+   * list covers every agent's deck. Default: `AGENT_DEALER_DECK_KEY` in
+   * the client environment (`~/.agent-dealer/.env` in production). The
+   * key is stored only in the local dispatcher's key store and reaches
+   * the worker on the claim; it never rides the wire job. */
+  deckKey?: string;
+  /** NOT-1471: Deck MCP endpoint for the local worker's Deck binding.
+   * Default: Dealer's own Deck MCP URL (`getAgentDeckMcpUrl()`). */
+  deckMcpUrl?: string;
+}
+
+/** NOT-1471: where standalone Dealer reads its one Agent Deck key. */
+export const DEALER_DECK_KEY_ENV = "AGENT_DEALER_DECK_KEY";
+
+/**
+ * NOT-1471: Deck scope variables a standalone worker must never inherit
+ * from Dealer's own process env. When Dealer itself runs inside a Deck
+ * session (started from a leader/worker shell), `AGENT_DECK_ID` /
+ * `AGENT_DECK_WORKSPACE_ROOT` name THAT session's deck — inheriting them
+ * bound the worker to the wrong deck. The launch adapter sets the
+ * correct job-scope values itself from the job spec; these names are
+ * scrubbed from the parent env handed to discovery/adapters so the
+ * inherited values can never win.
+ */
+export const STANDALONE_DECK_SCOPE_ENV_KEYS = [
+  "AGENT_DECK_ID",
+  "AGENT_DECK_DECK_ID",
+  "AGENT_DECK_WORKSPACE",
+  "AGENT_DECK_WORKSPACE_ROOT",
+  "AGENT_DECK_RUN_TOKEN",
+] as const;
+
+export function scrubStandaloneDeckScopeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const scrubbed: NodeJS.ProcessEnv = { ...env };
+  for (const key of STANDALONE_DECK_SCOPE_ENV_KEYS) delete scrubbed[key];
+  return scrubbed;
+}
+
+/**
+ * NOT-1471: the configured standalone Deck key — explicit option first,
+ * then `AGENT_DEALER_DECK_KEY` in the client environment. Null when unset
+ * (blank counts as unset). The value is a secret: callers must never log
+ * it or place it on the wire job/prompt/events.
+ */
+export function resolveStandaloneDeckKey(opts: LocalRunnerJobClientOpts = {}): string | null {
+  const direct = typeof opts.deckKey === "string" ? opts.deckKey.trim() : "";
+  if (direct) return direct;
+  const env = opts.parentEnv ?? process.env;
+  const fromEnv = typeof env[DEALER_DECK_KEY_ENV] === "string" ? env[DEALER_DECK_KEY_ENV]!.trim() : "";
+  return fromEnv || null;
+}
+
+/**
+ * NOT-1471: standalone Dealer has no Deck key for the job's deck. The
+ * attempt is refused before any CLI launch — launching anyway would bind
+ * whatever deck the host's Agent Deck defaults to, which is how the
+ * 1.8.0 smoke silently ran against the wrong deck. The message names
+ * the deck UUID and the fix; it never carries key material (there is
+ * none configured).
+ */
+export class StandaloneDeckKeyMissingError extends Error {
+  readonly code = "deck_key_missing";
+  readonly deckId: string;
+  constructor(deckId: string) {
+    super(
+      `deck_key_missing: standalone Dealer holds no Deck key for deck ${deckId}; ` +
+      `set ${DEALER_DECK_KEY_ENV} in Dealer's environment (e.g. ~/.agent-dealer/.env) to an Agent Deck key ` +
+      `whose deck list covers ${deckId} — refusing to launch a worker bound to Agent Deck's default deck`
+    );
+    this.name = "StandaloneDeckKeyMissingError";
+    this.deckId = deckId;
+  }
 }
 
 interface LocalRunnerRuntime {
@@ -1367,15 +1439,20 @@ export function defaultLocalRunnerCredentialProvider(env: NodeJS.ProcessEnv): (r
 
 async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<LocalRunnerRuntime> {
   assertLocalRunnerNodeSupported();
-  const [jobsMod, leasesMod, nodeMod, adaptersMod, workspaceMod, protocolMod] = await Promise.all([
+  const [jobsMod, leasesMod, nodeMod, adaptersMod, workspaceMod, protocolMod, serviceMod] = await Promise.all([
     importRunnerModule("@not-so-fat/agent-runner/jobs"),
     importRunnerModule("@not-so-fat/agent-runner/leases"),
     importRunnerModule("@not-so-fat/agent-runner/node"),
     importRunnerModule("@not-so-fat/agent-runner/adapters"),
     importRunnerModule("@not-so-fat/agent-runner/workspace"),
     importRunnerModule("@not-so-fat/agent-runner/protocol"),
+    importRunnerModule("@not-so-fat/agent-runner/service"),
   ]);
-  const parentEnv = opts.parentEnv ?? process.env;
+  // NOT-1471: scrub Dealer's own Deck scope env before it reaches
+  // capability discovery or any launch adapter — inherited
+  // AGENT_DECK_ID / AGENT_DECK_WORKSPACE_ROOT would bind the worker to
+  // Dealer's deck instead of the job's deck.
+  const parentEnv = scrubStandaloneDeckScopeEnv(opts.parentEnv ?? process.env);
   const rootDir = opts.rootDir ?? path.join(getDataDir(), "runner-local");
   const scratchRoot = path.join(rootDir, "scratch");
   fs.mkdirSync(scratchRoot, { recursive: true });
@@ -1410,9 +1487,55 @@ async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<
     scratchRoot,
   });
   const workers = new Map<string, any>();
+  // NOT-1471: the local worker's Deck binding. The endpoint is Dealer's
+  // own Deck MCP URL, resolved through agent-runner's endpoint resolver
+  // (which normalizes it to .../mcp); `nodeDeckOptions` then supplies
+  // the per-job Deck launch entry (job deck + workspace scope headers,
+  // Authorization bearer template when the claim carries the key) and
+  // the pre-launch bind check that runs before any CLI spawn. Without
+  // these options the CLI fell back to the host's global agent-deck
+  // registration and bound Agent Deck's default deck.
+  const deckMcpUrl = opts.deckMcpUrl ?? getAgentDeckMcpUrl();
+  const deckEndpoint =
+    typeof serviceMod?.resolveNodeDeckEndpoint === "function"
+      ? serviceMod.resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: deckMcpUrl })
+      : null;
   const workerFor = (runtime: string): any => {
     let worker = workers.get(runtime);
     if (!worker) {
+      const deckOptions: Record<string, any> =
+        deckEndpoint && typeof serviceMod?.nodeDeckOptions === "function"
+          ? { ...serviceMod.nodeDeckOptions(runtime, deckEndpoint) }
+          : {};
+      // Name the deck on a refused bind: Deck's own refusal text (already
+      // key-sanitized by agent-runner) rarely states which deck was
+      // refused, and the attempt must say. The key value is never added.
+      if (typeof deckOptions.deckPreflightFor === "function") {
+        const innerPreflightFor = deckOptions.deckPreflightFor as (ctx: any) => any;
+        deckOptions.deckPreflightFor = (ctx: any) => {
+          const deckClient = innerPreflightFor(ctx);
+          const innerVerify = typeof deckClient?.verify === "function" ? deckClient.verify.bind(deckClient) : null;
+          if (innerVerify) {
+            deckClient.verify = async (verifyOpts: any) => {
+              try {
+                return await innerVerify(verifyOpts);
+              } catch (err: any) {
+                const deckId = ctx?.deckId ?? ctx?.job?.deckId ?? "unknown";
+                const named = `deck ${deckId}: ${String(err?.deckMessage ?? err?.message ?? err)}`;
+                try {
+                  err.message = named;
+                  err.deckMessage = named;
+                } catch {
+                  // The worker's failure path re-reads reason text; a
+                  // frozen error object keeps its original message.
+                }
+                throw err;
+              }
+            };
+          }
+          return deckClient;
+        };
+      }
       worker = nodeMod.createLocalWorker({
         pullNode: pull,
         adapter: adaptersMod.createLaunchAdapter(runtime, { parentEnv }),
@@ -1420,6 +1543,7 @@ async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<
         workspaces: [scratchRoot],
         scratchRoot,
         workspacePreparer,
+        ...deckOptions,
         capabilityCheck: (spec: any) => {
           let missing = adaptersMod.missingCapabilities(
             adaptersMod.capabilityStringsForView(capabilitiesView),
@@ -1514,22 +1638,21 @@ export function createLocalRunnerJobClient(opts: LocalRunnerJobClientOpts = {}):
     localStandalone: true,
     async submit(job) {
       const wire = toRunnerWireJob(job);
+      const deckId = String(wire.deckId);
+      // NOT-1471: standalone Dealer binds the local worker with its one
+      // configured Deck key. No key configured -> refuse BEFORE the
+      // runtime starts or any CLI launches: a keyless launch bound
+      // Agent Deck's default deck instead of the agent's deck. The key
+      // is stored only in the local dispatcher's key store (read fresh
+      // onto each claim); it never rides the wire job, prompt or events.
+      const deckKey = resolveStandaloneDeckKey(opts);
+      if (!deckKey) throw new StandaloneDeckKeyMissingError(deckId);
       rememberSubmittedJob(job);
       const rt = await runtime();
-      const deckId = String(wire.deckId);
-      // The in-process dispatcher's submit door requires a standing Deck
-      // key's presence for the job's deck. Standalone Dealer is the
-      // dispatcher's only owner on this host and configures no Deck
-      // endpoint for the local worker, so Dealer seeds its own presence
-      // key (generated here, stored only in the local dispatcher DB);
-      // nothing leaves the host with it.
       try {
-        if (typeof rt.dispatcher.hasDeckKey === "function" && !rt.dispatcher.hasDeckKey(deckId)) {
-          rt.dispatcher.setDeckKey({ deckId, key: `dealer-local-${randomUUID()}` });
-        }
-      } catch {
-        // Seeding is best-effort here; the submit below surfaces the
-        // dispatcher's own coded refusal if presence is still missing.
+        rt.dispatcher.setDeckKey({ deckId, key: deckKey });
+      } catch (err) {
+        throw localRunnerError(err, job.jobId);
       }
       try {
         // NOT-1458: stage the developer job's frozen ticket files with the
