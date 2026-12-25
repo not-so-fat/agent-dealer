@@ -1975,6 +1975,15 @@ test("NOT-358: POST /api/issues/:id/park parks cap waits, and rejects anything e
   assert.equal(startWorkflow(live.id).ok, true);
   const liveItem = claimWorkItem("route-test", { leaseMs: 60_000 })!;
   assert.equal(liveItem.issueId, live.id);
+  // NOT-1466: Muse Dev is never an automatic developer fallback, so the
+  // cap reroute below needs a non-Muse fallback (the builtins have no Deck
+  // and the only other decked profiles in this file are muse_code) to land
+  // in the rerouted `developing` state the park-rejection assertions check.
+  createAgent({
+    name: `not358-codex-fallback-${Math.random()}`,
+    runtime: "codex_local",
+    deckId: "00000000-0000-4000-a000-000000000099",
+  });
   await applyCompletion(liveItem.id, liveItem.leaseToken!, {
     kind: "usage_capped",
     until: new Date(Date.now() + 300_000).toISOString(),

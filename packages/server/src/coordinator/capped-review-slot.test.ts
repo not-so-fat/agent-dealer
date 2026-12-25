@@ -889,3 +889,54 @@ test("NOT-1454: with every developer candidate capped, unhealthy or excluded the
   assert.equal(deferredEvents.length, 1, "today's worker.deferred usage_capped event is written");
   assert.equal(countOccupyingIssues(), 1, "a deferred developer keeps its admission slot");
 });
+
+test("NOT-1466: a capped developer never automatically falls back to Muse Dev — it defers unchanged", async () => {
+  const until = new Date(Date.now() + 2 * 3_600_000).toISOString();
+  // Ember, Claude, Codex and Cursor accounts are all capped; the only
+  // healthy, uncapped developer candidate left is Muse Dev.
+  recordEmberCap(until);
+  recordRuntimeAvailability({ runtime: "claude_code", unavailableUntil: until, reason: "claude_code usage capped — NOT-1466 test" });
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: until, reason: "codex_local usage capped — NOT-1466 test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: until, reason: "cursor_local usage capped — NOT-1466 test" });
+  const { issueId, item, emberDev, claudeRev } = developingWithPendingCappedDeveloper("muse-fallback");
+  const museDev = createAgent({ name: `Muse Dev NOT-1466`, runtime: "muse_code", deckId: DECK });
+  // Muse Dev is healthy, so on the pre-fix code it is health-checked and
+  // selected as the fallback; record every developer health consultation.
+  const developerHealthConsultations: string[] = [];
+  setAdmissionHealthCheckerForTests(async (agent, role) => {
+    if (role === "developer") developerHealthConsultations.push(agent.id);
+    return agent.id === museDev.id
+      ? { ok: true }
+      : { ok: false, reason: `developer unhealthy: ${agent.name} — NOT-1466 test gate` };
+  });
+
+  let developerCalls = 0;
+  registerEffectHandler("developer", async () => {
+    developerCalls += 1;
+    return { kind: "no_pr" as const };
+  });
+
+  await runCoordinatorTick({ leaseOwner: "not1466-muse-fallback" });
+  await drainCoordinator();
+
+  assert.equal(
+    developerHealthConsultations.includes(museDev.id),
+    false,
+    "Muse Dev was never health-checked as an automatic developer fallback"
+  );
+  assert.equal(developerCalls, 0, "no session spawns when no candidate qualifies");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.developerAgentId, emberDev.id, "assignment is unchanged — never Muse Dev");
+  assert.equal(issue.reviewerAgentId, claudeRev.id, "reviewer assignment is unchanged");
+  assert.equal(issue.status, "developing", "the issue defers exactly as today");
+  assert.equal(reassignedEvents(issueId).length, 0, "no reassignment event is written");
+
+  const deferred = getWorkItem(item.id)!;
+  assert.equal(deferred.status, "pending", "the claimed item defers back to pending");
+  assert.equal(deferred.availableAt, until, "deferred until the cap reset");
+  assert.equal(deferred.attemptCount, 0, "the deferral spends no claim attempt");
+  const error = JSON.parse(deferred.errorJson!) as { kind?: string; until?: string; reason?: string };
+  assert.equal(error.kind, "usage_capped");
+  assert.equal(error.until, until);
+  assert.equal(error.reason, EMBER_CAP_REASON);
+});
