@@ -83,6 +83,24 @@ async function buildApp() {
   return app;
 }
 
+test("GET /api/issues polls omit info request logs while other routes still log", async (t) => {
+  const logs: string[] = [];
+  const stream = { write(chunk: string) { logs.push(String(chunk)); return true; } };
+  const app = Fastify({ logger: { level: "info", stream } });
+  t.after(() => app.close());
+  await registerIssueRoutes(app);
+
+  const control = await app.inject("/api/issues/recent-repos");
+  assert.equal(control.statusCode, 200);
+  assert.match(logs.join(""), /incoming request/);
+  assert.match(logs.join(""), /request completed/);
+
+  logs.length = 0;
+  const poll = await app.inject("/api/issues?page=1&limit=50");
+  assert.equal(poll.statusCode, 200);
+  assert.doesNotMatch(logs.join(""), /incoming request|request completed/);
+});
+
 test("POST /api/issues creates an issue, GET lists it", async () => {
   const app = await buildApp();
   const createRes = await app.inject({
