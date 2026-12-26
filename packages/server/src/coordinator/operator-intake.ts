@@ -12,6 +12,11 @@ import { BUILTIN_AGENT_EMBER_DEV_ID, type Issue, type OperatorFollowUpProposal }
 import { getAgent } from "../repository/agents.js";
 import { createIssue, getIssue } from "../repository/issues.js";
 import { linearGraphqlRequest } from "../adapters/linear-graphql.js";
+import {
+  withLinearHeadroom,
+  type LinearGraphqlFn,
+  type LinearHeadroomConfig,
+} from "../adapters/linear-headroom.js";
 
 export interface OperatorIntakeRequest {
   parent: Issue;
@@ -146,9 +151,12 @@ async function assignFollowUpTitle(req: OperatorIntakeRequest, child: LinearChil
 }
 
 /** The Linear issue created by an earlier attempt with this key (null when none exists yet). */
-async function findLinearChild(id: string): Promise<LinearChild | null> {
+async function findLinearChild(
+  id: string,
+  graphql: LinearGraphqlFn = linearGraphqlRequest
+): Promise<LinearChild | null> {
   try {
-    const data = (await linearGraphqlRequest({
+    const data = (await graphql({
       operation: "operatorFollowUpLookup",
       query: `query Existing($id: String!) { issue(id: $id) { id identifier url parent { identifier } } }`,
       variables: { id },
@@ -162,12 +170,24 @@ async function findLinearChild(id: string): Promise<LinearChild | null> {
   }
 }
 
-async function createLinearChild(req: OperatorIntakeRequest): Promise<LinearChild> {
+export interface CreateLinearChildOpts {
+  /** Test seam: defaults to the real Linear GraphQL transport. */
+  graphql?: LinearGraphqlFn;
+  nowMs?: number;
+  headroom?: Partial<LinearHeadroomConfig>;
+  log?: (line: string) => void;
+}
+
+export async function createLinearChild(
+  req: OperatorIntakeRequest,
+  opts: CreateLinearChildOpts = {}
+): Promise<LinearChild> {
+  const graphql = opts.graphql ?? linearGraphqlRequest;
   // Replay after a crash between issueCreate and the Dealer child: reuse, never re-create.
-  const prior = await findLinearChild(req.idempotencyKey);
+  const prior = await findLinearChild(req.idempotencyKey, graphql);
   if (prior) return prior;
   const parentRef = req.parent.externalId!;
-  const parentData = (await linearGraphqlRequest({
+  const parentData = (await graphql({
     operation: "operatorFollowUpParent",
     query: `query Parent($id: String!) { issue(id: $id) { id identifier team { id } } }`,
     variables: { id: parentRef },
@@ -175,26 +195,37 @@ async function createLinearChild(req: OperatorIntakeRequest): Promise<LinearChil
   })) as { issue?: { id: string; identifier: string; team?: { id: string } | null } | null };
   const parent = parentData?.issue;
   if (!parent?.team?.id) throw new Error(`Linear parent ${parentRef} not found`);
-  const created = (await linearGraphqlRequest({
-    operation: "operatorFollowUpCreate",
-    query: `mutation Create($input: IssueCreateInput!) {
-      issueCreate(input: $input) { success issue { id identifier url parent { identifier } } }
-    }`,
-    variables: {
-      input: {
-        // Client-chosen id = the persisted idempotency key (Linear accepts a UUID v4 here).
-        id: req.idempotencyKey,
-        teamId: parent.team.id,
-        parentId: parent.id,
-        title: req.kind === "follow_up" ? followUpSubject(req.proposal.title, parent.identifier) : req.proposal.title,
-        description: `${childDescription(req)}\n\nAcceptance criteria:\n${childAcceptanceCriteria(req)}`,
+  const doCreate = async (): Promise<LinearChild> => {
+    const created = (await graphql({
+      operation: "operatorFollowUpCreate",
+      query: `mutation Create($input: IssueCreateInput!) {
+        issueCreate(input: $input) { success issue { id identifier url parent { identifier } } }
+      }`,
+      variables: {
+        input: {
+          // Client-chosen id = the persisted idempotency key (Linear accepts a UUID v4 here).
+          id: req.idempotencyKey,
+          teamId: parent.team!.id,
+          parentId: parent.id,
+          title: req.kind === "follow_up" ? followUpSubject(req.proposal.title, parent.identifier) : req.proposal.title,
+          description: `${childDescription(req)}\n\nAcceptance criteria:\n${childAcceptanceCriteria(req)}`,
+        },
       },
-    },
-    timeoutMs: 15_000,
-  })) as { issueCreate?: { success: boolean; issue?: LinearChild | null } };
-  const issue = created?.issueCreate?.issue;
-  if (!created?.issueCreate?.success || !issue) throw new Error("Linear issueCreate did not return an issue");
-  return issue;
+      timeoutMs: 15_000,
+    })) as { issueCreate?: { success: boolean; issue?: LinearChild | null } };
+    const issue = created?.issueCreate?.issue;
+    if (!created?.issueCreate?.success || !issue) throw new Error("Linear issueCreate did not return an issue");
+    return issue;
+  };
+  // NOT-1562: keep >= minFree Linear slots free before filing (archiving the
+  // oldest eligible Done/Canceled issues), and on USAGE_LIMIT_EXCEEDED run one
+  // more archive pass and retry the create exactly once, inside withLinearHeadroom.
+  return withLinearHeadroom(doCreate, {
+    graphql,
+    ...(opts.nowMs != null ? { nowMs: opts.nowMs } : {}),
+    ...(opts.headroom ? { config: opts.headroom } : {}),
+    ...(opts.log ? { log: opts.log } : {}),
+  });
 }
 
 export const realOperatorIntake: OperatorIntake = {
