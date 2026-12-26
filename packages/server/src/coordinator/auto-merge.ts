@@ -48,10 +48,17 @@ import {
   resolveHumanAction,
 } from "../repository/human-actions.js";
 import {
+  MERGE_CONFLICT_FILES_EVIDENCE_KEY,
   MERGE_FAILURE_EVIDENCE_KEY,
   MERGE_FAILURE_RESPONSE_OPTIONS,
   STALE_BASE_EVIDENCE_KEY,
 } from "./human-resolution.js";
+import {
+  runMergeBatch,
+  type MergeBatchEvaluation,
+  type MergeBatchMember,
+  type MergeBatchSeams,
+} from "./merge-batch.js";
 import {
   isMergeConflictFailure,
   runMergeConflictSync,
@@ -84,6 +91,7 @@ import {
   type VisualEvidenceHold,
 } from "./reviewer-visual-evidence.js";
 import {
+  mergeTreeMatchesHeadTree,
   promoteAndAwaitReadyCi,
   READY_CI_DEFAULT_STALL_TIMEOUT_MS,
   type ReadyCiGateOpts,
@@ -341,13 +349,27 @@ export function recordMergeApproval(input: {
  * routed to a fresh review whose approval records a new one.
  */
 export function readMergeApproval(issueId: string, workflowInstanceId: string): { headSha: string } | null {
+  const detail = readMergeApprovalDetail(issueId, workflowInstanceId);
+  return detail ? { headSha: detail.headSha } : null;
+}
+
+/** NOT-1543: like {@link readMergeApproval} plus the approval source (the
+ * speculative batch lands only operator-sourced successors on carry-over;
+ * reviewer/final_review approvals always re-review a synced head). */
+export function readMergeApprovalDetail(
+  issueId: string,
+  workflowInstanceId: string
+): { headSha: string; source: MergeApprovalSource } | null {
   const events = listWorkflowEventsForIssue(issueId);
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
     if (e.workflowInstanceId !== workflowInstanceId || e.type !== "auto_merge.approved") continue;
     try {
-      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown };
-      return typeof payload.headSha === "string" && payload.headSha ? { headSha: payload.headSha } : null;
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown; source?: unknown };
+      if (typeof payload.headSha !== "string" || !payload.headSha) return null;
+      const source: MergeApprovalSource =
+        payload.source === "final_review" || payload.source === "operator" ? payload.source : "reviewer";
+      return { headSha: payload.headSha, source };
     } catch {
       return null;
     }
@@ -618,12 +640,28 @@ function syncPushedCleanHead(
         outcome?: unknown;
         approvedHeadSha?: unknown;
         headSha?: unknown;
+        speculative?: unknown;
+        speculativePredecessors?: unknown;
       };
       if (
         payload.outcome === "rereview_queued" &&
         payload.approvedHeadSha === approvedHeadSha &&
         payload.headSha === headSha
       ) {
+        // NOT-1543: a speculative sync's head also contains its batch
+        // predecessors' changes, which the carry-over approval never
+        // covered. The proof only counts once every predecessor has
+        // actually landed (its issue is done) — until then the synced
+        // head must not merge on this approval, and the caller keeps its
+        // operator hold / serial path instead.
+        if (payload.speculative === true) {
+          const predecessors = payload.speculativePredecessors;
+          if (!Array.isArray(predecessors) || predecessors.length === 0) continue;
+          const landed = predecessors.every(
+            (pre) => typeof pre === "string" && getIssue(pre)?.status === "done"
+          );
+          if (!landed) continue;
+        }
         return true;
       }
     } catch {
@@ -1098,6 +1136,25 @@ async function mergeSiteStaleBase(
     return handleReadyOutcome(issue, workflowInstanceId, approvalHeadSha, ready);
   }
   if (ancestorExit === 1) {
+    // NOT-1543: the latest base tip is not an ancestor, but merging it into
+    // the approved head may still produce exactly the head's tree (a
+    // speculatively synced head against a predecessor's squash landing).
+    // Landing then produces the tested tree, so re-run the ready gate —
+    // which applies the same equivalence and re-checks required workflows
+    // for the new tip — instead of forcing a sync + CI cycle with an
+    // identical result tree. This is the last look: a base landing after
+    // this check changes the merge result and the next read routes stale.
+    const matches = await mergeTreeMatchesHeadTree({
+      cwd,
+      baseSha: fresh.sha,
+      headSha: approvalHeadSha,
+      timeoutMs: GH_MERGE_TIMEOUT_MS,
+    }).catch(() => null);
+    if (matches === true) {
+      const gate = readyCiGateOverride ?? promoteAndAwaitReadyCi;
+      const ready = await gate(readyOptions(issue, workflowInstanceId, cwd, approvalHeadSha));
+      return handleReadyOutcome(issue, workflowInstanceId, approvalHeadSha, ready);
+    }
     return handleStaleBase(issue, workflowInstanceId, approvalHeadSha, fresh.sha);
   }
   return {
@@ -1130,16 +1187,27 @@ export type AutoMergeFinalizeResult = {
 const finalizeInflight = new Map<string, Promise<AutoMergeFinalizeResult>>();
 
 /**
- * NOT-1422: per-canonical-repository FIFO tails for finalizeAutoMerge.
- * Distinct issues landing in the same repository serialize here (sync →
- * CI → merge) before any base work starts, so a sibling cannot validate
- * against the main tip its predecessor is about to move and spend the
- * 1-of-1 post-approval sync budget on a base that is already stale.
- * Unrelated repositories chain on different tails and proceed in
- * parallel. Same-issue callers never reach the queue — they coalesce on
- * `finalizeInflight` above, so one issue holds exactly one queue slot.
+ * NOT-1422 + NOT-1543: per-canonical-repository finalize queues. Distinct
+ * issues on one repository never land out of submission order: the queue
+ * processor takes every registered sibling as one batch, evaluates their
+ * integration states concurrently (NOT-1543 speculative batch — see
+ * merge-batch.ts), and lands strictly in order; anything the batch cannot
+ * prove falls back to the serial finalize inside the same batch turn, so
+ * a sibling still cannot validate against (or land on) a main tip its
+ * predecessor has not produced yet. Unrelated repositories drain on
+ * different queues in parallel. Same-issue callers never reach the queue
+ * — they coalesce on `finalizeInflight` above, so one issue holds exactly
+ * one queue slot. Waiting spends no post-approval sync budget: the budget
+ * is charged only by an actual pushed sync, which runs strictly after a
+ * member's batch turn begins.
  */
-const finalizeRepoTails = new Map<string, Promise<void>>();
+interface FinalizeRegistration {
+  issueId: string;
+  resolve: (result: AutoMergeFinalizeResult) => void;
+  reject: (error: unknown) => void;
+}
+
+const finalizeRepoQueues = new Map<string, { waiting: FinalizeRegistration[]; processing: boolean }>();
 
 /** Canonical repository key for the NOT-1422 queue: the portable managed
  * identity (case-insensitive) for managed issues, the realpath of the
@@ -1176,33 +1244,314 @@ function canonicalAutoMergeRepoKey(issueId: string): string {
 }
 
 /**
- * NOT-1422: admit `work` FIFO behind every previously submitted finalize
- * for the same canonical repository. Registration is synchronous, so
- * back-to-back `finalizeAutoMerge` calls queue in submission order. The
- * stored tail never rejects (it swallows `work`'s outcome after `work`'s
- * own promise settles for its caller), so the next sibling is admitted on
- * every exit — success, escalation result, or throw — and a rejected
- * predecessor cannot poison the chain. Waiting spends no post-approval
- * sync budget: the budget is only charged by an actual pushed sync inside
- * `runMergeConflictSync`, which runs strictly after admission.
+ * NOT-1422: register a finalize for FIFO admission on its repository
+ * queue. Registration is synchronous, so back-to-back `finalizeAutoMerge`
+ * calls queue in submission order. The processor settles every
+ * registration on every exit — success, escalation result, or throw — so
+ * a rejected predecessor cannot poison the queue behind it.
  */
-function enqueueFinalizeForRepo(
+function enqueueFinalizeForRepo(repoKey: string, registration: FinalizeRegistration): void {
+  let queue = finalizeRepoQueues.get(repoKey);
+  if (!queue) {
+    queue = { waiting: [], processing: false };
+    finalizeRepoQueues.set(repoKey, queue);
+  }
+  queue.waiting.push(registration);
+  if (!queue.processing) {
+    queue.processing = true;
+    void processFinalizeQueue(repoKey, queue);
+  }
+}
+
+async function processFinalizeQueue(
   repoKey: string,
-  work: () => Promise<AutoMergeFinalizeResult>
-): Promise<AutoMergeFinalizeResult> {
-  const previous = finalizeRepoTails.get(repoKey) ?? Promise.resolve();
-  const run = previous.then(work);
-  const tail: Promise<void> = run.then(
-    () => undefined,
-    () => undefined
-  );
-  finalizeRepoTails.set(repoKey, tail);
-  void tail.then(() => {
-    if (finalizeRepoTails.get(repoKey) === tail) {
-      finalizeRepoTails.delete(repoKey);
+  queue: { waiting: FinalizeRegistration[]; processing: boolean }
+): Promise<void> {
+  try {
+    // NOT-1543: yield one macrotask so siblings submitted back-to-back in
+    // the same burst (several approvals landing together) register before
+    // the batch snapshot. A lone finalize pays one event-loop turn, never
+    // a CI cycle; siblings arriving later simply form the next batch.
+    await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    for (;;) {
+      const batch = queue.waiting.splice(0, queue.waiting.length);
+      // No await between this empty check and `processing = false` in the
+      // finally below, so no registration can interleave and wedge the
+      // queue: arrivals during `processFinalizeBatch` land in `waiting`
+      // and are taken by the next iteration.
+      if (batch.length === 0) break;
+      await processFinalizeBatch(batch);
     }
+  } catch (err) {
+    // processFinalizeBatch settles every registration itself; this guard
+    // only keeps the processor from wedging if settling ever threw.
+    console.error("[auto-merge] finalize queue processor failed", repoKey, err);
+    for (const stale of queue.waiting.splice(0, queue.waiting.length)) {
+      stale.reject(err);
+    }
+  } finally {
+    queue.processing = false;
+    if (queue.waiting.length > 0) {
+      queue.processing = true;
+      void processFinalizeQueue(repoKey, queue);
+    } else if (finalizeRepoQueues.get(repoKey) === queue) {
+      finalizeRepoQueues.delete(repoKey);
+    }
+  }
+}
+
+/** Run one batch serially through the finalize body, settling each member
+ * independently (a throw rejects only its own promise, as the old FIFO
+ * tail did). */
+async function processFinalizeBatchSerially(
+  batch: FinalizeRegistration[],
+  once: (issueId: string) => Promise<AutoMergeFinalizeResult>
+): Promise<void> {
+  for (const registration of batch) {
+    try {
+      registration.resolve(await once(registration.issueId));
+    } catch (err) {
+      registration.reject(err);
+    }
+  }
+}
+
+async function processFinalizeBatch(batch: FinalizeRegistration[]): Promise<void> {
+  const once = finalizeOnceForTests ?? finalizeAutoMergeOnce;
+  // A lone finalize, and any run under the lifecycle test seam, keeps the
+  // exact pre-batch path.
+  if (batch.length === 1 || finalizeOnceForTests) {
+    await processFinalizeBatchSerially(batch, once);
+    return;
+  }
+  let outcomes: Array<{ status: "result"; result: AutoMergeFinalizeResult } | { status: "error"; error: unknown }> | null = null;
+  try {
+    outcomes = await runEligibleSpeculativeBatch(
+      batch.map((r) => r.issueId),
+      once
+    );
+  } catch {
+    outcomes = null;
+  }
+  if (!outcomes) {
+    await processFinalizeBatchSerially(batch, once);
+    return;
+  }
+  batch.forEach((registration, i) => {
+    const outcome = outcomes![i]!;
+    if (outcome.status === "result") registration.resolve(outcome.result);
+    else registration.reject(outcome.error);
   });
-  return run;
+}
+
+/** One batch member with everything the production seams need. */
+interface SpeculativeBatchMember extends MergeBatchMember {
+  issue: Issue;
+  instanceId: string;
+  headSha: string;
+  branch: string;
+  prNumber: number;
+  baseBranch: string;
+  repo: string;
+}
+
+/**
+ * NOT-1543: build the cumulative speculative integration in `cwd` —
+ * merge-tree each approved head into the running integration commit (in
+ * merge order), then commit-tree the result. Purely local: no push, no
+ * CI. Returns the integration prefix sha for every member index
+ * (`prefixBases[i]` is the integration through member i-1, with index 0 =
+ * the current base tip) and how many leading members merged cleanly; the
+ * first conflict ends eligibility there.
+ */
+async function buildSpeculativeIntegration(
+  cwd: string,
+  baseTip: string,
+  heads: readonly string[]
+): Promise<{ eligibleCount: number; prefixBases: string[] }> {
+  const prefixBases = [baseTip];
+  let integration = baseTip;
+  for (let k = 0; k < heads.length; k++) {
+    let tree: string | null = null;
+    try {
+      const { stdout } = await run("git", ["merge-tree", "--write-tree", integration, heads[k]!], {
+        cwd,
+        encoding: "utf8",
+        timeout: GH_MERGE_TIMEOUT_MS,
+      });
+      tree = stdout.split("\n")[0]?.trim() || null;
+    } catch {
+      // Exit 1 (conflicts) or any other failure: this member and its
+      // dependents are not eligible — the serial path owns them.
+      return { eligibleCount: k, prefixBases };
+    }
+    if (!tree) return { eligibleCount: k, prefixBases };
+    try {
+      const { stdout } = await run(
+        "git",
+        [
+          "-c",
+          "user.name=Agent Dealer",
+          "-c",
+          "user.email=agent-dealer@localhost",
+          "commit-tree",
+          tree,
+          "-p",
+          integration,
+          "-p",
+          heads[k]!,
+          "-m",
+          `dealer speculative integration through batch member ${k + 1}`,
+        ],
+        { cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS }
+      );
+      integration = stdout.trim();
+      if (!integration) return { eligibleCount: k, prefixBases };
+    } catch {
+      return { eligibleCount: k, prefixBases };
+    }
+    prefixBases.push(integration);
+  }
+  return { eligibleCount: heads.length, prefixBases };
+}
+
+/**
+ * NOT-1543: run one registered same-repository batch through the
+ * speculative scheduler, or return null when the batch is not eligible
+ * (any member unparked, unapproved, branchless, on a different base
+ * branch, or with a moved head; a non-production merge/gate seam; git
+ * reads unavailable) — the caller then runs the serial finalize, which
+ * owns every one of those cases exactly as before.
+ */
+async function runEligibleSpeculativeBatch(
+  issueIds: readonly string[],
+  once: (issueId: string) => Promise<AutoMergeFinalizeResult>
+): Promise<Array<
+  { status: "result"; result: AutoMergeFinalizeResult } | { status: "error"; error: unknown }
+> | null> {
+  // Production seams only: the batch's safety proofs (ready gate, checks
+  // poll, pinned merge) are the real ones. Test fakes keep the serial
+  // path they were written against.
+  if (mergePrImpl !== realMergePr || readyCiGateOverride) return null;
+
+  const members: SpeculativeBatchMember[] = [];
+  let cwd: string | null = null;
+  let baseBranch: string | null = null;
+  for (const issueId of issueIds) {
+    const issue = getIssue(issueId);
+    if (!issue || issue.status !== "final_review" || !issue.branch || issue.prNumber == null) return null;
+    const instance = getActiveWorkflowInstance(issueId);
+    if (!instance) return null;
+    const approval = readMergeApprovalDetail(issueId, instance.id);
+    if (!approval) return null;
+    if (baseBranch === null) baseBranch = issue.baseBranch;
+    else if (issue.baseBranch !== baseBranch) return null;
+    const resolved = resolveAutoMergeCwd(issue.repo);
+    if (!resolved.ok) return null;
+    if (cwd === null) cwd = resolved.cwd;
+    else if (resolved.cwd !== cwd) return null;
+    if (members.some((m) => m.branch === issue.branch)) return null;
+    members.push({
+      issueId,
+      approvalSource: approval.source,
+      issue,
+      instanceId: instance.id,
+      headSha: approval.headSha,
+      branch: issue.branch,
+      prNumber: issue.prNumber,
+      baseBranch: issue.baseBranch,
+      repo: issue.repo,
+    });
+  }
+  if (!cwd || !baseBranch || members.length === 0) return null;
+
+  // Fresh tips: the batch evaluates against the exact heads that were
+  // approved. Any moved branch disqualifies the batch (the serial path
+  // routes the move to re-review as today).
+  const baseTipResult = await fetchRemoteBase(cwd, baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+  if (!baseTipResult?.ok) return null;
+  const baseTip = baseTipResult.sha;
+  for (const m of members) {
+    const tip = await fetchRemoteBase(cwd, m.branch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+    if (!tip?.ok || tip.sha !== m.headSha) return null;
+  }
+
+  let built: { eligibleCount: number; prefixBases: string[] } | null = null;
+  const seams: MergeBatchSeams<SpeculativeBatchMember, AutoMergeFinalizeResult, MergeBatchEvaluation> = {
+    buildIntegration: async (batchMembers) => {
+      built = await buildSpeculativeIntegration(
+        cwd!,
+        baseTip,
+        batchMembers.map((m) => m.headSha)
+      );
+      return { eligibleCount: built.eligibleCount };
+    },
+    evaluateFirst: async (m) => {
+      const fresh = getIssue(m.issueId) ?? m.issue;
+      const gate = readyCiGateOverride ?? promoteAndAwaitReadyCi;
+      const ready = await gate(readyOptions(fresh, m.instanceId, cwd!, m.headSha));
+      const ok = ready.kind === "proceed" && (ready.headSha === null || ready.headSha === m.headSha);
+      return {
+        ready: ok,
+        syncedHeadSha: m.headSha,
+        reason: ok ? undefined : `ready gate: ${ready.kind}`,
+      };
+    },
+    evaluateSpeculative: async (m, index) => {
+      const fresh = getIssue(m.issueId) ?? m.issue;
+      const prefixBase = built?.prefixBases[index];
+      if (!prefixBase) return { ready: false, reason: "no integration prefix built" };
+      let outcome: Awaited<ReturnType<typeof runMergeConflictSync>>;
+      try {
+        outcome = await runMergeConflictSync({
+          issueId: m.issueId,
+          instanceId: m.instanceId,
+          repo: m.repo,
+          branch: m.branch,
+          baseBranch: m.baseBranch,
+          prNumber: m.prNumber,
+          mergeReason: "speculative merge-batch integration with the approved predecessors",
+          mergePr: checkedSyncRetry(fresh, m.instanceId),
+          approvedHeadSha: m.headSha,
+          speculativeBaseSha: prefixBase,
+          speculativePredecessorIssueIds: members.slice(0, index).map((p) => p.issueId),
+        });
+      } catch (err) {
+        return { ready: false, reason: `speculative sync threw: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      if (outcome.outcome === "head_moved" && outcome.checksPassed && outcome.headSha) {
+        return { ready: true, syncedHeadSha: outcome.headSha };
+      }
+      if (outcome.outcome === "repair_queued") {
+        // Speculative mode never queues a conflict repair (conflicts
+        // escalate above); a queued repair here is the post-sync CI repair
+        // for red checks on the synced head.
+        return { ready: false, reason: "checks_failed: post-sync CI repair queued" };
+      }
+      if (outcome.outcome === "escalate") {
+        const conflicted = Array.isArray(outcome.evidence[MERGE_CONFLICT_FILES_EVIDENCE_KEY]);
+        return {
+          ready: false,
+          reason: conflicted ? `integration conflict: ${outcome.reason}` : `checks unavailable: ${outcome.reason}`,
+        };
+      }
+      return { ready: false, reason: `speculative sync outcome: ${outcome.outcome}` };
+    },
+    landFirst: (m) => once(m.issueId),
+    landCarriedOver: (m) => once(m.issueId),
+    routeToReview: async (m, evaluation) => {
+      const synced = evaluation.syncedHeadSha;
+      // Already containing the prefix (head unchanged): the recorded
+      // approval still covers this exact head, so the normal finalize —
+      // gate, tree equivalence, pinned merge — owns it.
+      if (!synced || synced === m.headSha) return once(m.issueId);
+      return routeHeadMovedToReview(m.issueId, m.instanceId, m.headSha, synced);
+    },
+    serial: (m) => once(m.issueId),
+    isLanded: (r) => r.issueStatus === "done",
+  };
+
+  return runMergeBatch(members, seams);
 }
 
 /** NOT-356: whether this process is merging the issue's PR right now. */
@@ -1213,7 +1562,7 @@ export function isAutoMergeInFlight(issueId: string): boolean {
 /** Test hook — clear single-flight state between cases. */
 export function clearFinalizeInflightForTests(): void {
   finalizeInflight.clear();
-  finalizeRepoTails.clear();
+  finalizeRepoQueues.clear();
 }
 
 /** Test seam: replace finalizeAutoMergeOnce inside the host-awake hold (lifecycle tests). */
@@ -1235,15 +1584,26 @@ export function finalizeAutoMerge(issueId: string): Promise<AutoMergeFinalizeRes
   const existing = finalizeInflight.get(issueId);
   if (existing) return existing;
 
-  // NOT-1422: distinct issues in one canonical repository are admitted
-  // FIFO before any base work (ready gate, base sync, pinned merge), so
-  // each sibling starts against the latest main its predecessor landed.
-  // The queue slot is registered synchronously here — before the
-  // host-awake hold's first await — preserving submission order for
-  // back-to-back calls. Same-issue reuse above means one issue, one slot.
-  const queued = enqueueFinalizeForRepo(canonicalAutoMergeRepoKey(issueId), () =>
-    (finalizeOnceForTests ?? finalizeAutoMergeOnce)(issueId)
-  );
+  // NOT-1422 + NOT-1543: distinct issues in one canonical repository are
+  // admitted in submission order before any base work (ready gate, base
+  // sync, pinned merge), so each sibling starts against the latest main
+  // its predecessor landed; siblings registered together form one
+  // speculative batch (see processFinalizeQueue). The queue slot is
+  // registered synchronously here — before the host-awake hold's first
+  // await — preserving submission order for back-to-back calls.
+  // Same-issue reuse above means one issue, one slot.
+  let settleRegistration!: {
+    resolve: (result: AutoMergeFinalizeResult) => void;
+    reject: (error: unknown) => void;
+  };
+  const queued = new Promise<AutoMergeFinalizeResult>((resolve, reject) => {
+    settleRegistration = { resolve, reject };
+  });
+  enqueueFinalizeForRepo(canonicalAutoMergeRepoKey(issueId), {
+    issueId,
+    resolve: settleRegistration.resolve,
+    reject: settleRegistration.reject,
+  });
 
   // NOT-369: hold idle-sleep for the merge/publish step; release when it settles.
   const promise = runHeldWork(async () => queued).finally(() => {
@@ -2245,19 +2605,26 @@ export function listStrandedAutoMerges(): Issue[] {
 export async function recoverStrandedAutoMerges(): Promise<{ finalized: string[]; errors: string[] }> {
   const finalized: string[] = [];
   const errors: string[] = [];
-  for (const issue of listStrandedAutoMerges()) {
-    try {
-      const result = await finalizeAutoMerge(issue.id);
+  // NOT-1543: submit every stranded park first, then await them together,
+  // so same-repository siblings register in one burst and the per-repo
+  // queue can evaluate them as one speculative batch instead of paying a
+  // serial base-sync + CI cycle per recovered PR. Submission order (the
+  // merge order) is the list order either way.
+  const stranded = listStrandedAutoMerges();
+  const settled = await Promise.allSettled(stranded.map((issue) => finalizeAutoMerge(issue.id)));
+  settled.forEach((outcome, i) => {
+    const issue = stranded[i]!;
+    if (outcome.status === "fulfilled") {
       finalized.push(issue.id);
-      if (result.triggerReflect) {
+      if (outcome.value.triggerReflect) {
         void import("./reflect-trigger.js").then(({ triggerIssueReflect }) =>
           triggerIssueReflect(issue.id).catch(() => {})
         );
       }
-    } catch (err) {
-      errors.push(`${issue.id}: ${String(err)}`);
-      console.error("[coordinator] recoverStrandedAutoMerges", issue.id, err);
+    } else {
+      errors.push(`${issue.id}: ${String(outcome.reason)}`);
+      console.error("[coordinator] recoverStrandedAutoMerges", issue.id, outcome.reason);
     }
-  }
+  });
   return { finalized, errors };
 }
