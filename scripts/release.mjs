@@ -112,7 +112,8 @@ function stubChangelog(version, summary, prevTag) {
   const text = fs.readFileSync(file, "utf8");
   const subjects = out("git", ["log", `${prevTag}..HEAD`, "--format=%s"]).split("\n").filter(Boolean);
   if (!subjects.length) die(`no commits since ${prevTag}`);
-  const date = new Date().toISOString().slice(0, 10);
+  // sv-SE uses YYYY-MM-DD. Keep the release day in Pacific time across DST changes.
+  const date = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Los_Angeles" });
   const section = `## Unreleased\n\n## ${version} — ${date}\n\n${summary}\n\n### Changes\n\n${subjects.map((s) => `- ${s}`).join("\n")}\n`;
   if (!text.includes("## Unreleased\n")) die("CHANGELOG.md has no '## Unreleased' heading");
   fs.writeFileSync(file, text.replace("## Unreleased\n", section));
