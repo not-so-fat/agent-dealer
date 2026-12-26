@@ -96,6 +96,12 @@ test("serve turn returns transcript, tools, usage, and confirmed model", async (
   } finally {
     await host.shutdown();
   }
+  // No explicit usage/read here. Shutdown must finish the passive write
+  // before the next test clears the shared snapshot table.
+  assert.deepEqual(
+    listCapacitySnapshots("muse_code").map((w) => w.windowKey).sort(),
+    ["rolling_all_models", "weekly_all_models"]
+  );
 });
 
 test("session/start carries model, denyUnmatched approval, workspace, UUIDv7 commandIds", async () => {

@@ -320,6 +320,7 @@ export class MuseCapacityHost {
   private dead = true;
   private starting: Promise<boolean> | null = null;
   private inflightRead: Promise<MuseHostReadOutcome> | null = null;
+  private readonly usageWrites = new Set<Promise<void>>();
   private pending = new Map<string, PendingRead>();
   /** Live execution-turn subscribers (turn/completed, item/*, ...). */
   private notifWaiters = new Set<HostNotificationWaiter>();
@@ -500,17 +501,22 @@ export class MuseCapacityHost {
       if (msg.method === MSP_USAGE_CHANGED) {
         // Passive observation from real provider traffic on this host —
         // ingest immediately, newest-observedAtMs-wins.
-        void ingestMuseUsagePayload(msg.params ?? null, {
+        const epoch = this.connectionEpoch;
+        const write = ingestMuseUsagePayload(msg.params ?? null, {
           evidenceRef: museEvidenceRef("changed"),
         })
           .then((outcome) => {
             // A changed-notification that wrote rows means this host has
             // observed traffic: it is worth holding open.
-            if (outcome.written.length > 0) this.observedOnConnection = true;
+            if (epoch === this.connectionEpoch && outcome.written.length > 0) {
+              this.observedOnConnection = true;
+            }
           })
           .catch(() => {
             // Best-effort: a failed ingest never breaks the connection.
           });
+        this.usageWrites.add(write);
+        void write.then(() => this.usageWrites.delete(write));
       }
       // Execution-turn subscribers (turn/completed, item/*, ...). A waiter
       // that fires is removed; waiters never see each other's messages.
@@ -954,6 +960,9 @@ export class MuseCapacityHost {
     // NOT-728: a bound session's scratch root is deliberately NOT removed here —
     // `completeSession` owns it, so worker debris never outlives the session but
     // a host restart mid-session never deletes it out from under a live turn.
+    // killChild detaches stdout. Drain accepted usage/changed notifications
+    // before callers can reset or close the snapshot database.
+    await Promise.all(this.usageWrites);
     if (!child || child.exitCode !== null) return;
     const closed = await new Promise<boolean>((resolve) => {
       if (child.exitCode !== null) {
