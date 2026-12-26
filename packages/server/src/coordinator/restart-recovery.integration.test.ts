@@ -28,8 +28,14 @@ process.env.COORDINATOR_LEASE_MS = "60000";
 const { migrate, getDb } = await import("../db/index.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { createIssue } = await import("../repository/issues.js");
-const { createWorkerSession, startSession, recordSessionProcess, listWorkerSessionsForIssue } =
-  await import("../repository/worker-sessions.js");
+const {
+  createWorkerSession,
+  startSession,
+  recordSessionProcess,
+  listWorkerSessionsForIssue,
+  getWorkerSession,
+  patchRunningSession,
+} = await import("../repository/worker-sessions.js");
 const { getWorkItem, listWorkItemsForIssue, claimWorkItem, bindWorkItemSession } = await import(
   "../repository/work-items.js"
 );
@@ -416,7 +422,13 @@ const { createHumanAction, listHumanActionsForIssue } = await import("../reposit
 const { getActiveWorkflowInstance, listWorkflowEventsForIssue } = await import(
   "../repository/workflow-events.js"
 );
-const { parkUnverifiableStartupWorkers, reconcileInFlightIssues, setRecoveryRemoteForTests } = await import("./recovery.js");
+const {
+  parkUnverifiableStartupWorkers,
+  reconcileInFlightIssues,
+  setRecoveryRemoteForTests,
+  stopAllHeldWorkerReattach,
+} = await import("./recovery.js");
+const { deriveLiveProgressFromLog } = await import("./session-progress.js");
 // NOT-1315: the "live" fixture is a Runner attempt (persisted job id), so its
 // lease is held on Runner evidence; the dead/unknown fixtures stay legacy.
 const { persistRunnerState, setRunnerJobClientForTests } = await import("./runner-spawn.js");
@@ -838,6 +850,160 @@ test("NOT-779: a CI wait persists the PR identity, so a restart mid-wait reconci
   assert.deepEqual(gh.views, [77]);
   assert.deepEqual(gh.lists, [], "no branch rediscovery needed");
   assert.equal(activeItems(issueId).length, 1);
+});
+
+// =====================================================================================
+// NOT-1544: a held worker is reattached after a Dealer restart — same Runner job,
+// same worker session, fresh output advancing heartbeat / liveProgress / transcript
+// exactly once, with no second Runner submission, even across repeated reconciliation.
+// =====================================================================================
+
+test("NOT-1544: after restart a held Runner job's fresh output advances heartbeat, liveProgress and transcript on the original session", async () => {
+  const gh = isolate();
+  void gh;
+  const prevPoll = process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS;
+  process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS = "10";
+
+  // --- Lifetime 1: a running Runner attempt with a persisted cursor + transcript. ---
+  const { issueId, itemId, sessionId } = leasedAttempt(0);
+  const jobId = `dealer:${sessionId}`;
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-held-log-"));
+  const logPath = path.join(logDir, "session.ndjson");
+  let toolUseSeq = 0;
+  const markerLine = (marker: string) =>
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        content: [
+          { type: "tool_use", id: `tu-${++toolUseSeq}`, name: "Bash", input: { command: `echo ${marker}` } },
+        ],
+      },
+    });
+  fs.writeFileSync(logPath, markerLine("marker-before-restart") + "\n");
+  patchRunningSession(sessionId, { logPath });
+  persistRunnerState(sessionId, { jobId, cursor: 1, state: "running" });
+  // A heartbeat frozen at restart time: any advance must come from the reattach.
+  getDb()
+    .prepare("UPDATE worker_sessions SET heartbeat_at = ? WHERE id = ?")
+    .run("2020-01-01T00:00:00.000Z", sessionId);
+  const submissions = { count: 1 }; // lifetime 1 submitted the job exactly once
+  const events: Array<{ seq: number; chunk: string }> = [
+    { seq: 1, chunk: markerLine("marker-before-restart") },
+  ];
+  let nextSeq = 2;
+  const emit = (marker: string) => events.push({ seq: nextSeq++, chunk: markerLine(marker) });
+  setRunnerJobClientForTests({
+    async submit() {
+      submissions.count += 1;
+      throw new Error("NOT-1544: reattach must never resubmit");
+    },
+    async get(id, cursor) {
+      const fresh = events.filter((e) => e.seq > cursor);
+      return {
+        jobId: id,
+        status: "running" as const,
+        cursor: fresh.length ? fresh[fresh.length - 1]!.seq : cursor,
+        events: fresh,
+        queuedAtRunner: null,
+        result: null,
+        error: null,
+      };
+    },
+    async cancel() {},
+  });
+
+  const occurrences = (marker: string) =>
+    (fs.readFileSync(logPath, "utf8").match(new RegExp(marker, "g")) ?? []).length;
+  const waitFor = async (cond: () => boolean, label: string): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      if (cond()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.fail(`NOT-1544 timed out waiting for ${label}; transcript=${JSON.stringify(fs.readFileSync(logPath, "utf8"))}`);
+  };
+
+  try {
+    // --- Restart Dealer: drop the DB handle; the next reads reopen persisted state. ---
+    restart();
+    parkUnverifiableStartupWorkers();
+    const reconciled = await reconcileInFlightIssues({ startupId: "boot-1544" });
+    assert.equal(verdictFor(reconciled, issueId), "held_worker", "persisted Runner job classifies as held_worker");
+    assert.equal(getWorkItem(itemId)!.status, "leased");
+
+    // Fresh output after restart, then a repeated reconciliation pass.
+    emit("marker-alpha");
+    await waitFor(() => occurrences("marker-alpha") === 1, "marker-alpha appended exactly once after restart");
+
+    const again = await reconcileInFlightIssues({ startupId: "boot-1544" });
+    assert.equal(verdictFor(again, issueId), "held_worker");
+
+    const session = getWorkerSession(sessionId)!;
+    assert.equal(session.status, "running");
+    assert.ok(
+      Date.parse(session.heartbeatAt!) > Date.parse("2020-01-01T00:00:00.000Z"),
+      `heartbeatAt must advance after reattach, got ${session.heartbeatAt}`
+    );
+    assert.match(deriveLiveProgressFromLog(logPath) ?? "", /marker-alpha/, "liveProgress reflects the new output");
+    assert.equal(occurrences("marker-alpha"), 1, "no replayed transcript entry on repeated reconciliation");
+    assert.equal(occurrences("marker-before-restart"), 1, "pre-restart transcript is not replayed");
+    assert.equal(readCursor(sessionId), 2);
+    assert.equal(submissions.count, 1, "exactly one Runner submission across both Dealer lifetimes");
+    assert.deepEqual(
+      listWorkerSessionsForIssue(issueId).map((s) => s.id),
+      [sessionId],
+      "still exactly the original worker session"
+    );
+    const heartbeatAfterAlpha = session.heartbeatAt!;
+    const itemAfterAlpha = getWorkItem(itemId)!;
+    assert.equal(itemAfterAlpha.status, "leased");
+    assert.equal(itemAfterAlpha.workerSessionId, sessionId);
+
+    // A recovery pass over the expired lease consumes the next marker itself and
+    // reattaches the consumer: stop the loop and expire the lease deterministically
+    // so the recovery branch (not a background poll) is the thing under test.
+    emit("marker-beta");
+    stopAllHeldWorkerReattach();
+    getDb()
+      .prepare("UPDATE work_items SET lease_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 1_000).toISOString(), itemId);
+    const recovered = await recoverCoordinator({ now: Date.now() + 1_000, clockJump: null });
+    assert.ok(recovered.heldAlive.includes(itemId), "repeated recovery still holds the same lease");
+    assert.equal(occurrences("marker-beta"), 1, "recovery consumed marker-beta exactly once");
+    assert.match(deriveLiveProgressFromLog(logPath) ?? "", /marker-beta/, "liveProgress reflects marker-beta");
+    assert.equal(readCursor(sessionId), 3);
+    assert.equal(submissions.count, 1, "recovery held the job without resubmitting it");
+    const heartbeatAfterBeta = getWorkerSession(sessionId)!.heartbeatAt!;
+    assert.ok(Date.parse(heartbeatAfterBeta) >= Date.parse(heartbeatAfterAlpha));
+
+    // Ongoing updates: a third marker after recovery keeps advancing every observable
+    // through the reattached consumer.
+    emit("marker-gamma");
+    await waitFor(() => occurrences("marker-gamma") === 1, "marker-gamma appended exactly once after recovery");
+    assert.match(deriveLiveProgressFromLog(logPath) ?? "", /marker-gamma/, "liveProgress moves on to the newest output");
+    assert.ok(
+      Date.parse(getWorkerSession(sessionId)!.heartbeatAt!) >= Date.parse(heartbeatAfterBeta),
+      "heartbeatAt keeps advancing (never regresses) with ongoing output"
+    );
+    assert.equal(occurrences("marker-alpha"), 1);
+    assert.equal(occurrences("marker-beta"), 1);
+    assert.equal(occurrences("marker-gamma"), 1);
+    assert.equal(readCursor(sessionId), 4);
+    assert.equal(submissions.count, 1, "still one total Runner submission");
+    assert.deepEqual(listWorkerSessionsForIssue(issueId).map((s) => s.id), [sessionId]);
+
+    function readCursor(id: string): number {
+      const row = getWorkerSession(id)!;
+      const meta = JSON.parse(row.metadataJson ?? "{}") as Record<string, unknown>;
+      assert.equal(meta.runnerJobId, jobId, "same Runner job ID throughout");
+      return meta.runnerCursor as number;
+    }
+  } finally {
+    stopAllHeldWorkerReattach?.();
+    setRunnerJobClientForTests(null);
+    if (prevPoll === undefined) delete process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS;
+    else process.env.AGENT_DEALER_RUNNER_POLL_INTERVAL_MS = prevPoll;
+  }
 });
 
 after(() => {
