@@ -101,6 +101,8 @@ function fakeGh(opts: {
   ancestry?: { tip?: string | null; ancestor?: boolean | null };
   /** Ancestry answers once the PR is no longer draft (promotion landed a base). */
   ancestryAfterReady?: { tip?: string | null; ancestor?: boolean | null };
+  /** NOT-1543: tree-equivalence answer for an ancestry miss; null (default when the ancestry seam is present) = undeterminable. */
+  treeMatches?: boolean | null;
   /** Throw once this many post-ready reads have succeeded (unreadable API after promotion). */
   listThrowsAfterReady?: number;
   /** Required (non-path-filtered) ready workflows by name; defaults to CI only. */
@@ -169,6 +171,10 @@ function fakeGh(opts: {
             log.push(`isAncestor ${ancestor} in ${descendant}`);
             const now = !state.draft && opts.ancestryAfterReady ? opts.ancestryAfterReady : opts.ancestry;
             return now?.ancestor === undefined ? true : now!.ancestor;
+          },
+          async mergeResultTreeMatchesHead({ baseSha, headSha }: { baseSha: string; headSha: string }) {
+            log.push(`mergeResultTreeMatchesHead ${baseSha} in ${headSha}`);
+            return opts.treeMatches ?? null;
           },
         }
       : {}),
@@ -963,6 +969,12 @@ test("NOT-1050: base advancing during promotion returns base_stale before any wa
   );
   assert.equal(log.filter((l) => l.startsWith("sleep")).length, 0, "no wait slept on the stale head");
   assert.ok(log.some((l) => l.startsWith("isAncestor base-tip-2 in abc123")), "post-promotion ancestry was re-read");
+  // NOT-1543: an undeterminable tree equivalence (null) keeps the
+  // NOT-1050 stale verdict — it must not degrade into an unknown hold.
+  assert.ok(
+    log.some((l) => l.startsWith("mergeResultTreeMatchesHead base-tip-2 in abc123")),
+    "tree equivalence was consulted on the ancestry miss"
+  );
   assert.equal(getIssue(issueId)!.status, "needs_human");
   assert.match(getIssue(issueId)!.currentIntent ?? "", /could not sync/);
 });
