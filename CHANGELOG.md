@@ -4,6 +4,16 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.10.2 — 2026-12-26
+
+Dealer restarts reattach held workers to their running Runner job
+
+### Changes
+
+- Observe Muse child close concurrently with passive usage writes (#442)
+- Reattach held Runner workers after Dealer restart (NOT-1544) (#443)
+- Remove hardcoded co-author from release commits (#441)
+
 ## 1.10.1 — 2026-12-25
 
 Issue-list polls no longer flood the server log
