@@ -6,7 +6,7 @@
 // retries the create exactly once. All Linear traffic is faked in memory —
 // no network calls.
 
-import { test } from "node:test";
+import { test, before, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,7 +17,12 @@ delete process.env.AGENT_DEALER_LINEAR_ISSUE_CAP;
 delete process.env.AGENT_DEALER_LINEAR_MIN_FREE;
 delete process.env.AGENT_DEALER_LINEAR_ARCHIVE_MIN_AGE_DAYS;
 
-const { createLinearChild } = await import("./operator-intake.js");
+const { createLinearChild, realOperatorIntake } = await import("./operator-intake.js");
+const { createIssue, getIssue } = await import("../repository/issues.js");
+const { migrate } = await import("../db/index.js");
+
+// The realOperatorIntake.file tests below persist Dealer issues.
+before(() => migrate());
 
 const NOW = Date.parse("2026-12-26T12:00:00.000Z");
 const DAY = 86_400_000;
@@ -39,9 +44,10 @@ function fakeIssue(
   identifier: string,
   stateType: string,
   closedDaysAgo: number | null,
-  extra: Partial<FakeIssue> = {}
+  extra: Partial<FakeIssue> = {},
+  nowMs: number = NOW
 ): FakeIssue {
-  const closed = closedDaysAgo == null ? null : iso(NOW - closedDaysAgo * DAY);
+  const closed = closedDaysAgo == null ? null : iso(nowMs - closedDaysAgo * DAY);
   return {
     id: `issue-${++seq}-${identifier}`,
     identifier,
@@ -167,28 +173,28 @@ function req(idempotencyKey: string) {
 }
 
 /** 245 unarchived: 30 completed 4–10d ago (NOT-101 oldest), 10 completed 1d ago, 20 open, 185 recent filler. */
-function crowdedIssues(): { issues: FakeIssue[]; oldIdentifiers: string[]; recentIdentifiers: string[]; openIdentifiers: string[] } {
+function crowdedIssues(nowMs: number = NOW): { issues: FakeIssue[]; oldIdentifiers: string[]; recentIdentifiers: string[]; openIdentifiers: string[] } {
   const issues: FakeIssue[] = [];
   const oldIdentifiers: string[] = [];
   for (let i = 0; i < 30; i++) {
     const identifier = `NOT-${101 + i}`;
     oldIdentifiers.push(identifier);
-    issues.push(fakeIssue(identifier, "completed", 10 - i * 0.2));
+    issues.push(fakeIssue(identifier, "completed", 10 - i * 0.2, {}, nowMs));
   }
   const recentIdentifiers: string[] = [];
   for (let i = 0; i < 10; i++) {
     const identifier = `NOT-${201 + i}`;
     recentIdentifiers.push(identifier);
-    issues.push(fakeIssue(identifier, "completed", 1));
+    issues.push(fakeIssue(identifier, "completed", 1, {}, nowMs));
   }
   const openIdentifiers: string[] = [];
   for (let i = 0; i < 20; i++) {
     const identifier = `NOT-${301 + i}`;
     openIdentifiers.push(identifier);
-    issues.push(fakeIssue(identifier, i % 2 ? "started" : "backlog", null));
+    issues.push(fakeIssue(identifier, i % 2 ? "started" : "backlog", null, {}, nowMs));
   }
   for (let i = 0; i < 185; i++) {
-    issues.push(fakeIssue(`NOT-${1001 + i}`, "completed", 1));
+    issues.push(fakeIssue(`NOT-${1001 + i}`, "completed", 1, {}, nowMs));
   }
   assert.equal(issues.length, 245);
   return { issues, oldIdentifiers, recentIdentifiers, openIdentifiers };
@@ -304,4 +310,146 @@ test("NOT-1562 safety: candidates with an unarchived child or a changed state on
   assert.equal(withChild.archivedAt, null);
   assert.equal(flips.archivedAt, null);
   assert.deepEqual(fake.archiveCalls, normal.slice(0, 15), "next oldest eligible issues fill the slots");
+});
+
+// --- Public-surface tests (NOT-1562 red-first) ---------------------------------
+// These drive the pre-existing public entry point, realOperatorIntake.file,
+// with a fake global fetch (the worker-loop.test.ts pattern), so on the base
+// v1.10.3 they fail on the real defect — 0 archive calls / 1 issueCreate —
+// rather than on a missing export. Issue ages are relative to the real clock
+// because file() reads Date.now() internally instead of an injected nowMs.
+
+function makeFakeFetchLinear(opts: { issues: FakeIssue[]; createFailures?: number }) {
+  const archiveCalls: string[] = [];
+  let createCalls = 0;
+  const byId = (id: string) => opts.issues.find((i) => i.id === id);
+  const fetchFn = async (_url: unknown, init?: { body?: unknown }) => {
+    const { query, variables } = JSON.parse(String(init?.body ?? "{}")) as {
+      query: string;
+      variables?: Record<string, unknown>;
+    };
+    const reply = (data: unknown) => Response.json({ data });
+    if (query.includes("HeadroomIssues")) {
+      const unarchived = opts.issues.filter((i) => !i.archivedAt);
+      const first = Number(variables?.first ?? 100);
+      const offset = variables?.after ? Number(variables.after) : 0;
+      const page = unarchived.slice(offset, offset + first);
+      return reply({
+        issues: {
+          nodes: page.map(toNode),
+          pageInfo: { hasNextPage: offset + first < unarchived.length, endCursor: String(offset + first) },
+        },
+      });
+    }
+    if (query.includes("HeadroomIssue(")) {
+      const issue = byId(String(variables?.id));
+      return reply({ issue: issue ? toNode(issue) : null });
+    }
+    if (query.includes("issueArchive")) {
+      const issue = byId(String(variables?.id));
+      if (!issue) throw new Error("archive: unknown issue");
+      issue.archivedAt = iso(Date.now());
+      archiveCalls.push(issue.identifier);
+      return reply({ issueArchive: { success: true, issue: { id: issue.id, identifier: issue.identifier } } });
+    }
+    if (query.includes("query Existing")) return reply({ issue: null });
+    if (query.includes("query Parent")) {
+      return reply({ issue: { id: "parent-uuid", identifier: "NOT-1", team: { id: "team-1" } } });
+    }
+    if (query.includes("issueCreate")) {
+      createCalls += 1;
+      if (createCalls <= (opts.createFailures ?? 0)) {
+        return Response.json({
+          errors: [
+            { message: "USAGE_LIMIT_EXCEEDED: workspace issue limit reached", extensions: { code: "USAGE_LIMIT_EXCEEDED" } },
+          ],
+        });
+      }
+      const input = variables?.input as { id: string };
+      const created = fakeIssue("NOT-999", "unstarted", null, { id: input.id }, Date.now());
+      opts.issues.push(created);
+      return reply({
+        issueCreate: {
+          success: true,
+          issue: { id: created.id, identifier: created.identifier, url: "https://linear.app/x/NOT-999", parent: { identifier: "NOT-1" } },
+        },
+      });
+    }
+    if (query.includes("issueUpdate")) return reply({ issueUpdate: { success: true } });
+    throw new Error(`unexpected Linear query in fake fetch: ${query.slice(0, 120)}`);
+  };
+  return { fetchFn, archiveCalls, createCalls: () => createCalls };
+}
+
+function installFakeFetch(t: TestContext, fetchFn: unknown) {
+  t.mock.method(globalThis, "fetch", fetchFn as never);
+  const oldKey = process.env.LINEAR_API_KEY;
+  process.env.LINEAR_API_KEY = "test";
+  t.after(() => {
+    if (oldKey === undefined) delete process.env.LINEAR_API_KEY;
+    else process.env.LINEAR_API_KEY = oldKey;
+  });
+}
+
+function linearParentIssue() {
+  return createIssue({
+    title: "Parent",
+    acceptanceCriteria: "- [ ] done",
+    repo: "acme/app",
+    developerAgentId: "00000000-0000-4000-a000-000000000001",
+    reviewerAgentId: "00000000-0000-4000-a000-000000000002",
+    baseBranch: "main",
+    maxReviewRounds: 1,
+    maxInfraAttempts: 3,
+    autoMerge: true,
+    source: "linear",
+    externalId: "parent-uuid",
+    externalLabel: "NOT-1",
+    externalUrl: "https://linear.app/x/NOT-1",
+  });
+}
+
+function fileReq(parent: ReturnType<typeof linearParentIssue>) {
+  return {
+    parent,
+    findingKey: "polish",
+    proposal: { title: "Polish thing", description: "", acceptanceCriteria: "- [ ] done" },
+    evidence: "evidence",
+    kind: "follow_up" as const,
+    idempotencyKey: crypto.randomUUID(),
+  };
+}
+
+test("NOT-1562 headroom via realOperatorIntake.file: at 245/250 archives 15 oldest >3-day issues, then creates once", async (t) => {
+  const { issues, oldIdentifiers, recentIdentifiers, openIdentifiers } = crowdedIssues(Date.now());
+  const fake = makeFakeFetchLinear({ issues });
+  installFakeFetch(t as never, fake.fetchFn);
+  const parent = linearParentIssue();
+  const { issueId } = await realOperatorIntake.file(fileReq(parent) as never);
+  assert.equal(fake.createCalls(), 1, "issueCreate called exactly once");
+  assert.deepEqual(fake.archiveCalls, oldIdentifiers.slice(0, 15), "oldest-closed first, exactly 15");
+  for (const id of [...recentIdentifiers, ...openIdentifiers]) {
+    assert.ok(!fake.archiveCalls.includes(id), `${id} must never be archived`);
+  }
+  assert.equal(getIssue(issueId)?.externalLabel, "NOT-999", "Dealer child imported from the created Linear issue");
+});
+
+test("NOT-1562 retry via realOperatorIntake.file: USAGE_LIMIT_EXCEEDED archives once more and retries the create exactly once", async (t) => {
+  const { issues, oldIdentifiers } = crowdedIssues(Date.now());
+  const fake = makeFakeFetchLinear({ issues, createFailures: 1 });
+  installFakeFetch(t as never, fake.fetchFn);
+  const parent = linearParentIssue();
+  let result: { issueId: string } | undefined;
+  let caught: unknown;
+  try {
+    result = await realOperatorIntake.file(fileReq(parent) as never);
+  } catch (err) {
+    caught = err;
+  }
+  // Archive assertions first: on the defect these fail (0 archives, 1 create)
+  // before any success/no-escalation assertion is reached.
+  assert.deepEqual(fake.archiveCalls, oldIdentifiers.slice(0, 15), "one archive pass before the first create");
+  assert.equal(fake.createCalls(), 2, "exactly one retry (2 issueCreate calls in total)");
+  assert.equal(caught, undefined, "filed with no escalation — the create eventually succeeded");
+  assert.equal(getIssue(result!.issueId)?.externalLabel, "NOT-999");
 });
