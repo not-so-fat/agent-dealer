@@ -1636,6 +1636,14 @@ test("Linear follow-up retries title assignment before storing the Dealer draft"
       assert.equal(variables.input.title, "Rename helper");
       return reply({ issueCreate: { success: true, issue: child } });
     }
+    // NOT-1562: createLinearChild now counts unarchived issues for headroom
+    // before issueCreate. An empty workspace means no archiving is needed.
+    if (query.includes("HeadroomIssues")) {
+      return reply({ issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } });
+    }
+    if (query.includes("HeadroomIssue(") || query.includes("issueArchive")) {
+      return reply({ issue: null, issueArchive: { success: true } });
+    }
     assert.match(query, /issueUpdate/);
     assert.equal(variables.id, child.id);
     assert.equal(variables.title, expected);
@@ -1647,6 +1655,107 @@ test("Linear follow-up retries title assignment before storing the Dealer draft"
   assert.equal(getIssue(child.id)!.title, expected);
   assert.equal(creates, 1);
   assert.equal(updates, 2);
+});
+
+// NOT-1562: at the operator-round level, a Linear parent follow-up whose first
+// issueCreate answers USAGE_LIMIT_EXCEEDED is filed after one archive pass and
+// one retry — the round merges with no policy_escalation human action. Uses the
+// real intake (no fake) over a fake fetch, at a faked 245/250 workspace.
+test("NOT-1562: operator round files a Linear follow-up after USAGE_LIMIT_EXCEEDED retry, with no human action", async (t) => {
+  const h = installOperatorHarness();
+  setOperatorIntakeForTests(null); // real intake over the fake fetch below
+  const issueId = createIssue({
+    title: "Operator me",
+    acceptanceCriteria: "- [ ] AC1 works",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 1,
+    maxInfraAttempts: 3,
+    autoMerge: true,
+    source: "linear",
+    externalId: "parent-uuid",
+    externalLabel: "NOT-1245",
+    externalUrl: "https://linear.app/test/NOT-1245",
+  }).id;
+  registerDeveloper(h, () => opHandoff("head2", mixedReport("head2")));
+  registerEffectHandler("reviewer", async () => exhaustedVerdict());
+
+  const oldKey = process.env.LINEAR_API_KEY;
+  process.env.LINEAR_API_KEY = "test";
+  t.after(() => {
+    if (oldKey === undefined) delete process.env.LINEAR_API_KEY;
+    else process.env.LINEAR_API_KEY = oldKey;
+  });
+  const now = Date.now();
+  const day = 86_400_000;
+  interface FakeLinIssue { id: string; identifier: string; stateType: string; completedAt: string | null; archivedAt: string | null }
+  const linIssues: FakeLinIssue[] = [];
+  const oldIdentifiers: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const identifier = `NOT-${101 + i}`;
+    oldIdentifiers.push(identifier);
+    linIssues.push({ id: `lin-${identifier}`, identifier, stateType: "completed", completedAt: new Date(now - (10 - i * 0.2) * day).toISOString(), archivedAt: null });
+  }
+  for (let i = 0; i < 215; i++) {
+    linIssues.push({ id: `lin-filler-${i}`, identifier: `NOT-${1001 + i}`, stateType: "completed", completedAt: new Date(now - day).toISOString(), archivedAt: null });
+  }
+  const archiveCalls: string[] = [];
+  let createCalls = 0;
+  const toLinNode = (i: FakeLinIssue) => ({
+    id: i.id, identifier: i.identifier, archivedAt: i.archivedAt, completedAt: i.completedAt, canceledAt: null,
+    state: { name: i.stateType, type: i.stateType }, children: { nodes: [] },
+  });
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body)) as { query: string; variables?: Record<string, unknown> };
+    const reply = (data: unknown) => Response.json({ data });
+    if (query.includes("HeadroomIssues")) {
+      const unarchived = linIssues.filter((i) => !i.archivedAt);
+      const first = Number(variables?.first ?? 100);
+      const offset = variables?.after ? Number(variables.after) : 0;
+      return reply({
+        issues: {
+          nodes: unarchived.slice(offset, offset + first).map(toLinNode),
+          pageInfo: { hasNextPage: offset + first < unarchived.length, endCursor: String(offset + first) },
+        },
+      });
+    }
+    if (query.includes("HeadroomIssue(")) {
+      const found = linIssues.find((i) => i.id === String(variables?.id));
+      return reply({ issue: found ? toLinNode(found) : null });
+    }
+    if (query.includes("issueArchive")) {
+      const found = linIssues.find((i) => i.id === String(variables?.id))!;
+      found.archivedAt = new Date().toISOString();
+      archiveCalls.push(found.identifier);
+      return reply({ issueArchive: { success: true, issue: { id: found.id, identifier: found.identifier } } });
+    }
+    if (query.includes("query Existing")) return reply({ issue: null });
+    if (query.includes("query Parent")) return reply({ issue: { id: "parent-uuid", identifier: "NOT-1245", team: { id: "team" } } });
+    if (query.includes("issueCreate")) {
+      createCalls += 1;
+      if (createCalls === 1) {
+        return Response.json({ errors: [{ message: "USAGE_LIMIT_EXCEEDED: workspace issue limit reached", extensions: { code: "USAGE_LIMIT_EXCEEDED" } }] });
+      }
+      const input = variables?.input as { id: string };
+      return reply({ issueCreate: { success: true, issue: { id: input.id, identifier: "NOT-1246", url: "https://linear.app/test/NOT-1246", parent: { identifier: "NOT-1245" } } } });
+    }
+    if (query.includes("issueUpdate")) return reply({ issueUpdate: { success: true } });
+    return Response.json({}, { status: 404 });
+  });
+
+  startWorkflow(issueId);
+  await pump();
+
+  assert.equal(getIssue(issueId)!.status, "done", JSON.stringify(listHumanActionsForIssue(issueId).map((a) => a.reason)));
+  assert.equal(listHumanActionsForIssue(issueId).length, 0, "no policy_escalation human action");
+  const summary = operatorRoundSummary(issueId)!;
+  assert.equal(summary.outcome, "merged");
+  assert.equal(summary.followUpIds.length, 1, "the follow-up was filed (after the retry)");
+  assert.equal(getIssue(summary.followUpIds[0]!)!.externalLabel, "NOT-1246");
+  assert.deepEqual(archiveCalls, oldIdentifiers.slice(0, 15), "oldest >3-day completed issues archived first");
+  assert.equal(createCalls, 2, "exactly one retry after USAGE_LIMIT_EXCEEDED");
 });
 
 // NOT-1302 golden: a leased Runner job behind the flag. Queued at the Runner the
