@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.10.1 — 2026-12-25
+
+Issue-list polls no longer flood the server log
+
+### Changes
+
+- Quiet Fastify info logs for issue list polls (#439)
+- Drain passive Muse usage writes before host shutdown resolves (#438)
+
 ## 1.10.0 — 2026-12-25
 
 Approved independent PRs merge as a batch without a serial full-CI cycle each
