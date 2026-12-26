@@ -22,12 +22,13 @@
 // execFile as cwd (Node reports that as misleading `spawn gh ENOENT`). Resolve via
 // classifyIssueRepo → managed/legacy local path first.
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Issue } from "@agent-dealer/shared";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
-import { realGithubAdapter } from "../adapters/github.js";
+import { pollPrChecksDetailed, realGithubAdapter } from "../adapters/github.js";
 import { fetchRemoteBase, listChangedFiles } from "../adapters/git-worktree.js";
 import { getDb } from "../db/index.js";
 import { latestIssueArtifact } from "../repository/artifacts.js";
@@ -48,19 +49,20 @@ import {
   resolveHumanAction,
 } from "../repository/human-actions.js";
 import {
-  MERGE_CONFLICT_FILES_EVIDENCE_KEY,
   MERGE_FAILURE_EVIDENCE_KEY,
   MERGE_FAILURE_RESPONSE_OPTIONS,
   STALE_BASE_EVIDENCE_KEY,
 } from "./human-resolution.js";
 import {
   runMergeBatch,
-  type MergeBatchEvaluation,
   type MergeBatchMember,
   type MergeBatchSeams,
+  type StackEvaluation,
 } from "./merge-batch.js";
 import {
   isMergeConflictFailure,
+  mergeSyncChecksTimeoutMs,
+  mergeSyncConfig,
   runMergeConflictSync,
 } from "./merge-conflict-sync.js";
 import {
@@ -91,8 +93,10 @@ import {
   type VisualEvidenceHold,
 } from "./reviewer-visual-evidence.js";
 import {
+  mergeTreeEqualsTree,
   mergeTreeMatchesHeadTree,
   promoteAndAwaitReadyCi,
+  realReadyCiGh,
   READY_CI_DEFAULT_STALL_TIMEOUT_MS,
   type ReadyCiGateOpts,
   type ReadyCiOutcome,
@@ -349,27 +353,13 @@ export function recordMergeApproval(input: {
  * routed to a fresh review whose approval records a new one.
  */
 export function readMergeApproval(issueId: string, workflowInstanceId: string): { headSha: string } | null {
-  const detail = readMergeApprovalDetail(issueId, workflowInstanceId);
-  return detail ? { headSha: detail.headSha } : null;
-}
-
-/** NOT-1543: like {@link readMergeApproval} plus the approval source (the
- * speculative batch lands only operator-sourced successors on carry-over;
- * reviewer/final_review approvals always re-review a synced head). */
-export function readMergeApprovalDetail(
-  issueId: string,
-  workflowInstanceId: string
-): { headSha: string; source: MergeApprovalSource } | null {
   const events = listWorkflowEventsForIssue(issueId);
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
     if (e.workflowInstanceId !== workflowInstanceId || e.type !== "auto_merge.approved") continue;
     try {
-      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown; source?: unknown };
-      if (typeof payload.headSha !== "string" || !payload.headSha) return null;
-      const source: MergeApprovalSource =
-        payload.source === "final_review" || payload.source === "operator" ? payload.source : "reviewer";
-      return { headSha: payload.headSha, source };
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headSha?: unknown };
+      return typeof payload.headSha === "string" && payload.headSha ? { headSha: payload.headSha } : null;
     } catch {
       return null;
     }
@@ -640,28 +630,12 @@ function syncPushedCleanHead(
         outcome?: unknown;
         approvedHeadSha?: unknown;
         headSha?: unknown;
-        speculative?: unknown;
-        speculativePredecessors?: unknown;
       };
       if (
         payload.outcome === "rereview_queued" &&
         payload.approvedHeadSha === approvedHeadSha &&
         payload.headSha === headSha
       ) {
-        // NOT-1543: a speculative sync's head also contains its batch
-        // predecessors' changes, which the carry-over approval never
-        // covered. The proof only counts once every predecessor has
-        // actually landed (its issue is done) — until then the synced
-        // head must not merge on this approval, and the caller keeps its
-        // operator hold / serial path instead.
-        if (payload.speculative === true) {
-          const predecessors = payload.speculativePredecessors;
-          if (!Array.isArray(predecessors) || predecessors.length === 0) continue;
-          const landed = predecessors.every(
-            (pre) => typeof pre === "string" && getIssue(pre)?.status === "done"
-          );
-          if (!landed) continue;
-        }
         return true;
       }
     } catch {
@@ -1136,14 +1110,19 @@ async function mergeSiteStaleBase(
     return handleReadyOutcome(issue, workflowInstanceId, approvalHeadSha, ready);
   }
   if (ancestorExit === 1) {
-    // NOT-1543: the latest base tip is not an ancestor, but merging it into
-    // the approved head may still produce exactly the head's tree (a
-    // speculatively synced head against a predecessor's squash landing).
-    // Landing then produces the tested tree, so re-run the ready gate —
-    // which applies the same equivalence and re-checks required workflows
-    // for the new tip — instead of forcing a sync + CI cycle with an
-    // identical result tree. This is the last look: a base landing after
-    // this check changes the merge result and the next read routes stale.
+    // NOT-1543: the latest base tip is not an ancestor of the approved
+    // head. Two tree proofs may still authorize the merge, because both
+    // mean landing produces a tree that was already tested:
+    //   1. merging the tip into the head produces exactly the head's
+    //      tree (the head already carries the tip's changes tree-wise);
+    //   2. the speculative batch is landing this member on a stack
+    //      proof, and merging the tip into the head produces exactly
+    //      the tested integration prefix tree for this member.
+    // Either way the ready gate re-runs first (its own ancestry check
+    // applies proof 1; the batch gate wrapper in finalizeAutoMergeOnce
+    // applies proof 2), and this last look re-verifies immediately
+    // before the pinned merge. Anything else — different tree,
+    // conflict, undeterminable — keeps the NOT-1050 stale-base sync.
     const matches = await mergeTreeMatchesHeadTree({
       cwd,
       baseSha: fresh.sha,
@@ -1154,6 +1133,17 @@ async function mergeSiteStaleBase(
       const gate = readyCiGateOverride ?? promoteAndAwaitReadyCi;
       const ready = await gate(readyOptions(issue, workflowInstanceId, cwd, approvalHeadSha));
       return handleReadyOutcome(issue, workflowInstanceId, approvalHeadSha, ready);
+    }
+    const expectedTree = speculativeLandingTrees.get(issue.id);
+    if (expectedTree) {
+      const equals = await mergeTreeEqualsTree({
+        cwd,
+        baseSha: fresh.sha,
+        headSha: approvalHeadSha,
+        expectedTreeSha: expectedTree,
+        timeoutMs: GH_MERGE_TIMEOUT_MS,
+      }).catch(() => null);
+      if (equals === true) return null;
     }
     return handleStaleBase(issue, workflowInstanceId, approvalHeadSha, fresh.sha);
   }
@@ -1185,6 +1175,21 @@ export type AutoMergeFinalizeResult = {
  * for the same issue share one Promise (set synchronously before any await).
  */
 const finalizeInflight = new Map<string, Promise<AutoMergeFinalizeResult>>();
+
+/**
+ * NOT-1543: while the speculative batch lands a proven member, the tree
+ * its landing must reproduce — the integration prefix tree (through
+ * that member) whose stacked tip passed the one stack CI run. Keyed by
+ * issueId; set only for the duration of that member's finalize. The
+ * ready-gate wrapper in {@link finalizeAutoMergeOnce} and the merge-site
+ * last look consult it when the latest base is not an ancestor of the
+ * approved head: the landing may proceed only if merging the live base
+ * tip into the head still produces exactly this tree. Any other base
+ * movement (a landing outside the batch) changes the result tree and
+ * the normal stale-base sync + CI cycle owns the PR instead — nothing
+ * merges on a stale stack proof.
+ */
+const speculativeLandingTrees = new Map<string, string>();
 
 /**
  * NOT-1422 + NOT-1543: per-canonical-repository finalize queues. Distinct
@@ -1356,20 +1361,155 @@ interface SpeculativeBatchMember extends MergeBatchMember {
 }
 
 /**
+ * NOT-1543: the remote half of one stack evaluation — run CI once on the
+ * scratch integration head and report its verdict. Production pushes
+ * the scratch head to a unique scratch branch, opens an ephemeral PR
+ * from it to the base branch (so `pull_request` required checks run
+ * exactly as they do for member PRs), polls that PR's checks pinned to
+ * the scratch SHA, then closes the PR and deletes the scratch branch.
+ * No member PR branch is ever pushed. Any failure to push, create,
+ * verify, or poll is `unavailable` (prove nothing — serial fallback),
+ * never a pass and never a member-isolating failure.
+ */
+export interface SpeculativeStackCiOpts {
+  cwd: string;
+  baseBranch: string;
+  repo: string;
+  baseTip: string;
+  scratchSha: string;
+  scratchTree: string;
+  memberIssueIds: string[];
+}
+
+export type SpeculativeStackCiResult =
+  | { verdict: "pass" | "fail"; reason?: string }
+  | { verdict: "unavailable"; reason?: string };
+
+export type SpeculativeStackCiFn = (opts: SpeculativeStackCiOpts) => Promise<SpeculativeStackCiResult>;
+
+let stackCiOverride: SpeculativeStackCiFn | null = null;
+
+/**
+ * Test hook — replace only the remote scratch-PR CI run. The local
+ * integration build (real `git merge-tree`/`commit-tree`), the
+ * scheduler (bisect/isolation), the landing-tree gate checks, and the
+ * finalize path all stay real under this seam.
+ */
+export function setSpeculativeStackCiForTests(fn: SpeculativeStackCiFn | null): void {
+  stackCiOverride = fn;
+}
+
+const SPECULATIVE_GIT_TIMEOUT_MS = 120_000;
+
+async function runSpeculativeStackCiProduction(
+  opts: SpeculativeStackCiOpts
+): Promise<SpeculativeStackCiResult> {
+  const branch = `dealer/speculative/${randomUUID()}`;
+  let prNumber: number | null = null;
+  try {
+    await run("git", ["push", "-q", "origin", `${opts.scratchSha}:refs/heads/${branch}`], {
+      cwd: opts.cwd,
+      encoding: "utf8",
+      timeout: SPECULATIVE_GIT_TIMEOUT_MS,
+    });
+    const created = await run(
+      "gh",
+      [
+        "pr",
+        "create",
+        "--base",
+        opts.baseBranch,
+        "--head",
+        branch,
+        "--title",
+        "Dealer speculative merge-batch integration — do not merge",
+        "--body",
+        "Ephemeral NOT-1543 scratch PR: one CI run on the stacked integration head of approved batch members. Dealer closes this PR and deletes the scratch branch automatically; no member PR branch was touched.",
+      ],
+      { cwd: opts.cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS }
+    );
+    const match = created.stdout.match(/\/pull\/(\d+)/);
+    if (!match) {
+      return { verdict: "unavailable", reason: `ephemeral PR create returned no PR number: ${created.stdout.trim()}` };
+    }
+    prNumber = Number(match[1]);
+    const view = await realReadyCiGh.viewPr({ cwd: opts.cwd, number: prNumber }).catch(() => null);
+    if (!view || view.headSha !== opts.scratchSha) {
+      return {
+        verdict: "unavailable",
+        reason: `ephemeral PR #${prNumber} head is ${view?.headSha ?? "unreadable"}, expected scratch ${opts.scratchSha}`,
+      };
+    }
+    const poll = await pollPrChecksDetailed(realGithubAdapter, {
+      cwd: opts.cwd,
+      number: prNumber,
+      expectedHeadSha: opts.scratchSha,
+      timeoutMs: mergeSyncChecksTimeoutMs(opts.repo),
+      intervalMs: mergeSyncConfig.checksPollIntervalMs,
+      // A skipped rollup is not a green required-checks verdict.
+      acceptSkipped: false,
+    });
+    if (poll.result === "success") return { verdict: "pass" };
+    if (poll.result === "failure") {
+      return { verdict: "fail", reason: `stack checks failed on scratch ${opts.scratchSha}` };
+    }
+    return { verdict: "unavailable", reason: `stack checks poll ended ${poll.result} for scratch ${opts.scratchSha}` };
+  } catch (err) {
+    return {
+      verdict: "unavailable",
+      reason: `scratch stack CI failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    // Best-effort cleanup on every exit (pass, fail, unavailable): the
+    // ephemeral PR is closed and the scratch branch deleted so no
+    // stray PRs or refs accumulate. Member branches are never named
+    // here. A cleanup failure leaves a visibly-labeled scratch PR/branch
+    // for a human; it never converts the verdict.
+    if (prNumber !== null) {
+      await run("gh", ["pr", "close", String(prNumber), "--delete-branch"], {
+        cwd: opts.cwd,
+        encoding: "utf8",
+        timeout: GH_MERGE_TIMEOUT_MS,
+      }).catch(() => undefined);
+    }
+    await run("git", ["push", "-q", "origin", "--delete", branch], {
+      cwd: opts.cwd,
+      encoding: "utf8",
+      timeout: SPECULATIVE_GIT_TIMEOUT_MS,
+    }).catch(() => undefined);
+  }
+}
+
+
+/**
  * NOT-1543: build the cumulative speculative integration in `cwd` —
  * merge-tree each approved head into the running integration commit (in
  * merge order), then commit-tree the result. Purely local: no push, no
- * CI. Returns the integration prefix sha for every member index
- * (`prefixBases[i]` is the integration through member i-1, with index 0 =
- * the current base tip) and how many leading members merged cleanly; the
+ * CI, and no member PR branch is touched — the integration lives only
+ * as local objects until the caller pushes the final stacked head to a
+ * scratch ref for its one CI run. Returns the integration prefix sha
+ * and tree for every member index (`prefixBases[i]` / `prefixTrees[i]`
+ * describe the integration through member i-1, with index 0 = the
+ * current base tip) and how many leading members merged cleanly; the
  * first conflict ends eligibility there.
  */
 async function buildSpeculativeIntegration(
   cwd: string,
   baseTip: string,
   heads: readonly string[]
-): Promise<{ eligibleCount: number; prefixBases: string[] }> {
+): Promise<{ eligibleCount: number; prefixBases: string[]; prefixTrees: string[] }> {
   const prefixBases = [baseTip];
+  const prefixTrees: string[] = [];
+  try {
+    const { stdout } = await run("git", ["rev-parse", `${baseTip}^{tree}`], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    prefixTrees.push(stdout.trim());
+  } catch {
+    prefixTrees.push("");
+  }
   let integration = baseTip;
   for (let k = 0; k < heads.length; k++) {
     let tree: string | null = null;
@@ -1383,9 +1523,9 @@ async function buildSpeculativeIntegration(
     } catch {
       // Exit 1 (conflicts) or any other failure: this member and its
       // dependents are not eligible — the serial path owns them.
-      return { eligibleCount: k, prefixBases };
+      return { eligibleCount: k, prefixBases, prefixTrees };
     }
-    if (!tree) return { eligibleCount: k, prefixBases };
+    if (!tree) return { eligibleCount: k, prefixBases, prefixTrees };
     try {
       const { stdout } = await run(
         "git",
@@ -1406,22 +1546,39 @@ async function buildSpeculativeIntegration(
         { cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS }
       );
       integration = stdout.trim();
-      if (!integration) return { eligibleCount: k, prefixBases };
+      if (!integration) return { eligibleCount: k, prefixBases, prefixTrees };
     } catch {
-      return { eligibleCount: k, prefixBases };
+      return { eligibleCount: k, prefixBases, prefixTrees };
     }
     prefixBases.push(integration);
+    prefixTrees.push(tree);
   }
-  return { eligibleCount: heads.length, prefixBases };
+  return { eligibleCount: heads.length, prefixBases, prefixTrees };
 }
 
 /**
  * NOT-1543: run one registered same-repository batch through the
  * speculative scheduler, or return null when the batch is not eligible
  * (any member unparked, unapproved, branchless, on a different base
- * branch, or with a moved head; a non-production merge/gate seam; git
- * reads unavailable) — the caller then runs the serial finalize, which
- * owns every one of those cases exactly as before.
+ * branch, or with a moved head; a non-production merge/gate seam
+ * without the stack-CI test seam; git reads unavailable) — the caller
+ * then runs the serial finalize, which owns every one of those cases
+ * exactly as before.
+ *
+ * Production evaluation builds the cumulative integration LOCALLY from
+ * the fetched base tip through the slice's approved heads, pushes only
+ * the resulting stacked head to a scratch branch, and runs ONE CI
+ * cycle on it via an ephemeral PR (see
+ * {@link runSpeculativeStackCiProduction}). Member PR branches are
+ * never pushed by the batch: a red stack therefore cannot blame a
+ * later PR for an earlier PR's failure or leave foreign commits on its
+ * branch. On failure the scheduler bisects stack prefixes to isolate
+ * the first bad member; that member alone goes through the serial
+ * finalize (which queues its own repair round if its fresh checks
+ * fail), and the rebuilt stack without it is evaluated once more.
+ * Proven members land in order through the normal finalize with their
+ * integration prefix tree registered as the landing-tree proof (see
+ * {@link speculativeLandingTrees}).
  */
 async function runEligibleSpeculativeBatch(
   issueIds: readonly string[],
@@ -1429,10 +1586,12 @@ async function runEligibleSpeculativeBatch(
 ): Promise<Array<
   { status: "result"; result: AutoMergeFinalizeResult } | { status: "error"; error: unknown }
 > | null> {
-  // Production seams only: the batch's safety proofs (ready gate, checks
-  // poll, pinned merge) are the real ones. Test fakes keep the serial
-  // path they were written against.
-  if (mergePrImpl !== realMergePr || readyCiGateOverride) return null;
+  // The batch replaces per-member syncs + CI with one stack CI proof,
+  // so it runs only when that proof is real: production seams, or the
+  // explicit stack-CI test seam (which fakes only the remote CI run).
+  // Lifecycle tests faking merge/gate without the stack seam keep the
+  // exact serial path they were written against.
+  if (!stackCiOverride && (mergePrImpl !== realMergePr || readyCiGateOverride)) return null;
 
   const members: SpeculativeBatchMember[] = [];
   let cwd: string | null = null;
@@ -1442,7 +1601,7 @@ async function runEligibleSpeculativeBatch(
     if (!issue || issue.status !== "final_review" || !issue.branch || issue.prNumber == null) return null;
     const instance = getActiveWorkflowInstance(issueId);
     if (!instance) return null;
-    const approval = readMergeApprovalDetail(issueId, instance.id);
+    const approval = readMergeApproval(issueId, instance.id);
     if (!approval) return null;
     if (baseBranch === null) baseBranch = issue.baseBranch;
     else if (issue.baseBranch !== baseBranch) return null;
@@ -1453,7 +1612,6 @@ async function runEligibleSpeculativeBatch(
     if (members.some((m) => m.branch === issue.branch)) return null;
     members.push({
       issueId,
-      approvalSource: approval.source,
       issue,
       instanceId: instance.id,
       headSha: approval.headSha,
@@ -1476,78 +1634,61 @@ async function runEligibleSpeculativeBatch(
     if (!tip?.ok || tip.sha !== m.headSha) return null;
   }
 
-  let built: { eligibleCount: number; prefixBases: string[] } | null = null;
-  const seams: MergeBatchSeams<SpeculativeBatchMember, AutoMergeFinalizeResult, MergeBatchEvaluation> = {
-    buildIntegration: async (batchMembers) => {
-      built = await buildSpeculativeIntegration(
+  // Prefix trees of the slice whose stack evaluation last passed, by
+  // issueId. The scheduler lands exactly that slice's members next
+  // (no evaluation intervenes), so the batch finalize below can
+  // register each member's tested prefix tree as its landing proof.
+  let provenTrees: Map<string, string> | null = null;
+
+  const seams: MergeBatchSeams<SpeculativeBatchMember, AutoMergeFinalizeResult> = {
+    evaluateStack: async (slice): Promise<StackEvaluation> => {
+      const built = await buildSpeculativeIntegration(
         cwd!,
         baseTip,
-        batchMembers.map((m) => m.headSha)
+        slice.map((m) => m.headSha)
       );
-      return { eligibleCount: built.eligibleCount };
-    },
-    evaluateFirst: async (m) => {
-      const fresh = getIssue(m.issueId) ?? m.issue;
-      const gate = readyCiGateOverride ?? promoteAndAwaitReadyCi;
-      const ready = await gate(readyOptions(fresh, m.instanceId, cwd!, m.headSha));
-      const ok = ready.kind === "proceed" && (ready.headSha === null || ready.headSha === m.headSha);
-      return {
-        ready: ok,
-        syncedHeadSha: m.headSha,
-        reason: ok ? undefined : `ready gate: ${ready.kind}`,
-      };
-    },
-    evaluateSpeculative: async (m, index) => {
-      const fresh = getIssue(m.issueId) ?? m.issue;
-      const prefixBase = built?.prefixBases[index];
-      if (!prefixBase) return { ready: false, reason: "no integration prefix built" };
-      let outcome: Awaited<ReturnType<typeof runMergeConflictSync>>;
-      try {
-        outcome = await runMergeConflictSync({
-          issueId: m.issueId,
-          instanceId: m.instanceId,
-          repo: m.repo,
-          branch: m.branch,
-          baseBranch: m.baseBranch,
-          prNumber: m.prNumber,
-          mergeReason: "speculative merge-batch integration with the approved predecessors",
-          mergePr: checkedSyncRetry(fresh, m.instanceId),
-          approvedHeadSha: m.headSha,
-          speculativeBaseSha: prefixBase,
-          speculativePredecessorIssueIds: members.slice(0, index).map((p) => p.issueId),
-        });
-      } catch (err) {
-        return { ready: false, reason: `speculative sync threw: ${err instanceof Error ? err.message : String(err)}` };
-      }
-      if (outcome.outcome === "head_moved" && outcome.checksPassed && outcome.headSha) {
-        return { ready: true, syncedHeadSha: outcome.headSha };
-      }
-      if (outcome.outcome === "repair_queued") {
-        // Speculative mode never queues a conflict repair (conflicts
-        // escalate above); a queued repair here is the post-sync CI repair
-        // for red checks on the synced head.
-        return { ready: false, reason: "checks_failed: post-sync CI repair queued" };
-      }
-      if (outcome.outcome === "escalate") {
-        const conflicted = Array.isArray(outcome.evidence[MERGE_CONFLICT_FILES_EVIDENCE_KEY]);
+      if (built.eligibleCount < slice.length) {
+        const culprit = slice[built.eligibleCount];
         return {
-          ready: false,
-          reason: conflicted ? `integration conflict: ${outcome.reason}` : `checks unavailable: ${outcome.reason}`,
+          verdict: "fail",
+          reason:
+            `speculative integration does not build at member ${culprit?.issueId ?? "?"} ` +
+            `(textual conflict or unreadable head); no scratch CI was run`,
         };
       }
-      return { ready: false, reason: `speculative sync outcome: ${outcome.outcome}` };
+      const scratchSha = built.prefixBases[built.prefixBases.length - 1]!;
+      const scratchTree = built.prefixTrees[built.prefixTrees.length - 1]!;
+      const ciOpts: SpeculativeStackCiOpts = {
+        cwd: cwd!,
+        baseBranch: baseBranch!,
+        repo: slice[0]!.repo,
+        baseTip,
+        scratchSha,
+        scratchTree,
+        memberIssueIds: slice.map((m) => m.issueId),
+      };
+      const ci = stackCiOverride
+        ? await stackCiOverride(ciOpts).catch((err) => ({
+            verdict: "unavailable" as const,
+            reason: `stack CI seam threw: ${err instanceof Error ? err.message : String(err)}`,
+          }))
+        : await runSpeculativeStackCiProduction(ciOpts);
+      if (ci.verdict === "pass") {
+        provenTrees = new Map(slice.map((m, i) => [m.issueId, built.prefixTrees[i + 1]!]));
+      }
+      return { verdict: ci.verdict, reason: ci.reason, scratchHeadSha: scratchSha };
     },
-    landFirst: (m) => once(m.issueId),
-    landCarriedOver: (m) => once(m.issueId),
-    routeToReview: async (m, evaluation) => {
-      const synced = evaluation.syncedHeadSha;
-      // Already containing the prefix (head unchanged): the recorded
-      // approval still covers this exact head, so the normal finalize —
-      // gate, tree equivalence, pinned merge — owns it.
-      if (!synced || synced === m.headSha) return once(m.issueId);
-      return routeHeadMovedToReview(m.issueId, m.instanceId, m.headSha, synced);
+    finalize: async (m, mode) => {
+      if (mode !== "batch") return once(m.issueId);
+      const tree = provenTrees?.get(m.issueId);
+      if (!tree) return once(m.issueId);
+      speculativeLandingTrees.set(m.issueId, tree);
+      try {
+        return await once(m.issueId);
+      } finally {
+        speculativeLandingTrees.delete(m.issueId);
+      }
     },
-    serial: (m) => once(m.issueId),
     isLanded: (r) => r.issueStatus === "done",
   };
 
@@ -1563,6 +1704,7 @@ export function isAutoMergeInFlight(issueId: string): boolean {
 export function clearFinalizeInflightForTests(): void {
   finalizeInflight.clear();
   finalizeRepoQueues.clear();
+  speculativeLandingTrees.clear();
 }
 
 /** Test seam: replace finalizeAutoMergeOnce inside the host-awake hold (lifecycle tests). */
@@ -1641,8 +1783,35 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
     };
   }
 
-  const readyGate =
+  const baseReadyGate =
     readyCiGateOverride ?? (mergePrImpl === realMergePr ? promoteAndAwaitReadyCi : null);
+  // NOT-1543: while the speculative batch lands this member, a
+  // `base_stale` verdict is re-examined against the tested integration
+  // prefix tree: if merging the observed base tip into the approved
+  // head still produces exactly that tree, the stack CI proof covers
+  // this landing and the per-member sync + CI cycle is skipped. Any
+  // other result (different tree, conflict, undeterminable) keeps the
+  // stale verdict and the serial sync path. The merge-site last look
+  // re-verifies the same equality immediately before the pinned merge.
+  const readyGate: ReadyCiGateFn | null =
+    baseReadyGate && speculativeLandingTrees.has(issue.id)
+      ? async (opts) => {
+          const ready = await baseReadyGate(opts);
+          if (ready.kind !== "base_stale") return ready;
+          const expectedTree = speculativeLandingTrees.get(issue.id);
+          if (!expectedTree) return ready;
+          const equals = await mergeTreeEqualsTree({
+            cwd: opts.cwd,
+            baseSha: ready.baseSha,
+            headSha: opts.expectedHeadSha ?? ready.headSha,
+            expectedTreeSha: expectedTree,
+            timeoutMs: GH_MERGE_TIMEOUT_MS,
+          }).catch(() => null);
+          return equals === true
+            ? { kind: "proceed", headSha: opts.expectedHeadSha ?? ready.headSha, waited: false, baseSha: ready.baseSha }
+            : ready;
+        }
+      : baseReadyGate;
 
   // NOT-967: an approved UI head with an uncovered visual hold promotes first
   // through the normal ready gate (Visual skips drafts, so the draft-time

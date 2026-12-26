@@ -332,12 +332,8 @@ export type ConflictSyncOutcome =
   /** NOT-747 merge entry only: the PR head is no longer the approved SHA — the sync
    * pushed a base merge (and its checks passed), origin was already elsewhere, or
    * the guarded retry reported a move. The caller re-reviews `headSha` (null when
-   * it could not be read: fail closed) instead of merging it on the old approval.
-   * NOT-1543: `checksPassed` is set only on the pushed-and-polled path (including
-   * a speculative sync whose head already contained the speculative base), so a
-   * speculative-batch evaluator can tell a CI-green synced head from a tip that
-   * merely moved. */
-  | { outcome: "head_moved"; headSha: string | null; checksPassed?: boolean }
+   * it could not be read: fail closed) instead of merging it on the old approval. */
+  | { outcome: "head_moved"; headSha: string | null }
   /** NOT-354 `checks_wait` only: a conflict-repair round is due — the caller queues
    * it via {@link queueConflictRepairRound} while finishing its leased item.
    * NOT-1384: `mergeCommitSha` is the coordinator's committed marked merge the
@@ -1490,38 +1486,10 @@ export async function runMergeConflictSync(opts: {
    * returned as `head_moved` for re-review instead of merged. Required for the
    * merge entry — without it the sync is skipped (fail closed). */
   approvedHeadSha?: string;
-  /** NOT-1543: merge this exact local commit instead of the fetched origin
-   * base tip — the speculative integration prefix built from the batch
-   * members ahead of this one. The merge, push, budget charge, and checks
-   * poll are the merge entry's own; what changes is only the outcome
-   * handling: a conflict pushes nothing and queues no repair round
-   * (escalate with the files, so the batch falls back to serial), a
-   * checks-green push returns `head_moved` with `checksPassed` (never a
-   * merge retry), and the audits carry `speculative: true` plus the
-   * predecessor issue ids so the operator carry-over can require every
-   * predecessor to have actually landed before it applies. Merge entry
-   * only; ignored elsewhere. */
-  speculativeBaseSha?: string;
-  /** NOT-1543: the batch predecessors whose heads the speculative base
-   * already contains, in merge order. Stamped onto the sync audits. */
-  speculativePredecessorIssueIds?: string[];
 }): Promise<ConflictSyncOutcome> {
   const entry: ConflictSyncEntry = opts.entry ?? "merge";
   // NOT-356: `base_advanced` takes the checks-wait shape (push-only, caller queues).
   const pushOnly = PUSH_ONLY_ENTRIES.has(entry);
-  // NOT-1543: speculative integration sync (merge entry only — see the
-  // speculativeBaseSha opt). A push-only entry never carries it.
-  const speculative =
-    entry === "merge" &&
-    typeof opts.speculativeBaseSha === "string" &&
-    opts.speculativeBaseSha.length > 0;
-  const speculativeAudit = speculative
-    ? {
-        speculative: true,
-        speculativeBaseSha: opts.speculativeBaseSha,
-        speculativePredecessors: [...(opts.speculativePredecessorIssueIds ?? [])],
-      }
-    : {};
   // NOT-976: a deferred base advance (worker was running at scan time) gets a
   // fresh head-pinned merge attempt despite the episode's spent guards below.
   const deferred = opts.deferredBaseSync === true && entry === "base_advanced" && !!opts.expectedHeadSha;
@@ -1721,14 +1689,7 @@ export async function runMergeConflictSync(opts: {
       return skip("adopted sync checkout is not at the fetched tip");
     }
   }
-  // NOT-1543: a speculative sync merges the batch's local integration
-  // prefix instead of the fetched origin base tip. The commit was built by
-  // the caller in this same clone (merge-tree + commit-tree), so it
-  // resolves locally; merging the bare SHA below is the same `git merge`
-  // the fetched ref would run.
-  const base = speculative
-    ? { ok: true as const, sha: opts.speculativeBaseSha!, ref: opts.speculativeBaseSha! }
-    : await fetchFreshBase(repoPath, opts.baseBranch, timeoutMs);
+  const base = await fetchFreshBase(repoPath, opts.baseBranch, timeoutMs);
   if (!base.ok) return skip(`fetch origin/${opts.baseBranch} failed: ${base.reason}`);
 
   // NOT-1050 (repair round 6): enforce the shared post-approval budget at the
@@ -1835,31 +1796,6 @@ export async function runMergeConflictSync(opts: {
     if (unmerged.length === 0) {
       await abandonSyncCheckout();
       return failed(`merge failed: ${mergeError.message}`);
-    }
-    // NOT-1543: a speculative integration conflict pushes nothing and
-    // queues no repair round — the batch evaluator treats this member
-    // (and, by merge order, its dependents) as ineligible and the serial
-    // finalize re-runs the normal sync/repair flow against the real base
-    // once the predecessors have actually landed (or not).
-    if (speculative) {
-      await abandonSyncCheckout();
-      const files = unmerged.slice(0, CONFLICTING_FILES_MAX);
-      auditSync(auditInput, "speculative_conflict", {
-        files: unmerged,
-        baseSha: base.sha,
-        ...speculativeAudit,
-      });
-      return {
-        outcome: "escalate",
-        reason:
-          `${lead} speculative integration with the approved predecessors conflicts ` +
-          `(conflicting files: ${formatFileList(unmerged)}). No push was made; ` +
-          `the PR stays unmerged pending the serial merge path.`,
-        evidence: {
-          ...escalationEvidence,
-          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: files,
-        },
-      };
     }
     // NOT-1537: agent-box golden-only conflicts resolve here by regenerating
     // the declared traces with the helper from the trusted pinned base —
@@ -2101,7 +2037,6 @@ export async function runMergeConflictSync(opts: {
       approvedHeadSha: opts.approvedHeadSha,
       headSha: headAfterMerge,
       mergeChangedHead,
-      ...speculativeAudit,
     });
     // NOT-1050 (repair round 4): auditSync is best-effort (it swallows append
     // failures), but this charge is budget, not observability — a lost append
@@ -2282,21 +2217,8 @@ export async function runMergeConflictSync(opts: {
       baseSha: base.sha,
       approvedHeadSha: opts.approvedHeadSha,
       headSha: headAfterMerge,
-      ...speculativeAudit,
     });
-    return {
-      outcome: "head_moved",
-      headSha: headAfterMerge,
-      ...(speculative ? { checksPassed: true } : {}),
-    };
-  }
-
-  // NOT-1543: a speculative sync whose merge was already up to date (the
-  // branch already contains the integration prefix) stops here too — the
-  // evaluator owns what happens next, and these checks just passed on
-  // exactly this head. Never the merge retry below.
-  if (speculative) {
-    return { outcome: "head_moved", headSha: headAfterMerge, checksPassed: true };
+    return { outcome: "head_moved", headSha: headAfterMerge };
   }
 
   // NOT-1050: re-read the latest base ancestry immediately before the retry

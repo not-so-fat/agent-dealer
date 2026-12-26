@@ -3,78 +3,76 @@
 // NOT-1543: speculative integration for independently approved PRs on one
 // repository. The post-approval merge path used to serialize every sibling
 // through its own base sync + full-CI cycle after its predecessor landed
-// (~13 minutes per PR when six green PRs queued up). This scheduler keeps
-// the merge order and every existing approval/required-check gate, but
-// evaluates the batch's integration states concurrently *before* landing:
+// (~13 minutes per PR when six green PRs queued up). Owner decision
+// (2026-12-25 19:45 PT): build ONE stacked integration head on a SCRATCH
+// ref (never on a member PR branch), run ONE CI cycle on it, and on
+// failure split/bisect the stack to isolate the failing PR — send only
+// that PR to repair and merge the rest. File disjointness alone never
+// counts as compatibility proof; the stack CI verdict on the built
+// integration tree is the proof.
 //
-//   build       — locally merge the approved heads cumulatively, in merge
-//                 order (no CI yet). A textual conflict at member k makes
-//                 k and everything after it ineligible for the batch.
-//   evaluate    — member 1's ready gate and each successor's speculative
-//                 sync + checks poll run concurrently (Promise.all), so
-//                 their CI waits overlap in one wall-clock cycle. A member
-//                 after the first reviewer-sourced member is not
-//                 speculatively pushed at all. File disjointness is never
-//                 consulted here: compatibility is proven only by green
-//                 checks on the member's own integration state.
-//   land        — strictly in merge order. Member 1 lands through the
-//                 normal finalize. An operator-sourced successor lands on
-//                 its speculative carry-over (the same clean-sync approval
-//                 carry-over as NOT-1323, guarded so unlanded predecessors
-//                 cannot ride along). The first reviewer-sourced successor
-//                 is routed to re-review of its synced head and stops the
-//                 batch landing — its approval must come from a reviewer,
-//                 never from the batch.
-//   serial      — the first red/conflicting/unavailable evaluation and
-//                 every member after the landing prefix fall back to the
-//                 existing one-at-a-time finalize, which re-syncs,
-//                 re-reviews, and re-runs required checks against the real
-//                 base. Nothing merges on a stale speculative result:
-//                 landing re-enters the normal gates, which re-verify the
-//                 head and the latest base immediately before merging.
+//   evaluate — seams.evaluateStack(members) builds the cumulative
+//     integration locally (merge order from the current base tip) and
+//     runs one CI cycle on the resulting scratch head. Verdicts:
+//       pass        — the whole slice's integration tree is green.
+//       fail        — the integration does not build (textual conflict)
+//                     or its checks failed: some member in the slice is
+//                     at fault; bisect prefixes to isolate the first bad
+//                     member (prefixes are evaluated the same way).
+//       unavailable — CI could not be run/determined (push/PR/poll
+//                     failure, timeout, timeouts): prove nothing, fall
+//                     back to the serial finalize for every member.
+//   isolate  — on fail, bisect to the first bad member, exclude it
+//     (it goes serial, where the normal post-sync path queues ITS OWN
+//     repair round against its own branch — never a sibling's), then
+//     rebuild the stack without it and evaluate once more. Repeat per
+//     culprit. Bisect assumes a bad member poisons every prefix that
+//     includes it; if that monotonicity is violated a wrong member may
+//     be excluded to the serial path (safe, just loses the batch
+//     benefit) and the rebuilt stack re-evaluation catches what remains.
+//   land     — proven members land strictly in merge order through the
+//     normal finalize (approval, ready gate, pinned merge all re-run;
+//     the batch only supplies the stack proof and, in production, the
+//     expected prefix tree each landing must reproduce). The first
+//     member that does not land stops batch landing: everyone behind
+//     it — and every excluded/never-proven member — goes through the
+//     serial finalize, which re-validates against the real base. No PR
+//     branch is ever pushed by the batch itself.
 //
 // The scheduler is seam-driven so tests can simulate equal CI durations
-// deterministically; production seams in auto-merge.ts wrap the ready CI
-// gate, the post-approval base sync, and the pinned merge.
-export type MergeBatchApprovalSource = "reviewer" | "final_review" | "operator";
-
+// deterministically; production seams in auto-merge.ts wrap the local
+// integration build, the ephemeral scratch-PR CI run, and the normal
+// finalize.
 export interface MergeBatchMember {
   issueId: string;
-  approvalSource: MergeBatchApprovalSource;
 }
 
-/** One member's speculative evaluation: green checks on its integration state, or why not. */
-export interface MergeBatchEvaluation {
-  ready: boolean;
-  /** The pushed head whose checks passed (null/absent = head unchanged). */
-  syncedHeadSha?: string | null;
+export type StackVerdict = "pass" | "fail" | "unavailable";
+
+export interface StackEvaluation {
+  verdict: StackVerdict;
   reason?: string;
+  /** The scratch integration head CI ran on (the slice's stacked tip). */
+  scratchHeadSha?: string | null;
 }
 
-export interface MergeBatchSeams<
-  M extends MergeBatchMember,
-  R,
-  E extends MergeBatchEvaluation = MergeBatchEvaluation,
-> {
+export interface MergeBatchSeams<M extends MergeBatchMember, R> {
   /**
-   * Build the cumulative integration locally, in merge order, without CI.
-   * Returns how many leading members are eligible (`0..members.length`);
-   * the first textual conflict ends eligibility — that member and all its
-   * dependents are excluded because their tested inputs included it.
+   * Build the slice's cumulative integration (in merge order, from the
+   * current base) on a scratch ref and run ONE CI cycle on its head.
+   * `fail` covers both an unbuildable integration (conflict) and red
+   * checks; `unavailable` means CI could not decide — never treat it
+   * as a failure isolating a member, and never as a pass.
    */
-  buildIntegration(members: readonly M[]): Promise<{ eligibleCount: number }>;
-  /** Member 1's evaluation: its normal ready gate against the current base. */
-  evaluateFirst(member: M): Promise<E>;
-  /** A successor's evaluation: speculative sync onto its prefix integration + checks poll. */
-  evaluateSpeculative(member: M, index: number): Promise<E>;
-  /** Land member 1 through the normal finalize path. */
-  landFirst(member: M): Promise<R>;
-  /** Land an operator-sourced successor on its speculative carry-over. */
-  landCarriedOver(member: M, evaluation: E): Promise<R>;
-  /** Route a reviewer-sourced successor's synced head to re-review; stops batch landing. */
-  routeToReview(member: M, evaluation: E): Promise<R>;
-  /** The existing serial finalize for one member (re-sync, re-review, re-check). */
-  serial(member: M): Promise<R>;
+  evaluateStack(members: readonly M[]): Promise<StackEvaluation>;
+  /**
+   * The normal finalize for one member. `batch` = land on the stack
+   * proof just produced; `serial` = the pre-existing one-at-a-time
+   * path (re-sync, re-review, re-check against the real base). In
+   * production both run the same finalize body; the mode only tells
+   * the seam whether the stack proof may be consulted.
+   */
+  finalize(member: M, mode: "batch" | "serial"): Promise<R>;
   /** Whether a seam result means the PR actually landed. */
   isLanded(result: R): boolean;
 }
@@ -83,118 +81,98 @@ export type MergeBatchOutcome<R> =
   | { status: "result"; result: R }
   | { status: "error"; error: unknown };
 
+async function evaluateOrUnavailable<M extends MergeBatchMember, R>(
+  seams: MergeBatchSeams<M, R>,
+  slice: readonly M[]
+): Promise<StackEvaluation> {
+  try {
+    return await seams.evaluateStack(slice);
+  } catch (err) {
+    return { verdict: "unavailable", reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /**
- * Run one speculative batch in merge order. Every member gets exactly one
- * outcome, aligned with the input order; a seam throw for one member is
- * captured as its outcome and never blocks the serial fallback for the
- * members behind it.
+ * Run one speculative batch. Every member gets exactly one outcome,
+ * aligned with the input order; a seam throw for one member is captured
+ * as its outcome and never blocks the serial fallback behind it.
+ *
+ * Cost on the success path: exactly one evaluateStack call (one CI
+ * cycle) for the whole batch, however many members it has.
  */
-export async function runMergeBatch<M extends MergeBatchMember, R, E extends MergeBatchEvaluation>(
+export async function runMergeBatch<M extends MergeBatchMember, R>(
   members: readonly M[],
-  seams: MergeBatchSeams<M, R, E>
+  seams: MergeBatchSeams<M, R>
 ): Promise<Array<MergeBatchOutcome<R>>> {
   const outcomes: Array<MergeBatchOutcome<R> | undefined> = members.map(() => undefined);
-
-  const record = (index: number, outcome: MergeBatchOutcome<R>): void => {
-    outcomes[index] = outcome;
-  };
-  const serialFrom = async (from: number): Promise<void> => {
-    for (let i = from; i < members.length; i++) {
-      if (outcomes[i]) continue;
-      try {
-        record(i, { status: "result", result: await seams.serial(members[i]!) });
-      } catch (error) {
-        record(i, { status: "error", error });
-      }
-    }
-  };
-
   if (members.length === 0) return [];
 
-  let eligibleCount: number;
-  try {
-    const built = await seams.buildIntegration(members);
-    eligibleCount = Math.max(0, Math.min(members.length, Math.floor(built.eligibleCount)));
-  } catch {
-    eligibleCount = 0;
-  }
-  if (eligibleCount === 0) {
-    await serialFrom(0);
-    return outcomes as Array<MergeBatchOutcome<R>>;
-  }
-
-  // Speculative pushes stop after the first reviewer-sourced successor:
-  // members behind it are never pushed onto an unreviewed integration tip,
-  // and land later through the serial path against the real base.
-  let pushCount = eligibleCount;
-  for (let i = 1; i < eligibleCount; i++) {
-    if (members[i]!.approvalSource !== "operator") {
-      pushCount = i + 1;
-      break;
-    }
-  }
-
-  // Concurrent evaluation: member 1's gate overlaps every speculative
-  // sync + checks poll, so the batch spends one CI cycle of wall time
-  // here instead of one cycle per member.
-  const evaluations: Array<E | undefined> = members.map(() => undefined);
-  const evalPromises: Array<Promise<void>> = [];
-  evalPromises.push(
-    (async () => {
-      evaluations[0] = await seams.evaluateFirst(members[0]!);
-    })()
-  );
-  for (let i = 1; i < pushCount; i++) {
-    evalPromises.push(
-      (async (index: number) => {
-        evaluations[index] = await seams.evaluateSpeculative(members[index]!, index);
-      })(i)
-    );
-  }
-  const settled = await Promise.allSettled(evalPromises);
-  let firstBad = -1;
-  for (let i = 0; i < pushCount; i++) {
-    const evalOutcome = settled[i]!;
-    const evaluation = evaluations[i];
-    if (evalOutcome.status === "rejected" || !evaluation?.ready) {
-      firstBad = i;
-      break;
-    }
-  }
-
-  // Landing prefix: every evaluated member before the first bad evaluation.
-  const landableCount = firstBad === -1 ? pushCount : firstBad;
-  let landedPrevious = true;
-  for (let i = 0; i < landableCount; i++) {
-    const member = members[i]!;
-    const evaluation = evaluations[i]!;
+  const recordFinalize = async (index: number, mode: "batch" | "serial"): Promise<void> => {
     try {
-      let result: R;
-      if (i === 0) {
-        result = await seams.landFirst(member);
-      } else if (member.approvalSource === "operator") {
-        if (!landedPrevious) break;
-        result = await seams.landCarriedOver(member, evaluation);
-      } else {
-        // First reviewer-sourced successor: a reviewer must approve the
-        // synced head. Route it and stop — nobody behind it lands in this
-        // batch, whatever their own approval source.
-        record(i, { status: "result", result: await seams.routeToReview(member, evaluation) });
-        landedPrevious = false;
+      outcomes[index] = { status: "result", result: await seams.finalize(members[index]!, mode) };
+    } catch (error) {
+      outcomes[index] = { status: "error", error };
+    }
+  };
+
+  // Isolation loop: evaluate the candidate stack; while it fails,
+  // bisect its prefixes to the first bad member, exclude that member
+  // to the serial path, and re-evaluate the rebuilt stack. Each
+  // iteration removes exactly one culprit, so this terminates.
+  const proven = new Set<number>();
+  let candidates = members.map((_, i) => i);
+  while (candidates.length > 0) {
+    const evaluation = await evaluateOrUnavailable(seams, candidates.map((i) => members[i]!));
+    if (evaluation.verdict === "pass") {
+      for (const i of candidates) proven.add(i);
+      break;
+    }
+    if (evaluation.verdict === "unavailable") break;
+
+    // Fail: prefix 0 (empty) is trivially green and the full candidate
+    // prefix just failed — bisect for the smallest failing prefix.
+    let lo = 0;
+    let hi = candidates.length;
+    let aborted = false;
+    while (hi - lo > 1) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      const midEvaluation = await evaluateOrUnavailable(
+        seams,
+        candidates.slice(0, mid).map((i) => members[i]!)
+      );
+      if (midEvaluation.verdict === "pass") lo = mid;
+      else if (midEvaluation.verdict === "fail") hi = mid;
+      else {
+        aborted = true;
         break;
       }
-      record(i, { status: "result", result });
-      landedPrevious = seams.isLanded(result);
-      if (!landedPrevious) break;
-    } catch (error) {
-      record(i, { status: "error", error });
-      landedPrevious = false;
-      break;
     }
+    if (aborted) break;
+    const culprit = candidates[hi - 1]!;
+    candidates = candidates.filter((i) => i !== culprit);
   }
 
-  // Everything not landed or routed above re-runs the serial finalize,
-  // which re-validates against the real base before any merge.
-  await serialFrom(0);
+  // Land the proven prefix strictly in merge order. The first member
+  // that does not land (or throws) ends batch landing — its stack
+  // proof depended on landing in order, so everyone behind it falls
+  // back to serial re-validation against the real base.
+  let landing = true;
+  for (let i = 0; i < members.length && landing; i++) {
+    if (!proven.has(i)) continue;
+    await recordFinalize(i, "batch");
+    const outcome = outcomes[i]!;
+    if (outcome.status !== "result" || !seams.isLanded(outcome.result)) landing = false;
+  }
+
+  // Everything not landed above — excluded culprits, members behind a
+  // failed landing, and all members when no stack proof was produced —
+  // runs the serial finalize in merge order. For an excluded culprit
+  // this is exactly the path that queues its own developer repair
+  // round when its fresh checks fail.
+  for (let i = 0; i < members.length; i++) {
+    if (outcomes[i]) continue;
+    await recordFinalize(i, "serial");
+  }
+
   return outcomes as Array<MergeBatchOutcome<R>>;
 }

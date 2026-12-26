@@ -98,13 +98,13 @@
 // into the head produces exactly the head's tree (`git merge-tree
 // --write-tree` equals `<head>^{tree}`), landing the head produces the
 // tested tree, so the gate proceeds instead of forcing a sync + full CI
-// cycle whose result tree is identical. This is what lets a speculatively
-// synced successor land after its predecessor's squash merge without a
-// second CI cycle. The merge site re-verifies the same equivalence
-// immediately before the pinned merge, so a base landing in between (which
-// changes the merge result) still routes to the stale-base sync. A
-// conflicted or different result tree, or an undeterminable comparison,
-// keeps the NOT-1050 behavior exactly.
+// cycle whose result tree is identical. The merge site re-verifies the
+// same equivalence immediately before the pinned merge, so a base landing
+// in between (which changes the merge result) still routes to the
+// stale-base sync. A conflicted or different result tree, or an
+// undeterminable comparison (null — e.g. git older than 2.38 lacks
+// merge-tree --write-tree), keeps the NOT-1050 stale-base behavior
+// exactly: sync and re-test; it never degrades to an 'unknown' hold.
 //
 // Crash/retry safety: the pre-promotion snapshot lives in a workflow event, so
 // a re-entry after `gh pr ready` (crash recovery, or the operator's
@@ -493,6 +493,27 @@ export async function mergeTreeMatchesHeadTree(opts: {
   headSha: string;
   timeoutMs?: number;
 }): Promise<boolean | null> {
+  const headTree = await revParseTree(opts.cwd, opts.headSha, opts.timeoutMs).catch(() => null);
+  if (headTree === null) return null;
+  return mergeTreeEqualsTree({ ...opts, expectedTreeSha: headTree });
+}
+
+/**
+ * NOT-1543: whether merging `baseSha` into `headSha` produces exactly
+ * `expectedTreeSha`. Same null/false contract as
+ * {@link mergeTreeMatchesHeadTree}. The speculative-batch landing in
+ * auto-merge.ts compares the live merge result against the batch
+ * integration prefix tree that the one stack CI run actually tested —
+ * a base landing outside the batch changes the result tree, the
+ * comparison fails, and the normal stale-base sync owns the PR.
+ */
+export async function mergeTreeEqualsTree(opts: {
+  cwd: string;
+  baseSha: string;
+  headSha: string;
+  expectedTreeSha: string;
+  timeoutMs?: number;
+}): Promise<boolean | null> {
   const timeoutMs = opts.timeoutMs ?? READY_CI_GH_TIMEOUT_MS;
   let stdout: string;
   try {
@@ -512,18 +533,16 @@ export async function mergeTreeMatchesHeadTree(opts: {
   }
   const resultTree = stdout.split("\n")[0]?.trim();
   if (!resultTree) return null;
-  try {
-    const headTree = (
-      await run("git", ["rev-parse", `${opts.headSha}^{tree}`], {
-        cwd: opts.cwd,
-        encoding: "utf8",
-        timeout: timeoutMs,
-      })
-    ).stdout.trim();
-    return headTree !== "" && resultTree === headTree;
-  } catch {
-    return null;
-  }
+  return resultTree === opts.expectedTreeSha;
+}
+
+async function revParseTree(cwd: string, sha: string, timeoutMs?: number): Promise<string> {
+  const { stdout } = await run("git", ["rev-parse", `${sha}^{tree}`], {
+    cwd,
+    encoding: "utf8",
+    timeout: timeoutMs ?? READY_CI_GH_TIMEOUT_MS,
+  });
+  return stdout.trim();
 }
 
 export const realReadyCiGh: ReadyCiGh = {
@@ -750,29 +769,23 @@ export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<Rea
     if (ancestor) return { state: "ok", baseSha: tip };
     // NOT-1543: the tip is not an ancestor, but merging it into the head may
     // still produce exactly the head's tree (the head already carries the
-    // tip's changes tree-wise — e.g. a speculatively synced head against a
-    // predecessor's squash landing). Landing then produces the tested head
-    // tree, so the ancestry miss alone does not invalidate this head; the
-    // merge site re-verifies the same equivalence immediately before
-    // merging. Any other answer — different tree, conflict, unknown —
-    // keeps the NOT-1050 stale-base path (sync + retest) unchanged.
+    // tip's changes tree-wise — e.g. a head synced onto a base whose tip
+    // then landed as a squash commit with the same tree). Landing then
+    // produces the tested head tree, so the ancestry miss alone does not
+    // invalidate this head; the merge site re-verifies the same equivalence
+    // immediately before merging. Any other answer — different tree,
+    // conflict, or undeterminable (null, e.g. a git too old for
+    // merge-tree --write-tree) — keeps the NOT-1050 stale-base path (sync +
+    // retest) exactly as before this exemption existed: undeterminable
+    // must not turn a previously-'stale' base into an 'unknown' hold.
     if (gh.mergeResultTreeMatchesHead) {
-      let matches: boolean | null;
+      let matches: boolean | null = null;
       try {
         matches = await gh.mergeResultTreeMatchesHead({ cwd: opts.cwd, baseSha: tip, headSha: head });
-      } catch (err) {
-        return {
-          state: "unknown",
-          reason: `tree equivalence of ${opts.baseRef} tip ${short(tip)} in ${short(head)} could not be determined: ${errText(err)}`,
-        };
+      } catch {
+        matches = null;
       }
       if (matches === true) return { state: "ok", baseSha: tip };
-      if (matches === null) {
-        return {
-          state: "unknown",
-          reason: `tree equivalence of ${opts.baseRef} tip ${short(tip)} in ${short(head)} could not be determined`,
-        };
-      }
     }
     return { state: "stale", baseSha: tip };
   };
