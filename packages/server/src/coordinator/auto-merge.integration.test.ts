@@ -23,6 +23,7 @@ const {
   setMergePrForTests,
   setReadyCiGateForTests,
   setVisualEvidenceFetcherForTests,
+  setSpeculativeStackCiForTests: setSpeculativeStackCiForTests1543,
   clearFinalizeInflightForTests,
 } = await import("./auto-merge.js");
 const { managedRepoPath } = await import("../adapters/managed-repo.js");
@@ -39,6 +40,7 @@ const {
 const {
   promoteAndAwaitReadyCi: promoteAndAwaitReadyCi967,
   READY_PROMOTED_EVENT: READY_PROMOTED_EVENT967,
+  mergeTreeMatchesHeadTree: mergeTreeMatchesHeadTree1543,
 } = await import("./ready-ci-gate.js");
 
 /** Real local checkout so resolveAutoMergeCwd accepts the default legacy repo. */
@@ -144,6 +146,7 @@ beforeEach(() => {
   clearFinalizeInflightForTests();
   setMergePrForTests(async () => ({ ok: true }));
   setReadyCiGateForTests(null);
+  setSpeculativeStackCiForTests1543?.(null);
   setVisualEvidenceFetcherForTests(null);
   setConflictSyncGitExecForTests(null);
   setConflictSyncGithubForTests(null);
@@ -151,6 +154,7 @@ beforeEach(() => {
 afterEach(() => {
   setMergePrForTests(null);
   setReadyCiGateForTests(null);
+  setSpeculativeStackCiForTests1543?.(null);
   setVisualEvidenceFetcherForTests(null);
   clearFinalizeInflightForTests();
   setConflictSyncGitExecForTests(null);
@@ -5247,4 +5251,426 @@ test("NOT-1422: queue waiting spends zero sync budget; B's actual sync charges o
   );
   assert.equal(listWorkItemsForIssue(idB).filter((i) => i.status === "pending").length, 0, "no repair/re-review queued past the cap");
   assert.deepEqual(mergeNumbers, [42], "only A's merge adapter call ran; B never merged on a stale approval");
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1543: speculative merge batches through the production per-repo
+// finalize queue. Real git integration builds (merge-tree/commit-tree in
+// the fixture clone), the real ready gate (fake gh boundary only: PR
+// views/runs; ancestry and tree equivalence computed by real git), the
+// real finalize + landing-tree checks, and a fake merge adapter that
+// lands on the fixture origin exactly like GitHub would. The only
+// replaced remote step is the scratch stack CI run itself (the seam
+// receives the real scratch head the production build produced).
+//
+//   Phase 1 (throughput): three disjoint approved PRs submitted
+//     back-to-back land with ONE stack CI evaluation, no sync push to
+//     any member branch, and no post-sync checks polls — versus the
+//     serial baseline where each successor pays a base sync + CI cycle.
+//   Phase 2 (overlap): two PRs rewriting the same line conflict in the
+//     integration build; the conflicting member is isolated to its own
+//     serial repair path, never merges on the failed stack, and merges
+//     only after a fresh repair + approval pass.
+//   Phase 3 (red): a disjoint-files member whose stack checks fail is
+//     isolated by bisect; the rebuilt stack without it lands, its own
+//     serial sync queues its own CI repair (charged to it alone), and
+//     it merges only after a fresh green pass.
+test("NOT-1543: speculative batch — one stack CI for disjoint PRs; overlapping and red PRs isolated to their own repair, merging only after a fresh pass", async () => {
+  const { finalizeAutoMerge, recordMergeApproval } = await import("./auto-merge.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  let nextPr = 900;
+
+  async function reset1543(): Promise<void> {
+    await settleBaseAdvancedScansForTests();
+    getDb().exec(`
+      DELETE FROM work_items;
+      DELETE FROM human_actions;
+      DELETE FROM workflow_events;
+      DELETE FROM findings;
+      DELETE FROM review_publications;
+      DELETE FROM artifacts;
+      DELETE FROM usage_events;
+      DELETE FROM worker_sessions;
+      DELETE FROM workflow_instances;
+      DELETE FROM issues;
+    `);
+    clearFinalizeInflightForTests();
+    setMergePrForTests(null);
+    setReadyCiGateForTests(null);
+    setSpeculativeStackCiForTests1543?.(null);
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+
+  async function parkPr(
+    local: string,
+    branch: string,
+    headSha: string
+  ): Promise<{ issueId: string; prNumber: number }> {
+    const prNumber = ++nextPr;
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    // Hold back other issues' queued items so the handoff claim leases
+    // this issue's item (the idleSiblingIn pattern above).
+    const held = getDb()
+      .prepare("SELECT id, available_at FROM work_items WHERE issue_id != ? AND status = 'pending'")
+      .all(issueId) as Array<{ id: string; available_at: string }>;
+    const setAvailable = getDb().prepare("UPDATE work_items SET available_at = ? WHERE id = ?");
+    for (const h of held) setAvailable.run("9999-01-01T00:00:00.000Z", h.id);
+    try {
+      await complete(issueId, { ...cleanHandoff, branch, headSha, prNumber, prUrl: `https://gh/pr/${prNumber}` });
+    } finally {
+      for (const h of held) setAvailable.run(h.available_at, h.id);
+    }
+    await parkForAutoMerge(issueId);
+    assert.equal(getIssue(issueId)!.status, "final_review");
+    return { issueId, prNumber };
+  }
+
+  /** Real ready gate over a fake gh boundary: ancestry and tree
+   * equivalence are computed by real git in the fixture clone; the
+   * live base tip is the fixture origin's main. */
+  function installGate1543(origin: string, headByNumber: Map<number, string>): void {
+    let clock = 0;
+    const draftsByHead = new Set<string>(headByNumber.values());
+    const gh: ReadyCiGh967 = {
+      async viewPr({ number }) {
+        const headSha = headByNumber.get(number)!;
+        return { isDraft: draftsByHead.has(headSha), headSha, state: "OPEN", baseRefName: "main" };
+      },
+      async markReady({ number }) {
+        draftsByHead.delete(headByNumber.get(number)!);
+      },
+      async listRunsForHead({ headSha }) {
+        if (draftsByHead.has(headSha)) return [];
+        return [run1050(1, "success")];
+      },
+      async listJobsForRun() {
+        return [];
+      },
+      async readyWorkflows() {
+        return [{ name: "CI", pathFiltered: false }];
+      },
+      async latestBaseTip({ cwd }) {
+        void cwd;
+        return g(origin, "rev-parse", "main");
+      },
+      async isAncestor({ cwd, ancestor, descendant }) {
+        try {
+          execFileSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], { cwd, encoding: "utf8" });
+          return true;
+        } catch (err) {
+          return (err as { status?: unknown }).status === 1 ? false : null;
+        }
+      },
+      async mergeResultTreeMatchesHead({ cwd, baseSha, headSha }) {
+        return mergeTreeMatchesHeadTree1543({ cwd, baseSha, headSha });
+      },
+    };
+    setReadyCiGateForTests((o) =>
+      promoteAndAwaitReadyCi967({
+        ...o,
+        timeoutMs: 60_000,
+        intervalMs: 15_000,
+        gh,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+      })
+    );
+  }
+
+  /** Fake GitHub merge: lands the branch on origin/main by a real merge
+   * commit in the fixture origin, then fetches into the local clone. */
+  function installMerge1543(
+    origin: string,
+    branchByNumber: Map<number, string>,
+    mergeCalls: Array<{ number: number; expectedHeadSha: string }>
+  ): void {
+    setMergePrForTests(async ({ cwd, number, expectedHeadSha }) => {
+      mergeCalls.push({ number, expectedHeadSha });
+      const branch = branchByNumber.get(number)!;
+      g(origin, "checkout", "-q", "main");
+      g(origin, "merge", "-q", "--no-ff", "-m", `Merge pull request #${number}`, branch);
+      g(cwd, "fetch", "-q", "origin");
+      return { ok: true };
+    });
+  }
+
+  /** Re-approve the issue's current branch tip after a repair round:
+   * park it again and record a fresh approval for the repaired head. */
+  async function freshApprove1543(issueId: string, headSha: string): Promise<void> {
+    await parkForAutoMerge(issueId);
+    recordMergeApproval({
+      issueId,
+      workflowInstanceId: getActiveWorkflowInstance(issueId)!.id,
+      headSha,
+      source: "reviewer",
+      stage: "final_review",
+      round: getIssue(issueId)!.currentRound,
+    });
+  }
+
+  // ---- Phase 1: disjoint PRs land on one stack CI cycle ---------------
+  {
+    const { origin, local, heads } = initSiblingRepos([
+      { branch: "pr-a", conflict: false },
+      { branch: "pr-b", conflict: false },
+      { branch: "pr-c", conflict: false },
+    ]);
+    const a = await parkPr(local, "pr-a", heads["pr-a"]!);
+    const b = await parkPr(local, "pr-b", heads["pr-b"]!);
+    const c = await parkPr(local, "pr-c", heads["pr-c"]!);
+    const headByNumber = new Map([
+      [a.prNumber, heads["pr-a"]!],
+      [b.prNumber, heads["pr-b"]!],
+      [c.prNumber, heads["pr-c"]!],
+    ]);
+    const branchByNumber = new Map([
+      [a.prNumber, "pr-a"],
+      [b.prNumber, "pr-b"],
+      [c.prNumber, "pr-c"],
+    ]);
+    installGate1543(origin, headByNumber);
+    const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+    installMerge1543(origin, branchByNumber, mergeCalls);
+
+    const syncPushes: string[][] = [];
+    setConflictSyncGitExecForTests(async (args, opts) => {
+      if (args[0] === "push") syncPushes.push(args);
+      return defaultSyncGitExec(args, opts);
+    });
+    let syncPolls = 0;
+    setConflictSyncGithubForTests({
+      checksSnapshot: async () => {
+        syncPolls += 1;
+        return "success";
+      },
+    });
+
+    const stackCalls: Array<{ members: string[]; files: string[] }> = [];
+    setSpeculativeStackCiForTests1543?.(async ({ cwd, scratchSha, memberIssueIds }) => {
+      const files = g(cwd, "ls-tree", "--name-only", scratchSha).split("\n");
+      stackCalls.push({ members: [...memberIssueIds], files });
+      return { verdict: "pass" };
+    });
+
+    const results = await Promise.all([
+      finalizeAutoMerge(a.issueId),
+      finalizeAutoMerge(b.issueId),
+      finalizeAutoMerge(c.issueId),
+    ]);
+    await settleBaseAdvancedScansForTests();
+
+    assert.deepEqual(
+      results.map((r) => r.issueStatus),
+      ["done", "done", "done"],
+      "all three disjoint approved PRs merged in one batch"
+    );
+    assert.equal(stackCalls.length, 1, "exactly ONE stack CI evaluation ran for three PRs (serial baseline: three cycles)");
+    assert.deepEqual(stackCalls[0]!.members, [a.issueId, b.issueId, c.issueId], "the one evaluation stacked all three in order");
+    assert.deepEqual(
+      stackCalls[0]!.files.filter((f) => f.startsWith("pr-")),
+      ["pr-a.txt", "pr-b.txt", "pr-c.txt"],
+      "the scratch head CI ran on really contained all three members' changes"
+    );
+    assert.deepEqual(
+      mergeCalls,
+      [
+        { number: a.prNumber, expectedHeadSha: heads["pr-a"]! },
+        { number: b.prNumber, expectedHeadSha: heads["pr-b"]! },
+        { number: c.prNumber, expectedHeadSha: heads["pr-c"]! },
+      ],
+      "members landed in merge order, each pinned to its original approved head (no branch was ever rewritten)"
+    );
+    assert.equal(syncPushes.length, 0, "no base-sync push to any member branch during batch landing");
+    assert.equal(syncPolls, 0, "no per-member post-sync CI cycle ran");
+    for (const branch of ["pr-a", "pr-b", "pr-c"]) {
+      assert.equal(originTip(origin, branch), heads[branch]!, `${branch} remote tip is still its approved head`);
+    }
+    assert.deepEqual(
+      g(origin, "ls-tree", "--name-only", "main").split("\n").filter((f) => f.startsWith("pr-")),
+      ["pr-a.txt", "pr-b.txt", "pr-c.txt"],
+      "origin main carries all three changes"
+    );
+    await reset1543();
+  }
+
+  // ---- Phase 2: textual overlap isolated to its own repair ------------
+  {
+    const { origin, local, heads } = initSiblingRepos([
+      { branch: "pr-a", conflict: false },
+      { branch: "pr-b", conflict: true },
+      { branch: "pr-c", conflict: true },
+    ]);
+    const a = await parkPr(local, "pr-a", heads["pr-a"]!);
+    const b = await parkPr(local, "pr-b", heads["pr-b"]!);
+    const c = await parkPr(local, "pr-c", heads["pr-c"]!);
+    const headByNumber = new Map([
+      [a.prNumber, heads["pr-a"]!],
+      [b.prNumber, heads["pr-b"]!],
+      [c.prNumber, heads["pr-c"]!],
+    ]);
+    const branchByNumber = new Map([
+      [a.prNumber, "pr-a"],
+      [b.prNumber, "pr-b"],
+      [c.prNumber, "pr-c"],
+    ]);
+    installGate1543(origin, headByNumber);
+    const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+    installMerge1543(origin, branchByNumber, mergeCalls);
+    setConflictSyncGithubForTests({
+      checksSnapshot: async () => "success",
+    });
+
+    const stackCalls: string[][] = [];
+    setSpeculativeStackCiForTests1543?.(async ({ memberIssueIds }) => {
+      stackCalls.push([...memberIssueIds]);
+      return { verdict: "pass" };
+    });
+
+    const results = await Promise.all([
+      finalizeAutoMerge(a.issueId),
+      finalizeAutoMerge(b.issueId),
+      finalizeAutoMerge(c.issueId),
+    ]);
+    await settleBaseAdvancedScansForTests();
+
+    assert.deepEqual(
+      results.map((r) => r.issueStatus),
+      ["done", "done", getIssue(c.issueId)!.status],
+      "the two buildable PRs merged on the rebuilt stack"
+    );
+    assert.notEqual(getIssue(c.issueId)!.status, "done", "conflicting member did not merge on the failed stack");
+    assert.deepEqual(
+      mergeCalls.map((m) => m.number),
+      [a.prNumber, b.prNumber],
+      "only the rebuilt stack landed; the conflicting PR was never pinned-merged"
+    );
+    assert.equal(
+      stackCalls.some((s) => s.includes(b.issueId) && s.includes(c.issueId)),
+      false,
+      "no scratch CI ran on a stack containing both conflicting members (their integration does not build)"
+    );
+    assert.equal(originTip(origin, "pr-c"), heads["pr-c"]!, "conflicting PR branch was never pushed by the batch");
+
+    // Fresh pass: a developer repair lands on pr-c based on current
+    // main, gets a fresh approval, and only then merges (serially).
+    const repairDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1543-repair-"));
+    execFileSync("git", ["clone", "-q", origin, repairDir]);
+    g(repairDir, "config", "user.email", "test@example.com");
+    g(repairDir, "config", "user.name", "Test");
+    g(repairDir, "checkout", "-q", "main");
+    fs.writeFileSync(path.join(repairDir, "shared.txt"), "line1\nresolved change\n");
+    g(repairDir, "add", ".");
+    g(repairDir, "commit", "-q", "-m", "repair pr-c on current main");
+    g(repairDir, "push", "-q", "--force", "origin", "HEAD:pr-c");
+    const repairedHead = g(repairDir, "rev-parse", "HEAD");
+    g(local, "fetch", "-q", "origin");
+    headByNumber.set(c.prNumber, repairedHead);
+    await freshApprove1543(c.issueId, repairedHead);
+
+    const fresh = await finalizeAutoMerge(c.issueId);
+    assert.equal(fresh.issueStatus, "done", "conflicting member merges after a fresh repair + approval pass");
+    assert.deepEqual(
+      mergeCalls.map((m) => m.number),
+      [a.prNumber, b.prNumber, c.prNumber],
+      "fresh landing happened last, in merge order"
+    );
+    assert.equal(mergeCalls[2]!.expectedHeadSha, repairedHead, "fresh landing pinned to the repaired head");
+    await reset1543();
+  }
+
+  // ---- Phase 3: red stack checks isolate the failing member ----------
+  {
+    const { origin, local, heads } = initSiblingRepos([
+      { branch: "pr-d", conflict: false },
+      { branch: "pr-e", conflict: false },
+      { branch: "pr-f", conflict: false },
+    ]);
+    const d = await parkPr(local, "pr-d", heads["pr-d"]!);
+    const e = await parkPr(local, "pr-e", heads["pr-e"]!);
+    const f = await parkPr(local, "pr-f", heads["pr-f"]!);
+    const headByNumber = new Map([
+      [d.prNumber, heads["pr-d"]!],
+      [e.prNumber, heads["pr-e"]!],
+      [f.prNumber, heads["pr-f"]!],
+    ]);
+    const branchByNumber = new Map([
+      [d.prNumber, "pr-d"],
+      [e.prNumber, "pr-e"],
+      [f.prNumber, "pr-f"],
+    ]);
+    installGate1543(origin, headByNumber);
+    const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+    installMerge1543(origin, branchByNumber, mergeCalls);
+
+    // The serial sync's own checks poll is the fresh-pass oracle for
+    // the isolated member: red while eGreen is false, green after.
+    let eGreen = false;
+    setConflictSyncGithubForTests({
+      checksSnapshot: async (o) => (o.number === e.prNumber && !eGreen ? "failure" : "success"),
+    });
+
+    const stackCalls: string[][] = [];
+    setSpeculativeStackCiForTests1543?.(async ({ memberIssueIds }) => {
+      stackCalls.push([...memberIssueIds]);
+      return memberIssueIds.includes(e.issueId) && !eGreen
+        ? { verdict: "fail" as const, reason: "stack checks failed" }
+        : { verdict: "pass" as const };
+    });
+
+    const results = await Promise.all([
+      finalizeAutoMerge(d.issueId),
+      finalizeAutoMerge(e.issueId),
+      finalizeAutoMerge(f.issueId),
+    ]);
+    await settleBaseAdvancedScansForTests();
+
+    assert.equal(results[0]!.issueStatus, "done", "green prefix landed");
+    assert.equal(results[2]!.issueStatus, "done", "dependent landed on the rebuilt e-free stack");
+    assert.notEqual(results[1]!.issueStatus, "done", "red member did not merge while red (disjoint files did not prove compatibility)");
+    assert.deepEqual(
+      mergeCalls.map((m) => m.number),
+      [d.prNumber, f.prNumber],
+      "the red member was never pinned-merged; blame stayed with the isolated member"
+    );
+    assert.ok(
+      stackCalls.some((s) => s.includes(d.issueId) && s.includes(e.issueId) && s.includes(f.issueId)),
+      "the full stack was evaluated first"
+    );
+    assert.ok(
+      stackCalls.some((s) => s.length === 2 && s.includes(d.issueId) && s.includes(f.issueId) && !s.includes(e.issueId)),
+      "the rebuilt stack without the red member was evaluated before landing the rest"
+    );
+    const eSyncEvents = syncEvents(e.issueId);
+    assert.ok(
+      eSyncEvents.some((ev) => ev.outcome === "post_sync_ci_repair_queued"),
+      "the isolated member's own serial sync queued its own CI repair round"
+    );
+    assert.equal(
+      syncEvents(d.issueId).length + syncEvents(f.issueId).length,
+      0,
+      "no repair was charged to the healthy members"
+    );
+
+    // Fresh pass: checks go green, the synced head gets a fresh
+    // approval, and the member merges through the normal finalize.
+    eGreen = true;
+    const syncedHead = originTip(origin, "pr-e");
+    assert.notEqual(syncedHead, heads["pr-e"]!, "serial sync pushed e's own synced head (its own path, not the batch)");
+    headByNumber.set(e.prNumber, syncedHead);
+    await freshApprove1543(e.issueId, syncedHead);
+    // The gate's fake draft set still holds the original head; the
+    // repaired head is already ready, so listRuns answers success.
+    const fresh = await finalizeAutoMerge(e.issueId);
+    assert.equal(fresh.issueStatus, "done", "red member merges after a fresh green pass");
+    assert.deepEqual(
+      mergeCalls.map((m) => m.number),
+      [d.prNumber, f.prNumber, e.prNumber],
+      "fresh landing pinned to the synced head after the rest"
+    );
+    await reset1543();
+  }
 });
