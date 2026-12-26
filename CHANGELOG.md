@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.9.4 — 2026-12-25
+
+Golden-sync runs only for declared conflicts, inside the clean sync worktree
+
+### Changes
+
+- Gate golden-sync on pinned declarations and run its merge in the clean sync worktree (#434)
+- Date release:prepare changelog headings in Pacific time (#433)
+
 ## 1.9.3 — 2026-12-26
 
 Release the finished developer worktree in post-approval base sync (NOT-1539)
