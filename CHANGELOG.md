@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.10.0 — 2026-12-25
+
+Approved independent PRs merge as a batch without a serial full-CI cycle each
+
+### Changes
+
+- NOT-1543: agent-dealer: Merge independent approved PRs without serial full-CI cycles (#436)
+
 ## 1.9.4 — 2026-12-25
 
 Golden-sync runs only for declared conflicts, inside the clean sync worktree
