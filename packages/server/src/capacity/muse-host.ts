@@ -960,15 +960,14 @@ export class MuseCapacityHost {
     // NOT-728: a bound session's scratch root is deliberately NOT removed here —
     // `completeSession` owns it, so worker debris never outlives the session but
     // a host restart mid-session never deletes it out from under a live turn.
-    // killChild detaches stdout. Drain accepted usage/changed notifications
-    // before callers can reset or close the snapshot database.
-    await Promise.all(this.usageWrites);
-    if (!child || child.exitCode !== null) return;
+    // Listen before yielding to usage writes. A SIGTERM exit leaves exitCode
+    // null, so a close missed during the drain would strand shutdown.
+    await Promise.all([this.waitForChildClose(child), ...this.usageWrites]);
+  }
+
+  private async waitForChildClose(child: ChildProcess | null): Promise<void> {
+    if (!child || child.exitCode !== null || child.signalCode != null) return;
     const closed = await new Promise<boolean>((resolve) => {
-      if (child.exitCode !== null) {
-        resolve(true);
-        return;
-      }
       const timer = setTimeout(() => resolve(false), 2000);
       timer.unref?.();
       child.once("close", () => {
