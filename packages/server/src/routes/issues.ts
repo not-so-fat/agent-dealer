@@ -90,7 +90,7 @@ function readTraceTail(filePath: string, maxChars: number): string {
 }
 
 export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
-  app.get("/api/issues", async (req) => {
+  app.get("/api/issues", { logLevel: "warn" }, async (req) => {
     const query = req.query as {
       status?: string;
       q?: string;
