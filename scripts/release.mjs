@@ -146,7 +146,7 @@ function prepare(level, summary) {
   run("npm", ["run", "build:release"]);
   run("npm", ["run", "install:smoke"]);
   run("git", ["add", "CHANGELOG.md", "package-lock.json", ...manifestPaths()]);
-  run("git", ["commit", "-q", "-m", `Ship ${version}: ${summary}\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`]);
+  run("git", ["commit", "-q", "-m", `Ship ${version}: ${summary}`]);
   run("git", ["push", "-q", "-u", "origin", `release/${version}`]);
   run("gh", ["pr", "create", "--base", "main", "--title", `Ship ${version}: ${summary}`, "--body", `Release ${version}. Version/pins/lockfile synced, build:release and install:smoke pass.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`]);
   console.log(`[release] PR opened. Next: npm run release:finish`);
