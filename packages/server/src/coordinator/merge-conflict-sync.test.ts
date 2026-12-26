@@ -1335,6 +1335,7 @@ test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 
 function initGoldenRepos(opts: {
   helper: "ok" | "fail" | "missing";
   mixed: boolean;
+  readmeOnly?: boolean;
   agentBox: boolean;
 }): { origin: string; local: string; baseMovedSha: string; branchTipSha: string } {
   const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -1342,22 +1343,32 @@ function initGoldenRepos(opts: {
   g(origin, "init", "-q", "-b", "main");
   g(origin, "config", "user.email", "test@example.com");
   g(origin, "config", "user.name", "Test");
+  fs.mkdirSync(path.join(origin, "tests/fixtures/golden"), { recursive: true });
+  fs.writeFileSync(path.join(origin, "tests/fixtures/golden/REGENERATE"), "tests/fixtures/golden/installer.trace\n");
+  fs.writeFileSync(path.join(origin, "README.md"), "base\n");
   fs.writeFileSync(path.join(origin, "version.txt"), "1.0.0\n");
   fs.writeFileSync(path.join(origin, "modules.txt"), "core\n");
-  fs.writeFileSync(path.join(origin, "installer.trace"), "version=1.0.0 modules=core\n");
+  fs.writeFileSync(path.join(origin, "tests/fixtures/golden/installer.trace"), "version=1.0.0 modules=core\n");
   fs.writeFileSync(path.join(origin, "code.txt"), "base code\n");
   g(origin, "add", ".");
   g(origin, "commit", "-q", "-m", "A base");
   if (opts.helper !== "missing") {
     fs.mkdirSync(path.join(origin, "core"), { recursive: true });
-    const body =
+    const generator =
       opts.helper === "fail"
-        ? "#!/bin/sh\necho 'golden-sync: cannot regenerate installer.trace' >&2\nexit 3\n"
+        ? "#!/bin/sh\necho 'golden-sync: cannot regenerate tests/fixtures/golden/installer.trace' >&2\nexit 3\n"
         : "#!/bin/sh\n" +
           'v=$(cat version.txt)\n' +
           "m=$(tr '\\n' ',' < modules.txt | sed 's/,$//')\n" +
-          "printf 'version=%s modules=%s\\n' \"$v\" \"$m\" > installer.trace\n" +
-          "echo installer.trace\n";
+          "printf 'version=%s modules=%s\\n' \"$v\" \"$m\" > tests/fixtures/golden/installer.trace\n" +
+          "git add tests/fixtures/golden/installer.trace && git commit -qm regenerated\n";
+    const body = `#!/bin/bash
+echo called >> "${origin}/calls"
+cd "$(dirname "$0")/.." || exit 2
+test "$(git rev-parse --show-toplevel)" = "$PWD" || exit 2
+test -z "$(git status --porcelain)" || exit 2
+git merge --no-edit "$1" || test -f "$(git rev-parse --git-path MERGE_HEAD)" || exit 2
+${generator}`;
     fs.writeFileSync(path.join(origin, "core", "golden-sync.sh"), body);
     g(origin, "add", ".");
     g(origin, "commit", "-q", "-m", "A2 golden-sync helper at base");
@@ -1371,7 +1382,8 @@ function initGoldenRepos(opts: {
   g(local, "checkout", "-q", "-b", "issue-1");
   // Branch (module) change: new module token in the declared trace.
   fs.writeFileSync(path.join(local, "modules.txt"), "core\nq18-module\n");
-  fs.writeFileSync(path.join(local, "installer.trace"), "version=1.0.0 modules=core,q18-module\n");
+  if (opts.readmeOnly) fs.writeFileSync(path.join(local, "README.md"), "local\n");
+  else fs.writeFileSync(path.join(local, "tests/fixtures/golden/installer.trace"), "version=1.0.0 modules=core,q18-module\n");
   if (opts.mixed) fs.writeFileSync(path.join(local, "code.txt"), "branch code\n");
   g(local, "add", ".");
   g(local, "commit", "-q", "-m", "B module change");
@@ -1381,7 +1393,8 @@ function initGoldenRepos(opts: {
 
   // Sibling PR merged to base (version) change: new version token in the trace.
   fs.writeFileSync(path.join(origin, "version.txt"), "1.1.0\n");
-  fs.writeFileSync(path.join(origin, "installer.trace"), "version=1.1.0 modules=core\n");
+  if (opts.readmeOnly) fs.writeFileSync(path.join(origin, "README.md"), "origin\n");
+  else fs.writeFileSync(path.join(origin, "tests/fixtures/golden/installer.trace"), "version=1.1.0 modules=core\n");
   if (opts.mixed) fs.writeFileSync(path.join(origin, "code.txt"), "sibling code\n");
   g(origin, "add", ".");
   g(origin, "commit", "-q", "-m", "C sibling version change");
@@ -1396,7 +1409,7 @@ function initGoldenRepos(opts: {
   return { origin, local, baseMovedSha, branchTipSha };
 }
 
-test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; mixed/generator/missing/unrelated keep existing sync", async () => {
+test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; mixed/generator/missing/unrelated keep existing sync", async (t) => {
   const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
   const checksWaitSync = (local: string, issueId: string, instanceId: string) => ({
@@ -1410,6 +1423,14 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
     entry: "checks_wait" as const,
   });
 
+  await t.test("README-only repair skips golden-sync", async () => {
+    const { origin, local } = initGoldenRepos({ helper: "fail", mixed: false, agentBox: true, readmeOnly: true });
+    const { issueId, instanceId } = developingIssueIn(local);
+    const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+    assert.equal(fs.existsSync(path.join(origin, "calls")), false, "README repair must skip golden-sync");
+    assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["README.md"]);
+  });
+
   // Phase 1 — golden-only: both sibling version and branch module survive a
   // two-parent sync; no needs_human, no conflict-repair round consumed.
   {
@@ -1418,6 +1439,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
     const calls = recordGit();
     try {
       const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
+      assert.equal(fs.readFileSync(path.join(origin, "calls"), "utf8"), "called\n");
       assert.equal(result.outcome, "synced", `golden-only conflict auto-resolves (${JSON.stringify(result)})`);
       const headSha = result.outcome === "synced" ? result.headSha : null;
       assert.ok(headSha);
@@ -1425,7 +1447,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
       const parents = g(origin, "rev-list", "--parents", "-n", "1", headSha!).split(/\s+/);
       assert.deepEqual(parents, [headSha, branchTipSha, baseMovedSha], "two-parent merge: branch tip + pinned base tip");
       assert.equal(
-        g(origin, "show", "issue-1:installer.trace"),
+        g(origin, "show", "issue-1:tests/fixtures/golden/installer.trace"),
         "version=1.1.0 modules=core,q18-module",
         "both the sibling version token and the branch module token survive"
       );
@@ -1459,7 +1481,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
       const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
       assert.equal(result.outcome, "repair_needed", `mixed conflict still stops (${JSON.stringify(result)})`);
       const files = result.outcome === "repair_needed" ? result.files : [];
-      assert.deepEqual([...files].sort(), ["code.txt", "installer.trace"]);
+      assert.deepEqual([...files].sort(), ["code.txt", "tests/fixtures/golden/installer.trace"]);
       const mergeCommitSha = result.outcome === "repair_needed" ? result.mergeCommitSha : undefined;
       assert.match(mergeCommitSha ?? "", /^[0-9a-f]{40}$/, "marked merge pins the repair round");
       const parents = g(local, "rev-list", "--parents", "-n", "1", mergeCommitSha!).split(/\s+/);
@@ -1485,7 +1507,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
       if (result.outcome === "escalate") {
         assert.match(result.reason, /golden-sync/);
         assert.match(result.reason, /installer\.trace/);
-        assert.deepEqual(result.evidence.conflictingFiles, ["installer.trace"]);
+        assert.deepEqual(result.evidence.conflictingFiles, ["tests/fixtures/golden/installer.trace"]);
       }
       assert.equal(calls.filter((a) => a[0] === "push").length, 0, "no partial push");
       assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha, "origin tip unchanged");
@@ -1505,7 +1527,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
     try {
       const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
       assert.equal(result.outcome, "repair_needed", `missing helper follows existing sync (${JSON.stringify(result)})`);
-      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["installer.trace"]);
+      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["tests/fixtures/golden/installer.trace"]);
       assert.equal(calls.filter((a) => a[0] === "push").length, 0);
       assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha);
     } finally {
@@ -1522,7 +1544,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
     try {
       const result = await runMergeConflictSync(checksWaitSync(local, issueId, instanceId));
       assert.equal(result.outcome, "repair_needed", `unrelated repo follows existing sync (${JSON.stringify(result)})`);
-      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["installer.trace"]);
+      assert.deepEqual(result.outcome === "repair_needed" ? result.files : null, ["tests/fixtures/golden/installer.trace"]);
       assert.equal(calls.filter((a) => a[0] === "push").length, 0);
       assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha);
       assertSafeGit(calls);
@@ -1567,7 +1589,7 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
       assert.equal(headSha, g(origin, "rev-parse", "issue-1"));
       const parents = g(origin, "rev-list", "--parents", "-n", "1", headSha!).split(/\s+/);
       assert.deepEqual(parents, [headSha, branchTipSha, baseMovedSha], "two-parent golden merge");
-      assert.equal(g(origin, "show", "issue-1:installer.trace"), "version=1.1.0 modules=core,q18-module");
+      assert.equal(g(origin, "show", "issue-1:tests/fixtures/golden/installer.trace"), "version=1.1.0 modules=core,q18-module");
       assert.equal(merges, 0, "never merges on the old approval");
       assert.deepEqual(postApprovalSyncBudget(issueId, instanceId).tips.sort(), ["earlier-tip", baseMovedSha].sort());
       assert.equal(conflictRepairSpent(issueId, instanceId).spent, false, "no conflict-repair attempt consumed");
