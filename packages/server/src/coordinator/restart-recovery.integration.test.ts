@@ -422,6 +422,8 @@ const { parkUnverifiableStartupWorkers, reconcileInFlightIssues, setRecoveryRemo
 const { persistRunnerState, setRunnerJobClientForTests } = await import("./runner-spawn.js");
 const { AUTO_MERGE_INTENT, setMergePrForTests } = await import("./auto-merge.js");
 const { deferLeasedWorkItemForChecksPending } = await import("./usage-cap-defer.js");
+const { getWorkerSession, patchRunningSession } = await import("../repository/worker-sessions.js");
+const { deriveLiveProgressFromLog } = await import("./session-progress.js");
 type RemotePr = import("./recovery.js").RecoveryRemotePr;
 
 interface FakeGitHub {
@@ -843,4 +845,107 @@ test("NOT-779: a CI wait persists the PR identity, so a restart mid-wait reconci
 after(() => {
   setRecoveryRemoteForTests(null);
   setMergePrForTests(null);
+});
+
+// =====================================================================================
+// NOT-1544: a held worker reattaches to the same running Runner job after a Dealer
+// restart — fresh output advances heartbeat / live progress / transcript on the
+// ORIGINAL session, with exactly one Runner submission across both lifetimes.
+// =====================================================================================
+
+test("NOT-1544: held worker reattaches after restart and consumes fresh output exactly once", async () => {
+  isolate();
+  const { itemId, sessionId, issueId } = leasedAttempt(1);
+  const jobId = `dealer:${sessionId}`;
+
+  const assistantLine = (text: string) =>
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  const beforeRestart = "NOT1544 before-restart original output";
+  const markerOne = "NOT1544 marker-one after restart";
+  const markerTwo = "NOT1544 marker-two after recovery";
+
+  // Pre-restart lifetime: one Runner submission, seq 1 already consumed and
+  // durably appended behind the persisted cursor, heartbeat now stale.
+  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1544-"));
+  const logPath = path.join(logDir, `${sessionId}.ndjson`);
+  fs.writeFileSync(logPath, `${assistantLine(beforeRestart)}\n`, "utf8");
+  patchRunningSession(sessionId, { logPath });
+  persistRunnerState(sessionId, { jobId, cursor: 1, state: "running" });
+  getDb()
+    .prepare("UPDATE worker_sessions SET heartbeat_at = ? WHERE id = ?")
+    .run("2020-01-01T00:00:00.000Z", sessionId);
+
+  const events: Array<{ seq: number; chunk: string }> = [{ seq: 1, chunk: assistantLine(beforeRestart) }];
+  let submits = 1; // the original submission, in the pre-restart lifetime
+  setRunnerJobClientForTests({
+    async submit() {
+      submits += 1;
+      throw new Error("NOT-1544: a held job must never be resubmitted");
+    },
+    async get(id, cursor) {
+      return {
+        jobId: id,
+        status: "running" as const,
+        cursor: events.length ? events[events.length - 1]!.seq : cursor,
+        events: events.filter((e) => e.seq > cursor),
+        queuedAtRunner: null,
+        result: null,
+        error: null,
+      };
+    },
+    async cancel() {},
+  });
+
+  try {
+    // Restart Dealer: drop the DB handle the old coordinator held.
+    restart();
+    parkUnverifiableStartupWorkers();
+    const reconciled = await reconcileInFlightIssues({ startupId: "not1544-boot" });
+    assert.equal(verdictFor(reconciled, issueId), "held_worker");
+    assert.equal(getWorkerSession(sessionId)!.status, "running", "the original session survives");
+
+    const heartbeatBefore = getWorkerSession(sessionId)!.heartbeatAt!;
+    const count = (needle: string) => fs.readFileSync(logPath, "utf8").split(needle).length - 1;
+
+    // Distinct output emitted after the restart; recovery reattaches under the
+    // renewed lease and consumes it from the persisted cursor.
+    events.push({ seq: 2, chunk: assistantLine(markerOne) });
+    const first = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
+    assert.ok(first.heldAlive.includes(itemId), "the running Runner job holds the lease");
+    assert.equal(getWorkerSession(sessionId)!.id, sessionId);
+    assert.ok(
+      Date.parse(getWorkerSession(sessionId)!.heartbeatAt!) > Date.parse(heartbeatBefore),
+      "session heartbeat advances on fresh output"
+    );
+    assert.match(deriveLiveProgressFromLog(logPath) ?? "", /marker-one/, "live progress reflects new output");
+    assert.equal(count("marker-one"), 1, "the new marker is appended exactly once");
+    assert.equal(count("before-restart"), 1, "pre-restart output is not replayed");
+
+    // A second marker after recovery proves ongoing updates on the same session.
+    events.push({ seq: 3, chunk: assistantLine(markerTwo) });
+    const second = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
+    assert.ok(second.heldAlive.includes(itemId));
+    assert.match(deriveLiveProgressFromLog(logPath) ?? "", /marker-two/);
+    assert.equal(count("marker-two"), 1);
+
+    // Repeated reconciliation while the job runs: no resubmission, no new
+    // session, no replayed transcript entries.
+    const repeated = await recoverCoordinator({ now: LONG_AFTER(), clockJump: null });
+    assert.ok(repeated.heldAlive.includes(itemId));
+    const again = await reconcileInFlightIssues({ startupId: "not1544-boot" });
+    assert.equal(verdictFor(again, issueId), "held_worker");
+    assert.equal(submits, 1, "exactly one Runner submission across both Dealer lifetimes");
+    assert.deepEqual(
+      listWorkerSessionsForIssue(issueId).map((s) => s.id),
+      [sessionId],
+      "still the one original worker session"
+    );
+    assert.equal(count("marker-one"), 1, "repeated reconciliation replays nothing");
+    assert.equal(count("marker-two"), 1, "repeated reconciliation replays nothing");
+    assert.equal(count("before-restart"), 1);
+    assert.equal(getWorkItem(itemId)!.status, "leased", "the held job keeps its lease");
+  } finally {
+    setRunnerJobClientForTests(null);
+    fs.rmSync(logDir, { recursive: true, force: true });
+  }
 });

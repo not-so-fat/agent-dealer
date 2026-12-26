@@ -30,6 +30,8 @@
 // between recovery's read-only snapshot and its write keeps/wins its lease. A dead-lettered
 // item is CAS'd to `dead` and routed together, so a crash can't strand it with no next
 // effect; and one item that fails to route never rolls back the others.
+import fs from "node:fs";
+import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { canTransitionIssue, isTerminalIssueStatus, type Issue } from "@agent-dealer/shared";
@@ -45,7 +47,7 @@ import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/queue-entries.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
-import { completeSession, getWorkerSession, hasRunnerRequiredPlacement } from "../repository/worker-sessions.js";
+import { completeSession, getWorkerSession, hasRunnerRequiredPlacement, heartbeatSession } from "../repository/worker-sessions.js";
 import { availabilityBlocksRouting, type ResolvedAvailability } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
 import {
@@ -62,7 +64,7 @@ import { infraAttemptsRemain } from "./routing.js";
 import { activeClockJumpGrace, type ClockJump } from "./clock-jump.js";
 import { COORDINATOR_PROCESS_OWNER } from "./process-liveness.js";
 import { RunnerSilence } from "./session-timeouts.js";
-import { getRunnerJobClient, queryRunnerJob, readRunnerState } from "./runner-spawn.js";
+import { getRunnerJobClient, persistRunnerState, queryRunnerJob, readRunnerState } from "./runner-spawn.js";
 import { emitHostSuspended } from "./agent-boundaries.js";
 import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
 import { dismissOpenHumanActionsOnTerminalIssues } from "./terminal-human-actions.js";
@@ -75,7 +77,7 @@ import {
 } from "./auto-merge.js";
 import { OPERATOR_FILING_INTENT, recoverStrandedOperatorRounds } from "./operator-round.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
-import { workerSessionPayload } from "./session-progress.js";
+import { flushSessionActivity, workerSessionPayload } from "./session-progress.js";
 import { PRESUMED_DEAD_REASON, presumedDeadReclaimReason } from "./failure-reason.js";
 import { recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
@@ -464,6 +466,60 @@ export function rejectLegacyStartupWorkers(): void {
 export const parkUnverifiableStartupWorkers = rejectLegacyStartupWorkers;
 
 /**
+ * NOT-1544: reattach the event consumer for a held worker. A Dealer restart
+ * loses the original spawn loop that appended Runner output to the session
+ * log; merely renewing the lease left the persisted adoption cursor untouched,
+ * so heartbeat, live progress and the transcript all read frozen while the
+ * job ran on. Under the just-renewed lease (the caller fences this on
+ * `refreshHeartbeat`), consume exactly the events past the persisted cursor
+ * into the ORIGINAL session: append their chunks to its log (the same
+ * newline-completion rule as `createRemoteSpawn`'s append), advance the
+ * cursor only after the append is durable, heartbeat the session, then run
+ * the existing one-shot session-progress flush so live progress and the
+ * structured activity reflect the new output. Repeated passes are safe:
+ * the advanced cursor makes the next poll fetch only newer events, and the
+ * flush resumes from its persisted offsets. A session with no log path has
+ * nowhere durable to append, so nothing is consumed and the cursor stays —
+ * the next pass retries rather than skipping output. Consumption failure is
+ * observational only: it never un-holds the lease or fails the recovery pass.
+ */
+function consumeHeldRunnerEvents(input: {
+  session: WorkerSession;
+  workItem: WorkItem;
+  events: Array<{ seq: number; chunk: string }>;
+  status: "queued" | "running";
+  cursor: number;
+}): void {
+  const { session, workItem } = input;
+  const logPath = session.logPath;
+  if (!logPath) return;
+  const fresh = input.events
+    .filter((e) => e.seq > input.cursor)
+    .sort((a, b) => a.seq - b.seq);
+  if (fresh.length === 0) return;
+  try {
+    const text = fresh
+      .map(({ chunk }) => (chunk && !chunk.endsWith("\n") ? chunk + "\n" : chunk))
+      .join("");
+    if (text) {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      fs.appendFileSync(logPath, text, "utf8");
+    }
+    persistRunnerState(session.id, { cursor: fresh[fresh.length - 1]!.seq, state: input.status });
+    heartbeatSession(session.id);
+    flushSessionActivity({
+      issueId: workItem.issueId,
+      role: workItem.kind === "reviewer" ? "reviewer" : "developer",
+      round: workItem.round,
+      logPath,
+      workerSessionId: session.id,
+    });
+  } catch (err) {
+    console.error("[coordinator] held-worker event consumption", session.id, err);
+  }
+}
+
+/**
  * @param opts.now  current epoch ms (injectable for tests). Recovery reclaims every lease
  *                  whose `lease_expires_at` is before this — the recovery latency for an
  *                  orphaned item is bounded by `COORDINATOR_LEASE_MS`.
@@ -520,8 +576,9 @@ export async function recoverCoordinator(opts?: {
     const imported = item.kind === "developer" && !!runnerState?.importedSha;
     if (runnerState?.jobId && !imported) {
       const view = await queryRunnerJob(getRunnerJobClient(), runnerState.jobId, runnerState.cursor);
-      // Recovery reads the same cursor repeatedly. Only new log bytes renew
-      // liveness, and only while running. Leave the adoption cursor untouched.
+      // Recovery reads the same cursor repeatedly until the held-worker
+      // consumption below advances it. Only new log bytes renew liveness,
+      // and only while running.
       const silence = protectedByClockJump(item, grace) ? new RunnerSilence() : recoverySilence.get(runnerState.jobId) ?? new RunnerSilence();
       const running = view?.status === "running";
       const idle = running && silence.expired(view.events, undefined, now);
@@ -530,6 +587,19 @@ export async function recoverCoordinator(opts?: {
       if (idle) idleJobId = runnerState.jobId;
       if (view?.status === "queued" || (running && !idle)) {
         if (refreshHeartbeat(item.id, token, { leaseMs })) {
+          // NOT-1544: under the renewed lease, reattach the restarted
+          // process to this same Runner job — consume its fresh events into
+          // the original session (transcript, cursor, heartbeat, progress)
+          // instead of just extending a lease nothing observes.
+          if (session && (view.status === "queued" || view.status === "running")) {
+            consumeHeldRunnerEvents({
+              session,
+              workItem: item,
+              events: view.events,
+              status: view.status,
+              cursor: runnerState.cursor,
+            });
+          }
           heldAlive.push(item.id);
           console.warn("[coordinator] lease expired but Runner job is leased — extending", {
             workItemId: item.id,
