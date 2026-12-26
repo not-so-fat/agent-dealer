@@ -1822,6 +1822,203 @@ export async function importRunnerAttemptRef(opts: {
   });
 }
 
+export type RunnerAttemptAdoptResult =
+  | {
+      ok: true;
+      /** The real-branch tip after adoption (the imported head, or the merge commit). */
+      sha: string;
+      ref: string;
+      realBranch: string;
+      previousRealBranchSha: string | null;
+      integrated: "fast_forward" | "merged" | "already_adopted";
+      /** Commits the attempt added on top of its recorded base, when measurable. */
+      commits: number | null;
+    }
+  | { ok: false; code: RunnerAttemptRejectCode; reason: string; diagnostics: RunnerAttemptDiagnostics };
+
+/**
+ * NOT-1546: adopt a completed Runner attempt's fenced ref onto the real branch.
+ *
+ * The plain fenced import (`importRunnerAttemptRef`) fast-forwards only, so it
+ * rejects `wrong_base` when the real branch was re-cut from a newer base
+ * between the job's completion and the successor's import (the 02:10 PT
+ * incident: the ref descends from base A while the branch already sits at the
+ * newer main B). Adoption first tries that same verified import; on a
+ * `wrong_base` rejection — and only there — it integrates the verified head
+ * onto the current branch tip with a plumbing merge (`merge-tree` +
+ * `commit-tree`, never a working-tree change and never a rebase), provided
+ * the recorded base is an ancestor of both the head and the current tip and
+ * the merge is clean. A head already contained in the branch tip (a prior
+ * adoption whose merge is durable) succeeds idempotently. Every other
+ * rejection — fence, head mismatch, conflict markers, a conflicting merge —
+ * fails closed with the branch untouched and the temporary ref preserved.
+ */
+export async function adoptRunnerAttemptRef(opts: {
+  repo: string;
+  remote?: string;
+  ref: string;
+  expectedIssueId: string;
+  expectedAttemptId: string;
+  expectedBaseSha: string;
+  expectedHeadSha: string;
+  realBranch: string;
+  timeoutMs?: number;
+}): Promise<RunnerAttemptAdoptResult> {
+  const imported = await importRunnerAttemptRef(opts);
+  const countCommits = async (): Promise<number | null> => {
+    try {
+      return await countCommitsBetween({
+        repo: opts.repo,
+        base: opts.expectedBaseSha,
+        head: opts.expectedHeadSha,
+      });
+    } catch {
+      return null;
+    }
+  };
+  if (imported.ok) {
+    return { ...imported, integrated: "fast_forward", commits: await countCommits() };
+  }
+  if (imported.code !== "wrong_base" || !FULL_SHA.test(opts.expectedHeadSha)) return imported;
+
+  const remote = opts.remote ?? "origin";
+  const parsed = parseRunnerAttemptRef(opts.ref);
+  if (!parsed) return imported;
+  const expectedHeadSha = opts.expectedHeadSha.toLowerCase();
+  const realRef = `refs/heads/${opts.realBranch}`;
+  const scratchRef = `${RUNNER_IMPORT_REF_PREFIX}${parsed.issueId}/${parsed.attemptId}`;
+  return withRepoLock(opts.repo, async (): Promise<RunnerAttemptAdoptResult> => {
+    try {
+      await run("git", ["fetch", "--no-write-fetch-head", remote, `+${opts.ref}:${scratchRef}`], {
+        cwd: opts.repo,
+        timeout: clampFetchTimeoutMs(opts.timeoutMs),
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: "fetch_failed",
+        reason: `adopting ${opts.ref} onto ${opts.realBranch}: fetching the ref to merge it failed: ${fetchErrorDetail(err)}`,
+        diagnostics: imported.diagnostics,
+      };
+    }
+    try {
+      const observedSha = (await revParseRef(opts.repo, scratchRef).catch(() => null))?.toLowerCase();
+      if (observedSha !== expectedHeadSha) {
+        return {
+          ok: false,
+          code: "head_mismatch",
+          reason: `adopting ${opts.ref} onto ${opts.realBranch}: fetched head ${observedSha ? shortSha(observedSha) : "none"}, expected ${shortSha(expectedHeadSha)}`,
+          diagnostics: imported.diagnostics,
+        };
+      }
+      if (!(await isAncestor(opts.repo, opts.expectedBaseSha, observedSha))) return imported;
+      const realTip = (await revParseRef(opts.repo, realRef).catch(() => null))?.toLowerCase();
+      if (!realTip) return imported;
+      if (await isAncestor(opts.repo, observedSha, realTip)) {
+        return {
+          ok: true,
+          sha: realTip,
+          ref: opts.ref,
+          realBranch: opts.realBranch,
+          previousRealBranchSha: realTip,
+          integrated: "already_adopted",
+          commits: await countCommits(),
+        };
+      }
+      // Only a branch that itself descends from the attempt's recorded base
+      // (main advanced A -> B and the branch was cut at B) may receive the
+      // merge; anything else is a divergence adoption must not paper over.
+      if (!(await isAncestor(opts.repo, opts.expectedBaseSha, realTip))) return imported;
+
+      let tree: string;
+      try {
+        const { stdout } = await run(
+          "git",
+          ["merge-tree", "--write-tree", "--name-only", "--no-messages", realTip, observedSha],
+          { cwd: opts.repo, timeout: clampFetchTimeoutMs(opts.timeoutMs) }
+        );
+        tree = stdout.split("\n")[0]?.trim() ?? "";
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string };
+        const conflicted = (e.stdout ?? "")
+          .split("\n")
+          .slice(1)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(0, 20)
+          .join(", ");
+        return {
+          ok: false,
+          code: "wrong_base",
+          reason:
+            `adopting completed Runner work onto ${opts.realBranch} at ${shortSha(realTip)} does not merge cleanly ` +
+            `(${opts.ref} at ${shortSha(observedSha)} on recorded base ${shortSha(opts.expectedBaseSha)})` +
+            `${conflicted ? `: conflicts in ${conflicted}` : ""}; refusing to discard either side`,
+          diagnostics: imported.diagnostics,
+        };
+      }
+      if (!FULL_SHA.test(tree)) {
+        return {
+          ok: false,
+          code: "wrong_base",
+          reason: `adopting ${opts.ref} onto ${opts.realBranch}: merge-tree produced no tree`,
+          diagnostics: imported.diagnostics,
+        };
+      }
+      let mergeSha: string;
+      try {
+        const { stdout } = await run(
+          "git",
+          [
+            "-c",
+            "user.name=Agent Dealer",
+            "-c",
+            "user.email=agent-dealer@localhost",
+            "commit-tree",
+            tree,
+            "-p",
+            realTip,
+            "-p",
+            observedSha,
+            "-m",
+            `Merge completed Runner attempt ${parsed.attemptId} (${shortSha(observedSha)}) from ${opts.ref} onto ${opts.realBranch}`,
+          ],
+          { cwd: opts.repo, timeout: clampFetchTimeoutMs(opts.timeoutMs) }
+        );
+        mergeSha = stdout.trim().toLowerCase();
+      } catch (err) {
+        return {
+          ok: false,
+          code: "publish_failed",
+          reason: `adopting ${opts.ref} onto ${opts.realBranch}: creating the merge commit failed: ${fetchErrorDetail(err)}`,
+          diagnostics: imported.diagnostics,
+        };
+      }
+      try {
+        await git(opts.repo, ["update-ref", realRef, mergeSha, realTip]);
+      } catch (err) {
+        return {
+          ok: false,
+          code: "publish_failed",
+          reason: `adopting ${opts.ref} onto ${opts.realBranch} at ${shortSha(mergeSha)} failed: ${(err as Error).message}`,
+          diagnostics: imported.diagnostics,
+        };
+      }
+      return {
+        ok: true,
+        sha: mergeSha,
+        ref: opts.ref,
+        realBranch: opts.realBranch,
+        previousRealBranchSha: realTip,
+        integrated: "merged",
+        commits: await countCommits(),
+      };
+    } finally {
+      await git(opts.repo, ["update-ref", "-d", scratchRef]).catch(() => undefined);
+    }
+  });
+}
+
 /**
  * NOT-1301: delete the temporary attempt ref after its import is durable.
  * Idempotent: a ref that is already gone (a repeated cleanup, or an import

@@ -32,6 +32,7 @@
 // effect; and one item that fails to route never rolls back the others.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import { canTransitionIssue, isTerminalIssueStatus, type Issue } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
@@ -44,13 +45,14 @@ import {
 } from "../repository/issues.js";
 import { listHumanActionsForIssue } from "../repository/human-actions.js";
 import { enqueueIssueWithOutcome, getQueuedEntryForIssue } from "../repository/queue-entries.js";
-import { appendWorkflowEvent, getActiveWorkflowInstance, hasRunnerQueuedEvent } from "../repository/workflow-events.js";
+import { appendWorkflowEvent, getActiveWorkflowInstance, hasRunnerQueuedEvent, listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 import type { WorkerSession } from "@agent-dealer/shared";
 import {
   completeSession,
   getWorkerSession,
   hasRunnerRequiredPlacement,
   heartbeatSession,
+  mergeSessionMetadata,
   recordRunnerQueuedAt,
 } from "../repository/worker-sessions.js";
 import { availabilityBlocksRouting, type ResolvedAvailability } from "../capacity/live-probe.js";
@@ -84,7 +86,12 @@ import {
 import { OPERATOR_FILING_INTENT, recoverStrandedOperatorRounds } from "./operator-round.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { flushSessionActivity, workerSessionPayload } from "./session-progress.js";
-import { PRESUMED_DEAD_REASON, presumedDeadReclaimReason } from "./failure-reason.js";
+import { PRESUMED_DEAD_REASON, presumedDeadReclaimReason, succeededRunnerReclaimReason } from "./failure-reason.js";
+import {
+  adoptRunnerAttemptForCheckout,
+  classifyIssueRepo,
+  cleanupRunnerAttemptForCheckout,
+} from "../adapters/managed-repo.js";
 import { recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
   baseRefCandidates,
@@ -438,7 +445,13 @@ function reclaimReason(item: WorkItem, republish: PublishableBranch | null): str
  * republish case additionally rewrites the issue's live intent — during the three-hour
  * NOT-121 window nothing on screen said which of the two was happening.
  */
-function emitPresumedDeadFailed(item: WorkItem, republish: PublishableBranch | null, reason: string): void {
+function emitPresumedDeadFailed(
+  item: WorkItem,
+  republish: PublishableBranch | null,
+  reason: string,
+  // NOT-1546: the completed Runner job this reclaim is adopting, when it is one.
+  runner?: RunnerAdoptionInfo | null
+): void {
   failOrphanSession(item.workerSessionId);
   const issue = getIssue(item.issueId);
   const instance = getActiveWorkflowInstance(item.issueId);
@@ -466,6 +479,15 @@ function emitPresumedDeadFailed(item: WorkItem, republish: PublishableBranch | n
       reason,
       recovery: republish ? "republish" : "rerun",
       ...(republish ? { branchState: republish.state, branch: republish.branch, commits } : {}),
+      ...(runner
+        ? {
+            runnerRef: runner.ref,
+            runnerHeadSha: runner.headSha,
+            runnerBaseSha: runner.baseSha,
+            runnerCommits: runner.commits,
+            ...(runner.adoptedSha ? { runnerAdoptedSha: runner.adoptedSha } : {}),
+          }
+        : {}),
     },
   });
   // NOT-171: the same classifier as observed failures. Append-only; errorJson untouched.
@@ -484,9 +506,11 @@ function emitPresumedDeadFailed(item: WorkItem, republish: PublishableBranch | n
   if (!republish || !canTransitionIssue(issue.status, issue.status)) return;
   transitionIssue(issue.id, issue.status, {
     currentOwner: role,
-    currentIntent: alreadyPushed
-      ? `Re-verifying the PR for ${republish.branch} (no agent) — recovered attempt`
-      : `Republishing ${commits} recovered commit${commits === 1 ? "" : "s"} (no agent)`,
+    currentIntent: runner?.adoptedSha
+      ? `Adopting completed Runner work from ${runner.ref} (no agent)`
+      : alreadyPushed
+        ? `Re-verifying the PR for ${republish.branch} (no agent) — recovered attempt`
+        : `Republishing ${commits} recovered commit${commits === 1 ? "" : "s"} (no agent)`,
   });
 }
 
@@ -513,6 +537,160 @@ async function republishTargetFor(item: WorkItem): Promise<PublishableBranch | n
   return hasPublishableWork(progress) ? progress : null;
 }
 
+/** NOT-1546: the fenced ref a `succeeded` Runner job completed with. */
+interface SucceededRunnerInfo {
+  ref: string;
+  headSha: string;
+  baseSha: string;
+}
+
+/** NOT-1546: a succeeded job recovery is adopting (or hands to its successor to adopt). */
+interface RunnerAdoptionInfo extends SucceededRunnerInfo {
+  commits: number | null;
+  branch: string;
+  /** The branch tip after recovery-side adoption; null when the successor imports. */
+  adoptedSha: string | null;
+}
+
+type RunnerAdoptionAttempt =
+  | { kind: "adopted"; sha: string; commits: number | null }
+  | { kind: "blocked"; reason: string }
+  | { kind: "unavailable" };
+
+/**
+ * NOT-1546: import a succeeded job's runner ref onto the issue branch BEFORE
+ * any successor can re-cut that branch from a newer base — the ordering that
+ * made the fenced import reject `wrong_base` and discard ~2h of work. Runs
+ * only against a checkout Dealer already has locally (a legacy path, or a
+ * managed clone that exists); without one the successor-adoption path
+ * (`runnerResume`, whose import now adopts-merges too) is the fallback and
+ * this reports `unavailable` rather than cloning from recovery. A failed
+ * adoption is `blocked`: the caller parks the issue `needs_human` naming the
+ * ref instead of re-running the developer from a newer base.
+ */
+async function tryAdoptSucceededRunnerRef(args: {
+  issue: Issue;
+  jobId: string;
+  sessionId: string | null;
+  info: SucceededRunnerInfo;
+}): Promise<RunnerAdoptionAttempt> {
+  let resolution;
+  try {
+    resolution = classifyIssueRepo(args.issue.repo);
+  } catch {
+    return { kind: "unavailable" };
+  }
+  if (
+    resolution.kind === "managed" &&
+    !fs.existsSync(path.join(resolution.repoPath, ".git")) &&
+    !fs.existsSync(path.join(resolution.repoPath, "HEAD"))
+  ) {
+    return { kind: "unavailable" };
+  }
+  // A stub/empty `.git` (test helpers mark managed clones that way) is not a
+  // checkout adoption can import into — report unavailable so the successor
+  // adoption path owns the job, exactly as before NOT-1546.
+  try {
+    await promisify(execFile)("git", ["-C", resolution.repoPath, "rev-parse", "--git-dir"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  } catch {
+    return { kind: "unavailable" };
+  }
+  const attemptId = args.jobId.startsWith("dealer:") ? args.jobId.slice("dealer:".length) : args.sessionId;
+  if (!attemptId) return { kind: "unavailable" };
+  const branch = developerBranchName(args.issue);
+  let adopted;
+  try {
+    adopted = await adoptRunnerAttemptForCheckout({
+      checkout: resolution,
+      ref: args.info.ref,
+      expectedIssueId: args.issue.id,
+      expectedAttemptId: attemptId,
+      expectedBaseSha: args.info.baseSha,
+      expectedHeadSha: args.info.headSha,
+      realBranch: branch,
+    });
+  } catch (err) {
+    return {
+      kind: "blocked",
+      reason: `adopting ${args.info.ref} onto ${branch} failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (!adopted.ok) return { kind: "blocked", reason: adopted.reason };
+  const cleanup = await cleanupRunnerAttemptForCheckout({ checkout: resolution, ref: args.info.ref });
+  if (!cleanup.ok) {
+    console.warn(`[coordinator] runner temp-ref cleanup pending for ${args.issue.id}: ${cleanup.reason}`);
+  }
+  if (args.sessionId) {
+    try {
+      mergeSessionMetadata(args.sessionId, { runnerImportedSha: adopted.sha });
+    } catch {
+      // evidence only — the branch advance above is the durable record
+    }
+  }
+  return { kind: "adopted", sha: adopted.sha, commits: adopted.commits };
+}
+
+/** NOT-1546 (repair): bound on successor handoffs for one succeeded job whose
+ * ref could not be adopted locally. Each handoff is infra-exempt, so without a
+ * separate bound a successor that keeps losing its lease before importing
+ * would requeue forever where the infra limit previously stopped at 3. */
+const MAX_RUNNER_ADOPTION_HANDOFFS = 3;
+
+/** Prior infra-exempt handoffs for this ref, counted from the durable timeline
+ * (`worker.failed` events naming it without a recovery-side adopted sha). */
+function priorRunnerAdoptionHandoffs(issueId: string, ref: string): number {
+  let count = 0;
+  for (const event of listWorkflowEventsForIssue(issueId)) {
+    if (event.type !== "worker.failed" || !event.payloadJson) continue;
+    try {
+      const payload = JSON.parse(event.payloadJson) as { runnerRef?: unknown; runnerAdoptedSha?: unknown };
+      if (payload.runnerRef === ref && !payload.runnerAdoptedSha) count++;
+    } catch {
+      // evidence only — an unparseable older payload cannot count as a handoff
+    }
+  }
+  return count;
+}
+
+/** Park `needs_human` naming a preserved runner ref that recovery could not
+ * adopt or hand off safely. The fenced CAS means only the lease winner parks. */
+function parkUnadoptableRunnerRef(args: {
+  item: WorkItem;
+  token: string;
+  nowIso: string;
+  info: SucceededRunnerInfo;
+  jobId: string | null;
+  parkReason: string;
+  adoptionReason: string;
+}): boolean {
+  return getDb().transaction(() => {
+    const dead = finishWorkItem(args.item.id, args.token, {
+      status: "dead",
+      error: { reason: args.parkReason },
+      onlyIfExpiredBefore: args.nowIso,
+    });
+    if (!dead) return false;
+    failOrphanSession(args.item.workerSessionId);
+    const out = escalateForRecovery(args.item.issueId, {
+      reason: args.parkReason,
+      requestId: `runner-adoption:${args.item.id}`,
+      evidence: {
+        runnerRef: args.info.ref,
+        runnerHeadSha: args.info.headSha,
+        runnerBaseSha: args.info.baseSha,
+        runnerJobId: args.jobId,
+        workItemId: args.item.id,
+        adoptionReason: args.adoptionReason,
+      },
+    });
+    if (!out) throw new Error(`could not park ${args.item.issueId} for unadoptable runner ref ${args.info.ref}`);
+    return true;
+  })();
+}
+
 /**
  * Payload for the requeued attempt. Always carries `retryReason` so the next session opens
  * with the presumed-dead cause (NOT-128) the way every routed infra retry does — an in-place
@@ -530,7 +708,17 @@ function reclaimPayloadJson(
   // from cursor, import the verified ref) instead of resubmitted.
   // `priorLogPath` carries the predecessor session's durably appended
   // transcript so the successor composes it without refetching from seq 0.
-  runnerResume?: { jobId: string; cursor: number; priorLogPath?: string | null; sawQueued?: boolean } | null,
+  runnerResume?: {
+    jobId: string;
+    cursor: number;
+    priorLogPath?: string | null;
+    sawQueued?: boolean;
+    // NOT-1546: the succeeded job's fenced ref + exact head/base, so the
+    // successor's import is fenced to the completed attempt, never re-cut.
+    ref?: string;
+    headSha?: string;
+    baseSha?: string;
+  } | null,
   imported = false
 ): string {
   let payload: Record<string, unknown> = {};
@@ -581,7 +769,11 @@ function deferExpiredLeaseForCap(
   item: WorkItem,
   token: string,
   nowIso: string,
-  avail: ResolvedAvailability | null
+  avail: ResolvedAvailability | null,
+  // NOT-1546 (repair): a succeeded job deferred before adoption must carry
+  // its runnerResume fence into the deferred payload, so the successor
+  // adopts the preserved ref instead of ever re-cutting from newer main.
+  payloadJson?: string
 ): boolean {
   const session = item.workerSessionId ? getWorkerSession(item.workerSessionId) : null;
   if (!session?.runtime) return false;
@@ -592,6 +784,7 @@ function deferExpiredLeaseForCap(
     error: { kind: "usage_capped", until: avail.until!, reason: avail.reason! },
     revertAttemptCount: true,
     onlyIfExpiredBefore: nowIso,
+    payloadJson,
   });
   if (!deferred) return false;
   failOrphanSession(item.workerSessionId);
@@ -745,7 +938,17 @@ export async function recoverCoordinator(opts?: {
     // rejectLegacyStartupWorkers.
     const runnerState = session ? readRunnerState(session.id) : null;
     let idleJobId: string | undefined;
-    let runnerResume: { jobId: string; cursor: number; priorLogPath: string | null; sawQueued: boolean } | null = null;
+    let runnerResume: {
+      jobId: string;
+      cursor: number;
+      priorLogPath: string | null;
+      sawQueued: boolean;
+      ref?: string;
+      headSha?: string;
+      baseSha?: string;
+    } | null = null;
+    // NOT-1546: set only for a `succeeded` job that completed non-empty work.
+    let succeededInfo: SucceededRunnerInfo | null = null;
     // After a fenced import the branch is authoritative, even when the
     // Runner job or its temporary ref is no longer available.
     const imported = item.kind === "developer" && !!runnerState?.importedSha;
@@ -798,6 +1001,15 @@ export async function recoverCoordinator(opts?: {
         continue;
       }
       if (view?.status === "succeeded") {
+        const result = view.result;
+        if (
+          result?.ref &&
+          result.headSha &&
+          result.baseSha &&
+          result.headSha.toLowerCase() !== result.baseSha.toLowerCase()
+        ) {
+          succeededInfo = { ref: result.ref, headSha: result.headSha, baseSha: result.baseSha };
+        }
         runnerResume = {
           jobId: runnerState.jobId,
           cursor: runnerState.cursor,
@@ -811,6 +1023,9 @@ export async function recoverCoordinator(opts?: {
             runnerState.state === "queued" ||
             view.queuedAtRunner != null ||
             (session ? hasRunnerQueuedEvent(session.id) : false),
+          ...(succeededInfo
+            ? { ref: succeededInfo.ref, headSha: succeededInfo.headSha, baseSha: succeededInfo.baseSha }
+            : {}),
         };
       }
     }
@@ -847,12 +1062,127 @@ export async function recoverCoordinator(opts?: {
       continue;
     }
 
-    const republish = await republishTargetFor(item);
-    const reason = reclaimReason(item, republish);
-    // NOT-733: live capacity verdict before the CAS — a crashed lease on a
-    // runtime with fresh capacity (or a switched account) reclaims instead of
-    // re-deferring on the stale row.
+    // NOT-733: live capacity verdict BEFORE any adoption (repair). Adoption
+    // advances the branch, deletes the temp ref and stamps
+    // `runnerImportedSha`; deferring after that left a later pass on the
+    // ordinary republish reclaim, which charged an infra attempt for a job
+    // that completed normally. A capped succeeded job now defers first, with
+    // its runnerResume fence carried in the deferred payload.
     const capVerdict = await capVerdictForRecovery(item);
+    if (succeededInfo && item.kind === "developer" && capVerdict && availabilityBlocksRouting(capVerdict)) {
+      const adoptionIssue = getIssue(item.issueId);
+      const deferReason = succeededRunnerReclaimReason({
+        ...succeededInfo,
+        commits: null,
+        branch: adoptionIssue ? developerBranchName(adoptionIssue) : "",
+      });
+      const payloadJson = reclaimPayloadJson(item, deferReason, null, runnerResume, imported);
+      let deferred = false;
+      try {
+        deferred = getDb().transaction(() => deferExpiredLeaseForCap(item, token, nowIso, capVerdict, payloadJson))();
+      } catch (err) {
+        console.error("[coordinator] recoverCoordinator succeeded-job cap defer", item.id, err);
+      }
+      if (deferred) deferredForCap.push(item.id);
+      // Deferred, or the lease was lost concurrently: never adopt on a lease
+      // this pass does not hold / a runtime that cannot take the successor yet.
+      continue;
+    }
+
+    // NOT-1546: a job that completed normally is adopted, never re-run from
+    // a newer base and never charged an infra attempt. Recovery imports its
+    // runner ref onto the issue branch first (so no successor re-cut can
+    // strand it `wrong_base`); when no local checkout is available the
+    // successor adopts the job via `runnerResume` and imports there. If
+    // adoption is attempted and cannot be made safe, park `needs_human`
+    // naming the ref — the preserved work is never silently dropped.
+    let runnerAdoption: RunnerAdoptionInfo | null = null;
+    let parkAndContinue = false;
+    if (succeededInfo && item.kind === "developer") {
+      const adoptionIssue = getIssue(item.issueId);
+      if (adoptionIssue) {
+        const branchName = developerBranchName(adoptionIssue);
+        const attempt = await tryAdoptSucceededRunnerRef({
+          issue: adoptionIssue,
+          jobId: runnerResume?.jobId ?? runnerState?.jobId ?? "",
+          sessionId: item.workerSessionId,
+          info: succeededInfo,
+        });
+        if (attempt.kind === "adopted") {
+          runnerAdoption = { ...succeededInfo, commits: attempt.commits, branch: branchName, adoptedSha: attempt.sha };
+        } else if (attempt.kind === "blocked") {
+          const parkReason =
+            `recovered — Runner job succeeded but its completed work on ${succeededInfo.ref} ` +
+            `(head ${succeededInfo.headSha.slice(0, 7)}, base ${succeededInfo.baseSha.slice(0, 7)}) could not be ` +
+            `adopted onto ${branchName}: ${attempt.reason}. The runner ref is preserved; inspect it, then resume or close.`;
+          try {
+            if (
+              parkUnadoptableRunnerRef({
+                item,
+                token,
+                nowIso,
+                info: succeededInfo,
+                jobId: runnerResume?.jobId ?? null,
+                parkReason,
+                adoptionReason: attempt.reason,
+              })
+            ) {
+              deadLettered.push(item.id);
+            }
+          } catch (err) {
+            console.error("[coordinator] recoverCoordinator runner adoption park", item.id, err);
+          }
+          parkAndContinue = true;
+        } else {
+          // Repair: handoffs to a successor are infra-exempt, so bound them
+          // separately — after MAX_RUNNER_ADOPTION_HANDOFFS prior handoffs for
+          // this ref, park naming the ref instead of requeueing forever.
+          const handoffs = priorRunnerAdoptionHandoffs(item.issueId, succeededInfo.ref);
+          if (handoffs >= MAX_RUNNER_ADOPTION_HANDOFFS) {
+            const parkReason =
+              `recovered — Runner job succeeded but its completed work on ${succeededInfo.ref} ` +
+              `(head ${succeededInfo.headSha.slice(0, 7)}, base ${succeededInfo.baseSha.slice(0, 7)}) was handed to ` +
+              `${handoffs} successor session(s) without being adopted onto ${branchName} (no local checkout to import into). ` +
+              `The runner ref is preserved; inspect it, then resume or close.`;
+            try {
+              if (
+                parkUnadoptableRunnerRef({
+                  item,
+                  token,
+                  nowIso,
+                  info: succeededInfo,
+                  jobId: runnerResume?.jobId ?? null,
+                  parkReason,
+                  adoptionReason: `successor handoffs exhausted (${handoffs}/${MAX_RUNNER_ADOPTION_HANDOFFS})`,
+                })
+              ) {
+                deadLettered.push(item.id);
+              }
+            } catch (err) {
+              console.error("[coordinator] recoverCoordinator runner adoption handoff park", item.id, err);
+            }
+            parkAndContinue = true;
+          } else {
+            runnerAdoption = { ...succeededInfo, commits: null, branch: branchName, adoptedSha: null };
+          }
+        }
+      }
+    }
+    if (parkAndContinue) continue;
+
+    let republish = await republishTargetFor(item);
+    if (runnerAdoption?.adoptedSha) {
+      republish ??= {
+        state: "unpushed",
+        branch: runnerAdoption.branch,
+        ahead: runnerAdoption.commits ?? 0,
+        unpushed: runnerAdoption.commits ?? 0,
+      };
+    }
+    const reason = runnerAdoption
+      ? succeededRunnerReclaimReason(runnerAdoption)
+      : reclaimReason(item, republish);
+    // `capVerdict` was resolved above (NOT-733), before any adoption.
 
     try {
       const kind = getDb().transaction((): "reclaimed" | "republished" | "dead" | "lost" | "deferred" => {
@@ -869,7 +1199,9 @@ export async function recoverCoordinator(opts?: {
         // no budget to consult and no issue to escalate onto, so requeue (the harmless half)
         // and spend nothing.
         const budgetIssue = getIssue(item.issueId);
-        if (!budgetIssue || infraAttemptsRemain(budgetIssue)) {
+        // NOT-1546: a succeeded job's adoption is not an infra failure — it is
+        // neither bounded by nor charged to the infra budget.
+        if (!budgetIssue || infraAttemptsRemain(budgetIssue) || runnerAdoption) {
           const ok = requeueWorkItem(
             item.id,
             token,
@@ -878,14 +1210,24 @@ export async function recoverCoordinator(opts?: {
               backoffMs,
               onlyIfExpiredBefore: nowIso,
               revertAttemptCount: true,
-              payloadJson: reclaimPayloadJson(item, reason, republish, runnerResume, imported),
+              payloadJson: reclaimPayloadJson(
+                item,
+                reason,
+                republish,
+                // Adopted here: the branch is durable and the temp ref is
+                // cleaned up, so the successor publishes publishOnly instead
+                // of adopting the job again.
+                runnerAdoption?.adoptedSha ? null : runnerResume,
+                imported
+              ),
             }
           );
           if (!ok) return "lost"; // completed or heartbeated concurrently
-          emitPresumedDeadFailed(item, republish, reason);
+          emitPresumedDeadFailed(item, republish, reason, runnerAdoption);
           // After the requeue, never before: an infra attempt is only spent once the reclaim
           // has actually happened, and the CAS above is what decides that.
-          if (budgetIssue) incrementIssueInfraAttempts(budgetIssue.id);
+          // NOT-1546: a normally completed job spends none.
+          if (budgetIssue && !runnerAdoption) incrementIssueInfraAttempts(budgetIssue.id);
           return republish ? "republished" : "reclaimed";
         }
 

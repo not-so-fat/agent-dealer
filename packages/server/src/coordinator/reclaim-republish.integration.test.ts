@@ -443,3 +443,128 @@ test("NOT-129: a branch whose commits are all on origin reads as published, and 
     { state: "unpushed", branch: "unmeasurable", ahead: 1, unpushed: 1 }
   );
 });
+
+// ------------------------------------------------- NOT-1546: succeeded Runner job survives base drift
+
+test("NOT-1546: recovery adopts a succeeded Runner job's ref after main advances — no rerun, no wrong_base, no infra charge", async () => {
+  const { persistRunnerState, setRunnerJobClientForTests } = await import("./runner-spawn.js");
+  const issueId = makeIssue();
+  const branch = `issue-${issueId}`;
+  startWorkflow(issueId);
+  const { itemId, sessionId } = leasedAttempt(issueId);
+  const jobId = `dealer:${sessionId}`;
+  const runnerRef = `refs/heads/runner/${issueId}/${sessionId}`;
+  const baseA = git(repo, "rev-parse", "main");
+
+  // The Runner job's work: two commits on its fenced ref, built on base A.
+  const runnerWt = path.join(os.tmpdir(), `dealer-not1546-runner-${Math.random().toString(36).slice(2)}`);
+  git(repo, "worktree", "add", "-q", "-b", `tmp-not1546-runner-${issueId}`, runnerWt, baseA);
+  fs.writeFileSync(path.join(runnerWt, "runner-work.txt"), "runner work 1\n");
+  git(runnerWt, "add", ".");
+  git(runnerWt, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "runner work 1");
+  fs.writeFileSync(path.join(runnerWt, "runner-work-2.txt"), "runner work 2\n");
+  git(runnerWt, "add", ".");
+  git(runnerWt, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "runner work 2");
+  const runnerHead = git(runnerWt, "rev-parse", "HEAD");
+  git(runnerWt, "push", "-q", "origin", `HEAD:${runnerRef}`);
+  git(repo, "worktree", "remove", "--force", runnerWt);
+
+  // Main advances A -> B before lease-expiry recovery (the 02:04 PT #650 shape).
+  const mainWt = path.join(os.tmpdir(), `dealer-not1546-main-${Math.random().toString(36).slice(2)}`);
+  git(repo, "worktree", "add", "-q", "-b", `tmp-not1546-main-${issueId}`, mainWt, baseA);
+  fs.writeFileSync(path.join(mainWt, "main-advance.txt"), "main advanced\n");
+  git(mainWt, "add", ".");
+  git(mainWt, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "advance main");
+  const baseB = git(mainWt, "rev-parse", "HEAD");
+  git(mainWt, "push", "-q", "origin", "HEAD:main");
+  git(repo, "worktree", "remove", "--force", mainWt);
+  git(repo, "fetch", "-q", "origin");
+  // The issue branch was (re-)cut from the newer main — the state whose import
+  // used to fail `wrong_base` against the runner ref built on A.
+  git(repo, "branch", branch, baseB);
+
+  // The job went `succeeded` at the Runner; only Dealer's lease expired.
+  persistRunnerState(sessionId, { jobId, cursor: 2, state: "succeeded" });
+  let submits = 0;
+  setRunnerJobClientForTests({
+    async submit() {
+      submits++;
+      throw new Error("NOT-1546: adoption must never resubmit the succeeded job");
+    },
+    async get(id, cursor) {
+      return {
+        jobId: id,
+        status: "succeeded" as const,
+        cursor,
+        events: [],
+        queuedAtRunner: null,
+        result: { ref: runnerRef, headSha: runnerHead, baseSha: baseA, exitCode: 0 },
+        error: null,
+      };
+    },
+    async cancel() {},
+  });
+
+  const infraBefore = getIssue(issueId)!.infraAttempts;
+  let res;
+  try {
+    res = await recoverCoordinator({ now: FUTURE() });
+  } finally {
+    setRunnerJobClientForTests(null);
+  }
+
+  assert.deepEqual(res.republished, [itemId], "a succeeded job's ref is adopted for republish, not re-run");
+  assert.deepEqual(res.reclaimed, []);
+  assert.equal(getIssue(issueId)!.infraAttempts, infraBefore, "normal completion spends no infra attempt");
+  assert.equal(submits, 0, "exactly one developer submission: the succeeded job itself");
+
+  const payload = JSON.parse(getWorkItem(itemId)!.payloadJson!) as { publishOnly?: boolean; branch?: string };
+  assert.equal(payload.publishOnly, true);
+  assert.equal(payload.branch, branch);
+
+  const failedPayload = workerFailedPayload(issueId);
+  assert.match(String(failedPayload.reason), new RegExp(runnerRef.replace(/\//g, "\\/")));
+  assert.match(String(failedPayload.reason), /2 commits/);
+  assert.doesNotMatch(String(failedPayload.reason), /nothing on the branch/);
+  assert.doesNotMatch(JSON.stringify(failedPayload), /wrong_base/);
+
+  // The runner work reached the issue branch, merged onto the newer base B.
+  const adoptedTip = git(repo, "rev-parse", branch);
+  git(repo, "merge-base", "--is-ancestor", runnerHead, branch);
+  git(repo, "merge-base", "--is-ancestor", baseB, branch);
+
+  registerEffectHandler("developer", (ctx) =>
+    runDeveloperEffect(ctx, { spawn: forbiddenSpawn, github: fakeGithub() })
+  );
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "reviewing", "the adopted work publishes straight to review");
+  assert.equal(issue.headSha, adoptedTip);
+  assert.equal(git(repo, "ls-remote", "origin", `refs/heads/${branch}`).startsWith(adoptedTip), true, "adopted commits reached origin");
+  assert.equal(submits, 0);
+});
+
+test("NOT-1546: a really failed Runner job still spends exactly one infra attempt on reclaim", async () => {
+  const { persistRunnerState, setRunnerJobClientForTests } = await import("./runner-spawn.js");
+  const issueId = makeIssue();
+  startWorkflow(issueId);
+  const { itemId, sessionId } = leasedAttempt(issueId);
+  persistRunnerState(sessionId, { jobId: `dealer:${sessionId}`, cursor: 0, state: "failed" });
+  setRunnerJobClientForTests({
+    async submit() { throw new Error("no submit expected"); },
+    async get(id, cursor) {
+      return { jobId: id, status: "failed" as const, cursor, events: [], queuedAtRunner: null, result: null, error: "boom" };
+    },
+    async cancel() {},
+  });
+  const infraBefore = getIssue(issueId)!.infraAttempts;
+  let res;
+  try {
+    res = await recoverCoordinator({ now: FUTURE() });
+  } finally {
+    setRunnerJobClientForTests(null);
+  }
+  assert.deepEqual(res.reclaimed, [itemId]);
+  assert.equal(getIssue(issueId)!.infraAttempts, infraBefore + 1, "presumed-dead reclaim of a really dead job still charges one attempt");
+});

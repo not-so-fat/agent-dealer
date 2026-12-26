@@ -60,8 +60,8 @@ import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import { getDataDir } from "../db/index.js";
 import { coordinatorLocalPaths } from "./coordinator-local-paths.js";
 import {
+  adoptRunnerAttemptForCheckout,
   cleanupRunnerAttemptForCheckout,
-  importRunnerAttemptForCheckout,
   type IssueRepoResolution,
 } from "../adapters/managed-repo.js";
 import { getAgentDeckMcpUrl } from "../adapters/agent-deck.js";
@@ -2525,7 +2525,11 @@ export async function importSpawnedRunnerRef(opts: {
   const attemptFromJob = runner.jobId.startsWith("dealer:")
     ? runner.jobId.slice("dealer:".length)
     : null;
-  const imported = await importRunnerAttemptForCheckout({
+  // NOT-1546: adoption, not a bare fast-forward import — a successor that
+  // re-cut the real branch from a newer base before importing would
+  // otherwise reject the completed attempt's ref `wrong_base` and lose the
+  // work; adoption merges the verified head onto the current tip instead.
+  const imported = await adoptRunnerAttemptForCheckout({
     checkout: opts.checkout,
     remote: opts.remote,
     ref: runner.ref,
