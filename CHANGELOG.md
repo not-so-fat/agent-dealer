@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.9.3 — 2026-12-26
+
+Release the finished developer worktree in post-approval base sync (NOT-1539)
+
+### Changes
+
+- Release the issue's finished developer worktree in post-approval base sync (NOT-1539) (#430)
+- Fix admission-queue row overflow at 375px and assert controls on screen in Visual CI (#419)
+
 ## 1.9.2 — 2026-12-25
 
 Failed post-approval syncs return to the developer, golden traces regenerate during base sync, and decorative marker lines no longer trip the conflict scan
