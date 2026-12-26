@@ -1090,7 +1090,9 @@ test("session_failed: bounded infra retry re-queues a fresh reviewer session at 
 
   // Cost is incurred the moment the process runs — recorded even though the transcript
   // could not be parsed as a verdict (see reviewer-effect.ts: recorded before that check).
-  assert.equal(listUsageEventsForIssue(issueId).filter((u) => u.role === "reviewer").length, 1);
+  // NOT-1548: both the first turn and its one verdict follow-up ran, so both turns'
+  // cost is recorded (2 reviewer usage events for the one infra attempt).
+  assert.equal(listUsageEventsForIssue(issueId).filter((u) => u.role === "reviewer").length, 2);
 });
 
 test("publish is idempotent: re-running the effect for the same PR/head (simulating a crash before the work item's completion CAS, then recovery) does not submit a second review", async () => {
@@ -1417,6 +1419,91 @@ test("session_failed: an unparseable transcript escalates without consuming a ro
   assert.equal(rev.status, "failed");
 });
 
+test("NOT-1548: a clean-exit turn holding a createPlanRequestQuery call and prose but no JSON verdict gets exactly one verdict follow-up; its verdict publishes with infraAttempts unchanged", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const infraBefore = getIssue(issueId)!.infraAttempts;
+  const prompts: string[] = [];
+  let calls = 0;
+  const planThenVerdict: ReviewerSpawnFn = async (input) => {
+    calls++;
+    prompts.push(input.prompt);
+    if (calls === 1) {
+      // Modelled on the NOT-1545 Cursor NDJSON: the model called the plan
+      // tool, ended its turn with prose, and printed no JSON verdict.
+      const transcript =
+        [
+          JSON.stringify({ type: "system", subtype: "init", sessionId: "chat-not1548-fixture" }),
+          JSON.stringify({
+            type: "tool_call",
+            tool: { name: "createPlanRequestQuery", parameters: { title: "Review plan" } },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            message: { content: [{ type: "text", text: "Here is my review plan. I will inspect the diff next." }] },
+          }),
+          JSON.stringify({ type: "result", subtype: "success", result: "Plan created — reviewing the change now." }),
+        ].join("\n") + "\n";
+      return { exitCode: 0, transcript, logPath: "/dev/null", timedOut: false };
+    }
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: planThenVerdict, github }));
+  await pump(1);
+
+  assert.equal(calls, 2, "exactly one follow-up turn follows the no-verdict first turn");
+  assert.match(prompts[1]!, /JSON verdict/, "the follow-up asks only for the JSON verdict");
+  assert.match(prompts[1]!, /createPlanRequestQuery/, "the follow-up carries the first turn's output");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "final_review", "the issue advances on the follow-up verdict");
+  assert.equal(issue.infraAttempts, infraBefore, "the follow-up spends no infra attempt");
+  assert.equal(github.publishCallCount(), 1, "the follow-up verdict is published once");
+});
+
+test("NOT-1548: a follow-up that also has no verdict ends session_failed with reason reviewer_no_verdict; a follow-up verdict with wrong SHAs is still rejected", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const workItem = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxWithLease = reviewerCtxFactory(issueId);
+  setWorkItemLease(workItem.id, "token-1548a");
+  let calls = 0;
+  const proseSpawn: ReviewerSpawnFn = async () => {
+    calls++;
+    return { exitCode: 0, transcript: "I reviewed it; here are my thoughts in prose.", logPath: "/dev/null", timedOut: false };
+  };
+  const outcome = await runReviewerEffect(ctxWithLease("token-1548a"), { spawn: proseSpawn, github });
+  assert.equal(calls, 2, "exactly one follow-up turn");
+  assert.equal(outcome.kind, "session_failed");
+  assert.equal(
+    (outcome as { reason?: string }).reason,
+    "reviewer_no_verdict",
+    "the double no-verdict attempt is classified reviewer_no_verdict, spending one infra attempt and no review round"
+  );
+
+  const issueId2 = await makeIssue();
+  const github2 = fakeGithub();
+  await advanceToReviewing(issueId2, github2);
+  const workItem2 = listWorkItemsForIssue(issueId2).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxWithLease2 = reviewerCtxFactory(issueId2);
+  setWorkItemLease(workItem2.id, "token-1548b");
+  let calls2 = 0;
+  const wrongShaFollowUp: ReviewerSpawnFn = async (input) => {
+    calls2++;
+    if (calls2 === 1) return { exitCode: 0, transcript: "prose only, no verdict", logPath: "/dev/null", timedOut: false };
+    return wrongShaSpawn(input);
+  };
+  const outcome2 = await runReviewerEffect(ctxWithLease2("token-1548b"), { spawn: wrongShaFollowUp, github: github2 });
+  assert.equal(calls2, 2, "exactly one follow-up turn");
+  assert.equal(outcome2.kind, "session_failed");
+  assert.notEqual(
+    (outcome2 as { reason?: string }).reason,
+    "reviewer_no_verdict",
+    "a parsed follow-up verdict with wrong SHAs is rejected as a SHA mismatch, not a no-verdict"
+  );
+});
+
 test("session_failed: the reviewer process exits non-zero", async () => {
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
@@ -1574,7 +1661,7 @@ test("NOT-225: the worker.failed timeline event for a reviewer spawn throw carri
   assert.match(payload.reason ?? "", /boom/);
 });
 
-test("NOT-225 regression: an unparseable reviewer transcript keeps its reason-less session_failed (not 'could not start')", async () => {
+test("NOT-225 regression: an unparseable reviewer transcript keeps its session_failed (not 'could not start') with the reviewer_no_verdict reason", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();
   await advanceToReviewing(issueId, github);
@@ -1586,6 +1673,7 @@ test("NOT-225 regression: an unparseable reviewer transcript keeps its reason-le
   assert.equal(outcome.kind, "session_failed");
   const parseReason = (outcome as { reason?: string }).reason ?? "";
   assert.ok(!parseReason.includes("could not start"), "a parse failure ran fine — it is not a setup failure");
+  assert.equal(parseReason, "reviewer_no_verdict", "NOT-1548: a turn with no parseable verdict (after the one follow-up) is classified reviewer_no_verdict");
 });
 
 test("NOT-225 regression: a non-zero reviewer exit keeps its session_failed behavior (not 'could not start')", async () => {

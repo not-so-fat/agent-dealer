@@ -264,6 +264,15 @@ export function infraAttemptsRemain(
  */
 export const RUNNER_UNSCHEDULABLE_REASON_PREFIX = "run setup failed: unschedulable:";
 
+/**
+ * NOT-1548: a reviewer attempt whose turn (and its one verdict follow-up)
+ * ended cleanly with no parseable JSON verdict. Its own cause, distinct
+ * from a generic session crash: routing still treats it as one infra
+ * attempt (no review round spent), and the streak marker the effect stamps
+ * on the session drives the profile's reviewer_no_verdict health issue.
+ */
+export const REVIEWER_NO_VERDICT_REASON = "reviewer_no_verdict";
+
 export function isRunnerUnschedulableReason(reason: string | null | undefined): boolean {
   // NOT-1361: a coded Runner failure renders as `unschedulable: <reason>`
   // (failure.code leading) instead of the legacy `run setup failed:

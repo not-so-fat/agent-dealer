@@ -128,6 +128,12 @@ export const AgentHealthIssue = z.object({
      * missing CLI or a logged-out account (NOT-195).
      */
     "github_unreachable",
+    /**
+     * NOT-1548: this reviewer profile ended consecutive turns without a
+     * parseable JSON verdict (after the one bounded verdict follow-up), so
+     * reviews are routed away from it until it returns a verdict again.
+     */
+    "reviewer_no_verdict",
   ]),
   message: z.string(),
   /**

@@ -355,6 +355,15 @@ test("reviewer prompt requires checkout verification, echoes the exact SHAs to r
   assert.match(prompt, /You cannot edit files, push, or publish anything/);
 });
 
+test("NOT-1548: the cursor_local reviewer prompt forbids creating a plan and requires ending with the JSON verdict; other runtimes keep the byte-for-byte prompt", () => {
+  const cursor = buildReviewerPrompt({ ...reviewerBase, runtime: "cursor_local" });
+  assert.match(cursor, /do not create a plan/i);
+  assert.match(cursor, /createPlanRequestQuery/);
+  assert.match(cursor, /end (your turn )?with the JSON verdict/i);
+  const claude = buildReviewerPrompt({ ...reviewerBase, runtime: "claude_code" });
+  assert.doesNotMatch(claude, /createPlanRequestQuery/, "the no-plan instruction appears only for cursor_local");
+});
+
 test("NOT-150: reviewer verdict rules match the design table (blocking ⇒ changes_requested; escalate needs productScopeQuestion)", () => {
   const prompt = buildReviewerPrompt(reviewerBase);
   assert.match(prompt, /"approved": AC met/);

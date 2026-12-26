@@ -23,7 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import { capacityAccountKey, isMetaClaudeCodeSession, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
 import type { EffectContext } from "./effect-registry.js";
-import type { ReviewerOutcome } from "./routing.js";
+import { REVIEWER_NO_VERDICT_REASON, type ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
 import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
@@ -46,7 +46,7 @@ import {
 import { readLatestVisualQa } from "./visual-qa.js";
 import { readRedFirstProof } from "./red-first.js";
 import { guidanceForNextSession } from "./guidance.js";
-import { reviewerSessionLogPath, type ReviewerSpawn } from "./spawn.js";
+import { reviewerSessionLogPath, type ReviewerSpawn, type ReviewerSpawnInput } from "./spawn.js";
 import {
   isRunnerUnschedulableError,
   isRunnerSetupFailureCode,
@@ -79,7 +79,14 @@ import {
   resolveCheckoutBaseBranch,
 } from "../adapters/managed-repo.js";
 import { pollPrChecksDetailed, realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
-import { getOrAssignSessionCorrelationId, getWorkerSession, patchRunningSession } from "../repository/worker-sessions.js";
+import {
+  getOrAssignSessionCorrelationId,
+  getWorkerSession,
+  mergeSessionMetadata,
+  patchRunningSession,
+  REVIEWER_NO_VERDICT_AT_METADATA_KEY,
+  REVIEWER_VERDICT_AT_METADATA_KEY,
+} from "../repository/worker-sessions.js";
 import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 import { getWorkItem } from "../repository/work-items.js";
 import { listFindingsForIssue } from "../repository/findings.js";
@@ -475,6 +482,37 @@ function renderReviewBody(result: ReviewerResult, marker: string): string {
   return lines.join("\n");
 }
 
+/**
+ * NOT-1548: the one bounded verdict follow-up for a reviewer turn that
+ * exited cleanly with no parseable JSON verdict (NOT-1545: Cursor ask-mode
+ * reviewers calling `createPlanRequestQuery` and ending with prose). The
+ * prompt asks only for the reviewer JSON verdict for the same pinned
+ * `baseSha`/`headSha` — echoing them in the exact form the reviewer
+ * contract and the SHA echo check use — and carries the first turn's
+ * output (bounded tail) so a fresh one-shot turn can answer from the work
+ * already done. Dealer's production spawn is a Runner job with no
+ * same-session CLI resume on the wire, so the follow-up is a fresh turn
+ * through the same spawn seam; it spends no infra attempt.
+ */
+export function buildReviewerVerdictFollowUpPrompt(opts: {
+  baseSha: string;
+  headSha: string;
+  priorTranscript: string;
+}): string {
+  const prior = opts.priorTranscript.slice(-6000);
+  return [
+    `Your previous review turn ended without the required JSON verdict.`,
+    `Do not re-review from scratch and do not create a plan. Based on the work you already did, end this turn with exactly one JSON verdict object for the same revision:`,
+    ``,
+    `Set "baseSha" to exactly "${opts.baseSha}" and "headSha" to exactly "${opts.headSha}".`,
+    `The JSON object must carry: verdict ("approved" | "changes_requested" | "escalated"), baseSha, headSha, acceptanceCriteriaAssessment, evidenceAssessment, findings, and risks — the same reviewer verdict shape as the original task.`,
+    `Reply with the JSON verdict only.`,
+    ``,
+    `## Your previous turn's output (bounded tail)`,
+    prior,
+  ].join("\n");
+}
+
 export async function runReviewerEffect(
   ctx: EffectContext,
   deps: ReviewerEffectDeps = defaultDeps
@@ -842,6 +880,9 @@ export async function runReviewerEffect(
       // recorded head (see above).
       redFirstProof,
       redFirstProofChangedSinceRecorded,
+      // NOT-1548: cursor_local reviewers get the no-plan instruction in
+      // their prompt (see prompts.ts); every other runtime is unchanged.
+      runtime,
     });
 
     // NOT-83 review finding — see developer-effect.ts's identical check for the full
@@ -867,8 +908,11 @@ export async function runReviewerEffect(
     const agentModel = snapshot?.model ?? null;
     let agentPid: number | null = null;
     let spawned;
-    try {
-      spawned = await deps.spawn({
+    // NOT-1548: the spawn input is built once so the one verdict follow-up
+    // below can re-run the identical turn shape (runtime/policy/model/deck/
+    // cwd/timeout/signal) with only its prompt, log, and Runner identity
+    // changed.
+    const spawnInput: ReviewerSpawnInput = {
         sessionId,
         runtime,
         policy,
@@ -928,7 +972,9 @@ export async function runReviewerEffect(
             // boundary evidence must never fail the attempt itself
           }
         },
-      });
+    };
+    try {
+      spawned = await deps.spawn(spawnInput);
     } catch (err) {
       // NOT-169: a spawn that threw after process creation still closes the agent
       // interval; a throw before onSpawn leaves setup evidence only (no fake agent).
@@ -1076,11 +1122,99 @@ export async function runReviewerEffect(
       blobPath: spawned.logPath,
     });
 
-    const parsed = parseReviewerResult(spawned.transcript);
+    // NOT-1548: streak markers for reviewer health (agent-health.ts derives
+    // the consecutive no-verdict streak from the session metadata). Any
+    // parsed verdict stamps the verdict marker; only the final
+    // double-no-verdict outcome stamps the no-verdict marker.
+    const markReviewerVerdict = (): void => {
+      try {
+        mergeSessionMetadata(sessionId, { [REVIEWER_VERDICT_AT_METADATA_KEY]: new Date().toISOString() });
+      } catch {
+        // Health evidence must never fail the attempt itself.
+      }
+    };
+    const markReviewerNoVerdict = (): void => {
+      try {
+        mergeSessionMetadata(sessionId, { [REVIEWER_NO_VERDICT_AT_METADATA_KEY]: new Date().toISOString() });
+      } catch {
+        // Health evidence must never fail the attempt itself.
+      }
+    };
+
+    let parsed = parseReviewerResult(spawned.transcript);
     if (!parsed) {
-      await bestEffortRemove(repoPath, worktreePath);
-      return { kind: "session_failed" };
+      // NOT-1548: the turn exited cleanly (non-zero/timeout returned above)
+      // with no parseable verdict — e.g. a Cursor ask-mode reviewer that
+      // called createPlanRequestQuery and ended with prose. Resume the
+      // session once for the verdict only: one bounded follow-up turn
+      // through the same spawn seam, spending no infra attempt. The
+      // follow-up runs under a derived session id so the Runner dispatcher
+      // mints a fresh job instead of adopting the completed first job
+      // (whose deterministic id is keyed to `sessionId`); its prompt
+      // carries the first turn's output tail (builder above).
+      const followUpLogPath = reviewerSessionLogPath(`${sessionId}-verdict-followup`);
+      let followUpSpawned: Awaited<ReturnType<typeof deps.spawn>> | null = null;
+      try {
+        followUpSpawned = await deps.spawn({
+          ...spawnInput,
+          sessionId: `${sessionId}-verdict-followup`,
+          prompt: buildReviewerVerdictFollowUpPrompt({
+            baseSha,
+            headSha,
+            priorTranscript: spawned.transcript,
+          }),
+          logPath: followUpLogPath,
+          runnerJobId: null,
+          runnerCursor: null,
+          runnerPriorLogPath: null,
+          runnerSawQueued: null,
+          onSpawn: undefined,
+        });
+      } catch {
+        followUpSpawned = null;
+      } finally {
+        flushSessionActivity({
+          issueId: issue.id,
+          role: "reviewer",
+          round,
+          logPath: followUpLogPath,
+          workerSessionId: sessionId,
+        });
+      }
+      if (!followUpSpawned || followUpSpawned.timedOut || followUpSpawned.exitCode !== 0) {
+        // The follow-up itself produced no usable turn: the attempt still
+        // ended without a verdict, so it classifies the same way.
+        markReviewerNoVerdict();
+        await bestEffortRemove(repoPath, worktreePath);
+        return { kind: "session_failed", reason: REVIEWER_NO_VERDICT_REASON };
+      }
+      // The follow-up turn's cost belongs to the same reviewer session.
+      recordUsageEvent({
+        issueId: issue.id,
+        workerSessionId: sessionId,
+        role: "reviewer",
+        runtime,
+        durationMs: Date.now() - spawnStartedAt,
+        ...extractSpawnUsage(followUpSpawned.logPath, runtime, agentModel),
+      });
+      createIssueArtifact({
+        issueId: issue.id,
+        workerSessionId: sessionId,
+        kind: "reviewer_transcript",
+        author: "system",
+        blobPath: followUpSpawned.logPath,
+      });
+      parsed = parseReviewerResult(followUpSpawned.transcript);
+      if (!parsed) {
+        // Both turns ended without a verdict: exactly one infra attempt
+        // with reason reviewer_no_verdict, never a second attempt and
+        // never a spent review round.
+        markReviewerNoVerdict();
+        await bestEffortRemove(repoPath, worktreePath);
+        return { kind: "session_failed", reason: REVIEWER_NO_VERDICT_REASON };
+      }
     }
+    markReviewerVerdict();
     // The reviewer is told to echo these exact values (prompts.ts's reviewer contract);
     // a result that doesn't cannot be trusted to have actually reviewed the pinned
     // revision — reject it rather than let a wrong-SHA verdict approve or advance the

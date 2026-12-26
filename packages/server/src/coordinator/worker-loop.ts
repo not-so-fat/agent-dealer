@@ -36,7 +36,7 @@ import {
   type WorkItem,
   type WorkItemKind,
 } from "../repository/work-items.js";
-import { applyCompletion, routeAppliedOutcome, routeCapEscalation, tryRerouteCappedPreSpawn } from "./commands.js";
+import { applyCompletion, routeAppliedOutcome, routeCapEscalation, tryRerouteCappedPreSpawn, tryRerouteReviewerNoVerdictPreSpawn } from "./commands.js";
 import { getEffectHandler } from "./effect-registry.js";
 import { parseProfileSnapshot } from "@agent-dealer/shared";
 import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapshot.js";
@@ -54,6 +54,7 @@ import {
 } from "./usage-cap-defer.js";
 import { outcomeShouldRecordError, reasonForWorkerFailedEvent } from "./failure-reason.js";
 import { checkAgentDeckHealth } from "../adapters/agent-deck.js";
+import { reviewerNoVerdictIssueForAgent } from "../adapters/agent-health.js";
 
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
 
@@ -255,6 +256,39 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
         })();
       }
       return;
+    }
+
+    // NOT-1548: a claimed reviewer item whose assigned profile is on a
+    // reviewer_no_verdict streak (healthier read: the profile health gate
+    // below would defer it agent_unhealthy) reroutes to a healthy reviewer
+    // through the NOT-1450 pre-spawn mechanism instead of spawning another
+    // turn on a profile that keeps ending without a verdict. The streak
+    // read is database-only; the role health check confirms the profile is
+    // in fact unhealthy before anything is rerouted (test skips and
+    // injected checkers keep their existing semantics). No qualifying
+    // fallback falls through to the post-bind health deferral below.
+    if (claimed.kind === "reviewer") {
+      const streakAgentId = snapshot?.agentId ?? issue.reviewerAgentId;
+      const streakAgent = streakAgentId ? getAgent(streakAgentId) : null;
+      const noVerdictIssue = streakAgent ? reviewerNoVerdictIssueForAgent(streakAgent) : null;
+      if (noVerdictIssue) {
+        const health = await checkRoleAgentHealthy(issue, "reviewer", {
+          deckOnline: await checkAgentDeckHealth(),
+        });
+        if (!health.ok) {
+          let rerouted = false;
+          try {
+            rerouted = await tryRerouteReviewerNoVerdictPreSpawn(
+              claimed.id,
+              leaseToken,
+              noVerdictIssue.message
+            );
+          } catch (err) {
+            console.error("[coordinator] pre-spawn reviewer_no_verdict reroute", claimed.id, err);
+          }
+          if (rerouted) return;
+        }
+      }
     }
   }
 

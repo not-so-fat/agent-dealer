@@ -1362,7 +1362,12 @@ async function selectUsageCapFallbackIdForLeasedItem(
   leaseToken: string,
   issue: Issue,
   role: "developer" | "reviewer",
-  item: WorkItem
+  item: WorkItem,
+  // NOT-1548: the no-verdict reroute selects by healthy-profile exclusion
+  // (the assigned profile is already out of the candidate list), not by
+  // capacity account — pass an explicit `null` to disable the account
+  // filter instead of deriving the assigned item's account.
+  cappedAccountOverride?: CapacityAccountKey | null
 ): Promise<string | null> {
   const leaseMsRaw = Number(process.env.COORDINATOR_LEASE_MS ?? 60_000);
   const leaseMs = Number.isFinite(leaseMsRaw) && leaseMsRaw > 0 ? leaseMsRaw : 60_000;
@@ -1379,7 +1384,11 @@ async function selectUsageCapFallbackIdForLeasedItem(
   renew();
   renewTimer = setInterval(renew, renewMs);
   try {
-    const selected = await selectHealthyUsageCapFallback(issue, role, usageCapAccountKey(item, issue));
+    const selected = await selectHealthyUsageCapFallback(
+      issue,
+      role,
+      cappedAccountOverride === undefined ? usageCapAccountKey(item, issue) : cappedAccountOverride
+    );
     return selected?.id ?? null;
   } finally {
     if (renewTimer) clearInterval(renewTimer);
@@ -1696,6 +1705,118 @@ export async function tryRerouteCappedPreSpawn(
         profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
       },
       idempotencyKey: `${instance.id}:${before.kind}:${before.round}:cap-reroute:${before.id}`,
+    });
+    return true;
+  })();
+}
+
+/**
+ * NOT-1548: pre-spawn counterpart for a reviewer item the worker loop
+ * claimed while its assigned reviewer profile is unhealthy under the
+ * `reviewer_no_verdict` health issue (NOT-1545 streak). Same mechanism as
+ * NOT-1450's cap reroute — healthy fallback selection (assigned profile
+ * already excluded from the candidate list; no capacity-account filter),
+ * then one reassign-and-re-enqueue transaction: the claimed item finishes
+ * (no infra attempt, no round spent), one `issue.reassigned` event with
+ * reason `reviewer_no_verdict`, same round/branch/pinned head, its own
+ * `…:no-verdict-reroute:<item>` idempotency key. Returns false (writing
+ * nothing) when no candidate qualifies or the pick stops being eligible,
+ * so the caller falls through to today's agent_unhealthy deferral.
+ */
+export async function tryRerouteReviewerNoVerdictPreSpawn(
+  workItemId: string,
+  leaseToken: string,
+  reason: string
+): Promise<boolean> {
+  let fallbackId: string | null = null;
+  const beforeForSelection = getWorkItem(workItemId);
+  const issueForSelection = beforeForSelection ? getIssue(beforeForSelection.issueId) : null;
+  if (
+    beforeForSelection &&
+    issueForSelection &&
+    beforeForSelection.kind === "reviewer" &&
+    beforeForSelection.status !== "done" &&
+    beforeForSelection.status !== "dead" &&
+    beforeForSelection.status !== "cancelled"
+  ) {
+    fallbackId = await selectUsageCapFallbackIdForLeasedItem(
+      workItemId,
+      leaseToken,
+      issueForSelection,
+      "reviewer",
+      beforeForSelection,
+      null
+    );
+  }
+  if (!fallbackId) return false;
+  return getDb().transaction((): boolean => {
+    const before = getWorkItem(workItemId);
+    if (!before || before.kind !== "reviewer") return false;
+    if (before.status === "done" || before.status === "dead" || before.status === "cancelled") return false;
+    const issue = getIssue(before.issueId);
+    if (!issue) return false;
+    const instance = getActiveWorkflowInstance(before.issueId);
+    if (!instance || instance.id !== before.workflowInstanceId) return false;
+    const payload = parseWorkItemPayload(before.payloadJson);
+    const assignedId = issue.reviewerAgentId;
+    const fallbackCandidate =
+      listUsageCapFallbackCandidates(issue, "reviewer", null).find((a) => a.id === fallbackId) ?? null;
+    const fallback =
+      fallbackCandidate &&
+      !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
+        ? fallbackCandidate
+        : null;
+    if (!fallback) return false;
+
+    const item = finishWorkItem(workItemId, leaseToken, {
+      status: "done",
+      result: { kind: "agent_unhealthy", reason },
+    });
+    if (!item) return false;
+
+    const ev = eventEmitter(issue, instance, before.workerSessionId, issue.status, before.round);
+    const session = before.workerSessionId ? getWorkerSession(before.workerSessionId) : null;
+    ev.emit("worker.deferred", {
+      actorType: "reviewer",
+      payload: {
+        ...workerSessionPayload({
+          runtime: session?.runtime ?? fallback.runtime,
+          model: session?.model ?? null,
+          sessionId: before.workerSessionId ?? "",
+          worktreePath: session?.worktreePath,
+        }),
+        role: "reviewer",
+        reason,
+        outcome: "reviewer_no_verdict",
+      },
+    });
+    setIssueReviewerAgentId(issue.id, fallback.id);
+    ev.emit("issue.reassigned", {
+      actorType: "system",
+      payload: {
+        reason: "reviewer_no_verdict",
+        fromReviewerAgentId: assignedId,
+        toReviewerAgentId: fallback.id,
+      },
+    });
+    transitionIssue(issue.id, issue.status, {
+      currentOwner: "reviewer",
+      currentIntent: `Reviewer rerouted — ${reason}; continuing on ${fallback.name}`,
+    });
+    const fresh = getIssue(issue.id)!;
+    const { usageCapDeferredAt: _dropped, profileSnapshot: _oldSnapshot, ...rest } = payload;
+    void _dropped;
+    void _oldSnapshot;
+    enqueueWorkItem({
+      issueId: issue.id,
+      workflowInstanceId: instance.id,
+      kind: before.kind,
+      round: before.round,
+      payload: {
+        ...rest,
+        profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
+      },
+      idempotencyKey: `${instance.id}:${before.kind}:${before.round}:no-verdict-reroute:${before.id}`,
     });
     return true;
   })();
