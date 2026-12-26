@@ -23,7 +23,7 @@ jobs:
   # CHANGELOG.md (read by `npm run release:check`). Drafts skip this too.
   changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 5
     outputs:
       code: ${{ steps.filter.outputs.code }}
@@ -78,7 +78,7 @@ jobs:
     if: >-
       !cancelled() && needs.changes.result != 'skipped' &&
       (needs.changes.result != 'success' || needs.changes.outputs.code == 'true')
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 30
 
     steps:

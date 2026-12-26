@@ -23,6 +23,8 @@ concurrency:
 jobs:
   publish:
     name: Publish to npm and release
+    # GitHub-hosted on purpose (documented exception): npm trusted publishing
+    # with provenance rejects self-hosted runners such as Ubicloud.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: npm
