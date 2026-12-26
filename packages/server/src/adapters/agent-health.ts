@@ -27,7 +27,12 @@ import {
   checkAgentDeckMcpRegistration,
   type AgentDeckMcpRegistration,
 } from "./agent-deck.js";
-import { listWorkerSessionDeckEvidenceForAgent } from "../repository/worker-sessions.js";
+import {
+  listWorkerSessionDeckEvidenceForAgent,
+  listWorkerSessionReviewerOutcomeEvidenceForAgent,
+  REVIEWER_NO_VERDICT_AT_METADATA_KEY,
+  REVIEWER_VERDICT_AT_METADATA_KEY,
+} from "../repository/worker-sessions.js";
 import { parseProfileSnapshot } from "@agent-dealer/shared";
 import { isCapacityRecheckReason } from "../capacity/live-probe.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
@@ -837,6 +842,69 @@ export function deckRefusedIssueForAgent(agent: AgentProfile): AgentHealthIssue 
   return null;
 }
 
+/**
+ * NOT-1548: consecutive reviewer turns on this profile that ended without a
+ * parseable JSON verdict (the attempt classified `reviewer_no_verdict`
+ * after its one verdict follow-up) before Dealer reports the profile
+ * unhealthy for the reviewer role. Any parsed verdict clears the streak.
+ */
+export const REVIEWER_NO_VERDICT_STREAK_THRESHOLD = 2;
+
+type ReviewerOutcomeMarker = "verdict" | "no_verdict" | null;
+
+function reviewerOutcomeMarker(metadataJson: string | null): ReviewerOutcomeMarker {
+  if (!metadataJson) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(metadataJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const meta = parsed as Record<string, unknown>;
+  const verdictAt = meta[REVIEWER_VERDICT_AT_METADATA_KEY];
+  const noVerdictAt = meta[REVIEWER_NO_VERDICT_AT_METADATA_KEY];
+  const hasVerdict = typeof verdictAt === "string" && verdictAt.length > 0;
+  const hasNoVerdict = typeof noVerdictAt === "string" && noVerdictAt.length > 0;
+  if (hasVerdict && hasNoVerdict) {
+    // A session carries at most one final marker in production; if both are
+    // present the later stamp is the session's final classification.
+    return String(noVerdictAt) > String(verdictAt) ? "no_verdict" : "verdict";
+  }
+  if (hasVerdict) return "verdict";
+  if (hasNoVerdict) return "no_verdict";
+  return null;
+}
+
+/**
+ * NOT-1548: `reviewer_no_verdict` when this profile's most recent reviewer
+ * outcomes include {@link REVIEWER_NO_VERDICT_STREAK_THRESHOLD} consecutive
+ * no-verdict attempts (newest first) with no parsed verdict among them.
+ * Sessions with neither marker (crashes, cap deferrals, pre-NOT-1548 rows)
+ * neither extend nor clear the streak.
+ */
+export function reviewerNoVerdictIssueForAgent(agent: AgentProfile): AgentHealthIssue | null {
+  let sessions;
+  try {
+    sessions = listWorkerSessionReviewerOutcomeEvidenceForAgent(agent.id);
+  } catch {
+    return null;
+  }
+  let streak = 0;
+  for (const session of sessions) {
+    const marker = reviewerOutcomeMarker(session.metadataJson);
+    if (marker === "verdict") break;
+    if (marker === "no_verdict") streak += 1;
+  }
+  if (streak < REVIEWER_NO_VERDICT_STREAK_THRESHOLD) return null;
+  return {
+    code: "reviewer_no_verdict",
+    message:
+      `Reviewer has ended ${streak} consecutive turns without a JSON verdict ` +
+      `(reviewer_no_verdict) — routed to a healthy reviewer until it returns a verdict again`,
+  };
+}
+
 function agentSpecificIssues(
   agent: AgentProfile,
   agentDeckOnline: boolean,
@@ -926,6 +994,14 @@ export async function healthForAgent(
     ...github,
     ...agentSpecificIssues(agent, agentDeckOnline, mcpRegistration),
   ];
+  // NOT-1548: a reviewer profile on a no-verdict streak reads unhealthy so
+  // `GET /api/agents` shows it and pre-spawn claim routing moves reviews to
+  // a healthy reviewer. Appended outside agentSpecificIssues so it reports
+  // even when an earlier specific issue (e.g. deck_missing) short-circuits.
+  // Reviewer-role only: admission's defaultAgentHealth filters this code out
+  // for role==='developer' so the same profile stays usable as a developer.
+  const noVerdict = reviewerNoVerdictIssueForAgent(agent);
+  if (noVerdict) issues.push(noVerdict);
   // capacity_recheck is informational — admission defers on runtime availability,
   // not agent health; Start / Execute now must stay enabled while capacity re-probes.
   const blocking = issues.filter((i) => i.code !== "capacity_recheck");

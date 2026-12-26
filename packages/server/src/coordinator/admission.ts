@@ -543,8 +543,16 @@ async function defaultAgentHealth(
   }
   const health = await healthForAgent(agent, deckOnline);
   // usage_capped is owned by runtimeAvailable — keep agentsHealthy for CLI/workspace/deck.
+  // NOT-1548 (repair): reviewer_no_verdict is a reviewer-role-only issue — a
+  // profile on a no-verdict streak is unhealthy as a reviewer (and rerouted
+  // away from reviews), but the same profile must stay admissible as a
+  // developer. Filter it for the developer role here, the single choke point
+  // both admission and the worker-loop pre-spawn gate call.
   const nonCap = health.issues.filter(
-    (i) => i.code !== "usage_capped" && i.code !== "capacity_recheck"
+    (i) =>
+      i.code !== "usage_capped" &&
+      i.code !== "capacity_recheck" &&
+      !(role === "developer" && i.code === "reviewer_no_verdict")
   );
   if (nonCap.length > 0) {
     return {

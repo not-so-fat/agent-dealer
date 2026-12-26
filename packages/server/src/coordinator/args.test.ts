@@ -65,6 +65,13 @@ test("buildReviewerArgs for cursor_local runs in ask mode", () => {
   const args = buildReviewerArgs("cursor_local", "review the diff");
   assert.ok(args.includes("--mode"));
   assert.ok(args.includes("ask"));
+  // NOT-1548: the Cursor reviewer stays read-only ask mode — never plan mode,
+  // which is what produced no-verdict turns on NOT-1545.
+  const modeIdx = args.indexOf("--mode");
+  assert.equal(args[modeIdx + 1], "ask");
+  assert.ok(!args.includes("plan"), "never a bare plan token");
+  assert.ok(!args.includes("--plan"));
+  assert.ok(!args.some((a) => a === "--mode=plan" || a.endsWith("mode plan")));
 });
 
 test("buildReviewerArgs for claude_code hard-removes write tools via --tools and isolates ambient settings", () => {

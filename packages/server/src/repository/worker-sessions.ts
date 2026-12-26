@@ -211,6 +211,44 @@ export function listWorkerSessionDeckEvidenceForAgent(
   }));
 }
 
+/**
+ * NOT-1548: session-metadata markers for the reviewer verdict streak. The
+ * reviewer effect stamps exactly one per reviewer session at its final
+ * classification: `reviewerVerdictAt` when a turn produced a parseable JSON
+ * verdict, `reviewerNoVerdictAt` when the attempt ended
+ * `session_failed`/`reviewer_no_verdict` (first turn and the one follow-up
+ * both without a parseable verdict). Agent health derives the consecutive
+ * no-verdict streak from these markers, newest session first.
+ */
+export const REVIEWER_VERDICT_AT_METADATA_KEY = "reviewerVerdictAt";
+export const REVIEWER_NO_VERDICT_AT_METADATA_KEY = "reviewerNoVerdictAt";
+
+/** The only column the NOT-1548 streak derivation reads. */
+export interface WorkerSessionReviewerOutcomeEvidence {
+  metadataJson: string | null;
+}
+
+/**
+ * NOT-1548: bounded, column-narrowed reviewer-outcome evidence for agent
+ * health — reviewer sessions for one agent, newest activity first, at most
+ * `limit` rows (same ordering as the deck evidence read above).
+ */
+export function listWorkerSessionReviewerOutcomeEvidenceForAgent(
+  agentId: string,
+  limit = 100
+): WorkerSessionReviewerOutcomeEvidence[] {
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const rows = getDb()
+    .prepare(
+      `SELECT metadata_json FROM worker_sessions
+       WHERE agent_id = ? AND role = 'reviewer'
+       ORDER BY COALESCE(completed_at, started_at, created_at) DESC, created_at DESC, rowid DESC
+       LIMIT ?`
+    )
+    .all(agentId, safeLimit) as Array<{ metadata_json: string | null }>;
+  return rows.map((row) => ({ metadataJson: row.metadata_json }));
+}
+
 // NOT-59: the worker-session execution-record lifecycle. The durable lease/retry contract
 // lives on `work_items` (repository/work-items.ts) — this is the evidence record the effect
 // worker updates alongside it: running → done/failed, with heartbeat while it runs.

@@ -804,6 +804,11 @@ export interface ReviewerPromptInput {
    * and could not compute it (recorded SHA unavailable); absent means no
    * evidence was supplied. Both render as unverifiable — never acceptable. */
   redFirstProofChangedSinceRecorded?: readonly string[] | null;
+  /** NOT-1548: the reviewer session's runtime. `cursor_local` renders the
+   * no-plan instruction (Cursor reviewers in ask mode must not call
+   * plan-creation tools and must end with the JSON verdict); every other
+   * runtime — and absent — keeps the prompt byte-for-byte. */
+  runtime?: Runtime | string | null;
 }
 
 /** NOT-1251: the red-first approval gate applies only to feature and
@@ -1517,6 +1522,20 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   parts.push(...visualReviewRequiredSection(visualReview, input));
   // NOT-728: same session scratch root as the developer lane.
   parts.push(SESSION_SCRATCH_PROMPT_LINE);
+  // NOT-1548 (NOT-1545): Cursor reviewers launched with `--mode ask` kept
+  // calling createPlanRequestQuery and ending their turn with prose and no
+  // JSON verdict. The installed cursor-agent offers no no-plan launch flag
+  // (its modes are plan/ask, and ask stays), so the instruction rides the
+  // reviewer prompt for cursor_local only — every other runtime's prompt is
+  // unchanged byte-for-byte.
+  if (input.runtime === "cursor_local") {
+    parts.push(
+      ``,
+      `## Cursor reviewer constraints`,
+      `Do not create a plan: never call plan-creation tools (for example createPlanRequestQuery) or switch to a planning mode. Review read-only in ask mode.`,
+      `End your turn with the JSON verdict described below — prose alone is not a verdict and the coordinator will ask once for the missing verdict.`
+    );
+  }
   parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract)));
 
   return parts.join("\n");
