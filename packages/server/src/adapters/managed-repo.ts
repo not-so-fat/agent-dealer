@@ -19,8 +19,10 @@ import {
 import { getExecutionRoot } from "../paths.js";
 import { withRepoLock } from "../runners/process-registry.js";
 import {
+  adoptRunnerAttemptRef,
   cleanupRunnerAttemptRef,
   importRunnerAttemptRef,
+  type RunnerAttemptAdoptResult,
   type RunnerAttemptImportResult,
 } from "./git-worktree.js";
 
@@ -264,6 +266,36 @@ export async function importRunnerAttemptForCheckout(opts: {
   });
 }
 
+/**
+ * NOT-1546: adopt a completed Runner attempt's fenced ref into this resolved
+ * checkout (`adoptRunnerAttemptRef` in git-worktree.ts): the fenced import,
+ * or — when the branch was re-cut from a newer base in the meantime — a clean
+ * plumbing merge of the verified head onto the current branch tip.
+ */
+export async function adoptRunnerAttemptForCheckout(opts: {
+  checkout: IssueRepoResolution;
+  remote?: string;
+  ref: string;
+  expectedIssueId: string;
+  expectedAttemptId: string;
+  expectedBaseSha: string;
+  expectedHeadSha: string;
+  realBranch: string;
+  timeoutMs?: number;
+}): Promise<RunnerAttemptAdoptResult> {
+  return adoptRunnerAttemptRef({
+    repo: opts.checkout.repoPath,
+    remote: opts.remote,
+    ref: opts.ref,
+    expectedIssueId: opts.expectedIssueId,
+    expectedAttemptId: opts.expectedAttemptId,
+    expectedBaseSha: opts.expectedBaseSha,
+    expectedHeadSha: opts.expectedHeadSha,
+    realBranch: opts.realBranch,
+    timeoutMs: opts.timeoutMs,
+  });
+}
+
 /** NOT-1301: idempotent temporary-ref cleanup for a resolved checkout — see
  * `cleanupRunnerAttemptRef` in git-worktree.ts. Safe to call after every
  * durable import and again on recovery; a missing ref is success. */
@@ -281,4 +313,4 @@ export async function cleanupRunnerAttemptForCheckout(opts: {
   });
 }
 
-export type { RunnerAttemptImportResult };
+export type { RunnerAttemptImportResult, RunnerAttemptAdoptResult };

@@ -1584,7 +1584,7 @@ export async function runDeveloperEffect(
     conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; mergeCommitSha?: unknown; failedHeadSha?: unknown; syncedHeadSha?: unknown; failureDetails?: unknown } | null;
     operatorRepairNote?: string | null;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
-    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
+    runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean; ref?: string; headSha?: string; baseSha?: string } | null;
   } = {};
   try {
     if (workItem.payloadJson) payload = JSON.parse(workItem.payloadJson);

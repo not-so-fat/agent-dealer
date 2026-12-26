@@ -40,6 +40,25 @@ export function presumedDeadReclaimReason(
   return `${PRESUMED_DEAD_REASON} — republishing ${n} unpushed commit${n === 1 ? "" : "s"} on ${republish.branch} instead of re-running the developer`;
 }
 
+/**
+ * NOT-1546: a Runner job that completed normally (`succeeded`) is not a
+ * presumed-dead worker. Recovery adopts its fenced temp ref — the reason
+ * names the ref and how many commits it carries, and no infra attempt is
+ * spent. `commits: null` means the count could not be measured locally; the
+ * ref and head still name the preserved work.
+ */
+export function succeededRunnerReclaimReason(info: {
+  ref: string;
+  commits: number | null;
+  branch: string;
+}): string {
+  const what =
+    info.commits === null
+      ? `work on ${info.ref}`
+      : `${info.commits} commit${info.commits === 1 ? "" : "s"} on ${info.ref}`;
+  return `recovered — Runner job succeeded; adopting ${what} onto ${info.branch} instead of re-running the developer`;
+}
+
 const RECONNECT_EXHAUSTED_RE =
   /reconnect(?:ion)?s?\s+(?:exhausted|failed|gave up)|failed to reconnect|unable to reconnect|connection (?:lost|closed|reset).{0,40}(?:retries|attempts)/i;
 
