@@ -4,6 +4,15 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.10.3 — 2026-12-26
+
+Recovery keeps a completed Runner job's ref, and reviewers without a JSON verdict are retried then marked unhealthy
+
+### Changes
+
+- NOT-1548: agent-dealer: A reviewer turn that ends without a JSON verdict is retried for the verdict, and a reviewer that keeps doing it is marked unhealthy (#446)
+- NOT-1546: agent-dealer: Recovery keeps a completed Runner job's runner ref instead of rerunning from a newer base (#445)
+
 ## 1.10.2 — 2026-12-26
 
 Dealer restarts reattach held workers to their running Runner job
