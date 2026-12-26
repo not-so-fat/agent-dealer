@@ -587,6 +587,17 @@ async function tryAdoptSucceededRunnerRef(args: {
   ) {
     return { kind: "unavailable" };
   }
+  // A stub/empty `.git` (test helpers mark managed clones that way) is not a
+  // checkout adoption can import into — report unavailable so the successor
+  // adoption path owns the job, exactly as before NOT-1546.
+  try {
+    await promisify(execFile)("git", ["-C", resolution.repoPath, "rev-parse", "--git-dir"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  } catch {
+    return { kind: "unavailable" };
+  }
   const attemptId = args.jobId.startsWith("dealer:") ? args.jobId.slice("dealer:".length) : args.sessionId;
   if (!attemptId) return { kind: "unavailable" };
   const branch = developerBranchName(args.issue);
