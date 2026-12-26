@@ -267,21 +267,44 @@ export interface WithLinearHeadroomOpts extends EnsureLinearHeadroomOpts {}
  * more archive pass and retry the create exactly once; a second usage-limit
  * failure is thrown with the count, cap and total archived in the message (so
  * the caller's escalation reason carries them). Other errors pass through.
+ * A headroom pass that itself fails is logged and skipped — the create is
+ * always attempted (fail-open), so a broken count query never blocks filing.
  */
 export async function withLinearHeadroom<T>(
   create: () => Promise<T>,
   opts: WithLinearHeadroomOpts = {}
 ): Promise<T> {
+  const fallbackCap = { ...linearHeadroomConfigFromEnv(), ...opts.config }.cap;
+  const log = opts.log ?? ((line: string) => console.error(line));
+  // A failed headroom check (e.g. the count query itself errors) must never
+  // block filing: proceed to the create, which surfaces any real failure.
+  // The retry pass after USAGE_LIMIT_EXCEEDED gets the same fail-open
+  // treatment so the create is still retried exactly once.
+  const passOrNull = async (): Promise<LinearHeadroomPassResult | null> => {
+    try {
+      return await ensureLinearHeadroom(opts);
+    } catch {
+      log(`[linear-headroom] check failed; proceeding to create anyway`);
+      return null;
+    }
+  };
   let totalArchived = 0;
-  const first = await ensureLinearHeadroom(opts);
-  totalArchived += first.archivedCount;
+  let lastCountAfter: number | null = null;
+  const first = await passOrNull();
+  if (first) {
+    totalArchived += first.archivedCount;
+    lastCountAfter = first.countAfter;
+  }
   try {
     return await create();
   } catch (err) {
     if (!isUsageLimitExceededError(err)) throw err;
   }
-  const second = await ensureLinearHeadroom(opts);
-  totalArchived += second.archivedCount;
+  const second = await passOrNull();
+  if (second) {
+    totalArchived += second.archivedCount;
+    lastCountAfter = second.countAfter;
+  }
   try {
     return await create();
   } catch (err) {
@@ -289,8 +312,8 @@ export async function withLinearHeadroom<T>(
     const original = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Linear issueCreate failed with USAGE_LIMIT_EXCEEDED after archiving: ` +
-        `count=${second.countAfter} cap=${second.cap} archived=${totalArchived} ` +
-        `countBefore=${first.countBefore} (${original})`
+        `count=${lastCountAfter ?? "unknown"} cap=${second?.cap ?? fallbackCap} archived=${totalArchived} ` +
+        `countBefore=${first?.countBefore ?? "unknown"} (${original})`
     );
   }
 }

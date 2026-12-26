@@ -1636,6 +1636,14 @@ test("Linear follow-up retries title assignment before storing the Dealer draft"
       assert.equal(variables.input.title, "Rename helper");
       return reply({ issueCreate: { success: true, issue: child } });
     }
+    // NOT-1562: createLinearChild now counts unarchived issues for headroom
+    // before issueCreate. An empty workspace means no archiving is needed.
+    if (query.includes("HeadroomIssues")) {
+      return reply({ issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } });
+    }
+    if (query.includes("HeadroomIssue(") || query.includes("issueArchive")) {
+      return reply({ issue: null, issueArchive: { success: true } });
+    }
     assert.match(query, /issueUpdate/);
     assert.equal(variables.id, child.id);
     assert.equal(variables.title, expected);
