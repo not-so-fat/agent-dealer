@@ -998,6 +998,8 @@ export async function healthForAgent(
   // `GET /api/agents` shows it and pre-spawn claim routing moves reviews to
   // a healthy reviewer. Appended outside agentSpecificIssues so it reports
   // even when an earlier specific issue (e.g. deck_missing) short-circuits.
+  // Reviewer-role only: admission's defaultAgentHealth filters this code out
+  // for role==='developer' so the same profile stays usable as a developer.
   const noVerdict = reviewerNoVerdictIssueForAgent(agent);
   if (noVerdict) issues.push(noVerdict);
   // capacity_recheck is informational — admission defers on runtime availability,

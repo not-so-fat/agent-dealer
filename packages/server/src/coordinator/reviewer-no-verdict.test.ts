@@ -32,7 +32,7 @@ const {
   REVIEWER_VERDICT_AT_METADATA_KEY,
 } = await import("../repository/worker-sessions.js");
 const { startWorkflow, queuedProfileSnapshot } = await import("./commands.js");
-const { setAdmissionHealthCheckerForTests } = await import("./admission.js");
+const { setAdmissionHealthCheckerForTests, checkAgentHealthyForRole } = await import("./admission.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { drainCoordinator, runCoordinatorTick } = await import("./worker-loop.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
@@ -40,6 +40,8 @@ const {
   healthForAgent,
   reviewerNoVerdictIssueForAgent,
   REVIEWER_NO_VERDICT_STREAK_THRESHOLD,
+  setRuntimeIssuesUncachedForTests,
+  clearAgentHealthCaches,
 } = await import("../adapters/agent-health.js");
 const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
   "../capacity/live-probe.js"
@@ -252,4 +254,57 @@ test("NOT-1548: a review claimed on a reviewer_no_verdict-unhealthy profile rero
     1,
     "re-claiming the rerouted item does not reroute twice"
   );
+});
+
+// Repair round 2 (reviewer finding): the reviewer_no_verdict streak marks a
+// profile unhealthy for the reviewer role only. The same profile in the
+// developer role (e.g. Cursor Dev as developer) must stay admissible through
+// the real (non-injected) admission health checker — otherwise developer
+// work on it defers as agent_unhealthy until an operator steps in, and no
+// developer verdict can ever clear a reviewer streak.
+test("NOT-1548 repair: a reviewer_no_verdict streak does not make the same profile unhealthy for the developer role", async () => {
+  const { issue, rev } = makeIssueWithReviewer("dev-role", "Cursor Dual Role");
+  seedReviewerOutcomeSession({ issueId: issue.id, agentId: rev.id, outcome: "no_verdict" });
+  seedReviewerOutcomeSession({ issueId: issue.id, agentId: rev.id, outcome: "no_verdict" });
+  const agent = getAgent(rev.id)!;
+  assert.equal(reviewerNoVerdictIssueForAgent(agent)?.code, "reviewer_no_verdict", "precondition: reviewer streak present");
+
+  // Real defaultAgentHealth path (checker cleared), with every other health
+  // input stubbed healthy: runtime probe -> [], `gh auth status` -> logged in.
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-no-verdict-gh-"));
+  const ghStub = path.join(stubDir, "gh");
+  fs.writeFileSync(ghStub, "#!/bin/sh\necho 'Logged in to github.com account dealer-test'\nexit 0\n");
+  fs.chmodSync(ghStub, 0o755);
+  const savedPath = process.env.PATH;
+  const savedSkip = process.env.AGENT_DEALER_SKIP_AGENT_HEALTH;
+  process.env.PATH = `${stubDir}${path.delimiter}${process.env.PATH ?? ""}`;
+  delete process.env.AGENT_DEALER_SKIP_AGENT_HEALTH;
+  setAdmissionHealthCheckerForTests(null);
+  // clearAgentHealthCaches also clears the runtime stub, so set it after.
+  clearAgentHealthCaches();
+  setRuntimeIssuesUncachedForTests(async () => []);
+  try {
+    const developer = await checkAgentHealthyForRole(agent, "developer", { deckOnline: true });
+    assert.deepEqual(
+      developer,
+      { ok: true },
+      "developer health stays ok on a reviewer_no_verdict-streaked profile"
+    );
+
+    const reviewer = await checkAgentHealthyForRole(agent, "reviewer", { deckOnline: true });
+    assert.equal(reviewer.ok, false, "reviewer health still fails on the streak");
+    assert.match(
+      reviewer.ok ? "" : reviewer.reason,
+      /reviewer_no_verdict/,
+      "reviewer rejection names the reviewer_no_verdict issue"
+    );
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
+    if (savedSkip === undefined) delete process.env.AGENT_DEALER_SKIP_AGENT_HEALTH;
+    else process.env.AGENT_DEALER_SKIP_AGENT_HEALTH = savedSkip;
+    setRuntimeIssuesUncachedForTests(null);
+    clearAgentHealthCaches();
+    setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  }
 });
