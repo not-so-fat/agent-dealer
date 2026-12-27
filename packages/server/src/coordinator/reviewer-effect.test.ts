@@ -2070,8 +2070,16 @@ test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-hea
     seenPrompt = input.prompt;
     seenCwd = input.cwd;
     const staged = stagingDirFor(input.cwd);
-    desktopBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-desktop-1440x900.png"));
-    phoneBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-phone-390x844.png"));
+    try {
+      desktopBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-desktop-1440x900.png"));
+    } catch {
+      desktopBytesAtSpawn = null;
+    }
+    try {
+      phoneBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-phone-390x844.png"));
+    } catch {
+      phoneBytesAtSpawn = null;
+    }
     return verdictSpawn({ verdict: "approved" })(input);
   };
   registerEffectHandler("reviewer", (ctx) =>
@@ -2080,6 +2088,8 @@ test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-hea
   await pump(1);
 
   assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.ok(desktopBytesAtSpawn, "desktop PNG readable at staged path during review (pre-fix reviewer path stages no Tack bundle)");
+  assert.ok(phoneBytesAtSpawn, "phone PNG readable at staged path during review (pre-fix reviewer path stages no Tack bundle)");
   assert.deepEqual([...desktopBytesAtSpawn!.subarray(0, 8)], [...PNG_MAGIC], "desktop PNG bytes readable at staged path during review");
   assert.equal(desktopBytesAtSpawn!.readUInt32BE(16), 1440, "desktop IHDR width at staged path");
   assert.equal(desktopBytesAtSpawn!.readUInt32BE(20), 900, "desktop IHDR height at staged path");

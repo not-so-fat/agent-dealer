@@ -1761,7 +1761,7 @@ test("NOT-1578: reviewer prompt and inputFiles seams deliver staged Tack bundle,
   const { buildReviewerPrompt } = await import("./prompts.js");
   const worktree = initRepo();
   try {
-    const stagedDir = path.join(reviewerVisualStagingDir(worktree), TACK_VISUAL_STAGING_SUBDIR);
+    const stagedDir = path.join(reviewerVisualStagingDir(worktree), "tack-visual");
     fs.mkdirSync(path.join(stagedDir, "captures"), { recursive: true });
     fs.mkdirSync(path.join(stagedDir, "references"), { recursive: true });
     fs.writeFileSync(path.join(stagedDir, "captures", "shell-desktop-1440x900.png"), validPng(1440, 900));
@@ -1815,8 +1815,8 @@ test("NOT-1578: reviewer prompt and inputFiles seams deliver staged Tack bundle,
     // the Tack staged root must contribute its PNGs with bytes intact.
     const inputFiles = collectStagedVisualInputFiles({ worktreePath: worktree, staged: null, tackVisual: { stagedDir } } as never);
     const paths = inputFiles.map((f) => f.path);
-    assert.ok(paths.includes(`.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-desktop-1440x900.png`), "inputFiles carry desktop capture");
-    assert.ok(paths.includes(`.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-phone-390x844.png`), "inputFiles carry phone capture");
+    assert.ok(paths.includes(`.agent-dealer-visual/tack-visual/captures/shell-desktop-1440x900.png`), "inputFiles carry desktop capture");
+    assert.ok(paths.includes(`.agent-dealer-visual/tack-visual/captures/shell-phone-390x844.png`), "inputFiles carry phone capture");
     const desktopFile = inputFiles.find((f) => f.path.endsWith("shell-desktop-1440x900.png"))!;
     const desktopBytes = fs.readFileSync(desktopFile.storedPath);
     assert.deepEqual([...desktopBytes.subarray(0, 8)], [...PNG_MAGIC]);
