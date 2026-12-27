@@ -672,6 +672,9 @@ export interface GithubAdapter {
     cwd: string;
     workflow: string;
     commitSha: string;
+    /** NOT-1578: scope the lookup to this `owner/repo` (`gh --repo`) so a run
+     * from any other repository can never stand in for the PR repo's run. */
+    repo?: string;
   }): Promise<WorkflowRunInfo[]>;
   /**
    * NOT-384: downloads one artifact `name` from `runId` into `destDir`
@@ -1035,7 +1038,7 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       return parsePrBody(raw?.body);
     },
 
-    async listWorkflowRunsForCommit({ cwd, workflow, commitSha }) {
+    async listWorkflowRunsForCommit({ cwd, workflow, commitSha, repo }) {
       try {
         const { stdout } = await exec(
           [
@@ -1047,6 +1050,7 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
             commitSha,
             "--limit",
             "5",
+            ...(repo ? ["--repo", repo] : []),
             "--json",
             "databaseId,headSha,conclusion,status",
           ],
