@@ -1994,3 +1994,92 @@ test("NOT-1404: backend-only head with screenshots mention gets no visual-review
   }
   assert.equal(readVisualEvidenceHold(issueId, headSha), null);
 });
+
+// NOT-1578: a Tack-style head (src/web/pages.ts, no visual.yml) delivers the
+// ci.yml `v5-shell-screenshots-<full head SHA>` bundle to the reviewer:
+// prompt names run/artifact/viewports/comparison/manifest, PNG bytes are
+// readable at the staged paths during the spawn, cleanup removes them after,
+// and the supplemental evidence never creates a legacy 375px hold.
+test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-head ci.yml screenshots to the reviewer", async () => {
+  const { readVisualEvidenceHold, reviewerVisualStagingDir: stagingDirFor } = await import("./reviewer-visual-evidence.js");
+  const issueId = await makeIssue({ acceptanceCriteria: "Server-rendered shell matches the v5 mock references at desktop and phone widths." });
+  const github = fakeGithub();
+  const tackSpawn: SpawnFn = async (input) => {
+    fs.mkdirSync(path.join(input.cwd, "src", "web"), { recursive: true });
+    fs.writeFileSync(path.join(input.cwd, "src", "web", "pages.ts"), "export const shellPage = () => '<main>shell</main>';\n");
+    const ciPath = path.join(input.cwd, ".github", "workflows", "ci.yml");
+    fs.mkdirSync(path.dirname(ciPath), { recursive: true });
+    fs.writeFileSync(ciPath, "on: [pull_request]\njobs:\n  test:\n    steps: [{ run: 'npm test' }]\n  visual-shell-screenshots:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: v5-shell-screenshots-${{ github.sha }}\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "tack shell page");
+    return { exitCode: 0, transcript: "Implementation conclusion: server-rendered shell page.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: tackSpawn, github }));
+  startWorkflow(issueId);
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: Tack change did not reach reviewing");
+  const headSha = getIssue(issueId)!.headSha!;
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const png = (label: string) => Buffer.concat([PNG_MAGIC, Buffer.from(label)]);
+
+  let seenPrompt = "";
+  let seenCwd = "";
+  let desktopBytesAtSpawn: Buffer | null = null;
+  let phoneBytesAtSpawn: Buffer | null = null;
+  const fetcher = {
+    async findRunForHead(): Promise<never> {
+      throw new Error("gh run list failed: HTTP 404: workflow visual.yml not found on the default branch");
+    },
+    async findRunForHeadForWorkflow({ headSha: runSha }: { cwd: string; workflow: string; headSha: string; repo?: string }) {
+      assert.equal(runSha, headSha);
+      return { databaseId: 989, headSha: runSha, conclusion: "success", status: "completed" };
+    },
+    async downloadArtifact({ name, destDir }: { cwd: string; runId: number; name: string; destDir: string }) {
+      assert.equal(name, `v5-shell-screenshots-${headSha}`);
+      fs.mkdirSync(path.join(destDir, "captures"), { recursive: true });
+      fs.mkdirSync(path.join(destDir, "references"), { recursive: true });
+      fs.writeFileSync(path.join(destDir, "captures", "shell-desktop-1440x900.png"), png("tack-desktop"));
+      fs.writeFileSync(path.join(destDir, "captures", "shell-phone-390x844.png"), png("tack-phone"));
+      fs.writeFileSync(path.join(destDir, "references", "mock-desktop-1440x900.png"), png("mock-desktop"));
+      fs.writeFileSync(path.join(destDir, "references", "mock-phone-390x844.png"), png("mock-phone"));
+      fs.writeFileSync(path.join(destDir, "comparison.md"), `# Comparison\nhead: ${headSha}\n`);
+      fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify({ headSha, captures: ["captures/shell-desktop-1440x900.png"] }));
+    },
+  };
+  const capturingSpawn: ReviewerSpawnFn = async (input) => {
+    seenPrompt = input.prompt;
+    seenCwd = input.cwd;
+    const staged = stagingDirFor(input.cwd);
+    desktopBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-desktop-1440x900.png"));
+    phoneBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-phone-390x844.png"));
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, { spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+  );
+  await pump(1);
+
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.deepEqual([...desktopBytesAtSpawn!.subarray(0, 8)], [...PNG_MAGIC], "desktop PNG bytes readable at staged path during review");
+  assert.deepEqual([...phoneBytesAtSpawn!.subarray(0, 8)], [...PNG_MAGIC], "phone PNG bytes readable at staged path during review");
+  for (const needle of [
+    "989",
+    `v5-shell-screenshots-${headSha}`,
+    "1440x900",
+    "390x844",
+    "comparison.md",
+    "manifest.json",
+    path.join(seenCwd, ".agent-dealer-visual", "tack-visual"),
+  ]) {
+    assert.ok(seenPrompt.includes(needle), `reviewer prompt names ${needle}`);
+  }
+  assert.match(seenPrompt, /390x844.*375px|375px.*390x844/is);
+  // Supplemental only: legacy record stays not_applicable and no legacy hold.
+  const tackRecords = listArtifactsForIssue(issueId).filter((a) => a.kind === "tack_visual_evidence");
+  assert.equal(tackRecords.length, 1);
+  assert.equal(JSON.parse(tackRecords[0]!.contentJson!).state, "available");
+  assert.equal(readVisualEvidenceHold(issueId, headSha), null, "Tack 390x844 evidence never satisfies or creates the legacy 375px gate");
+  // Cleanup after review.
+  assert.equal(fs.existsSync(path.join(seenCwd, ".agent-dealer-visual")), false, "staged Tack evidence cleaned up after review");
+  assert.equal(fs.existsSync(seenCwd), false, "reviewer worktree removed after review");
+});
