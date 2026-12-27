@@ -1465,11 +1465,25 @@ function pngWithInvalidFilter(width: number, height: number): Buffer {
   const raw = Buffer.concat(Array.from({ length: height }, () => row));
   return Buffer.concat([PNG_MAGIC, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
 }
-const ADAM7_PASSES: Array<[number, number, number, number]> = [
-  [0, 0, 8, 8], [0, 4, 8, 8], [4, 0, 4, 8], [0, 2, 4, 4], [2, 0, 2, 4], [0, 1, 2, 2], [1, 0, 1, 2],
-];
-/** Adam7-interlaced RGB PNG. `undersized` truncates the pass stream; `invalidFilter` sets a bad filter byte in pass 1. */
-function adam7Png(width: number, height: number, opts: { undersized?: boolean; invalidFilter?: boolean } = {}): Buffer {
+/**
+ * Adam7 pass membership derived directly from the PNG spec pixel patterns
+ * (pass 1: x%8==0,y%8==0; 2: x%8==4,y%8==0; 3: x%4==0,y%8==4; 4: x%4==2,y%4==0;
+ * 5: x%2==0,y%4==2; 6: x%2==1,y%2==0; 7: y odd). The fixture scans pixel
+ * coordinates and counts membership per pass/row — deliberately NOT the
+ * production [xStart,yStart,xStep,yStep] + ceil() table, so a transposed
+ * production table cannot silently agree with its own fixture.
+ */
+function adam7PassOf(x: number, y: number): number {
+  if (x % 8 === 0 && y % 8 === 0) return 0;
+  if (x % 8 === 4 && y % 8 === 0) return 1;
+  if (x % 4 === 0 && y % 8 === 4) return 2;
+  if (x % 4 === 2 && y % 4 === 0) return 3;
+  if (x % 2 === 0 && y % 4 === 2) return 4;
+  if (x % 2 === 1 && y % 2 === 0) return 5;
+  return 6; // y odd
+}
+/** Adam7-interlaced RGB PNG. `undersized` truncates the pass stream; `invalidFilter` sets a bad filter byte in pass 1; `transposed` encodes the pre-fix non-standard layout (x/y starts swapped in passes 2–7, exactly what the buggy validator accepted). */
+function adam7Png(width: number, height: number, opts: { undersized?: boolean; invalidFilter?: boolean; transposed?: boolean } = {}): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -1477,16 +1491,40 @@ function adam7Png(width: number, height: number, opts: { undersized?: boolean; i
   ihdr[9] = 2;
   ihdr[12] = 1; // Adam7 interlace
   const parts: Buffer[] = [];
-  ADAM7_PASSES.forEach(([xStart, yStart, xStep, yStep], passIdx) => {
-    const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
-    const ph = height > yStart ? Math.ceil((height - yStart) / yStep) : 0;
-    if (pw === 0 || ph === 0) return;
-    for (let r = 0; r < ph; r++) {
-      const row = Buffer.alloc(1 + pw * 3, 0);
-      if (passIdx === 0 && r === 0 && opts.invalidFilter) row[0] = 9;
-      parts.push(row);
+  if (opts.transposed) {
+    // Regression negative only: the transposed [xStart,yStart,xStep,yStep]
+    // table the old production validator used. Never a valid PNG layout.
+    const transposedPasses: Array<[number, number, number, number]> = [
+      [0, 0, 8, 8], [0, 4, 8, 8], [4, 0, 4, 8], [0, 2, 4, 4], [2, 0, 2, 4], [0, 1, 2, 2], [1, 0, 1, 2],
+    ];
+    transposedPasses.forEach(([xStart, yStart, xStep, yStep], passIdx) => {
+      const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
+      const ph = height > yStart ? Math.ceil((height - yStart) / yStep) : 0;
+      if (pw === 0 || ph === 0) return;
+      for (let r = 0; r < ph; r++) {
+        const row = Buffer.alloc(1 + pw * 3, 0);
+        if (passIdx === 0 && r === 0 && opts.invalidFilter) row[0] = 9;
+        parts.push(row);
+      }
+    });
+  } else {
+    // Count pixels per (pass, row) by scanning every coordinate; pixel bytes
+    // are all zero, so counts fully determine each pass row.
+    const counts: number[][] = Array.from({ length: 7 }, () => new Array<number>(height).fill(0));
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        counts[adam7PassOf(x, y)]![y]!++;
+      }
     }
-  });
+    counts.forEach((rows, passIdx) => {
+      rows.forEach((pw, r) => {
+        if (pw === 0) return;
+        const row = Buffer.alloc(1 + pw * 3, 0);
+        if (passIdx === 0 && r === 0 && opts.invalidFilter) row[0] = 9;
+        parts.push(row);
+      });
+    });
+  }
   let raw = Buffer.concat(parts);
   if (opts.undersized) raw = raw.subarray(0, Math.floor(raw.length / 2));
   return Buffer.concat([PNG_MAGIC, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
@@ -1497,7 +1535,7 @@ function pngBytes(label: string): Buffer {
 }
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00]);
 
-function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean; corruptDesktop?: boolean; jpegPhone?: boolean; wrongDesktopDims?: boolean; omitDesktopReference?: boolean; truncatedPhone?: boolean; invalidFilterDesktop?: boolean; undersizedAdam7Desktop?: boolean; validAdam7Desktop?: boolean } = {}): void {
+function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean; corruptDesktop?: boolean; jpegPhone?: boolean; wrongDesktopDims?: boolean; omitDesktopReference?: boolean; truncatedPhone?: boolean; invalidFilterDesktop?: boolean; undersizedAdam7Desktop?: boolean; validAdam7Desktop?: boolean; transposedAdam7Desktop?: boolean } = {}): void {
   fs.mkdirSync(path.join(dir, "captures"), { recursive: true });
   fs.mkdirSync(path.join(dir, "references"), { recursive: true });
   const desktopBytes = opts.corruptDesktop
@@ -1508,6 +1546,8 @@ function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string;
         ? adam7Png(1440, 900, { undersized: true })
         : opts.validAdam7Desktop
           ? adam7Png(1440, 900)
+          : opts.transposedAdam7Desktop
+            ? adam7Png(1440, 900, { transposed: true })
           : validPng(opts.wrongDesktopDims ? 800 : 1440, opts.wrongDesktopDims ? 600 : 900);
   fs.writeFileSync(path.join(dir, "captures", "shell-desktop-1440x900.png"), desktopBytes);
   if (opts.jpegPhone) {
@@ -1705,6 +1745,7 @@ test("NOT-1578: every Tack bundle fault is unavailable (never staged/reused), th
     { name: "truncated phone PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { truncatedPhone: true }) }), reason: /not a readable PNG|incomplete/i },
     { name: "desktop PNG with invalid scanline filter byte", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { invalidFilterDesktop: true }) }), reason: /not a readable PNG.*filter|filter.*not a readable PNG/i },
     { name: "undersized Adam7 desktop PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { undersizedAdam7Desktop: true }) }), reason: /not a readable PNG|IDAT inflates|Adam7/i },
+    { name: "transposed Adam7 desktop PNG (non-standard pass layout)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { transposedAdam7Desktop: true }) }), reason: /not a readable PNG|IDAT inflates|Adam7/i },
     { name: "JPEG phone capture (PNGs required)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { jpegPhone: true }) }), reason: /not a readable PNG|must be PNG/i },
     { name: "desktop PNG with wrong IHDR dimensions", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { wrongDesktopDims: true }) }), reason: /dimension mismatch|advertises/i },
     { name: "phone-only reference bundle (no desktop reference)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitDesktopReference: true }) }), reason: /1440x900 mock reference|incomplete/i },

@@ -1741,8 +1741,10 @@ function inspectPng(filePath: string): PngInspection {
       // Adam7: seven passes, each with its own sub-image dimensions and
       // scanlines. Compute the exact expected layout, require an exact
       // inflate, and validate every pass scanline's filter byte.
+      // Passes are [xStart, yStart, xStep, yStep] per the PNG spec:
+      // (0,0,8,8) (4,0,8,8) (0,4,4,8) (2,0,4,4) (0,2,2,4) (1,0,2,2) (0,1,1,2).
       const passes: Array<[number, number, number, number]> = [
-        [0, 0, 8, 8], [0, 4, 8, 8], [4, 0, 4, 8], [0, 2, 4, 4], [2, 0, 2, 4], [0, 1, 2, 2], [1, 0, 1, 2],
+        [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
       ];
       const layout = passes.map(([xStart, yStart, xStep, yStep]) => {
         const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
