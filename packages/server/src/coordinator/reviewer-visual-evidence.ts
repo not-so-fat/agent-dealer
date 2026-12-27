@@ -1630,8 +1630,11 @@ type PngInspection =
  * not enough (a corrupt signature-plus-text file must never be marked
  * available). Verifies chunk framing + CRCs, a valid IHDR (dimensions,
  * bit-depth/colour-type combination), at least one IDAT that inflates to
- * exactly the expected scanline bytes for non-interlaced images, a PLTE
- * before IDAT for palette images, and a terminating IEND.
+ * exactly the expected scanline bytes with every scanline filter byte in
+ * 0–4 (the Adam7 seven-pass layout when interlaced), a PLTE before IDAT
+ * for palette images, and a terminating IEND. A stream whose inflated
+ * length matches but whose filter bytes are invalid cannot be rendered
+ * by a PNG decoder and must never stage as evidence.
  */
 function inspectPng(filePath: string): PngInspection {
   const fail = (reason: string): PngInspection => ({ ok: false, reason });
@@ -1718,18 +1721,55 @@ function inspectPng(filePath: string): PngInspection {
   let inflated: Buffer;
   try {
     const joined = Buffer.concat(idatParts);
+    const channels = channelsByColorType[colorType]!;
+    const rowBytesFor = (pixelWidth: number) => Math.ceil((pixelWidth * channels * bitDepth) / 8);
     if (interlace === 0) {
-      const channels = channelsByColorType[colorType]!;
-      const rowBytes = Math.ceil((width * channels * bitDepth) / 8);
+      const rowBytes = rowBytesFor(width);
       const expected = height * (1 + rowBytes);
       inflated = inflateSync(joined, { maxOutputLength: expected + 1 });
       if (inflated.length !== expected) {
         return fail(`IDAT inflates to ${inflated.length} bytes, expected ${expected} for ${width}x${height}`);
       }
+      const stride = 1 + rowBytes;
+      for (let y = 0; y < height; y++) {
+        const filter = inflated[y * stride]!;
+        if (filter > 4) {
+          return fail(`invalid PNG scanline filter ${filter} on row ${y} (valid filter types are 0-4) — pixel stream is not decodable`);
+        }
+      }
     } else {
-      // Adam7 passes change the scanline layout; require a clean inflate.
-      inflated = inflateSync(joined);
-      if (inflated.length === 0) return fail("IDAT inflates to no bytes");
+      // Adam7: seven passes, each with its own sub-image dimensions and
+      // scanlines. Compute the exact expected layout, require an exact
+      // inflate, and validate every pass scanline's filter byte.
+      const passes: Array<[number, number, number, number]> = [
+        [0, 0, 8, 8], [0, 4, 8, 8], [4, 0, 4, 8], [0, 2, 4, 4], [2, 0, 2, 4], [0, 1, 2, 2], [1, 0, 1, 2],
+      ];
+      const layout = passes.map(([xStart, yStart, xStep, yStep]) => {
+        const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
+        const ph = height > yStart ? Math.ceil((height - yStart) / yStep) : 0;
+        const rowBytes = pw === 0 || ph === 0 ? 0 : rowBytesFor(pw);
+        return { pw, ph, rowBytes, stride: 1 + rowBytes, bytes: pw === 0 || ph === 0 ? 0 : ph * (1 + rowBytes) };
+      });
+      const expected = layout.reduce((sum, p) => sum + p.bytes, 0);
+      if (expected === 0) return fail("Adam7 IDAT layout is empty for these dimensions");
+      inflated = inflateSync(joined, { maxOutputLength: expected + 1 });
+      if (inflated.length !== expected) {
+        return fail(`IDAT inflates to ${inflated.length} bytes, expected ${expected} for Adam7 ${width}x${height} (undersized or oversized interlaced pixel stream)`);
+      }
+      let offset = 0;
+      for (let passIdx = 0; passIdx < layout.length; passIdx++) {
+        const p = layout[passIdx]!;
+        for (let r = 0; r < p.ph; r++) {
+          const filter = inflated[offset]!;
+          if (filter > 4) {
+            return fail(`invalid PNG scanline filter ${filter} in Adam7 pass ${passIdx + 1} row ${r} (valid filter types are 0-4) — pixel stream is not decodable`);
+          }
+          offset += p.stride;
+        }
+      }
+      if (offset !== inflated.length) {
+        return fail(`Adam7 scanline layout consumed ${offset} bytes, expected ${inflated.length}`);
+      }
     }
   } catch (err) {
     // inflateSync throws on corrupt/truncated streams and on maxOutputLength.

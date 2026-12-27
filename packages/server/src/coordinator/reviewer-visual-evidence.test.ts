@@ -1453,19 +1453,63 @@ function validPng(width: number, height: number): Buffer {
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
+/** PNG with correct framing/CRCs/dimensions but an invalid scanline filter byte (5). A decoder cannot render it. */
+function pngWithInvalidFilter(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const row = Buffer.alloc(1 + width * 3, 0);
+  row[0] = 5; // invalid PNG filter type (valid: 0-4)
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([PNG_MAGIC, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+}
+const ADAM7_PASSES: Array<[number, number, number, number]> = [
+  [0, 0, 8, 8], [0, 4, 8, 8], [4, 0, 4, 8], [0, 2, 4, 4], [2, 0, 2, 4], [0, 1, 2, 2], [1, 0, 1, 2],
+];
+/** Adam7-interlaced RGB PNG. `undersized` truncates the pass stream; `invalidFilter` sets a bad filter byte in pass 1. */
+function adam7Png(width: number, height: number, opts: { undersized?: boolean; invalidFilter?: boolean } = {}): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  ihdr[12] = 1; // Adam7 interlace
+  const parts: Buffer[] = [];
+  ADAM7_PASSES.forEach(([xStart, yStart, xStep, yStep], passIdx) => {
+    const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
+    const ph = height > yStart ? Math.ceil((height - yStart) / yStep) : 0;
+    if (pw === 0 || ph === 0) return;
+    for (let r = 0; r < ph; r++) {
+      const row = Buffer.alloc(1 + pw * 3, 0);
+      if (passIdx === 0 && r === 0 && opts.invalidFilter) row[0] = 9;
+      parts.push(row);
+    }
+  });
+  let raw = Buffer.concat(parts);
+  if (opts.undersized) raw = raw.subarray(0, Math.floor(raw.length / 2));
+  return Buffer.concat([PNG_MAGIC, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+}
 /** Signature-plus-text bytes: NOT a decodable PNG (the old corrupt fixture). */
 function pngBytes(label: string): Buffer {
   return Buffer.concat([PNG_MAGIC, Buffer.from(label, "utf8")]);
 }
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00]);
 
-function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean; corruptDesktop?: boolean; jpegPhone?: boolean; wrongDesktopDims?: boolean; omitDesktopReference?: boolean; truncatedPhone?: boolean } = {}): void {
+function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean; corruptDesktop?: boolean; jpegPhone?: boolean; wrongDesktopDims?: boolean; omitDesktopReference?: boolean; truncatedPhone?: boolean; invalidFilterDesktop?: boolean; undersizedAdam7Desktop?: boolean; validAdam7Desktop?: boolean } = {}): void {
   fs.mkdirSync(path.join(dir, "captures"), { recursive: true });
   fs.mkdirSync(path.join(dir, "references"), { recursive: true });
-  fs.writeFileSync(
-    path.join(dir, "captures", "shell-desktop-1440x900.png"),
-    opts.corruptDesktop ? pngBytes("tack-desktop-capture-not-a-png") : validPng(opts.wrongDesktopDims ? 800 : 1440, opts.wrongDesktopDims ? 600 : 900)
-  );
+  const desktopBytes = opts.corruptDesktop
+    ? pngBytes("tack-desktop-capture-not-a-png")
+    : opts.invalidFilterDesktop
+      ? pngWithInvalidFilter(1440, 900)
+      : opts.undersizedAdam7Desktop
+        ? adam7Png(1440, 900, { undersized: true })
+        : opts.validAdam7Desktop
+          ? adam7Png(1440, 900)
+          : validPng(opts.wrongDesktopDims ? 800 : 1440, opts.wrongDesktopDims ? 600 : 900);
+  fs.writeFileSync(path.join(dir, "captures", "shell-desktop-1440x900.png"), desktopBytes);
   if (opts.jpegPhone) {
     fs.writeFileSync(path.join(dir, "captures", "shell-phone-390x844.jpg"), JPEG_BYTES);
   } else if (!opts.omitPhone) {
@@ -1659,6 +1703,8 @@ test("NOT-1578: every Tack bundle fault is unavailable (never staged/reused), th
     { name: "incomplete bundle (no phone capture)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitPhone: true }) }), reason: /390x844|incomplete/i },
     { name: "corrupt signature-only desktop PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { corruptDesktop: true }) }), reason: /not a readable PNG/i },
     { name: "truncated phone PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { truncatedPhone: true }) }), reason: /not a readable PNG|incomplete/i },
+    { name: "desktop PNG with invalid scanline filter byte", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { invalidFilterDesktop: true }) }), reason: /not a readable PNG.*filter|filter.*not a readable PNG/i },
+    { name: "undersized Adam7 desktop PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { undersizedAdam7Desktop: true }) }), reason: /not a readable PNG|IDAT inflates|Adam7/i },
     { name: "JPEG phone capture (PNGs required)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { jpegPhone: true }) }), reason: /not a readable PNG|must be PNG/i },
     { name: "desktop PNG with wrong IHDR dimensions", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { wrongDesktopDims: true }) }), reason: /dimension mismatch|advertises/i },
     { name: "phone-only reference bundle (no desktop reference)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitDesktopReference: true }) }), reason: /1440x900 mock reference|incomplete/i },
@@ -1729,6 +1775,14 @@ test("NOT-1578: every Tack bundle fault is unavailable (never staged/reused), th
     assert.equal(resolved.headSha, TACK_HEAD_B);
     const comparison = fs.readFileSync(path.join(resolved.staged!.stagedDir, "comparison.md"), "utf8");
     assert.ok(comparison.includes(TACK_HEAD_B));
+    // A correctly-sized, valid-filter Adam7 capture is genuinely decodable
+    // and must still stage (guards against over-rejecting interlaced PNGs).
+    const adam7 = await resolveTackVisualEvidence({
+      issueId, worktreePath: worktree, baseSha: "c".repeat(40), headSha: HEAD,
+      changedFiles: ["src/web/pages.ts"], expectedRepo: "acme/tack", github: {} as never,
+      fetcher: tackFetcher({ sha: HEAD, bundle: (d, s) => writeTackBundle(d, s, { validAdam7Desktop: true }) }),
+    });
+    assert.equal(adam7.state, "available", adam7.reason ?? "valid Adam7 desktop must stage");
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
   }
