@@ -40,6 +40,7 @@
 // and the SUMMARY.md with the file tools they already have.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { inflateSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
@@ -1596,21 +1597,145 @@ function tackStagingDir(worktreePath: string): string {
 const TACK_REFERENCE_RE = /(^|[/_-])(references?|mocks?|expected|design)([/_-]|$)/i;
 const TACK_DESKTOP_RE = /1440\s*[x×]\s*900/i;
 const TACK_PHONE_RE = /390\s*[x×]\s*844/i;
+/** Any image extension a bundle might (wrongly) carry — detected so a
+ * JPEG/WebP capture is rejected as not-a-readable-PNG, never counted. */
 const TACK_IMAGE_RE = /\.(png|jpe?g|webp)$/i;
+const TACK_PNG_RE = /\.png$/i;
 const PNG_MAGIC_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const TACK_DESKTOP_DIMS = { width: 1440, height: 900 } as const;
+const TACK_PHONE_DIMS = { width: 390, height: 844 } as const;
 
-function hasPngMagic(filePath: string): boolean {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(filePath, "r");
-    const header = Buffer.alloc(8);
-    const read = fs.readSync(fd, header, 0, 8, 0);
-    return read === 8 && PNG_MAGIC_BYTES.every((b, i) => header[i] === b);
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) fs.closeSync(fd);
+const PNG_CRC_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
   }
+  return table;
+})();
+
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const b of buf) c = PNG_CRC_TABLE[(c ^ b) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+type PngInspection =
+  | { ok: true; width: number; height: number }
+  | { ok: false; reason: string };
+
+/**
+ * NOT-1578 repair: a readable PNG is *decodable* PNG — signature alone is
+ * not enough (a corrupt signature-plus-text file must never be marked
+ * available). Verifies chunk framing + CRCs, a valid IHDR (dimensions,
+ * bit-depth/colour-type combination), at least one IDAT that inflates to
+ * exactly the expected scanline bytes for non-interlaced images, a PLTE
+ * before IDAT for palette images, and a terminating IEND.
+ */
+function inspectPng(filePath: string): PngInspection {
+  const fail = (reason: string): PngInspection => ({ ok: false, reason });
+  let data: Buffer;
+  try {
+    data = fs.readFileSync(filePath);
+  } catch {
+    return fail("unreadable");
+  }
+  if (data.length < 8 || !PNG_MAGIC_BYTES.every((b, i) => data[i] === b)) {
+    return fail("bad PNG signature");
+  }
+  const channelsByColorType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let interlace = 0;
+  let sawIhdr = false;
+  let sawPlte = false;
+  let sawIend = false;
+  const idatParts: Buffer[] = [];
+  let offset = 8;
+  let firstChunk = true;
+  while (offset < data.length) {
+    if (offset + 12 > data.length) return fail("truncated chunk");
+    const length = data.readUInt32BE(offset);
+    const type = data.toString("ascii", offset + 4, offset + 8);
+    if (!/^[A-Za-z]{4}$/.test(type)) return fail(`invalid chunk type ${JSON.stringify(type)}`);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+    if (crcEnd > data.length) return fail(`truncated ${type} chunk`);
+    const storedCrc = data.readUInt32BE(dataEnd);
+    if (pngCrc32(data.subarray(offset + 4, dataEnd)) !== storedCrc) {
+      return fail(`${type} chunk CRC mismatch`);
+    }
+    if (firstChunk && type !== "IHDR") return fail("first chunk is not IHDR");
+    firstChunk = false;
+    if (type === "IHDR") {
+      if (sawIhdr) return fail("duplicate IHDR");
+      if (length !== 13) return fail("IHDR length is not 13");
+      sawIhdr = true;
+      width = data.readUInt32BE(dataStart);
+      height = data.readUInt32BE(dataStart + 4);
+      bitDepth = data[dataStart + 8]!;
+      colorType = data[dataStart + 9]!;
+      const compression = data[dataStart + 10]!;
+      const filter = data[dataStart + 11]!;
+      interlace = data[dataStart + 12]!;
+      if (width === 0 || height === 0 || width > 16384 || height > 16384) {
+        return fail(`implausible dimensions ${width}x${height}`);
+      }
+      if (compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) {
+        return fail("unsupported IHDR compression/filter/interlace method");
+      }
+      const validDepths: Record<number, number[]> = {
+        0: [1, 2, 4, 8, 16],
+        2: [8, 16],
+        3: [1, 2, 4, 8],
+        4: [8, 16],
+        6: [8, 16],
+      };
+      const depths = validDepths[colorType];
+      if (!depths || !depths.includes(bitDepth)) {
+        return fail(`invalid bit depth ${bitDepth} for colour type ${colorType}`);
+      }
+    } else if (type === "PLTE") {
+      sawPlte = true;
+    } else if (type === "IDAT") {
+      if (colorType === 3 && !sawPlte) return fail("palette image has no PLTE before IDAT");
+      idatParts.push(data.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      if (length !== 0) return fail("IEND length is not 0");
+      sawIend = true;
+      offset = crcEnd;
+      break;
+    }
+    offset = crcEnd;
+  }
+  if (!sawIhdr) return fail("missing IHDR");
+  if (idatParts.length === 0) return fail("missing IDAT");
+  if (!sawIend) return fail("missing IEND (truncated file)");
+  let inflated: Buffer;
+  try {
+    const joined = Buffer.concat(idatParts);
+    if (interlace === 0) {
+      const channels = channelsByColorType[colorType]!;
+      const rowBytes = Math.ceil((width * channels * bitDepth) / 8);
+      const expected = height * (1 + rowBytes);
+      inflated = inflateSync(joined, { maxOutputLength: expected + 1 });
+      if (inflated.length !== expected) {
+        return fail(`IDAT inflates to ${inflated.length} bytes, expected ${expected} for ${width}x${height}`);
+      }
+    } else {
+      // Adam7 passes change the scanline layout; require a clean inflate.
+      inflated = inflateSync(joined);
+      if (inflated.length === 0) return fail("IDAT inflates to no bytes");
+    }
+  } catch (err) {
+    // inflateSync throws on corrupt/truncated streams and on maxOutputLength.
+    return fail(`IDAT does not inflate (${err instanceof Error ? err.message : String(err)})`);
+  }
+  return { ok: true, width, height };
 }
 
 type TackBundleValidation =
@@ -1709,18 +1834,52 @@ export function validateTackVisualBundle(opts: {
 
   const abs = (rel: string) => path.join(bundleRoot, ...rel.split("/"));
   const isReference = (rel: string) => TACK_REFERENCE_RE.test(rel);
+  // PNGs only: a JPEG/WebP capture or reference never counts toward the
+  // bundle (the contract requires readable PNGs), so any non-PNG image in
+  // the archive rejects it outright rather than being silently counted.
   const images = files.filter((f) => TACK_IMAGE_RE.test(f));
-  for (const rel of images.filter((f) => f.toLowerCase().endsWith(".png"))) {
-    if (!hasPngMagic(abs(rel))) return fail(`Tack visual archive is incomplete: ${rel} is not a readable PNG`);
+  for (const rel of images) {
+    if (!TACK_PNG_RE.test(rel)) {
+      return fail(`Tack visual archive is incomplete: ${rel} is not a readable PNG — captures and references must be PNG (JPEG/WebP never counts)`);
+    }
   }
+  // Every PNG must be decodable and its IHDR dimensions must agree with any
+  // viewport its name advertises (1440x900 / 390x844).
+  const pngDims = new Map<string, { width: number; height: number }>();
+  for (const rel of images) {
+    const inspected = inspectPng(abs(rel));
+    if (!inspected.ok) {
+      return fail(`Tack visual archive is incomplete: ${rel} is not a readable PNG (${inspected.reason})`);
+    }
+    pngDims.set(rel, { width: inspected.width, height: inspected.height });
+    const advertised = TACK_DESKTOP_RE.test(rel)
+      ? TACK_DESKTOP_DIMS
+      : TACK_PHONE_RE.test(rel)
+        ? TACK_PHONE_DIMS
+        : null;
+    if (advertised && (inspected.width !== advertised.width || inspected.height !== advertised.height)) {
+      return fail(
+        `Tack visual archive is incomplete: ${rel} advertises ${advertised.width}x${advertised.height} but is actually ${inspected.width}x${inspected.height} — dimension mismatch`
+      );
+    }
+  }
+  const hasDims = (rel: string, dims: { width: number; height: number }) => {
+    const d = pngDims.get(rel);
+    return d?.width === dims.width && d?.height === dims.height;
+  };
   const captures = images.filter((f) => !isReference(f));
-  const desktop = captures.filter((f) => TACK_DESKTOP_RE.test(f));
-  const phone = captures.filter((f) => TACK_PHONE_RE.test(f));
+  const desktop = captures.filter((f) => hasDims(f, TACK_DESKTOP_DIMS));
+  const phone = captures.filter((f) => hasDims(f, TACK_PHONE_DIMS));
   const references = images.filter((f) => isReference(f));
+  // A desktop AND phone reference pair is required — a single (e.g.
+  // phone-only) reference bundle is incomplete.
+  const referenceDesktop = references.filter((f) => hasDims(f, TACK_DESKTOP_DIMS));
+  const referencePhone = references.filter((f) => hasDims(f, TACK_PHONE_DIMS));
   const missing: string[] = [];
   if (desktop.length === 0) missing.push("1440x900 desktop capture");
   if (phone.length === 0) missing.push("390x844 phone capture");
-  if (references.length === 0) missing.push("mock reference images");
+  if (referenceDesktop.length === 0) missing.push("1440x900 mock reference image");
+  if (referencePhone.length === 0) missing.push("390x844 mock reference image");
   if (missing.length > 0) return fail(`Tack visual archive is incomplete: missing ${missing.join(", ")}`);
 
   const byBasename = (name: string) =>

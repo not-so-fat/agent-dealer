@@ -6,6 +6,7 @@
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { deflateSync } from "node:zlib";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1409,18 +1410,74 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const TACK_HEAD_B = "d".repeat(40);
 const TACK_MERGE = "e".repeat(40);
 
+/** CRC-32 (IEEE) for PNG chunk framing in test fixtures. */
+const PNG_CRC_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const b of buf) c = PNG_CRC_TABLE[(c ^ b) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
+}
+/**
+ * A real, decodable PNG (IHDR + inflated IDAT scanlines + IEND, valid CRCs)
+ * at the given dimensions — signature-plus-text bytes must never again pass
+ * as a capture fixture.
+ */
+function validPng(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // colour type RGB
+  const row = Buffer.alloc(1 + width * 3, 0); // filter byte 0 + black RGB
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    PNG_MAGIC,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+/** Signature-plus-text bytes: NOT a decodable PNG (the old corrupt fixture). */
 function pngBytes(label: string): Buffer {
   return Buffer.concat([PNG_MAGIC, Buffer.from(label, "utf8")]);
 }
+const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00]);
 
-function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean } = {}): void {
+function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean; corruptDesktop?: boolean; jpegPhone?: boolean; wrongDesktopDims?: boolean; omitDesktopReference?: boolean; truncatedPhone?: boolean } = {}): void {
   fs.mkdirSync(path.join(dir, "captures"), { recursive: true });
   fs.mkdirSync(path.join(dir, "references"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "captures", "shell-desktop-1440x900.png"), pngBytes("tack-desktop-capture"));
-  if (!opts.omitPhone) fs.writeFileSync(path.join(dir, "captures", "shell-phone-390x844.png"), pngBytes("tack-phone-capture"));
+  fs.writeFileSync(
+    path.join(dir, "captures", "shell-desktop-1440x900.png"),
+    opts.corruptDesktop ? pngBytes("tack-desktop-capture-not-a-png") : validPng(opts.wrongDesktopDims ? 800 : 1440, opts.wrongDesktopDims ? 600 : 900)
+  );
+  if (opts.jpegPhone) {
+    fs.writeFileSync(path.join(dir, "captures", "shell-phone-390x844.jpg"), JPEG_BYTES);
+  } else if (!opts.omitPhone) {
+    const phone = validPng(390, 844);
+    fs.writeFileSync(path.join(dir, "captures", "shell-phone-390x844.png"), opts.truncatedPhone ? phone.subarray(0, Math.floor(phone.length / 2)) : phone);
+  }
   // References carry viewport labels too — they must never count as captures.
-  fs.writeFileSync(path.join(dir, "references", "mock-desktop-1440x900.png"), pngBytes("mock-desktop-reference"));
-  fs.writeFileSync(path.join(dir, "references", "mock-phone-390x844.png"), pngBytes("mock-phone-reference"));
+  // Both a desktop and a phone reference are required (a pair, not one image).
+  if (!opts.omitDesktopReference) {
+    fs.writeFileSync(path.join(dir, "references", "mock-desktop-1440x900.png"), validPng(1440, 900));
+  }
+  fs.writeFileSync(path.join(dir, "references", "mock-phone-390x844.png"), validPng(390, 844));
   fs.writeFileSync(
     path.join(dir, "comparison.md"),
     `# Shell comparison\n\nhead: \`${opts.comparisonSha ?? sha}\`\ncaptures vs mocks judged side by side\n`
@@ -1568,11 +1625,16 @@ test("NOT-1578: exact-head Tack ci.yml bundle stages for both reviewer modes wit
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(f.storedPath, dest);
     }
-    // PNG bytes at the advertised materialized paths.
+    // PNG bytes at the advertised materialized paths — decodable PNGs whose
+    // IHDR dimensions are exactly the advertised viewports.
     const desktop = fs.readFileSync(path.join(targetCheckout, `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-desktop-1440x900.png`));
     assert.deepEqual([...desktop.subarray(0, 8)], [...PNG_MAGIC]);
+    assert.equal(desktop.readUInt32BE(16), 1440, "desktop IHDR width");
+    assert.equal(desktop.readUInt32BE(20), 900, "desktop IHDR height");
     const phone = fs.readFileSync(path.join(targetCheckout, `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-phone-390x844.png`));
     assert.deepEqual([...phone.subarray(0, 8)], [...PNG_MAGIC]);
+    assert.equal(phone.readUInt32BE(16), 390, "phone IHDR width");
+    assert.equal(phone.readUInt32BE(20), 844, "phone IHDR height");
     // Read-only staged copies; existing cleanup removes the tack evidence too.
     assert.equal(fs.statSync(path.join(targetCheckout, `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/comparison.md`)).size > 0, true);
     cleanupStagedVisualArtifacts(worktree);
@@ -1595,6 +1657,11 @@ test("NOT-1578: every Tack bundle fault is unavailable (never staged/reused), th
     { name: "expired manifest", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { expired: true }) }), reason: /expired/i },
     { name: "expired artifact download", fetcher: (sha) => tackFetcher({ sha, failDownload: true }), reason: /download|expired|unavailable/i },
     { name: "incomplete bundle (no phone capture)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitPhone: true }) }), reason: /390x844|incomplete/i },
+    { name: "corrupt signature-only desktop PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { corruptDesktop: true }) }), reason: /not a readable PNG/i },
+    { name: "truncated phone PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { truncatedPhone: true }) }), reason: /not a readable PNG|incomplete/i },
+    { name: "JPEG phone capture (PNGs required)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { jpegPhone: true }) }), reason: /not a readable PNG|must be PNG/i },
+    { name: "desktop PNG with wrong IHDR dimensions", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { wrongDesktopDims: true }) }), reason: /dimension mismatch|advertises/i },
+    { name: "phone-only reference bundle (no desktop reference)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitDesktopReference: true }) }), reason: /1440x900 mock reference|incomplete/i },
     {
       name: "unsafe archive (symlink)",
       fetcher: (sha) => tackFetcher({
@@ -1677,6 +1744,84 @@ test("NOT-1578: non-Tack / non-UI heads are not_applicable for the supplemental 
     });
     assert.equal(resolved.state, "not_applicable");
     assert.equal(toTackVisualPromptInput(resolved), undefined);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// NOT-1578 repair (base-compatible behavioral seam): this test drives ONLY
+// pre-existing reviewer seams — `buildReviewerPrompt` and
+// `collectStagedVisualInputFiles` (both present before NOT-1578) — with a
+// manually staged exact-head bundle. On the pre-fix code the prompt carries
+// no Tack section and inputFiles carry no Tack files, so it fails on the
+// original reviewer behavior (Tack UI changes reaching reviewers without
+// screenshots), not on a missing new function. It also pins the mixed-width
+// rule: 390x844 + references never count as the legacy 375px capture.
+test("NOT-1578: reviewer prompt and inputFiles seams deliver staged Tack bundle, 390x844 never counts as 375px", async () => {
+  const { buildReviewerPrompt } = await import("./prompts.js");
+  const worktree = initRepo();
+  try {
+    const stagedDir = path.join(reviewerVisualStagingDir(worktree), TACK_VISUAL_STAGING_SUBDIR);
+    fs.mkdirSync(path.join(stagedDir, "captures"), { recursive: true });
+    fs.mkdirSync(path.join(stagedDir, "references"), { recursive: true });
+    fs.writeFileSync(path.join(stagedDir, "captures", "shell-desktop-1440x900.png"), validPng(1440, 900));
+    fs.writeFileSync(path.join(stagedDir, "captures", "shell-phone-390x844.png"), validPng(390, 844));
+    fs.writeFileSync(path.join(stagedDir, "references", "mock-desktop-1440x900.png"), validPng(1440, 900));
+    fs.writeFileSync(path.join(stagedDir, "references", "mock-phone-390x844.png"), validPng(390, 844));
+    fs.writeFileSync(path.join(stagedDir, "comparison.md"), `# Shell comparison\nhead: \`${HEAD}\`\n`);
+    fs.writeFileSync(path.join(stagedDir, "manifest.json"), JSON.stringify({ headSha: HEAD }));
+    const tackVisualEvidence = {
+      state: "available",
+      headSha: HEAD,
+      baseSha: "c".repeat(40),
+      runId: 777,
+      artifactName: `v5-shell-screenshots-${HEAD}`,
+      repo: "acme/tack",
+      reason: null,
+      staged: { stagedDir },
+      captures: { desktop: ["captures/shell-desktop-1440x900.png"], phone390x844: ["captures/shell-phone-390x844.png"] },
+      references: ["references/mock-desktop-1440x900.png", "references/mock-phone-390x844.png"],
+      comparisonPath: "comparison.md",
+      manifestPath: "manifest.json",
+      comparisonText: `head: ${HEAD}`,
+      files: [],
+    };
+    const prompt = buildReviewerPrompt({
+      taskSnapshot: { title: "Tack shell", description: "Server-rendered shell.", acceptanceCriteria: "Shell matches mocks.", repo: "acme/tack", baseBranch: "main" },
+      round: 1,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      shortstat: "1 file changed",
+      worktreePath: worktree,
+      deckId: "11111111-2222-3333-4444-555555555555",
+      changedFiles: ["src/web/pages.ts"],
+      tackVisualEvidence,
+    } as never);
+    for (const needle of [stagedDir, "777", `v5-shell-screenshots-${HEAD}`, "1440x900", "390x844", "comparison.md", "manifest.json", "captures/shell-desktop-1440x900.png", "captures/shell-phone-390x844.png"]) {
+      assert.ok(prompt.includes(needle), `reviewer prompt names ${needle} (pre-fix reviewer reached review without exact-head Tack screenshots)`);
+    }
+    assert.match(prompt, /390x844.*never counts as 375px|never count as 375px/i, "prompt states 390x844 never counts as 375px");
+    // Mixed-width regression at the name-pair seam (pre-existing): the
+    // 390x844 phone capture and both references never satisfy 375px.
+    const pair = visualPairFromNames([
+      "captures/shell-desktop-1440x900.png",
+      "captures/shell-phone-390x844.png",
+      "references/mock-desktop-1440x900.png",
+      "references/mock-phone-390x844.png",
+    ]);
+    assert.equal(pair.hasDesktop, true);
+    assert.equal(pair.has375, false, "390x844 captures/references never count as 375px");
+    // Self-contained handoff seam (pre-existing collectStagedVisualInputFiles):
+    // the Tack staged root must contribute its PNGs with bytes intact.
+    const inputFiles = collectStagedVisualInputFiles({ worktreePath: worktree, staged: null, tackVisual: { stagedDir } } as never);
+    const paths = inputFiles.map((f) => f.path);
+    assert.ok(paths.includes(`.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-desktop-1440x900.png`), "inputFiles carry desktop capture");
+    assert.ok(paths.includes(`.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-phone-390x844.png`), "inputFiles carry phone capture");
+    const desktopFile = inputFiles.find((f) => f.path.endsWith("shell-desktop-1440x900.png"))!;
+    const desktopBytes = fs.readFileSync(desktopFile.storedPath);
+    assert.deepEqual([...desktopBytes.subarray(0, 8)], [...PNG_MAGIC]);
+    assert.equal(desktopBytes.readUInt32BE(16), 1440);
+    assert.equal(desktopBytes.readUInt32BE(20), 900);
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
   }
