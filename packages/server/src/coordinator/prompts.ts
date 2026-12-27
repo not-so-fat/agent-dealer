@@ -34,7 +34,7 @@ import {
   type OperatorAttestation,
   type OperatorCriterion,
 } from "./operator-criteria.js";
-import type { ReviewerVisualEvidenceInput } from "./reviewer-visual-evidence.js";
+import type { ReviewerVisualEvidenceInput, TackVisualPromptInput } from "./reviewer-visual-evidence.js";
 import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 export interface TaskSnapshot {
@@ -749,6 +749,11 @@ export interface ReviewerPromptInput {
    * `not_applicable` head, which the coordinator maps to absent) renders
    * nothing so non-UI prompts stay byte-for-byte. */
   visualEvidence?: ReviewerVisualEvidenceInput;
+  /** NOT-1578: supplemental exact-head Tack ci.yml visual-shell bundle
+   * (1440x900 + 390x844 captures, mock references, comparison, manifest).
+   * Separate from the legacy 375px gate: it never satisfies or creates it.
+   * Absent (or not_applicable) renders nothing. */
+  tackVisualEvidence?: TackVisualPromptInput;
   /** NOT-381: the latest coordinator-validated visual-QA record for the issue
    * (or the latest loud rejection), SHA-checked against the pinned head inside
    * the section. Absent renders nothing so receipt-free reviews stay
@@ -1081,6 +1086,60 @@ function visualEvidenceSection(
     ``,
   );
   return lines;
+}
+
+/**
+ * NOT-1578: the supplemental Tack ci.yml bundle section. Available renders
+ * provenance (repo, ci.yml run, artifact, full head) and the actual staged
+ * paths for captures (labelled by viewport), mock references (labelled as
+ * references, never captures), comparison.md and the manifest, so the
+ * reviewer compares the app images against the mock references. Unavailable
+ * explains the infrastructure gap and routes it to CI/the operator — never
+ * a speculative code change. This evidence is separate from the legacy
+ * 375px gate: 390x844 never counts as 375px.
+ */
+function tackVisualEvidenceSection(
+  evidence: TackVisualPromptInput | undefined,
+  worktreePath?: string,
+  stagedPathsRelative?: boolean
+): string[] {
+  if (!evidence) return [];
+  const head8 = evidence.headSha.slice(0, 8);
+  const provenance = [
+    evidence.repo ? `repo \`${evidence.repo}\`` : null,
+    evidence.runId != null ? `ci.yml run ${evidence.runId}` : null,
+    `artifact \`${evidence.artifactName}\``,
+  ].filter(Boolean).join(", ");
+  if (evidence.state === "available" && evidence.staged) {
+    const stagedDir = displayStagedPath(evidence.staged.stagedDir, worktreePath, stagedPathsRelative);
+    const lines = [
+      `## Tack visual-shell screenshots (supplemental, CI-captured at ${head8})`,
+      `Tack's \`ci.yml\` visual shell screenshots job captured this exact head (\`${evidence.headSha}\`, base \`${evidence.baseSha}\`; ${provenance}). These are supplemental screenshots for server-rendered pages: compare the app captures against the mock reference images below at each viewport. A genuine rendered defect IS a coding finding; captures you cannot judge are a risk, never a pass. This supplemental evidence is separate from the legacy desktop/375px gate — the 390x844 phone capture never counts as 375px, and reference images never count as captures.`,
+      ``,
+      `- Staged bundle (read-only copies): \`${stagedDir}/\``,
+    ];
+    for (const rel of evidence.captures.desktop) lines.push(`- App capture — desktop 1440x900: \`${stagedDir}/${rel}\``);
+    for (const rel of evidence.captures.phone390x844) lines.push(`- App capture — phone 390x844: \`${stagedDir}/${rel}\``);
+    for (const rel of evidence.references) lines.push(`- Mock reference (not a capture): \`${stagedDir}/${rel}\``);
+    if (evidence.comparisonPath) lines.push(`- Comparison: \`${stagedDir}/${evidence.comparisonPath}\``);
+    if (evidence.manifestPath) lines.push(`- Manifest: \`${stagedDir}/${evidence.manifestPath}\``);
+    lines.push(
+      ``,
+      `### Comparison (\`comparison.md\`, validated against this head)`,
+      evidence.comparisonText ? redactCoordinatorLocalPaths(evidence.comparisonText) : "(comparison.md staged in the bundle above)",
+      ``,
+      `Open the PNGs with your file tools and judge each app capture against its mock reference. In \`evidenceAssessment\`, record the supplemental Tack judgment per viewport (1440x900 and 390x844 at ${head8}, with the run and artifact above) — without claiming a 375px judgment from the 390x844 shot.`,
+      ``
+    );
+    return lines;
+  }
+  return [
+    `## Tack visual-shell screenshots: unavailable — no usable exact-head bundle`,
+    `No usable Tack ci.yml visual-shell bundle exists for this exact head (\`${evidence.headSha}\`, base \`${evidence.baseSha}\`; ${provenance}): ${evidence.reason ?? "no exact-head bundle"}.`,
+    ``,
+    `This is an infrastructure gap, not a code defect: route it to CI or the operator (Dealer surfaces it automatically). Do not request a speculative code change and do not raise a blocking finding solely for the missing bundle, do not record a supplemental visual pass, and never treat a stale or another-repository bundle as this head's screenshots. Judge only the code in the diff.`,
+    ``,
+  ];
 }
 
 /** NOT-575: cap for the live PR body embedded as reviewer evidence — a body
@@ -1476,6 +1535,9 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   // NOT-384: SHA-bound CI captures for this head (or the missing/failed
   // notice) — rendered only when the coordinator resolved visual evidence.
   parts.push(...visualEvidenceSection(input.visualEvidence, input.worktreePath, input.visualStagedPathsRelative));
+  // NOT-1578: supplemental Tack ci.yml exact-head bundle (separate from the
+  // legacy 375px gate above). Absent renders nothing.
+  parts.push(...tackVisualEvidenceSection(input.tackVisualEvidence, input.worktreePath, input.visualStagedPathsRelative));
   // NOT-381: the coordinator-validated visual receipt (or loud rejection),
   // SHA-bound to the pinned head — the raw conclusion line above is unverified.
   // NOT-1087: staged read-only developer screenshot copies (when the

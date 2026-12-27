@@ -40,6 +40,7 @@
 // and the SUMMARY.md with the file tools they already have.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { inflateSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { REVIEWER_VISUAL_STAGING_DIR_NAME } from "../adapters/git-worktree.js";
@@ -295,6 +296,16 @@ export interface VisualEvidenceFetcher {
    * workflow never ran for it. Must only ever return an exact-SHA run, and
    * must never return a `skipped` draft run (NOT-967). */
   findRunForHead(opts: { cwd: string; headSha: string }): Promise<WorkflowRunInfo | null>;
+  /** NOT-1578: same exact-SHA/non-skipped lookup for an arbitrary workflow
+   * file (Tack's `ci.yml`), optionally scoped to one `owner/repo`. Optional
+   * so legacy fakes keep compiling; the Tack resolver treats its absence as
+   * lookup-unavailable, never as a found run. */
+  findRunForHeadForWorkflow?(opts: {
+    cwd: string;
+    workflow: string;
+    headSha: string;
+    repo?: string;
+  }): Promise<WorkflowRunInfo | null>;
   /** Downloads one artifact into `destDir` (files land directly inside it).
    * Throws when the artifact is absent or the download fails. */
   downloadArtifact(opts: { cwd: string; runId: number; name: string; destDir: string }): Promise<void>;
@@ -316,6 +327,14 @@ export function githubVisualEvidenceFetcher(github: GithubAdapter): VisualEviden
       // for any other SHA can never slip through. NOT-967: skipped draft runs
       // share the head SHA but captured nothing, so they never count — pick
       // the newest non-skipped run for the head.
+      return (
+        runs.find(
+          (run) => run.headSha === headSha && (run.conclusion ?? "").toLowerCase() !== "skipped"
+        ) ?? null
+      );
+    },
+    async findRunForHeadForWorkflow({ cwd, workflow, headSha, repo }) {
+      const runs = await list({ cwd, workflow, commitSha: headSha, ...(repo ? { repo } : {}) });
       return (
         runs.find(
           (run) => run.headSha === headSha && (run.conclusion ?? "").toLowerCase() !== "skipped"
@@ -619,9 +638,13 @@ export function collectStagedVisualInputFiles(opts: {
   worktreePath: string;
   staged?: StagedVisualPaths | null;
   developerScreenshots?: StagedVisualQaScreenshots | null;
+  /** NOT-1578: staged Tack ci.yml bundle (supplemental; travels right after
+   * the legacy CI screenshots so size/count budgets keep judged images). */
+  tackVisual?: StagedTackVisualPaths | null;
 }): StagedVisualInputFile[] {
   const roots: string[] = [];
   if (opts.staged) roots.push(opts.staged.screenshotsDir);
+  if (opts.tackVisual) roots.push(opts.tackVisual.stagedDir);
   if (opts.developerScreenshots && opts.developerScreenshots.files.length > 0) {
     roots.push(opts.developerScreenshots.stagedDir);
   }
@@ -1418,4 +1441,727 @@ function pairMissingArtifacts(hasDesktop: boolean, has375: boolean): string[] {
   if (!hasDesktop) missing.push("desktop-1440px-screenshots");
   if (!has375) missing.push("375px-screenshots");
   return missing.length > 0 ? missing : [...VISUAL_ARTIFACT_NAMES];
+}
+
+// ---------------------------------------------------------------------------
+// NOT-1578: Tack's exact-head `ci.yml` visual-shell bundle (supplemental).
+//
+// Tack has no `visual.yml`: it renders HTML server-side (`src/web/pages.ts`)
+// and its `ci.yml` "visual shell screenshots" job uploads one archive per
+// head, `v5-shell-screenshots-<full head SHA>`, holding 1440x900 desktop and
+// 390x844 phone captures, mock reference images, a `comparison.md` naming the
+// head, and a manifest pinning the head SHA. This resolver is deliberately
+// SEPARATE from the legacy Visual gate above: it never sets
+// `has375Screenshot` (390x844 is not 375px), never counts references as
+// captures, never records a `visual_evidence` row, and never holds or
+// releases the merge gate. It only stages validated, read-only, exact-head
+// images for the reviewer (worktree staging + self-contained inputFiles) and
+// records its own `tack_visual_evidence` artifact. Every fault — wrong repo,
+// stale/merge SHA, failed/skipped run, mismatched manifest or comparison,
+// expired/incomplete/unsafe archive — resolves to `unavailable` with a
+// factual reason and stages nothing (prior staging for the head is removed
+// first, so a stale bundle can never be reused).
+// ---------------------------------------------------------------------------
+
+export const TACK_VISUAL_WORKFLOW_FILE = "ci.yml";
+export const TACK_VISUAL_ARTIFACT_PREFIX = "v5-shell-screenshots-";
+export const TACK_VISUAL_STAGING_SUBDIR = "tack-visual";
+export const TACK_VISUAL_EVIDENCE_ARTIFACT_KIND = "tack_visual_evidence";
+
+/** Bounds for a staged Tack bundle (the Runner inputFiles contract caps are
+ * the outer limit; the bundle itself must stay well inside them). */
+const TACK_BUNDLE_MAX_FILES = 200;
+const TACK_BUNDLE_MAX_BYTES = 64 * 1024 * 1024;
+const TACK_COMPARISON_MAX_CHARS = 1500;
+
+export function tackVisualArtifactName(headSha: string): string {
+  return `${TACK_VISUAL_ARTIFACT_PREFIX}${headSha}`;
+}
+
+export interface StagedTackVisualPaths {
+  stagedDir: string;
+}
+
+export type TackVisualEvidenceState = "available" | "unavailable" | "not_applicable";
+
+export interface ResolvedTackVisualEvidence {
+  state: TackVisualEvidenceState;
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactName: string;
+  repo: string | null;
+  reason: string | null;
+  staged: StagedTackVisualPaths | null;
+  captures: { desktop: string[]; phone390x844: string[] };
+  references: string[];
+  comparisonPath: string | null;
+  manifestPath: string | null;
+  comparisonText: string | null;
+  files: string[];
+}
+
+export interface TackVisualPromptInput {
+  state: "available" | "unavailable";
+  headSha: string;
+  baseSha: string;
+  runId: number | null;
+  artifactName: string;
+  repo: string | null;
+  reason: string | null;
+  staged: StagedTackVisualPaths | null;
+  captures: { desktop: string[]; phone390x844: string[] };
+  references: string[];
+  comparisonPath: string | null;
+  manifestPath: string | null;
+  comparisonText: string | null;
+  files: string[];
+}
+
+export function toTackVisualPromptInput(
+  resolved: ResolvedTackVisualEvidence
+): TackVisualPromptInput | undefined {
+  if (resolved.state === "not_applicable") return undefined;
+  const { state, headSha, baseSha, runId, artifactName, repo, reason, staged, captures, references, comparisonPath, manifestPath, comparisonText, files } = resolved;
+  return { state, headSha, baseSha, runId, artifactName, repo, reason, staged, captures, references, comparisonPath, manifestPath, comparisonText, files };
+}
+
+/** `owner/repo` slug from a slug, https/ssh git URL, or null for local paths. */
+export function parseRepoSlug(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const text = value.trim().replace(/\.git$/, "");
+  const plain = text.match(/^([\w.-]+)\/([\w.-]+)$/);
+  if (plain && !text.startsWith("/")) return `${plain[1]}/${plain[2]}`.toLowerCase();
+  const url = text.match(/github\.com[/:]([\w.-]+)\/([\w.-]+)$/i);
+  if (url) return `${url[1]}/${url[2]}`.toLowerCase();
+  return null;
+}
+
+function gitRemoteOriginUrl(worktreePath: string): string | null {
+  try {
+    const listing = spawnSync("git", ["remote", "get-url", "origin"], {
+      cwd: worktreePath,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (listing.error || listing.status !== 0 || typeof listing.stdout !== "string") return null;
+    return listing.stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** A wrong-repository reason, or null when the checkout's origin agrees with
+ * the expected PR repo (slug-vs-slug, or local-path-vs-local-path). */
+function tackRepoMismatchReason(worktreePath: string, expectedRepo: string | null | undefined): string | null {
+  const expected = (expectedRepo ?? "").trim();
+  if (!expected) return null;
+  const remote = gitRemoteOriginUrl(worktreePath);
+  if (!remote) return null;
+  const expectedSlug = parseRepoSlug(expected);
+  const remoteSlug = parseRepoSlug(remote);
+  if (expectedSlug && remoteSlug) {
+    return expectedSlug === remoteSlug
+      ? null
+      : `wrong repository: this checkout's origin is ${remoteSlug}, not the PR repository ${expectedSlug} — a run from another repository never counts`;
+  }
+  // Local-path checkouts (managed clones whose origin is a filesystem path,
+  // never a slug) carry no slug to contradict: the lookup runs in this
+  // checkout and, for slug expectations, is scoped with `--repo` instead.
+  return null;
+}
+
+/** Recognition: a Tack-style server-rendered page change, or a ci.yml that
+ * publishes the `v5-shell-screenshots` archive. Bounded read; unreadable
+ * workflow files simply do not recognize. */
+export function isTackVisualShellChange(opts: {
+  worktreePath: string;
+  changedFiles: readonly string[] | null;
+}): boolean {
+  const normalized = (opts.changedFiles ?? []).map((f) => normalizeChangedPath(f));
+  if (normalized.includes("src/web/pages.ts")) return true;
+  try {
+    const ciPath = path.join(opts.worktreePath, ".github", "workflows", "ci.yml");
+    const stat = fs.lstatSync(ciPath);
+    if (!stat.isFile() || stat.size > 512 * 1024) return false;
+    return fs.readFileSync(ciPath, "utf8").includes(TACK_VISUAL_ARTIFACT_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
+function tackStagingDir(worktreePath: string): string {
+  return path.join(reviewerVisualStagingDir(worktreePath), TACK_VISUAL_STAGING_SUBDIR);
+}
+
+const TACK_REFERENCE_RE = /(^|[/_-])(references?|mocks?|expected|design)([/_-]|$)/i;
+const TACK_DESKTOP_RE = /1440\s*[x×]\s*900/i;
+const TACK_PHONE_RE = /390\s*[x×]\s*844/i;
+/** Any image extension a bundle might (wrongly) carry — detected so a
+ * JPEG/WebP capture is rejected as not-a-readable-PNG, never counted. */
+const TACK_IMAGE_RE = /\.(png|jpe?g|webp)$/i;
+const TACK_PNG_RE = /\.png$/i;
+const PNG_MAGIC_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const TACK_DESKTOP_DIMS = { width: 1440, height: 900 } as const;
+const TACK_PHONE_DIMS = { width: 390, height: 844 } as const;
+
+const PNG_CRC_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const b of buf) c = PNG_CRC_TABLE[(c ^ b) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+type PngInspection =
+  | { ok: true; width: number; height: number }
+  | { ok: false; reason: string };
+
+/**
+ * NOT-1578 repair: a readable PNG is *decodable* PNG — signature alone is
+ * not enough (a corrupt signature-plus-text file must never be marked
+ * available). Verifies chunk framing + CRCs, a valid IHDR (dimensions,
+ * bit-depth/colour-type combination), at least one IDAT that inflates to
+ * exactly the expected scanline bytes with every scanline filter byte in
+ * 0–4 (the Adam7 seven-pass layout when interlaced), a PLTE before IDAT
+ * for palette images, and a terminating IEND. A stream whose inflated
+ * length matches but whose filter bytes are invalid cannot be rendered
+ * by a PNG decoder and must never stage as evidence.
+ */
+function inspectPng(filePath: string): PngInspection {
+  const fail = (reason: string): PngInspection => ({ ok: false, reason });
+  let data: Buffer;
+  try {
+    data = fs.readFileSync(filePath);
+  } catch {
+    return fail("unreadable");
+  }
+  if (data.length < 8 || !PNG_MAGIC_BYTES.every((b, i) => data[i] === b)) {
+    return fail("bad PNG signature");
+  }
+  const channelsByColorType: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let interlace = 0;
+  let sawIhdr = false;
+  let sawPlte = false;
+  let sawIend = false;
+  const idatParts: Buffer[] = [];
+  let offset = 8;
+  let firstChunk = true;
+  while (offset < data.length) {
+    if (offset + 12 > data.length) return fail("truncated chunk");
+    const length = data.readUInt32BE(offset);
+    const type = data.toString("ascii", offset + 4, offset + 8);
+    if (!/^[A-Za-z]{4}$/.test(type)) return fail(`invalid chunk type ${JSON.stringify(type)}`);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+    if (crcEnd > data.length) return fail(`truncated ${type} chunk`);
+    const storedCrc = data.readUInt32BE(dataEnd);
+    if (pngCrc32(data.subarray(offset + 4, dataEnd)) !== storedCrc) {
+      return fail(`${type} chunk CRC mismatch`);
+    }
+    if (firstChunk && type !== "IHDR") return fail("first chunk is not IHDR");
+    firstChunk = false;
+    if (type === "IHDR") {
+      if (sawIhdr) return fail("duplicate IHDR");
+      if (length !== 13) return fail("IHDR length is not 13");
+      sawIhdr = true;
+      width = data.readUInt32BE(dataStart);
+      height = data.readUInt32BE(dataStart + 4);
+      bitDepth = data[dataStart + 8]!;
+      colorType = data[dataStart + 9]!;
+      const compression = data[dataStart + 10]!;
+      const filter = data[dataStart + 11]!;
+      interlace = data[dataStart + 12]!;
+      if (width === 0 || height === 0 || width > 16384 || height > 16384) {
+        return fail(`implausible dimensions ${width}x${height}`);
+      }
+      if (compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) {
+        return fail("unsupported IHDR compression/filter/interlace method");
+      }
+      const validDepths: Record<number, number[]> = {
+        0: [1, 2, 4, 8, 16],
+        2: [8, 16],
+        3: [1, 2, 4, 8],
+        4: [8, 16],
+        6: [8, 16],
+      };
+      const depths = validDepths[colorType];
+      if (!depths || !depths.includes(bitDepth)) {
+        return fail(`invalid bit depth ${bitDepth} for colour type ${colorType}`);
+      }
+    } else if (type === "PLTE") {
+      sawPlte = true;
+    } else if (type === "IDAT") {
+      if (colorType === 3 && !sawPlte) return fail("palette image has no PLTE before IDAT");
+      idatParts.push(data.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      if (length !== 0) return fail("IEND length is not 0");
+      sawIend = true;
+      offset = crcEnd;
+      break;
+    }
+    offset = crcEnd;
+  }
+  if (!sawIhdr) return fail("missing IHDR");
+  if (idatParts.length === 0) return fail("missing IDAT");
+  if (!sawIend) return fail("missing IEND (truncated file)");
+  let inflated: Buffer;
+  try {
+    const joined = Buffer.concat(idatParts);
+    const channels = channelsByColorType[colorType]!;
+    const rowBytesFor = (pixelWidth: number) => Math.ceil((pixelWidth * channels * bitDepth) / 8);
+    if (interlace === 0) {
+      const rowBytes = rowBytesFor(width);
+      const expected = height * (1 + rowBytes);
+      inflated = inflateSync(joined, { maxOutputLength: expected + 1 });
+      if (inflated.length !== expected) {
+        return fail(`IDAT inflates to ${inflated.length} bytes, expected ${expected} for ${width}x${height}`);
+      }
+      const stride = 1 + rowBytes;
+      for (let y = 0; y < height; y++) {
+        const filter = inflated[y * stride]!;
+        if (filter > 4) {
+          return fail(`invalid PNG scanline filter ${filter} on row ${y} (valid filter types are 0-4) — pixel stream is not decodable`);
+        }
+      }
+    } else {
+      // Adam7: seven passes, each with its own sub-image dimensions and
+      // scanlines. Compute the exact expected layout, require an exact
+      // inflate, and validate every pass scanline's filter byte.
+      // Passes are [xStart, yStart, xStep, yStep] per the PNG spec:
+      // (0,0,8,8) (4,0,8,8) (0,4,4,8) (2,0,4,4) (0,2,2,4) (1,0,2,2) (0,1,1,2).
+      const passes: Array<[number, number, number, number]> = [
+        [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
+      ];
+      const layout = passes.map(([xStart, yStart, xStep, yStep]) => {
+        const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
+        const ph = height > yStart ? Math.ceil((height - yStart) / yStep) : 0;
+        const rowBytes = pw === 0 || ph === 0 ? 0 : rowBytesFor(pw);
+        return { pw, ph, rowBytes, stride: 1 + rowBytes, bytes: pw === 0 || ph === 0 ? 0 : ph * (1 + rowBytes) };
+      });
+      const expected = layout.reduce((sum, p) => sum + p.bytes, 0);
+      if (expected === 0) return fail("Adam7 IDAT layout is empty for these dimensions");
+      inflated = inflateSync(joined, { maxOutputLength: expected + 1 });
+      if (inflated.length !== expected) {
+        return fail(`IDAT inflates to ${inflated.length} bytes, expected ${expected} for Adam7 ${width}x${height} (undersized or oversized interlaced pixel stream)`);
+      }
+      let offset = 0;
+      for (let passIdx = 0; passIdx < layout.length; passIdx++) {
+        const p = layout[passIdx]!;
+        for (let r = 0; r < p.ph; r++) {
+          const filter = inflated[offset]!;
+          if (filter > 4) {
+            return fail(`invalid PNG scanline filter ${filter} in Adam7 pass ${passIdx + 1} row ${r} (valid filter types are 0-4) — pixel stream is not decodable`);
+          }
+          offset += p.stride;
+        }
+      }
+      if (offset !== inflated.length) {
+        return fail(`Adam7 scanline layout consumed ${offset} bytes, expected ${inflated.length}`);
+      }
+    }
+  } catch (err) {
+    // inflateSync throws on corrupt/truncated streams and on maxOutputLength.
+    return fail(`IDAT does not inflate (${err instanceof Error ? err.message : String(err)})`);
+  }
+  return { ok: true, width, height };
+}
+
+type TackBundleValidation =
+  | {
+      ok: true;
+      bundleRoot: string;
+      files: string[];
+      desktop: string[];
+      phone: string[];
+      references: string[];
+      comparison: string;
+      manifest: string;
+      comparisonText: string;
+    }
+  | { ok: false; reason: string };
+
+function collectManifestFacts(value: unknown, shaFields: Set<string>, expiries: string[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectManifestFacts(item, shaFields, expiries);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const lower = key.toLowerCase();
+    if (["headsha", "head_sha", "sha", "commitsha", "commit_sha", "commit", "head", "revision"].includes(lower) && typeof entry === "string" && /^[0-9a-f]{40}$/i.test(entry.trim())) {
+      shaFields.add(entry.trim().toLowerCase());
+    } else if (["expiresat", "expires_at", "expiry", "expires"].includes(lower) && (typeof entry === "string" || typeof entry === "number")) {
+      expiries.push(String(entry));
+    }
+    collectManifestFacts(entry, shaFields, expiries);
+  }
+}
+
+/**
+ * Validates one downloaded Tack bundle against the reviewed head. Pure over
+ * the filesystem (tests fake the download). Any symlink, oversize bundle,
+ * non-PNG capture, missing viewport/reference/comparison/manifest, or
+ * SHA-mismatched manifest/comparison rejects the whole bundle.
+ */
+export function validateTackVisualBundle(opts: {
+  destDir: string;
+  headSha: string;
+}): TackBundleValidation {
+  const head = opts.headSha.trim().toLowerCase();
+  const fail = (reason: string): TackBundleValidation => ({ ok: false, reason });
+  // Walk with lstat: symlinks anywhere make the archive unsafe (rejected,
+  // never followed), as do oversize file counts/bytes.
+  const relFiles: string[] = [];
+  let totalBytes = 0;
+  const walk = (dir: string, prefix: string): string | null => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return `Tack visual archive is unreadable at ${prefix || "."}`;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) return `Tack visual archive is unsafe: it contains a symlink (${rel})`;
+      if (entry.isDirectory()) {
+        const err = walk(full, rel);
+        if (err) return err;
+      } else if (entry.isFile()) {
+        let size: number;
+        try {
+          size = fs.lstatSync(full).size;
+        } catch {
+          return `Tack visual archive is unreadable at ${rel}`;
+        }
+        totalBytes += size;
+        relFiles.push(rel);
+        if (relFiles.length > TACK_BUNDLE_MAX_FILES) return `Tack visual archive is unsafe: too many files (>${TACK_BUNDLE_MAX_FILES})`;
+        if (totalBytes > TACK_BUNDLE_MAX_BYTES) return `Tack visual archive is unsafe: oversize (>${TACK_BUNDLE_MAX_BYTES} bytes)`;
+      } else {
+        return `Tack visual archive is unsafe: non-regular entry (${rel})`;
+      }
+    }
+    return null;
+  };
+  const walkError = walk(opts.destDir, "");
+  if (walkError) return fail(walkError);
+  if (relFiles.length === 0) return fail("Tack visual archive is incomplete: it contains no files");
+
+  // A single top-level directory wraps the bundle (upload-artifact of a dir).
+  let bundleRoot = opts.destDir;
+  let files = relFiles;
+  const topLevelDirs = new Set(relFiles.map((f) => f.split("/")[0]!));
+  const hasTopLevelFile = relFiles.some((f) => !f.includes("/"));
+  if (!hasTopLevelFile && topLevelDirs.size === 1) {
+    const only = [...topLevelDirs][0]!;
+    bundleRoot = path.join(opts.destDir, only);
+    files = relFiles.map((f) => f.slice(only.length + 1));
+  }
+
+  const abs = (rel: string) => path.join(bundleRoot, ...rel.split("/"));
+  const isReference = (rel: string) => TACK_REFERENCE_RE.test(rel);
+  // PNGs only: a JPEG/WebP capture or reference never counts toward the
+  // bundle (the contract requires readable PNGs), so any non-PNG image in
+  // the archive rejects it outright rather than being silently counted.
+  const images = files.filter((f) => TACK_IMAGE_RE.test(f));
+  for (const rel of images) {
+    if (!TACK_PNG_RE.test(rel)) {
+      return fail(`Tack visual archive is incomplete: ${rel} is not a readable PNG — captures and references must be PNG (JPEG/WebP never counts)`);
+    }
+  }
+  // Every PNG must be decodable and its IHDR dimensions must agree with any
+  // viewport its name advertises (1440x900 / 390x844).
+  const pngDims = new Map<string, { width: number; height: number }>();
+  for (const rel of images) {
+    const inspected = inspectPng(abs(rel));
+    if (!inspected.ok) {
+      return fail(`Tack visual archive is incomplete: ${rel} is not a readable PNG (${inspected.reason})`);
+    }
+    pngDims.set(rel, { width: inspected.width, height: inspected.height });
+    const advertised = TACK_DESKTOP_RE.test(rel)
+      ? TACK_DESKTOP_DIMS
+      : TACK_PHONE_RE.test(rel)
+        ? TACK_PHONE_DIMS
+        : null;
+    if (advertised && (inspected.width !== advertised.width || inspected.height !== advertised.height)) {
+      return fail(
+        `Tack visual archive is incomplete: ${rel} advertises ${advertised.width}x${advertised.height} but is actually ${inspected.width}x${inspected.height} — dimension mismatch`
+      );
+    }
+  }
+  const hasDims = (rel: string, dims: { width: number; height: number }) => {
+    const d = pngDims.get(rel);
+    return d?.width === dims.width && d?.height === dims.height;
+  };
+  const captures = images.filter((f) => !isReference(f));
+  const desktop = captures.filter((f) => hasDims(f, TACK_DESKTOP_DIMS));
+  const phone = captures.filter((f) => hasDims(f, TACK_PHONE_DIMS));
+  const references = images.filter((f) => isReference(f));
+  // A desktop AND phone reference pair is required — a single (e.g.
+  // phone-only) reference bundle is incomplete.
+  const referenceDesktop = references.filter((f) => hasDims(f, TACK_DESKTOP_DIMS));
+  const referencePhone = references.filter((f) => hasDims(f, TACK_PHONE_DIMS));
+  const missing: string[] = [];
+  if (desktop.length === 0) missing.push("1440x900 desktop capture");
+  if (phone.length === 0) missing.push("390x844 phone capture");
+  if (referenceDesktop.length === 0) missing.push("1440x900 mock reference image");
+  if (referencePhone.length === 0) missing.push("390x844 mock reference image");
+  if (missing.length > 0) return fail(`Tack visual archive is incomplete: missing ${missing.join(", ")}`);
+
+  const byBasename = (name: string) =>
+    files
+      .filter((f) => f.split("/").pop()!.toLowerCase() === name)
+      .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))[0];
+  const comparison = byBasename("comparison.md");
+  if (!comparison) return fail("Tack visual archive is incomplete: missing comparison.md");
+  let comparisonRaw: string;
+  try {
+    comparisonRaw = fs.readFileSync(abs(comparison), "utf8").slice(0, 128 * 1024);
+  } catch {
+    return fail("Tack visual archive is incomplete: comparison.md is unreadable");
+  }
+  if (!comparisonRaw.toLowerCase().includes(head)) {
+    return fail(`Tack visual comparison.md does not name this head (${opts.headSha.slice(0, 8)}) — a comparison for another SHA never counts`);
+  }
+
+  const manifestCandidates = files
+    .filter((f) => f.split("/").pop()!.toLowerCase().startsWith("manifest"))
+    .sort((a, b) => Number(!a.toLowerCase().endsWith(".json")) - Number(!b.toLowerCase().endsWith(".json")) || a.split("/").length - b.split("/").length || a.localeCompare(b));
+  const manifest = manifestCandidates[0];
+  if (!manifest) return fail("Tack visual archive is incomplete: missing manifest");
+  let manifestRaw: string;
+  try {
+    manifestRaw = fs.readFileSync(abs(manifest), "utf8").slice(0, 256 * 1024);
+  } catch {
+    return fail("Tack visual archive is incomplete: manifest is unreadable");
+  }
+  if (manifest.toLowerCase().endsWith(".json")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(manifestRaw);
+    } catch {
+      return fail("Tack visual manifest is mismatched: manifest.json is not valid JSON");
+    }
+    const shaFields = new Set<string>();
+    const expiries: string[] = [];
+    collectManifestFacts(parsed, shaFields, expiries);
+    const mismatched = [...shaFields].filter((s) => s !== head);
+    if (mismatched.length > 0 || !shaFields.has(head)) {
+      return fail(
+        `Tack visual manifest is mismatched: it pins ${[...shaFields].map((s) => s.slice(0, 8)).join(", ") || "no head SHA"} instead of this head (${opts.headSha.slice(0, 8)}) — a manifest for another SHA never counts`
+      );
+    }
+    for (const expiry of expiries) {
+      const at = Date.parse(expiry);
+      if (Number.isFinite(at) && at <= Date.now()) {
+        return fail(`Tack visual archive is expired (manifest expiry ${expiry} has passed) — route this infrastructure gap to CI or the operator`);
+      }
+    }
+  } else if (!manifestRaw.toLowerCase().includes(head)) {
+    return fail(`Tack visual manifest is mismatched: it does not name this head (${opts.headSha.slice(0, 8)})`);
+  }
+
+  return {
+    ok: true,
+    bundleRoot,
+    files,
+    desktop,
+    phone,
+    references,
+    comparison,
+    manifest,
+    comparisonText: comparisonRaw.trim().slice(0, TACK_COMPARISON_MAX_CHARS),
+  };
+}
+
+/**
+ * NOT-1578: resolves Tack's exact-head ci.yml visual bundle for one reviewer
+ * attempt. Supplemental only — see the section header above. Recognized only
+ * for UI work (a `src/web/pages.ts` change or a ci.yml publishing the
+ * v5-shell archive); anything else is `not_applicable` and records nothing.
+ * Never throws; every fault resolves to `unavailable` with a factual reason
+ * and stages nothing.
+ */
+export async function resolveTackVisualEvidence(opts: {
+  issueId: string;
+  workerSessionId?: string | null;
+  worktreePath: string;
+  baseSha: string;
+  headSha: string;
+  changedFiles: readonly string[] | null;
+  /** The PR repository (`owner/repo` slug or checkout path): the ci.yml run
+   * is resolved in exactly this repository. */
+  expectedRepo?: string | null;
+  github: GithubAdapter;
+  fetcher?: VisualEvidenceFetcher | null;
+}): Promise<ResolvedTackVisualEvidence> {
+  const base = { headSha: opts.headSha, baseSha: opts.baseSha };
+  const artifactName = tackVisualArtifactName(opts.headSha);
+  const expectedSlug = parseRepoSlug(opts.expectedRepo);
+  const repoLabel = expectedSlug ?? (opts.expectedRepo?.trim() || null);
+  const notApplicable = (): ResolvedTackVisualEvidence => ({
+    ...base, state: "not_applicable", runId: null, artifactName, repo: repoLabel,
+    reason: null, staged: null, captures: { desktop: [], phone390x844: [] },
+    references: [], comparisonPath: null, manifestPath: null, comparisonText: null, files: [],
+  });
+  const unavailable = (reason: string, runId: number | null = null): ResolvedTackVisualEvidence => ({
+    ...base, state: "unavailable", runId, artifactName, repo: repoLabel,
+    reason, staged: null, captures: { desktop: [], phone390x844: [] },
+    references: [], comparisonPath: null, manifestPath: null, comparisonText: null, files: [],
+  });
+  const record = (resolved: ResolvedTackVisualEvidence): void => {
+    try {
+      createIssueArtifact({
+        issueId: opts.issueId,
+        workerSessionId: opts.workerSessionId ?? null,
+        kind: TACK_VISUAL_EVIDENCE_ARTIFACT_KIND,
+        content: {
+          headSha: resolved.headSha, baseSha: resolved.baseSha, state: resolved.state,
+          runId: resolved.runId, artifactName: resolved.artifactName, repo: resolved.repo,
+          reason: resolved.reason, files: resolved.files,
+          captures: resolved.captures, references: resolved.references,
+          comparisonPath: resolved.comparisonPath, manifestPath: resolved.manifestPath,
+        },
+        blobPath: null,
+        author: "system",
+      });
+    } catch (err) {
+      console.error("[coordinator] tack visual evidence record failed", { issueId: opts.issueId, err });
+    }
+  };
+  try {
+    if (opts.changedFiles === null) return notApplicable();
+    const recognized = isTackVisualShellChange({ worktreePath: opts.worktreePath, changedFiles: opts.changedFiles });
+    if (!recognized) return notApplicable();
+    const requirement = reviewerVisualReviewRequirement({
+      acceptanceCriteria: "",
+      changedFiles: opts.changedFiles,
+      repoHasWebSurface: true,
+    });
+    const touchesUi =
+      isUiAffectingChange(opts.changedFiles) ||
+      requirement.visualChangedPaths.length > 0 ||
+      opts.changedFiles.some((f) => normalizeChangedPath(f) === "src/web/pages.ts");
+    if (!touchesUi) return notApplicable();
+
+    // Never reuse prior files: any earlier Tack staging for this worktree is
+    // removed before this attempt resolves, whatever the outcome below.
+    fs.rmSync(tackStagingDir(opts.worktreePath), { recursive: true, force: true });
+
+    const done = (resolved: ResolvedTackVisualEvidence): ResolvedTackVisualEvidence => {
+      record(resolved);
+      return resolved;
+    };
+
+    if (!/^[0-9a-f]{40}$/i.test(opts.headSha.trim())) {
+      return done(unavailable(`reviewed head ${JSON.stringify(opts.headSha)} is not a full 40-hex SHA — no exact-head Tack bundle can be resolved for it`));
+    }
+    const mismatch = tackRepoMismatchReason(opts.worktreePath, opts.expectedRepo);
+    if (mismatch) return done(unavailable(mismatch));
+
+    const fetcher = opts.fetcher ?? githubVisualEvidenceFetcher(opts.github);
+    const findRun = fetcher?.findRunForHeadForWorkflow;
+    if (!fetcher || !findRun) {
+      return done(unavailable("Tack ci.yml run lookup is unavailable through the configured GitHub access"));
+    }
+    let run: WorkflowRunInfo | null;
+    try {
+      run = await findRun.call(fetcher, {
+        cwd: opts.worktreePath,
+        workflow: TACK_VISUAL_WORKFLOW_FILE,
+        headSha: opts.headSha,
+        ...(expectedSlug ? { repo: expectedSlug } : {}),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return done(unavailable(`Tack ci.yml run lookup failed: ${truncateReason(message)}`));
+    }
+    if (!run) {
+      return done(unavailable(`no successful ci.yml run found for head ${opts.headSha.slice(0, 8)}${expectedSlug ? ` in ${expectedSlug}` : ""} — the visual shell screenshots job may not have run for this push`));
+    }
+    if (run.headSha !== opts.headSha) {
+      return done(
+        unavailable(
+          `newest ci.yml run targets ${run.headSha.slice(0, 8)} instead of this head — a stale or merge SHA run never counts as exact-head evidence`,
+          run.databaseId
+        )
+      );
+    }
+    const status = (run.status ?? "").toLowerCase();
+    const conclusion = (run.conclusion ?? "").toLowerCase();
+    if (status !== "completed") {
+      return done(unavailable(`ci.yml run ${run.databaseId} for this head has not completed (status ${status || "unknown"})`, run.databaseId));
+    }
+    if (conclusion === "skipped") {
+      return done(unavailable(`ci.yml run ${run.databaseId} for this head was skipped — it captured no screenshots`, run.databaseId));
+    }
+    if (!SUCCESS_CONCLUSIONS.has(conclusion)) {
+      return done(
+        unavailable(
+          FAILED_CONCLUSIONS.has(conclusion)
+            ? `ci.yml run ${run.databaseId} for this head concluded ${conclusion} — its screenshots are unusable`
+            : `ci.yml run ${run.databaseId} for this head concluded ${conclusion || "without a conclusion"} — not a usable success`,
+          run.databaseId
+        )
+      );
+    }
+
+    const storeDir = visualEvidenceStoreDir(opts.issueId, opts.headSha);
+    const destDir = path.join(storeDir, "tack-ci-download");
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.mkdirSync(destDir, { recursive: true });
+    try {
+      await fetcher.downloadArtifact({ cwd: opts.worktreePath, runId: run.databaseId, name: artifactName, destDir });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return done(unavailable(`could not download ${artifactName} from ci.yml run ${run.databaseId} (${truncateReason(message)}) — the archive may have expired`, run.databaseId));
+    }
+    normalizeDownloadedLayout(destDir, artifactName);
+    const validation = validateTackVisualBundle({ destDir, headSha: opts.headSha });
+    if (!validation.ok) return done(unavailable(validation.reason, run.databaseId));
+
+    const stagedDir = tackStagingDir(opts.worktreePath);
+    try {
+      copyTreeReadOnly(validation.bundleRoot, stagedDir);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return done(unavailable(`ci.yml run ${run.databaseId} bundle downloaded but could not be staged for the reviewer: ${truncateReason(message)}`, run.databaseId));
+    }
+    return done({
+      ...base,
+      state: "available",
+      runId: run.databaseId,
+      artifactName,
+      repo: repoLabel,
+      reason: null,
+      staged: { stagedDir },
+      captures: { desktop: validation.desktop, phone390x844: validation.phone },
+      references: validation.references,
+      comparisonPath: validation.comparison,
+      manifestPath: validation.manifest,
+      comparisonText: validation.comparisonText || null,
+      files: validation.files,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const resolved = unavailable(`Tack visual evidence resolution failed: ${truncateReason(message)}`);
+    record(resolved);
+    return resolved;
+  }
 }

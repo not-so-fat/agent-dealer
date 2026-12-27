@@ -6,6 +6,7 @@
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { deflateSync } from "node:zlib";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,6 +43,10 @@ const {
   repositoryHasWebSurface,
   stageDeveloperVisualQaScreenshots,
   collectStagedVisualInputFiles,
+  resolveTackVisualEvidence,
+  tackVisualArtifactName,
+  toTackVisualPromptInput,
+  TACK_VISUAL_STAGING_SUBDIR,
 } = await import("./reviewer-visual-evidence.js");
 
 before(() => migrate());
@@ -1390,5 +1395,529 @@ test("developer screenshots with a mismatched digest never stage; escaping stage
   } finally {
     fs.rmSync(worktree, { recursive: true, force: true });
     fs.rmSync(blobDir, { recursive: true, force: true });
+  }
+});
+
+// NOT-1578: Tack (no visual.yml) renders HTML in src/web/pages.ts and publishes
+// `v5-shell-screenshots-<full head SHA>` from its ci.yml `visual shell
+// screenshots` job. Reviewers must get that exact-head bundle — desktop
+// 1440x900 + phone 390x844 captures, mock references, comparison.md and a
+// manifest — staged read-only for BOTH reviewer modes, as supplemental
+// evidence separate from the legacy 375px gate (390x844 never counts as 375px
+// and references never count as captures).
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const TACK_HEAD_B = "d".repeat(40);
+const TACK_MERGE = "e".repeat(40);
+
+/** CRC-32 (IEEE) for PNG chunk framing in test fixtures. */
+const PNG_CRC_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const b of buf) c = PNG_CRC_TABLE[(c ^ b) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
+}
+/**
+ * A real, decodable PNG (IHDR + inflated IDAT scanlines + IEND, valid CRCs)
+ * at the given dimensions — signature-plus-text bytes must never again pass
+ * as a capture fixture.
+ */
+function validPng(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // colour type RGB
+  const row = Buffer.alloc(1 + width * 3, 0); // filter byte 0 + black RGB
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    PNG_MAGIC,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+/** PNG with correct framing/CRCs/dimensions but an invalid scanline filter byte (5). A decoder cannot render it. */
+function pngWithInvalidFilter(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const row = Buffer.alloc(1 + width * 3, 0);
+  row[0] = 5; // invalid PNG filter type (valid: 0-4)
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([PNG_MAGIC, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+}
+/**
+ * Adam7 pass membership derived directly from the PNG spec pixel patterns
+ * (pass 1: x%8==0,y%8==0; 2: x%8==4,y%8==0; 3: x%4==0,y%8==4; 4: x%4==2,y%4==0;
+ * 5: x%2==0,y%4==2; 6: x%2==1,y%2==0; 7: y odd). The fixture scans pixel
+ * coordinates and counts membership per pass/row — deliberately NOT the
+ * production [xStart,yStart,xStep,yStep] + ceil() table, so a transposed
+ * production table cannot silently agree with its own fixture.
+ */
+function adam7PassOf(x: number, y: number): number {
+  if (x % 8 === 0 && y % 8 === 0) return 0;
+  if (x % 8 === 4 && y % 8 === 0) return 1;
+  if (x % 4 === 0 && y % 8 === 4) return 2;
+  if (x % 4 === 2 && y % 4 === 0) return 3;
+  if (x % 2 === 0 && y % 4 === 2) return 4;
+  if (x % 2 === 1 && y % 2 === 0) return 5;
+  return 6; // y odd
+}
+/** Adam7-interlaced RGB PNG. `undersized` truncates the pass stream; `invalidFilter` sets a bad filter byte in pass 1; `transposed` encodes the pre-fix non-standard layout (x/y starts swapped in passes 2–7, exactly what the buggy validator accepted). */
+function adam7Png(width: number, height: number, opts: { undersized?: boolean; invalidFilter?: boolean; transposed?: boolean } = {}): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  ihdr[12] = 1; // Adam7 interlace
+  const parts: Buffer[] = [];
+  if (opts.transposed) {
+    // Regression negative only: the transposed [xStart,yStart,xStep,yStep]
+    // table the old production validator used. Never a valid PNG layout.
+    const transposedPasses: Array<[number, number, number, number]> = [
+      [0, 0, 8, 8], [0, 4, 8, 8], [4, 0, 4, 8], [0, 2, 4, 4], [2, 0, 2, 4], [0, 1, 2, 2], [1, 0, 1, 2],
+    ];
+    transposedPasses.forEach(([xStart, yStart, xStep, yStep], passIdx) => {
+      const pw = width > xStart ? Math.ceil((width - xStart) / xStep) : 0;
+      const ph = height > yStart ? Math.ceil((height - yStart) / yStep) : 0;
+      if (pw === 0 || ph === 0) return;
+      for (let r = 0; r < ph; r++) {
+        const row = Buffer.alloc(1 + pw * 3, 0);
+        if (passIdx === 0 && r === 0 && opts.invalidFilter) row[0] = 9;
+        parts.push(row);
+      }
+    });
+  } else {
+    // Count pixels per (pass, row) by scanning every coordinate; pixel bytes
+    // are all zero, so counts fully determine each pass row.
+    const counts: number[][] = Array.from({ length: 7 }, () => new Array<number>(height).fill(0));
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        counts[adam7PassOf(x, y)]![y]!++;
+      }
+    }
+    counts.forEach((rows, passIdx) => {
+      rows.forEach((pw, r) => {
+        if (pw === 0) return;
+        const row = Buffer.alloc(1 + pw * 3, 0);
+        if (passIdx === 0 && r === 0 && opts.invalidFilter) row[0] = 9;
+        parts.push(row);
+      });
+    });
+  }
+  let raw = Buffer.concat(parts);
+  if (opts.undersized) raw = raw.subarray(0, Math.floor(raw.length / 2));
+  return Buffer.concat([PNG_MAGIC, pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+}
+/** Signature-plus-text bytes: NOT a decodable PNG (the old corrupt fixture). */
+function pngBytes(label: string): Buffer {
+  return Buffer.concat([PNG_MAGIC, Buffer.from(label, "utf8")]);
+}
+const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00]);
+
+function writeTackBundle(dir: string, sha: string, opts: { manifestSha?: string; comparisonSha?: string; omitPhone?: boolean; expired?: boolean; corruptDesktop?: boolean; jpegPhone?: boolean; wrongDesktopDims?: boolean; omitDesktopReference?: boolean; truncatedPhone?: boolean; invalidFilterDesktop?: boolean; undersizedAdam7Desktop?: boolean; validAdam7Desktop?: boolean; transposedAdam7Desktop?: boolean } = {}): void {
+  fs.mkdirSync(path.join(dir, "captures"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "references"), { recursive: true });
+  const desktopBytes = opts.corruptDesktop
+    ? pngBytes("tack-desktop-capture-not-a-png")
+    : opts.invalidFilterDesktop
+      ? pngWithInvalidFilter(1440, 900)
+      : opts.undersizedAdam7Desktop
+        ? adam7Png(1440, 900, { undersized: true })
+        : opts.validAdam7Desktop
+          ? adam7Png(1440, 900)
+          : opts.transposedAdam7Desktop
+            ? adam7Png(1440, 900, { transposed: true })
+          : validPng(opts.wrongDesktopDims ? 800 : 1440, opts.wrongDesktopDims ? 600 : 900);
+  fs.writeFileSync(path.join(dir, "captures", "shell-desktop-1440x900.png"), desktopBytes);
+  if (opts.jpegPhone) {
+    fs.writeFileSync(path.join(dir, "captures", "shell-phone-390x844.jpg"), JPEG_BYTES);
+  } else if (!opts.omitPhone) {
+    const phone = validPng(390, 844);
+    fs.writeFileSync(path.join(dir, "captures", "shell-phone-390x844.png"), opts.truncatedPhone ? phone.subarray(0, Math.floor(phone.length / 2)) : phone);
+  }
+  // References carry viewport labels too — they must never count as captures.
+  // Both a desktop and a phone reference are required (a pair, not one image).
+  if (!opts.omitDesktopReference) {
+    fs.writeFileSync(path.join(dir, "references", "mock-desktop-1440x900.png"), validPng(1440, 900));
+  }
+  fs.writeFileSync(path.join(dir, "references", "mock-phone-390x844.png"), validPng(390, 844));
+  fs.writeFileSync(
+    path.join(dir, "comparison.md"),
+    `# Shell comparison\n\nhead: \`${opts.comparisonSha ?? sha}\`\ncaptures vs mocks judged side by side\n`
+  );
+  fs.writeFileSync(
+    path.join(dir, "manifest.json"),
+    JSON.stringify({
+      headSha: opts.manifestSha ?? sha,
+      artifact: tackVisualArtifactName(sha),
+      ...(opts.expired ? { expiresAt: "2000-01-01T00:00:00.000Z" } : {}),
+      captures: ["captures/shell-desktop-1440x900.png", "captures/shell-phone-390x844.png"],
+      references: ["references/mock-desktop-1440x900.png", "references/mock-phone-390x844.png"],
+    })
+  );
+}
+
+function tackRepo(): string {
+  const worktree = initRepo();
+  const ciPath = path.join(worktree, ".github", "workflows", "ci.yml");
+  fs.mkdirSync(path.dirname(ciPath), { recursive: true });
+  fs.writeFileSync(
+    ciPath,
+    "on: [pull_request]\njobs:\n  visual-shell-screenshots:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: v5-shell-screenshots-${{ github.sha }}\n"
+  );
+  git(worktree, "remote", "add", "origin", "https://github.com/acme/tack.git");
+  return worktree;
+}
+
+function tackFetcher(opts: {
+  sha?: string;
+  runSha?: string;
+  conclusion?: string | null;
+  status?: string | null;
+  bundle?: (dir: string, sha: string) => void;
+  failDownload?: boolean;
+  calls?: { workflows: string[]; downloads: string[]; repos: Array<string | undefined> };
+}): VisualEvidenceFetcher {
+  const sha = opts.sha ?? HEAD;
+  return {
+    async findRunForHead() {
+      throw new Error("gh run list failed: HTTP 404: workflow visual.yml not found on the default branch");
+    },
+    async findRunForHeadForWorkflow({ workflow, repo }) {
+      opts.calls?.workflows.push(workflow);
+      opts.calls?.repos.push(repo);
+      return {
+        databaseId: 777,
+        headSha: opts.runSha ?? sha,
+        conclusion: opts.conclusion === undefined ? "success" : opts.conclusion,
+        status: opts.status === undefined ? "completed" : opts.status,
+      };
+    },
+    async downloadArtifact({ name, destDir }) {
+      opts.calls?.downloads.push(name);
+      if (opts.failDownload) throw new Error("artifact expired or not found");
+      fs.mkdirSync(destDir, { recursive: true });
+      (opts.bundle ?? ((d: string, s: string) => writeTackBundle(d, s)))(destDir, sha);
+      void name;
+    },
+  } as VisualEvidenceFetcher;
+}
+
+test("NOT-1578: exact-head Tack ci.yml bundle stages for both reviewer modes with PNG bytes at advertised paths", async () => {
+  const { buildReviewerPrompt } = await import("./prompts.js");
+  const { assertSelfContainedPrompt } = await import("./runner-spawn.js");
+  const { createHash: ch } = await import("node:crypto");
+  const issueId = makeIssue();
+  const worktree = tackRepo();
+  const targetCheckout = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-tack-checkout-"));
+  try {
+    const calls = { workflows: [] as string[], downloads: [] as string[], repos: [] as Array<string | undefined> };
+    const resolved = await resolveTackVisualEvidence({
+      issueId,
+      worktreePath: worktree,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      changedFiles: ["src/web/pages.ts"],
+      expectedRepo: "acme/tack",
+      github: {} as never,
+      fetcher: tackFetcher({ calls }),
+    });
+    assert.equal(resolved.state, "available", resolved.reason ?? "");
+    assert.equal(resolved.runId, 777);
+    assert.equal(resolved.artifactName, `v5-shell-screenshots-${HEAD}`);
+    assert.equal(tackVisualArtifactName(HEAD), resolved.artifactName);
+    assert.deepEqual(calls.workflows, ["ci.yml"]);
+    assert.deepEqual(calls.repos, ["acme/tack"]);
+    assert.deepEqual(calls.downloads, [`v5-shell-screenshots-${HEAD}`]);
+    assert.ok(resolved.staged);
+    assert.ok(resolved.staged!.stagedDir.startsWith(path.join(worktree, ".agent-dealer-visual") + path.sep));
+    assert.deepEqual(resolved.captures.desktop, ["captures/shell-desktop-1440x900.png"]);
+    assert.deepEqual(resolved.captures.phone390x844, ["captures/shell-phone-390x844.png"]);
+    assert.equal(resolved.references.length, 2);
+    // Mixed-width regression: 390x844 phone + references never satisfy 375px,
+    // and references with viewport names never count as captures.
+    const pair = visualPairFromNames([...resolved.captures.desktop, ...resolved.captures.phone390x844]);
+    assert.equal(pair.hasDesktop, true);
+    assert.equal(pair.has375, false);
+    const promptInput = toTackVisualPromptInput(resolved)!;
+    assert.ok(promptInput);
+    const basePrompt = {
+      taskSnapshot: { title: "Tack shell", description: "Server-rendered shell.", acceptanceCriteria: "Shell matches mocks.", repo: "acme/tack", baseBranch: "main" },
+      round: 1,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      shortstat: "1 file changed",
+      worktreePath: worktree,
+      deckId: "11111111-2222-3333-4444-555555555555",
+      changedFiles: ["src/web/pages.ts"],
+      tackVisualEvidence: promptInput,
+    };
+    // Coordinator-local mode: absolute staged paths.
+    const localPrompt = buildReviewerPrompt(basePrompt as never);
+    assert.ok(localPrompt.includes(resolved.staged!.stagedDir), "local prompt names staged dir");
+    for (const needle of ["777", `v5-shell-screenshots-${HEAD}`, "1440x900", "390x844", "comparison.md", "manifest.json", "acme/tack"]) {
+      assert.ok(localPrompt.includes(needle), `local prompt names ${needle}`);
+    }
+    assert.match(localPrompt, /never counts as (the )?375px|never count as 375px|not.*375px/i);
+    assert.match(localPrompt, /reference/i);
+    // Self-contained mode: repo-relative paths, guard passes, inputFiles carry PNG bytes.
+    const relPrompt = buildReviewerPrompt({ ...basePrompt, visualStagedPathsRelative: true } as never);
+    assert.doesNotThrow(() =>
+      assertSelfContainedPrompt(
+        { role: "reviewer", repo: "acme/tack", baseSha: HEAD, runtime: "claude_code", prompt: relPrompt },
+        { homeDir: os.homedir(), dataDir: path.join(os.homedir(), ".agent-dealer") }
+      )
+    );
+    assert.equal(relPrompt.includes(worktree), false, "self-contained prompt names no coordinator worktree");
+    const inputFiles = collectStagedVisualInputFiles({ worktreePath: worktree, staged: null, tackVisual: resolved.staged });
+    const byPath = new Map(inputFiles.map((f) => [f.path, f]));
+    for (const rel of Object.keys(Object.fromEntries([
+      `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-desktop-1440x900.png`,
+      `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-phone-390x844.png`,
+      `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/references/mock-desktop-1440x900.png`,
+      `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/comparison.md`,
+      `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/manifest.json`,
+    ].map((p) => [p, true])))) {
+      assert.ok(byPath.has(rel), `inputFiles carry ${rel}`);
+      assert.ok(relPrompt.includes(rel), `relative prompt names ${rel}`);
+    }
+    for (const f of inputFiles) {
+      const bytes = fs.readFileSync(f.storedPath);
+      assert.equal(f.sha256, ch("sha256").update(bytes).digest("hex"));
+      const dest = path.join(targetCheckout, f.path);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(f.storedPath, dest);
+    }
+    // PNG bytes at the advertised materialized paths — decodable PNGs whose
+    // IHDR dimensions are exactly the advertised viewports.
+    const desktop = fs.readFileSync(path.join(targetCheckout, `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-desktop-1440x900.png`));
+    assert.deepEqual([...desktop.subarray(0, 8)], [...PNG_MAGIC]);
+    assert.equal(desktop.readUInt32BE(16), 1440, "desktop IHDR width");
+    assert.equal(desktop.readUInt32BE(20), 900, "desktop IHDR height");
+    const phone = fs.readFileSync(path.join(targetCheckout, `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/captures/shell-phone-390x844.png`));
+    assert.deepEqual([...phone.subarray(0, 8)], [...PNG_MAGIC]);
+    assert.equal(phone.readUInt32BE(16), 390, "phone IHDR width");
+    assert.equal(phone.readUInt32BE(20), 844, "phone IHDR height");
+    // Read-only staged copies; existing cleanup removes the tack evidence too.
+    assert.equal(fs.statSync(path.join(targetCheckout, `.agent-dealer-visual/${TACK_VISUAL_STAGING_SUBDIR}/comparison.md`)).size > 0, true);
+    cleanupStagedVisualArtifacts(worktree);
+    assert.equal(fs.existsSync(path.join(worktree, ".agent-dealer-visual")), false);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+    fs.rmSync(targetCheckout, { recursive: true, force: true });
+  }
+});
+
+test("NOT-1578: every Tack bundle fault is unavailable (never staged/reused), then a valid head stages", async () => {
+  const faults: Array<{ name: string; fetcher: (sha: string) => VisualEvidenceFetcher; reason: RegExp; repo?: string; wrongRemote?: boolean }> = [
+    { name: "stale run SHA", fetcher: (sha) => tackFetcher({ sha, runSha: OTHER }), reason: /another SHA|stale|merge/i },
+    { name: "merge SHA run", fetcher: (sha) => tackFetcher({ sha, runSha: TACK_MERGE }), reason: /merge|another SHA/i },
+    { name: "failed run", fetcher: (sha) => tackFetcher({ sha, conclusion: "failure" }), reason: /concluded failure|unusable/i },
+    { name: "skipped run", fetcher: (sha) => tackFetcher({ sha, conclusion: "skipped" }), reason: /skipped/i },
+    { name: "incomplete run", fetcher: (sha) => tackFetcher({ sha, status: "in_progress", conclusion: null }), reason: /not completed/i },
+    { name: "mismatched manifest", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { manifestSha: OTHER }) }), reason: /manifest/i },
+    { name: "mismatched comparison", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { comparisonSha: OTHER }) }), reason: /comparison/i },
+    { name: "expired manifest", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { expired: true }) }), reason: /expired/i },
+    { name: "expired artifact download", fetcher: (sha) => tackFetcher({ sha, failDownload: true }), reason: /download|expired|unavailable/i },
+    { name: "incomplete bundle (no phone capture)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitPhone: true }) }), reason: /390x844|incomplete/i },
+    { name: "corrupt signature-only desktop PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { corruptDesktop: true }) }), reason: /not a readable PNG/i },
+    { name: "truncated phone PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { truncatedPhone: true }) }), reason: /not a readable PNG|incomplete/i },
+    { name: "desktop PNG with invalid scanline filter byte", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { invalidFilterDesktop: true }) }), reason: /not a readable PNG.*filter|filter.*not a readable PNG/i },
+    { name: "undersized Adam7 desktop PNG", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { undersizedAdam7Desktop: true }) }), reason: /not a readable PNG|IDAT inflates|Adam7/i },
+    { name: "transposed Adam7 desktop PNG (non-standard pass layout)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { transposedAdam7Desktop: true }) }), reason: /not a readable PNG|IDAT inflates|Adam7/i },
+    { name: "JPEG phone capture (PNGs required)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { jpegPhone: true }) }), reason: /not a readable PNG|must be PNG/i },
+    { name: "desktop PNG with wrong IHDR dimensions", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { wrongDesktopDims: true }) }), reason: /dimension mismatch|advertises/i },
+    { name: "phone-only reference bundle (no desktop reference)", fetcher: (sha) => tackFetcher({ sha, bundle: (d, s) => writeTackBundle(d, s, { omitDesktopReference: true }) }), reason: /1440x900 mock reference|incomplete/i },
+    {
+      name: "unsafe archive (symlink)",
+      fetcher: (sha) => tackFetcher({
+        sha,
+        bundle: (d, s) => {
+          writeTackBundle(d, s);
+          const outside = path.join(os.tmpdir(), `dealer-tack-escape-${process.pid}.png`);
+          fs.writeFileSync(outside, pngBytes("escape"));
+          fs.symlinkSync(outside, path.join(d, "captures", "escape-1440x900.png"));
+        },
+      }),
+      reason: /unsafe|symlink/i,
+    },
+    { name: "wrong repo", fetcher: (sha) => tackFetcher({ sha }), reason: /wrong repository|repo/i, repo: "other/repo", wrongRemote: true },
+  ];
+  for (const fault of faults) {
+    const issueId = makeIssue();
+    const worktree = fault.wrongRemote ? tackRepo() : tackRepo();
+    try {
+      // Seed prior valid evidence at this head: a faulting resolve must remove
+      // it, never reuse it.
+      const seeded = await resolveTackVisualEvidence({
+        issueId, worktreePath: worktree, baseSha: "c".repeat(40), headSha: HEAD,
+        changedFiles: ["src/web/pages.ts"], expectedRepo: "acme/tack", github: {} as never,
+        fetcher: tackFetcher({}),
+      });
+      assert.equal(seeded.state, "available", `${fault.name}: seed valid resolve`);
+      const stagedDir = seeded.staged!.stagedDir;
+      assert.equal(fs.existsSync(stagedDir), true);
+      const resolved = await resolveTackVisualEvidence({
+        issueId, worktreePath: worktree, baseSha: "c".repeat(40), headSha: HEAD,
+        changedFiles: ["src/web/pages.ts"], expectedRepo: fault.repo ?? "acme/tack", github: {} as never,
+        fetcher: fault.fetcher(HEAD),
+      });
+      assert.equal(resolved.state, "unavailable", `${fault.name} must be unavailable, got ${resolved.state}`);
+      assert.equal(resolved.staged, null, `${fault.name} stages nothing`);
+      assert.match(resolved.reason ?? "", fault.reason, `${fault.name} reason`);
+      assert.equal(fs.existsSync(stagedDir), false, `${fault.name} never reuses prior files`);
+      assert.equal(toTackVisualPromptInput(resolved)?.state, "unavailable");
+      // The prompt explains the infra gap without requesting a speculative code change.
+      const { buildReviewerPrompt } = await import("./prompts.js");
+      const prompt = buildReviewerPrompt({
+        taskSnapshot: { title: "Tack shell", description: "d", acceptanceCriteria: "shell matches", repo: "acme/tack", baseBranch: "main" },
+        round: 1, baseSha: "c".repeat(40), headSha: HEAD, shortstat: "1 file",
+        worktreePath: worktree, deckId: "11111111-2222-3333-4444-555555555555",
+        changedFiles: ["src/web/pages.ts"], tackVisualEvidence: toTackVisualPromptInput(resolved),
+      } as never);
+      assert.match(prompt, /operator|CI/i);
+      assert.match(prompt, /do not.*(speculative|code change|finding).*missing|never.*solely for missing|no coding round/i);
+    } finally {
+      fs.rmSync(worktree, { recursive: true, force: true });
+    }
+  }
+  // Subsequent valid head: only its own bundle stages.
+  const issueId = makeIssue();
+  const worktree = tackRepo();
+  try {
+    const resolved = await resolveTackVisualEvidence({
+      issueId, worktreePath: worktree, baseSha: "c".repeat(40), headSha: TACK_HEAD_B,
+      changedFiles: ["src/web/pages.ts"], expectedRepo: "acme/tack", github: {} as never,
+      fetcher: tackFetcher({ sha: TACK_HEAD_B }),
+    });
+    assert.equal(resolved.state, "available", resolved.reason ?? "");
+    assert.equal(resolved.artifactName, `v5-shell-screenshots-${TACK_HEAD_B}`);
+    assert.equal(resolved.headSha, TACK_HEAD_B);
+    const comparison = fs.readFileSync(path.join(resolved.staged!.stagedDir, "comparison.md"), "utf8");
+    assert.ok(comparison.includes(TACK_HEAD_B));
+    // A correctly-sized, valid-filter Adam7 capture is genuinely decodable
+    // and must still stage (guards against over-rejecting interlaced PNGs).
+    const adam7 = await resolveTackVisualEvidence({
+      issueId, worktreePath: worktree, baseSha: "c".repeat(40), headSha: HEAD,
+      changedFiles: ["src/web/pages.ts"], expectedRepo: "acme/tack", github: {} as never,
+      fetcher: tackFetcher({ sha: HEAD, bundle: (d, s) => writeTackBundle(d, s, { validAdam7Desktop: true }) }),
+    });
+    assert.equal(adam7.state, "available", adam7.reason ?? "valid Adam7 desktop must stage");
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+test("NOT-1578: non-Tack / non-UI heads are not_applicable for the supplemental resolver", async () => {
+  const worktree = initRepo();
+  try {
+    const resolved = await resolveTackVisualEvidence({
+      issueId: makeIssue(), worktreePath: worktree, baseSha: "c".repeat(40), headSha: HEAD,
+      changedFiles: ["packages/server/src/x.ts"], expectedRepo: "acme/tack", github: {} as never,
+      fetcher: tackFetcher({}),
+    });
+    assert.equal(resolved.state, "not_applicable");
+    assert.equal(toTackVisualPromptInput(resolved), undefined);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+// NOT-1578 repair (base-compatible behavioral seam): this test drives ONLY
+// pre-existing reviewer seams — `buildReviewerPrompt` and
+// `collectStagedVisualInputFiles` (both present before NOT-1578) — with a
+// manually staged exact-head bundle. On the pre-fix code the prompt carries
+// no Tack section and inputFiles carry no Tack files, so it fails on the
+// original reviewer behavior (Tack UI changes reaching reviewers without
+// screenshots), not on a missing new function. It also pins the mixed-width
+// rule: 390x844 + references never count as the legacy 375px capture.
+test("NOT-1578: reviewer prompt and inputFiles seams deliver staged Tack bundle, 390x844 never counts as 375px", async () => {
+  const { buildReviewerPrompt } = await import("./prompts.js");
+  const worktree = initRepo();
+  try {
+    const stagedDir = path.join(reviewerVisualStagingDir(worktree), "tack-visual");
+    fs.mkdirSync(path.join(stagedDir, "captures"), { recursive: true });
+    fs.mkdirSync(path.join(stagedDir, "references"), { recursive: true });
+    fs.writeFileSync(path.join(stagedDir, "captures", "shell-desktop-1440x900.png"), validPng(1440, 900));
+    fs.writeFileSync(path.join(stagedDir, "captures", "shell-phone-390x844.png"), validPng(390, 844));
+    fs.writeFileSync(path.join(stagedDir, "references", "mock-desktop-1440x900.png"), validPng(1440, 900));
+    fs.writeFileSync(path.join(stagedDir, "references", "mock-phone-390x844.png"), validPng(390, 844));
+    fs.writeFileSync(path.join(stagedDir, "comparison.md"), `# Shell comparison\nhead: \`${HEAD}\`\n`);
+    fs.writeFileSync(path.join(stagedDir, "manifest.json"), JSON.stringify({ headSha: HEAD }));
+    const tackVisualEvidence = {
+      state: "available",
+      headSha: HEAD,
+      baseSha: "c".repeat(40),
+      runId: 777,
+      artifactName: `v5-shell-screenshots-${HEAD}`,
+      repo: "acme/tack",
+      reason: null,
+      staged: { stagedDir },
+      captures: { desktop: ["captures/shell-desktop-1440x900.png"], phone390x844: ["captures/shell-phone-390x844.png"] },
+      references: ["references/mock-desktop-1440x900.png", "references/mock-phone-390x844.png"],
+      comparisonPath: "comparison.md",
+      manifestPath: "manifest.json",
+      comparisonText: `head: ${HEAD}`,
+      files: [],
+    };
+    const prompt = buildReviewerPrompt({
+      taskSnapshot: { title: "Tack shell", description: "Server-rendered shell.", acceptanceCriteria: "Shell matches mocks.", repo: "acme/tack", baseBranch: "main" },
+      round: 1,
+      baseSha: "c".repeat(40),
+      headSha: HEAD,
+      shortstat: "1 file changed",
+      worktreePath: worktree,
+      deckId: "11111111-2222-3333-4444-555555555555",
+      changedFiles: ["src/web/pages.ts"],
+      tackVisualEvidence,
+    } as never);
+    for (const needle of [stagedDir, "777", `v5-shell-screenshots-${HEAD}`, "1440x900", "390x844", "comparison.md", "manifest.json", "captures/shell-desktop-1440x900.png", "captures/shell-phone-390x844.png"]) {
+      assert.ok(prompt.includes(needle), `reviewer prompt names ${needle} (pre-fix reviewer reached review without exact-head Tack screenshots)`);
+    }
+    assert.match(prompt, /390x844.*never counts as 375px|never count as 375px/i, "prompt states 390x844 never counts as 375px");
+    // Mixed-width regression at the name-pair seam (pre-existing): the
+    // 390x844 phone capture and both references never satisfy 375px.
+    const pair = visualPairFromNames([
+      "captures/shell-desktop-1440x900.png",
+      "captures/shell-phone-390x844.png",
+      "references/mock-desktop-1440x900.png",
+      "references/mock-phone-390x844.png",
+    ]);
+    assert.equal(pair.hasDesktop, true);
+    assert.equal(pair.has375, false, "390x844 captures/references never count as 375px");
+    // Self-contained handoff seam (pre-existing collectStagedVisualInputFiles):
+    // the Tack staged root must contribute its PNGs with bytes intact.
+    const inputFiles = collectStagedVisualInputFiles({ worktreePath: worktree, staged: null, tackVisual: { stagedDir } } as never);
+    const paths = inputFiles.map((f) => f.path);
+    assert.ok(paths.includes(`.agent-dealer-visual/tack-visual/captures/shell-desktop-1440x900.png`), "inputFiles carry desktop capture");
+    assert.ok(paths.includes(`.agent-dealer-visual/tack-visual/captures/shell-phone-390x844.png`), "inputFiles carry phone capture");
+    const desktopFile = inputFiles.find((f) => f.path.endsWith("shell-desktop-1440x900.png"))!;
+    const desktopBytes = fs.readFileSync(desktopFile.storedPath);
+    assert.deepEqual([...desktopBytes.subarray(0, 8)], [...PNG_MAGIC]);
+    assert.equal(desktopBytes.readUInt32BE(16), 1440);
+    assert.equal(desktopBytes.readUInt32BE(20), 900);
+  } finally {
+    fs.rmSync(worktree, { recursive: true, force: true });
   }
 });

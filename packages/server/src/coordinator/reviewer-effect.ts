@@ -36,8 +36,10 @@ import {
   persistVisualReviewJudged,
   republishAuthoritativeVisualReviewRecord,
   resolveReviewerVisualEvidence,
+  resolveTackVisualEvidence,
   stageDeveloperVisualQaScreenshots,
   toReviewerVisualEvidenceInput,
+  toTackVisualPromptInput,
   repositoryHasWebSurface,
   visualPairFromNames,
   type ResolvedReviewerVisualEvidence,
@@ -575,6 +577,9 @@ export async function runReviewerEffect(
   // attempt actually staged.
   let baseSha = "";
   let resolvedVisualEvidence: ResolvedReviewerVisualEvidence | undefined;
+  // NOT-1578: supplemental Tack ci.yml bundle resolution for this attempt
+  // (separate from the legacy gate above; never holds or releases it).
+  let resolvedTackVisualEvidence: Awaited<ReturnType<typeof resolveTackVisualEvidence>> | undefined;
   let developerVisualScreenshots: ReturnType<typeof stageDeveloperVisualQaScreenshots> | undefined;
   let visualReview: ReviewerVisualReviewRequirement | undefined;
   let repoHasWebSurface: boolean | undefined;
@@ -777,6 +782,23 @@ export async function runReviewerEffect(
       visualReview = effectiveReviewerVisualReviewRequirement(visualReview, resolvedVisualEvidence);
     }
     const visualEvidence = toReviewerVisualEvidenceInput(resolvedVisualEvidence);
+    // NOT-1578: supplemental Tack exact-head bundle from ci.yml (no
+    // visual.yml in Tack). Resolved AFTER the legacy staging above (its
+    // staging would wipe the shared staging root), scoped to the PR repo
+    // (`issue.repo`), and kept entirely separate from the legacy 375px gate:
+    // it never holds, releases, or satisfies that gate. Never throws.
+    resolvedTackVisualEvidence = await resolveTackVisualEvidence({
+      issueId: issue.id,
+      workerSessionId: sessionId,
+      worktreePath,
+      baseSha,
+      headSha,
+      changedFiles,
+      expectedRepo: issue.repo,
+      github: deps.github,
+      fetcher: deps.visualEvidenceFetcher ?? null,
+    });
+    const tackVisualEvidence = toTackVisualPromptInput(resolvedTackVisualEvidence);
 
     const openFindings = listFindingsForIssue(issue.id).filter(
       (f) => f.status === "open" || f.status === "recurring"
@@ -819,6 +841,7 @@ export async function runReviewerEffect(
           worktreePath,
           staged: resolvedVisualEvidence?.staged ?? null,
           developerScreenshots: developerVisualScreenshots ?? null,
+          tackVisual: resolvedTackVisualEvidence?.staged ?? null,
         })
       : [];
     // NOT-575: the PR's live body and recorded operator attestations — best
@@ -862,6 +885,9 @@ export async function runReviewerEffect(
       guidance: guidance.length ? guidance : undefined,
       operatorCriteria: operatorCriteria.length > 0 ? operatorCriteria : undefined,
       visualEvidence,
+      // NOT-1578: supplemental Tack ci.yml bundle (separate from the legacy
+      // 375px gate); undefined for not_applicable heads.
+      tackVisualEvidence,
       // NOT-1404 repair round 2: the effective (applicability-gated)
       // requirement, not the raw trigger — a `not_applicable` head gets no
       // mandatory desktop/375 section or Visual-review verdict gate.

@@ -9,6 +9,7 @@
 import { test, before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { deflateSync } from "node:zlib";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1993,4 +1994,257 @@ test("NOT-1404: backend-only head with screenshots mention gets no visual-review
     assert.equal(content.visualReviewJudged, undefined, "no post-verdict visual hold/judged record may be persisted");
   }
   assert.equal(readVisualEvidenceHold(issueId, headSha), null);
+});
+
+// NOT-1578: a Tack-style head (src/web/pages.ts, no visual.yml) delivers the
+// ci.yml `v5-shell-screenshots-<full head SHA>` bundle to the reviewer:
+// prompt names run/artifact/viewports/comparison/manifest, PNG bytes are
+// readable at the staged paths during the spawn, cleanup removes them after,
+// and the supplemental evidence never creates a legacy 375px hold.
+test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-head ci.yml screenshots to the reviewer", async () => {
+  const { readVisualEvidenceHold, reviewerVisualStagingDir: stagingDirFor } = await import("./reviewer-visual-evidence.js");
+  const issueId = await makeIssue({ acceptanceCriteria: "Server-rendered shell matches the v5 mock references at desktop and phone widths." });
+  const github = fakeGithub();
+  const tackSpawn: SpawnFn = async (input) => {
+    fs.mkdirSync(path.join(input.cwd, "src", "web"), { recursive: true });
+    fs.writeFileSync(path.join(input.cwd, "src", "web", "pages.ts"), "export const shellPage = () => '<main>shell</main>';\n");
+    const ciPath = path.join(input.cwd, ".github", "workflows", "ci.yml");
+    fs.mkdirSync(path.dirname(ciPath), { recursive: true });
+    fs.writeFileSync(ciPath, "on: [pull_request]\njobs:\n  test:\n    steps: [{ run: 'npm test' }]\n  visual-shell-screenshots:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: v5-shell-screenshots-${{ github.sha }}\n");
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "tack shell page");
+    return { exitCode: 0, transcript: "Implementation conclusion: server-rendered shell page.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: tackSpawn, github }));
+  startWorkflow(issueId);
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: Tack change did not reach reviewing");
+  const headSha = getIssue(issueId)!.headSha!;
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  // Real decodable PNGs at the advertised dimensions (signature-plus-text
+  // bytes are corrupt and must never again pass as capture fixtures).
+  const crcTable = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t;
+  })();
+  const crcOf = (buf: Buffer) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, "ascii");
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crcOf(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const png = (width: number, height: number) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const row = Buffer.alloc(1 + width * 3, 0);
+    return Buffer.concat([PNG_MAGIC, chunk("IHDR", ihdr), chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))), chunk("IEND", Buffer.alloc(0))]);
+  };
+
+  let seenPrompt = "";
+  let seenCwd = "";
+  const spawnBytes: { desktop: Buffer | null; phone: Buffer | null } = { desktop: null, phone: null };
+  const fetcher = {
+    async findRunForHead(): Promise<never> {
+      throw new Error("gh run list failed: HTTP 404: workflow visual.yml not found on the default branch");
+    },
+    async findRunForHeadForWorkflow({ headSha: runSha }: { cwd: string; workflow: string; headSha: string; repo?: string }) {
+      assert.equal(runSha, headSha);
+      return { databaseId: 989, headSha: runSha, conclusion: "success", status: "completed" };
+    },
+    async downloadArtifact({ name, destDir }: { cwd: string; runId: number; name: string; destDir: string }) {
+      assert.equal(name, `v5-shell-screenshots-${headSha}`);
+      fs.mkdirSync(path.join(destDir, "captures"), { recursive: true });
+      fs.mkdirSync(path.join(destDir, "references"), { recursive: true });
+      fs.writeFileSync(path.join(destDir, "captures", "shell-desktop-1440x900.png"), png(1440, 900));
+      fs.writeFileSync(path.join(destDir, "captures", "shell-phone-390x844.png"), png(390, 844));
+      fs.writeFileSync(path.join(destDir, "references", "mock-desktop-1440x900.png"), png(1440, 900));
+      fs.writeFileSync(path.join(destDir, "references", "mock-phone-390x844.png"), png(390, 844));
+      fs.writeFileSync(path.join(destDir, "comparison.md"), `# Comparison\nhead: ${headSha}\n`);
+      fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify({ headSha, captures: ["captures/shell-desktop-1440x900.png"] }));
+    },
+  };
+  const capturingSpawn: ReviewerSpawnFn = async (input) => {
+    seenPrompt = input.prompt;
+    seenCwd = input.cwd;
+    const staged = stagingDirFor(input.cwd);
+    try {
+      spawnBytes.desktop = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-desktop-1440x900.png"));
+    } catch {
+      spawnBytes.desktop = null;
+    }
+    try {
+      spawnBytes.phone = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-phone-390x844.png"));
+    } catch {
+      spawnBytes.phone = null;
+    }
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, { spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+  );
+  await pump(1);
+
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  const desktopBytesAtSpawn = spawnBytes.desktop;
+  const phoneBytesAtSpawn = spawnBytes.phone;
+  assert.ok(desktopBytesAtSpawn, "desktop PNG readable at staged path during review (pre-fix reviewer path stages no Tack bundle)");
+  assert.ok(phoneBytesAtSpawn, "phone PNG readable at staged path during review (pre-fix reviewer path stages no Tack bundle)");
+  assert.deepEqual([...desktopBytesAtSpawn!.subarray(0, 8)], [...PNG_MAGIC], "desktop PNG bytes readable at staged path during review");
+  assert.equal(desktopBytesAtSpawn!.readUInt32BE(16), 1440, "desktop IHDR width at staged path");
+  assert.equal(desktopBytesAtSpawn!.readUInt32BE(20), 900, "desktop IHDR height at staged path");
+  assert.deepEqual([...phoneBytesAtSpawn!.subarray(0, 8)], [...PNG_MAGIC], "phone PNG bytes readable at staged path during review");
+  assert.equal(phoneBytesAtSpawn!.readUInt32BE(16), 390, "phone IHDR width at staged path");
+  assert.equal(phoneBytesAtSpawn!.readUInt32BE(20), 844, "phone IHDR height at staged path");
+  for (const needle of [
+    "989",
+    `v5-shell-screenshots-${headSha}`,
+    "1440x900",
+    "390x844",
+    "comparison.md",
+    "manifest.json",
+    path.join(seenCwd, ".agent-dealer-visual", "tack-visual"),
+  ]) {
+    assert.ok(seenPrompt.includes(needle), `reviewer prompt names ${needle}`);
+  }
+  assert.match(seenPrompt, /390x844.*375px|375px.*390x844/is);
+  // Supplemental only: legacy record stays not_applicable and no legacy hold.
+  const tackRecords = listArtifactsForIssue(issueId).filter((a) => a.kind === "tack_visual_evidence");
+  assert.equal(tackRecords.length, 1);
+  assert.equal(JSON.parse(tackRecords[0]!.contentJson!).state, "available");
+  assert.equal(readVisualEvidenceHold(issueId, headSha), null, "Tack 390x844 evidence never satisfies or creates the legacy 375px gate");
+  // Cleanup after review.
+  assert.equal(fs.existsSync(path.join(seenCwd, ".agent-dealer-visual")), false, "staged Tack evidence cleaned up after review");
+  assert.equal(fs.existsSync(seenCwd), false, "reviewer worktree removed after review");
+});
+
+// NOT-1578 repair (base-compatible behavioral seam): drives ONLY the
+// pre-existing `runReviewerEffect` + `visualEvidenceFetcher` seams. On the
+// pre-fix reviewer path no Tack section reaches the prompt at all, so these
+// corrupt-bundle assertions fail on the original behavior — reviewers got
+// no exact-head screenshots and no unavailable-evidence explanation — not
+// on a missing new function. Each fault must be `unavailable` with a
+// factual reason, stage nothing, and route the gap to CI/operator.
+test("NOT-1578: corrupt Tack bundles reach the reviewer as unavailable evidence, never as screenshots", async () => {
+  const { readVisualEvidenceHold, reviewerVisualStagingDir: stagingDirFor } = await import("./reviewer-visual-evidence.js");
+  const MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const crcTable = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t;
+  })();
+  const crcOf = (buf: Buffer) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, "ascii");
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crcOf(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  };
+  const realPng = (width: number, height: number) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const row = Buffer.alloc(1 + width * 3, 0);
+    return Buffer.concat([MAGIC, chunk("IHDR", ihdr), chunk("IDAT", deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))), chunk("IEND", Buffer.alloc(0))]);
+  };
+  const variants: Array<{ name: string; reason: RegExp; write: (destDir: string, headSha: string) => void }> = [
+    {
+      name: "corrupt signature-only desktop PNG",
+      reason: /not a readable PNG/i,
+      write: (destDir, headSha) => {
+        fs.mkdirSync(path.join(destDir, "captures"), { recursive: true });
+        fs.mkdirSync(path.join(destDir, "references"), { recursive: true });
+        fs.writeFileSync(path.join(destDir, "captures", "shell-desktop-1440x900.png"), Buffer.concat([MAGIC, Buffer.from("not decodable")]));
+        fs.writeFileSync(path.join(destDir, "captures", "shell-phone-390x844.png"), realPng(390, 844));
+        fs.writeFileSync(path.join(destDir, "references", "mock-desktop-1440x900.png"), realPng(1440, 900));
+        fs.writeFileSync(path.join(destDir, "references", "mock-phone-390x844.png"), realPng(390, 844));
+        fs.writeFileSync(path.join(destDir, "comparison.md"), `head: ${headSha}\n`);
+        fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify({ headSha }));
+      },
+    },
+    {
+      name: "JPEG phone capture",
+      reason: /not a readable PNG|must be PNG/i,
+      write: (destDir, headSha) => {
+        fs.mkdirSync(path.join(destDir, "captures"), { recursive: true });
+        fs.mkdirSync(path.join(destDir, "references"), { recursive: true });
+        fs.writeFileSync(path.join(destDir, "captures", "shell-desktop-1440x900.png"), realPng(1440, 900));
+        fs.writeFileSync(path.join(destDir, "captures", "shell-phone-390x844.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+        fs.writeFileSync(path.join(destDir, "references", "mock-desktop-1440x900.png"), realPng(1440, 900));
+        fs.writeFileSync(path.join(destDir, "references", "mock-phone-390x844.png"), realPng(390, 844));
+        fs.writeFileSync(path.join(destDir, "comparison.md"), `head: ${headSha}\n`);
+        fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify({ headSha }));
+      },
+    },
+    {
+      name: "phone-only reference bundle",
+      reason: /1440x900 mock reference|incomplete/i,
+      write: (destDir, headSha) => {
+        fs.mkdirSync(path.join(destDir, "captures"), { recursive: true });
+        fs.mkdirSync(path.join(destDir, "references"), { recursive: true });
+        fs.writeFileSync(path.join(destDir, "captures", "shell-desktop-1440x900.png"), realPng(1440, 900));
+        fs.writeFileSync(path.join(destDir, "captures", "shell-phone-390x844.png"), realPng(390, 844));
+        fs.writeFileSync(path.join(destDir, "references", "mock-phone-390x844.png"), realPng(390, 844));
+        fs.writeFileSync(path.join(destDir, "comparison.md"), `head: ${headSha}\n`);
+        fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify({ headSha }));
+      },
+    },
+  ];
+  for (const variant of variants) {
+    const issueId = await makeIssue({ acceptanceCriteria: "Server-rendered shell matches the v5 mock references at desktop and phone widths." });
+    const github = fakeGithub();
+    const tackSpawn: SpawnFn = async (input) => {
+      fs.mkdirSync(path.join(input.cwd, "src", "web"), { recursive: true });
+      fs.writeFileSync(path.join(input.cwd, "src", "web", "pages.ts"), "export const shellPage = () => '<main>shell</main>';\n");
+      const ciPath = path.join(input.cwd, ".github", "workflows", "ci.yml");
+      fs.mkdirSync(path.dirname(ciPath), { recursive: true });
+      fs.writeFileSync(ciPath, "on: [pull_request]\njobs:\n  visual-shell-screenshots:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: v5-shell-screenshots-${{ github.sha }}\n");
+      git(input.cwd, "add", ".");
+      git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "tack shell page");
+      return { exitCode: 0, transcript: "Implementation conclusion: server-rendered shell page.", logPath: "/dev/null", timedOut: false };
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: tackSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "reviewing", `${variant.name}: test setup did not reach reviewing`);
+    const headSha = getIssue(issueId)!.headSha!;
+    const fetcher = {
+      async findRunForHead(): Promise<never> {
+        throw new Error("gh run list failed: HTTP 404: workflow visual.yml not found on the default branch");
+      },
+      async findRunForHeadForWorkflow({ headSha: runSha }: { cwd: string; workflow: string; headSha: string; repo?: string }) {
+        return { databaseId: 990, headSha: runSha, conclusion: "success", status: "completed" };
+      },
+      async downloadArtifact({ destDir }: { cwd: string; runId: number; name: string; destDir: string }) {
+        fs.mkdirSync(destDir, { recursive: true });
+        variant.write(destDir, headSha);
+      },
+    };
+    let seenPrompt = "";
+    let stagedDuringSpawn = false;
+    const capturingSpawn: ReviewerSpawnFn = async (input) => {
+      seenPrompt = input.prompt;
+      try {
+        stagedDuringSpawn = fs.existsSync(path.join(stagingDirFor(input.cwd), "tack-visual", "captures", "shell-desktop-1440x900.png"));
+      } catch {
+        stagedDuringSpawn = false;
+      }
+      return verdictSpawn({ verdict: "approved" })(input);
+    };
+    registerEffectHandler("reviewer", (ctx) =>
+      runReviewerEffect(ctx, { spawn: capturingSpawn, github, visualEvidenceFetcher: fetcher })
+    );
+    await pump(1);
+    assert.match(seenPrompt, /Tack visual-shell screenshots: unavailable/, `${variant.name}: reviewer prompt explains unavailable Tack evidence (pre-fix prompt had no Tack section)`);
+    assert.match(seenPrompt, variant.reason, `${variant.name}: prompt carries the factual reason`);
+    assert.match(seenPrompt, /operator|CI/i, `${variant.name}: gap routed to CI/operator`);
+    assert.match(seenPrompt, /do not.*speculative|never.*solely for missing|no coding round/i, `${variant.name}: no speculative code change requested`);
+    assert.equal(stagedDuringSpawn, false, `${variant.name}: nothing staged for the reviewer`);
+    const tackRecords = listArtifactsForIssue(issueId).filter((a) => a.kind === "tack_visual_evidence");
+    assert.equal(tackRecords.length, 1, `${variant.name}: one tack_visual_evidence record`);
+    const content = JSON.parse(tackRecords[0]!.contentJson!);
+    assert.equal(content.state, "unavailable", `${variant.name}: recorded unavailable`);
+    assert.match(content.reason ?? "", variant.reason, `${variant.name}: recorded reason`);
+    assert.equal(readVisualEvidenceHold(issueId, headSha), null, `${variant.name}: no legacy 375px hold from Tack evidence`);
+  }
 });
