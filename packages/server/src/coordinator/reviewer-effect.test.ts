@@ -2044,8 +2044,7 @@ test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-hea
 
   let seenPrompt = "";
   let seenCwd = "";
-  let desktopBytesAtSpawn: Buffer | null = null;
-  let phoneBytesAtSpawn: Buffer | null = null;
+  const spawnBytes: { desktop: Buffer | null; phone: Buffer | null } = { desktop: null, phone: null };
   const fetcher = {
     async findRunForHead(): Promise<never> {
       throw new Error("gh run list failed: HTTP 404: workflow visual.yml not found on the default branch");
@@ -2071,14 +2070,14 @@ test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-hea
     seenCwd = input.cwd;
     const staged = stagingDirFor(input.cwd);
     try {
-      desktopBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-desktop-1440x900.png"));
+      spawnBytes.desktop = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-desktop-1440x900.png"));
     } catch {
-      desktopBytesAtSpawn = null;
+      spawnBytes.desktop = null;
     }
     try {
-      phoneBytesAtSpawn = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-phone-390x844.png"));
+      spawnBytes.phone = fs.readFileSync(path.join(staged, "tack-visual", "captures", "shell-phone-390x844.png"));
     } catch {
-      phoneBytesAtSpawn = null;
+      spawnBytes.phone = null;
     }
     return verdictSpawn({ verdict: "approved" })(input);
   };
@@ -2088,6 +2087,8 @@ test("NOT-1578: Tack src/web/pages.ts head without visual.yml delivers exact-hea
   await pump(1);
 
   assert.equal(getIssue(issueId)!.status, "final_review");
+  const desktopBytesAtSpawn = spawnBytes.desktop;
+  const phoneBytesAtSpawn = spawnBytes.phone;
   assert.ok(desktopBytesAtSpawn, "desktop PNG readable at staged path during review (pre-fix reviewer path stages no Tack bundle)");
   assert.ok(phoneBytesAtSpawn, "phone PNG readable at staged path during review (pre-fix reviewer path stages no Tack bundle)");
   assert.deepEqual([...desktopBytesAtSpawn!.subarray(0, 8)], [...PNG_MAGIC], "desktop PNG bytes readable at staged path during review");
