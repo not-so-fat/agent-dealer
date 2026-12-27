@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.10.4 — 2026-12-26
+
+Keep 20 Linear slots free and retry once after archiving on USAGE_LIMIT_EXCEEDED
+
+### Changes
+
+- NOT-1562: agent-dealer: Keep 20 free Linear slots before filing, and archive and retry once on USAGE_LIMIT_EXCEEDED (#448)
+
 ## 1.10.3 — 2026-12-26
 
 Recovery keeps a completed Runner job's ref, and reviewers without a JSON verdict are retried then marked unhealthy
