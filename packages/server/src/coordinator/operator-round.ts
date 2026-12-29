@@ -386,11 +386,17 @@ export function evaluateOperatorHandoff(input: {
   // NOT-1407: pairing ignores any leading setup steps on either run (e.g. a red
   // `git checkout <sha> -- <files> && <cmd>` pairs with a green `<cmd>`); a
   // different test command still never pairs.
+  // NOT-1700: pairing compares the entries' executable `command`s only — the
+  // optional `setup` metadata (base SHA / reverted paths) is ignored, so a red
+  // entry whose setup lives in metadata pairs with the bare passing command.
+  // Trailing prose annotated onto `command` itself never pairs (no arbitrary
+  // shell text is stripped); that hold below tells the reporter to resubmit a
+  // clean pair with setup moved into metadata.
   const passingCommands = (validation?.commands ?? []).filter((c) => c.result === "pass");
   const unpairedExpectedFails = (validation?.commands ?? []).filter(
     (c) =>
       c.result === "expected_fail" &&
-      !passingCommands.some((p) => validationCommandsPair(c.command, p.command))
+      !passingCommands.some((p) => validationCommandsPair(c, p))
   );
   if (
     !validation ||
@@ -406,7 +412,7 @@ export function evaluateOperatorHandoff(input: {
         : unpairedExpectedFails.length > 0
           ? `expected-fail reproduction(s) have no passing run of the same command at the final head (${unpairedExpectedFails
               .map((c) => c.command)
-              .join("; ")})`
+              .join("; ")}); resubmit a clean pair — keep \`command\` to the executable test command only (preserving its path, selector and arguments), move any reproduction setup into separate \`setup\` metadata (baseSha, revertedPaths, description), and pair it with a passing run of that same command at the final head`
           : "local validation did not pass";
     const reason = `Operator round held: ${detail}.`;
     return { kind: "hold", reason, question: `${reason} Resume development, or close the issue?` };

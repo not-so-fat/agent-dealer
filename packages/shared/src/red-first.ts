@@ -123,9 +123,19 @@ function isSegmentSuffix(shorter: string[], longer: string[]): boolean {
  * command run the same test command once any leading setup steps are
  * stripped — e.g. `git checkout <sha> -- <files> && <cmd>` pairs with
  * `<cmd>`. Exact matches pair as before; different test commands never do.
+ *
+ * NOT-1700: entries may also be passed as whole validation-command objects;
+ * only their executable `command` is compared. The optional `setup` metadata
+ * (base SHA / reverted paths describing how the red run was produced) is
+ * ignored for pairing, so command and test target are matched independently
+ * of setup. Trailing prose appended to `command` itself still never pairs —
+ * no arbitrary shell text is stripped to make it match.
  */
-export function validationCommandsPair(expectedFailCommand: string, passCommand: string): boolean {
-  const red = splitCommandChain(expectedFailCommand);
-  const green = splitCommandChain(passCommand);
+export function validationCommandsPair(
+  expectedFailCommand: string | { command: string; setup?: unknown },
+  passCommand: string | { command: string; setup?: unknown }
+): boolean {
+  const red = splitCommandChain(typeof expectedFailCommand === "string" ? expectedFailCommand : expectedFailCommand.command);
+  const green = splitCommandChain(typeof passCommand === "string" ? passCommand : passCommand.command);
   return isSegmentSuffix(red, green) || isSegmentSuffix(green, red);
 }

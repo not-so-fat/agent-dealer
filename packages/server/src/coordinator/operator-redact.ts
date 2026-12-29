@@ -68,6 +68,21 @@ export function redactOperatorReport(report: OperatorRoundReport): OperatorRound
               ...c,
               command: redactSensitive(c.command),
               ...(c.summary !== undefined ? { summary: redactSensitive(c.summary) } : {}),
+              // NOT-1700: setup metadata is operator free text like the rest of
+              // the entry — redact it too so no payload value leaves unredacted.
+              ...(c.setup !== undefined
+                ? {
+                    setup: {
+                      ...(c.setup.baseSha !== undefined
+                        ? { baseSha: redactSensitive(c.setup.baseSha) }
+                        : {}),
+                      revertedPaths: (c.setup.revertedPaths ?? []).map((p) => redactSensitive(p)),
+                      ...(c.setup.description !== undefined
+                        ? { description: redactSensitive(c.setup.description) }
+                        : {}),
+                    },
+                  }
+                : {}),
             })),
           },
         }
