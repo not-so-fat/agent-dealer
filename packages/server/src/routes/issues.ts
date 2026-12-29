@@ -46,6 +46,10 @@ import { latestSessionFailureForIssue } from "../coordinator/latest-failure.js";
 import { getIssueExecutionAnalysis } from "../read-models/execution-analysis.js";
 import { reloadIssueSourceFromLinear } from "../coordinator/source-reload.js";
 import {
+  coordinatorLocalPathOffenseInTaskText,
+  formatCoordinatorLocalPathError,
+} from "../coordinator/coordinator-local-paths.js";
+import {
   discardStaged,
   SourceAttachmentError,
   stageSourceAttachments,
@@ -351,6 +355,16 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
     // agent and why, before any row or staged byte exists.
     const reviewerError = reviewerAssignmentError(input.reviewerAgentId);
     if (reviewerError) return reply.status(400).send({ error: reviewerError });
+    // NOT-1741: reject coordinator-local paths at intake — the same check
+    // `checkIssueReadiness` enforces at start/admission and the spawn-time
+    // self-contained guard enforces at dispatch. Failing here creates no row
+    // (and spends no infra attempt); the diagnostic quotes the offending
+    // substring and suggests a portable placeholder. The Linear ticket text
+    // itself is never rewritten — fix it there and re-import.
+    const localPathOffense = coordinatorLocalPathOffenseInTaskText(input);
+    if (localPathOffense) {
+      return reply.status(400).send({ error: formatCoordinatorLocalPathError(localPathOffense) });
+    }
     // NOT-364: snapshot Linear-hosted files BEFORE any row exists. The
     // From-Linear form sends the lookup-time attachment metadata; every hosted
     // file streams into the staging dir here, so an HTTP failure, timeout, or

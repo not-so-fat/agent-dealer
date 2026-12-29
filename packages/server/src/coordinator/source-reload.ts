@@ -24,6 +24,10 @@ import { getActiveWorkerSessionForIssue } from "../repository/worker-sessions.js
 import { getLinearIssue } from "../adapters/linear-inbox.js";
 import { getTaskSnapshot } from "./commands.js";
 import {
+  coordinatorLocalPathOffenseInTaskText,
+  formatCoordinatorLocalPathError,
+} from "./coordinator-local-paths.js";
+import {
   discardStaged,
   pruneDisusedBlobs,
   pruneUncommittedBlobs,
@@ -58,6 +62,15 @@ export function digestTaskText(text: string | null): string {
  * workflow instance, PR/head/branch, worktree, rounds, counters, and the open
  * action itself are preserved, and a product-scope resume re-freezes the
  * amended text into a new task snapshot.
+ *
+ * NOT-1741: one further narrow exception — an idle `needs_human` issue parked
+ * after its infra budget was exhausted by this guard (open
+ * `policy_escalation`/`attempts_exhausted`, `infraAttempts` at the limit, and
+ * the live task text still quoting a coordinator-local path). Reloading a
+ * corrected Linear description is the recovery path for a ticket imported
+ * before intake rejected such paths; the same running/pending guards apply,
+ * the park stays parked (no resume, no snapshot re-freeze, no counter reset),
+ * and a clean exhausted park or any other park still answers 409.
  */
 function reloadConflict(issue: Issue): string | null {
   if (issue.status === "ready") {
@@ -73,6 +86,27 @@ function reloadConflict(issue: Issue): string | null {
     issue.status === "needs_human" &&
     getActiveWorkflowInstance(issue.id) &&
     findOpenHumanAction(issue.id, "product_scope_decision")
+  ) {
+    if (getActiveWorkerSessionForIssue(issue.id)) {
+      return "Cannot reload the source of an issue with an actively running session";
+    }
+    if (listWorkItemsForIssue(issue.id).some((w) => w.status === "pending" || w.status === "leased")) {
+      return "Cannot reload the source of an issue with pending or leased work";
+    }
+    return null;
+  }
+  // NOT-1741: idle infra-exhausted park whose live task text still quotes a
+  // coordinator-local path (the guard that burned its infra attempts). Only
+  // this park may reload — active work still 409s below, a clean exhausted
+  // park (no local path) is unrelated eligibility and stays 409, and the
+  // reload itself never resumes or starts the issue.
+  if (
+    issue.status === "needs_human" &&
+    getActiveWorkflowInstance(issue.id) &&
+    (findOpenHumanAction(issue.id, "policy_escalation") || findOpenHumanAction(issue.id, "attempts_exhausted")) &&
+    issue.infraAttempts > 0 &&
+    issue.infraAttempts >= issue.maxInfraAttempts &&
+    coordinatorLocalPathOffenseInTaskText(issue)
   ) {
     if (getActiveWorkerSessionForIssue(issue.id)) {
       return "Cannot reload the source of an issue with an actively running session";
@@ -144,6 +178,19 @@ export async function reloadIssueSourceFromLinear(
       return { ok: false, code: 400, error: err.message };
     }
     throw err;
+  }
+
+  // NOT-1741: refreshed Linear text quoting a coordinator-local path fails
+  // reload readiness with the same diagnostic as intake — a 400 naming the
+  // offending substring and a portable replacement, writing nothing. The
+  // Linear ticket text is never redacted or rewritten.
+  const localPathOffense = coordinatorLocalPathOffenseInTaskText({
+    title: nextTitle,
+    description: nextDescription,
+    acceptanceCriteria: nextAcceptanceCriteria,
+  });
+  if (localPathOffense) {
+    return { ok: false, code: 400, error: formatCoordinatorLocalPathError(localPathOffense) };
   }
 
   const prevTitleDigest = digestTaskText(issue.title);

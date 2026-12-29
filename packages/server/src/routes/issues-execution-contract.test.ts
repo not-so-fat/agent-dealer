@@ -1051,3 +1051,140 @@ test("NOT-363: the frozen snapshot after reload contains exactly the refreshed t
   assert.deepStrictEqual(frozenEdited.executionContract, EXPECTED_RELOADED_CONTRACT);
   await app.close();
 });
+
+test("NOT-1741: coordinator-local paths are rejected at intake and a corrected reload rescues the infra-exhausted park", async () => {
+  const { coordinatorLocalPaths } = await import("../coordinator/coordinator-local-paths.js");
+  const { updateIssue, transitionIssue, incrementIssueInfraAttempts } = await import("../repository/issues.js");
+  const { createHumanAction } = await import("../repository/human-actions.js");
+  const { listWorkItemsForIssue } = await import("../repository/work-items.js");
+  const { homeDir, dataDir } = coordinatorLocalPaths();
+  // This file sets AGENT_DEALER_HOME to an isolated temp dir, so the data
+  // directory exercised below is separately configured, not the default
+  // `<home>/.agent-dealer`.
+  assert.notEqual(dataDir, path.join(homeDir, ".agent-dealer"));
+  const app = await buildApp();
+
+  const withRoot = (root: string) =>
+    CONTRACT_DESCRIPTION.replace(
+      "Compile the Planner ticket into a frozen execution contract.",
+      `Work under ${root}/checkout first. Compile the Planner ticket into a frozen execution contract.`
+    );
+
+  // Intake rejects quoted coordinator home AND separately configured data
+  // directory text, naming the offending substring and a portable replacement.
+  for (const root of [homeDir, dataDir]) {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: { title: "Local path intake", description: withRoot(root), ...BASE_AGENTS },
+    });
+    assert.equal(res.statusCode, 400, `${root}: ${res.body}`);
+    const { error } = res.json() as { error: string };
+    assert.ok(error.includes(root), `error names the offending substring ${root}: ${error}`);
+    assert.match(error, /<coordinator home>|\$DEALER_WORKTREES|<dealer-data>/, error);
+  }
+  // Zero issues (hence zero infra attempts) were created by the rejected intakes.
+  const issueCount = getDb().prepare(`SELECT COUNT(*) AS n FROM issues`).get() as { n: number };
+  assert.equal(issueCount.n, 0);
+
+  // Otherwise identical clean text with placeholders is accepted and ready.
+  const cleanDescription = CONTRACT_DESCRIPTION.replace(
+    "Compile the Planner ticket into a frozen execution contract.",
+    "Work under <coordinator home>/checkout and $DEALER_WORKTREES/checkout first. Compile the Planner ticket into a frozen execution contract."
+  );
+  const cleanRes = await app.inject({
+    method: "POST",
+    url: "/api/issues",
+    payload: { title: "Placeholder intake", description: cleanDescription, ...BASE_AGENTS },
+  });
+  assert.equal(cleanRes.statusCode, 200, cleanRes.body);
+  const cleanId = (cleanRes.json() as { id: string }).id;
+  const cleanDetail = (await app.inject({ method: "GET", url: `/api/issues/${cleanId}` })).json() as {
+    readiness: { ok: boolean; missing: string[] };
+  };
+  assert.equal(cleanDetail.readiness.ok, true, JSON.stringify(cleanDetail.readiness));
+
+  // Reload-source also rejects still-dirty refreshed Linear text with 400 and
+  // writes nothing.
+  resetLinearMock(linearNodeForTest(withRoot(dataDir)));
+  const { id: reloadId } = await createLinearIssue(app, { externalId: "linear-uuid-n1741-reload" });
+  const dirtyReload = await app.inject({ method: "POST", url: `/api/issues/${reloadId}/reload-source` });
+  assert.equal(dirtyReload.statusCode, 400, dirtyReload.body);
+  assert.ok(((dirtyReload.json() as { error: string }).error).includes(dataDir));
+  assert.equal(getIssue(reloadId)!.description, CONTRACT_DESCRIPTION);
+
+  // Legacy park: a Linear issue whose (pre-fix) text quoted the coordinator
+  // home, started before the intake check existed, burned its infra budget at
+  // developer start, and parked idle at needs_human/policy_escalation. The
+  // park is assembled from repository primitives (the same rows an exhausted
+  // infra escalation leaves) rather than by driving a failing session — the
+  // observable state is identical and no spawn/health probe runs.
+  const parkCreated = (
+    await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        ...LINEAR_ISSUE_PAYLOAD,
+        externalId: "linear-uuid-n1741-park",
+        maxInfraAttempts: 1,
+      },
+    })
+  ).json() as { id: string };
+  assert.equal(startWorkflow(parkCreated.id).ok, true);
+  for (const item of listWorkItemsForIssue(parkCreated.id).filter((w) => w.status === "pending")) {
+    cancelWorkItem(item.id);
+  }
+  incrementIssueInfraAttempts(parkCreated.id);
+  transitionIssue(parkCreated.id, "needs_human");
+  createHumanAction({
+    issueId: parkCreated.id,
+    workflowInstanceId: getActiveWorkflowInstance(parkCreated.id)!.id,
+    actionType: "policy_escalation",
+    reason: "self_contained_prompt_local_path: infra attempts exhausted at developer start",
+    question: "Retry after correcting the Linear description?",
+    responseOptions: [
+      { choice: "resume", label: "Resume" },
+      { choice: "close", label: "Close" },
+    ],
+  });
+  const parked = getIssue(parkCreated.id)!;
+  assert.equal(parked.status, "needs_human");
+  assert.ok(parked.infraAttempts >= parked.maxInfraAttempts && parked.infraAttempts > 0);
+  assert.ok(listHumanActionsForIssue(parkCreated.id).some((a) => a.actionType === "policy_escalation" && a.status === "open"));
+  // The live row still carries the legacy quoted home path (as imported pre-fix).
+  updateIssue(parkCreated.id, { description: withRoot(homeDir) });
+  const instanceBefore = getActiveWorkflowInstance(parkCreated.id)!;
+
+  // Active work still preserves the 409: pending work blocks the reload.
+  resetLinearMock(linearNodeForTest(RELOADED_DESCRIPTION));
+  const pending = enqueueWorkItem({
+    issueId: parkCreated.id,
+    workflowInstanceId: instanceBefore.id,
+    kind: "developer",
+    round: 1,
+    payload: {},
+    idempotencyKey: `${instanceBefore.id}:test:n1741-pending`,
+  });
+  assert.equal((await app.inject({ method: "POST", url: `/api/issues/${parkCreated.id}/reload-source` })).statusCode, 409);
+  cancelWorkItem(pending.id);
+
+  // Corrected Linear text now reloads on the same parked issue: HTTP 200,
+  // refreshed contract, still parked and not started, no infra attempt spent.
+  const infraBefore = getIssue(parkCreated.id)!.infraAttempts;
+  const res = await app.inject({ method: "POST", url: `/api/issues/${parkCreated.id}/reload-source` });
+  assert.equal(res.statusCode, 200, res.body);
+  const reloaded = res.json() as { description: string; executionContract: unknown; status: string };
+  assert.equal(reloaded.description, RELOADED_DESCRIPTION);
+  assert.deepStrictEqual(reloaded.executionContract, EXPECTED_RELOADED_CONTRACT);
+  assert.equal(reloaded.status, "needs_human");
+  const after = getIssue(parkCreated.id)!;
+  assert.equal(after.infraAttempts, infraBefore);
+  assert.equal(after.status, "needs_human");
+  assert.equal(getActiveWorkflowInstance(parkCreated.id)!.id, instanceBefore.id);
+  assert.ok(listHumanActionsForIssue(parkCreated.id).some((a) => a.actionType === "policy_escalation" && a.status === "open"));
+  const afterDetail = (await app.inject({ method: "GET", url: `/api/issues/${parkCreated.id}` })).json() as {
+    readiness: { ok: boolean };
+  };
+  assert.equal(afterDetail.readiness.ok, true, "corrected text passes clean path validation");
+  await app.close();
+});

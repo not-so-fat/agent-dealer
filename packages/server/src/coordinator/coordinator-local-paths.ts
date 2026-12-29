@@ -48,3 +48,69 @@ export function redactCoordinatorLocalPaths(text: string): string {
   }
   return out;
 }
+
+export interface CoordinatorLocalPathOffense {
+  /** Human label for the forbidden directory, matching the spawn guard. */
+  label: string;
+  /** The exact offending substring found in the text (the directory itself). */
+  substring: string;
+  /** Portable placeholder suggested in place of the substring. */
+  replacement: string;
+}
+
+/**
+ * NOT-1741: find the first coordinator-local path quoted in `text`, using the
+ * same `includes` semantics as `assertSelfContainedPrompt` (runner-spawn.ts)
+ * and the same directories `coordinatorLocalPaths` resolves for redaction.
+ * The data directory is checked first because it usually lives under the
+ * home directory, so a data-dir path reports as the more specific directory.
+ * An empty or root (`/`) directory never matches — `/` prefixes every
+ * absolute path, as in redaction above.
+ */
+export function findCoordinatorLocalPathOffense(
+  text: string | null | undefined,
+  dirs: { homeDir: string; dataDir: string } = coordinatorLocalPaths()
+): CoordinatorLocalPathOffense | null {
+  if (!text) return null;
+  const candidates: Array<{ label: string; dir: string; replacement: string }> = [
+    { label: "Dealer's data directory", dir: dirs.dataDir, replacement: "$DEALER_WORKTREES" },
+    { label: "the coordinator home directory", dir: dirs.homeDir, replacement: "<coordinator home>" },
+  ];
+  for (const { label, dir, replacement } of candidates) {
+    if (dir && dir !== "/" && text.includes(dir)) {
+      return { label, substring: dir, replacement };
+    }
+  }
+  return null;
+}
+
+export interface TaskTextLike {
+  title?: string | null;
+  description?: string | null;
+  acceptanceCriteria?: string | null;
+}
+
+/** First coordinator-local path offense across the task-text fields, with its field. */
+export function coordinatorLocalPathOffenseInTaskText(
+  fields: TaskTextLike,
+  dirs: { homeDir: string; dataDir: string } = coordinatorLocalPaths()
+): (CoordinatorLocalPathOffense & { field: string }) | null {
+  for (const field of ["title", "description", "acceptanceCriteria"] as const) {
+    const offense = findCoordinatorLocalPathOffense(fields[field], dirs);
+    if (offense) return { ...offense, field };
+  }
+  return null;
+}
+
+/**
+ * Actionable intake diagnostic: names the field, quotes the offending
+ * substring, and suggests a portable replacement. The original ticket text
+ * is never rewritten — the operator fixes it in Linear (or edits it here)
+ * and re-imports/reloads.
+ */
+export function formatCoordinatorLocalPathError(
+  offense: CoordinatorLocalPathOffense & { field?: string }
+): string {
+  const where = offense.field ? `Task text in ${offense.field}` : "Task text";
+  return `${where} contains the coordinator-local path "${offense.substring}" (${offense.label}) — replace it with a portable placeholder such as ${offense.replacement}, <coordinator home>, or $DEALER_WORKTREES before dispatch; a self-contained job may run on any node and cannot resolve this coordinator's path`;
+}

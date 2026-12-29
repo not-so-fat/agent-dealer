@@ -70,6 +70,10 @@ import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
 import { normalizeReviewerResult } from "./reviewer-result.js";
+import {
+  coordinatorLocalPathOffenseInTaskText,
+  formatCoordinatorLocalPathError,
+} from "./coordinator-local-paths.js";
 import { getAgent, listAgents, reviewerAssignmentError } from "../repository/agents.js";
 import { activeRuntimeCap } from "../repository/runtime-availability.js";
 import { resolveCapacityAvailability } from "../capacity/capacity-account.js";
@@ -754,6 +758,16 @@ export function checkIssueReadiness(issue: Issue): IssueReadiness {
   }
   if (!issue.acceptanceCriteria || !issue.acceptanceCriteria.trim()) {
     missing.push("acceptance criteria");
+  }
+  // NOT-1741: task text quoting this coordinator's home or Dealer data
+  // directory can never become a self-contained prompt (the spawn-time
+  // `assertSelfContainedPrompt` guard, NOT-1452). Fail readiness here — at
+  // start/admission, before any developer attempt is dispatched or infra
+  // budget spent — with the offending substring and a portable replacement.
+  // The stored ticket text is preserved verbatim; nothing is redacted.
+  const localPathOffense = coordinatorLocalPathOffenseInTaskText(issue);
+  if (localPathOffense) {
+    missing.push(formatCoordinatorLocalPathError(localPathOffense));
   }
   return { ok: missing.length === 0, missing };
 }
