@@ -523,6 +523,40 @@ export function setMergePrForTests(fn: MergePr | null): void {
   mergePrImpl = fn ?? realMergePr;
 }
 
+/** NOT-1739: a PR as the landing lane reads it (`gh pr view`). The seam lives
+ * here (a pre-existing module) so route/integration tests can inject a fake
+ * PR read through the same test-hook surface as the merge fake above. */
+export interface LandingPrView {
+  state: string;
+  headSha: string;
+  headRefName: string;
+  baseRefName: string;
+  url: string;
+  /** The PR's head repository, resolved before acceptance. A fork PR's head
+   * branch lives in the fork — the landing records this URL durably and the
+   * sync fetches/pushes the head branch through it, never through the base
+   * repository's origin (where a same-named branch may be unrelated).
+   * Absent on test fakes = same-repo. */
+  isCrossRepository?: boolean;
+  headRepositoryUrl?: string;
+  headRepositoryNameWithOwner?: string;
+  maintainerCanModify?: boolean;
+}
+
+export type LandingPrLookup = (opts: { cwd: string; prNumber: number }) => Promise<LandingPrView | null>;
+
+let landingPrLookupOverride: LandingPrLookup | null = null;
+
+/** Test hook — inject a fake PR read so route/integration tests never shell out to `gh`. */
+export function setLandingPrLookupForTests(fn: LandingPrLookup | null): void {
+  landingPrLookupOverride = fn;
+}
+
+/** The injected landing PR lookup, or null when production `gh` reads apply. */
+export function getLandingPrLookupForTests(): LandingPrLookup | null {
+  return landingPrLookupOverride;
+}
+
 type ReadyCiGateFn = (opts: ReadyCiGateOpts) => Promise<ReadyCiOutcome>;
 let readyCiGateOverride: ReadyCiGateFn | null = null;
 

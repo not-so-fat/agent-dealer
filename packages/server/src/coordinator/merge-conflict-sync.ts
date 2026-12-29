@@ -1520,27 +1520,37 @@ async function cleanupSyncCheckout(repoPath: string, syncPath: string): Promise<
 
 /** NOT-1739: remote name for a fork PR's head repository inside the base
  * clone. The sync fetches and pushes the PR branch through this remote —
- * never `origin`, where a same-named base branch may be an unrelated branch. */
+ * never `origin`, where a same-named base branch may be an unrelated branch.
+ * NOT-1739 (repair round 3): the name is per-issue, not one shared remote —
+ * a second fork landing can never repoint the remote an earlier fork turn
+ * is fetching/pushing through, even outside the serialized lane turn. */
 export const LANDING_HEAD_REMOTE_NAME = "dealer-head";
 
-/** Point the clone's head remote at `url` (add once, then keep it pointed at
+/** The isolated head-remote name for one issue's fork PR (see above). */
+export function landingHeadRemoteName(issueId: string): string {
+  const safe = issueId.replace(/[^A-Za-z0-9_-]/g, "-");
+  return `${LANDING_HEAD_REMOTE_NAME}-${safe || "issue"}`;
+}
+
+/** Point the clone's per-issue head remote at `url` (add once, then keep it pointed at
  * the resolved fork). Returns an error string, or null when configured. */
 async function ensureHeadRemote(
   repoPath: string,
   url: string,
-  timeoutMs: number
+  timeoutMs: number,
+  remoteName: string
 ): Promise<string | null> {
   try {
     let exists = true;
     try {
-      await gitExecImpl(["remote", "get-url", LANDING_HEAD_REMOTE_NAME], { cwd: repoPath, timeoutMs });
+      await gitExecImpl(["remote", "get-url", remoteName], { cwd: repoPath, timeoutMs });
     } catch {
       exists = false;
     }
     if (exists) {
-      await gitExecImpl(["remote", "set-url", LANDING_HEAD_REMOTE_NAME, url], { cwd: repoPath, timeoutMs });
+      await gitExecImpl(["remote", "set-url", remoteName, url], { cwd: repoPath, timeoutMs });
     } else {
-      await gitExecImpl(["remote", "add", LANDING_HEAD_REMOTE_NAME, url], { cwd: repoPath, timeoutMs });
+      await gitExecImpl(["remote", "add", remoteName, url], { cwd: repoPath, timeoutMs });
     }
     return null;
   } catch (err) {
@@ -1763,9 +1773,9 @@ export async function runMergeConflictSync(opts: {
   // and push it through the resolved head remote — never origin, where the
   // same-named branch may be unrelated (and its tip here is verified
   // against the approved head below before anything merges onto it).
-  const headRemote = opts.headRemoteUrl ? LANDING_HEAD_REMOTE_NAME : "origin";
+  const headRemote = opts.headRemoteUrl ? landingHeadRemoteName(opts.issueId) : "origin";
   if (opts.headRemoteUrl) {
-    const remoteError = await ensureHeadRemote(repoPath, opts.headRemoteUrl, timeoutMs);
+    const remoteError = await ensureHeadRemote(repoPath, opts.headRemoteUrl, timeoutMs, headRemote);
     if (remoteError) {
       return skip(`could not configure the head repository remote (${opts.headRemoteUrl}): ${remoteError}`);
     }
@@ -1922,6 +1932,29 @@ export async function runMergeConflictSync(opts: {
       await abandonSyncCheckout();
       return failed(`merge failed: ${mergeError.message}`);
     }
+    // NOT-1739 (repair round 3): a landing request runs no developer round,
+    // so ANY conflicting base merge holds here — naming the files, pushing
+    // nothing — before golden regeneration gets a chance to resolve it.
+    // A golden-only textual conflict is still a conflicting landing sync:
+    // regenerating traces and pushing would land a head the vouched-for
+    // landing never named, contrary to the landing contract. Non-landing
+    // syncs keep the NOT-1537/NOT-1717 regeneration flow below.
+    if (opts.holdOnConflict === true) {
+      await abandonSyncCheckout();
+      auditSync(auditInput, "conflict_hold", { files: unmerged, baseSha: base.sha });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ` +
+          `the latest ${opts.baseBranch} ${base.sha} conflicts with the PR head ` +
+          `(conflicting files: ${formatFileList(unmerged)}), so the landing holds for a human. ` +
+          `No push was made and no repair round was queued. The PR stays unmerged.`,
+        evidence: {
+          ...escalationEvidence,
+          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
+        },
+      };
+    }
     // NOT-1537: agent-box golden-only conflicts resolve here by regenerating
     // the declared traces with the helper from the trusted pinned base —
     // no repair round is spent and the merge below flows through the same
@@ -1965,25 +1998,8 @@ export async function runMergeConflictSync(opts: {
         headSha: await revParseHead(syncPath).catch(() => null),
       });
     }
-    // NOT-1739: a landing request runs no developer round, so a conflicting
-    // sync holds here — naming the files, pushing nothing — instead of
-    // committing a marked merge for a repair round that must never run.
-    if (golden.kind !== "resolved" && opts.holdOnConflict === true) {
-      await abandonSyncCheckout();
-      auditSync(auditInput, "conflict_hold", { files: unmerged, baseSha: base.sha });
-      return {
-        outcome: "escalate",
-        reason:
-          `${lead} ` +
-          `the latest ${opts.baseBranch} ${base.sha} conflicts with the PR head ` +
-          `(conflicting files: ${formatFileList(unmerged)}), so the landing holds for a human. ` +
-          `No push was made and no repair round was queued. The PR stays unmerged.`,
-        evidence: {
-          ...escalationEvidence,
-          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
-        },
-      };
-    }
+    // NOT-1739: the landing hold for a conflicting sync already returned
+    // above (repair round 3), before golden regeneration could resolve it.
     // Clean stale-base re-sync: past the one post-approval update only a
     // conflict-free base merge may sync. A conflict holds for a human exactly
     // like the spent budget did — no marked merge, no repair round, no push.

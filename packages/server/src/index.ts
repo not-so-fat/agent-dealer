@@ -19,7 +19,6 @@ import { registerRoutes } from "./routes/index.js";
 import { registerIssueRoutes } from "./routes/issues.js";
 import { registerQueueRoutes } from "./routes/queue.js";
 import { registerHumanActionRoutes } from "./routes/human-actions.js";
-import { registerLandingRoutes } from "./routes/landings.js";
 import { registerExecutionAnalysisRoutes } from "./routes/execution-analysis.js";
 import { registerExecutionReportRoutes } from "./routes/execution-report.js";
 import { registerRepositoryMappingsRoutes } from "./routes/repository-mappings.js";
@@ -130,7 +129,6 @@ async function main(): Promise<void> {
   await registerIssueRoutes(app);
   await registerQueueRoutes(app);
   await registerHumanActionRoutes(app);
-  await registerLandingRoutes(app);
   await registerExecutionAnalysisRoutes(app);
   await registerExecutionReportRoutes(app);
   await registerRepositoryMappingsRoutes(app);

@@ -28,8 +28,13 @@ import {
   startWorkflowInstance,
 } from "../repository/workflow-events.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
-import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval, resolveAutoMergeCwd } from "./auto-merge.js";
-import { LANDING_HEAD_REMOTE_NAME } from "./merge-conflict-sync.js";
+import {
+  AUTO_MERGE_INTENT,
+  finalizeAutoMerge,
+  getLandingPrLookupForTests,
+  recordMergeApproval,
+  resolveAutoMergeCwd,
+} from "./auto-merge.js";
 import { isPureStaleBaseMergeFailureHold } from "./stale-base-merge-hold.js";
 import { getWorkflow } from "./workflows/registry.js";
 import { DEV_REVIEWER_V1_VERSION } from "./workflows/dev-reviewer-v1.js";
@@ -45,31 +50,12 @@ export interface LandingRequestInput {
   requestedBy: string;
 }
 
-export interface LandingPrView {
-  state: string;
-  headSha: string;
-  headRefName: string;
-  baseRefName: string;
-  url: string;
-  /** NOT-1739 (repair round 2): the PR's head repository, resolved before
-   * acceptance. A fork PR's head branch lives in the fork — the landing
-   * records this URL durably and the sync fetches/pushes the head branch
-   * through it, never through the base repository's origin (where a
-   * same-named branch may be unrelated). Absent on test fakes = same-repo. */
-  isCrossRepository?: boolean;
-  headRepositoryUrl?: string;
-  headRepositoryNameWithOwner?: string;
-  maintainerCanModify?: boolean;
-}
-
-export type LandingPrLookup = (opts: { cwd: string; prNumber: number }) => Promise<LandingPrView | null>;
-
-let landingPrLookupOverride: LandingPrLookup | null = null;
-
-/** Test hook — inject a fake PR read so route/integration tests never shell out to `gh`. */
-export function setLandingPrLookupForTests(fn: LandingPrLookup | null): void {
-  landingPrLookupOverride = fn;
-}
+// NOT-1739 (repair round 3): the PR-view shape and its test seam live in
+// auto-merge.ts (a pre-existing module) so tests reach the landing behavior
+// through the lane's established seams instead of importing this module.
+export type { LandingPrLookup, LandingPrView } from "./auto-merge.js";
+export { setLandingPrLookupForTests } from "./auto-merge.js";
+import type { LandingPrView } from "./auto-merge.js";
 
 async function productionLandingPrLookup(opts: { cwd: string; prNumber: number }): Promise<LandingPrView | null> {
   const { stdout } = await run(
@@ -181,34 +167,22 @@ function resolveForkHead(
 }
 
 /**
- * Fetch a fork PR's head branch into the base clone (through the same
- * {@link LANDING_HEAD_REMOTE_NAME} remote the sync uses) so the finalize's
- * ancestry gate can see the head objects. Best-effort: a failed fetch
- * leaves the gate to fail closed at finalize instead of guessing.
+ * Fetch a fork PR's head branch into the base clone so the finalize's
+ * ancestry gate can see the head objects. NOT-1739 (repair round 3): this
+ * runs BEFORE the landing registers its finalize on the per-repository
+ * queue, so it must never touch shared clone state a concurrently running
+ * fork finalize is using. It therefore fetches by the resolved head
+ * repository URL directly (`git fetch <url> <branch>`) — an isolated,
+ * per-operation read that creates/repoints no remote. The sync inside the
+ * lane turn configures its own per-issue head remote (see
+ * merge-conflict-sync.ts) for the authoritative fetch/push. Best-effort:
+ * a failed fetch leaves the gate to fail closed at finalize instead of
+ * guessing.
  */
 async function fetchForkHead(cwd: string, headRemoteUrl: string, branch: string): Promise<void> {
   try {
-    let exists = true;
-    try {
-      await run("git", ["remote", "get-url", LANDING_HEAD_REMOTE_NAME], { cwd, encoding: "utf8", timeout: 20_000 });
-    } catch {
-      exists = false;
-    }
-    if (exists) {
-      await run("git", ["remote", "set-url", LANDING_HEAD_REMOTE_NAME, headRemoteUrl], {
-        cwd,
-        encoding: "utf8",
-        timeout: 20_000,
-      });
-    } else {
-      await run("git", ["remote", "add", LANDING_HEAD_REMOTE_NAME, headRemoteUrl], {
-        cwd,
-        encoding: "utf8",
-        timeout: 20_000,
-      });
-    }
     if (branch) {
-      await run("git", ["fetch", LANDING_HEAD_REMOTE_NAME, branch], { cwd, encoding: "utf8", timeout: 20_000 });
+      await run("git", ["fetch", headRemoteUrl, branch], { cwd, encoding: "utf8", timeout: 20_000 });
     }
   } catch {
     // Best-effort — the finalize gate fails closed on unseeable objects.
@@ -257,8 +231,9 @@ export async function requestLanding(input: LandingRequestInput): Promise<Landin
 
   let pr: LandingPrView | null;
   try {
-    pr = landingPrLookupOverride
-      ? await landingPrLookupOverride({ cwd: resolved.cwd, prNumber: input.prNumber })
+    const fakeLookup = getLandingPrLookupForTests();
+    pr = fakeLookup
+      ? await fakeLookup({ cwd: resolved.cwd, prNumber: input.prNumber })
       : await productionLandingPrLookup({ cwd: resolved.cwd, prNumber: input.prNumber });
   } catch (err) {
     throw new LandingRefusal(
