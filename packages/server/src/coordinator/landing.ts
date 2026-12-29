@@ -29,6 +29,7 @@ import {
 } from "../repository/workflow-events.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
 import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval, resolveAutoMergeCwd } from "./auto-merge.js";
+import { LANDING_HEAD_REMOTE_NAME } from "./merge-conflict-sync.js";
 import { isPureStaleBaseMergeFailureHold } from "./stale-base-merge-hold.js";
 import { getWorkflow } from "./workflows/registry.js";
 import { DEV_REVIEWER_V1_VERSION } from "./workflows/dev-reviewer-v1.js";
@@ -50,6 +51,15 @@ export interface LandingPrView {
   headRefName: string;
   baseRefName: string;
   url: string;
+  /** NOT-1739 (repair round 2): the PR's head repository, resolved before
+   * acceptance. A fork PR's head branch lives in the fork — the landing
+   * records this URL durably and the sync fetches/pushes the head branch
+   * through it, never through the base repository's origin (where a
+   * same-named branch may be unrelated). Absent on test fakes = same-repo. */
+  isCrossRepository?: boolean;
+  headRepositoryUrl?: string;
+  headRepositoryNameWithOwner?: string;
+  maintainerCanModify?: boolean;
 }
 
 export type LandingPrLookup = (opts: { cwd: string; prNumber: number }) => Promise<LandingPrView | null>;
@@ -64,7 +74,13 @@ export function setLandingPrLookupForTests(fn: LandingPrLookup | null): void {
 async function productionLandingPrLookup(opts: { cwd: string; prNumber: number }): Promise<LandingPrView | null> {
   const { stdout } = await run(
     "gh",
-    ["pr", "view", String(opts.prNumber), "--json", "headRefOid,state,baseRefName,headRefName,url"],
+    [
+      "pr",
+      "view",
+      String(opts.prNumber),
+      "--json",
+      "headRefOid,state,baseRefName,headRefName,url,headRepository,headRepositoryOwner,isCrossRepository,maintainerCanModify",
+    ],
     { cwd: opts.cwd, encoding: "utf8", timeout: 20_000 }
   );
   const parsed = JSON.parse(stdout) as {
@@ -73,14 +89,31 @@ async function productionLandingPrLookup(opts: { cwd: string; prNumber: number }
     baseRefName?: unknown;
     headRefName?: unknown;
     url?: unknown;
+    headRepository?: unknown;
+    headRepositoryOwner?: unknown;
+    isCrossRepository?: unknown;
+    maintainerCanModify?: unknown;
   };
   if (typeof parsed.headRefOid !== "string" || !parsed.headRefOid || typeof parsed.state !== "string") return null;
+  // NOT-1739 (repair round 2): resolve the head repository before the
+  // landing is accepted — for a fork PR the branch lives in the fork, and
+  // `headRepository`/`isCrossRepository` are the only fields that say so.
+  const headRepo =
+    parsed.headRepository && typeof parsed.headRepository === "object"
+      ? (parsed.headRepository as { nameWithOwner?: unknown; url?: unknown })
+      : null;
   return {
     state: parsed.state,
     headSha: parsed.headRefOid,
     headRefName: typeof parsed.headRefName === "string" ? parsed.headRefName : "",
     baseRefName: typeof parsed.baseRefName === "string" && parsed.baseRefName ? parsed.baseRefName : "main",
     url: typeof parsed.url === "string" ? parsed.url : "",
+    isCrossRepository: parsed.isCrossRepository === true,
+    headRepositoryNameWithOwner:
+      typeof headRepo?.nameWithOwner === "string" && headRepo.nameWithOwner ? headRepo.nameWithOwner : undefined,
+    headRepositoryUrl:
+      typeof headRepo?.url === "string" && headRepo.url ? headRepo.url : undefined,
+    maintainerCanModify: parsed.maintainerCanModify === true,
   };
 }
 
@@ -108,6 +141,77 @@ function normalizeLandingRepo(repoRaw: string): string | null {
     return parseGitHubRepoInput(trimmed).identity;
   } catch {
     return null;
+  }
+}
+
+/**
+ * NOT-1739 (repair round 2): resolve a PR's head repository before the
+ * landing is accepted. Same-repository PRs resolve to no head remote
+ * (today's origin path). A fork PR resolves to its head repository URL —
+ * recorded durably on the landing event and handed to the sync, which
+ * fetches/pushes the head branch there instead of origin. A cross-
+ * repository PR whose head repository cannot be resolved is refused
+ * (409, no issue, nothing pushed) rather than accepted onto a guessed
+ * branch in the base repository.
+ */
+function resolveForkHead(
+  pr: LandingPrView,
+  storedRepo: string
+): { isFork: false; headRemoteUrl: null } | { isFork: true; headRemoteUrl: string } {
+  const identityOf = (value: string | undefined): string | null => {
+    if (!value) return null;
+    try {
+      return parseGitHubRepoInput(value).identity.toLowerCase();
+    } catch {
+      return null;
+    }
+  };
+  const headIdentity =
+    identityOf(pr.headRepositoryNameWithOwner ? `github.com/${pr.headRepositoryNameWithOwner}` : undefined) ??
+    identityOf(pr.headRepositoryUrl);
+  const storedIdentity = identityOf(storedRepo);
+  const isFork =
+    pr.isCrossRepository === true ||
+    (headIdentity !== null && storedIdentity !== null && headIdentity !== storedIdentity);
+  if (!isFork) return { isFork: false, headRemoteUrl: null };
+  const url =
+    pr.headRepositoryUrl?.trim() ||
+    (pr.headRepositoryNameWithOwner ? `https://github.com/${pr.headRepositoryNameWithOwner}.git` : "");
+  return { isFork: true, headRemoteUrl: url };
+}
+
+/**
+ * Fetch a fork PR's head branch into the base clone (through the same
+ * {@link LANDING_HEAD_REMOTE_NAME} remote the sync uses) so the finalize's
+ * ancestry gate can see the head objects. Best-effort: a failed fetch
+ * leaves the gate to fail closed at finalize instead of guessing.
+ */
+async function fetchForkHead(cwd: string, headRemoteUrl: string, branch: string): Promise<void> {
+  try {
+    let exists = true;
+    try {
+      await run("git", ["remote", "get-url", LANDING_HEAD_REMOTE_NAME], { cwd, encoding: "utf8", timeout: 20_000 });
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      await run("git", ["remote", "set-url", LANDING_HEAD_REMOTE_NAME, headRemoteUrl], {
+        cwd,
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+    } else {
+      await run("git", ["remote", "add", LANDING_HEAD_REMOTE_NAME, headRemoteUrl], {
+        cwd,
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+    }
+    if (branch) {
+      await run("git", ["fetch", LANDING_HEAD_REMOTE_NAME, branch], { cwd, encoding: "utf8", timeout: 20_000 });
+    }
+  } catch {
+    // Best-effort — the finalize gate fails closed on unseeable objects.
   }
 }
 
@@ -178,6 +282,26 @@ export async function requestLanding(input: LandingRequestInput): Promise<Landin
     );
   }
 
+  // NOT-1739 (repair round 2): resolve the head repository before
+  // accepting. A fork PR's branch lives in the fork — accepting it as a
+  // base-repository branch would sync (and push) a same-named base branch
+  // or hold after acceptance. Unresolvable fork head = refusal, no issue.
+  const fork = resolveForkHead(pr, storedRepo);
+  if (fork.isFork && !fork.headRemoteUrl) {
+    throw new LandingRefusal(
+      409,
+      `PR #${input.prNumber} in ${input.repo} is a fork PR whose head repository could not be resolved, so Dealer cannot sync its head branch safely; nothing was landed.`
+    );
+  }
+  const forkPayload = fork.isFork
+    ? {
+        isCrossRepository: true,
+        headRepository: pr.headRepositoryNameWithOwner ?? null,
+        headRemoteUrl: fork.headRemoteUrl,
+        maintainerCanModify: pr.maintainerCanModify ?? null,
+      }
+    : {};
+
   const existing = findLiveIssueForPr(storedRepo, input.prNumber);
   if (existing) {
     // Already Dealer's PR: no second issue. Only a stale-base merge-failure
@@ -221,6 +345,7 @@ export async function requestLanding(input: LandingRequestInput): Promise<Landin
               expectedHeadSha: input.expectedHeadSha,
               requestedBy: input.requestedBy,
               created: false,
+              ...forkPayload,
             },
           });
           transitionIssue(existing.id, "final_review", {
@@ -229,6 +354,7 @@ export async function requestLanding(input: LandingRequestInput): Promise<Landin
             headSha: input.expectedHeadSha,
           });
         })();
+        if (fork.isFork) await fetchForkHead(resolved.cwd, fork.headRemoteUrl, pr!.headRefName);
         kickFinalize(existing.id);
       }
     }
@@ -310,10 +436,12 @@ export async function requestLanding(input: LandingRequestInput): Promise<Landin
         expectedHeadSha: input.expectedHeadSha,
         requestedBy: input.requestedBy,
         created: true,
+        ...forkPayload,
       },
     });
   })();
 
+  if (fork.isFork) await fetchForkHead(resolved.cwd, fork.headRemoteUrl, pr!.headRefName);
   kickFinalize(issue.id);
   return { issueId: issue.id, created: true };
 }

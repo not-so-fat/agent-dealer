@@ -25,6 +25,8 @@ const {
   setVisualEvidenceFetcherForTests,
   setSpeculativeStackCiForTests: setSpeculativeStackCiForTests1543,
   clearFinalizeInflightForTests,
+  isAutoMergeInFlight,
+  waitingFinalizeIssueIdsForTests,
 } = await import("./auto-merge.js");
 const { managedRepoPath } = await import("../adapters/managed-repo.js");
 const { setLandingPrLookupForTests } = await import("./landing.js");
@@ -5693,6 +5695,15 @@ async function poll1739Status(issueId: string, status: string): Promise<void> {
   }
 }
 
+/** Poll a real condition (~10ms) with a loud deadline — never a fixed sleep. */
+async function poll1739Condition(label: string, check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 function git1739(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
@@ -5936,13 +5947,17 @@ test("NOT-1739: one lane per repository — a landing does no base work behind a
       requestedBy: "op",
     });
     assert.equal(land43.created, true);
-    const until = Date.now() + 300;
-    while (Date.now() < until) {
-      assert.equal(git1739(origin1, "rev-parse", "land-43"), tip43Before, "landing did base work behind the waiting finalize");
-      assert.equal(getIssue(land43.issueId)!.status, "final_review");
-      assert.ok(!mergeCalls.some((m) => m.number === 43), "landing attempted a merge behind the waiting finalize");
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    // Condition-based negative proof (no fixed window): poll until the
+    // landing's finalize is observably registered and WAITING behind the
+    // first finalize on repo1's queue — registration is the real condition
+    // that gives its finalize every chance short of the first releasing.
+    // While it waits there, it must have done no base work at all.
+    await poll1739Condition("landing finalize queued behind the first", () =>
+      waitingFinalizeIssueIdsForTests().includes(land43.issueId)
+    );
+    assert.equal(git1739(origin1, "rev-parse", "land-43"), tip43Before, "landing did base work behind the waiting finalize");
+    assert.equal(getIssue(land43.issueId)!.status, "final_review");
+    assert.ok(!mergeCalls.some((m) => m.number === 43), "landing attempted a merge behind the waiting finalize");
 
     release();
     const first = await firstPromise;
@@ -5996,8 +6011,10 @@ test("NOT-1739: bound — stops after the AUTO_MERGE_LANE_RESYNC_LIMIT syncs (3 
         assert.ok(intent.includes(sha), `hold reason lists landed base commit ${sha}: ${intent}`);
       }
       const tipAtHold = git1739(origin, "rev-parse", "issue-1");
-      // Nothing more is pushed or polled after the hold.
-      await new Promise((r) => setTimeout(r, 150));
+      // Nothing more is pushed or polled after the hold — condition-based,
+      // not a sleep: once the turn's finalize has fully settled (no longer
+      // in flight), no actor remains that could push or poll again.
+      await poll1739Condition("bound-hold finalize settled", () => !isAutoMergeInFlight(res.issueId));
       assert.equal(polls, expectedSyncs, "no further checks wait after the bound hold");
       assert.equal(git1739(origin, "rev-parse", "issue-1"), tipAtHold, "no further push after the bound hold");
       const open = listHumanActionsForIssue(res.issueId).filter((a) => a.status === "open");
@@ -6022,4 +6039,119 @@ test("NOT-1739: bound — stops after the AUTO_MERGE_LANE_RESYNC_LIMIT syncs (3 
   await scenario(undefined, 3);
   await scenario("banana", 3);
   await scenario("1", 1);
+});
+
+test("NOT-1739 (repair round 2): fork PR land request resolves the head repository — syncs and pushes the fork branch, never the same-named base branch", async () => {
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  // The fork: its own bare repository holding `fork-feature` at the PR head B.
+  const forkBare = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1739-fork-"));
+  git1739(forkBare, "init", "--bare", "-q");
+  const forkWork = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1739-forkwork-"));
+  execFileSync("git", ["clone", "-q", origin, forkWork]);
+  git1739(forkWork, "config", "user.email", "test@example.com");
+  git1739(forkWork, "config", "user.name", "Test");
+  git1739(forkWork, "checkout", "-q", "-b", "fork-feature", handoff.headSha);
+  git1739(forkWork, "remote", "add", "fork", forkBare);
+  git1739(forkWork, "push", "-q", "fork", "fork-feature");
+  // Decoy: the base repository has an UNRELATED same-named branch at A (B's parent).
+  const decoyTip = git1739(origin, "rev-parse", `${handoff.headSha}^`);
+  git1739(origin, "branch", "fork-feature", decoyTip);
+
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(ancestryMerge1739(mergeCalls));
+  setLandingPrLookupForTests(async () => ({
+    state: "OPEN",
+    headSha: handoff.headSha,
+    headRefName: "fork-feature",
+    baseRefName: "main",
+    url: "https://gh/pr/55",
+    isCrossRepository: true,
+    headRepositoryUrl: forkBare,
+    headRepositoryNameWithOwner: "fork-owner/box",
+    maintainerCanModify: true,
+  }));
+
+  const { requestLanding } = await import("./landing.js");
+  const res = await requestLanding({
+    repo: local,
+    prNumber: 55,
+    expectedHeadSha: handoff.headSha,
+    requestedBy: "op",
+  });
+  assert.equal(res.created, true);
+  await poll1739Status(res.issueId, "done");
+  await settleBaseAdvancedScansForTests();
+
+  const forkTip = git1739(forkBare, "rev-parse", "fork-feature");
+  assert.notEqual(forkTip, handoff.headSha, "the fork branch was synced");
+  assert.equal(branchContains(forkBare, baseMovedSha, "fork-feature"), true, "fork synced head contains the moved base");
+  assert.equal(branchContains(forkBare, handoff.headSha, "fork-feature"), true, "fork synced head descends from the vouched head");
+  assert.equal(mergeCalls[mergeCalls.length - 1]!.expectedHeadSha, forkTip, "merged pinned to the fork's synced head");
+  assert.equal(
+    git1739(origin, "rev-parse", "fork-feature"),
+    decoyTip,
+    "the same-named base-repository branch was never read as the PR head or pushed to"
+  );
+  assert.deepEqual(listWorkItemsForIssue(res.issueId), [], "no developer or reviewer work item exists for a fork landing");
+  const landingEvent = listWorkflowEventsForIssue(res.issueId).find((e) => e.type === "landing.requested")!;
+  const payload = JSON.parse(landingEvent.payloadJson!) as Record<string, unknown>;
+  assert.equal(payload.headRemoteUrl, forkBare, "the resolved head repository is recorded durably on the landing");
+  assert.equal(payload.isCrossRepository, true);
+});
+
+test("NOT-1739 (repair round 2): bound hold lists EVERY base commit that landed during one wait (A → B → C), not only the fetched tip", async () => {
+  const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+  const B = handoff.headSha;
+  const advShas: string[] = [];
+  let polls = 0;
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => {
+      polls++;
+      if (polls === 1) {
+        // The base lands TWICE during this single post-sync check wait.
+        advShas.push(advanceOrigin1739(origin, "adv-b.txt"));
+        advShas.push(advanceOrigin1739(origin, "adv-c.txt"));
+      }
+      return "success";
+    },
+  });
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(ancestryMerge1739(mergeCalls));
+  const gate = makeGate1050({
+    head: B,
+    draft: true,
+    ancestryByHead: (head) => ({ tip: baseMovedSha, ancestor: head !== B }),
+    runsByHead: { [B]: [[run1050(1, "success")]] },
+  });
+  gate.use();
+
+  const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
+  const { finalizeAutoMerge } = await import("./auto-merge.js");
+  const issueId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(issueId);
+  await complete(issueId, handoff);
+  await parkForAutoMerge(issueId);
+  const instanceId = getActiveWorkflowInstance(issueId)!.id;
+  createOperatorRound({ issueId, workflowInstanceId: instanceId, trigger: "changes_requested", findings: [], startHeadSha: B });
+  updateOperatorRound(issueId, { outcome: "awaiting_merge", validatedHeadSha: B });
+
+  const prevEnv = process.env.AUTO_MERGE_LANE_RESYNC_LIMIT;
+  process.env.AUTO_MERGE_LANE_RESYNC_LIMIT = "1";
+  try {
+    const result = await finalizeAutoMerge(issueId);
+    await settleBaseAdvancedScansForTests();
+    await poll1739Condition("multi-advance finalize settled", () => !isAutoMergeInFlight(issueId));
+
+    assert.equal(result.issueStatus, "needs_human", "past the bound of 1 the turn holds");
+    assert.equal(advShas.length, 2, "the base landed twice during the one wait");
+    const intent = getIssue(issueId)!.currentIntent ?? "";
+    for (const sha of advShas) {
+      assert.ok(intent.includes(sha), `bound hold lists every landed base commit ${sha}, not only the tip: ${intent}`);
+    }
+    assert.equal(polls, 1, "no further sync/check-wait after the bound hold");
+  } finally {
+    if (prevEnv === undefined) delete process.env.AUTO_MERGE_LANE_RESYNC_LIMIT;
+    else process.env.AUTO_MERGE_LANE_RESYNC_LIMIT = prevEnv;
+  }
 });

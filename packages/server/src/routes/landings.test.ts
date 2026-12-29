@@ -288,3 +288,31 @@ test("landings refusals: closed/merged PR 409, head mismatch 409 naming both SHA
     await app.close();
   }
 });
+
+test("landings: fork PR whose head repository cannot be resolved answers 409 — zero issues, zero merges", async () => {
+  const app = await buildApp();
+  try {
+    setLandingPrLookupForTests(async () => ({
+      state: "OPEN",
+      headSha: "head-fork",
+      headRefName: "feature",
+      baseRefName: "main",
+      url: "https://gh/pr/21",
+      isCrossRepository: true,
+      // No headRepositoryUrl and no headRepositoryNameWithOwner: Dealer
+      // cannot resolve where the head branch lives, so it must refuse
+      // rather than accept the branch name into the base repository.
+    }));
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/landings",
+      payload: { repo: fixtureRepo, prNumber: 21, expectedHeadSha: "head-fork", requestedBy: "op" },
+    });
+    assert.equal(res.statusCode, 409, res.body);
+    assert.match(res.body, /head repository could not be resolved/);
+    assert.equal(listIssues().length, 0, "an unresolved fork head creates no issue");
+    assert.equal(mergeCalls, 0, "an unresolved fork head merges nothing");
+  } finally {
+    await app.close();
+  }
+});

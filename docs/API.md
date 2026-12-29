@@ -195,6 +195,15 @@ a landing holds on `needs_human` naming the conflicting files and pushes
 nothing (no repair round is queued for a landing); failed checks on a
 synced landing head likewise hold instead of queueing a repair round.
 
+**Fork PRs.** Dealer resolves the PR's head repository (`headRepository` /
+`isCrossRepository`) before accepting a landing. For a cross-repository
+PR the head branch lives in the fork, so the landing records the fork's
+URL (`headRemoteUrl` on the `landing.requested` event) and the lane
+fetches and pushes the synced branch through that fork — never through
+the base repository's `origin`, where a same-named branch may be
+unrelated. A fork PR whose head repository cannot be resolved answers
+`409` with no issue created and nothing pushed.
+
 **Keep the turn / `AUTO_MERGE_LANE_RESYNC_LIMIT`.** Inside one lane turn —
 for an operator-approved head and for a landing request alike — when the
 base advances again after a clean sync (during the post-sync check wait),

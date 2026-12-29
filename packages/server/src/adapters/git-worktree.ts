@@ -82,10 +82,10 @@ function clampFetchTimeoutMs(timeoutMs: number | undefined): number {
     : DEFAULT_BASE_FETCH_TIMEOUT_MS;
 }
 
-/** Whether `repo` has an `origin` remote at all. */
-async function hasOriginRemote(repo: string): Promise<boolean> {
+/** Whether `repo` has the named remote (`origin` by default) at all. */
+async function hasOriginRemote(repo: string, remote = "origin"): Promise<boolean> {
   try {
-    await git(repo, ["remote", "get-url", "origin"]);
+    await git(repo, ["remote", "get-url", remote]);
     return true;
   } catch {
     return false;
@@ -187,14 +187,19 @@ function fetchErrorDetail(err: unknown): string {
 export async function fetchReusedBranch(
   repo: string,
   branch: string,
-  timeoutMs?: number
+  timeoutMs?: number,
+  // NOT-1739: a fork PR's head branch lives in the head repository, not the
+  // base repository's origin — the landing lane passes its head remote here
+  // so the fetched tip is the fork's `<remote>/<branch>`, never a same-named
+  // branch in the base repository.
+  remote = "origin"
 ): Promise<ReusedBranchFetch> {
   const boundMs = clampFetchTimeoutMs(timeoutMs);
-  if (!(await hasOriginRemote(repo))) {
+  if (!(await hasOriginRemote(repo, remote))) {
     return { ok: true, remoteSha: null };
   }
   try {
-    await run("git", ["fetch", "origin", branch], { cwd: repo, timeout: boundMs });
+    await run("git", ["fetch", remote, branch], { cwd: repo, timeout: boundMs });
   } catch (err) {
     const e = err as { killed?: boolean };
     const detail = fetchErrorDetail(err);
@@ -205,15 +210,15 @@ export async function fetchReusedBranch(
     return {
       ok: false,
       reason: timedOut
-        ? `git fetch origin ${branch} timed out after ${boundMs}ms — network or VPN may be down`
-        : `git fetch origin ${branch} failed: ${detail}`,
+        ? `git fetch ${remote} ${branch} timed out after ${boundMs}ms — network or VPN may be down`
+        : `git fetch ${remote} ${branch} failed: ${detail}`,
     };
   }
   try {
-    const { stdout } = await git(repo, ["rev-parse", `origin/${branch}`]);
+    const { stdout } = await git(repo, ["rev-parse", `${remote}/${branch}`]);
     return { ok: true, remoteSha: stdout.trim() };
   } catch (err) {
-    return { ok: false, reason: `fetched origin ${branch} but origin/${branch} does not resolve: ${(err as Error).message}` };
+    return { ok: false, reason: `fetched ${remote} ${branch} but ${remote}/${branch} does not resolve: ${(err as Error).message}` };
   }
 }
 

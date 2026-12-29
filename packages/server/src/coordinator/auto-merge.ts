@@ -404,6 +404,28 @@ export function isLandingApproval(issueId: string, workflowInstanceId: string): 
 }
 
 /**
+ * NOT-1739 (repair round 2): the resolved fork head repository URL recorded
+ * on the latest `landing.requested` event for this instance, or null for a
+ * same-repository PR. A fork PR's head branch lives in that repository;
+ * passing this URL to the sync makes it fetch/push the head branch there
+ * instead of `origin`, where a same-named branch may be unrelated.
+ */
+export function landingHeadRemoteUrl(issueId: string, workflowInstanceId: string): string | null {
+  const events = listWorkflowEventsForIssue(issueId);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.workflowInstanceId !== workflowInstanceId || e.type !== "landing.requested") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headRemoteUrl?: unknown };
+      return typeof payload.headRemoteUrl === "string" && payload.headRemoteUrl ? payload.headRemoteUrl : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
  * NOT-1739: heads whose approval carries over Dealer's own clean base sync
  * without a re-review — an operator round's validated head, or a landing
  * request's vouched head. Reviewer approvals keep routing a synced head to
@@ -455,6 +477,43 @@ async function isAncestorSha(cwd: string, ancestor: string, descendant: string):
     const code = (err as { code?: unknown }).code;
     return code === 1 ? false : null;
   }
+}
+
+/**
+ * NOT-1739 (repair round 2): every base commit that landed between the
+ * previously observed base tip and `freshSha` — the range may hold several
+ * commits when the base moved more than once during one check wait
+ * (A → B → C), and the bound hold must list each by SHA, not only the
+ * fetched tip. Bounded by the merge-base so a rewritten base lists what
+ * landed on top of the shared ancestor. Any unreadable range falls back to
+ * the fetched tip alone (never an empty list).
+ */
+async function listBaseCommitsBetween(
+  cwd: string,
+  previousSha: string | null,
+  freshSha: string
+): Promise<string[]> {
+  if (!previousSha || previousSha === freshSha) return [freshSha];
+  const git = async (...args: string[]): Promise<string> => {
+    const { stdout } = await run("git", args, { cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS });
+    return stdout;
+  };
+  try {
+    const anchor = (await git("merge-base", previousSha, freshSha)).trim() || previousSha;
+    const { stdout } = await run("git", ["rev-list", "--reverse", `${anchor}..${freshSha}`], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    const listed = stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /^[0-9a-f]{4,64}$/i.test(line));
+    if (listed.includes(freshSha) && listed.length > 0) return listed;
+  } catch {
+    // Fall through to the tip alone — the hold still names the latest tip.
+  }
+  return [freshSha];
 }
 
 let mergePrImpl: MergePr = realMergePr;
@@ -821,6 +880,26 @@ async function resumeOperatorCleanSync(
   const limit = laneResyncLimit();
   let syncsDone = laneTurn?.syncsDone ?? 1;
   const landedBaseShas: string[] = [...(laneTurn?.landedBaseShas ?? [])];
+  // NOT-1739 (repair round 2): the last observed base tip, so a wait in
+  // which the base moved A → B → C enumerates B and C — every commit that
+  // landed during the turn — instead of recording only the fetched tip C.
+  // Recovery calls pass no lane turn: the synced merge commit's second
+  // parent is the base tip that sync consumed.
+  let previousBaseSha: string | null =
+    landedBaseShas[landedBaseShas.length - 1] ?? laneTurn?.landedBaseShas?.[0] ?? null;
+  if (previousBaseSha === null) {
+    try {
+      const { stdout } = await run("git", ["rev-list", "--parents", "-n", "1", syncedHeadSha], {
+        cwd: cwd.cwd,
+        encoding: "utf8",
+        timeout: GH_MERGE_TIMEOUT_MS,
+      });
+      const parents = stdout.trim().split(/\s+/).filter(Boolean);
+      if (parents.length === 3) previousBaseSha = parents[2]!;
+    } catch {
+      previousBaseSha = syncedHeadSha;
+    }
+  }
   let currentHeadSha = syncedHeadSha;
   for (;;) {
     const merged = await checkedSyncRetry(issue, workflowInstanceId)({
@@ -856,7 +935,12 @@ async function resumeOperatorCleanSync(
         ),
       };
     }
-    if (!landedBaseShas.includes(fresh.sha)) landedBaseShas.push(fresh.sha);
+    // Record every base commit that landed since the last observed tip —
+    // the base may have moved more than once during this one wait.
+    for (const landedSha of await listBaseCommitsBetween(cwd.cwd, previousBaseSha, fresh.sha)) {
+      if (!landedBaseShas.includes(landedSha)) landedBaseShas.push(landedSha);
+    }
+    previousBaseSha = fresh.sha;
     if (syncsDone >= limit) {
       return {
         action: "result",
@@ -887,6 +971,7 @@ async function resumeOperatorCleanSync(
       instanceId: workflowInstanceId,
       repo: issue.repo,
       branch: issue.branch,
+      headRemoteUrl: landingHeadRemoteUrl(issue.id, workflowInstanceId) ?? undefined,
       baseBranch: issue.baseBranch,
       prNumber: issue.prNumber!,
       mergeReason: `the latest ${issue.baseBranch} tip ${short(fresh.sha)} is not an ancestor of synced head ${short(currentHeadSha)} (stale base), so the synced head was checked against an older base`,
@@ -1000,6 +1085,7 @@ async function handleStaleBase(
     instanceId: workflowInstanceId,
     repo: issue.repo,
     branch: issue.branch,
+    headRemoteUrl: landingHeadRemoteUrl(issue.id, workflowInstanceId) ?? undefined,
     baseBranch: issue.baseBranch,
     prNumber: issue.prNumber!,
     mergeReason: `the ${staleText}, so the approved head was reviewed against an older base`,
@@ -1923,6 +2009,13 @@ export function clearFinalizeInflightForTests(): void {
   speculativeLandingTrees.clear();
 }
 
+/** Test hook — issue ids whose finalize is registered and waiting behind
+ * another finalize on its repository queue (NOT-1739 one-lane proof: a
+ * landing is observably queued, not merely not-yet-run after a sleep). */
+export function waitingFinalizeIssueIdsForTests(): string[] {
+  return [...finalizeRepoQueues.values()].flatMap((q) => q.waiting.map((r) => r.issueId));
+}
+
 /** Test seam: replace finalizeAutoMergeOnce inside the host-awake hold (lifecycle tests). */
 let finalizeOnceForTests: ((issueId: string) => Promise<AutoMergeFinalizeResult>) | null = null;
 
@@ -2205,6 +2298,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       instanceId: instance.id,
       repo: issue.repo,
       branch: issue.branch,
+      headRemoteUrl: landingHeadRemoteUrl(issue.id, instance.id) ?? undefined,
       baseBranch: issue.baseBranch,
       prNumber: issue.prNumber,
       mergeReason: merge.reason,
@@ -2823,6 +2917,7 @@ export async function runHumanStaleBaseSync(issueId: string): Promise<AutoMergeF
     instanceId: instance.id,
     repo: issueNow.repo,
     branch,
+    headRemoteUrl: landingHeadRemoteUrl(issueNow.id, instance.id) ?? undefined,
     baseBranch: issueNow.baseBranch,
     prNumber: issueNow.prNumber!,
     mergeReason: "stale-base hold — operator requested base sync",
