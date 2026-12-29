@@ -2922,7 +2922,7 @@ export async function runDeveloperEffect(
     // round's fetch heals a ref this missed anyway), so this stays best-effort.
     const pushedHead = await revParseHead(worktreePath).catch(() => null);
     if (pushedHead) {
-      await fastForwardLocalBranchToSha({ repo: repoPath, branch: branchName, sha: pushedHead }).catch(() => false);
+      await fastForwardLocalBranchToSha({ repo: repoPath, branch: branchName, sha: pushedHead, expectedIssueId: issue.id }).catch(() => false);
     }
     // NOT-172: durable branch-pushed checkpoint at the existing success point.
     try {

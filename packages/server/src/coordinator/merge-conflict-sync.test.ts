@@ -2129,3 +2129,214 @@ test("NOT-1738: fenced publication keeps a clean retained developer checkout con
   assert.equal(contains(dirty.origin, dirtyBaseMoved, "issue-1"), false, "refused sync pushes nothing");
   assert.equal(g(dirty.origin, "rev-parse", "refs/heads/issue-1"), dirty.workerSha, "origin branch unchanged");
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1738 repair round 2: the holder fast-forward at publication is limited
+// to this issue's finished Dealer developer checkout, re-validates the
+// cleanliness snapshot immediately before any reset (edits landing after the
+// snapshot are never discarded), and a sync that fails after the ref advance
+// is repaired by the idempotent retry instead of succeeding around a stale
+// index.
+
+type Not1738Fixture = {
+  origin: string;
+  local: string;
+  holder: string;
+  issueId: string;
+  instanceId: string;
+  baseSha: string;
+  parentSha: string;
+  workerSha: string;
+  runnerRef: string;
+};
+
+/** Same shape as the round-1 fixture, with the retained checkout varied:
+ * `finished` (this issue's completed developer session), `live` (session
+ * still running), or `foreign` (an operator checkout outside Dealer's
+ * worktrees root, not owned by any session). */
+async function not1738PublicationFixture(kind: "finished" | "live" | "foreign"): Promise<Not1738Fixture> {
+  const { createWorkerSession, startSession, completeSession } = await import("../repository/worker-sessions.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738r-origin-"));
+  g(origin, "init", "-q", "-b", "main");
+  g(origin, "config", "user.email", "test@example.com");
+  g(origin, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(origin, "shared.txt"), "line1\nline2\n");
+  fs.writeFileSync(path.join(origin, "staged.txt"), "staged base\n");
+  fs.writeFileSync(path.join(origin, "unstaged.txt"), "unstaged base\n");
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "A base");
+  const baseSha = g(origin, "rev-parse", "HEAD");
+
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738r-local-"));
+  fs.rmSync(local, { recursive: true, force: true });
+  execFileSync("git", ["clone", "-q", origin, local]);
+  g(local, "config", "user.email", "test@example.com");
+  g(local, "config", "user.name", "Test");
+  g(local, "checkout", "-q", "-b", "issue-1");
+  fs.writeFileSync(path.join(local, "shared.txt"), "line1\nfeature change\n");
+  g(local, "add", ".");
+  g(local, "commit", "-q", "-m", "P parent feature");
+  const parentSha = g(local, "rev-parse", "HEAD");
+  g(local, "push", "-q", "-u", "origin", "issue-1");
+  g(local, "checkout", "-q", "main");
+
+  const { issueId, instanceId } = developingIssueIn(local);
+  const session = createWorkerSession({
+    issueId, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: null,
+  });
+  startSession(session.id);
+  if (kind === "finished") completeSession(session.id, { status: "done" });
+  const holder =
+    kind === "foreign"
+      ? fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738r-foreign-"))
+      : path.join(local, ".agent-dealer-worktrees", `${session.id}-developer`);
+  if (kind !== "foreign") fs.mkdirSync(path.dirname(holder), { recursive: true });
+  else fs.rmSync(holder, { recursive: true, force: true });
+  g(local, "worktree", "add", "-q", holder, "issue-1");
+  assert.equal(g(holder, "rev-parse", "HEAD"), parentSha, "retained checkout starts clean at the parent");
+
+  const worker = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738r-worker-"));
+  fs.rmSync(worker, { recursive: true, force: true });
+  execFileSync("git", ["clone", "-q", origin, worker]);
+  g(worker, "config", "user.email", "test@example.com");
+  g(worker, "config", "user.name", "Test");
+  g(worker, "checkout", "-q", "issue-1");
+  fs.writeFileSync(path.join(worker, "shared.txt"), "line1\nfeature change\nworker line\n");
+  fs.writeFileSync(path.join(worker, "work.txt"), "attempt work\n");
+  g(worker, "add", ".");
+  g(worker, "commit", "-q", "-m", "W attempt work");
+  const workerSha = g(worker, "rev-parse", "HEAD");
+  const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
+  g(worker, "push", "-q", "origin", `HEAD:${runnerRef}`);
+
+  return { origin, local, holder, issueId, instanceId, baseSha, parentSha, workerSha, runnerRef };
+}
+
+/** Run the fenced import once, without asserting on its result. */
+async function not1738ImportOnce(fixture: Not1738Fixture) {
+  const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  return importRunnerAttemptForCheckout({
+    checkout: { kind: "legacy_local", repoPath: fixture.local, identity: null },
+    ref: fixture.runnerRef,
+    expectedIssueId: fixture.issueId,
+    expectedAttemptId: "attempt-1",
+    expectedBaseSha: fixture.baseSha,
+    expectedHeadSha: fixture.workerSha,
+    realBranch: "issue-1",
+  });
+}
+
+test("NOT-1738: publication leaves clean foreign and live checkouts untouched — only this issue's finished developer checkout is fast-forwarded", async () => {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  for (const kind of ["foreign", "live"] as const) {
+    const fixture = await not1738PublicationFixture(kind);
+    const parentTree = g(fixture.holder, "rev-parse", "HEAD^{tree}");
+    const imported = await not1738ImportOnce(fixture);
+    assert.equal(imported.ok, true, `${kind}: publication itself succeeds (${JSON.stringify(imported)})`);
+    assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, `${kind}: branch advanced`);
+    // The checkout was never reset: its index and working files still hold
+    // the parent tree exactly (HEAD moved with the shared ref, as before
+    // NOT-1738) — publication must not hard-reset a checkout it does not own
+    // finished, or a live session's checkout.
+    assert.equal(g(fixture.holder, "write-tree"), parentTree, `${kind}: holder index untouched (still the parent tree)`);
+    assert.equal(
+      fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+      "line1\nfeature change\n",
+      `${kind}: holder working files untouched`
+    );
+    assert.equal(fs.existsSync(path.join(fixture.holder, "work.txt")), false, `${kind}: published file not materialized in the holder`);
+  }
+});
+
+test("NOT-1738: genuine staged/unstaged edits landing after the cleanliness snapshot are preserved — never reset away, on publication or retry", async () => {
+  const { observeGitCommands } = await import("../adapters/git-worktree.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const fixture = await not1738PublicationFixture("finished");
+
+  // Land genuine edits in the window after the adapter's cleanliness
+  // snapshot and before its holder reset: the observer fires immediately
+  // before the publication `update-ref` executes.
+  let injected = false;
+  const off = observeGitCommands((args) => {
+    if (injected) return;
+    if (args[0] === "update-ref" && args[1] === "refs/heads/issue-1") {
+      injected = true;
+      fs.writeFileSync(path.join(fixture.holder, "staged.txt"), "race staged\n");
+      execFileSync("git", ["add", "staged.txt"], { cwd: fixture.holder });
+      fs.writeFileSync(path.join(fixture.holder, "unstaged.txt"), "race unstaged\n");
+    }
+  });
+  let first: Awaited<ReturnType<typeof not1738ImportOnce>>;
+  try {
+    first = await not1738ImportOnce(fixture);
+  } finally {
+    off();
+  }
+  assert.equal(injected, true, "the race edits landed during publication");
+  assert.equal(first.ok, false, `revalidation refuses the raced reset (${JSON.stringify(first)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, "the branch advance itself is durable");
+  assert.equal(g(fixture.holder, "show", ":staged.txt"), "race staged", "genuine staged edit preserved at publication");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "unstaged.txt"), "utf8"),
+    "race unstaged\n",
+    "genuine unstaged edit preserved at publication"
+  );
+
+  // The idempotent retry must not discard them either: they snapshot null
+  // (index is no ancestor tree), so the retry succeeds around the holder
+  // while leaving both edits exactly as found.
+  const retry = await not1738ImportOnce(fixture);
+  assert.equal(retry.ok, true, `retry re-import succeeds (${JSON.stringify(retry)})`);
+  assert.equal(g(fixture.holder, "show", ":staged.txt"), "race staged", "genuine staged edit preserved on retry");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "unstaged.txt"), "utf8"),
+    "race unstaged\n",
+    "genuine unstaged edit preserved on retry"
+  );
+});
+
+test("NOT-1738: a holder sync that fails after the ref advance is repaired by the idempotent retry, leaving the checkout consistent", async () => {
+  const { observeGitCommands } = await import("../adapters/git-worktree.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const fixture = await not1738PublicationFixture("finished");
+  const parentTree = g(fixture.holder, "rev-parse", "HEAD^{tree}");
+
+  // Fail the first holder reset (after `update-ref` has already durably
+  // advanced the branch) to simulate a crash between the two steps.
+  let failed = false;
+  const off = observeGitCommands((args, cwd) => {
+    if (failed) return;
+    if (args[0] === "reset" && path.basename(cwd) === path.basename(fixture.holder)) {
+      failed = true;
+      throw new Error("injected reset failure");
+    }
+  });
+  let first: Awaited<ReturnType<typeof not1738ImportOnce>>;
+  try {
+    first = await not1738ImportOnce(fixture);
+  } finally {
+    off();
+  }
+  assert.equal(failed, true, "the injected reset failure fired");
+  assert.equal(first.ok, false, `first publication reports the failed holder sync (${JSON.stringify(first)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, "branch already advanced durably");
+  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.workerSha, "holder HEAD moved with the ref");
+  assert.equal(g(fixture.holder, "write-tree"), parentTree, "holder index left stale at the parent tree by the failed sync");
+  assert.notEqual(g(fixture.holder, "status", "--porcelain"), "", "stale holder reads dirty before repair");
+
+  const retry = await not1738ImportOnce(fixture);
+  assert.equal(retry.ok, true, `retry succeeds (${JSON.stringify(retry)})`);
+  assert.equal(
+    g(fixture.holder, "write-tree"),
+    g(fixture.holder, "rev-parse", "HEAD^{tree}"),
+    "retry repairs the stale index: write-tree equals HEAD tree"
+  );
+  assert.equal(g(fixture.holder, "status", "--porcelain"), "", "retry leaves the retained checkout clean");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+    "line1\nfeature change\nworker line\n",
+    "retry fast-forwards the holder working files to the published tip"
+  );
+});
