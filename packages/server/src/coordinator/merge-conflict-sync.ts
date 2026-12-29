@@ -60,6 +60,20 @@
 // missing helper, and every repo other than
 // `github.com/not-so-fat/agent-box`, follows the existing sync untouched.
 //
+// NOT-1717: the same pinned helper also runs on CLEAN agent-box syncs
+// (the updated NOT-1716 helper regenerates declared traces on clean base
+// syncs too). A disjoint advance — base bumps the version input, branch
+// changed the module input and its trace — merges cleanly yet leaves the
+// declared trace stale, and past the spent post-approval budget that stale
+// trace parked the PR for a human on every distinct base tip. A clean
+// merge that actually moved the head therefore rewinds to the pre-merge
+// tip and lets the trusted helper redo the merge + regeneration, verified
+// against the ordinary merge (descends from tip and pinned base, no
+// non-golden change, marker-free traces, clean tree) before the usual
+// tip-recheck / plain push / pinned-checks / re-review gates. A same-tip
+// re-run (head already contains the base) never invokes the helper, so it
+// cannot spin; a helper or verification failure pushes nothing.
+//
 // Safety: the sync checkout starts at exactly what Dealer pushed (NOT-219 reuse
 // semantics) and is removed afterwards; the push is always a plain
 // `git push -u origin HEAD:refs/heads/<branch>` — never force, never a lease
@@ -1281,38 +1295,60 @@ async function goldenRepoIdentity(
 }
 
 /**
- * NOT-1537: try to resolve a conflicted base merge by regenerating golden
- * traces with the helper extracted from the pinned base SHA. Runs in the
- * coordinator's isolated checkout. Leave the initial merge intact for
- * normal repair unless every conflict is declared by the trusted base.
+ * NOT-1537/NOT-1717: try to put a base merge through golden regeneration
+ * with the helper extracted from the pinned base SHA. Two modes:
+ * `conflictedFiles` set — a conflicted merge whose every conflict is a
+ * declared trace; `null` — a clean merge (NOT-1717) whose declared traces
+ * may be stale, where the helper redoes the merge from the pre-merge tip.
+ * Runs in the coordinator's isolated checkout. Leave the initial merge
+ * intact for normal repair unless every conflict is declared by the
+ * trusted base. Never executes the PR head's own helper copy: only the
+ * pinned-base script text is fed to bash.
  */
 async function tryGoldenRegeneration(opts: {
   repoPath: string;
   syncPath: string;
   baseSha: string;
   managedIdentity: string | null;
-  unmerged: string[];
+  conflictedFiles: string[] | null;
+  tipSha: string | null;
   timeoutMs: number;
 }): Promise<GoldenRegenAttempt> {
+  const cleanMerge = opts.conflictedFiles === null;
+  let declared: string[] = [];
+  const allowedFiles = (): string[] => opts.conflictedFiles ?? declared;
   const failed = (detail: string): GoldenRegenAttempt => ({
     kind: "failed",
     detail,
-    files: opts.unmerged,
+    files: allowedFiles(),
   });
 
   const identity = await goldenRepoIdentity(opts.repoPath, opts.managedIdentity, opts.timeoutMs);
   if (identity !== GOLDEN_SYNC_REPO_IDENTITY) return { kind: "not-applicable" };
 
   const prefix = "tests/fixtures/golden/";
-  if (!opts.unmerged.length || opts.unmerged.some((rel) => !rel.startsWith(prefix))) {
+  if (
+    opts.conflictedFiles &&
+    (!opts.conflictedFiles.length ||
+      opts.conflictedFiles.some((rel) => !rel.startsWith(prefix)))
+  ) {
     return { kind: "not-applicable" };
   }
   const git = (args: string[]) => gitExecImpl(args, { cwd: opts.syncPath, timeoutMs: opts.timeoutMs });
   try {
     const { stdout } = await git(["show", `${opts.baseSha}:${prefix}REGENERATE`]);
-    const declared = new Set(stdout.split("\n").map((line) => line.trim()));
-    if (!opts.unmerged.every((rel) => declared.has(rel))) return { kind: "not-applicable" };
+    declared = [...new Set(stdout.split("\n").map((line) => line.trim()).filter(Boolean))];
   } catch {
+    return { kind: "not-applicable" };
+  }
+  if (cleanMerge) {
+    // No declared traces at the pinned base → nothing to regenerate; the
+    // ordinary clean sync stands. Declared paths outside the golden
+    // prefix are not bounded regeneration targets either.
+    if (!declared.length || declared.some((rel) => !rel.startsWith(prefix))) {
+      return { kind: "not-applicable" };
+    }
+  } else if (!opts.conflictedFiles!.every((rel) => declared.includes(rel))) {
     return { kind: "not-applicable" };
   }
 
@@ -1340,19 +1376,33 @@ async function tryGoldenRegeneration(opts: {
     return failed(`${GOLDEN_SYNC_HELPER_PATH} at the pinned base ${opts.baseSha.slice(0, 12)} is empty`);
   }
 
-  const tip = await revParseHead(opts.syncPath);
+  const tip = opts.tipSha;
   if (!tip) return failed("could not resolve the pre-merge tip");
+  const allowed = allowedFiles();
   // Compare staged blob IDs and modes with the original merge, excluding
-  // only the paths the helper is allowed to resolve.
+  // only the paths the helper is allowed to resolve. Conflicted mode reads
+  // the staged merge against the tip; clean mode reads the ordinary merge
+  // commit Dealer already made against the tip.
   const otherChanges = async () =>
-    (await git([
-      "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", tip, "--",
-      ...opts.unmerged.map((rel) => `:(exclude,literal)${rel}`),
-    ])).stdout;
+    (await git(
+      cleanMerge
+        ? [
+            "diff", "--raw", "--no-abbrev", "--no-renames", "-z", tip, "HEAD", "--",
+            ...allowed.map((rel) => `:(exclude,literal)${rel}`),
+          ]
+        : [
+            "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", tip, "--",
+            ...allowed.map((rel) => `:(exclude,literal)${rel}`),
+          ]
+    )).stdout;
   const expected = await otherChanges();
   // golden-sync owns the entire merge, including the commit. Feed Bash
   // trusted source while giving dirname "$0" the expected worktree path.
-  await git(["merge", "--abort"]);
+  // Clean mode first rewinds Dealer's ordinary merge commit to the tip so
+  // the helper performs the merge itself (NOT-1716 contract); the expected
+  // diff above pins everything outside the declared traces to that merge.
+  if (cleanMerge) await git(["reset", "--hard", tip]);
+  else await git(["merge", "--abort"]);
   try {
     await run("bash", ["-c", helperScript, path.join(opts.syncPath, GOLDEN_SYNC_HELPER_PATH), opts.baseSha], {
       cwd: opts.syncPath,
@@ -1371,15 +1421,33 @@ async function tryGoldenRegeneration(opts: {
     return failed(`${GOLDEN_SYNC_HELPER_PATH} failed: ${e.stderr?.trim() || e.stdout?.trim() || e.message}`);
   }
 
-  const parents = (await git(["show", "-s", "--format=%P", "HEAD"])).stdout.trim();
-  if (parents !== `${tip} ${opts.baseSha}`) return failed("unexpected golden merge parents");
+  if (cleanMerge) {
+    // The helper may land the regeneration as the merge commit itself or
+    // as a follow-up commit on it; either shape must descend from both the
+    // pre-merge tip and the pinned base and must have moved past the tip.
+    const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
+    if (!head || head === tip) return failed("golden helper made no progress past the pre-merge tip");
+    try {
+      await git(["merge-base", "--is-ancestor", tip, "HEAD"]);
+      await git(["merge-base", "--is-ancestor", opts.baseSha, "HEAD"]);
+    } catch {
+      return failed("golden helper head does not descend from the pre-merge tip and the pinned base");
+    }
+  } else {
+    const parents = (await git(["show", "-s", "--format=%P", "HEAD"])).stdout.trim();
+    if (parents !== `${tip} ${opts.baseSha}`) return failed("unexpected golden merge parents");
+  }
   if ((await git(["status", "--porcelain"])).stdout.trim()) return failed("dirty tree after golden merge");
   if ((await otherChanges()) !== expected) return failed("golden merge changed non-conflicting paths");
-  for (const rel of opts.unmerged) {
+  for (const rel of allowed) {
     const content = readWorktreeFile(opts.syncPath, rel);
-    if (!content || hasConflictMarkers(content)) return failed(`unresolved golden trace: ${rel}`);
+    if (!content) {
+      if (cleanMerge) continue; // declared trace absent from the merged tree
+      return failed(`unresolved golden trace: ${rel}`);
+    }
+    if (hasConflictMarkers(content)) return failed(`unresolved golden trace: ${rel}`);
   }
-  return { kind: "resolved", files: opts.unmerged };
+  return { kind: "resolved", files: allowed };
 }
 
 /**
@@ -1808,7 +1876,8 @@ export async function runMergeConflictSync(opts: {
       syncPath,
       baseSha: base.sha,
       managedIdentity,
-      unmerged,
+      conflictedFiles: unmerged,
+      tipSha: headBeforeMerge ?? (await revParseHead(syncPath).catch(() => null)),
       timeoutMs,
     }).catch(
       (err): GoldenRegenAttempt => ({
@@ -1957,6 +2026,66 @@ export async function runMergeConflictSync(opts: {
         ...(mergeCommitSha ? { mergeCommitSha } : {}),
       });
       return { outcome: "repair_queued", workItemId: queued.id, round: queued.round };
+    }
+  }
+
+  // NOT-1717: a CLEAN merge can still leave declared golden traces stale
+  // (disjoint inputs merged from opposite sides), so for agent-box the
+  // pinned helper from the trusted base redoes the merge and regenerates
+  // them before anything pushes — the same verified gates as the conflict
+  // path, then the same tip recheck / plain push / pinned checks below.
+  // Only a merge that actually moved the head attempts it: an already
+  // up-to-date branch (same tip re-run) is a verified no-op and must never
+  // spin the helper. Not-applicable (unrelated repo, no declared traces,
+  // missing helper) keeps the ordinary clean merge untouched; a helper or
+  // verification failure escalates with nothing pushed.
+  if (!mergeError && headBeforeMerge !== null) {
+    const headAfterOrdinaryMerge = await revParseHead(syncPath).catch(() => null);
+    if (headAfterOrdinaryMerge !== null && headAfterOrdinaryMerge !== headBeforeMerge) {
+      const golden = await tryGoldenRegeneration({
+        repoPath,
+        syncPath,
+        baseSha: base.sha,
+        managedIdentity,
+        conflictedFiles: null,
+        tipSha: headBeforeMerge,
+        timeoutMs,
+      }).catch(
+        (err): GoldenRegenAttempt => ({
+          kind: "failed",
+          files: [],
+          detail: err instanceof Error ? err.message : String(err),
+        })
+      );
+      if (golden.kind === "failed") {
+        await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
+        await cleanupSyncCheckout(repoPath, syncPath);
+        auditSync(auditInput, "golden_failed", {
+          files: golden.files,
+          baseSha: base.sha,
+          detail: golden.detail,
+          cleanMerge: true,
+        });
+        return {
+          outcome: "escalate",
+          reason:
+            `${lead} ` +
+            `agent-box golden regeneration (${GOLDEN_SYNC_HELPER_PATH} from the pinned ${opts.baseBranch} ${base.sha.slice(0, 12)}) failed for files ${formatFileList(golden.files)}: ${golden.detail} ` +
+            `No push was made.`,
+          evidence: {
+            ...escalationEvidence,
+            [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: golden.files.slice(0, CONFLICTING_FILES_MAX),
+          },
+        };
+      }
+      if (golden.kind === "resolved") {
+        auditSync(auditInput, "golden_synced", {
+          files: golden.files,
+          baseSha: base.sha,
+          cleanMerge: true,
+          headSha: await revParseHead(syncPath).catch(() => null),
+        });
+      }
     }
   }
   const headAfterMerge = await revParseHead(syncPath).catch(() => null);
