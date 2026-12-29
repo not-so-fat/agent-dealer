@@ -18,7 +18,9 @@ const { migrate, getDb, closeDb } = await import("../db/index.js");
 const { spendOperatorRoundForTests } = await import("../test-support/operator-round.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { createIssue, getIssue } = await import("../repository/issues.js");
-const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
+const { createHumanAction, listHumanActionsForIssue, resolveHumanAction } =
+  await import("../repository/human-actions.js");
+const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
 const { claimWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { startWorkflow, applyCompletion, resolveHumanActionAndAdvance } = await import("./commands.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
@@ -202,4 +204,63 @@ test("NOT-1720: allowance 2 — retry grants 3/4, a replay grants nothing twice,
   const afterClose = getIssue(closeId)!;
   assert.equal(afterClose.status, "closed");
   assert.deepEqual([afterClose.currentRound, afterClose.maxReviewRounds, afterClose.reviewAllowance], [2, 2, 2]);
+});
+
+// NOT-1720 repair: an issue configured for 2 rounds that was already retried
+// once under the OLD +1 grant has an inflated cumulative limit (3/3). The
+// allowance backfill must recover the ORIGINAL configured allowance (2) —
+// max_review_rounds minus the prior +1 grants recorded as resolved
+// attempts_exhausted:retry actions — so the next explicit retry reaches 4/5,
+// not 4/6. This test runs last: it drops the column to simulate a
+// pre-migration database and re-runs migrate().
+test("NOT-1720: a previously retried issue recovers its original allowance 2 (not the inflated limit 3) and retries to 4/5", async () => {
+  const issueId = newIssue({ maxReviewRounds: 2 });
+  startWorkflow(issueId);
+  spendOperatorRoundForTests(issueId);
+  await changesRound(issueId); // round 1 → automatic round 2
+  await changesRound(issueId); // round 2 → parks at 2/2
+  assert.deepEqual(budget(issueId), [2, 2]);
+  const firstAction = openExhausted(issueId)!;
+  assert.ok(firstAction);
+
+  // Simulate the OLD grant: resolving attempts_exhausted:retry bumped
+  // current_round AND max_review_rounds by one (2/2 → 3/3) and parked again.
+  // Recorded exactly as the old normal path did: the action resolved with
+  // choice "retry" plus a (non-legacy) human_action.resolved workflow event.
+  resolveHumanAction(firstAction.id, "yusuke", { choice: "retry" });
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: firstAction.workflowInstanceId,
+    type: "human_action.resolved",
+    actorType: "human",
+    actorRef: "yusuke",
+    stage: "repairing",
+    round: 2,
+    payload: { actionType: "attempts_exhausted", choice: "retry" },
+  });
+  getDb().prepare("UPDATE issues SET current_round = 3, max_review_rounds = 3 WHERE id = ?").run(issueId);
+  const secondAction = createHumanAction({
+    issueId,
+    workflowInstanceId: firstAction.workflowInstanceId,
+    actionType: "attempts_exhausted",
+    reason: "Review rounds exhausted.",
+    question: "Retry?",
+  });
+  assert.deepEqual(budget(issueId), [3, 3], "the old +1 grant inflated the cumulative limit to 3");
+
+  // Simulate a pre-NOT-1720 database (no allowance column) and re-run the
+  // boot migration: the backfill must subtract the prior +1 grant.
+  getDb().exec("ALTER TABLE issues DROP COLUMN review_allowance");
+  migrate();
+  assert.equal(
+    getIssue(issueId)!.reviewAllowance,
+    2,
+    "recovered allowance is the configured 2, not the inflated limit 3"
+  );
+
+  const retried = resolveHumanActionAndAdvance(secondAction.id, "yusuke", "retry");
+  assert.equal(retried.ok, true);
+  assert.deepEqual(budget(issueId), [4, 5], "the next retry grants the recovered allowance 2");
+  assert.equal(getIssue(issueId)!.reviewAllowance, 2);
+  assert.deepEqual(pendingFor(issueId), [["developer", 4]]);
 });

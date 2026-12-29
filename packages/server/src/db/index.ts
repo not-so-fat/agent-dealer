@@ -320,6 +320,20 @@ export function migrate(): void {
   // deriving the grant from a limit the previous grant already grew. Rows
   // predating the column backfill from their OWN configured max — a blanket
   // ALTER default would grant an allowance-2 issue three rounds.
+  //
+  // Repair round 3: that own-max backfill is only the configured allowance
+  // for issues never retried under the OLD grant, which bumped
+  // `max_review_rounds` by one per explicit retry. For a previously retried
+  // issue the cumulative limit already includes those +1 grants (configured
+  // 2, retried once → limit 3), so backfilling from the limit would store
+  // allowance 3 and the next retry would reach 4/6 instead of 4/5. Recover
+  // the original allowance as `max_review_rounds` minus the number of prior
+  // +1 grants, clamped to at least 1 (a later operator edit may have lowered
+  // the limit below the grant count). Prior grants are the resolved
+  // `attempts_exhausted:retry` human actions — the only path that called the
+  // old grantReviewRetry — minus legacy-terminal retry resolutions (which
+  // never granted a round; their workflow event carries
+  // `legacyTerminalResolution: true`).
   const issueColsForAllowance = db.prepare("PRAGMA table_info(issues)").all() as Array<{ name: string }>;
   if (!issueColsForAllowance.some((c) => c.name === "review_allowance")) {
     // ALTER and backfill must commit together: if the process stops between
@@ -327,7 +341,55 @@ export function migrate(): void {
     // forever, leaving pre-existing rows (e.g. allowance 2) on the DEFAULT 3.
     db.transaction(() => {
       db.exec("ALTER TABLE issues ADD COLUMN review_allowance INTEGER NOT NULL DEFAULT 3");
-      db.exec("UPDATE issues SET review_allowance = max_review_rounds");
+      const parseJson = (json: string | null): Record<string, unknown> | null => {
+        if (!json) return null;
+        try {
+          const parsed: unknown = JSON.parse(json);
+          return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
+        } catch {
+          return null;
+        }
+      };
+      const retryResolutions = new Map<string, number>();
+      const resolvedActions = db
+        .prepare(
+          "SELECT issue_id, resolution_json FROM human_actions WHERE action_type = 'attempts_exhausted' AND status = 'resolved' AND issue_id IS NOT NULL"
+        )
+        .all() as Array<{ issue_id: string; resolution_json: string | null }>;
+      for (const row of resolvedActions) {
+        if (parseJson(row.resolution_json)?.choice === "retry") {
+          retryResolutions.set(row.issue_id, (retryResolutions.get(row.issue_id) ?? 0) + 1);
+        }
+      }
+      const legacyRetryResolutions = new Map<string, number>();
+      const resolvedEvents = db
+        .prepare("SELECT issue_id, payload_json FROM workflow_events WHERE type = 'human_action.resolved' AND issue_id IS NOT NULL")
+        .all() as Array<{ issue_id: string; payload_json: string | null }>;
+      for (const row of resolvedEvents) {
+        const payload = parseJson(row.payload_json);
+        if (
+          payload?.actionType === "attempts_exhausted" &&
+          payload?.choice === "retry" &&
+          payload?.legacyTerminalResolution === true
+        ) {
+          legacyRetryResolutions.set(row.issue_id, (legacyRetryResolutions.get(row.issue_id) ?? 0) + 1);
+        }
+      }
+      const updateAllowance = db.prepare("UPDATE issues SET review_allowance = ? WHERE id = ?");
+      const issues = db.prepare("SELECT id, max_review_rounds FROM issues").all() as Array<{
+        id: string;
+        max_review_rounds: number;
+      }>;
+      for (const issue of issues) {
+        const priorGrants = Math.max(
+          0,
+          (retryResolutions.get(issue.id) ?? 0) - (legacyRetryResolutions.get(issue.id) ?? 0)
+        );
+        const allowance = Math.max(1, issue.max_review_rounds - priorGrants);
+        updateAllowance.run(allowance, issue.id);
+      }
     })();
   }
 
