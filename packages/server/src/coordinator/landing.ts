@@ -22,10 +22,9 @@ import {
   parseGitHubRepoInput,
 } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
-import { createIssue, getIssue, listIssues, normalizeStoredIssueRepo, transitionIssue } from "../repository/issues.js";
+import { createIssue, listIssues, normalizeStoredIssueRepo, transitionIssue } from "../repository/issues.js";
 import {
   appendWorkflowEvent,
-  getActiveWorkflowInstance,
   startWorkflowInstance,
 } from "../repository/workflow-events.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
@@ -318,6 +317,3 @@ export async function requestLanding(input: LandingRequestInput): Promise<Landin
   kickFinalize(issue.id);
   return { issueId: issue.id, created: true };
 }
-
-/** Re-export for callers that only need the parked issue read. */
-export { getIssue, getActiveWorkflowInstance };
