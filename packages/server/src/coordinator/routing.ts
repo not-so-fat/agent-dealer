@@ -234,7 +234,83 @@ export interface RouteLimits {
    * as infrastructure instead of retrying again — exactly two attempts.
    */
   reviewerDeckBootstrapRetrySpent?: boolean;
+  /**
+   * NOT-1714: health-refreshed failover context for a reviewer infra failure.
+   * commands.ts prepares it outside the routing transaction (live health +
+   * capacity probes, lease renewed), naming the profile that just failed,
+   * every profile already failed in this round/head chain, the developer
+   * profile, and the candidates that passed the refresh. When present, an
+   * infra-failure retry moves to the next healthy independent reviewer
+   * instead of retrying the pinned (failed) profile; when the chain is
+   * exhausted it holds once instead of cycling. Absent keeps every
+   * pre-NOT-1714 route byte-identical (legacy same-reviewer retries).
+   */
+  reviewerFailover?: ReviewerFailoverContext;
 }
+
+/** NOT-1714: one health-refreshed reviewer candidate offered to routing. */
+export interface ReviewerFailoverCandidate {
+  agentId: string;
+  name?: string;
+  runtime?: string;
+  /** True only when the caller's fresh health refresh passed this profile. */
+  healthy?: boolean;
+}
+
+export interface ReviewerFailoverContext {
+  /** The profile whose attempt just failed. */
+  failedReviewerAgentId?: string;
+  /** Profiles that failed earlier in this round/head failover chain. */
+  previouslyFailedReviewerIds?: string[];
+  /** The issue's developer profile — never a reviewer fallback. */
+  developerAgentId?: string;
+  candidates?: ReviewerFailoverCandidate[];
+}
+
+/** NOT-1714: why a review moved to the next reviewer (also the audit reason). */
+export type ReviewerFailoverReason =
+  | "reviewer_unavailable"
+  | "reviewer_auth_failure"
+  | "usage_capped"
+  | "reviewer_deck_bootstrap_failure"
+  | "reviewer_unreadable_verdict";
+
+/**
+ * NOT-1714: the next independent reviewer for a failed review — the first
+ * candidate that is healthy on the fresh refresh, is not the developer,
+ * is not Muse (developer-only, never a reviewer), and is neither the
+ * profile that just failed nor any profile already failed in this chain.
+ * Health refresh itself happens in commands.ts; this is the pure pick.
+ */
+export function selectNextReviewerForFailover(
+  ctx: ReviewerFailoverContext
+): ReviewerFailoverCandidate | null {
+  const failed = new Set<string>(ctx.previouslyFailedReviewerIds ?? []);
+  if (ctx.failedReviewerAgentId) failed.add(ctx.failedReviewerAgentId);
+  for (const candidate of ctx.candidates ?? []) {
+    if (!candidate.agentId) continue;
+    if (candidate.healthy !== true) continue;
+    if (candidate.runtime === "muse_code") continue;
+    if (ctx.developerAgentId && candidate.agentId === ctx.developerAgentId) continue;
+    if (failed.has(candidate.agentId)) continue;
+    return candidate;
+  }
+  return null;
+}
+
+/** NOT-1714: every profile failed in this chain, current failure last. */
+function reviewerFailoverFailedIds(limits: RouteLimits): string[] {
+  const ctx = limits.reviewerFailover;
+  if (!ctx) return [];
+  const ids = [...(ctx.previouslyFailedReviewerIds ?? [])];
+  if (ctx.failedReviewerAgentId && !ids.includes(ctx.failedReviewerAgentId)) {
+    ids.push(ctx.failedReviewerAgentId);
+  }
+  return ids;
+}
+
+/** NOT-1714: work-item payload key carrying the failover chain across reloads. */
+export const REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY = "reviewerFailoverFailedAgentIds";
 
 /** NOT-1145: work-item payload key marking a reviewer retry that spent the one deck-bootstrap retry. */
 export const REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY = "reviewerDeckBootstrapRetry";
@@ -673,6 +749,13 @@ export type ReviewerRouteResult =
       authTransientRetry?: true;
       reviewerDeckBootstrapRetry?: true;
       reviewIncomplete?: true;
+      /** NOT-1714: dispatch the retry to this next healthy independent
+       * reviewer (persisted as the issue's reviewer by commands.ts before
+       * enqueue, with an `issue.reassigned` audit event). */
+      nextReviewerAgentId?: string;
+      reviewerFailoverReason?: ReviewerFailoverReason;
+      /** NOT-1714: cumulative failed-profile chain for this round/head. */
+      failedReviewerAgentIds?: string[];
     }
   | {
       next: "human_action";
@@ -684,6 +767,11 @@ export type ReviewerRouteResult =
        * bootstrap failure — commands.ts resumes it as a fresh reviewer attempt. */
       reviewerDeckBootstrapFailure?: true;
       reviewIncomplete?: true;
+      /** NOT-1714: every eligible reviewer already failed in this chain and
+       * no other healthy independent reviewer remains — one actionable hold. */
+      reviewerFailoverExhausted?: true;
+      reviewerFailoverReason?: ReviewerFailoverReason;
+      failedReviewerAgentIds?: string[];
     }
   /** See DeveloperRouteResult's defer_work — `until` is absent for pending checks. */
   | { next: "defer_work"; reason: string; until?: string };
@@ -703,12 +791,83 @@ export { needsRenderedUiEvidence } from "./rendered-ui-routing.js";
 export function isReviewerDeckBootstrapFailureRoute(route: ReviewerRouteResult): boolean {
   return (
     (route.next === "retry_reviewer" && route.reviewerDeckBootstrapRetry === true) ||
-    (route.next === "human_action" && route.reviewerDeckBootstrapFailure === true)
+    (route.next === "human_action" && route.reviewerDeckBootstrapFailure === true) ||
+    // NOT-1714: a failover move (or exhaustion hold) caused by a bootstrap
+    // failure is the same not-reviewed infrastructure route.
+    ("reviewerFailoverReason" in route && route.reviewerFailoverReason === "reviewer_deck_bootstrap_failure")
   );
 }
 
 export function isReviewerNotReviewedRoute(route: ReviewerRouteResult): boolean {
   return isReviewerDeckBootstrapFailureRoute(route) || ("reviewIncomplete" in route && route.reviewIncomplete === true);
+}
+
+/**
+ * NOT-1714: the failover route for a reviewer infrastructure failure, or
+ * null when routing must keep its legacy route. Null cases: no failover
+ * context was prepared (legacy callers/tests), or no candidate qualifies
+ * and no profile has yet been moved off (a first failure with nowhere to
+ * move keeps the legacy bounded same-reviewer retry / auth park /
+ * one-bootstrap-retry routes, so single-reviewer setups are unchanged).
+ * With a qualifying candidate the retry moves to that reviewer at the
+ * identical pinned head (spending one infra attempt — the overall bound
+ * still applies). Once the chain has moved at least once and no candidate
+ * remains, the result is the single actionable exhaustion hold: previously
+ * failed profiles are never revisited, so the chain cannot cycle.
+ */
+function routeReviewerFailover(
+  limits: RouteLimits,
+  pinnedHeadSha: string,
+  category: ReviewerFailoverReason,
+  baseReason: string,
+  notReviewed: "bootstrap" | "incomplete" | undefined
+): ReviewerRouteResult | null {
+  const ctx = limits.reviewerFailover;
+  if (!ctx) return null;
+  const failedIds = reviewerFailoverFailedIds(limits);
+  const markers: { reviewIncomplete?: true; reviewerDeckBootstrapFailure?: true } = {
+    ...(notReviewed === "incomplete" ? { reviewIncomplete: true as const } : {}),
+    ...(notReviewed === "bootstrap" ? { reviewerDeckBootstrapFailure: true as const } : {}),
+  };
+  const next = selectNextReviewerForFailover(ctx);
+  if (next) {
+    if (!infraAttemptsRemain(limits)) {
+      return {
+        next: "human_action",
+        actionType: "policy_escalation",
+        reason: `${baseReason} (infra-attempt limit reached).`,
+        ...markers,
+        reviewerFailoverReason: category,
+        failedReviewerAgentIds: failedIds,
+      };
+    }
+    const label = next.name ? `${next.name} (${next.agentId})` : next.agentId;
+    return {
+      next: "retry_reviewer",
+      headSha: pinnedHeadSha,
+      reason: `${baseReason} Moving the review to ${label}, the next healthy independent reviewer, at the same head and round.`,
+      // A failover retry is not the legacy one-shot bootstrap retry: the
+      // failed-id chain (persisted on the work item) bounds the next hop.
+      ...(notReviewed === "incomplete" ? { reviewIncomplete: true as const } : {}),
+      nextReviewerAgentId: next.agentId,
+      reviewerFailoverReason: category,
+      failedReviewerAgentIds: failedIds,
+    };
+  }
+  if ((ctx.previouslyFailedReviewerIds ?? []).length === 0) return null;
+  const failedList = failedIds.length > 0 ? failedIds.join(", ") : "none";
+  return {
+    next: "human_action",
+    actionType: "policy_escalation",
+    reason:
+      `${baseReason} No other healthy independent reviewer is available to take this review ` +
+      `(already failed at this head and round: ${failedList}; the developer, Muse and unhealthy profiles are skipped). ` +
+      `The review is held at the same head and round — fix a reviewer's health or assign a healthy reviewer, then resume.`,
+    ...markers,
+    reviewerFailoverExhausted: true,
+    reviewerFailoverReason: category,
+    failedReviewerAgentIds: failedIds,
+  };
 }
 
 export function routeReviewerOutcome(
@@ -730,28 +889,7 @@ export function routeReviewerOutcome(
     case "publish_failed": {
       // NOT-368: reviewer login deaths use the same auth-park tie-breaker as developers.
       // Only session_failed carries auth (timed_out is folded into session_failed for reviewers).
-      if (outcome.kind === "session_failed") {
-        const authPark = routeHighConfidenceAuthFailure(limits);
-        if (authPark) {
-          if (authPark.next === "human_action") {
-            return {
-              next: "human_action",
-              actionType: authPark.actionType,
-              reason: authPark.reason,
-              ...("runtimeAuthPark" in authPark && authPark.runtimeAuthPark
-                ? { runtimeAuthPark: authPark.runtimeAuthPark }
-                : {}),
-            };
-          }
-          // Transient auth retry → fresh reviewer at the pinned head (not a developer round).
-          return {
-            next: "retry_reviewer",
-            headSha: pinnedHeadSha,
-            reason: authPark.reason,
-            ...(authPark.authTransientRetry ? { authTransientRetry: true as const } : {}),
-          };
-        }
-      }
+      const authPark = outcome.kind === "session_failed" ? routeHighConfidenceAuthFailure(limits) : null;
       const reason =
         outcome.kind === "deck_failure"
           ? `Agent Deck ${outcome.reason}`
@@ -767,12 +905,60 @@ export function routeReviewerOutcome(
           reason: runnerUnschedulableHoldReason(reason),
         };
       }
+      // NOT-1714: a reviewer-profile infrastructure failure (auth death,
+      // crashed/timed-out session, Deck preflight failure) moves the review
+      // to the next healthy independent reviewer when the health refresh
+      // found one, instead of retrying the failed profile or parking while
+      // a healthy reviewer sits idle. A publish failure is GitHub-side, not
+      // profile-side, so it keeps the legacy same-reviewer retry below.
+      if (outcome.kind !== "publish_failed") {
+        const failover = routeReviewerFailover(
+          limits,
+          pinnedHeadSha,
+          authPark ? "reviewer_auth_failure" : "reviewer_unavailable",
+          authPark ? authPark.reason : reason,
+          undefined
+        );
+        if (failover) return failover;
+      }
+      if (authPark) {
+        if (authPark.next === "human_action") {
+          return {
+            next: "human_action",
+            actionType: authPark.actionType,
+            reason: authPark.reason,
+            ...("runtimeAuthPark" in authPark && authPark.runtimeAuthPark
+              ? { runtimeAuthPark: authPark.runtimeAuthPark }
+              : {}),
+          };
+        }
+        // Transient auth retry → fresh reviewer at the pinned head (not a developer round).
+        return {
+          next: "retry_reviewer",
+          headSha: pinnedHeadSha,
+          reason: authPark.reason,
+          ...(authPark.authTransientRetry ? { authTransientRetry: true as const } : {}),
+        };
+      }
       return infraAttemptsRemain(limits)
         ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason }
         : { next: "human_action", actionType: "policy_escalation", reason: `${reason} (infra-attempt limit reached).` };
     }
     case "usage_capped":
-      return { next: "defer_work", until: outcome.until, reason: outcome.reason };
+      // NOT-1714: with a health-refreshed next reviewer the review moves to
+      // them at the pinned head/round instead of deferring on the capped
+      // profile. (commands.ts intercepts usage_capped before routing and
+      // reroutes the same way with no infra charge; this arm covers direct
+      // routing callers.) No candidate keeps today's deferral.
+      return (
+        routeReviewerFailover(
+          limits,
+          pinnedHeadSha,
+          "usage_capped",
+          `Reviewer usage-capped until ${outcome.until}: ${outcome.reason}`,
+          undefined
+        ) ?? { next: "defer_work", until: outcome.until, reason: outcome.reason }
+      );
     case "checks_pending":
       // NOT-1403 repair: applyCompletion intercepts this kind into the CI-wait
       // deferral before routing (same as the developer kind); reaching routing
@@ -906,6 +1092,23 @@ function reviewerDeckBootstrapFailure(result: ReviewerResult): string | null {
   return null;
 }
 
+/**
+ * NOT-1714: the infrastructure-failure text of a verdict envelope that never
+ * reviewed the diff (unreadable/incomplete report, or a Deck bootstrap
+ * failure on a non-approving verdict) — the same two signals routeVerdict
+ * routes as infrastructure. commands.ts uses this to decide whether to
+ * health-refresh a next reviewer before routing; null means the verdict is
+ * a completed review and no failover applies.
+ */
+export function reviewerInfraReportReason(result: ReviewerResult): string | null {
+  const incomplete = incompleteReviewReason(result);
+  if (incomplete) return incomplete;
+  if (normalizeReviewerResult(result).verdict !== "approved") {
+    return reviewerDeckBootstrapFailure(result);
+  }
+  return null;
+}
+
 function routeVerdict(
   result: ReviewerResult,
   limits: RouteLimits & { autoMerge?: boolean },
@@ -917,6 +1120,11 @@ function routeVerdict(
   // neither spend the special Deck retry nor resolve earlier findings.
   const reason = incompleteReviewReason(result);
   if (reason) {
+    // NOT-1714: an unreadable/incomplete verdict moves to the next healthy
+    // reviewer when one was health-refreshed, instead of re-asking the
+    // profile that just failed to produce a verdict at the same head.
+    const failover = routeReviewerFailover(limits, pinnedHeadSha, "reviewer_unreadable_verdict", reason, "incomplete");
+    if (failover) return failover;
     return infraAttemptsRemain(limits)
       ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason, reviewIncomplete: true }
       : {
@@ -936,6 +1144,17 @@ function routeVerdict(
   if (normalized.verdict !== "approved") {
     const bootstrapFailure = reviewerDeckBootstrapFailure(result);
     if (bootstrapFailure !== null) {
+      // NOT-1714: with a health-refreshed next reviewer, move the review to
+      // them (the failed-id chain bounds further hops) instead of spending
+      // the one same-retry on the profile whose Deck bootstrap just failed.
+      const failover = routeReviewerFailover(
+        limits,
+        pinnedHeadSha,
+        "reviewer_deck_bootstrap_failure",
+        `Agent Deck bootstrap failed: ${bootstrapFailure}`,
+        "bootstrap"
+      );
+      if (failover) return failover;
       if (limits.reviewerDeckBootstrapRetrySpent) {
         return {
           next: "human_action",

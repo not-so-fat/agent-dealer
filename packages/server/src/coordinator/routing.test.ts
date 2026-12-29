@@ -14,10 +14,13 @@ import {
 } from "@agent-dealer/shared";
 import {
   isReviewerDeckBootstrapFailureRoute,
+  isReviewerNotReviewedRoute,
   routeDeveloperOutcome,
   routeReviewerOutcome,
+  selectNextReviewerForFailover,
   type DeveloperOutcome,
   type ReviewerOutcome,
+  type ReviewerFailoverContext,
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
@@ -1168,4 +1171,238 @@ test("reviewer deck bootstrap failure retries the same round once, then escalate
     PINNED_HEAD
   );
   assert.deepStrictEqual(succeeded, { next: "final_review" });
+});
+
+// --- NOT-1714: move an unavailable review to the next healthy reviewer ---
+
+const REVIEWER_A = "rev-a";
+const REVIEWER_B = "rev-b";
+const DEVELOPER_ID = "dev-1";
+
+/**
+ * Health-refreshed candidates with every ineligible kind listed BEFORE the
+ * healthy fallback: the developer's own profile, a Muse profile (never a
+ * reviewer), an unhealthy profile, and only then Reviewer B.
+ */
+function failoverCandidates() {
+  return [
+    { agentId: DEVELOPER_ID, name: "Developer", runtime: "claude_code", healthy: true },
+    { agentId: "rev-muse", name: "Muse Reviewer", runtime: "muse_code", healthy: true },
+    { agentId: "rev-sick", name: "Sick Reviewer", runtime: "codex_local", healthy: false },
+    { agentId: REVIEWER_B, name: "Reviewer B", runtime: "claude_code", healthy: true },
+  ];
+}
+
+function failoverContext(overrides: Partial<ReviewerFailoverContext> = {}): ReviewerFailoverContext {
+  return {
+    failedReviewerAgentId: REVIEWER_A,
+    previouslyFailedReviewerIds: [],
+    developerAgentId: DEVELOPER_ID,
+    candidates: failoverCandidates(),
+    ...overrides,
+  };
+}
+
+test("NOT-1714: failover selection skips failed, developer, Muse and unhealthy candidates", () => {
+  assert.equal(selectNextReviewerForFailover(failoverContext())?.agentId, REVIEWER_B);
+  // A is previously failed and B just failed: nothing eligible remains, even
+  // though A now reads healthy and the developer/Muse profiles are healthy.
+  const exhausted = failoverContext({
+    failedReviewerAgentId: REVIEWER_B,
+    previouslyFailedReviewerIds: [REVIEWER_A],
+    candidates: [
+      { agentId: REVIEWER_A, name: "Reviewer A", runtime: "codex_local", healthy: true },
+      { agentId: DEVELOPER_ID, name: "Developer", runtime: "claude_code", healthy: true },
+      { agentId: "rev-muse", name: "Muse Reviewer", runtime: "muse_code", healthy: true },
+      { agentId: "rev-sick", name: "Sick Reviewer", runtime: "cursor_local", healthy: false },
+      { agentId: REVIEWER_B, name: "Reviewer B", runtime: "claude_code", healthy: true },
+    ],
+  });
+  assert.equal(selectNextReviewerForFailover(exhausted), null);
+});
+
+test("NOT-1714: auth, cap, Deck bootstrap and unreadable verdict failures each move A to B at the identical SHA and round", () => {
+  const BOOTSTRAP_VERDICT: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "escalated",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed: Agent Deck bootstrap stalled before the review",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+      productScopeQuestion: "get_bound_deck never returned — should I review without the Agent Deck?",
+    },
+  };
+  const UNREADABLE_VERDICT: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "changes_requested",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed: incomplete review — streamed verdict truncated",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+    },
+  };
+  const cases: Array<{
+    label: string;
+    outcome: ReviewerOutcome;
+    limits: RouteLimits;
+    category: string;
+  }> = [
+    {
+      label: "auth",
+      outcome: { kind: "session_failed", reason: "claude_code auth failed: Not logged in" },
+      limits: {
+        ...INFRA_ATTEMPTS_LEFT,
+        authFailure: highConfAuthFromLog("claude_code", fixtureText("claude-print-logged-out.txt"), {
+          probeStillFailing: true,
+        }),
+        reviewerFailover: failoverContext(),
+      },
+      category: "reviewer_auth_failure",
+    },
+    {
+      label: "cap",
+      outcome: {
+        kind: "usage_capped",
+        until: "2099-01-01T00:00:00.000Z",
+        reason: "claude_code usage capped",
+      },
+      limits: { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: failoverContext() },
+      category: "usage_capped",
+    },
+    {
+      label: "deck bootstrap",
+      outcome: BOOTSTRAP_VERDICT,
+      limits: { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: failoverContext() },
+      category: "reviewer_deck_bootstrap_failure",
+    },
+    {
+      label: "unreadable verdict",
+      outcome: UNREADABLE_VERDICT,
+      limits: { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: failoverContext() },
+      category: "reviewer_unreadable_verdict",
+    },
+  ];
+
+  for (const { label, outcome, limits, category } of cases) {
+    const route = routeReviewerOutcome(outcome, limits, PINNED_HEAD);
+    assert.equal(route.next, "retry_reviewer", label);
+    if (route.next !== "retry_reviewer") continue;
+    assert.equal(route.headSha, PINNED_HEAD, `${label}: identical pinned SHA`);
+    assert.equal(route.nextReviewerAgentId, REVIEWER_B, `${label}: next dispatch is B`);
+    assert.equal(route.reviewerFailoverReason, category, label);
+    assert.deepEqual(route.failedReviewerAgentIds, [REVIEWER_A], label);
+    assert.match(route.reason, /Reviewer B/, label);
+
+    // Round and overall attempt bound are preserved: the move spends one
+    // infra attempt (projection advance), never a review round.
+    const projected = projectReviewerRoute(route, limits.currentRound, outcome.kind === "verdict");
+    assert.equal(projected.advance, "infra", label);
+    assert.equal(projected.effect.kind, "enqueue", label);
+    if (projected.effect.kind === "enqueue") {
+      assert.equal(projected.effect.workItem, "reviewer", label);
+      assert.equal(projected.effect.atHeadSha, PINNED_HEAD, label);
+      assert.equal(projected.effect.nextReviewerAgentId, REVIEWER_B, label);
+      assert.equal(projected.effect.reviewerFailoverReason, category, label);
+    }
+
+    // After reload: the persisted route/effect fields survive a JSON
+    // round-trip, so a restarted coordinator re-dispatches to B.
+    const reloaded = JSON.parse(JSON.stringify(route)) as typeof route;
+    assert.equal(reloaded.next, "retry_reviewer", label);
+    if (reloaded.next === "retry_reviewer") {
+      assert.equal(reloaded.nextReviewerAgentId, REVIEWER_B, label);
+      assert.equal(reloaded.headSha, PINNED_HEAD, label);
+    }
+  }
+
+  // The bootstrap and unreadable moves are not completed reviews: neither
+  // may submit a verdict or resolve findings (NOT-1145/NOT-1377 contract).
+  for (const outcome of [BOOTSTRAP_VERDICT, UNREADABLE_VERDICT]) {
+    const route = routeReviewerOutcome(
+      outcome,
+      { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: failoverContext() },
+      PINNED_HEAD
+    );
+    assert.equal(isReviewerNotReviewedRoute(route), true);
+    const projected = projectReviewerRoute(route, 1, true);
+    assert.deepEqual(projected.projection.events, ["worker.failed"]);
+    assert.equal(projected.hasVerdict, false);
+  }
+  const bootstrapRoute = routeReviewerOutcome(
+    BOOTSTRAP_VERDICT,
+    { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: failoverContext() },
+    PINNED_HEAD
+  );
+  assert.equal(isReviewerDeckBootstrapFailureRoute(bootstrapRoute), true);
+});
+
+test("NOT-1714: A then B failing skips failed profiles and exhausts to one actionable hold; a valid changes request still repairs", () => {
+  // A fails first: the review moves to B (same SHA, same round).
+  const first = routeReviewerOutcome(
+    { kind: "session_failed", reason: "Reviewer A session crashed" },
+    { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: failoverContext() },
+    PINNED_HEAD
+  );
+  assert.equal(first.next, "retry_reviewer");
+  if (first.next === "retry_reviewer") {
+    assert.equal(first.nextReviewerAgentId, REVIEWER_B);
+    assert.deepEqual(first.failedReviewerAgentIds, [REVIEWER_A]);
+  }
+
+  // B fails next. A (previously failed, now reading healthy), the developer,
+  // Muse and unhealthy profiles are all skipped: no cycling back to A.
+  const exhaustedCtx = failoverContext({
+    failedReviewerAgentId: REVIEWER_B,
+    previouslyFailedReviewerIds: [REVIEWER_A],
+    candidates: [
+      { agentId: REVIEWER_A, name: "Reviewer A", runtime: "codex_local", healthy: true },
+      { agentId: DEVELOPER_ID, name: "Developer", runtime: "claude_code", healthy: true },
+      { agentId: "rev-muse", name: "Muse Reviewer", runtime: "muse_code", healthy: true },
+      { agentId: "rev-sick", name: "Sick Reviewer", runtime: "cursor_local", healthy: false },
+      { agentId: REVIEWER_B, name: "Reviewer B", runtime: "claude_code", healthy: true },
+    ],
+  });
+  const second = routeReviewerOutcome(
+    { kind: "session_failed", reason: "Reviewer B session crashed" },
+    { ...INFRA_ATTEMPTS_LEFT, reviewerFailover: exhaustedCtx },
+    PINNED_HEAD
+  );
+  assert.equal(second.next, "human_action");
+  if (second.next === "human_action") {
+    assert.equal(second.actionType, "policy_escalation");
+    assert.equal(second.reviewerFailoverExhausted, true);
+    assert.match(second.reason, /no other healthy independent reviewer/i);
+    assert.match(second.reason, /rev-a/);
+    assert.match(second.reason, /rev-b/);
+    assert.match(second.reason, /same head and round/);
+    assert.match(second.reason, /assign a healthy reviewer|fix .*health/i);
+    assert.doesNotMatch(second.reason, /infra-attempt limit reached/);
+  }
+
+  // The overall infra attempt bound still caps failover moves: at the limit
+  // a healthy candidate does not buy another dispatch.
+  const atLimit = routeReviewerOutcome(
+    { kind: "session_failed", reason: "Reviewer A session crashed" },
+    { ...INFRA_AT_LIMIT, reviewerFailover: failoverContext() },
+    PINNED_HEAD
+  );
+  assert.equal(atLimit.next, "human_action");
+  if (atLimit.next === "human_action") {
+    assert.equal(atLimit.actionType, "policy_escalation");
+    assert.match(atLimit.reason, /infra-attempt limit reached/);
+  }
+
+  // A valid changes request from B is a completed review, not an infra
+  // failure: it still routes to repair with its findings intact.
+  const repair = routeReviewerOutcome(verdictOutcome("changes_requested"), {
+    ...REVIEW_ROUNDS_LEFT,
+    reviewerFailover: exhaustedCtx,
+  }, PINNED_HEAD);
+  assert.deepStrictEqual(repair, { next: "retry_developer_with_findings" });
 });
