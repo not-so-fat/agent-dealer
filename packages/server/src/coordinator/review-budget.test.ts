@@ -2,7 +2,8 @@
 // budget (the issue's configured allowance) instead of one round. allowance 3:
 // 3/3 → retry → 4/6 (rounds 4–5 continue automatically, 6 parks again) →
 // retry → 7/9. The allowance is persisted on the issue row, so it survives a
-// process reload (re-running migrate() + a fresh read). allowance 2 repeats
+// process reload (closing and reopening the cached DB connection, then
+// re-running migrate()). allowance 2 repeats
 // the grant; a replayed resolution grants nothing twice, and ordinary infra
 // retries / closes never extend the review allowance.
 import { test, before, beforeEach } from "node:test";
@@ -13,7 +14,7 @@ import path from "node:path";
 
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-review-budget-"));
 
-const { migrate, getDb } = await import("../db/index.js");
+const { migrate, getDb, closeDb } = await import("../db/index.js");
 const { spendOperatorRoundForTests } = await import("../test-support/operator-round.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { createIssue, getIssue } = await import("../repository/issues.js");
@@ -131,8 +132,10 @@ test("NOT-1720: allowance 3 — 3/3 retry grants 4/6, rounds 4–5 continue auto
   assert.deepEqual(budget(issueId), [6, 6]);
   assert.ok(openExhausted(issueId), "parked again at 6/6");
 
-  // Process reload: re-running the boot migration pass must not lose the
-  // persisted allowance — the second retry grants the same 3 again.
+  // Process reload: close the cached connection and reopen it (a fresh
+  // process would do the same), then re-run the boot migration pass — the
+  // persisted allowance must survive and the second retry grants 3 again.
+  closeDb();
   migrate();
   assert.equal(getIssue(issueId)!.reviewAllowance, 3, "allowance survives a process reload");
 

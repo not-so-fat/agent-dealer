@@ -322,8 +322,13 @@ export function migrate(): void {
   // ALTER default would grant an allowance-2 issue three rounds.
   const issueColsForAllowance = db.prepare("PRAGMA table_info(issues)").all() as Array<{ name: string }>;
   if (!issueColsForAllowance.some((c) => c.name === "review_allowance")) {
-    db.exec("ALTER TABLE issues ADD COLUMN review_allowance INTEGER NOT NULL DEFAULT 3");
-    db.exec("UPDATE issues SET review_allowance = max_review_rounds");
+    // ALTER and backfill must commit together: if the process stops between
+    // them, the next migrate() sees the column and would skip the backfill
+    // forever, leaving pre-existing rows (e.g. allowance 2) on the DEFAULT 3.
+    db.transaction(() => {
+      db.exec("ALTER TABLE issues ADD COLUMN review_allowance INTEGER NOT NULL DEFAULT 3");
+      db.exec("UPDATE issues SET review_allowance = max_review_rounds");
+    })();
   }
 
   // NOT-102: per-issue auto-merge after reviewer approve. Rows that predate the column
