@@ -1,8 +1,11 @@
 // NOT-1739: `agent-dealer land --repo <repo> --pr <n> --head <sha>` prints the
 // issue id and exits 0 on acceptance; non-zero with the server's reason on refusal.
+// Repair round 3: drives the verb through the pre-existing runCli dispatcher
+// (index.js) so a pre-fix run reaches behavioral assertions (unknown command,
+// exit 1) instead of stopping at a missing-module import.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runLandCommand } from "./land.js";
+import { runCli } from "./index.js";
 import { stubFetch } from "./test-fetch-stub.js";
 
 test("land posts {repo, prNumber, expectedHeadSha, requestedBy} and prints the issue id", async () => {
@@ -13,7 +16,7 @@ test("land posts {repo, prNumber, expectedHeadSha, requestedBy} and prints the i
     printed = msg;
   };
   try {
-    const code = await runLandCommand(["--repo", "github.com/acme/box", "--pr", "761", "--head", "abc123", "--by", "op"]);
+    const code = await runCli(["node", "agent-dealer", "land", "--repo", "github.com/acme/box", "--pr", "761", "--head", "abc123", "--by", "op"]);
     assert.equal(code, 0);
     assert.equal(printed.trim(), "issue-1");
     const body = stub.assertCalled();
@@ -42,7 +45,7 @@ test("land exits non-zero with the server's reason on refusal", async () => {
     printed = msg;
   };
   try {
-    const code = await runLandCommand(["--repo", "github.com/acme/box", "--pr", "761", "--head", "abc123"]);
+    const code = await runCli(["node", "agent-dealer", "land", "--repo", "github.com/acme/box", "--pr", "761", "--head", "abc123"]);
     assert.equal(code, 1);
     assert.match(printed, /deadbeef/);
     stub.assertCalled();
@@ -53,6 +56,6 @@ test("land exits non-zero with the server's reason on refusal", async () => {
 });
 
 test("land requires --repo, --pr, and --head", async () => {
-  assert.equal(await runLandCommand(["--repo", "github.com/acme/box"]), 1);
-  assert.equal(await runLandCommand(["--pr", "not-a-number", "--head", "abc"]), 1);
+  assert.equal(await runCli(["node", "agent-dealer", "land", "--repo", "github.com/acme/box"]), 1);
+  assert.equal(await runCli(["node", "agent-dealer", "land", "--pr", "not-a-number", "--head", "abc"]), 1);
 });

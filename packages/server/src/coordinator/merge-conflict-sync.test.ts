@@ -1601,6 +1601,52 @@ test("NOT-1537: golden-only sync regenerates the trace preserving both tokens; m
   }
 });
 
+// NOT-1739 (repair round 3): a landing request's conflicting sync holds even
+// when the conflict is golden-only and regeneration WOULD resolve it — the
+// landing vouched for one named head and runs no repair/regeneration round,
+// so the hold names the conflicting trace, pushes nothing, and never calls
+// the helper.
+test("NOT-1739: golden-only conflict on a landing (holdOnConflict) holds naming the trace — no regeneration, no push", async () => {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const { origin, local, branchTipSha } = initGoldenRepos({ helper: "ok", mixed: false, agentBox: true });
+  const { issueId, instanceId } = developingIssueIn(local);
+  const calls = recordGit();
+  setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+  let merges = 0;
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      entry: "merge",
+      holdOnConflict: true,
+      mergePr: async () => {
+        merges += 1;
+        return { ok: true };
+      },
+      approvedHeadSha: branchTipSha,
+    });
+    assert.equal(result.outcome, "escalate", `golden-only landing conflict holds (${JSON.stringify(result)})`);
+    if (result.outcome === "escalate") {
+      assert.match(result.reason, /landing holds for a human/);
+      assert.match(result.reason, /tests\/fixtures\/golden\/installer\.trace/);
+      assert.deepEqual(result.evidence.conflictingFiles, ["tests/fixtures/golden/installer.trace"]);
+    }
+    assert.equal(fs.existsSync(path.join(origin, "calls")), false, "golden helper never ran for a landing");
+    assert.equal(calls.filter((a) => a[0] === "push").length, 0, "a conflicting landing sync pushes nothing");
+    assert.equal(g(origin, "rev-parse", "issue-1"), branchTipSha, "origin branch tip unchanged");
+    assert.equal(merges, 0, "never merged");
+    assertSafeGit(calls);
+  } finally {
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // NOT-1717: run the pinned golden helper on CLEAN agent-box syncs too.
 // NOT-1716 contract (local fixture): the updated `core/golden-sync.sh

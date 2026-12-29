@@ -1,6 +1,10 @@
 // NOT-1739: POST /api/landings — acceptance, existing-issue answers, and the
 // no-issue/no-push refusals (closed/merged 409, head mismatch 409 naming
 // both SHAs, unresolvable repository 422).
+// Repair round 3: this file drives the route through the pre-existing
+// registerRoutes registrar and the PR-lookup seam on auto-merge.js, so a
+// pre-fix run reaches behavioral HTTP assertions (404 = route absent)
+// instead of stopping at a missing-module import.
 import { test, before, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -19,11 +23,9 @@ const { getActiveWorkflowInstance, startWorkflowInstance, listWorkflowEventsForI
   "../repository/workflow-events.js"
 );
 const { listWorkItemsForIssue } = await import("../repository/work-items.js");
-const { registerLandingRoutes } = await import("./landings.js");
-const { setLandingPrLookupForTests } = await import("../coordinator/landing.js");
-const { setMergePrForTests, clearFinalizeInflightForTests, recordMergeApproval } = await import(
-  "../coordinator/auto-merge.js"
-);
+const { registerRoutes } = await import("./index.js");
+const { setMergePrForTests, clearFinalizeInflightForTests, recordMergeApproval, setLandingPrLookupForTests } =
+  await import("../coordinator/auto-merge.js");
 
 let fixtureRepo = "";
 
@@ -58,17 +60,17 @@ beforeEach(() => {
     mergeCalls++;
     return { ok: true };
   });
-  setLandingPrLookupForTests(null);
+  setLandingPrLookupForTests?.(null);
 });
 afterEach(() => {
   setMergePrForTests(null);
-  setLandingPrLookupForTests(null);
+  setLandingPrLookupForTests?.(null);
   clearFinalizeInflightForTests();
 });
 
 async function buildApp() {
   const app = Fastify();
-  await registerLandingRoutes(app);
+  await registerRoutes(app);
   return app;
 }
 
@@ -111,7 +113,7 @@ function seedLiveIssue(opts: { prNumber: number; headSha: string }): string {
 test("landings: open PR with no Dealer issue answers a new issue id (201, created:true) and no work items yet", async () => {
   const app = await buildApp();
   try {
-    setLandingPrLookupForTests(async () => ({
+    setLandingPrLookupForTests?.(async () => ({
       state: "OPEN",
       headSha: "head-1",
       headRefName: "issue-1",
@@ -144,7 +146,7 @@ test("landings: PR owned by a live Dealer issue answers created:false and the sa
   const app = await buildApp();
   try {
     const issueId = seedLiveIssue({ prNumber: 9, headSha: "head-9" });
-    setLandingPrLookupForTests(async () => ({
+    setLandingPrLookupForTests?.(async () => ({
       state: "OPEN",
       headSha: "head-9",
       headRefName: "issue-1",
@@ -194,7 +196,7 @@ test("landings: stale-base merge-failure hold re-enters the lane when the head m
         { choice: "close", label: "Close" },
       ],
     });
-    setLandingPrLookupForTests(async () => ({
+    setLandingPrLookupForTests?.(async () => ({
       state: "OPEN",
       headSha: "head-11",
       headRefName: "issue-1",
@@ -236,7 +238,7 @@ test("landings refusals: closed/merged PR 409, head mismatch 409 naming both SHA
   const app = await buildApp();
   try {
     for (const state of ["CLOSED", "MERGED"]) {
-      setLandingPrLookupForTests(async () => ({
+      setLandingPrLookupForTests?.(async () => ({
         state,
         headSha: "head-x",
         headRefName: "issue-1",
@@ -252,7 +254,7 @@ test("landings refusals: closed/merged PR 409, head mismatch 409 naming both SHA
       assert.match(res.body, new RegExp(state.toLowerCase()));
     }
 
-    setLandingPrLookupForTests(async () => ({
+    setLandingPrLookupForTests?.(async () => ({
       state: "OPEN",
       headSha: "live-sha",
       headRefName: "issue-1",
@@ -292,7 +294,7 @@ test("landings refusals: closed/merged PR 409, head mismatch 409 naming both SHA
 test("landings: fork PR whose head repository cannot be resolved answers 409 — zero issues, zero merges", async () => {
   const app = await buildApp();
   try {
-    setLandingPrLookupForTests(async () => ({
+    setLandingPrLookupForTests?.(async () => ({
       state: "OPEN",
       headSha: "head-fork",
       headRefName: "feature",
