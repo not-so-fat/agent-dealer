@@ -58,7 +58,7 @@ import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
 import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import { getDataDir } from "../db/index.js";
-import { coordinatorLocalPaths } from "./coordinator-local-paths.js";
+import { coordinatorLocalPaths, SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE } from "./coordinator-local-paths.js";
 import {
   adoptRunnerAttemptForCheckout,
   cleanupRunnerAttemptForCheckout,
@@ -155,9 +155,9 @@ export function isSelfContainedRunnerJob(job: Pick<RunnerJobV1, "role" | "repo" 
  * error before the job is submitted (no dispatcher contact).
  */
 export class SelfContainedPromptLocalPathError extends Error {
-  readonly code = "self_contained_prompt_local_path";
+  readonly code = SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE;
   constructor(detail: string) {
-    super(`self_contained_prompt_local_path: self-contained job prompt contains ${detail}`);
+    super(`${SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE}: self-contained job prompt contains ${detail}`);
     this.name = "SelfContainedPromptLocalPathError";
   }
 }
