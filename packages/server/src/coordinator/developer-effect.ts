@@ -1003,6 +1003,9 @@ async function prePublishBaseProbe(opts: {
   worktreePath: string | null;
   branchName: string;
   baseBranch: string;
+  /** NOT-1738: required — the fast-forward below may only ever move this
+   * issue's finished developer checkout, never another issue's holder. */
+  expectedIssueId: string;
   exec?: ProbeGitExec;
   emit: (intent: string, payload: Record<string, unknown>) => void;
 }): Promise<PrePublishBlock | null> {
@@ -1022,7 +1025,12 @@ async function prePublishBaseProbe(opts: {
   const keepCommits = async (): Promise<boolean> => {
     if (!worktreePath) return true;
     if (!headSha) return false;
-    const kept = await fastForwardLocalBranchToSha({ repo: repoPath, branch: branchName, sha: headSha }).catch(() => false);
+    const kept = await fastForwardLocalBranchToSha({
+      repo: repoPath,
+      branch: branchName,
+      sha: headSha,
+      expectedIssueId: opts.expectedIssueId,
+    }).catch(() => false);
     if (kept) await bestEffortRemove(repoPath, worktreePath);
     return kept;
   };
@@ -1211,6 +1219,7 @@ async function runPublishOnlyHandoff(
             worktreePath: null,
             branchName,
             baseBranch,
+            expectedIssueId: issue.id,
             exec: deps.probeGitExec,
             emit: (intent, payload) => milestone("base.probe", intent, payload),
           });
@@ -2840,6 +2849,7 @@ export async function runDeveloperEffect(
         worktreePath,
         branchName,
         baseBranch,
+        expectedIssueId: issue.id,
         exec: deps.probeGitExec,
         emit: (intent, payload) => milestone("base.probe", intent, payload),
       });

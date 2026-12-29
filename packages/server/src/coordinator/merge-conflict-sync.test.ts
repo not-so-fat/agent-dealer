@@ -2131,12 +2131,13 @@ test("NOT-1738: fenced publication keeps a clean retained developer checkout con
 });
 
 // ---------------------------------------------------------------------------
-// NOT-1738 repair round 2: the holder fast-forward at publication is limited
-// to this issue's finished Dealer developer checkout, re-validates the
-// cleanliness snapshot immediately before any reset (edits landing after the
-// snapshot are never discarded), and a sync that fails after the ref advance
-// is repaired by the idempotent retry instead of succeeding around a stale
-// index.
+// NOT-1738 repair rounds 2–3: the holder fast-forward at publication is
+// limited to this issue's finished Dealer developer checkout and is a single
+// in-holder `git merge --ff-only` (branch ref + index + working files move
+// together or not at all), so edits landing after the cleanliness snapshot
+// refuse the advance whole — and no stale-index holder can be torn into
+// existence for a retry to heuristically "repair" (a genuine staged revert
+// preserves byte-for-byte).
 
 type Not1738Fixture = {
   origin: string;
@@ -2250,22 +2251,25 @@ test("NOT-1738: publication leaves clean foreign and live checkouts untouched �
   }
 });
 
-test("NOT-1738: genuine staged/unstaged edits landing after the cleanliness snapshot are preserved — never reset away, on publication or retry", async () => {
+test("NOT-1738: genuine staged/unstaged edits landing after the cleanliness snapshot are preserved — never discarded, on publication or retry", async () => {
   const { observeGitCommands } = await import("../adapters/git-worktree.js");
   const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   const fixture = await not1738PublicationFixture("finished");
 
-  // Land genuine edits in the window after the adapter's cleanliness
-  // snapshot and before its holder reset: the observer fires immediately
-  // before the publication `update-ref` executes.
+  // Land genuine edits in the final window: the observer fires immediately
+  // before the publication's in-holder fast-forward (`git merge --ff-only`)
+  // executes — after every adapter-side check has run. `shared.txt` is a
+  // file the published commit touches, so the fast-forward itself must
+  // refuse rather than overwrite the raced unstaged edit; `staged.txt`
+  // carries a raced staged edit that must survive either way.
   let injected = false;
-  const off = observeGitCommands((args) => {
+  const off = observeGitCommands((args, cwd) => {
     if (injected) return;
-    if (args[0] === "update-ref" && args[1] === "refs/heads/issue-1") {
+    if (args.includes("merge") && args.includes("--ff-only") && fs.realpathSync(cwd) === fs.realpathSync(fixture.holder)) {
       injected = true;
+      fs.writeFileSync(path.join(fixture.holder, "shared.txt"), "race unstaged shared\n");
       fs.writeFileSync(path.join(fixture.holder, "staged.txt"), "race staged\n");
       execFileSync("git", ["add", "staged.txt"], { cwd: fixture.holder });
-      fs.writeFileSync(path.join(fixture.holder, "unstaged.txt"), "race unstaged\n");
     }
   });
   let first: Awaited<ReturnType<typeof not1738ImportOnce>>;
@@ -2275,42 +2279,50 @@ test("NOT-1738: genuine staged/unstaged edits landing after the cleanliness snap
     off();
   }
   assert.equal(injected, true, "the race edits landed during publication");
-  assert.equal(first.ok, false, `revalidation refuses the raced reset (${JSON.stringify(first)})`);
-  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, "the branch advance itself is durable");
+  assert.equal(first.ok, false, `the raced fast-forward is refused (${JSON.stringify(first)})`);
+  assert.equal(
+    g(fixture.local, "rev-parse", "refs/heads/issue-1"),
+    fixture.parentSha,
+    "refused fast-forward leaves the branch ref unmoved (single-operation advance)"
+  );
+  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.parentSha, "holder HEAD unmoved");
   assert.equal(g(fixture.holder, "show", ":staged.txt"), "race staged", "genuine staged edit preserved at publication");
   assert.equal(
-    fs.readFileSync(path.join(fixture.holder, "unstaged.txt"), "utf8"),
-    "race unstaged\n",
+    fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+    "race unstaged shared\n",
     "genuine unstaged edit preserved at publication"
   );
 
-  // The idempotent retry must not discard them either: they snapshot null
-  // (index is no ancestor tree), so the retry succeeds around the holder
-  // while leaving both edits exactly as found.
+  // The idempotent retry must not discard them either: the holder is
+  // genuinely dirty now, so it snapshots null and the retry advances the
+  // ref around it while leaving both edits exactly as found.
   const retry = await not1738ImportOnce(fixture);
   assert.equal(retry.ok, true, `retry re-import succeeds (${JSON.stringify(retry)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, "retry advances the branch");
   assert.equal(g(fixture.holder, "show", ":staged.txt"), "race staged", "genuine staged edit preserved on retry");
   assert.equal(
-    fs.readFileSync(path.join(fixture.holder, "unstaged.txt"), "utf8"),
-    "race unstaged\n",
+    fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+    "race unstaged shared\n",
     "genuine unstaged edit preserved on retry"
   );
 });
 
-test("NOT-1738: a holder sync that fails after the ref advance is repaired by the idempotent retry, leaving the checkout consistent", async () => {
+test("NOT-1738: a failed in-holder fast-forward leaves branch and checkout untouched at the parent, and the retry completes the advance cleanly", async () => {
   const { observeGitCommands } = await import("../adapters/git-worktree.js");
   const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   const fixture = await not1738PublicationFixture("finished");
   const parentTree = g(fixture.holder, "rev-parse", "HEAD^{tree}");
 
-  // Fail the first holder reset (after `update-ref` has already durably
-  // advanced the branch) to simulate a crash between the two steps.
+  // Fail the first in-holder fast-forward to simulate a crash during the
+  // advance. Because branch advance + holder sync are one git operation,
+  // nothing is torn: the branch stays at the parent and the holder stays
+  // clean there — there is no stale index for a retry to guess about.
   let failed = false;
   const off = observeGitCommands((args, cwd) => {
     if (failed) return;
-    if (args[0] === "reset" && path.basename(cwd) === path.basename(fixture.holder)) {
+    if (args.includes("merge") && args.includes("--ff-only") && fs.realpathSync(cwd) === fs.realpathSync(fixture.holder)) {
       failed = true;
-      throw new Error("injected reset failure");
+      throw new Error("injected fast-forward failure");
     }
   });
   let first: Awaited<ReturnType<typeof not1738ImportOnce>>;
@@ -2319,24 +2331,103 @@ test("NOT-1738: a holder sync that fails after the ref advance is repaired by th
   } finally {
     off();
   }
-  assert.equal(failed, true, "the injected reset failure fired");
-  assert.equal(first.ok, false, `first publication reports the failed holder sync (${JSON.stringify(first)})`);
-  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, "branch already advanced durably");
-  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.workerSha, "holder HEAD moved with the ref");
-  assert.equal(g(fixture.holder, "write-tree"), parentTree, "holder index left stale at the parent tree by the failed sync");
-  assert.notEqual(g(fixture.holder, "status", "--porcelain"), "", "stale holder reads dirty before repair");
+  assert.equal(failed, true, "the injected fast-forward failure fired");
+  assert.equal(first.ok, false, `first publication reports the failed fast-forward (${JSON.stringify(first)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.parentSha, "branch unmoved after the failed advance");
+  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.parentSha, "holder HEAD still at the parent");
+  assert.equal(g(fixture.holder, "write-tree"), parentTree, "holder index untouched at the parent tree");
+  assert.equal(g(fixture.holder, "status", "--porcelain"), "", "holder still clean at the parent");
 
   const retry = await not1738ImportOnce(fixture);
   assert.equal(retry.ok, true, `retry succeeds (${JSON.stringify(retry)})`);
   assert.equal(
     g(fixture.holder, "write-tree"),
     g(fixture.holder, "rev-parse", "HEAD^{tree}"),
-    "retry repairs the stale index: write-tree equals HEAD tree"
+    "retry leaves write-tree equals HEAD tree"
   );
   assert.equal(g(fixture.holder, "status", "--porcelain"), "", "retry leaves the retained checkout clean");
   assert.equal(
     fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
     "line1\nfeature change\nworker line\n",
     "retry fast-forwards the holder working files to the published tip"
+  );
+});
+
+test("NOT-1738: a genuine staged revert (index materialized at the parent tree) is preserved — never mistaken for a stale publication index", async () => {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const fixture = await not1738PublicationFixture("finished");
+
+  // Stage and materialize a genuine revert of the parent commit: HEAD stays
+  // at the parent P, the index becomes exactly P~1's tree and the working
+  // files match it. This is byte-for-byte the shape a crashed publication's
+  // stale index would have — tree equality alone must never license
+  // discarding it.
+  g(fixture.holder, "read-tree", "--reset", "-u", "HEAD~1");
+  const treeBefore = g(fixture.holder, "write-tree");
+  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.parentSha, "staged revert keeps HEAD at the parent");
+  assert.equal(treeBefore, g(fixture.holder, "rev-parse", "HEAD~1^{tree}"), "index is exactly the grandparent tree (a staged revert)");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+    "line1\nline2\n",
+    "working files materialize the revert"
+  );
+  assert.notEqual(g(fixture.holder, "status", "--porcelain"), "", "staged revert reads dirty");
+
+  const imported = await not1738ImportOnce(fixture);
+  assert.equal(imported.ok, true, `publication succeeds around the dirty holder (${JSON.stringify(imported)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha, "branch advanced");
+  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.workerSha, "holder HEAD moved with the shared ref");
+  assert.equal(g(fixture.holder, "write-tree"), treeBefore, "staged revert index preserved exactly — not reset to the new tip");
+  assert.equal(g(fixture.holder, "show", ":shared.txt"), "line1\nline2", "staged revert entry preserved");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+    "line1\nline2\n",
+    "staged revert working file preserved"
+  );
+
+  const retry = await not1738ImportOnce(fixture);
+  assert.equal(retry.ok, true, `retry succeeds (${JSON.stringify(retry)})`);
+  assert.equal(g(fixture.holder, "write-tree"), treeBefore, "retry preserves the staged revert index");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "shared.txt"), "utf8"),
+    "line1\nline2\n",
+    "retry preserves the staged revert working file"
+  );
+});
+
+test("NOT-1738: an ignored file at a path the published tree newly tracks blocks the fast-forward and is preserved", async () => {
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const fixture = await not1738PublicationFixture("finished");
+
+  // The retained checkout holds an ignored file at `work.txt` — the exact
+  // path the published commit newly tracks. Status cannot see it
+  // (`--exclude-standard` omits it, and git merge would silently overwrite
+  // it), so the pre-advance scan must: publication refuses, branch unmoved,
+  // ignored file intact, on first attempt and retry alike.
+  const commonDirRaw = g(fixture.holder, "rev-parse", "--git-common-dir");
+  const commonDir = path.isAbsolute(commonDirRaw) ? commonDirRaw : path.join(fixture.holder, commonDirRaw);
+  fs.appendFileSync(path.join(commonDir, "info", "exclude"), "\nwork.txt\n");
+  fs.writeFileSync(path.join(fixture.holder, "work.txt"), "local ignored work\n");
+  assert.equal(g(fixture.holder, "status", "--porcelain"), "", "ignored file is invisible to status (the trap)");
+  assert.ok(
+    g(fixture.holder, "ls-files", "--others").split("\n").includes("work.txt"),
+    "ls-files --others without --exclude-standard does list the ignored file"
+  );
+
+  const first = await not1738ImportOnce(fixture);
+  assert.equal(first.ok, false, `publication refuses to overwrite the ignored file (${JSON.stringify(first)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.parentSha, "branch unmoved");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "work.txt"), "utf8"),
+    "local ignored work\n",
+    "ignored file preserved at publication"
+  );
+
+  const retry = await not1738ImportOnce(fixture);
+  assert.equal(retry.ok, false, `retry still refuses (${JSON.stringify(retry)})`);
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "work.txt"), "utf8"),
+    "local ignored work\n",
+    "ignored file preserved on retry"
   );
 });
