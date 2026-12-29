@@ -1719,17 +1719,17 @@ test("NOT-219: fastForwardLocalBranchToSha advances a stale ref, creates a missi
     // (in production the reuse-path fetch / the pushing worktree guarantees this).
     git(isoRepo, "fetch", "-q", "origin", "issue-219-ff");
 
-    assert.equal(await fastForwardLocalBranchToSha({ repo: isoRepo, branch: "issue-219-ff", sha: remoteTip }), true);
+    assert.equal(await fastForwardLocalBranchToSha({ repo: isoRepo, branch: "issue-219-ff", sha: remoteTip, expectedIssueId: "issue-219" }), true);
     assert.equal(git(isoRepo, "rev-parse", "issue-219-ff"), remoteTip);
 
     // Missing local ref is created at the pushed SHA.
     execFileSync("git", ["branch", "-D", "issue-219-ff"], { cwd: isoRepo });
-    assert.equal(await fastForwardLocalBranchToSha({ repo: isoRepo, branch: "issue-219-ff", sha: remoteTip }), true);
+    assert.equal(await fastForwardLocalBranchToSha({ repo: isoRepo, branch: "issue-219-ff", sha: remoteTip, expectedIssueId: "issue-219" }), true);
     assert.equal(git(isoRepo, "rev-parse", "issue-219-ff"), remoteTip);
 
     // Diverged: the local ref carries a commit the pushed SHA lacks — preserved.
     const localTip = commitLocally(isoRepo, "issue-219-ff", "local.txt");
-    assert.equal(await fastForwardLocalBranchToSha({ repo: isoRepo, branch: "issue-219-ff", sha: remoteTip }), false);
+    assert.equal(await fastForwardLocalBranchToSha({ repo: isoRepo, branch: "issue-219-ff", sha: remoteTip, expectedIssueId: "issue-219" }), false);
     assert.equal(git(isoRepo, "rev-parse", "issue-219-ff"), localTip);
     execFileSync("git", ["branch", "-D", "issue-219-ff"], { cwd: isoRepo });
   } finally {

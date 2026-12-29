@@ -233,17 +233,233 @@ export async function isAncestor(repo: string, ancestor: string, descendant: str
 }
 
 /**
+ * NOT-1738 (repair round 2): whether `holderPath` is this Dealer's own
+ * *finished* developer checkout — a `<sessionId>-developer` directory directly
+ * under `.agent-dealer-worktrees` whose owning session is a developer session
+ * (for `expectedIssueId`, of exactly that issue) and is no longer running.
+ * Foreign/operator checkouts, reviewer checkouts, other issues' sessions and
+ * live sessions never qualify: publication must never reset a checkout the
+ * merge-conflict-sync protections would refuse to release. The liveness
+ * module is imported lazily to avoid a static adapter → coordinator cycle
+ * (it imports `sessionIdFromRoleWorktreePath` from here); any lookup failure
+ * (e.g. no DB in a bare adapter test) fails closed to "not eligible".
+ */
+async function isFinishedDealerDeveloperHolder(
+  holderPath: string,
+  expectedIssueId: string
+): Promise<boolean> {
+  if (!path.basename(holderPath).endsWith("-developer")) return false;
+  if (path.basename(path.dirname(holderPath)) !== WORKTREES_DIR_NAME) return false;
+  try {
+    const { listWorkerSessionsOwningWorktree } =
+      await import("../coordinator/worktree-owner-liveness.js");
+    const candidates = listWorkerSessionsOwningWorktree(holderPath);
+    if (candidates.length === 0) return false;
+    if (candidates.some((s) => s.status === "running")) return false;
+    return candidates.some((s) => s.role === "developer" && s.issueId === expectedIssueId);
+  } catch {
+    return false;
+  }
+}
+
+/** Index tree of the checkout at `holderPath` (`git write-tree`), or null. */
+async function indexTreeOf(holderPath: string): Promise<string | null> {
+  return git(holderPath, ["write-tree"])
+    .then((r) => r.stdout.trim(), () => null);
+}
+
+/**
+ * Untracked paths in the checkout — including IGNORED files — that also exist
+ * in `treeSha`'s tree: advancing the checkout to that tree would overwrite
+ * them, so they block it. `git ls-files --others` WITHOUT `--exclude-standard`
+ * lists ignored files too (measured: `--exclude-standard` hides exactly the
+ * ignored file a published tree may newly track, and `git merge --ff-only`
+ * silently overwrites ignored files, unlike plain untracked ones). Every
+ * failure fails closed (reports a conflict): a check that could not run must
+ * never read as "no conflict". `ls-tree` exits 0 with empty output for a
+ * pathspec absent from the tree, and returns the tree entry itself for a
+ * directory prefix, so presence — file or directory prefix — is exact.
+ */
+async function untrackedConflictsWithTree(holderPath: string, treeSha: string): Promise<boolean> {
+  let stdout: string;
+  try {
+    stdout = (await git(holderPath, ["ls-files", "-z", "--others"])).stdout;
+  } catch {
+    return true;
+  }
+  for (const p of stdout.split("\0").filter(Boolean)) {
+    let out: string;
+    try {
+      out = (await git(holderPath, ["ls-tree", "-z", treeSha, "--", `:(literal)${p}`])).stdout;
+    } catch {
+      return true;
+    }
+    if (out.trim().length > 0) return true;
+  }
+  return false;
+}
+
+type CleanBranchHolder = { path: string; oldTree: string; expectedIssueId: string };
+
+/**
+ * NOT-1738: a linked checkout still holding `branch` at `expectedSha` that
+ * publication may safely fast-forward in place, or null. Only ONE shape
+ * qualifies: this issue's finished Dealer developer checkout (see
+ * {@link isFinishedDealerDeveloperHolder}) that is provably clean at
+ * `expectedSha` — index tree == HEAD tree and status empty.
+ *
+ * Repair round 3 removed the round-2 "stale-index recovery" shape (index ==
+ * a first-parent ancestor's tree, working tree == index). Tree equality
+ * cannot distinguish a crashed publication's leftover parent index from a
+ * genuine intentionally staged revert (`read-tree`/`reset --soft` to the
+ * parent tree, materialized): both are byte-identical states, and treating
+ * one as the other discards real staged work — exactly the heuristic discard
+ * the ticket forbids. No recovery shape is needed anymore: the advance is a
+ * single `git merge --ff-only` inside the holder (see
+ * {@link advanceCleanBranchHolder}), so publication can no longer tear the
+ * branch ref away from the holder's index in the first place. Anything that
+ * is not provably the clean shape snapshots null and is never touched:
+ * genuine staged/unstaged edits survive the advance exactly as found.
+ */
+async function snapshotCleanBranchHolder(opts: {
+  repo: string;
+  branch: string;
+  expectedSha: string;
+  expectedIssueId: string;
+}): Promise<CleanBranchHolder | null> {
+  const holder = await findWorktreeForBranch(opts.repo, opts.branch).catch(() => null);
+  if (!holder || !fs.existsSync(holder)) return null;
+  const head = await revParseHead(holder).catch(() => null);
+  if (head !== opts.expectedSha) return null;
+  const indexTree = await indexTreeOf(holder);
+  const headTree = await git(holder, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (!indexTree || !headTree || indexTree !== headTree) return null;
+  if (!(await isWorktreeClean(holder).catch(() => false))) return null;
+  if (!(await isFinishedDealerDeveloperHolder(holder, opts.expectedIssueId))) return null;
+  return { path: holder, oldTree: indexTree, expectedIssueId: opts.expectedIssueId };
+}
+
+/**
+ * NOT-1738: advance `branch` to `newSha` AND bring the snapshotted clean
+ * holder to the new tip in ONE git operation inside the holder:
+ * `git merge --ff-only <newSha>` on the attached branch moves the branch ref
+ * and updates index + working files together, under git's own index lock.
+ * That single process is the check-and-mutate critical section: if edits
+ * land after the cleanliness snapshot — even in the instant before this
+ * command runs — git itself refuses ("local changes would be overwritten by
+ * merge", or untracked files in the way), leaving BOTH the branch ref and
+ * the checkout exactly as found, and the refusal propagates as a failed
+ * publication the caller retries. There is no separate check-then-`reset
+ * --hard` window for edits to slip through, and no torn state (ref moved,
+ * index left behind) for a retry to heuristically repair.
+ *
+ * Two pre-checks run first, because merge does not cover them: eligibility
+ * is re-verified (still this issue's finished developer checkout), and
+ * untracked files — including ignored ones — that the new tree would
+ * clobber refuse the advance
+ * ({@link untrackedConflictsWithTree}, fail-closed). A null snapshot (no
+ * holder, or a dirty/foreign/live/other-issue one) is a no-op by design;
+ * callers advance the ref with plumbing instead and leave the holder be.
+ *
+ * The pre-scan is NOT the safety mechanism for ignored files: it finishes
+ * before the merge starts, so an ignored file landing at a newly tracked
+ * path in that interval is invisible to it — and `git merge` overwrites
+ * ignored files silently by default. The merge therefore runs with
+ * `--no-overwrite-ignore`, which puts the untracked/ignored collision
+ * check inside the merge process itself (the same critical section that
+ * writes the files): a collision present when the merge runs aborts it
+ * whole, branch and checkout untouched, whatever ignore source
+ * (`.gitignore`, `info/exclude`, global excludes) hid the file from the
+ * pre-scan. The pre-scan stays only as an early, clearer refusal.
+ *
+ * After a successful merge the checkout must verify consistent (HEAD at the
+ * new tip, index tree == HEAD tree, clean). One legitimate exception: edits
+ * raced into files the fast-forward does not touch are preserved by git —
+ * the merge advances and the edits remain, so verification fails and the
+ * publication reports failure; the idempotent retry then sees a genuinely
+ * dirty holder, snapshots null, and succeeds around it without touching the
+ * edits. Nothing is ever discarded here.
+ */
+async function advanceCleanBranchHolder(
+  holder: CleanBranchHolder | null,
+  newSha: string
+): Promise<void> {
+  if (!holder) return;
+  if (!(await isFinishedDealerDeveloperHolder(holder.path, holder.expectedIssueId))) {
+    throw new Error(
+      `checkout at ${holder.path} is no longer this issue's finished Dealer developer checkout; refusing to fast-forward it`
+    );
+  }
+  if (await untrackedConflictsWithTree(holder.path, newSha)) {
+    throw new Error(
+      `checkout at ${holder.path} has untracked or ignored files the published tree would overwrite; refusing to fast-forward it`
+    );
+  }
+  try {
+    await git(holder.path, [
+      "-c",
+      "merge.verifySignatures=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "merge",
+      "--ff-only",
+      // NOT-1738 (operator round): without this, git merge silently
+      // overwrites IGNORED files at paths the new tree tracks — and the
+      // pre-scan above cannot see a file that lands after it ran. With it,
+      // the untracked/ignored check happens inside this same git process,
+      // so a raced ignored file aborts the merge with branch and checkout
+      // untouched instead of being clobbered.
+      "--no-overwrite-ignore",
+      "-q",
+      newSha,
+    ]);
+  } catch (err) {
+    throw new Error(
+      `fast-forwarding the checkout at ${holder.path} to ${shortSha(newSha)} was refused (${(err as Error).message}); the branch and the checkout were left untouched`
+    );
+  }
+  const headAfter = await revParseHead(holder.path).catch(() => null);
+  if (headAfter !== newSha) {
+    throw new Error(
+      `checkout at ${holder.path} is at ${headAfter ? shortSha(headAfter) : "(unreadable)"} after the fast-forward, expected ${shortSha(newSha)}`
+    );
+  }
+  const indexTree = await indexTreeOf(holder.path);
+  const headTree = await git(holder.path, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (!indexTree || indexTree !== headTree) {
+    throw new Error(
+      `checkout at ${holder.path} index tree != HEAD tree after the fast-forward (local edits, if any, were preserved)`
+    );
+  }
+  if (!(await isWorktreeClean(holder.path).catch(() => false))) {
+    throw new Error(
+      `checkout at ${holder.path} is not clean after the fast-forward (local edits, if any, were preserved)`
+    );
+  }
+}
+
+/**
  * NOT-219: fast-forward the managed clone's local `branch` ref to `sha` (the SHA a
  * developer push just published). Strictly a fast-forward — when the local ref has
  * commits the pushed SHA lacks (diverged or ahead), it is preserved untouched and
  * this returns false. Best-effort: returns false instead of throwing, so a caller
  * can safely ignore bookkeeping it cannot complete — the next repair round's fetch
  * heals a ref this missed anyway.
+ *
+ * NOT-1738: when a linked checkout provably holds the branch clean at the old
+ * tip, it is fast-forwarded in place with the ref (see
+ * {@link snapshotCleanBranchHolder}); a dirty holder is left exactly as found.
  */
 export async function fastForwardLocalBranchToSha(opts: {
   repo: string;
   branch: string;
   sha: string;
+  /** NOT-1738: required at every call site — only this issue's finished
+   * developer checkout may be fast-forwarded in place with the ref. A caller
+   * that cannot name its issue must not be able to mutate any checkout. */
+  expectedIssueId: string;
 }): Promise<boolean> {
   return withRepoLock(opts.repo, async () => {
     try {
@@ -252,9 +468,34 @@ export async function fastForwardLocalBranchToSha(opts: {
         return true;
       }
       const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branch}`);
-      if (localSha === opts.sha) return true;
+      if (localSha === opts.sha) {
+        // Already at the target: a provably clean holder is by definition
+        // consistent (verified by the merge no-op); any other holder shape
+        // (genuine edits, a stale-looking index) is preserved untouched —
+        // the branch tip is already correct, which is all this reports.
+        const holder = await snapshotCleanBranchHolder({
+          repo: opts.repo,
+          branch: opts.branch,
+          expectedSha: opts.sha,
+          expectedIssueId: opts.expectedIssueId,
+        });
+        await advanceCleanBranchHolder(holder, opts.sha);
+        return true;
+      }
       if (!(await isAncestor(opts.repo, localSha, opts.sha))) return false;
-      await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.sha, localSha]);
+      const holder = await snapshotCleanBranchHolder({
+        repo: opts.repo,
+        branch: opts.branch,
+        expectedSha: localSha,
+        expectedIssueId: opts.expectedIssueId,
+      });
+      if (holder) {
+        // Single-operation advance inside the holder: branch ref, index and
+        // working files move together or not at all.
+        await advanceCleanBranchHolder(holder, opts.sha);
+      } else {
+        await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.sha, localSha]);
+      }
       return true;
     } catch {
       return false;
@@ -1703,6 +1944,13 @@ export async function importRunnerAttemptRef(opts: {
             expectedHeadSha
           );
         }
+        // NOT-1738 (repair round 3): the durable advance was a single
+        // in-holder fast-forward, so a retained checkout cannot have been
+        // torn from its index by this publication. A holder that is not
+        // provably clean at this tip — genuine edits, or an index that
+        // merely *looks* stale (indistinguishable from an intentionally
+        // staged revert) — is preserved exactly as found; the branch tip
+        // is already correct, which is what this success reports.
         return {
           ok: true,
           sha: expectedHeadSha,
@@ -1800,7 +2048,26 @@ export async function importRunnerAttemptRef(opts: {
         );
       }
       try {
-        if (previousRealBranchSha !== null) {
+        // NOT-1738: snapshot a provably-clean linked holder of the real branch
+        // BEFORE advancing it. With a clean holder the advance is a single
+        // `git merge --ff-only` inside the holder (ref + index + working
+        // files together, edits raced in meanwhile refuse it whole);
+        // otherwise plumbing `update-ref` moves the ref alone and the holder
+        // — dirty, foreign, live, or another issue's — is left exactly as
+        // found. A plumbing advance alone would leave a clean holder's index
+        // at the previous tip, reading as staged inverses of this commit.
+        const cleanHolder =
+          previousRealBranchSha === null
+            ? null
+            : await snapshotCleanBranchHolder({
+                repo: opts.repo,
+                branch: opts.realBranch,
+                expectedSha: previousRealBranchSha,
+                expectedIssueId: opts.expectedIssueId,
+              });
+        if (cleanHolder) {
+          await advanceCleanBranchHolder(cleanHolder, observedSha);
+        } else if (previousRealBranchSha !== null) {
           await git(opts.repo, ["update-ref", realRef, observedSha, previousRealBranchSha]);
         } else {
           await git(opts.repo, ["update-ref", realRef, observedSha]);
@@ -1920,6 +2187,10 @@ export async function adoptRunnerAttemptRef(opts: {
       const realTip = (await revParseRef(opts.repo, realRef).catch(() => null))?.toLowerCase();
       if (!realTip) return imported;
       if (await isAncestor(opts.repo, observedSha, realTip)) {
+        // NOT-1738 (repair round 3): adoption's advance is a single
+        // in-holder fast-forward, so no torn holder can need repair here;
+        // a holder that is not provably clean at this tip is preserved
+        // exactly as found (see the absent-ref import path).
         return {
           ok: true,
           sha: realTip,
@@ -2000,7 +2271,21 @@ export async function adoptRunnerAttemptRef(opts: {
         };
       }
       try {
-        await git(opts.repo, ["update-ref", realRef, mergeSha, realTip]);
+        // NOT-1738: same holder consistency as the fenced import above — a
+        // clean linked checkout of the real branch is fast-forwarded to the
+        // merge commit in a single in-holder operation; any other holder is
+        // left exactly as found while plumbing moves the ref.
+        const cleanHolder = await snapshotCleanBranchHolder({
+          repo: opts.repo,
+          branch: opts.realBranch,
+          expectedSha: realTip,
+          expectedIssueId: opts.expectedIssueId,
+        });
+        if (cleanHolder) {
+          await advanceCleanBranchHolder(cleanHolder, mergeSha);
+        } else {
+          await git(opts.repo, ["update-ref", realRef, mergeSha, realTip]);
+        }
       } catch (err) {
         return {
           ok: false,

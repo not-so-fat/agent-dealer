@@ -1813,6 +1813,7 @@ export async function runMergeConflictSync(opts: {
       repo: repoPath,
       branch: opts.branch,
       sha: reused.remoteSha,
+      expectedIssueId: opts.issueId,
     });
     if (!ff) return skip(`local ${opts.branch} is ahead of or diverged from ${headRemote}/${opts.branch}`);
   } else {
