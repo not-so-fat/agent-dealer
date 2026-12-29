@@ -89,6 +89,24 @@ export const OperatorFindingResult = z.preprocess(
 );
 export type OperatorFindingResult = z.infer<typeof OperatorFindingResult>;
 
+/**
+ * NOT-1700: how a before-fix reproduction was set up, recorded separately from
+ * the executable `command`. `command` stays the bare test command (its path,
+ * selector and arguments) so it pairs with the passing final-head run of the
+ * same test target; the revert that produced the failure lives here instead —
+ * e.g. `baseSha: "b382e8d"`, `revertedPaths: ["linux/user-profile.sh"]`,
+ * `description: "linux/user-profile.sh reverted to pre-fix b382e8d, tests at head"`.
+ */
+export const OperatorValidationSetup = z.object({
+  /** The pre-fix base SHA the reproduction reverted to, when it reverted files. */
+  baseSha: z.string().min(1).optional(),
+  /** Paths reverted to `baseSha` (or otherwise set back) for the reproduction. */
+  revertedPaths: z.array(z.string().min(1)).default([]),
+  /** Free-text account of the setup (what was reverted, what stayed at head). */
+  description: z.string().min(1).optional(),
+});
+export type OperatorValidationSetup = z.infer<typeof OperatorValidationSetup>;
+
 export const OperatorValidationCommand = z
   .object({
     command: z.string().min(1),
@@ -98,8 +116,13 @@ export const OperatorValidationCommand = z
     // `git checkout <sha> -- <files> && <cmd>` pairs with a passing `<cmd>`
     // (NOT-1407); `unavailable` is a command the sandbox cannot run
     // (no network, Postgres, browser or listening sockets) and requires a summary.
+    // NOT-1700: reproduction setup (reverting fix files to a base SHA with tests
+    // at head) is recorded in `setup` metadata, NEVER appended to `command` as
+    // trailing prose — `command` stays the executable test command so the pair
+    // matches on the test target independently of setup.
     result: z.enum(["pass", "fail", "expected_fail", "unavailable"]),
     summary: z.string().optional(),
+    setup: OperatorValidationSetup.optional(),
   })
   .superRefine((command, ctx) => {
     if (command.result === "unavailable" && !(command.summary && command.summary.trim())) {

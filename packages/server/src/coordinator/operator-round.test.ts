@@ -1125,6 +1125,158 @@ test("NOT-1407: an expected_fail with a leading setup prefix pairs with the bare
   }
 });
 
+// NOT-1700: reproduction setup (a revert to a base SHA with tests at head) is
+// structured `setup` metadata on the expected_fail entry, never trailing prose
+// in `command`. The bare executable command pairs with the same bare passing
+// command at finalSha; setup survives parsing independently of that pairing.
+test("NOT-1700: an expected_fail with separate setup metadata pairs with the bare passing command at finalSha and proceeds", () => {
+  const cmd = "bash tests/notes-path.sh";
+  const setup = {
+    baseSha: "b382e8d",
+    revertedPaths: ["linux/user-profile.sh"],
+    description: "linux/user-profile.sh reverted to pre-fix b382e8d, tests at head",
+  };
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: cmd, result: "expected_fail", summary: "failed before the fix, as reproduced", setup },
+            { command: cmd, result: "pass", summary: "passes at the final head" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const first = extracted.report!.validation!.commands[0] as unknown as { setup?: unknown };
+  assert.deepEqual(first.setup, setup, "reproduction setup survives parsing as structured metadata");
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "proceed");
+});
+
+test("NOT-1700: a setup-carrying expected_fail with no pass, or only a pass for another target, holds naming the unmatched command", () => {
+  const cmd = "bash tests/notes-path.sh";
+  const setup = {
+    baseSha: "b382e8d",
+    revertedPaths: ["linux/user-profile.sh"],
+    description: "linux/user-profile.sh reverted to pre-fix b382e8d, tests at head",
+  };
+  for (const commands of [
+    [{ command: cmd, result: "expected_fail", summary: "reproduced before the fix", setup }],
+    [
+      { command: cmd, result: "expected_fail", summary: "reproduced before the fix", setup },
+      { command: "bash tests/other-target.sh", result: "pass", summary: "a different target passes" },
+    ],
+  ]) {
+    const extracted = extractOperatorReport(
+      transcript(fixedReport(FIXED_OMITTED, { validation: { commands, passed: true } }))
+    );
+    assert.equal(extracted.report !== null, true, extracted.error);
+    const first = extracted.report!.validation!.commands[0] as unknown as { setup?: unknown };
+    assert.deepEqual(first.setup, setup, "reproduction setup survives parsing as structured metadata");
+    const decision = evaluate(extracted.report);
+    assert.equal(decision.kind, "hold", "validation.passed alone never releases an unpaired reproduction");
+    if (decision.kind === "hold") {
+      assert.match(decision.reason, /expected-fail reproduction\(s\) have no passing run of the same command/);
+      assert.ok(decision.reason.includes(cmd), "hold names the unmatched command");
+      assert.match(decision.reason, /setup.*metadata/i);
+      assert.match(decision.reason, /clean pair/i);
+    }
+  }
+});
+
+test("NOT-1700: setup metadata does not weaken the guards — a fail at head holds locally and a stale finalSha pass holds", () => {
+  const cmd = "bash tests/notes-path.sh";
+  const setup = {
+    baseSha: "b382e8d",
+    revertedPaths: ["linux/user-profile.sh"],
+    description: "linux/user-profile.sh reverted to pre-fix b382e8d, tests at head",
+  };
+  // The same head command failed: a local validation hold, even with setup present.
+  const failed = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: cmd, result: "expected_fail", summary: "before fix", setup },
+            { command: cmd, result: "pass", summary: "after fix" },
+            { command: cmd, result: "fail", summary: "fails at head" },
+          ],
+          passed: false,
+        },
+      })
+    )
+  );
+  assert.equal(failed.report !== null, true, failed.error);
+  const failedFirst = failed.report!.validation!.commands[0] as unknown as { setup?: unknown };
+  assert.deepEqual(failedFirst.setup, setup, "reproduction setup survives parsing as structured metadata");
+  const failedDecision = evaluate(failed.report);
+  assert.equal(failedDecision.kind, "hold");
+  if (failedDecision.kind === "hold") {
+    assert.match(failedDecision.reason, /local validation failed/);
+    assert.ok(failedDecision.reason.includes(cmd), "hold names the failed command");
+  }
+
+  // A paired pass pinned to a stale finalSha still holds on the finalSha guard.
+  const staleSha = "89abcdef0123456789abcdef0123456789abcdef";
+  const stale = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: cmd, result: "expected_fail", summary: "before fix", setup },
+            { command: cmd, result: "pass", summary: "passes at the stale head" },
+          ],
+          passed: true,
+        },
+        finalSha: staleSha,
+      })
+    )
+  );
+  assert.equal(stale.report !== null, true, stale.error);
+  const staleFirst = stale.report!.validation!.commands[0] as unknown as { setup?: unknown };
+  assert.deepEqual(staleFirst.setup, setup, "reproduction setup survives parsing as structured metadata");
+  const staleDecision = evaluate(stale.report);
+  assert.equal(staleDecision.kind, "hold");
+  if (staleDecision.kind === "hold") {
+    assert.match(staleDecision.reason, /not the published head/);
+    assert.ok(staleDecision.reason.includes(staleSha), "hold names the stale validated SHA");
+  }
+});
+
+// NOT-1700: the exact legacy annotated form appends reproduction setup as
+// trailing prose to the last shell segment, so it must never pair by stripping
+// arbitrary shell text. It holds with an actionable reason naming the command
+// and telling the reporter to move setup into metadata and supply a clean pair.
+test("NOT-1700: the legacy annotated expected_fail holds actionably instead of pairing by stripping trailing prose", () => {
+  const annotated =
+    "bash tests/notes-path.sh (with linux/user-profile.sh reverted to pre-fix b382e8d, tests at head)";
+  const extracted = extractOperatorReport(
+    transcript(
+      fixedReport(FIXED_OMITTED, {
+        validation: {
+          commands: [
+            { command: annotated, result: "expected_fail", summary: "reproduced before the fix" },
+            { command: "bash tests/notes-path.sh", result: "pass", summary: "passes at the final head" },
+          ],
+          passed: true,
+        },
+      })
+    )
+  );
+  assert.equal(extracted.report !== null, true, extracted.error);
+  const decision = evaluate(extracted.report);
+  assert.equal(decision.kind, "hold", "a trailing prose annotation never pairs by arbitrary shell-text removal");
+  if (decision.kind === "hold") {
+    assert.ok(decision.reason.includes(annotated), "hold identifies the annotated command");
+    assert.match(decision.reason, /move .*setup.* into .*`setup` metadata/i);
+    assert.match(decision.reason, /clean .*pair/i);
+    assert.match(decision.reason, /executable test command only/);
+  }
+});
+
 test("NOT-1081: an expected_fail with no passing pair holds, naming the command", () => {
   const cmd = "python /tmp/probe_boundary.py";
   const extracted = extractOperatorReport(

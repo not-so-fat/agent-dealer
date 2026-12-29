@@ -1384,6 +1384,43 @@ test("NOT-1081: operator prompt carries expected_fail and unavailable results wi
   assert.match(reask, /never record either as `"fail"`/);
 });
 
+// NOT-1700: both operator prompt variants keep `command` to the executable test
+// command (path, selector, arguments) and record reproduction setup separately
+// in optional `setup` metadata, so a revert-to-base reproduction pairs with the
+// bare passing final-head command independently of setup.
+test("NOT-1700: both operator prompt variants separate reproduction setup from the command", () => {
+  const base = {
+    taskSnapshot,
+    round: 1,
+    worktreePath: "/wt",
+    deckId: "deck-1",
+    operatorRound: {
+      trigger: "changes_requested" as const,
+      findings: [
+        { fingerprint: "regression-a", severity: "blocking" as const, title: "Regression A", rationale: "AC1 broke" },
+      ],
+    },
+  };
+  const setupShape = '"setup":{"baseSha":"...","revertedPaths":["..."],"description":"..."}';
+  for (const [label, prompt] of [
+    ["ordinary", buildDeveloperPrompt(base)],
+    [
+      "re-ask",
+      buildDeveloperPrompt({
+        ...base,
+        operatorRound: { ...base.operatorRound, reask: { error: "some validation error" } },
+      }),
+    ],
+  ] as const) {
+    assert.ok(prompt.includes(setupShape), `${label} shape carries setup metadata (baseSha, revertedPaths, description)`);
+    assert.match(prompt, /Keep `command` to the executable test command only/);
+    assert.match(prompt, /never append reproduction setup as trailing prose or a parenthetical annotation/);
+    assert.match(prompt, /record reproduction setup separately in .*`setup` metadata/i);
+    assert.match(prompt, /`baseSha`.*`revertedPaths`.*`description`/s);
+    assert.match(prompt, /pairing compares `command` and its test target independently of `setup`/);
+  }
+});
+
 // NOT-1250: every ordinary developer round records red-first proof — each new
 // or changed test runs twice (must fail with non-test changes reverted to the
 // issue base, must pass at head) and the reply ends with one ````red-first
