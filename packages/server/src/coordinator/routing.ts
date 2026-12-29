@@ -948,8 +948,9 @@ export function routeReviewerOutcome(
       // NOT-1714: with a health-refreshed next reviewer the review moves to
       // them at the pinned head/round instead of deferring on the capped
       // profile. (commands.ts intercepts usage_capped before routing and
-      // reroutes the same way with no infra charge; this arm covers direct
-      // routing callers.) No candidate keeps today's deferral.
+      // reroutes the same way, spending one infra attempt under the same
+      // bound; this arm covers direct routing callers.) No candidate keeps
+      // today's deferral.
       return (
         routeReviewerFailover(
           limits,

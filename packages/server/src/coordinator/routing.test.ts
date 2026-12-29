@@ -1464,6 +1464,11 @@ interface FailoverHarness {
   reassignedPayloads: (issueId: string) => Array<Record<string, unknown>>;
   openHumanActions: (issueId: string) => any[];
   recover: () => Promise<unknown>;
+  /** NOT-1714 repair: truly close and reopen the SQLite connection (returns
+   * true when the post-reopen handle is a different object), so a "reload"
+   * assertion cannot pass on the cached in-memory connection. */
+  reopenDb: () => boolean;
+  setInfraAttempts: (issueId: string, attempts: number) => void;
   parseVerdict: (verdict: string, findings: unknown[]) => unknown;
   findingsFor: (issueId: string) => any[];
   setHealthy: (ids: Set<string>) => void;
@@ -1578,6 +1583,15 @@ function loadFailoverHarness(): Promise<FailoverHarness> {
       openHumanActions: (issueId: string) =>
         humanActions.listHumanActionsForIssue(issueId).filter((a: any) => a.status === "open"),
       recover: () => recovery.recoverCoordinator({ now: Date.now(), clockJump: null }),
+      reopenDb: () => {
+        const before = db.getDb();
+        db.closeDb();
+        db.migrate();
+        return db.getDb() !== before;
+      },
+      setInfraAttempts: (issueId: string, attempts: number) => {
+        db.getDb().prepare("UPDATE issues SET infra_attempts = ? WHERE id = ?").run(attempts, issueId);
+      },
       parseVerdict: (verdict: string, findings: unknown[]) =>
         reviewerResult.ReviewerResult.parse({
           verdict,
@@ -1652,9 +1666,12 @@ test("NOT-1714: A failure persists B with audit and dispatches B after reload; B
       "the failed-profile chain is persisted on the queued item"
     );
 
-    // Reload: a coordinator recovery pass, then dispatch claims B's item.
+    // Reload: close and REOPEN the SQLite connection (a fresh handle on the
+    // same on-disk database, not the cached connection), run a coordinator
+    // recovery pass, then dispatch claims B's persisted item.
+    assert.equal(h.reopenDb(), true, "reload reopens the database instead of reusing the cached connection");
     await h.recover();
-    assert.equal(h.getIssue(issueId).reviewerAgentId, revBId, "assignment survives reload");
+    assert.equal(h.getIssue(issueId).reviewerAgentId, revBId, "assignment survives a true database reload");
     const dispatchedB = h.claimForIssue(issueId, "dispatch-after-reload");
     assert.equal(dispatchedB.id, pendingB.id, "the persisted queued item is the one dispatched");
     assert.equal(snapshotAgentIdOf(dispatchedB), revBId, "after reload the dispatch still lands on B");
@@ -1724,6 +1741,58 @@ test("NOT-1714: A and B failing exhausts to one hold without cycling; a valid ch
     const repairing = h.getIssue(fresh.issueId);
     assert.equal(repairing.status, "repairing", "valid changes request routes to repair");
     assert.equal(h.findingsFor(fresh.issueId).length, 1, "findings survive the repair route");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("NOT-1714 repair: in-flight usage-cap reroute charges one infra attempt and stops at the limit", async () => {
+  const h = await loadFailoverHarness();
+  try {
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    const capOutcome = { kind: "usage_capped", until, reason: "claude_code usage capped — NOT-1714 fixture" };
+
+    // Under the bound: a capped A moves to healthy B at the identical SHA
+    // and round, and the move spends exactly one infra attempt (the same
+    // overall bound the direct routing failover enforces).
+    h.reset(new Set<string>());
+    const under = await h.seedReviewingIssue();
+    h.setHealthy(new Set([under.revBId]));
+    const underRound = h.getIssue(under.issueId).currentRound;
+    assert.equal(h.getIssue(under.issueId).infraAttempts, 0, "fixture starts with a fresh infra budget");
+    const underItem = h.claimForIssue(under.issueId, "cap-under-limit");
+    assert.equal(snapshotAgentIdOf(underItem), under.revAId, "first review is dispatched to A");
+    await h.completeClaimed(underItem, capOutcome);
+    const moved = h.getIssue(under.issueId);
+    assert.equal(moved.reviewerAgentId, under.revBId, "cap under the limit moves A → B");
+    assert.equal(moved.infraAttempts, 1, "the cap failover move spends exactly one infra attempt");
+    assert.equal(moved.currentRound, underRound, "round preserved across the cap move");
+    assert.equal(moved.headSha, "head-sha-1714", "pinned head preserved across the cap move");
+    assert.equal(moved.status, "reviewing");
+    const pendingB = h.pendingReviewer(under.issueId);
+    assert.ok(pendingB, "the capped review is re-queued on B");
+    assert.equal(pendingB.round, underItem.round, "queued at the identical round");
+    assert.equal(payloadOf(pendingB).inputSha, "head-sha-1714", "queued at the identical SHA");
+    assert.equal(snapshotAgentIdOf(pendingB), under.revBId, "queued snapshot is B's");
+    assert.equal(h.reassignedPayloads(under.issueId).length, 1, "exactly one issue.reassigned audit event");
+
+    // At the bound: the same healthy B must NOT be dispatched. The cap parks
+    // once, actionably, with no reassignment and no further infra spend.
+    h.reset(new Set<string>());
+    const atLimit = await h.seedReviewingIssue();
+    h.setHealthy(new Set([atLimit.revBId]));
+    h.setInfraAttempts(atLimit.issueId, 3);
+    assert.equal(h.getIssue(atLimit.issueId).maxInfraAttempts, 3, "fixture bound is the seeded max");
+    const limitItem = h.claimForIssue(atLimit.issueId, "cap-at-limit");
+    assert.equal(snapshotAgentIdOf(limitItem), atLimit.revAId, "first review is dispatched to A");
+    await h.completeClaimed(limitItem, capOutcome);
+    const held = h.getIssue(atLimit.issueId);
+    assert.equal(held.reviewerAgentId, atLimit.revAId, "a cap at the infra limit does not dispatch B");
+    assert.equal(held.infraAttempts, 3, "the parked cap spends no further infra attempt");
+    assert.equal(held.status, "needs_human", "exhaustion at the bound parks instead of dispatching");
+    assert.equal(h.openHumanActions(atLimit.issueId).length, 1, "exactly one actionable hold");
+    assert.equal(h.reassignedPayloads(atLimit.issueId).length, 0, "no reassignment is audited at the bound");
+    assert.equal(h.pendingReviewer(atLimit.issueId), undefined, "nothing re-queued behind the hold");
   } finally {
     h.cleanup();
   }

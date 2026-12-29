@@ -100,6 +100,7 @@ import { classifyAttemptFailure, recordCausesForWorkerFailedEvent } from "./fail
 import {
   REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY,
   REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY,
+  infraAttemptsRemain,
   isReviewerNotReviewedRoute,
   reviewerInfraReportReason,
   routeDeveloperOutcome,
@@ -1516,8 +1517,9 @@ async function prepareReviewerFailover(
 
 /**
  * NOT-1257: an in-flight usage-capped exit never leaves a silently deferred
- * item behind an active-looking status. The capped item finishes (no infra
- * charge), the cap evidence lands on the timeline, and the same role either
+ * item behind an active-looking status. The capped item finishes (a
+ * developer reroute spends no infra attempt; a reviewer failover move —
+ * NOT-1714 — spends exactly one, fenced by `maxInfraAttempts`), the cap evidence lands on the timeline, and the same role either
  * continues once on the next eligible profile — opposite assignment, branch,
  * pinned head and round preserved — or the issue parks immediately in
  * `needs_human` with a resumable action naming the absolute reset time.
@@ -1605,6 +1607,13 @@ async function applyUsageCapCompletion(
       : null;
     const fallback =
       fallbackCandidate &&
+      // NOT-1714 (repair): the reviewer failover move spends one infra
+      // attempt, exactly like the direct routing failover — a cap that
+      // arrives after `maxInfraAttempts` is spent must not dispatch another
+      // reviewer, so the pick is fenced here and falls through to the
+      // actionable park below. The developer cap reroute keeps its
+      // NOT-1257 no-charge contract.
+      (role !== "reviewer" || infraAttemptsRemain(issue)) &&
       !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
         ? fallbackCandidate
         : null;
@@ -1635,6 +1644,10 @@ async function applyUsageCapCompletion(
       const fromAgentId = assignedId;
       if (role === "developer") setIssueDeveloperAgentId(issue.id, fallback.id);
       else setIssueReviewerAgentId(issue.id, fallback.id);
+      // NOT-1714 (repair): advance the overall attempt bound by the one
+      // infra attempt this reviewer failover move spends (the fence above
+      // guarantees one remained).
+      if (role === "reviewer") incrementIssueInfraAttempts(issue.id);
       ev.emit("issue.reassigned", {
         actorType: "system",
         payload: {
