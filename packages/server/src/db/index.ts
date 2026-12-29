@@ -314,6 +314,18 @@ export function migrate(): void {
     db.exec("ALTER TABLE issues ADD COLUMN ci_attempts INTEGER NOT NULL DEFAULT 0");
   }
 
+  // NOT-1720: the configured per-retry review allowance, kept separate from
+  // the cumulative `max_review_rounds` limit so an explicit exhaustion retry
+  // can grant the same full allowance again (3/3 → 4/6 → 7/9) instead of
+  // deriving the grant from a limit the previous grant already grew. Rows
+  // predating the column backfill from their OWN configured max — a blanket
+  // ALTER default would grant an allowance-2 issue three rounds.
+  const issueColsForAllowance = db.prepare("PRAGMA table_info(issues)").all() as Array<{ name: string }>;
+  if (!issueColsForAllowance.some((c) => c.name === "review_allowance")) {
+    db.exec("ALTER TABLE issues ADD COLUMN review_allowance INTEGER NOT NULL DEFAULT 3");
+    db.exec("UPDATE issues SET review_allowance = max_review_rounds");
+  }
+
   // NOT-102: per-issue auto-merge after reviewer approve. Rows that predate the column
   // backfill off so in-flight workflows keep the human final_review path. NOT-489: new
   // creates write the shared `CreateIssueInput` default (true) explicitly, so this

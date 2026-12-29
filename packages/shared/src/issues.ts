@@ -58,6 +58,15 @@ export const Issue = z.object({
   developerAgentId: z.string().uuid().nullable(),
   reviewerAgentId: z.string().uuid().nullable(),
   maxReviewRounds: z.number().int().min(1),
+  /**
+   * NOT-1720: the configured per-retry review allowance — the `maxReviewRounds`
+   * the issue was created (or last pre-grant edited) with. `maxReviewRounds`
+   * is the cumulative limit and grows by this allowance on every explicit
+   * `attempts_exhausted:retry`; the allowance itself never changes across
+   * retries, so each retry grants the same full fresh budget. Optional so
+   * previously stored rows and existing fixtures parse unchanged.
+   */
+  reviewAllowance: z.number().int().min(1).optional(),
   currentRound: z.number().int().min(1),
   /** 0 is a valid policy: no automatic infra retry, escalate to a human immediately. */
   maxInfraAttempts: z.number().int().min(0),

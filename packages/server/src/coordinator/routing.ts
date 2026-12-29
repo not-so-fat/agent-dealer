@@ -1196,7 +1196,7 @@ function routeVerdict(
 /**
  * NOT-961: the review-round limit is reached without approval. The issue's one
  * operator round runs first; only once it is spent does the old attempts_exhausted
- * park apply (a human retry then grants a round as before).
+ * park apply (a human retry then grants a fresh review budget, NOT-1720).
  */
 function exhaustedRoute(
   limits: RouteLimits,

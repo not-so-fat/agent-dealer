@@ -43,6 +43,9 @@ interface IssueRow {
   developer_agent_id: string | null;
   reviewer_agent_id: string | null;
   max_review_rounds: number;
+  // NOT-1720: nullable here so a row read from a database that predates the
+  // allowance migration still maps — rowToIssue falls back to max_review_rounds.
+  review_allowance: number | null;
   current_round: number;
   max_infra_attempts: number;
   infra_attempts: number;
@@ -84,6 +87,7 @@ function rowToIssue(row: IssueRow): Issue {
     developerAgentId: row.developer_agent_id,
     reviewerAgentId: row.reviewer_agent_id,
     maxReviewRounds: row.max_review_rounds,
+    reviewAllowance: row.review_allowance ?? row.max_review_rounds,
     currentRound: row.current_round,
     maxInfraAttempts: row.max_infra_attempts,
     infraAttempts: row.infra_attempts,
@@ -169,6 +173,8 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
     developer_agent_id: effectiveDeveloperAgentId,
     reviewer_agent_id: input.reviewerAgentId,
     max_review_rounds: input.maxReviewRounds,
+    // NOT-1720: the configured allowance the first exhaustion retry will grant.
+    review_allowance: input.maxReviewRounds,
     current_round: 1,
     max_infra_attempts: input.maxInfraAttempts,
     infra_attempts: 0,
@@ -189,13 +195,13 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
     INSERT INTO issues (
       id, source, external_id, external_label, external_url, title, description,
       acceptance_criteria, repo, base_branch, status, current_owner, current_intent,
-      developer_agent_id, reviewer_agent_id, max_review_rounds, current_round,
+      developer_agent_id, reviewer_agent_id, max_review_rounds, review_allowance, current_round,
       max_infra_attempts, infra_attempts, max_ci_attempts, ci_attempts,
       branch, base_sha, head_sha, pr_number, pr_url, auto_merge, created_at, updated_at
     ) VALUES (
       @id, @source, @external_id, @external_label, @external_url, @title, @description,
       @acceptance_criteria, @repo, @base_branch, @status, @current_owner, @current_intent,
-      @developer_agent_id, @reviewer_agent_id, @max_review_rounds, @current_round,
+      @developer_agent_id, @reviewer_agent_id, @max_review_rounds, @review_allowance, @current_round,
       @max_infra_attempts, @infra_attempts, @max_ci_attempts, @ci_attempts,
       @branch, @base_sha, @head_sha, @pr_number, @pr_url, @auto_merge, @created_at, @updated_at
     )
@@ -537,6 +543,16 @@ export function updateIssue(id: string, patch: UpdateIssuePatch): Issue {
         ? current.acceptanceCriteria
         : (compiled?.acceptanceCriteria ?? current.acceptanceCriteria);
   const now = new Date().toISOString();
+  // NOT-1720: an explicit maxReviewRounds edit redefines the configured
+  // allowance only while no exhaustion grant has been spent (limit still
+  // equals allowance). After a grant the allowance stays stable across
+  // retries — editing the cumulative limit must not silently re-size the
+  // per-retry grant.
+  const currentAllowance = current.reviewAllowance ?? current.maxReviewRounds;
+  const nextAllowance =
+    patch.maxReviewRounds !== undefined && current.maxReviewRounds === currentAllowance
+      ? patch.maxReviewRounds
+      : currentAllowance;
   getDb()
     .prepare(`
       UPDATE issues SET
@@ -548,6 +564,7 @@ export function updateIssue(id: string, patch: UpdateIssuePatch): Issue {
         developer_agent_id = @developer_agent_id,
         reviewer_agent_id = @reviewer_agent_id,
         max_review_rounds = @max_review_rounds,
+        review_allowance = @review_allowance,
         max_infra_attempts = @max_infra_attempts,
         auto_merge = @auto_merge,
         updated_at = @updated_at
@@ -563,6 +580,7 @@ export function updateIssue(id: string, patch: UpdateIssuePatch): Issue {
       developer_agent_id: patch.developerAgentId ?? current.developerAgentId,
       reviewer_agent_id: patch.reviewerAgentId ?? current.reviewerAgentId,
       max_review_rounds: patch.maxReviewRounds ?? current.maxReviewRounds,
+      review_allowance: nextAllowance,
       max_infra_attempts: patch.maxInfraAttempts ?? current.maxInfraAttempts,
       auto_merge: (patch.autoMerge !== undefined ? patch.autoMerge : current.autoMerge) ? 1 : 0,
       updated_at: now,
@@ -662,17 +680,23 @@ export function resetIssueCiAttempts(id: string): Issue {
   return updated;
 }
 
-/** `attempts_exhausted:retry` grants one more review round instead of instantly
- * re-exhausting: bumps current_round AND max_review_rounds together. */
+/** NOT-1720: `attempts_exhausted:retry` grants a FULL fresh review budget —
+ * the issue's configured allowance — instead of one round: current_round
+ * advances by one (monotonic history) while the cumulative limit grows by
+ * the whole allowance (3/3 → 4/6, then 6/6 → 7/9). The allowance column is
+ * never touched here, so every explicit retry grants the same amount and
+ * the grant survives process reloads (it is persisted, not derived from
+ * the already-grown limit). Infra counting is separate and untouched. */
 export function grantReviewRetry(id: string): Issue {
   const current = getIssue(id);
   if (!current) throw new Error(`Issue not found: ${id}`);
+  const grant = current.reviewAllowance ?? current.maxReviewRounds;
   const now = new Date().toISOString();
   getDb()
     .prepare(
-      "UPDATE issues SET current_round = current_round + 1, max_review_rounds = max_review_rounds + 1, updated_at = ? WHERE id = ?"
+      "UPDATE issues SET current_round = current_round + 1, max_review_rounds = max_review_rounds + @grant, updated_at = @now WHERE id = @id"
     )
-    .run(now, id);
+    .run({ grant, now, id });
   const updated = getIssue(id);
   if (!updated) throw new Error(`Issue vanished: ${id}`);
   return updated;
