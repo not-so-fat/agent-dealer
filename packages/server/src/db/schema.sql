@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS issues (
   developer_agent_id TEXT REFERENCES agents(id),
   reviewer_agent_id TEXT REFERENCES agents(id),
   max_review_rounds INTEGER NOT NULL DEFAULT 3,
+  review_allowance INTEGER NOT NULL DEFAULT 3,
   current_round INTEGER NOT NULL DEFAULT 1,
   max_infra_attempts INTEGER NOT NULL DEFAULT 3,
   infra_attempts INTEGER NOT NULL DEFAULT 0,

@@ -495,13 +495,13 @@ function runMigrationBody(dbPath: string, opts?: RunMigrationOptions): Migration
         INSERT INTO issues (
           id, source, external_id, external_label, external_url, title, description,
           acceptance_criteria, repo, base_branch, status, current_owner, current_intent,
-          developer_agent_id, reviewer_agent_id, max_review_rounds, current_round,
+          developer_agent_id, reviewer_agent_id, max_review_rounds, review_allowance, current_round,
           max_infra_attempts, infra_attempts,
           branch, base_sha, head_sha, pr_number, pr_url, created_at, updated_at
         ) VALUES (
           @id, @source, @external_id, @external_label, NULL, @title, @description,
           @acceptance_criteria, @repo, 'main', @status, @current_owner, NULL,
-          @agent_id, @agent_id, 3, 1,
+          @agent_id, @agent_id, 3, 3, 1,
           3, 0,
           NULL, NULL, NULL, NULL, NULL, @created_at, @updated_at
         )

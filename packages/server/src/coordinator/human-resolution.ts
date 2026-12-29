@@ -154,8 +154,10 @@ export interface HumanResolutionResult {
   /**
    * Which budget resuming spends, when startNewRound is set:
    * "review" bumps current_round only (final_review:repair — a genuine repair cycle);
-   * "review_grant" bumps current_round AND max_review_rounds (attempts_exhausted:retry —
-   * a retry must grant one more round or the very next changes_requested re-exhausts);
+   * "review_grant" bumps current_round by one AND grows max_review_rounds by the
+   * issue's full configured allowance (attempts_exhausted:retry — NOT-1720: a
+   * retry grants a fresh budget, not a single round that the very next
+   * changes_requested would re-exhaust);
    * "infra" resets infra_attempts (and, NOT-313, ci_attempts) to 0, no round change
    * (policy_escalation:resume — an infra hiccup or an exhausted CI-repair loop,
    * neither a review-round spend);
@@ -264,8 +266,9 @@ export function resolveHumanActionOutcome(resolution: HumanResolution): HumanRes
       if (resolution.choice === "close") return { issueStatus: "closed", workflowOutcome: "closed" };
       throw new Error(`Unrecognized final_review choice: ${resolution.choice}`);
     case "attempts_exhausted":
-      // A "retry" must grant one more round, not just re-spend the exhausted one —
-      // otherwise the very next changes_requested re-creates attempts_exhausted immediately.
+      // A "retry" must grant a full fresh budget (the configured allowance), not
+      // just re-spend the exhausted round — otherwise the very next
+      // changes_requested re-creates attempts_exhausted immediately.
       if (resolution.choice === "retry") return { issueStatus: "repairing", startNewRound: true, roundKind: "review_grant" };
       if (resolution.choice === "close") return { issueStatus: "closed", workflowOutcome: "closed" };
       throw new Error(`Unrecognized attempts_exhausted choice: ${resolution.choice}`);

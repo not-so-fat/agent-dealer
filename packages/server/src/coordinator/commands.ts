@@ -3625,7 +3625,7 @@ function questionFor(
     case "final_review":
       return "Merge this work, send it back for another repair round, or close it?";
     case "attempts_exhausted":
-      return "The review-round limit is reached. Retry with a fresh round, or close the issue?";
+      return "The review-round limit is reached. Retry with a fresh review budget, or close the issue?";
     case "policy_escalation":
       if (mergeFailure) return `${reason} Retry the merge, queue another repair round, or close the issue?`;
       // NOT-221: the confirmation names the exact SHAs the lease-pinned push will use so
@@ -3695,7 +3695,7 @@ export function responseOptionsFor(
       ];
     case "attempts_exhausted":
       return [
-        { choice: "retry", label: "Retry — another round" },
+        { choice: "retry", label: "Retry — fresh review budget" },
         { choice: "close", label: "Close" },
       ];
     case "policy_escalation":
