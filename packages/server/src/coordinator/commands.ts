@@ -99,10 +99,14 @@ import { reasonForWorkerFailedEvent, readSpawnLogFailureText } from "./failure-r
 import { classifyAttemptFailure, recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
   REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY,
+  REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY,
+  infraAttemptsRemain,
   isReviewerNotReviewedRoute,
+  reviewerInfraReportReason,
   routeDeveloperOutcome,
   routeReviewerOutcome,
   type DeveloperOutcome,
+  type ReviewerFailoverContext,
   type ReviewerOutcome,
 } from "./routing.js";
 import type { ReviewerResult } from "./reviewer-result.js";
@@ -976,6 +980,28 @@ export async function applyCompletion(
     }
   }
 
+  // NOT-1714: a reviewer infrastructure failure (auth death, crashed/timed-out
+  // session, Deck preflight/bootstrap failure, unreadable verdict) refreshes
+  // reviewer health outside the write txn and offers routing the next healthy
+  // independent reviewer, so the retry dispatches to them at the same head
+  // and round instead of re-asking the failed profile. A publish failure is
+  // GitHub-side (not profile-side) and a valid verdict is a completed review;
+  // neither prepares a failover.
+  let reviewerFailover: ReviewerFailoverContext | undefined;
+  if (
+    authKind === "reviewer" &&
+    (outcome.kind === "session_failed" ||
+      outcome.kind === "deck_failure" ||
+      (outcome.kind === "verdict" && reviewerInfraReportReason(outcome.result) !== null))
+  ) {
+    try {
+      reviewerFailover = await prepareReviewerFailover(workItemId, leaseToken);
+    } catch (err) {
+      console.error("[coordinator] prepareReviewerFailover", workItemId, err);
+      reviewerFailover = undefined;
+    }
+  }
+
   // NOT-1534: a post-sync CI-repair round that handed off cleanly — compare
   // the repaired work with the approved change accounting for the base merge,
   // outside the write txn (real git reads). Preserved means the approval
@@ -1018,7 +1044,7 @@ export async function applyCompletion(
     const item = finishWorkItem(workItemId, leaseToken, { status: "done", result: outcome });
     if (!item) return { applied: false, reason: "lease_lost" };
 
-    return routeAppliedOutcome(issue, instance, item, outcome, authFailure, postSyncPreserved);
+    return routeAppliedOutcome(issue, instance, item, outcome, authFailure, postSyncPreserved, reviewerFailover);
   })();
 
   if (routed.applied && routed.pendingAutoMerge) {
@@ -1270,13 +1296,17 @@ function usageCapAccountKey(before: WorkItem, issue: Issue): CapacityAccountKey 
 function listUsageCapFallbackCandidates(
   issue: Issue,
   role: "developer" | "reviewer",
-  cappedAccount: CapacityAccountKey | null
+  cappedAccount: CapacityAccountKey | null,
+  // NOT-1714: profiles already failed in this round's failover chain are
+  // never re-selected (the chain must not cycle back to a failed reviewer).
+  excludeAgentIds?: ReadonlySet<string>
 ): AgentProfile[] {
   const currentId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
   const oppositeId = role === "developer" ? issue.reviewerAgentId : issue.developerAgentId;
   return listAgents().filter((agent) => {
     if (agent.id === currentId) return false;
     if (agent.id === oppositeId) return false;
+    if (excludeAgentIds?.has(agent.id)) return false;
     if (!agent.deckId) return false;
     if (role === "reviewer" && reviewerIneligibilityReason(agent)) return false;
     // NOT-1466: Muse Dev is never an automatic developer fallback (owner rule — no Muse for queued/new tasks or as a fallback without his say; automatic fallback only, an operator-assigned Muse developer is unchanged).
@@ -1331,9 +1361,10 @@ function hasBlockingStoredCap(account: CapacityAccountKey): boolean {
 async function selectHealthyUsageCapFallback(
   issue: Issue,
   role: "developer" | "reviewer",
-  cappedAccount: CapacityAccountKey | null
+  cappedAccount: CapacityAccountKey | null,
+  excludeAgentIds?: ReadonlySet<string>
 ): Promise<AgentProfile | null> {
-  const candidates = listUsageCapFallbackCandidates(issue, role, cappedAccount);
+  const candidates = listUsageCapFallbackCandidates(issue, role, cappedAccount, excludeAgentIds);
   if (candidates.length === 0) return null;
   const deckOnline = await checkAgentDeckHealth();
   for (const candidate of candidates) {
@@ -1367,7 +1398,9 @@ async function selectUsageCapFallbackIdForLeasedItem(
   // (the assigned profile is already out of the candidate list), not by
   // capacity account — pass an explicit `null` to disable the account
   // filter instead of deriving the assigned item's account.
-  cappedAccountOverride?: CapacityAccountKey | null
+  cappedAccountOverride?: CapacityAccountKey | null,
+  // NOT-1714: failover chain exclusion (see listUsageCapFallbackCandidates).
+  excludeAgentIds?: ReadonlySet<string>
 ): Promise<string | null> {
   const leaseMsRaw = Number(process.env.COORDINATOR_LEASE_MS ?? 60_000);
   const leaseMs = Number.isFinite(leaseMsRaw) && leaseMsRaw > 0 ? leaseMsRaw : 60_000;
@@ -1387,7 +1420,8 @@ async function selectUsageCapFallbackIdForLeasedItem(
     const selected = await selectHealthyUsageCapFallback(
       issue,
       role,
-      cappedAccountOverride === undefined ? usageCapAccountKey(item, issue) : cappedAccountOverride
+      cappedAccountOverride === undefined ? usageCapAccountKey(item, issue) : cappedAccountOverride,
+      excludeAgentIds
     );
     return selected?.id ?? null;
   } finally {
@@ -1396,9 +1430,96 @@ async function selectUsageCapFallbackIdForLeasedItem(
 }
 
 /**
+ * NOT-1714: refresh reviewer health for a failed reviewer attempt (outside
+ * the routing transaction, lease renewed while probing) and name the next
+ * healthy independent reviewer routing may dispatch to. The failed chain is
+ * read from the causative work item's payload (persisted by the prior
+ * failover enqueue), so it survives reloads and never cycles back to a
+ * profile that already failed this round/head. Selection reuses the
+ * usage-cap fallback path (developer profile and Muse excluded, Deck
+ * required, capacity-blocked and unhealthy candidates skipped); routing
+ * re-applies the same filters purely over the returned candidate.
+ */
+/**
+ * NOT-1714 (repair): the persisted failover chain on a work-item payload —
+ * every reviewer profile that already failed this round/head chain. Shared
+ * by every reviewer reroute path (routing failover, in-flight cap, pre-spawn
+ * cap/no-verdict) so none of them can cycle back to a failed profile.
+ */
+function reviewerFailoverFailedIdsFromPayload(payload: Record<string, unknown>): string[] {
+  const raw = payload[REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY];
+  return Array.isArray(raw)
+    ? raw.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+}
+
+/** NOT-1714 (repair): the reviewer profile that ran (or was queued for) this item. */
+function reviewerFailoverCurrentAgentId(
+  payload: Record<string, unknown>,
+  issue: Issue
+): string | undefined {
+  const snapshot = payload.profileSnapshot;
+  if (typeof snapshot === "string" && snapshot) {
+    try {
+      const agentId = (JSON.parse(snapshot) as { agentId?: unknown }).agentId;
+      if (typeof agentId === "string" && agentId) return agentId;
+    } catch {
+      // fall through to the assigned reviewer
+    }
+  }
+  return issue.reviewerAgentId ?? undefined;
+}
+
+/**
+ * NOT-1714 (repair): the exclusion set / next persisted chain for a reviewer
+ * item that just failed — previously failed profiles plus the current one,
+ * current profile last, deduplicated. Empty chain stays a plain set.
+ */
+function reviewerFailoverChainForPayload(payload: Record<string, unknown>, issue: Issue): string[] {
+  const chain = reviewerFailoverFailedIdsFromPayload(payload);
+  const current = reviewerFailoverCurrentAgentId(payload, issue);
+  if (current && !chain.includes(current)) chain.push(current);
+  return chain;
+}
+
+async function prepareReviewerFailover(
+  workItemId: string,
+  leaseToken: string
+): Promise<ReviewerFailoverContext | undefined> {
+  const item = getWorkItem(workItemId);
+  if (!item || item.kind !== "reviewer") return undefined;
+  const issue = getIssue(item.issueId);
+  if (!issue) return undefined;
+  const payload = parseWorkItemPayload(item.payloadJson);
+  const previouslyFailed = reviewerFailoverFailedIdsFromPayload(payload);
+  const failedReviewerAgentId = reviewerFailoverCurrentAgentId(payload, issue);
+  const exclude = new Set<string>(previouslyFailed);
+  if (failedReviewerAgentId) exclude.add(failedReviewerAgentId);
+  const selectedId = await selectUsageCapFallbackIdForLeasedItem(
+    workItemId,
+    leaseToken,
+    issue,
+    "reviewer",
+    item,
+    null,
+    exclude
+  );
+  const selected = selectedId ? getAgent(selectedId) : null;
+  return {
+    ...(failedReviewerAgentId ? { failedReviewerAgentId } : {}),
+    previouslyFailedReviewerIds: previouslyFailed,
+    ...(issue.developerAgentId ? { developerAgentId: issue.developerAgentId } : {}),
+    candidates: selected
+      ? [{ agentId: selected.id, name: selected.name, runtime: selected.runtime, healthy: true }]
+      : [],
+  };
+}
+
+/**
  * NOT-1257: an in-flight usage-capped exit never leaves a silently deferred
- * item behind an active-looking status. The capped item finishes (no infra
- * charge), the cap evidence lands on the timeline, and the same role either
+ * item behind an active-looking status. The capped item finishes (a
+ * developer reroute spends no infra attempt; a reviewer failover move —
+ * NOT-1714 — spends exactly one, fenced by `maxInfraAttempts`), the cap evidence lands on the timeline, and the same role either
  * continues once on the next eligible profile — opposite assignment, branch,
  * pinned head and round preserved — or the issue parks immediately in
  * `needs_human` with a resumable action naming the absolute reset time.
@@ -1428,12 +1549,26 @@ async function applyUsageCapCompletion(
     beforeForSelection.status !== "cancelled"
   ) {
     const selectionRole = beforeForSelection.kind === "developer" ? "developer" : "reviewer";
+    // NOT-1714 (repair): a capped reviewer continues the persisted failover
+    // chain — previously failed profiles are excluded from the fallback
+    // pick, so a cap on B after A→B can never cycle back to A.
+    const failoverExclude =
+      selectionRole === "reviewer"
+        ? new Set(
+            reviewerFailoverChainForPayload(
+              parseWorkItemPayload(beforeForSelection.payloadJson),
+              issueForSelection
+            )
+          )
+        : undefined;
     fallbackId = await selectUsageCapFallbackIdForLeasedItem(
       workItemId,
       leaseToken,
       issueForSelection,
       selectionRole,
-      beforeForSelection
+      beforeForSelection,
+      undefined,
+      failoverExclude
     );
   }
   return getDb().transaction((): ApplyResult => {
@@ -1458,11 +1593,27 @@ async function applyUsageCapCompletion(
     // no blocking (verified) cap recorded against its account since the
     // pre-transaction live resolution selected it. A nonblocking
     // capacity_recheck row never fences the reroute.
+    // NOT-1714 (repair): revalidate against the persisted failover chain
+    // re-read inside the transaction, so a pick that is a previously failed
+    // reviewer (or the capped one) is fenced here too.
+    const failoverChain = role === "reviewer" ? reviewerFailoverChainForPayload(payload, issue) : [];
     const fallbackCandidate = fallbackId
-      ? (listUsageCapFallbackCandidates(issue, role, usageCapAccountKey(before, issue)).find((a) => a.id === fallbackId) ?? null)
+      ? (listUsageCapFallbackCandidates(
+          issue,
+          role,
+          usageCapAccountKey(before, issue),
+          role === "reviewer" ? new Set(failoverChain) : undefined
+        ).find((a) => a.id === fallbackId) ?? null)
       : null;
     const fallback =
       fallbackCandidate &&
+      // NOT-1714 (repair): the reviewer failover move spends one infra
+      // attempt, exactly like the direct routing failover — a cap that
+      // arrives after `maxInfraAttempts` is spent must not dispatch another
+      // reviewer, so the pick is fenced here and falls through to the
+      // actionable park below. The developer cap reroute keeps its
+      // NOT-1257 no-charge contract.
+      (role !== "reviewer" || infraAttemptsRemain(issue)) &&
       !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
         ? fallbackCandidate
         : null;
@@ -1493,6 +1644,10 @@ async function applyUsageCapCompletion(
       const fromAgentId = assignedId;
       if (role === "developer") setIssueDeveloperAgentId(issue.id, fallback.id);
       else setIssueReviewerAgentId(issue.id, fallback.id);
+      // NOT-1714 (repair): advance the overall attempt bound by the one
+      // infra attempt this reviewer failover move spends (the fence above
+      // guarantees one remained).
+      if (role === "reviewer") incrementIssueInfraAttempts(issue.id);
       ev.emit("issue.reassigned", {
         actorType: "system",
         payload: {
@@ -1501,7 +1656,13 @@ async function applyUsageCapCompletion(
           until: cap.until,
           ...(role === "developer"
             ? { fromDeveloperAgentId: fromAgentId, toDeveloperAgentId: fallback.id }
-            : { fromReviewerAgentId: fromAgentId, toReviewerAgentId: fallback.id }),
+            : {
+                fromReviewerAgentId: fromAgentId,
+                toReviewerAgentId: fallback.id,
+                // NOT-1714 (repair): the chain this cap continued — a later
+                // failure skips every profile listed here plus the capped one.
+                failedReviewerAgentIds: failoverChain,
+              }),
         },
       });
       transitionIssue(issue.id, issue.status, {
@@ -1519,6 +1680,11 @@ async function applyUsageCapCompletion(
         round: before.round,
         payload: {
           ...rest,
+          // NOT-1714 (repair): persist the extended chain (capped profile
+          // included) instead of copying the stale one forward unchanged.
+          ...(role === "reviewer" && failoverChain.length
+            ? { [REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY]: failoverChain }
+            : {}),
           ...(cap.resume?.retryReason ? { retryReason: cap.resume.retryReason } : {}),
           profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
         },
@@ -1618,12 +1784,24 @@ export async function tryRerouteCappedPreSpawn(
     beforeForSelection.status !== "dead" &&
     beforeForSelection.status !== "cancelled"
   ) {
+    // NOT-1714 (repair): same chain exclusion as the in-flight cap path.
+    const failoverExclude =
+      beforeForSelection.kind === "reviewer"
+        ? new Set(
+            reviewerFailoverChainForPayload(
+              parseWorkItemPayload(beforeForSelection.payloadJson),
+              issueForSelection
+            )
+          )
+        : undefined;
     fallbackId = await selectUsageCapFallbackIdForLeasedItem(
       workItemId,
       leaseToken,
       issueForSelection,
       beforeForSelection.kind,
-      beforeForSelection
+      beforeForSelection,
+      undefined,
+      failoverExclude
     );
   }
   if (!fallbackId) return false;
@@ -1640,10 +1818,14 @@ export async function tryRerouteCappedPreSpawn(
     const payload = parseWorkItemPayload(before.payloadJson);
     const assignedId = role === "developer" ? issue.developerAgentId : issue.reviewerAgentId;
     const provider: string = usageCapProvider(before, issue);
+    const failoverChain = role === "reviewer" ? reviewerFailoverChainForPayload(payload, issue) : [];
     const fallbackCandidate =
-      listUsageCapFallbackCandidates(issue, role, usageCapAccountKey(before, issue)).find(
-        (a) => a.id === fallbackId
-      ) ?? null;
+      listUsageCapFallbackCandidates(
+        issue,
+        role,
+        usageCapAccountKey(before, issue),
+        role === "reviewer" ? new Set(failoverChain) : undefined
+      ).find((a) => a.id === fallbackId) ?? null;
     const fallback =
       fallbackCandidate &&
       !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
@@ -1683,7 +1865,11 @@ export async function tryRerouteCappedPreSpawn(
         until: cap.until,
         ...(role === "developer"
           ? { fromDeveloperAgentId: assignedId, toDeveloperAgentId: fallback.id }
-          : { fromReviewerAgentId: assignedId, toReviewerAgentId: fallback.id }),
+          : {
+              fromReviewerAgentId: assignedId,
+              toReviewerAgentId: fallback.id,
+              failedReviewerAgentIds: failoverChain,
+            }),
       },
     });
     transitionIssue(issue.id, issue.status, {
@@ -1701,6 +1887,9 @@ export async function tryRerouteCappedPreSpawn(
       round: before.round,
       payload: {
         ...rest,
+        ...(role === "reviewer" && failoverChain.length
+          ? { [REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY]: failoverChain }
+          : {}),
         ...(cap.resume?.retryReason ? { retryReason: cap.resume.retryReason } : {}),
         profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
       },
@@ -1745,7 +1934,9 @@ export async function tryRerouteReviewerNoVerdictPreSpawn(
       issueForSelection,
       "reviewer",
       beforeForSelection,
-      null
+      null,
+      // NOT-1714 (repair): never cycle back to a reviewer already failed in this chain.
+      new Set(reviewerFailoverChainForPayload(parseWorkItemPayload(beforeForSelection.payloadJson), issueForSelection))
     );
   }
   if (!fallbackId) return false;
@@ -1759,8 +1950,11 @@ export async function tryRerouteReviewerNoVerdictPreSpawn(
     if (!instance || instance.id !== before.workflowInstanceId) return false;
     const payload = parseWorkItemPayload(before.payloadJson);
     const assignedId = issue.reviewerAgentId;
+    const failoverChain = reviewerFailoverChainForPayload(payload, issue);
     const fallbackCandidate =
-      listUsageCapFallbackCandidates(issue, "reviewer", null).find((a) => a.id === fallbackId) ?? null;
+      listUsageCapFallbackCandidates(issue, "reviewer", null, new Set(failoverChain)).find(
+        (a) => a.id === fallbackId
+      ) ?? null;
     const fallback =
       fallbackCandidate &&
       !hasBlockingStoredCap(capacityAccountKey(fallbackCandidate.runtime, resolveProfileModel(fallbackCandidate)))
@@ -1797,6 +1991,7 @@ export async function tryRerouteReviewerNoVerdictPreSpawn(
         reason: "reviewer_no_verdict",
         fromReviewerAgentId: assignedId,
         toReviewerAgentId: fallback.id,
+        failedReviewerAgentIds: failoverChain,
       },
     });
     transitionIssue(issue.id, issue.status, {
@@ -1814,6 +2009,9 @@ export async function tryRerouteReviewerNoVerdictPreSpawn(
       round: before.round,
       payload: {
         ...rest,
+        ...(failoverChain.length
+          ? { [REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY]: failoverChain }
+          : {}),
         profileSnapshot: queuedProfileSnapshot(fresh, before.kind),
       },
       idempotencyKey: `${instance.id}:${before.kind}:${before.round}:no-verdict-reroute:${before.id}`,
@@ -2266,11 +2464,12 @@ export function routeAppliedOutcome(
   item: WorkItem,
   outcome: DeveloperOutcome | ReviewerOutcome,
   authFailure?: AuthFailureRouting,
-  postSyncPreserved?: PostSyncCiRepairMarker | null
+  postSyncPreserved?: PostSyncCiRepairMarker | null,
+  reviewerFailover?: ReviewerFailoverContext
 ): ApplyResult {
   return item.kind === "developer"
     ? applyDeveloper(issue, instance, item, outcome as DeveloperOutcome, authFailure, postSyncPreserved ?? null)
-    : applyReviewer(issue, instance, item, outcome as ReviewerOutcome, authFailure);
+    : applyReviewer(issue, instance, item, outcome as ReviewerOutcome, authFailure, reviewerFailover);
 }
 
 interface EventEmitter {
@@ -2841,8 +3040,29 @@ function applyReviewer(
   instance: WorkflowInstance,
   item: WorkItem,
   outcome: ReviewerOutcome,
-  authFailure?: AuthFailureRouting
+  authFailure?: AuthFailureRouting,
+  reviewerFailover?: ReviewerFailoverContext
 ): ApplyResult {
+  // NOT-1714: revalidate the pre-transaction health-refresh pick against the
+  // live candidate list inside the routing transaction (the cap path's
+  // fence): a candidate that stopped being structurally eligible, or gained
+  // a blocking stored cap, is dropped so routing falls back to its legacy
+  // route / exhaustion hold instead of dispatching to an ineligible profile.
+  let failoverCtx = reviewerFailover;
+  if (failoverCtx?.candidates?.length) {
+    const failedIds = new Set<string>(failoverCtx.previouslyFailedReviewerIds ?? []);
+    if (failoverCtx.failedReviewerAgentId) failedIds.add(failoverCtx.failedReviewerAgentId);
+    const eligibleIds = new Set(
+      listUsageCapFallbackCandidates(issue, "reviewer", null, failedIds).map((a) => a.id)
+    );
+    const candidates = failoverCtx.candidates.filter((c) => {
+      if (!eligibleIds.has(c.agentId)) return false;
+      const agent = getAgent(c.agentId);
+      if (!agent) return false;
+      return !hasBlockingStoredCap(capacityAccountKey(agent.runtime, resolveProfileModel(agent)));
+    });
+    failoverCtx = { ...failoverCtx, candidates };
+  }
   let route: ReturnType<typeof routeReviewerOutcome> = routeReviewerOutcome(
     outcome,
     {
@@ -2859,6 +3079,8 @@ function applyReviewer(
       reviewerDeckBootstrapRetrySpent:
         parseWorkItemPayload(item.payloadJson)[REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY] === true,
       ...(authFailure ? { authFailure } : {}),
+      // NOT-1714: health-refreshed next-reviewer context (prepared pre-txn).
+      ...(failoverCtx ? { reviewerFailover: failoverCtx } : {}),
     },
     issue.headSha!
   );
@@ -2981,7 +3203,31 @@ function applyReviewer(
       })
     : issue;
 
-  return applyEffect(effectiveIssue, instance, effect, route, issueNow, ev, item.id, outcome, nonConvergence);
+  // NOT-1714: persist the next healthy reviewer BEFORE the retry enqueues,
+  // with the audit event, so the queued snapshot (built from the issue's
+  // reviewer assignment) and any post-reload re-dispatch both land on the
+  // new profile at the identical head and round. Findings and the round
+  // are untouched — only the reviewer assignment moves.
+  let issueForEffect = effectiveIssue;
+  if (route.next === "retry_reviewer" && route.nextReviewerAgentId) {
+    const fromReviewerAgentId =
+      route.failedReviewerAgentIds?.[route.failedReviewerAgentIds.length - 1] ?? issue.reviewerAgentId;
+    setIssueReviewerAgentId(issue.id, route.nextReviewerAgentId);
+    ev.emit("issue.reassigned", {
+      actorType: "system",
+      payload: {
+        reason: route.reviewerFailoverReason ?? "reviewer_unavailable",
+        fromReviewerAgentId,
+        toReviewerAgentId: route.nextReviewerAgentId,
+        headSha: route.headSha,
+        round: issue.currentRound,
+        failedReviewerAgentIds: route.failedReviewerAgentIds ?? [],
+      },
+    });
+    issueForEffect = { ...effectiveIssue, reviewerAgentId: route.nextReviewerAgentId };
+  }
+
+  return applyEffect(issueForEffect, instance, effect, route, issueNow, ev, item.id, outcome, nonConvergence);
 }
 
 /** Rounds at or before the latest non-convergence escalation are spent — a human already saw them. */
@@ -3137,6 +3383,11 @@ function applyEffect(
         // NOT-1145: persist that this reviewer retry spent the one deck-bootstrap retry.
         ...(effect.reviewerDeckBootstrapRetry
           ? { [REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY]: true }
+          : {}),
+        // NOT-1714: persist the failover chain so the next failure (including
+        // after a reload) skips every profile already failed this round.
+        ...(effect.failedReviewerAgentIds?.length
+          ? { [REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY]: effect.failedReviewerAgentIds }
           : {}),
         ...(operatorItem ? { [OPERATOR_ROUND_PAYLOAD_KEY]: true } : {}),
         profileSnapshot: queuedProfileSnapshot(issue, kind),

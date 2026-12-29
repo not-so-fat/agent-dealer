@@ -7,7 +7,7 @@
 // commands.ts. Every `issueStatus` returned here is a legal ISSUE_STATUS_TRANSITIONS
 // target from the phase it is reached in — asserted in tests.
 import type { IssueOwner, IssueStatus, WorkflowEventType } from "@agent-dealer/shared";
-import { isReviewerNotReviewedRoute, type DeveloperRouteResult, type ReviewerRouteResult } from "./routing.js";
+import { isReviewerNotReviewedRoute, type DeveloperRouteResult, type ReviewerFailoverReason, type ReviewerRouteResult } from "./routing.js";
 import type { WorkItemKind } from "../repository/work-items.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { RuntimeAuthParkEvidence } from "./runtime-auth-park.js";
@@ -35,6 +35,11 @@ export type NextEffect =
       authTransientRetry?: true;
       /** NOT-1145: this enqueue spent the one same-round reviewer deck-bootstrap retry. */
       reviewerDeckBootstrapRetry?: true;
+      /** NOT-1714: this enqueue dispatches to the next healthy reviewer; the
+       * issue's reviewer assignment is persisted before enqueue. */
+      nextReviewerAgentId?: string;
+      reviewerFailoverReason?: ReviewerFailoverReason;
+      failedReviewerAgentIds?: string[];
       /** NOT-961: this developer item is the issue's one automatic operator round. */
       operatorRound?: true;
     }
@@ -268,6 +273,14 @@ export function projectReviewerRoute(
           // NOT-1145: mark the work item so a second consecutive deck bootstrap
           // failure in this round escalates as infrastructure instead of retrying.
           ...(route.reviewerDeckBootstrapRetry ? { reviewerDeckBootstrapRetry: true as const } : {}),
+          // NOT-1714: carry the failover target and chain so commands.ts
+          // persists the reassignment before enqueue and the next failure
+          // can skip every profile already failed in this round.
+          ...(route.nextReviewerAgentId ? { nextReviewerAgentId: route.nextReviewerAgentId } : {}),
+          ...(route.reviewerFailoverReason ? { reviewerFailoverReason: route.reviewerFailoverReason } : {}),
+          ...(route.failedReviewerAgentIds?.length
+            ? { failedReviewerAgentIds: route.failedReviewerAgentIds }
+            : {}),
         },
         advance: "infra",
         hasVerdict: effectiveHasVerdict,

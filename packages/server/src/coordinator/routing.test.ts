@@ -1,7 +1,9 @@
 // packages/server/src/coordinator/routing.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -14,6 +16,7 @@ import {
 } from "@agent-dealer/shared";
 import {
   isReviewerDeckBootstrapFailureRoute,
+  isReviewerNotReviewedRoute,
   routeDeveloperOutcome,
   routeReviewerOutcome,
   type DeveloperOutcome,
@@ -1168,4 +1171,629 @@ test("reviewer deck bootstrap failure retries the same round once, then escalate
     PINNED_HEAD
   );
   assert.deepStrictEqual(succeeded, { next: "final_review" });
+});
+
+// --- NOT-1714: move an unavailable review to the next healthy reviewer ---
+//
+// Repair round 2: these fixtures must compile against the pre-NOT-1714 API
+// and fail on behavior (wrong reviewer / no persisted reassignment), not on
+// missing exports. So the failover context is passed through a cast, route
+// fields added by NOT-1714 are read through a cast view, and the decisive
+// proof is the DB-backed applyCompletion fixture at the bottom of this
+// section, which uses only APIs that existed before the fix.
+
+const REVIEWER_A = "rev-a";
+const REVIEWER_B = "rev-b";
+const DEVELOPER_ID = "dev-1";
+
+/** Structural view of the NOT-1714 failover context (absent on the old API). */
+interface FailoverContextView {
+  failedReviewerAgentId?: string;
+  previouslyFailedReviewerIds?: string[];
+  developerAgentId?: string;
+  candidates?: Array<{ agentId: string; name?: string; runtime?: string; healthy?: boolean }>;
+}
+
+/** Structural view of a reviewer route including NOT-1714 failover fields. */
+interface ReviewerRouteView {
+  next: string;
+  headSha?: string;
+  reason?: string;
+  actionType?: string;
+  nextReviewerAgentId?: string;
+  reviewerFailoverReason?: string;
+  reviewerFailoverExhausted?: boolean;
+  failedReviewerAgentIds?: string[];
+  [key: string]: unknown;
+}
+
+function routeWithFailover(outcome: ReviewerOutcome, limits: RouteLimits, ctx: FailoverContextView): ReviewerRouteView {
+  const withCtx = { ...limits, reviewerFailover: ctx } as unknown as RouteLimits;
+  return routeReviewerOutcome(outcome, withCtx, PINNED_HEAD) as unknown as ReviewerRouteView;
+}
+
+/**
+ * Health-refreshed candidates with every ineligible kind listed BEFORE the
+ * healthy fallback: the developer's own profile, a Muse profile (never a
+ * reviewer), an unhealthy profile, and only then Reviewer B.
+ */
+function failoverCandidates() {
+  return [
+    { agentId: DEVELOPER_ID, name: "Developer", runtime: "claude_code", healthy: true },
+    { agentId: "rev-muse", name: "Muse Reviewer", runtime: "muse_code", healthy: true },
+    { agentId: "rev-sick", name: "Sick Reviewer", runtime: "codex_local", healthy: false },
+    { agentId: REVIEWER_B, name: "Reviewer B", runtime: "claude_code", healthy: true },
+  ];
+}
+
+function failoverContext(overrides: Partial<FailoverContextView> = {}): FailoverContextView {
+  return {
+    failedReviewerAgentId: REVIEWER_A,
+    previouslyFailedReviewerIds: [],
+    developerAgentId: DEVELOPER_ID,
+    candidates: failoverCandidates(),
+    ...overrides,
+  };
+}
+
+test("NOT-1714: failover selection skips failed, developer, Muse and unhealthy candidates", async () => {
+  // Loaded dynamically through a cast: on the pre-fix API the selector does
+  // not exist, and the assertion below fails on that fact explicitly rather
+  // than as a compile/link error.
+  const routingModule = (await import("./routing.js")) as unknown as Record<string, unknown>;
+  const selectNext = routingModule.selectNextReviewerForFailover as
+    | ((ctx: FailoverContextView) => { agentId: string } | null)
+    | undefined;
+  assert.equal(typeof selectNext, "function", "a next-reviewer selector exists for the failover pick");
+  if (!selectNext) return;
+  assert.equal(selectNext(failoverContext())?.agentId, REVIEWER_B);
+  // A is previously failed and B just failed: nothing eligible remains, even
+  // though A now reads healthy and the developer/Muse profiles are healthy.
+  const exhausted = failoverContext({
+    failedReviewerAgentId: REVIEWER_B,
+    previouslyFailedReviewerIds: [REVIEWER_A],
+    candidates: [
+      { agentId: REVIEWER_A, name: "Reviewer A", runtime: "codex_local", healthy: true },
+      { agentId: DEVELOPER_ID, name: "Developer", runtime: "claude_code", healthy: true },
+      { agentId: "rev-muse", name: "Muse Reviewer", runtime: "muse_code", healthy: true },
+      { agentId: "rev-sick", name: "Sick Reviewer", runtime: "cursor_local", healthy: false },
+      { agentId: REVIEWER_B, name: "Reviewer B", runtime: "claude_code", healthy: true },
+    ],
+  });
+  assert.equal(selectNext(exhausted), null);
+});
+
+test("NOT-1714: auth, cap, Deck bootstrap and unreadable verdict failures each move A to B at the identical SHA and round", () => {
+  const BOOTSTRAP_VERDICT: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "escalated",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed: Agent Deck bootstrap stalled before the review",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+      productScopeQuestion: "get_bound_deck never returned — should I review without the Agent Deck?",
+    },
+  };
+  const UNREADABLE_VERDICT: ReviewerOutcome = {
+    kind: "verdict",
+    result: {
+      verdict: "changes_requested",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: "not reviewed: incomplete review — streamed verdict truncated",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+    },
+  };
+  const cases: Array<{
+    label: string;
+    outcome: ReviewerOutcome;
+    limits: RouteLimits;
+    category: string;
+  }> = [
+    {
+      label: "auth",
+      outcome: { kind: "session_failed", reason: "claude_code auth failed: Not logged in" },
+      limits: {
+        ...INFRA_ATTEMPTS_LEFT,
+        authFailure: highConfAuthFromLog("claude_code", fixtureText("claude-print-logged-out.txt"), {
+          probeStillFailing: true,
+        }),
+      },
+      category: "reviewer_auth_failure",
+    },
+    {
+      label: "cap",
+      outcome: {
+        kind: "usage_capped",
+        until: "2099-01-01T00:00:00.000Z",
+        reason: "claude_code usage capped",
+      },
+      limits: { ...INFRA_ATTEMPTS_LEFT },
+      category: "usage_capped",
+    },
+    {
+      label: "deck bootstrap",
+      outcome: BOOTSTRAP_VERDICT,
+      limits: { ...INFRA_ATTEMPTS_LEFT },
+      category: "reviewer_deck_bootstrap_failure",
+    },
+    {
+      label: "unreadable verdict",
+      outcome: UNREADABLE_VERDICT,
+      limits: { ...INFRA_ATTEMPTS_LEFT },
+      category: "reviewer_unreadable_verdict",
+    },
+  ];
+
+  for (const { label, outcome, limits, category } of cases) {
+    const route = routeWithFailover(outcome, limits, failoverContext());
+    assert.equal(route.next, "retry_reviewer", label);
+    if (route.next !== "retry_reviewer") continue;
+    assert.equal(route.headSha, PINNED_HEAD, `${label}: identical pinned SHA`);
+    assert.equal(route.nextReviewerAgentId, REVIEWER_B, `${label}: next dispatch is B`);
+    assert.equal(route.reviewerFailoverReason, category, label);
+    assert.deepEqual(route.failedReviewerAgentIds, [REVIEWER_A], label);
+    assert.match(route.reason ?? "", /Reviewer B/, label);
+
+    // Round and overall attempt bound are preserved: the move spends one
+    // infra attempt (projection advance), never a review round. The route is
+    // handed to the projection through the pre-existing API (cast view);
+    // persisted reassignment + post-reload dispatch are proven by the
+    // DB-backed applyCompletion fixture below, not by a JSON round-trip.
+    const projected = projectReviewerRoute(
+      route as unknown as Parameters<typeof projectReviewerRoute>[0],
+      limits.currentRound,
+      outcome.kind === "verdict"
+    );
+    assert.equal(projected.advance, "infra", label);
+    assert.equal(projected.effect.kind, "enqueue", label);
+    if (projected.effect.kind === "enqueue") {
+      const effect = projected.effect as unknown as ReviewerRouteView & { workItem?: string; atHeadSha?: string };
+      assert.equal(effect.workItem, "reviewer", label);
+      assert.equal(effect.atHeadSha, PINNED_HEAD, label);
+      assert.equal(effect.nextReviewerAgentId, REVIEWER_B, label);
+      assert.equal(effect.reviewerFailoverReason, category, label);
+    }
+  }
+
+  // The bootstrap and unreadable moves are not completed reviews: neither
+  // may submit a verdict or resolve findings (NOT-1145/NOT-1377 contract).
+  for (const outcome of [BOOTSTRAP_VERDICT, UNREADABLE_VERDICT]) {
+    const route = routeWithFailover(outcome, INFRA_ATTEMPTS_LEFT, failoverContext());
+    assert.equal(
+      isReviewerNotReviewedRoute(route as unknown as Parameters<typeof isReviewerNotReviewedRoute>[0]),
+      true
+    );
+    const projected = projectReviewerRoute(
+      route as unknown as Parameters<typeof projectReviewerRoute>[0],
+      1,
+      true
+    );
+    assert.deepEqual(projected.projection.events, ["worker.failed"]);
+    assert.equal(projected.hasVerdict, false);
+  }
+  const bootstrapRoute = routeWithFailover(BOOTSTRAP_VERDICT, INFRA_ATTEMPTS_LEFT, failoverContext());
+  assert.equal(
+    isReviewerDeckBootstrapFailureRoute(
+      bootstrapRoute as unknown as Parameters<typeof isReviewerDeckBootstrapFailureRoute>[0]
+    ),
+    true
+  );
+});
+
+test("NOT-1714: A then B failing skips failed profiles and exhausts to one actionable hold; a valid changes request still repairs", () => {
+  // A fails first: the review moves to B (same SHA, same round).
+  const first = routeWithFailover(
+    { kind: "session_failed", reason: "Reviewer A session crashed" },
+    INFRA_ATTEMPTS_LEFT,
+    failoverContext()
+  );
+  assert.equal(first.next, "retry_reviewer");
+  assert.equal(first.nextReviewerAgentId, REVIEWER_B);
+  assert.deepEqual(first.failedReviewerAgentIds, [REVIEWER_A]);
+
+  // B fails next. A (previously failed, now reading healthy), the developer,
+  // Muse and unhealthy profiles are all skipped: no cycling back to A.
+  const exhaustedCtx = failoverContext({
+    failedReviewerAgentId: REVIEWER_B,
+    previouslyFailedReviewerIds: [REVIEWER_A],
+    candidates: [
+      { agentId: REVIEWER_A, name: "Reviewer A", runtime: "codex_local", healthy: true },
+      { agentId: DEVELOPER_ID, name: "Developer", runtime: "claude_code", healthy: true },
+      { agentId: "rev-muse", name: "Muse Reviewer", runtime: "muse_code", healthy: true },
+      { agentId: "rev-sick", name: "Sick Reviewer", runtime: "cursor_local", healthy: false },
+      { agentId: REVIEWER_B, name: "Reviewer B", runtime: "claude_code", healthy: true },
+    ],
+  });
+  const second = routeWithFailover(
+    { kind: "session_failed", reason: "Reviewer B session crashed" },
+    INFRA_ATTEMPTS_LEFT,
+    exhaustedCtx
+  );
+  assert.equal(second.next, "human_action");
+  assert.equal(second.actionType, "policy_escalation");
+  assert.equal(second.reviewerFailoverExhausted, true);
+  assert.match(second.reason ?? "", /no other healthy independent reviewer/i);
+  assert.match(second.reason ?? "", /rev-a/);
+  assert.match(second.reason ?? "", /rev-b/);
+  assert.match(second.reason ?? "", /same head and round/);
+  assert.match(second.reason ?? "", /assign a healthy reviewer|fix .*health/i);
+  assert.doesNotMatch(second.reason ?? "", /infra-attempt limit reached/);
+
+  // The overall infra attempt bound still caps failover moves: at the limit
+  // a healthy candidate does not buy another dispatch.
+  const atLimit = routeWithFailover(
+    { kind: "session_failed", reason: "Reviewer A session crashed" },
+    INFRA_AT_LIMIT,
+    failoverContext()
+  );
+  assert.equal(atLimit.next, "human_action");
+  assert.equal(atLimit.actionType, "policy_escalation");
+  assert.match(atLimit.reason ?? "", /infra-attempt limit reached/);
+
+  // A valid changes request from B is a completed review, not an infra
+  // failure: it still routes to repair with its findings intact.
+  const repair = routeReviewerOutcome(verdictOutcome("changes_requested"), REVIEW_ROUNDS_LEFT, PINNED_HEAD);
+  assert.deepStrictEqual(repair, { next: "retry_developer_with_findings" });
+});
+
+// --- NOT-1714: persisted reassignment, audit, reload + dispatch (DB fixture) ---
+//
+// The pure tests above prove the route pick. These two fixtures prove the
+// production path end to end through applyCompletion: the reassignment is
+// persisted on the issue, audited, carried on the queued item's payload, and
+// still dispatchable after a coordinator recovery pass — and the usage-cap
+// production path (which bypasses routing) honours the same chain. Only
+// pre-NOT-1714 APIs are used, so on the old code these fail on behavior
+// (reviewer stays on A / no reassignment event), not on missing exports.
+
+const FAILOVER_DECK = "00000000-0000-4000-a000-0000000001714";
+
+interface FailoverHarness {
+  reset: (healthyIds: Set<string>) => void;
+  seedReviewingIssue: () => Promise<{ issueId: string; devId: string; revAId: string; revBId: string }>;
+  claimForIssue: (issueId: string, label: string) => any;
+  completeClaimed: (item: any, outcome: unknown) => Promise<any>;
+  getIssue: (id: string) => any;
+  pendingReviewer: (issueId: string) => any | undefined;
+  reassignedPayloads: (issueId: string) => Array<Record<string, unknown>>;
+  openHumanActions: (issueId: string) => any[];
+  recover: () => Promise<unknown>;
+  /** NOT-1714 repair: truly close and reopen the SQLite connection (returns
+   * true when the post-reopen handle is a different object), so a "reload"
+   * assertion cannot pass on the cached in-memory connection. */
+  reopenDb: () => boolean;
+  setInfraAttempts: (issueId: string, attempts: number) => void;
+  parseVerdict: (verdict: string, findings: unknown[]) => unknown;
+  findingsFor: (issueId: string) => any[];
+  setHealthy: (ids: Set<string>) => void;
+  cleanup: () => void;
+}
+
+let failoverHarnessPromise: Promise<FailoverHarness> | null = null;
+
+function loadFailoverHarness(): Promise<FailoverHarness> {
+  if (failoverHarnessPromise) return failoverHarnessPromise;
+  failoverHarnessPromise = (async (): Promise<FailoverHarness> => {
+    process.env.AGENT_DEALER_HOME = mkdtempSync(path.join(os.tmpdir(), "dealer-not1714-"));
+    const db = (await import("../db/index.js")) as any;
+    db.migrate();
+    const agents = (await import("../repository/agents.js")) as any;
+    const issues = (await import("../repository/issues.js")) as any;
+    const workItems = (await import("../repository/work-items.js")) as any;
+    const workflowEvents = (await import("../repository/workflow-events.js")) as any;
+    const humanActions = (await import("../repository/human-actions.js")) as any;
+    const findingsRepo = (await import("../repository/findings.js")) as any;
+    const runtimeAvailability = (await import("../repository/runtime-availability.js")) as any;
+    const commands = (await import("./commands.js")) as any;
+    const admission = (await import("./admission.js")) as any;
+    const liveProbe = (await import("../capacity/live-probe.js")) as any;
+    const recovery = (await import("./recovery.js")) as any;
+    const reviewerResult = (await import("./reviewer-result.js")) as any;
+
+    let healthyIds = new Set<string>();
+
+    async function seedReviewingIssue() {
+      const repo = mkdtempSync(path.join(os.tmpdir(), "dealer-not1714-repo-"));
+      const dev = agents.createAgent({ name: "not1714-dev", runtime: "cursor_local", deckId: FAILOVER_DECK });
+      const revA = agents.createAgent({ name: "not1714-rev-a", runtime: "codex_local", deckId: FAILOVER_DECK });
+      const revB = agents.createAgent({ name: "not1714-rev-b", runtime: "claude_code", deckId: FAILOVER_DECK });
+      agents.createAgent({ name: "not1714-rev-muse", runtime: "muse_code", deckId: FAILOVER_DECK });
+      agents.createAgent({ name: "not1714-rev-sick", runtime: "codex_local", deckId: FAILOVER_DECK });
+      const issue = issues.createIssue({
+        title: "NOT-1714 failover fixture",
+        description: "d",
+        acceptanceCriteria: "It works",
+        repo,
+        baseBranch: "main",
+        developerAgentId: dev.id,
+        reviewerAgentId: revA.id,
+        maxReviewRounds: 3,
+        maxInfraAttempts: 3,
+        autoMerge: false,
+        source: "manual",
+      });
+      assert.equal(commands.startWorkflow(issue.id).ok, true);
+      const devItem = workItems.claimWorkItem("not1714-dev-claim", { leaseMs: 60_000 });
+      assert.ok(devItem && devItem.issueId === issue.id, "developer item claimed");
+      const handed = await commands.applyCompletion(devItem.id, devItem.leaseToken, {
+        kind: "clean_handoff",
+        branch: "dealer-not1714",
+        headSha: "head-sha-1714",
+        baseSha: "base1",
+        prNumber: 7,
+        prUrl: "https://example.test/pr/7",
+      });
+      assert.equal(handed.applied, true, "developer handoff reaches reviewing");
+      return { issueId: issue.id, devId: dev.id, revAId: revA.id, revBId: revB.id };
+    }
+
+    return {
+      reset(ids: Set<string>) {
+        healthyIds = ids;
+        db.getDb().exec(`
+          DELETE FROM review_publications;
+          DELETE FROM work_items;
+          DELETE FROM human_actions;
+          DELETE FROM workflow_events;
+          DELETE FROM findings;
+          DELETE FROM worker_sessions;
+          DELETE FROM artifacts;
+          DELETE FROM usage_events;
+          DELETE FROM workflow_instances;
+          DELETE FROM queue_entries;
+          DELETE FROM issues;
+          DELETE FROM runtime_availability;
+        `);
+        runtimeAvailability.clearAllRuntimeAvailability();
+        liveProbe.resetLiveProbeStateForTests();
+        liveProbe.setLiveProbeForTests(async () => ({
+          status: "unknown",
+          accountId: null,
+          resetAt: null,
+          providerMessage: "NOT-1714 test stub",
+          observedAt: new Date().toISOString(),
+        }));
+        admission.setAdmissionHealthCheckerForTests(async (agent: any) =>
+          healthyIds.has(agent.id) ? { ok: true } : { ok: false, reason: `reviewer unhealthy: ${agent.name} — NOT-1714 test gate` }
+        );
+      },
+      seedReviewingIssue,
+      claimForIssue(issueId: string, label: string) {
+        const claimed = workItems.claimWorkItem(`not1714-${label}`, { leaseMs: 60_000 });
+        assert.ok(claimed && claimed.issueId === issueId, `claimed the pending item for ${label}`);
+        return claimed;
+      },
+      async completeClaimed(item: any, outcome: unknown) {
+        return commands.applyCompletion(item.id, item.leaseToken, outcome);
+      },
+      getIssue: (id: string) => issues.getIssue(id),
+      pendingReviewer: (issueId: string) =>
+        workItems.listWorkItemsForIssue(issueId).find((i: any) => i.kind === "reviewer" && i.status === "pending"),
+      reassignedPayloads: (issueId: string) =>
+        workflowEvents
+          .listWorkflowEventsForIssue(issueId)
+          .filter((e: any) => e.type === "issue.reassigned")
+          .map((e: any) => JSON.parse(e.payloadJson ?? "{}") as Record<string, unknown>),
+      openHumanActions: (issueId: string) =>
+        humanActions.listHumanActionsForIssue(issueId).filter((a: any) => a.status === "open"),
+      recover: () => recovery.recoverCoordinator({ now: Date.now(), clockJump: null }),
+      reopenDb: () => {
+        const before = db.getDb();
+        db.closeDb();
+        db.migrate();
+        return db.getDb() !== before;
+      },
+      setInfraAttempts: (issueId: string, attempts: number) => {
+        db.getDb().prepare("UPDATE issues SET infra_attempts = ? WHERE id = ?").run(attempts, issueId);
+      },
+      parseVerdict: (verdict: string, findings: unknown[]) =>
+        reviewerResult.ReviewerResult.parse({
+          verdict,
+          baseSha: "base1",
+          headSha: "head-sha-1714",
+          acceptanceCriteriaAssessment: "ok",
+          evidenceAssessment: "ok",
+          findings,
+          risks: [],
+        }),
+      findingsFor: (issueId: string) => findingsRepo.listFindingsForIssue(issueId),
+      setHealthy: (ids: Set<string>) => {
+        healthyIds = ids;
+      },
+      cleanup: () => {
+        admission.setAdmissionHealthCheckerForTests(null);
+        liveProbe.setLiveProbeForTests(null);
+        liveProbe.resetLiveProbeStateForTests();
+      },
+    };
+  })();
+  return failoverHarnessPromise;
+}
+
+function payloadOf(item: any): Record<string, any> {
+  return item?.payloadJson ? JSON.parse(item.payloadJson) : {};
+}
+function snapshotAgentIdOf(item: any): string | undefined {
+  const snap = payloadOf(item).profileSnapshot;
+  return typeof snap === "string" ? (JSON.parse(snap) as { agentId?: string }).agentId : undefined;
+}
+
+test("NOT-1714: A failure persists B with audit and dispatches B after reload; B cap does not cycle back to A", async () => {
+  const h = await loadFailoverHarness();
+  try {
+    h.reset(new Set<string>());
+    const { issueId, revAId, revBId } = await h.seedReviewingIssue();
+    // Only B is healthy on the refresh (A just failed; developer/Muse/sick
+    // profiles exist but are ineligible or unhealthy).
+    h.setHealthy(new Set([revBId]));
+    const roundBefore = h.getIssue(issueId).currentRound;
+
+    const reviewerItem = h.claimForIssue(issueId, "a-fails");
+    assert.equal(snapshotAgentIdOf(reviewerItem), revAId, "first review is dispatched to A");
+    const failed = await h.completeClaimed(reviewerItem, {
+      kind: "session_failed",
+      reason: "Reviewer A session crashed",
+    });
+    assert.equal(failed.applied, true);
+
+    // Persisted reassignment + audit, identical SHA and round.
+    const afterA = h.getIssue(issueId);
+    assert.equal(afterA.reviewerAgentId, revBId, "persisted reviewer assignment moved A → B");
+    assert.equal(afterA.headSha, "head-sha-1714", "pinned head preserved");
+    assert.equal(afterA.currentRound, roundBefore, "round preserved");
+    assert.equal(afterA.status, "reviewing");
+    const events = h.reassignedPayloads(issueId);
+    assert.equal(events.length, 1, "exactly one issue.reassigned audit event");
+    assert.equal(events[0]!.fromReviewerAgentId, revAId);
+    assert.equal(events[0]!.toReviewerAgentId, revBId);
+    assert.equal(events[0]!.headSha, "head-sha-1714");
+    assert.equal(events[0]!.round, roundBefore);
+
+    const pendingB = h.pendingReviewer(issueId);
+    assert.ok(pendingB, "the retry is queued");
+    assert.equal(pendingB.round, reviewerItem.round, "queued at the identical round");
+    assert.equal(payloadOf(pendingB).inputSha, "head-sha-1714", "queued at the identical SHA");
+    assert.equal(snapshotAgentIdOf(pendingB), revBId, "queued snapshot is B's");
+    assert.deepEqual(
+      payloadOf(pendingB).reviewerFailoverFailedAgentIds,
+      [revAId],
+      "the failed-profile chain is persisted on the queued item"
+    );
+
+    // Reload: close and REOPEN the SQLite connection (a fresh handle on the
+    // same on-disk database, not the cached connection), run a coordinator
+    // recovery pass, then dispatch claims B's persisted item.
+    assert.equal(h.reopenDb(), true, "reload reopens the database instead of reusing the cached connection");
+    await h.recover();
+    assert.equal(h.getIssue(issueId).reviewerAgentId, revBId, "assignment survives a true database reload");
+    const dispatchedB = h.claimForIssue(issueId, "dispatch-after-reload");
+    assert.equal(dispatchedB.id, pendingB.id, "the persisted queued item is the one dispatched");
+    assert.equal(snapshotAgentIdOf(dispatchedB), revBId, "after reload the dispatch still lands on B");
+
+    // B now hits its usage cap (production path: applyCompletion →
+    // applyUsageCapCompletion). A is healthy again — but A is in the
+    // persisted chain, so the cap path must not cycle back to A. With no
+    // other eligible reviewer the review parks once, actionably.
+    h.setHealthy(new Set([revAId, revBId]));
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    const capped = await h.completeClaimed(dispatchedB, {
+      kind: "usage_capped",
+      until,
+      reason: "claude_code usage capped — NOT-1714 fixture",
+    });
+    assert.equal(capped.applied, true);
+    const afterCap = h.getIssue(issueId);
+    assert.equal(afterCap.reviewerAgentId, revBId, "cap on B does not cycle back to previously-failed A");
+    assert.equal(afterCap.status, "needs_human", "exhaustion parks instead of cycling");
+    assert.equal(h.openHumanActions(issueId).length, 1, "exactly one actionable hold");
+    assert.equal(h.reassignedPayloads(issueId).length, 1, "no second reassignment back to A");
+    assert.equal(h.pendingReviewer(issueId), undefined, "nothing re-queued behind the hold");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("NOT-1714: A and B failing exhausts to one hold without cycling; a valid changes request still routes to repair", async () => {
+  const h = await loadFailoverHarness();
+  try {
+    h.reset(new Set<string>());
+    const { issueId, revAId, revBId } = await h.seedReviewingIssue();
+    h.setHealthy(new Set([revBId]));
+
+    const itemA = h.claimForIssue(issueId, "exhaust-a");
+    await h.completeClaimed(itemA, { kind: "session_failed", reason: "Reviewer A session crashed" });
+    assert.equal(h.getIssue(issueId).reviewerAgentId, revBId, "A moved to B");
+
+    // B fails too. A reads healthy again, but A is in the persisted chain;
+    // the developer, Muse and unhealthy profiles are skipped as well.
+    h.setHealthy(new Set([revAId, revBId]));
+    const itemB = h.claimForIssue(issueId, "exhaust-b");
+    assert.equal(snapshotAgentIdOf(itemB), revBId, "second attempt is dispatched to B");
+    await h.completeClaimed(itemB, { kind: "session_failed", reason: "Reviewer B session crashed" });
+
+    const held = h.getIssue(issueId);
+    assert.equal(held.reviewerAgentId, revBId, "never cycles back to A");
+    assert.equal(held.status, "needs_human", "exhaustion produces a hold");
+    const open = h.openHumanActions(issueId);
+    assert.equal(open.length, 1, "exactly one hold, no cycling");
+    assert.equal(open[0].actionType, "policy_escalation");
+    assert.match(open[0].reason, /no other healthy independent reviewer/i);
+    assert.equal(h.pendingReviewer(issueId), undefined, "nothing re-queued after exhaustion");
+    assert.equal(h.reassignedPayloads(issueId).length, 1, "only the A → B move was audited");
+
+    // A valid changes request is a completed review, not an infra failure:
+    // on a fresh issue it still routes to repair with findings intact.
+    h.reset(new Set<string>());
+    const fresh = await h.seedReviewingIssue();
+    const freshReviewer = h.claimForIssue(fresh.issueId, "repair-verdict");
+    await h.completeClaimed(freshReviewer, {
+      kind: "verdict",
+      result: h.parseVerdict("changes_requested", [
+        { fingerprint: "f1", severity: "blocking", title: "Bug", rationale: "why" },
+      ]),
+    });
+    const repairing = h.getIssue(fresh.issueId);
+    assert.equal(repairing.status, "repairing", "valid changes request routes to repair");
+    assert.equal(h.findingsFor(fresh.issueId).length, 1, "findings survive the repair route");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("NOT-1714 repair: in-flight usage-cap reroute charges one infra attempt and stops at the limit", async () => {
+  const h = await loadFailoverHarness();
+  try {
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    const capOutcome = { kind: "usage_capped", until, reason: "claude_code usage capped — NOT-1714 fixture" };
+
+    // Under the bound: a capped A moves to healthy B at the identical SHA
+    // and round, and the move spends exactly one infra attempt (the same
+    // overall bound the direct routing failover enforces).
+    h.reset(new Set<string>());
+    const under = await h.seedReviewingIssue();
+    h.setHealthy(new Set([under.revBId]));
+    const underRound = h.getIssue(under.issueId).currentRound;
+    assert.equal(h.getIssue(under.issueId).infraAttempts, 0, "fixture starts with a fresh infra budget");
+    const underItem = h.claimForIssue(under.issueId, "cap-under-limit");
+    assert.equal(snapshotAgentIdOf(underItem), under.revAId, "first review is dispatched to A");
+    await h.completeClaimed(underItem, capOutcome);
+    const moved = h.getIssue(under.issueId);
+    assert.equal(moved.reviewerAgentId, under.revBId, "cap under the limit moves A → B");
+    assert.equal(moved.infraAttempts, 1, "the cap failover move spends exactly one infra attempt");
+    assert.equal(moved.currentRound, underRound, "round preserved across the cap move");
+    assert.equal(moved.headSha, "head-sha-1714", "pinned head preserved across the cap move");
+    assert.equal(moved.status, "reviewing");
+    const pendingB = h.pendingReviewer(under.issueId);
+    assert.ok(pendingB, "the capped review is re-queued on B");
+    assert.equal(pendingB.round, underItem.round, "queued at the identical round");
+    assert.equal(payloadOf(pendingB).inputSha, "head-sha-1714", "queued at the identical SHA");
+    assert.equal(snapshotAgentIdOf(pendingB), under.revBId, "queued snapshot is B's");
+    assert.equal(h.reassignedPayloads(under.issueId).length, 1, "exactly one issue.reassigned audit event");
+
+    // At the bound: the same healthy B must NOT be dispatched. The cap parks
+    // once, actionably, with no reassignment and no further infra spend.
+    h.reset(new Set<string>());
+    const atLimit = await h.seedReviewingIssue();
+    h.setHealthy(new Set([atLimit.revBId]));
+    h.setInfraAttempts(atLimit.issueId, 3);
+    assert.equal(h.getIssue(atLimit.issueId).maxInfraAttempts, 3, "fixture bound is the seeded max");
+    const limitItem = h.claimForIssue(atLimit.issueId, "cap-at-limit");
+    assert.equal(snapshotAgentIdOf(limitItem), atLimit.revAId, "first review is dispatched to A");
+    await h.completeClaimed(limitItem, capOutcome);
+    const held = h.getIssue(atLimit.issueId);
+    assert.equal(held.reviewerAgentId, atLimit.revAId, "a cap at the infra limit does not dispatch B");
+    assert.equal(held.infraAttempts, 3, "the parked cap spends no further infra attempt");
+    assert.equal(held.status, "needs_human", "exhaustion at the bound parks instead of dispatching");
+    assert.equal(h.openHumanActions(atLimit.issueId).length, 1, "exactly one actionable hold");
+    assert.equal(h.reassignedPayloads(atLimit.issueId).length, 0, "no reassignment is audited at the bound");
+    assert.equal(h.pendingReviewer(atLimit.issueId), undefined, "nothing re-queued behind the hold");
+  } finally {
+    h.cleanup();
+  }
 });
