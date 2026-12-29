@@ -49,6 +49,18 @@ export function redactCoordinatorLocalPaths(text: string): string {
   return out;
 }
 
+/**
+ * NOT-1741 (repair): the coded cause the self-contained prompt guard
+ * (`SelfContainedPromptLocalPathError`, runner-spawn.ts) fails with. A guard
+ * failure at developer start surfaces as a `session_failed` outcome whose
+ * reason leads with this code, and routing preserves that reason on the
+ * `policy_escalation` it opens when the infra budget is exhausted — so this
+ * code in an open human action's reason/evidence is the durable record that
+ * the park was caused by the local-path guard, as opposed to a park from any
+ * other cause that later acquired a local path in its (parked-editable) text.
+ */
+export const SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE = "self_contained_prompt_local_path";
+
 export interface CoordinatorLocalPathOffense {
   /** Human label for the forbidden directory, matching the spawn guard. */
   label: string;

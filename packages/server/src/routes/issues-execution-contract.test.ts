@@ -1118,7 +1118,11 @@ test("NOT-1741: coordinator-local paths are rejected at intake and a corrected r
   // developer start, and parked idle at needs_human/policy_escalation. The
   // park is assembled from repository primitives (the same rows an exhausted
   // infra escalation leaves) rather than by driving a failing session — the
-  // observable state is identical and no spawn/health probe runs.
+  // observable state is identical and no spawn/health probe runs. The dirty
+  // text is on the row BEFORE the park is constructed (as imported pre-fix,
+  // when the guard burned the attempts), and the action reason carries the
+  // guard's coded cause exactly as routing preserves a session_failed reason:
+  // `Developer session could not start: self_contained_prompt_local_path: …`.
   const parkCreated = (
     await app.inject({
       method: "POST",
@@ -1134,13 +1138,17 @@ test("NOT-1741: coordinator-local paths are rejected at intake and a corrected r
   for (const item of listWorkItemsForIssue(parkCreated.id).filter((w) => w.status === "pending")) {
     cancelWorkItem(item.id);
   }
+  // The live row still carries the legacy quoted home path (as imported pre-fix)
+  // at the moment the guard-caused park opens.
+  updateIssue(parkCreated.id, { description: withRoot(homeDir) });
   incrementIssueInfraAttempts(parkCreated.id);
   transitionIssue(parkCreated.id, "needs_human");
   createHumanAction({
     issueId: parkCreated.id,
     workflowInstanceId: getActiveWorkflowInstance(parkCreated.id)!.id,
     actionType: "policy_escalation",
-    reason: "self_contained_prompt_local_path: infra attempts exhausted at developer start",
+    reason:
+      "Developer session could not start: self_contained_prompt_local_path: self-contained job prompt contains the coordinator home directory (infra-attempt limit reached).",
     question: "Retry after correcting the Linear description?",
     responseOptions: [
       { choice: "resume", label: "Resume" },
@@ -1150,9 +1158,8 @@ test("NOT-1741: coordinator-local paths are rejected at intake and a corrected r
   const parked = getIssue(parkCreated.id)!;
   assert.equal(parked.status, "needs_human");
   assert.ok(parked.infraAttempts >= parked.maxInfraAttempts && parked.infraAttempts > 0);
+  assert.ok(parked.description!.includes(homeDir), "dirty text was present before the park opened");
   assert.ok(listHumanActionsForIssue(parkCreated.id).some((a) => a.actionType === "policy_escalation" && a.status === "open"));
-  // The live row still carries the legacy quoted home path (as imported pre-fix).
-  updateIssue(parkCreated.id, { description: withRoot(homeDir) });
   const instanceBefore = getActiveWorkflowInstance(parkCreated.id)!;
 
   // Active work still preserves the 409: pending work blocks the reload.
@@ -1186,5 +1193,51 @@ test("NOT-1741: coordinator-local paths are rejected at intake and a corrected r
     readiness: { ok: boolean };
   };
   assert.equal(afterDetail.readiness.ok, true, "corrected text passes clean path validation");
+
+  // Unrelated-cause park: the same exhausted shape, but the open action records
+  // a different failure and the task text was CLEAN when the park opened. A
+  // parked edit (allowed while parked) then adds a coordinator-local path.
+  // The reload exception is tied to the guard-caused park, so this park must
+  // still answer 409 even though its live text now quotes a local path.
+  const unrelatedCreated = (
+    await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        ...LINEAR_ISSUE_PAYLOAD,
+        externalId: "linear-uuid-n1741-unrelated-park",
+        maxInfraAttempts: 1,
+      },
+    })
+  ).json() as { id: string };
+  assert.equal(startWorkflow(unrelatedCreated.id).ok, true);
+  for (const item of listWorkItemsForIssue(unrelatedCreated.id).filter((w) => w.status === "pending")) {
+    cancelWorkItem(item.id);
+  }
+  incrementIssueInfraAttempts(unrelatedCreated.id);
+  transitionIssue(unrelatedCreated.id, "needs_human");
+  createHumanAction({
+    issueId: unrelatedCreated.id,
+    workflowInstanceId: getActiveWorkflowInstance(unrelatedCreated.id)!.id,
+    actionType: "policy_escalation",
+    reason: "Developer session failed or crashed. (infra-attempt limit reached).",
+    question: "Retry?",
+    responseOptions: [
+      { choice: "resume", label: "Resume" },
+      { choice: "close", label: "Close" },
+    ],
+  });
+  assert.ok(!getIssue(unrelatedCreated.id)!.description!.includes(homeDir), "text was clean when the unrelated park opened");
+  const parkedEdit = await app.inject({
+    method: "PATCH",
+    url: `/api/issues/${unrelatedCreated.id}`,
+    payload: { description: withRoot(homeDir) },
+  });
+  assert.equal(parkedEdit.statusCode, 200, parkedEdit.body);
+  assert.ok(getIssue(unrelatedCreated.id)!.description!.includes(homeDir), "parked edit acquired the local path after the park opened");
+  resetLinearMock(linearNodeForTest(RELOADED_DESCRIPTION));
+  const unrelatedReload = await app.inject({ method: "POST", url: `/api/issues/${unrelatedCreated.id}/reload-source` });
+  assert.equal(unrelatedReload.statusCode, 409, unrelatedReload.body);
+  assert.equal(getIssue(unrelatedCreated.id)!.description, withRoot(homeDir), "409 reload wrote nothing");
   await app.close();
 });

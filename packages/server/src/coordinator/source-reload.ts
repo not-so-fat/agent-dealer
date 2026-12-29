@@ -17,7 +17,7 @@ import {
 } from "@agent-dealer/shared";
 import { getDb } from "../db/index.js";
 import { getIssue } from "../repository/issues.js";
-import { findOpenHumanAction } from "../repository/human-actions.js";
+import { findOpenHumanAction, listHumanActionsForIssue } from "../repository/human-actions.js";
 import { listWorkItemsForIssue } from "../repository/work-items.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
 import { getActiveWorkerSessionForIssue } from "../repository/worker-sessions.js";
@@ -26,6 +26,7 @@ import { getTaskSnapshot } from "./commands.js";
 import {
   coordinatorLocalPathOffenseInTaskText,
   formatCoordinatorLocalPathError,
+  SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE,
 } from "./coordinator-local-paths.js";
 import {
   discardStaged,
@@ -65,13 +66,35 @@ export function digestTaskText(text: string | null): string {
  *
  * NOT-1741: one further narrow exception — an idle `needs_human` issue parked
  * after its infra budget was exhausted by this guard (open
- * `policy_escalation`/`attempts_exhausted`, `infraAttempts` at the limit, and
- * the live task text still quoting a coordinator-local path). Reloading a
- * corrected Linear description is the recovery path for a ticket imported
- * before intake rejected such paths; the same running/pending guards apply,
- * the park stays parked (no resume, no snapshot re-freeze, no counter reset),
- * and a clean exhausted park or any other park still answers 409.
+ * `policy_escalation`/`attempts_exhausted` whose reason/evidence carries the
+ * guard's `self_contained_prompt_local_path` cause, `infraAttempts` at the
+ * limit, and the live task text still quoting a coordinator-local path).
+ * Reloading a corrected Linear description is the recovery path for a ticket
+ * imported before intake rejected such paths; the same running/pending guards
+ * apply, the park stays parked (no resume, no snapshot re-freeze, no counter
+ * reset), and a clean exhausted park, an unrelated-cause park (even one whose
+ * parked-editable text later acquired a local path), or any other park still
+ * answers 409.
  */
+/**
+ * NOT-1741 (repair): true only when an open exhaustion action records WHY it
+ * was opened — its reason (the routing-preserved failure text) or evidence
+ * carries the self-contained prompt guard's coded cause. The live task text
+ * alone cannot tie the park to the guard: parked text is editable, so an
+ * unrelated exhausted park can acquire a coordinator-local path after the
+ * fact and must keep answering 409. Checking the action's recorded cause is
+ * what keeps the reload exception narrow to guard-caused parks.
+ */
+function openActionCausedByLocalPathGuard(issueId: string): boolean {
+  return listHumanActionsForIssue(issueId).some(
+    (a) =>
+      a.status === "open" &&
+      (a.actionType === "policy_escalation" || a.actionType === "attempts_exhausted") &&
+      ((a.reason ?? "").includes(SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE) ||
+        (a.evidenceJson ?? "").includes(SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE))
+  );
+}
+
 function reloadConflict(issue: Issue): string | null {
   if (issue.status === "ready") {
     if (getActiveWorkerSessionForIssue(issue.id)) {
@@ -95,15 +118,17 @@ function reloadConflict(issue: Issue): string | null {
     }
     return null;
   }
-  // NOT-1741: idle infra-exhausted park whose live task text still quotes a
-  // coordinator-local path (the guard that burned its infra attempts). Only
-  // this park may reload — active work still 409s below, a clean exhausted
-  // park (no local path) is unrelated eligibility and stays 409, and the
+  // NOT-1741: idle infra-exhausted park caused by the local-path guard — the
+  // open action's recorded reason/evidence carries the guard code, and the
+  // live task text still quotes a coordinator-local path. Only this park may
+  // reload: active work still 409s below, a clean exhausted park (no local
+  // path) is unrelated eligibility, and an unrelated-cause park whose text
+  // later acquired a local path via a parked edit likewise stays 409. The
   // reload itself never resumes or starts the issue.
   if (
     issue.status === "needs_human" &&
     getActiveWorkflowInstance(issue.id) &&
-    (findOpenHumanAction(issue.id, "policy_escalation") || findOpenHumanAction(issue.id, "attempts_exhausted")) &&
+    openActionCausedByLocalPathGuard(issue.id) &&
     issue.infraAttempts > 0 &&
     issue.infraAttempts >= issue.maxInfraAttempts &&
     coordinatorLocalPathOffenseInTaskText(issue)
