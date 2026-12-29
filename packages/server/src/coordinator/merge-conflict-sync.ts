@@ -1554,6 +1554,12 @@ export async function runMergeConflictSync(opts: {
    * returned as `head_moved` for re-review instead of merged. Required for the
    * merge entry — without it the sync is skipped (fail closed). */
   approvedHeadSha?: string;
+  /** NOT-1739: a landing-lane request (no developer round may run for it) —
+   * a conflicting base merge holds on needs_human naming the files and pushes
+   * nothing instead of queueing the conflict-repair round, and terminally
+   * failed post-sync checks likewise escalate instead of queueing the
+   * post-sync CI repair round. Clean syncs are unaffected. */
+  holdOnConflict?: boolean;
 }): Promise<ConflictSyncOutcome> {
   const entry: ConflictSyncEntry = opts.entry ?? "merge";
   // NOT-356: `base_advanced` takes the checks-wait shape (push-only, caller queues).
@@ -1638,7 +1644,7 @@ export async function runMergeConflictSync(opts: {
   // pushes however many distinct base tips were already synced. The
   // budget_spent hold below is retained as a fail-closed guard for any
   // caller that reaches the merge entry without clean-only mode.
-  const cleanOnly = entry === "merge" && cleanResyncAvailable(opts.issueId, opts.instanceId);
+  const cleanOnly = entry === "merge" && (cleanResyncAvailable(opts.issueId, opts.instanceId) || opts.holdOnConflict === true);
   if (entry === "merge" && !cleanOnly && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
     const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
     const limit = budget.limit;
@@ -1907,6 +1913,25 @@ export async function runMergeConflictSync(opts: {
         baseSha: base.sha,
         headSha: await revParseHead(syncPath).catch(() => null),
       });
+    }
+    // NOT-1739: a landing request runs no developer round, so a conflicting
+    // sync holds here — naming the files, pushing nothing — instead of
+    // committing a marked merge for a repair round that must never run.
+    if (golden.kind !== "resolved" && opts.holdOnConflict === true) {
+      await abandonSyncCheckout();
+      auditSync(auditInput, "conflict_hold", { files: unmerged, baseSha: base.sha });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ` +
+          `the latest ${opts.baseBranch} ${base.sha} conflicts with the PR head ` +
+          `(conflicting files: ${formatFileList(unmerged)}), so the landing holds for a human. ` +
+          `No push was made and no repair round was queued. The PR stays unmerged.`,
+        evidence: {
+          ...escalationEvidence,
+          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
+        },
+      };
     }
     // Clean stale-base re-sync: past the one post-approval update only a
     // conflict-free base merge may sync. A conflict holds for a human exactly
@@ -2277,6 +2302,18 @@ export async function runMergeConflictSync(opts: {
       );
     }
     await cleanupSyncCheckout(repoPath, syncPath);
+    // NOT-1739: a landing request runs no developer round, so failed checks
+    // on its synced head hold for a human instead of queueing a CI repair.
+    if (opts.holdOnConflict === true) {
+      auditSync(auditInput, "post_sync_ci_hold", { failedHeadSha: headAfterMerge, baseSha: base.sha });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} synced ${opts.baseBranch} ${base.sha} but PR checks failed on the merged head ` +
+          `${headAfterMerge}: ${details} No repair round was queued for this landing. The PR stays unmerged.`,
+        evidence: escalationEvidence,
+      };
+    }
     const queued = queuePostSyncCiRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,
@@ -2377,6 +2414,16 @@ export async function runMergeConflictSync(opts: {
     }
   }
   if (preRetryAdvance.advanced) {
+    // NOT-1739: a landing holds instead of queueing a repair round.
+    if (opts.holdOnConflict === true) {
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ${opts.baseBranch} advanced to ${preRetryAdvance.freshSha} before the retry merge, ` +
+          `so the landing holds for a human. No repair round was queued. The PR stays unmerged.`,
+        evidence: escalationEvidence,
+      };
+    }
     const queued = queueConflictRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,
@@ -2436,6 +2483,16 @@ export async function runMergeConflictSync(opts: {
       };
     }
     // The base moved again under us — the one repair round re-syncs + resolves.
+    // NOT-1739: a landing holds instead of queueing that round.
+    if (opts.holdOnConflict === true) {
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ${opts.baseBranch} advanced to ${advance.freshSha} during the retry, ` +
+          `so the landing holds for a human. No repair round was queued. The PR stays unmerged.`,
+        evidence: escalationEvidence,
+      };
+    }
     const queued = queueConflictRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,

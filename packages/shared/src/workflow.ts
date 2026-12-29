@@ -100,6 +100,10 @@ export const WorkflowEventType = z.enum([
    * it as the merge's atomic expected-head precondition. Never re-recorded by
    * retry_merge / operator verification — only a new review approves a new SHA. */
   "auto_merge.approved",
+  /** NOT-1739: an operator landing request handed a PR to Dealer's per-repository
+   * merge lane (payload: repo, prNumber, expectedHeadSha, requestedBy, created).
+   * Audit only — the parked approval it records is the merge authority. */
+  "landing.requested",
   /** NOT-747: the PR head moved off the approved SHA before or during the merge
    * (payload: approvedHeadSha, currentHeadSha, workItemId). Dealer left the PR
    * unmerged and queued one reviewer pinned to currentHeadSha. */

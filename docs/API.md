@@ -164,6 +164,60 @@ Notes on the table:
 - A `close` on an issue whose PR is merged on GitHub lands as `done` (the
   code is on the base branch), not `closed`.
 
+## POST /api/landings — hand a PR to the one merge lane (NOT-1739)
+
+```json
+{ "repo": "github.com/not-so-fat/agent-box", "prNumber": 761, "expectedHeadSha": "<sha>", "requestedBy": "op" }
+```
+
+| Field             | Required | Shape                                                        |
+|-------------------|----------|--------------------------------------------------------------|
+| `repo`            | yes      | GitHub ref (`owner/repo`, `github.com/owner/repo`, URL) or a resolvable local checkout path; unresolvable answers `422` |
+| `prNumber`        | yes      | Positive integer                                             |
+| `expectedHeadSha` | yes      | Non-blank string — the live PR head the caller vouches for   |
+| `requestedBy`     | no       | String naming the actor (default `operator` over HTTP, `cli` via the CLI) |
+
+The caller vouches for `expectedHeadSha` with the standing of an operator
+approval. Success answers `{ "issueId", "created" }` — `201` with
+`created: true` for a new landing issue, `200` with `created: false` when
+the PR already belongs to a live Dealer issue. A landing runs **no**
+developer round and **no** reviewer round: the PR enters the same
+per-repository finalize queue as Dealer's own issues (one lane per
+repository — a landing registered behind another finalize on the same repo
+does no base work until that finalize has merged or held; different
+repositories proceed in parallel), syncs the base when stale, waits for
+required checks on the synced head, and merges pinned to that head.
+
+Refusals create no issue and push nothing: a closed or merged PR answers
+`409`; a live head different from `expectedHeadSha` answers `409` naming
+both SHAs; an unresolvable repository answers `422`. A conflicting sync on
+a landing holds on `needs_human` naming the conflicting files and pushes
+nothing (no repair round is queued for a landing); failed checks on a
+synced landing head likewise hold instead of queueing a repair round.
+
+**Keep the turn / `AUTO_MERGE_LANE_RESYNC_LIMIT`.** Inside one lane turn —
+for an operator-approved head and for a landing request alike — when the
+base advances again after a clean sync (during the post-sync check wait),
+Dealer syncs again and waits for checks in the same turn: no human hold
+and no review is added for a conflict-free sync, and the approval carries
+onto each newly synced head. The turn is bounded by
+`AUTO_MERGE_LANE_RESYNC_LIMIT`: a positive integer counting the automatic
+base syncs one turn may push (the initial clean sync plus every re-sync),
+default `3`; unset or invalid values fall back to `3`. Past the bound the
+issue holds on `needs_human`, pushes nothing more, and the reason lists
+every base commit that landed during the turn by SHA.
+
+**Existing issues.** A land request for a PR owned by a live Dealer issue
+creates no second issue and answers that issue id with `created: false`.
+When that issue is parked on a stale-base merge-failure hold and the live
+head equals `expectedHeadSha`, the hold resolves and the issue re-enters
+the lane (the effect of `retry_merge`). When the live head differs the
+answer is `409` and nothing changes.
+
+CLI equivalent: `agent-dealer land --repo <repo> --pr <n> --head <sha>
+[--by NAME]` — prints the issue id and exits `0` on acceptance; exits
+non-zero with the server's reason on refusal.
+
 ## Workflow-event feed (NOT-1308) — `GET /api/issues/:id/workflow-feed`
 
 Authenticated (NOT-1307: remote callers need the Bearer token; loopback is
