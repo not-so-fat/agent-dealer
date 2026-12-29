@@ -351,11 +351,22 @@ async function snapshotCleanBranchHolder(opts: {
  *
  * Two pre-checks run first, because merge does not cover them: eligibility
  * is re-verified (still this issue's finished developer checkout), and
- * untracked files — including ignored ones, which merge silently overwrites
- * — that the new tree would clobber refuse the advance
+ * untracked files — including ignored ones — that the new tree would
+ * clobber refuse the advance
  * ({@link untrackedConflictsWithTree}, fail-closed). A null snapshot (no
  * holder, or a dirty/foreign/live/other-issue one) is a no-op by design;
  * callers advance the ref with plumbing instead and leave the holder be.
+ *
+ * The pre-scan is NOT the safety mechanism for ignored files: it finishes
+ * before the merge starts, so an ignored file landing at a newly tracked
+ * path in that interval is invisible to it — and `git merge` overwrites
+ * ignored files silently by default. The merge therefore runs with
+ * `--no-overwrite-ignore`, which puts the untracked/ignored collision
+ * check inside the merge process itself (the same critical section that
+ * writes the files): a collision present when the merge runs aborts it
+ * whole, branch and checkout untouched, whatever ignore source
+ * (`.gitignore`, `info/exclude`, global excludes) hid the file from the
+ * pre-scan. The pre-scan stays only as an early, clearer refusal.
  *
  * After a successful merge the checkout must verify consistent (HEAD at the
  * new tip, index tree == HEAD tree, clean). One legitimate exception: edits
@@ -388,6 +399,13 @@ async function advanceCleanBranchHolder(
       "core.hooksPath=/dev/null",
       "merge",
       "--ff-only",
+      // NOT-1738 (operator round): without this, git merge silently
+      // overwrites IGNORED files at paths the new tree tracks — and the
+      // pre-scan above cannot see a file that lands after it ran. With it,
+      // the untracked/ignored check happens inside this same git process,
+      // so a raced ignored file aborts the merge with branch and checkout
+      // untouched instead of being clobbered.
+      "--no-overwrite-ignore",
       "-q",
       newSha,
     ]);

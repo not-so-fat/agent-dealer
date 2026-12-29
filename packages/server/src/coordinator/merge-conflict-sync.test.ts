@@ -2068,10 +2068,23 @@ test("NOT-1738: fenced publication keeps a clean retained developer checkout con
   const clean = publicationFixture();
   await publish(clean);
   assert.equal(g(clean.holder, "rev-parse", "HEAD"), clean.workerSha, "retained checkout HEAD is the published tip");
+  // NOT-1738 (operator round): name the original defect in the failure text
+  // itself — a parent index left behind by publication reads as staged
+  // inverses of the published commit (`git diff --cached` shows them, and
+  // the stale-base sync below then refuses the checkout as dirty). Capturing
+  // both here makes a regression's red-first output show that evidence
+  // directly, instead of only a tree-OID mismatch.
+  const stagedAfterPublish = g(clean.holder, "diff", "--cached");
+  const statusAfterPublish = g(clean.holder, "status", "--porcelain");
+  assert.equal(
+    stagedAfterPublish,
+    "",
+    `no staged inverses immediately after publication; staged diff: ${stagedAfterPublish.slice(0, 400)}; status: ${statusAfterPublish.slice(0, 200)}`
+  );
   assert.equal(
     g(clean.holder, "write-tree"),
     g(clean.holder, "rev-parse", "HEAD^{tree}"),
-    "index tree equals HEAD tree immediately after publication (no parent-index staged inverses)"
+    `index tree equals HEAD tree immediately after publication (no parent-index staged inverses); write-tree: ${g(clean.holder, "write-tree")} HEAD tree: ${g(clean.holder, "rev-parse", "HEAD^{tree}")} parent tree: ${g(clean.holder, "rev-parse", `${clean.parentSha}^{tree}`)}`
   );
   assert.equal(g(clean.holder, "status", "--porcelain"), "", "retained checkout is clean immediately after publication");
   const cleanBaseMoved = advanceMain(clean.origin);
@@ -2429,5 +2442,48 @@ test("NOT-1738: an ignored file at a path the published tree newly tracks blocks
     fs.readFileSync(path.join(fixture.holder, "work.txt"), "utf8"),
     "local ignored work\n",
     "ignored file preserved on retry"
+  );
+});
+
+test("NOT-1738: an ignored file landing after the pre-advance scan but before the merge still blocks the fast-forward and is preserved", async () => {
+  const { observeGitCommands } = await import("../adapters/git-worktree.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const fixture = await not1738PublicationFixture("finished");
+
+  // Same trap as the pre-existing ignored-file test, but the file does not
+  // exist when the adapter scans for untracked/ignored conflicts — it
+  // appears in the window between that scan and the `git merge --ff-only`
+  // invocation (injected via the command observer, which fires immediately
+  // before the merge executes). A scan outside the merge cannot see it, so
+  // the merge itself must refuse to overwrite ignored files
+  // (`--no-overwrite-ignore`): publication fails, branch unmoved, and the
+  // raced ignored file survives byte-for-byte.
+  const commonDirRaw = g(fixture.holder, "rev-parse", "--git-common-dir");
+  const commonDir = path.isAbsolute(commonDirRaw) ? commonDirRaw : path.join(fixture.holder, commonDirRaw);
+  fs.appendFileSync(path.join(commonDir, "info", "exclude"), "\nwork.txt\n");
+  assert.equal(fs.existsSync(path.join(fixture.holder, "work.txt")), false, "no collision file exists at scan time");
+
+  let injected = false;
+  const off = observeGitCommands((args, cwd) => {
+    if (injected) return;
+    if (args.includes("merge") && args.includes("--ff-only") && fs.realpathSync(cwd) === fs.realpathSync(fixture.holder)) {
+      injected = true;
+      fs.writeFileSync(path.join(fixture.holder, "work.txt"), "raced ignored work\n");
+    }
+  });
+  let first: Awaited<ReturnType<typeof not1738ImportOnce>>;
+  try {
+    first = await not1738ImportOnce(fixture);
+  } finally {
+    off();
+  }
+  assert.equal(injected, true, "the raced ignored file landed during publication, after the scan");
+  assert.equal(first.ok, false, `publication refuses to overwrite the raced ignored file (${JSON.stringify(first)})`);
+  assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.parentSha, "branch unmoved after the refused fast-forward");
+  assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.parentSha, "holder HEAD unmoved");
+  assert.equal(
+    fs.readFileSync(path.join(fixture.holder, "work.txt"), "utf8"),
+    "raced ignored work\n",
+    "raced ignored file preserved byte-for-byte"
   );
 });
