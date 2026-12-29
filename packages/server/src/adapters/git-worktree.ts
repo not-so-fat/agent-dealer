@@ -228,12 +228,73 @@ export async function isAncestor(repo: string, ancestor: string, descendant: str
 }
 
 /**
+ * NOT-1738: a linked checkout still holding `branch` at `expectedSha` whose
+ * tree is provably clean (status empty and index tree == HEAD tree), or null
+ * when no such checkout exists or it carries any dirt. Callers snapshot this
+ * BEFORE advancing the branch ref with plumbing (`update-ref`): the ref move
+ * alone leaves the holder's per-worktree index and working files at the old
+ * tip, so its HEAD move reads as staged inverses of the new commit —
+ * phantom dirt that made the post-approval base sync refuse a finished,
+ * actually-clean developer checkout as dirty (the NOT-1731 recurrence).
+ * A dirty holder snapshots null and is never touched: its staged/unstaged
+ * edits survive the advance exactly as found.
+ */
+async function snapshotCleanBranchHolder(opts: {
+  repo: string;
+  branch: string;
+  expectedSha: string;
+}): Promise<{ path: string } | null> {
+  const holder = await findWorktreeForBranch(opts.repo, opts.branch).catch(() => null);
+  if (!holder || !fs.existsSync(holder)) return null;
+  const head = await revParseHead(holder).catch(() => null);
+  if (head !== opts.expectedSha) return null;
+  if (!(await isWorktreeClean(holder).catch(() => false))) return null;
+  const indexTree = await git(holder, ["write-tree"])
+    .then((r) => r.stdout.trim(), () => null);
+  const headTree = await git(holder, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (!indexTree || indexTree !== headTree) return null;
+  return { path: holder };
+}
+
+/**
+ * NOT-1738: after a plumbing advance moved `branch` to `newSha`, bring the
+ * holder snapshotted clean at the previous tip exactly to the new tip
+ * (`reset --hard HEAD` rewrites only index + working files the snapshot
+ * proved identical to the old HEAD, so nothing can be lost), then verify
+ * the checkout is consistent: HEAD at the new tip, index tree == HEAD tree,
+ * status clean. Throws on any inconsistency — the caller reports the
+ * publication as failed and an idempotent re-import re-attempts it. A null
+ * snapshot (no holder, or a dirty/foreign one) is a no-op by design.
+ */
+async function syncCleanBranchHolderAfterAdvance(
+  holder: { path: string } | null,
+  newSha: string
+): Promise<void> {
+  if (!holder) return;
+  await git(holder.path, ["reset", "--hard", "-q", "HEAD"]);
+  const head = await revParseHead(holder.path).catch(() => null);
+  if (head !== newSha) {
+    throw new Error(
+      `checkout at ${holder.path} is at ${head ? shortSha(head) : "(unreadable)"} after the branch advance, expected ${shortSha(newSha)}`
+    );
+  }
+  if (!(await isWorktreeClean(holder.path).catch(() => false))) {
+    throw new Error(`checkout at ${holder.path} is not clean after the branch advance`);
+  }
+}
+
+/**
  * NOT-219: fast-forward the managed clone's local `branch` ref to `sha` (the SHA a
  * developer push just published). Strictly a fast-forward — when the local ref has
  * commits the pushed SHA lacks (diverged or ahead), it is preserved untouched and
  * this returns false. Best-effort: returns false instead of throwing, so a caller
  * can safely ignore bookkeeping it cannot complete — the next repair round's fetch
  * heals a ref this missed anyway.
+ *
+ * NOT-1738: when a linked checkout provably holds the branch clean at the old
+ * tip, it is fast-forwarded in place with the ref (see
+ * {@link snapshotCleanBranchHolder}); a dirty holder is left exactly as found.
  */
 export async function fastForwardLocalBranchToSha(opts: {
   repo: string;
@@ -249,7 +310,9 @@ export async function fastForwardLocalBranchToSha(opts: {
       const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branch}`);
       if (localSha === opts.sha) return true;
       if (!(await isAncestor(opts.repo, localSha, opts.sha))) return false;
+      const holder = await snapshotCleanBranchHolder({ repo: opts.repo, branch: opts.branch, expectedSha: localSha });
       await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.sha, localSha]);
+      await syncCleanBranchHolderAfterAdvance(holder, opts.sha);
       return true;
     } catch {
       return false;
@@ -1795,11 +1858,20 @@ export async function importRunnerAttemptRef(opts: {
         );
       }
       try {
+        // NOT-1738: snapshot a provably-clean linked holder of the real branch
+        // BEFORE the plumbing advance below, and fast-forward it in place once
+        // the ref moves — `update-ref` alone would leave its index/working
+        // files at the previous tip, reading as staged inverses of this commit.
+        const cleanHolder =
+          previousRealBranchSha === null
+            ? null
+            : await snapshotCleanBranchHolder({ repo: opts.repo, branch: opts.realBranch, expectedSha: previousRealBranchSha });
         if (previousRealBranchSha !== null) {
           await git(opts.repo, ["update-ref", realRef, observedSha, previousRealBranchSha]);
         } else {
           await git(opts.repo, ["update-ref", realRef, observedSha]);
         }
+        await syncCleanBranchHolderAfterAdvance(cleanHolder, observedSha);
       } catch (err) {
         return reject(
           "publish_failed",
@@ -1995,7 +2067,12 @@ export async function adoptRunnerAttemptRef(opts: {
         };
       }
       try {
+        // NOT-1738: same holder consistency as the fenced import above — a
+        // clean linked checkout of the real branch is fast-forwarded with the
+        // plumbing advance; a dirty one is left exactly as found.
+        const cleanHolder = await snapshotCleanBranchHolder({ repo: opts.repo, branch: opts.realBranch, expectedSha: realTip });
         await git(opts.repo, ["update-ref", realRef, mergeSha, realTip]);
+        await syncCleanBranchHolderAfterAdvance(cleanHolder, mergeSha);
       } catch (err) {
         return {
           ok: false,

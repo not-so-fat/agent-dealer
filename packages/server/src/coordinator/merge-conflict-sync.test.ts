@@ -1941,3 +1941,191 @@ test("NOT-1539: post-approval sync releases this issue's finished clean develope
     g(heldRepos.local, "worktree", "remove", "--force", held.holder);
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1738: publishing a finished attempt must keep a retained linked
+// developer checkout consistent. The fenced import advances the real branch
+// ref with plumbing (`update-ref`) from the managed clone; a linked checkout
+// still holding that branch at the parent keeps the parent's index, so its
+// HEAD move reads as staged inverses of the published commit and the
+// post-approval sync refuses it as dirty (the NOT-1731 recurrence). A clean
+// retained checkout must be fast-forwarded in place at publication; a
+// genuinely dirty one must be left exactly as found and the sync must refuse.
+
+test("NOT-1738: fenced publication keeps a clean retained developer checkout consistent so the stale-base sync succeeds; genuine staged/unstaged edits refuse untouched", async () => {
+  const { createWorkerSession, startSession, completeSession } = await import("../repository/worker-sessions.js");
+  const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  /** Origin + managed clone with `issue-1` at parent P, a finished developer
+   * checkout retained at P, and a disposable worker commit W (child of P)
+   * exported to its fenced runner ref on origin — nothing published yet. */
+  function publicationFixture() {
+    const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738-origin-"));
+    g(origin, "init", "-q", "-b", "main");
+    g(origin, "config", "user.email", "test@example.com");
+    g(origin, "config", "user.name", "Test");
+    fs.writeFileSync(path.join(origin, "shared.txt"), "line1\nline2\n");
+    fs.writeFileSync(path.join(origin, "staged.txt"), "staged base\n");
+    fs.writeFileSync(path.join(origin, "unstaged.txt"), "unstaged base\n");
+    g(origin, "add", ".");
+    g(origin, "commit", "-q", "-m", "A base");
+    const baseSha = g(origin, "rev-parse", "HEAD");
+
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738-local-"));
+    fs.rmSync(local, { recursive: true, force: true });
+    execFileSync("git", ["clone", "-q", origin, local]);
+    g(local, "config", "user.email", "test@example.com");
+    g(local, "config", "user.name", "Test");
+    g(local, "checkout", "-q", "-b", "issue-1");
+    fs.writeFileSync(path.join(local, "shared.txt"), "line1\nfeature change\n");
+    g(local, "add", ".");
+    g(local, "commit", "-q", "-m", "P parent feature");
+    const parentSha = g(local, "rev-parse", "HEAD");
+    g(local, "push", "-q", "-u", "origin", "issue-1");
+    g(local, "checkout", "-q", "main");
+
+    const { issueId, instanceId } = developingIssueIn(local);
+    const session = createWorkerSession({
+      issueId, role: "developer", round: 1, agentId: BUILTIN_AGENT_CLAUDE_ID, runtime: null,
+    });
+    startSession(session.id);
+    completeSession(session.id, { status: "done" });
+    const holder = path.join(local, ".agent-dealer-worktrees", `${session.id}-developer`);
+    fs.mkdirSync(path.dirname(holder), { recursive: true });
+    g(local, "worktree", "add", "-q", holder, "issue-1");
+    assert.equal(g(holder, "rev-parse", "HEAD"), parentSha, "retained checkout starts clean at the parent");
+
+    const worker = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1738-worker-"));
+    fs.rmSync(worker, { recursive: true, force: true });
+    execFileSync("git", ["clone", "-q", origin, worker]);
+    g(worker, "config", "user.email", "test@example.com");
+    g(worker, "config", "user.name", "Test");
+    g(worker, "checkout", "-q", "issue-1");
+    assert.equal(g(worker, "rev-parse", "HEAD"), parentSha, "worker starts at the parent");
+    fs.writeFileSync(path.join(worker, "shared.txt"), "line1\nfeature change\nworker line\n");
+    fs.writeFileSync(path.join(worker, "work.txt"), "attempt work\n");
+    g(worker, "add", ".");
+    g(worker, "commit", "-q", "-m", "W attempt work");
+    const workerSha = g(worker, "rev-parse", "HEAD");
+    const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
+    g(worker, "push", "-q", "origin", `HEAD:${runnerRef}`);
+
+    return { origin, local, holder, issueId, instanceId, baseSha, parentSha, workerSha, runnerRef };
+  }
+
+  /** The actual publication path: fenced import into the managed clone, then
+   * the coordinator's plain push of the real branch to origin. */
+  async function publish(fixture: ReturnType<typeof publicationFixture>): Promise<void> {
+    const imported = await importRunnerAttemptForCheckout({
+      checkout: { kind: "legacy_local", repoPath: fixture.local, identity: null },
+      ref: fixture.runnerRef,
+      expectedIssueId: fixture.issueId,
+      expectedAttemptId: "attempt-1",
+      expectedBaseSha: fixture.baseSha,
+      expectedHeadSha: fixture.workerSha,
+      realBranch: "issue-1",
+    });
+    assert.equal(imported.ok, true, `fenced import publishes (${JSON.stringify(imported)})`);
+    assert.equal(g(fixture.local, "rev-parse", "refs/heads/issue-1"), fixture.workerSha);
+    g(fixture.local, "push", "-q", "origin", "issue-1");
+    assert.equal(g(fixture.origin, "rev-parse", "refs/heads/issue-1"), fixture.workerSha);
+  }
+
+  /** Advance origin/main disjointly (a sibling landed after approval). */
+  function advanceMain(origin: string): string {
+    fs.writeFileSync(path.join(origin, "other.txt"), "c\n");
+    g(origin, "add", ".");
+    g(origin, "commit", "-q", "-m", "C base moved (sibling PR merged)");
+    return g(origin, "rev-parse", "HEAD");
+  }
+
+  async function runMergeSync(fixture: ReturnType<typeof publicationFixture>) {
+    const calls = recordGit();
+    setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+    try {
+      const result = await runMergeConflictSync({
+        issueId: fixture.issueId,
+        instanceId: fixture.instanceId,
+        repo: fixture.local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: "Pull request #7 is not mergeable",
+        mergePr: async () => ({ ok: true }),
+        approvedHeadSha: fixture.workerSha,
+      });
+      assertSafeGit(calls);
+      return result;
+    } finally {
+      setConflictSyncGitExecForTests(null);
+      setConflictSyncGithubForTests(null);
+    }
+  }
+
+  // Clean retained checkout: consistent immediately after publication, and
+  // the stale-base sync then releases it and pushes the base merge itself.
+  const clean = publicationFixture();
+  await publish(clean);
+  assert.equal(g(clean.holder, "rev-parse", "HEAD"), clean.workerSha, "retained checkout HEAD is the published tip");
+  assert.equal(
+    g(clean.holder, "write-tree"),
+    g(clean.holder, "rev-parse", "HEAD^{tree}"),
+    "index tree equals HEAD tree immediately after publication (no parent-index staged inverses)"
+  );
+  assert.equal(g(clean.holder, "status", "--porcelain"), "", "retained checkout is clean immediately after publication");
+  const cleanBaseMoved = advanceMain(clean.origin);
+  const cleanResult = await runMergeSync(clean);
+  assert.notEqual(cleanResult.outcome, "skipped", `clean sync must not refuse (${JSON.stringify(cleanResult)})`);
+  assert.notEqual(cleanResult.outcome, "escalate", `clean sync must not escalate (${JSON.stringify(cleanResult)})`);
+  assert.equal(contains(clean.origin, cleanBaseMoved, "issue-1"), true, "origin branch now contains the moved base");
+  assert.equal(fs.existsSync(clean.holder), false, "the finished developer checkout is released by the sync");
+
+  // Genuine staged + unstaged edits made before publication: publication must
+  // preserve the index and working files exactly, and the sync must refuse.
+  const dirty = publicationFixture();
+  fs.writeFileSync(path.join(dirty.holder, "staged.txt"), "genuine staged\n");
+  g(dirty.holder, "add", "staged.txt");
+  fs.writeFileSync(path.join(dirty.holder, "unstaged.txt"), "genuine unstaged\n");
+  const stagedIndexBefore = g(dirty.holder, "show", ":staged.txt");
+  const unstagedFileBefore = fs.readFileSync(path.join(dirty.holder, "unstaged.txt"), "utf8");
+  const stagedDiffBefore = g(dirty.holder, "diff", "--cached", "--", "staged.txt");
+  const unstagedDiffBefore = g(dirty.holder, "diff", "--", "unstaged.txt");
+  await publish(dirty);
+  assert.equal(g(dirty.holder, "show", ":staged.txt"), stagedIndexBefore, "publication preserves the genuine staged index entry");
+  assert.equal(
+    fs.readFileSync(path.join(dirty.holder, "unstaged.txt"), "utf8"),
+    unstagedFileBefore,
+    "publication preserves the genuine unstaged working file"
+  );
+  assert.equal(g(dirty.holder, "diff", "--cached", "--", "staged.txt"), stagedDiffBefore, "publication preserves the cached diff");
+  assert.equal(g(dirty.holder, "diff", "--", "unstaged.txt"), unstagedDiffBefore, "publication preserves the working diff");
+  const dirtyBaseMoved = advanceMain(dirty.origin);
+  const cachedBefore = g(dirty.holder, "diff", "--cached");
+  const workingBefore = g(dirty.holder, "diff");
+  const statusBefore = g(dirty.holder, "status", "--porcelain");
+  const dirtyResult = await runMergeSync(dirty);
+  assert.equal(dirtyResult.outcome, "skipped", `genuine edits must refuse the sync (${JSON.stringify(dirtyResult)})`);
+  if (dirtyResult.outcome === "skipped") {
+    // Path-form agnostic (macOS /var vs /private/var symlink): the refusal
+    // names this holder and the dirty checkout, nothing pushed.
+    assert.ok(
+      dirtyResult.reason.startsWith("branch already checked out at ") &&
+        dirtyResult.reason.includes(path.basename(dirty.holder)) &&
+        dirtyResult.reason.endsWith("(the checkout is dirty)"),
+      dirtyResult.reason
+    );
+  }
+  assert.equal(g(dirty.holder, "diff", "--cached"), cachedBefore, "refused sync leaves the cached diff unchanged");
+  assert.equal(g(dirty.holder, "diff"), workingBefore, "refused sync leaves the working diff unchanged");
+  assert.equal(g(dirty.holder, "status", "--porcelain"), statusBefore, "refused sync leaves status unchanged");
+  assert.equal(g(dirty.holder, "show", ":staged.txt"), stagedIndexBefore, "refused sync preserves the staged entry");
+  assert.equal(
+    fs.readFileSync(path.join(dirty.holder, "unstaged.txt"), "utf8"),
+    unstagedFileBefore,
+    "refused sync preserves the working file"
+  );
+  assert.equal(fs.existsSync(dirty.holder), true, "the dirty checkout is left in place");
+  assert.equal(contains(dirty.origin, dirtyBaseMoved, "issue-1"), false, "refused sync pushes nothing");
+  assert.equal(g(dirty.origin, "rev-parse", "refs/heads/issue-1"), dirty.workerSha, "origin branch unchanged");
+});
