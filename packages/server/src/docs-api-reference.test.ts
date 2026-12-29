@@ -46,6 +46,21 @@ test("the resolve payload is documented with resolvedBy, choice, and note", () =
   assert.ok(doc.includes(String(PRODUCT_SCOPE_NOTE_MAX_CHARS)), "the note cap must match code");
 });
 
+test("NOT-1739: the landings route, its body/answers, and the resync bound are documented", () => {
+  const doc = read();
+  assert.match(doc, /POST \/api\/landings/);
+  for (const phrase of [
+    "prNumber",
+    "expectedHeadSha",
+    "requestedBy",
+    "created: false",
+    "AUTO_MERGE_LANE_RESYNC_LIMIT",
+    "agent-dealer land --repo",
+  ]) {
+    assert.ok(doc.includes(phrase), `missing landings documentation: ${phrase}`);
+  }
+});
+
 test("every stored choice per action type appears in the reference", () => {
   const doc = read();
   const stored: Array<{ choice: string }> = [

@@ -33,6 +33,7 @@ function printUsage(): void {
   agent-dealer queue move <issueId> --top|--bottom|--before <id>|--after <id>
   agent-dealer action list
   agent-dealer action resolve <id> --choice C --by NAME [--note TEXT]
+  agent-dealer land --repo <repo> --pr <n> --head <sha> [--by NAME]
   agent-dealer --version
 
 Human control plane for agent execution.`);
@@ -160,6 +161,11 @@ export async function runCli(argv: string[]): Promise<number> {
   if (cmd === "action") {
     const { runActionCommand } = await import("./action.js");
     return runActionCommand(args.slice(1));
+  }
+
+  if (cmd === "land") {
+    const { runLandCommand } = await import("./land.js");
+    return runLandCommand(args.slice(1));
   }
 
   console.error(`Unknown command: ${cmd}`);

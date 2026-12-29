@@ -35,11 +35,15 @@ import {
 } from "../capacity/cursor-individual.js";
 import { registerVersionRoute } from "./version.js";
 import { registerIntakeLinearConfigRoutes } from "./intake-linear-config.js";
+import { registerLandingRoutes } from "./landings.js";
 import { getHostPowerStatus } from "../power/status.js";
 
 export async function registerRoutes(app: FastifyInstance): Promise<void> {
   app.get("/health", async () => ({ ok: true }));
   registerVersionRoute(app);
+  // NOT-1739: POST /api/landings rides the main registrar so every app that
+  // registers the API (server, route tests) serves the one landing lane.
+  await registerLandingRoutes(app);
 
   // NOT-159: process-lifetime Linear GraphQL counters (API-key bucket diagnostics).
   app.get("/api/debug/linear-usage", async () => getLinearUsageSnapshot());

@@ -1196,7 +1196,7 @@ async function releaseFinishedDeveloperWorktree(opts: {
 }): Promise<{ ok: true; sessionId: string | null } | { ok: false; reason: string }> {
   const head = await revParseHead(opts.holder).catch(() => null);
   if (head !== opts.remoteSha) {
-    return { ok: false, reason: `its HEAD ${head ?? "(unreadable)"} is not origin/${opts.branch} ${opts.remoteSha}` };
+    return { ok: false, reason: `its HEAD ${head ?? "(unreadable)"} is not the fetched ${opts.branch} tip ${opts.remoteSha}` };
   }
   try {
     return await withRepoLock(opts.repoPath, async () => {
@@ -1491,10 +1491,12 @@ async function checkBaseAdvanced(
 async function readRemoteTip(
   cwd: string,
   branch: string,
-  timeoutMs: number
+  timeoutMs: number,
+  // NOT-1739: fork PRs read the head remote (the fork), never origin.
+  remote = "origin"
 ): Promise<{ ok: true; sha: string | null } | { ok: false; reason: string }> {
   try {
-    const { stdout } = await gitExecImpl(["ls-remote", "origin", `refs/heads/${branch}`], { cwd, timeoutMs });
+    const { stdout } = await gitExecImpl(["ls-remote", remote, `refs/heads/${branch}`], { cwd, timeoutMs });
     const sha = stdout.trim().split(/\s+/)[0];
     return { ok: true, sha: sha ? sha : null };
   } catch (err) {
@@ -1513,6 +1515,46 @@ async function cleanupSyncCheckout(repoPath: string, syncPath: string): Promise<
     await safeRemoveWorktree({ repo: repoPath, path: syncPath, role: "developer", branchPushed: true });
   } catch {
     // Leave it: the next repair round's worktree resolution reuses or reports it.
+  }
+}
+
+/** NOT-1739: remote name for a fork PR's head repository inside the base
+ * clone. The sync fetches and pushes the PR branch through this remote —
+ * never `origin`, where a same-named base branch may be an unrelated branch.
+ * NOT-1739 (repair round 3): the name is per-issue, not one shared remote —
+ * a second fork landing can never repoint the remote an earlier fork turn
+ * is fetching/pushing through, even outside the serialized lane turn. */
+export const LANDING_HEAD_REMOTE_NAME = "dealer-head";
+
+/** The isolated head-remote name for one issue's fork PR (see above). */
+export function landingHeadRemoteName(issueId: string): string {
+  const safe = issueId.replace(/[^A-Za-z0-9_-]/g, "-");
+  return `${LANDING_HEAD_REMOTE_NAME}-${safe || "issue"}`;
+}
+
+/** Point the clone's per-issue head remote at `url` (add once, then keep it pointed at
+ * the resolved fork). Returns an error string, or null when configured. */
+async function ensureHeadRemote(
+  repoPath: string,
+  url: string,
+  timeoutMs: number,
+  remoteName: string
+): Promise<string | null> {
+  try {
+    let exists = true;
+    try {
+      await gitExecImpl(["remote", "get-url", remoteName], { cwd: repoPath, timeoutMs });
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      await gitExecImpl(["remote", "set-url", remoteName, url], { cwd: repoPath, timeoutMs });
+    } else {
+      await gitExecImpl(["remote", "add", remoteName, url], { cwd: repoPath, timeoutMs });
+    }
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
   }
 }
 
@@ -1554,6 +1596,19 @@ export async function runMergeConflictSync(opts: {
    * returned as `head_moved` for re-review instead of merged. Required for the
    * merge entry — without it the sync is skipped (fail closed). */
   approvedHeadSha?: string;
+  /** NOT-1739: a landing-lane request (no developer round may run for it) —
+   * a conflicting base merge holds on needs_human naming the files and pushes
+   * nothing instead of queueing the conflict-repair round, and terminally
+   * failed post-sync checks likewise escalate instead of queueing the
+   * post-sync CI repair round. Clean syncs are unaffected. */
+  holdOnConflict?: boolean;
+  /** NOT-1739: for a fork PR, the resolved head repository's git URL. The
+   * sync fetches the head branch from (and pushes the synced merge back to)
+   * this repository via the {@link LANDING_HEAD_REMOTE_NAME} remote instead
+   * of `origin` — the branch name alone identifies nothing in the base
+   * repository, where a same-named branch may be unrelated. The base branch
+   * still syncs from `origin`. Absent = same-repository PR (today's path). */
+  headRemoteUrl?: string;
 }): Promise<ConflictSyncOutcome> {
   const entry: ConflictSyncEntry = opts.entry ?? "merge";
   // NOT-356: `base_advanced` takes the checks-wait shape (push-only, caller queues).
@@ -1638,7 +1693,7 @@ export async function runMergeConflictSync(opts: {
   // pushes however many distinct base tips were already synced. The
   // budget_spent hold below is retained as a fail-closed guard for any
   // caller that reaches the merge entry without clean-only mode.
-  const cleanOnly = entry === "merge" && cleanResyncAvailable(opts.issueId, opts.instanceId);
+  const cleanOnly = entry === "merge" && (cleanResyncAvailable(opts.issueId, opts.instanceId) || opts.holdOnConflict === true);
   if (entry === "merge" && !cleanOnly && mergeSyncRereviewSpent(opts.issueId, opts.instanceId)) {
     const budget = postApprovalSyncBudget(opts.issueId, opts.instanceId);
     const limit = budget.limit;
@@ -1714,20 +1769,32 @@ export async function runMergeConflictSync(opts: {
     adopted = true;
   }
 
+  // NOT-1739: a fork PR's head branch lives in the head repository. Fetch
+  // and push it through the resolved head remote — never origin, where the
+  // same-named branch may be unrelated (and its tip here is verified
+  // against the approved head below before anything merges onto it).
+  const headRemote = opts.headRemoteUrl ? landingHeadRemoteName(opts.issueId) : "origin";
+  if (opts.headRemoteUrl) {
+    const remoteError = await ensureHeadRemote(repoPath, opts.headRemoteUrl, timeoutMs, headRemote);
+    if (remoteError) {
+      return skip(`could not configure the head repository remote (${opts.headRemoteUrl}): ${remoteError}`);
+    }
+  }
+
   // Start at exactly what Dealer pushed (NOT-219 reuse semantics): fetch
-  // origin/<branch> and fast-forward the local ref — never merge onto a stale
+  // <headRemote>/<branch> and fast-forward the local ref — never merge onto a stale
   // or diverged local branch.
-  const reused = await fetchReusedBranch(repoPath, opts.branch, timeoutMs);
-  if (!reused.ok) return skip(`fetch origin/${opts.branch} failed: ${reused.reason}`);
-  if (reused.remoteSha == null) return skip(`origin/${opts.branch} does not exist`);
-  // NOT-747: origin is not the approved head — confirmed movement; re-review it.
+  const reused = await fetchReusedBranch(repoPath, opts.branch, timeoutMs, headRemote);
+  if (!reused.ok) return skip(`fetch ${headRemote}/${opts.branch} failed: ${reused.reason}`);
+  if (reused.remoteSha == null) return skip(`${headRemote}/${opts.branch} does not exist`);
+  // NOT-747: the head remote is not the approved head — confirmed movement; re-review it.
   if (entry === "merge" && reused.remoteSha !== opts.approvedHeadSha) {
     auditSync(auditInput, "head_moved", { approvedHeadSha: opts.approvedHeadSha, headSha: reused.remoteSha });
     return { outcome: "head_moved", headSha: reused.remoteSha };
   }
   if (opts.expectedHeadSha && reused.remoteSha !== opts.expectedHeadSha) {
     return skip(
-      `origin/${opts.branch} moved to ${reused.remoteSha} (expected ${opts.expectedHeadSha})`,
+      `${headRemote}/${opts.branch} moved to ${reused.remoteSha} (expected ${opts.expectedHeadSha})`,
       "tip_moved"
     );
   }
@@ -1748,7 +1815,7 @@ export async function runMergeConflictSync(opts: {
       sha: reused.remoteSha,
       expectedIssueId: opts.issueId,
     });
-    if (!ff) return skip(`local ${opts.branch} is ahead of or diverged from origin/${opts.branch}`);
+    if (!ff) return skip(`local ${opts.branch} is ahead of or diverged from ${headRemote}/${opts.branch}`);
   } else {
     // Never move a checked-out branch's ref — require the adopted checkout's
     // HEAD to already equal the fetched tip (a crashed run's partial merge
@@ -1866,6 +1933,29 @@ export async function runMergeConflictSync(opts: {
       await abandonSyncCheckout();
       return failed(`merge failed: ${mergeError.message}`);
     }
+    // NOT-1739 (repair round 3): a landing request runs no developer round,
+    // so ANY conflicting base merge holds here — naming the files, pushing
+    // nothing — before golden regeneration gets a chance to resolve it.
+    // A golden-only textual conflict is still a conflicting landing sync:
+    // regenerating traces and pushing would land a head the vouched-for
+    // landing never named, contrary to the landing contract. Non-landing
+    // syncs keep the NOT-1537/NOT-1717 regeneration flow below.
+    if (opts.holdOnConflict === true) {
+      await abandonSyncCheckout();
+      auditSync(auditInput, "conflict_hold", { files: unmerged, baseSha: base.sha });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ` +
+          `the latest ${opts.baseBranch} ${base.sha} conflicts with the PR head ` +
+          `(conflicting files: ${formatFileList(unmerged)}), so the landing holds for a human. ` +
+          `No push was made and no repair round was queued. The PR stays unmerged.`,
+        evidence: {
+          ...escalationEvidence,
+          [MERGE_CONFLICT_FILES_EVIDENCE_KEY]: unmerged.slice(0, CONFLICTING_FILES_MAX),
+        },
+      };
+    }
     // NOT-1537: agent-box golden-only conflicts resolve here by regenerating
     // the declared traces with the helper from the trusted pinned base —
     // no repair round is spent and the merge below flows through the same
@@ -1909,6 +1999,8 @@ export async function runMergeConflictSync(opts: {
         headSha: await revParseHead(syncPath).catch(() => null),
       });
     }
+    // NOT-1739: the landing hold for a conflicting sync already returned
+    // above (repair round 3), before golden regeneration could resolve it.
     // Clean stale-base re-sync: past the one post-approval update only a
     // conflict-free base merge may sync. A conflict holds for a human exactly
     // like the spent budget did — no marked merge, no repair round, no push.
@@ -1992,7 +2084,7 @@ export async function runMergeConflictSync(opts: {
       }
       // Pin only while origin is still the tip we merged onto; a moved tip
       // resets the local branch and falls back to the unpinned repair round.
-      const tipAfterMark = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+      const tipAfterMark = await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote);
       if (!tipAfterMark.ok || tipAfterMark.sha !== reused.remoteSha) {
         mergeCommitSha = null;
         await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
@@ -2102,14 +2194,14 @@ export async function runMergeConflictSync(opts: {
   // divergent or forward movement on its own, but a hand reset to an ancestor
   // of the fetched tip would let our merge fast-forward over it and silently
   // undo the edit — any tip other than the one we merged onto is not ours.
-  const tipNow = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+  const tipNow = await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote);
   if (!tipNow.ok || tipNow.sha !== reused.remoteSha) {
     await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
     await cleanupSyncCheckout(repoPath, syncPath);
     return !tipNow.ok
-      ? skip(`could not re-read origin/${opts.branch} before the push: ${tipNow.reason}`)
+      ? skip(`could not re-read ${headRemote}/${opts.branch} before the push: ${tipNow.reason}`)
       : skip(
-          `origin/${opts.branch} moved to ${tipNow.sha ?? "(deleted)"} during the sync (fetched ${reused.remoteSha})`,
+          `${headRemote}/${opts.branch} moved to ${tipNow.sha ?? "(deleted)"} during the sync (fetched ${reused.remoteSha})`,
           "tip_moved"
         );
   }
@@ -2127,7 +2219,7 @@ export async function runMergeConflictSync(opts: {
   // Plain push, never force — the refspec mirrors pushBranch exactly.
   let pushError: string | null = null;
   try {
-    await gitExecImpl(["push", "-u", "origin", `HEAD:refs/heads/${opts.branch}`], {
+    await gitExecImpl(["push", "-u", headRemote, `HEAD:refs/heads/${opts.branch}`], {
       cwd: syncPath,
       timeoutMs,
     });
@@ -2143,7 +2235,7 @@ export async function runMergeConflictSync(opts: {
     // verified either way, so it stays uncharged — the finalize gate still
     // routes the moved remote head to re-review instead of merging it.
     const tip = headAfterMerge
-      ? await readRemoteTip(syncPath, opts.branch, timeoutMs).catch(() => ({ ok: false as const, reason: "unreadable" }))
+      ? await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote).catch(() => ({ ok: false as const, reason: "unreadable" }))
       : null;
     if (!tip?.ok || !headAfterMerge || tip.sha !== headAfterMerge) {
       await cleanupSyncCheckout(repoPath, syncPath);
@@ -2270,7 +2362,7 @@ export async function runMergeConflictSync(opts: {
     }
     // The repair round is pinned to the synced head: if the branch tip moved
     // since the push, that head is no longer what's being repaired.
-    const tipNow = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+    const tipNow = await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote);
     if (!tipNow.ok || tipNow.sha !== headAfterMerge) {
       await cleanupSyncCheckout(repoPath, syncPath);
       return failed(
@@ -2278,6 +2370,18 @@ export async function runMergeConflictSync(opts: {
       );
     }
     await cleanupSyncCheckout(repoPath, syncPath);
+    // NOT-1739: a landing request runs no developer round, so failed checks
+    // on its synced head hold for a human instead of queueing a CI repair.
+    if (opts.holdOnConflict === true) {
+      auditSync(auditInput, "post_sync_ci_hold", { failedHeadSha: headAfterMerge, baseSha: base.sha });
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} synced ${opts.baseBranch} ${base.sha} but PR checks failed on the merged head ` +
+          `${headAfterMerge}: ${details} No repair round was queued for this landing. The PR stays unmerged.`,
+        evidence: escalationEvidence,
+      };
+    }
     const queued = queuePostSyncCiRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,
@@ -2333,7 +2437,7 @@ export async function runMergeConflictSync(opts: {
       `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but timed out waiting for PR checks on the merged head`
     );
   }
-  const checkedTip = await readRemoteTip(syncPath, opts.branch, timeoutMs);
+  const checkedTip = await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote);
   await cleanupSyncCheckout(repoPath, syncPath);
   if (!checkedTip.ok || checkedTip.sha !== headAfterMerge) {
     return failed("could not confirm the synced head is still the PR tip after polling checks");
@@ -2378,6 +2482,16 @@ export async function runMergeConflictSync(opts: {
     }
   }
   if (preRetryAdvance.advanced) {
+    // NOT-1739: a landing holds instead of queueing a repair round.
+    if (opts.holdOnConflict === true) {
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ${opts.baseBranch} advanced to ${preRetryAdvance.freshSha} before the retry merge, ` +
+          `so the landing holds for a human. No repair round was queued. The PR stays unmerged.`,
+        evidence: escalationEvidence,
+      };
+    }
     const queued = queueConflictRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,
@@ -2437,6 +2551,16 @@ export async function runMergeConflictSync(opts: {
       };
     }
     // The base moved again under us — the one repair round re-syncs + resolves.
+    // NOT-1739: a landing holds instead of queueing that round.
+    if (opts.holdOnConflict === true) {
+      return {
+        outcome: "escalate",
+        reason:
+          `${lead} ${opts.baseBranch} advanced to ${advance.freshSha} during the retry, ` +
+          `so the landing holds for a human. No repair round was queued. The PR stays unmerged.`,
+        evidence: escalationEvidence,
+      };
+    }
     const queued = queueConflictRepairRound({
       issueId: opts.issueId,
       instanceId: opts.instanceId,

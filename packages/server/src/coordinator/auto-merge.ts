@@ -289,7 +289,8 @@ export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha }) => 
 
 /** NOT-747: who approved the head a merge park may merge. */
 /** NOT-961: `operator` — the head the issue's one operator round validated locally and CI confirmed. */
-export type MergeApprovalSource = "reviewer" | "final_review" | "operator";
+/** NOT-1739: `land` — the head an operator landing request vouched for via POST /api/landings. */
+export type MergeApprovalSource = "reviewer" | "final_review" | "operator" | "land";
 
 /**
  * NOT-961: the issue's operator round when it is waiting on this instance's merge
@@ -367,11 +368,193 @@ export function readMergeApproval(issueId: string, workflowInstanceId: string): 
   return null;
 }
 
+/** NOT-1739: the latest recorded approval's source for this instance (defaults to reviewer). */
+export function readMergeApprovalSource(issueId: string, workflowInstanceId: string): MergeApprovalSource {
+  const events = listWorkflowEventsForIssue(issueId);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.workflowInstanceId !== workflowInstanceId || e.type !== "auto_merge.approved") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { source?: unknown };
+      if (payload.source === "final_review" || payload.source === "operator" || payload.source === "land") {
+        return payload.source;
+      }
+      return "reviewer";
+    } catch {
+      return "reviewer";
+    }
+  }
+  return "reviewer";
+}
+
+/**
+ * NOT-1739: the in-turn re-sync bound for one landing-lane turn. Counts the
+ * automatic base syncs a single lane turn may push (the initial clean sync
+ * plus every re-sync after the base advances again during a check wait):
+ * `AUTO_MERGE_LANE_RESYNC_LIMIT`, a positive integer, default 3; unset or
+ * invalid values fall back to 3.
+ */
+export function laneResyncLimit(): number {
+  return positiveIntEnv("AUTO_MERGE_LANE_RESYNC_LIMIT", 3);
+}
+
+/** NOT-1739: true when this instance's latest approval is a landing request's vouched head. */
+export function isLandingApproval(issueId: string, workflowInstanceId: string): boolean {
+  return readMergeApprovalSource(issueId, workflowInstanceId) === "land";
+}
+
+/**
+ * NOT-1739 (repair round 2): the resolved fork head repository URL recorded
+ * on the latest `landing.requested` event for this instance, or null for a
+ * same-repository PR. A fork PR's head branch lives in that repository;
+ * passing this URL to the sync makes it fetch/push the head branch there
+ * instead of `origin`, where a same-named branch may be unrelated.
+ */
+export function landingHeadRemoteUrl(issueId: string, workflowInstanceId: string): string | null {
+  const events = listWorkflowEventsForIssue(issueId);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.workflowInstanceId !== workflowInstanceId || e.type !== "landing.requested") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as { headRemoteUrl?: unknown };
+      return typeof payload.headRemoteUrl === "string" && payload.headRemoteUrl ? payload.headRemoteUrl : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * NOT-1739: heads whose approval carries over Dealer's own clean base sync
+ * without a re-review — an operator round's validated head, or a landing
+ * request's vouched head. Reviewer approvals keep routing a synced head to
+ * re-review exactly as before.
+ */
+export function mergeLaneCarryOver(issue: Issue, workflowInstanceId: string): boolean {
+  if (mergeableOperatorRound(issue.id, workflowInstanceId)) return true;
+  const source = readMergeApprovalSource(issue.id, workflowInstanceId);
+  return source === "operator" || source === "land";
+}
+
+/** NOT-1739: a landing whose head moved (not by Dealer's own sync) holds for a human — no review runs for a landing. */
+function landingHeadMovedHold(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvedHeadSha: string,
+  currentHeadSha: string
+): AutoMergeFinalizeResult {
+  return escalateMergeFailure(
+    issue,
+    workflowInstanceId,
+    `Landing held: the PR head moved from the vouched ${approvedHeadSha.slice(0, 8)} to ` +
+      `${currentHeadSha.slice(0, 8)}. A stale green cannot merge and no review runs automatically for a landing.`
+  );
+}
+
+/** The head-moved hold for a lane carry-over park (operator round or landing). */
+function laneHeadMovedHold(
+  issue: Issue,
+  workflowInstanceId: string,
+  approvedHeadSha: string,
+  currentHeadSha: string
+): AutoMergeFinalizeResult {
+  return mergeableOperatorRound(issue.id, workflowInstanceId)
+    ? operatorHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, currentHeadSha)
+    : landingHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, currentHeadSha);
+}
+
+/** True/false for ancestor/not-ancestor; null when git cannot answer. */
+async function isAncestorSha(cwd: string, ancestor: string, descendant: string): Promise<boolean | null> {
+  try {
+    await run("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    return true;
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    return code === 1 ? false : null;
+  }
+}
+
+/**
+ * NOT-1739 (repair round 2): every base commit that landed between the
+ * previously observed base tip and `freshSha` — the range may hold several
+ * commits when the base moved more than once during one check wait
+ * (A → B → C), and the bound hold must list each by SHA, not only the
+ * fetched tip. Bounded by the merge-base so a rewritten base lists what
+ * landed on top of the shared ancestor. Any unreadable range falls back to
+ * the fetched tip alone (never an empty list).
+ */
+async function listBaseCommitsBetween(
+  cwd: string,
+  previousSha: string | null,
+  freshSha: string
+): Promise<string[]> {
+  if (!previousSha || previousSha === freshSha) return [freshSha];
+  const git = async (...args: string[]): Promise<string> => {
+    const { stdout } = await run("git", args, { cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS });
+    return stdout;
+  };
+  try {
+    const anchor = (await git("merge-base", previousSha, freshSha)).trim() || previousSha;
+    const { stdout } = await run("git", ["rev-list", "--reverse", `${anchor}..${freshSha}`], {
+      cwd,
+      encoding: "utf8",
+      timeout: GH_MERGE_TIMEOUT_MS,
+    });
+    const listed = stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /^[0-9a-f]{4,64}$/i.test(line));
+    if (listed.includes(freshSha) && listed.length > 0) return listed;
+  } catch {
+    // Fall through to the tip alone — the hold still names the latest tip.
+  }
+  return [freshSha];
+}
+
 let mergePrImpl: MergePr = realMergePr;
 
 /** Test hook — inject a fake so unit tests never shell out to `gh`. */
 export function setMergePrForTests(fn: MergePr | null): void {
   mergePrImpl = fn ?? realMergePr;
+}
+
+/** NOT-1739: a PR as the landing lane reads it (`gh pr view`). The seam lives
+ * here (a pre-existing module) so route/integration tests can inject a fake
+ * PR read through the same test-hook surface as the merge fake above. */
+export interface LandingPrView {
+  state: string;
+  headSha: string;
+  headRefName: string;
+  baseRefName: string;
+  url: string;
+  /** The PR's head repository, resolved before acceptance. A fork PR's head
+   * branch lives in the fork — the landing records this URL durably and the
+   * sync fetches/pushes the head branch through it, never through the base
+   * repository's origin (where a same-named branch may be unrelated).
+   * Absent on test fakes = same-repo. */
+  isCrossRepository?: boolean;
+  headRepositoryUrl?: string;
+  headRepositoryNameWithOwner?: string;
+  maintainerCanModify?: boolean;
+}
+
+export type LandingPrLookup = (opts: { cwd: string; prNumber: number }) => Promise<LandingPrView | null>;
+
+let landingPrLookupOverride: LandingPrLookup | null = null;
+
+/** Test hook — inject a fake PR read so route/integration tests never shell out to `gh`. */
+export function setLandingPrLookupForTests(fn: LandingPrLookup | null): void {
+  landingPrLookupOverride = fn;
+}
+
+/** The injected landing PR lookup, or null when production `gh` reads apply. */
+export function getLandingPrLookupForTests(): LandingPrLookup | null {
+  return landingPrLookupOverride;
 }
 
 type ReadyCiGateFn = (opts: ReadyCiGateOpts) => Promise<ReadyCiOutcome>;
@@ -668,10 +851,16 @@ async function resumeOperatorCleanSync(
   workflowInstanceId: string,
   approvedHeadSha: string,
   syncedHeadSha: string,
-  staleText?: string
+  staleText?: string,
+  laneTurn?: { syncsDone: number; landedBaseShas: string[] }
 ): Promise<ReadyGateHandling> {
   const short = (sha: string) => sha.slice(0, 12);
-  const heldPrefix = staleText ? `Operator round held: the ${staleText}; ` : "Operator round held: ";
+  const isLandEarly = isLandingApproval(issue.id, workflowInstanceId);
+  const heldPrefix = isLandEarly
+    ? "Landing held: "
+    : staleText
+      ? `Operator round held: the ${staleText}; `
+      : "Operator round held: ";
   // Recovery calls carry no stale-text clause, so stamp the stale-base
   // evidence explicitly: the synced head exists because the base moved, and
   // the hold must narrow to retry_merge/close (budget already spent by the
@@ -689,47 +878,184 @@ async function resumeOperatorCleanSync(
       ),
     };
   }
+  const isLand = isLandingApproval(issue.id, workflowInstanceId);
+  const approvalSource: MergeApprovalSource = isLand ? "land" : "operator";
+  const recordSyncedApproval = (headSha: string) => {
+    getDb().transaction(() => {
+      const current = getIssue(issue.id);
+      if (current?.status === "final_review" && current.headSha !== headSha) {
+        transitionIssue(issue.id, "final_review", { headSha });
+      }
+      recordMergeApproval({
+        issueId: issue.id,
+        workflowInstanceId,
+        headSha,
+        source: approvalSource,
+        stage: "final_review",
+        round: issue.currentRound,
+      });
+    })();
+  };
   // NOT-1323 repair: re-pin the issue record to the synced head in the same
   // transaction as its approval, so the durable head, the approval, and the
   // pinned merge agree — a crash in the gap recovers through the audit proof
   // above instead of leaving `issues.head_sha` at the pre-sync head.
-  getDb().transaction(() => {
-    const current = getIssue(issue.id);
-    if (current?.status === "final_review" && current.headSha !== syncedHeadSha) {
-      transitionIssue(issue.id, "final_review", { headSha: syncedHeadSha });
+  recordSyncedApproval(syncedHeadSha);
+
+  // NOT-1739 (keep the turn): when the base advances again after this clean
+  // sync — during the post-sync check wait — sync again and wait for checks
+  // in the same turn instead of parking a human after one clean sync. The
+  // loop is bounded by AUTO_MERGE_LANE_RESYNC_LIMIT automatic base syncs in
+  // the turn (the sync that produced `syncedHeadSha` counts as the first);
+  // past the bound the issue holds on needs_human listing every base commit
+  // that landed during the turn by SHA, and pushes nothing more. A
+  // conflict-free re-sync carries the operator/landing approval onto the
+  // newly synced head exactly like the first carry-over; no review is queued.
+  const limit = laneResyncLimit();
+  let syncsDone = laneTurn?.syncsDone ?? 1;
+  const landedBaseShas: string[] = [...(laneTurn?.landedBaseShas ?? [])];
+  // NOT-1739 (repair round 2): the last observed base tip, so a wait in
+  // which the base moved A → B → C enumerates B and C — every commit that
+  // landed during the turn — instead of recording only the fetched tip C.
+  // Recovery calls pass no lane turn: the synced merge commit's second
+  // parent is the base tip that sync consumed.
+  let previousBaseSha: string | null =
+    landedBaseShas[landedBaseShas.length - 1] ?? laneTurn?.landedBaseShas?.[0] ?? null;
+  if (previousBaseSha === null) {
+    try {
+      const { stdout } = await run("git", ["rev-list", "--parents", "-n", "1", syncedHeadSha], {
+        cwd: cwd.cwd,
+        encoding: "utf8",
+        timeout: GH_MERGE_TIMEOUT_MS,
+      });
+      const parents = stdout.trim().split(/\s+/).filter(Boolean);
+      if (parents.length === 3) previousBaseSha = parents[2]!;
+    } catch {
+      previousBaseSha = syncedHeadSha;
     }
-    recordMergeApproval({
-      issueId: issue.id,
-      workflowInstanceId,
-      headSha: syncedHeadSha,
-      source: "operator",
-      stage: "final_review",
-      round: issue.currentRound,
-    });
-  })();
-  const merged = await checkedSyncRetry(issue, workflowInstanceId)({
-    cwd: cwd.cwd,
-    number: issue.prNumber!,
-    expectedHeadSha: syncedHeadSha,
-  });
-  if (merged.ok) {
-    return { action: "proceed", mergedBySync: true };
   }
-  if (merged.headMoved) {
+  let currentHeadSha = syncedHeadSha;
+  for (;;) {
+    const merged = await checkedSyncRetry(issue, workflowInstanceId)({
+      cwd: cwd.cwd,
+      number: issue.prNumber!,
+      expectedHeadSha: currentHeadSha,
+    });
+    if (merged.ok) {
+      return { action: "proceed", mergedBySync: true };
+    }
+    if (merged.headMoved) {
+      return {
+        action: "result",
+        result: laneHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, merged.headMoved.currentHeadSha),
+      };
+    }
+    // Did the base advance past the synced head during the wait? Re-read the
+    // latest tip and test ancestry locally — this is the same proof the
+    // ready gate applies, and it holds whether the retry reached the gate
+    // (production) or a faked merge adapter reported the failure (tests).
+    const fresh = await fetchRemoteBase(cwd.cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+    const ancestor = fresh?.ok ? await isAncestorSha(cwd.cwd, fresh.sha, currentHeadSha) : null;
+    if (!fresh?.ok || ancestor !== false) {
+      return {
+        action: "result",
+        result: escalateMergeFailure(
+          issue,
+          workflowInstanceId,
+          isLand
+            ? `Landing held: Dealer synced ${issue.baseBranch} to ${short(currentHeadSha)} but the pinned merge of the synced head failed: ${merged.reason}. The PR stays unmerged.`
+            : `${heldPrefix}Dealer synced ${issue.baseBranch} to ${short(currentHeadSha)} but the pinned merge of the synced head failed: ${merged.reason}. The PR stays unmerged.`,
+          staleEvidence
+        ),
+      };
+    }
+    // Record every base commit that landed since the last observed tip —
+    // the base may have moved more than once during this one wait.
+    for (const landedSha of await listBaseCommitsBetween(cwd.cwd, previousBaseSha, fresh.sha)) {
+      if (!landedBaseShas.includes(landedSha)) landedBaseShas.push(landedSha);
+    }
+    previousBaseSha = fresh.sha;
+    if (syncsDone >= limit) {
+      return {
+        action: "result",
+        result: escalateMergeFailure(
+          issue,
+          workflowInstanceId,
+          `${heldPrefix}Dealer stopped after ${syncsDone} automatic base sync(s) in this landing turn ` +
+            `(AUTO_MERGE_LANE_RESYNC_LIMIT=${limit}): the ${issue.baseBranch} kept advancing during every check wait. ` +
+            `Base commits that landed during the turn: ${landedBaseShas.join(", ")}. ` +
+            `No further push was made and the PR stays unmerged (stale base).`,
+          staleEvidence
+        ),
+      };
+    }
+    if (!issue.branch) {
+      return {
+        action: "result",
+        result: escalateMergeFailure(
+          issue,
+          workflowInstanceId,
+          `${heldPrefix}Dealer synced ${issue.baseBranch} to ${short(currentHeadSha)} and the base advanced again to ${fresh.sha}, but the issue has no branch to re-sync. The PR stays unmerged.`,
+          staleEvidence
+        ),
+      };
+    }
+    const sync = await runMergeConflictSync({
+      issueId: issue.id,
+      instanceId: workflowInstanceId,
+      repo: issue.repo,
+      branch: issue.branch,
+      headRemoteUrl: landingHeadRemoteUrl(issue.id, workflowInstanceId) ?? undefined,
+      baseBranch: issue.baseBranch,
+      prNumber: issue.prNumber!,
+      mergeReason: `the latest ${issue.baseBranch} tip ${short(fresh.sha)} is not an ancestor of synced head ${short(currentHeadSha)} (stale base), so the synced head was checked against an older base`,
+      mergePr: checkedSyncRetry(issue, workflowInstanceId),
+      approvedHeadSha: currentHeadSha,
+      holdOnConflict: isLand,
+    });
+    if (sync.outcome === "merged") {
+      return { action: "proceed", mergedBySync: true };
+    }
+    if (sync.outcome === "head_moved" && sync.headSha && syncPushedCleanHead(issue.id, workflowInstanceId, currentHeadSha, sync.headSha)) {
+      syncsDone += 1;
+      recordSyncedApproval(sync.headSha);
+      currentHeadSha = sync.headSha;
+      continue;
+    }
+    if (sync.outcome === "repair_queued" && !isLand) {
+      return {
+        action: "result",
+        result: {
+          applied: true,
+          issueStatus: "repairing",
+          nextWorkItemId: sync.workItemId,
+          humanActionId: null,
+          instanceCompleted: false,
+          triggerReflect: false,
+        },
+      };
+    }
+    if (sync.outcome === "escalate") {
+      return { action: "result", result: escalateMergeFailure(issue, workflowInstanceId, sync.reason, sync.evidence) };
+    }
+    if (sync.outcome === "head_moved") {
+      return {
+        action: "result",
+        result: laneHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, sync.headSha ?? currentHeadSha),
+      };
+    }
+    const syncDetail =
+      sync.outcome === "skipped" ? sync.reason : `unexpected sync outcome ${sync.outcome} for the landing re-sync`;
     return {
       action: "result",
-      result: operatorHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, merged.headMoved.currentHeadSha),
+      result: escalateMergeFailure(
+        issue,
+        workflowInstanceId,
+        `${heldPrefix}Dealer synced ${issue.baseBranch} to ${short(currentHeadSha)} and the base advanced again to ${fresh.sha}, but Dealer could not re-sync: ${syncDetail}. The PR stays unmerged.`,
+        staleEvidence
+      ),
     };
   }
-  return {
-    action: "result",
-    result: escalateMergeFailure(
-      issue,
-      workflowInstanceId,
-      `${heldPrefix}Dealer synced ${issue.baseBranch} to ${short(syncedHeadSha)} but the pinned merge of the synced head failed: ${merged.reason}. The PR stays unmerged.`,
-      staleEvidence
-    ),
-  };
 }
 
 /**
@@ -765,6 +1091,11 @@ async function handleStaleBase(
   // NOT-1323: the operator round takes the same automatic sync below; its
   // stale-base hold text is reserved for the paths where that sync cannot run.
   const operatorRound = mergeableOperatorRound(issue.id, workflowInstanceId);
+  // NOT-1739: a landing request's vouched head carries over a clean sync
+  // exactly like an operator round's validated head (no reviewer round runs
+  // for a landing), and a conflicting sync holds instead of queueing repair.
+  const isLand = isLandingApproval(issue.id, workflowInstanceId);
+  const laneCarryOver = mergeLaneCarryOver(issue, workflowInstanceId);
   // Clean stale-base re-sync (NOT-1534): a spent one-update budget still
   // syncs — runMergeConflictSync then runs clean-only (a conflicting base
   // holds there with no push). No total count cap parks a green PR: this
@@ -788,11 +1119,13 @@ async function handleStaleBase(
     instanceId: workflowInstanceId,
     repo: issue.repo,
     branch: issue.branch,
+    headRemoteUrl: landingHeadRemoteUrl(issue.id, workflowInstanceId) ?? undefined,
     baseBranch: issue.baseBranch,
     prNumber: issue.prNumber!,
     mergeReason: `the ${staleText}, so the approved head was reviewed against an older base`,
     mergePr: checkedSyncRetry(issue, workflowInstanceId),
     approvedHeadSha: approvalHeadSha,
+    holdOnConflict: isLand,
   });
   if (sync.outcome === "merged") {
     // The sync found the branch already containing the fetched base and its
@@ -810,7 +1143,7 @@ async function handleStaleBase(
         ),
       };
     }
-    if (!operatorRound) {
+    if (!laneCarryOver) {
       return {
         action: "result",
         result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, sync.headSha),
@@ -827,10 +1160,13 @@ async function handleStaleBase(
     if (!syncPushedCleanHead(issue.id, workflowInstanceId, approvalHeadSha, sync.headSha)) {
       return {
         action: "result",
-        result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, sync.headSha),
+        result: laneHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, sync.headSha),
       };
     }
-    return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, sync.headSha, staleText);
+    return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, sync.headSha, staleText, {
+      syncsDone: 1,
+      landedBaseShas: [baseSha],
+    });
   }
   if (sync.outcome === "repair_queued") {
     return {
@@ -880,7 +1216,7 @@ async function handleReadyOutcome(
     return handleStaleBase(issue, workflowInstanceId, approvalHeadSha, ready.baseSha);
   }
   if (ready.kind === "head_moved" && ready.headSha && ready.headSha !== approvalHeadSha) {
-    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+    if (mergeLaneCarryOver(issue, workflowInstanceId)) {
       // NOT-1323 repair round 2: a crash between the sync's durable push +
       // audit and the synced-head approval record re-enters here with the
       // pre-sync approval — the exact audit proves this head is Dealer's
@@ -888,7 +1224,7 @@ async function handleReadyOutcome(
       if (syncPushedCleanHead(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha)) {
         return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
       }
-      return { action: "result", result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
+      return { action: "result", result: laneHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
     }
     return { action: "result", result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha) };
   }
@@ -904,14 +1240,14 @@ async function handleReadyOutcome(
   // A proceed on any head but the approved one (null = already merged) is a
   // move the approval never covered.
   if (ready.headSha && ready.headSha !== approvalHeadSha) {
-    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+    if (mergeLaneCarryOver(issue, workflowInstanceId)) {
       // NOT-1323 repair round 2: same crash-recovery carry-over as the
       // `head_moved` branch above, for a gate that proceeds on the synced
       // head instead of reporting the move.
       if (syncPushedCleanHead(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha)) {
         return resumeOperatorCleanSync(issue, workflowInstanceId, approvalHeadSha, ready.headSha);
       }
-      return { action: "result", result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
+      return { action: "result", result: laneHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, ready.headSha) };
     }
     return { action: "result", result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, ready.headSha) };
   }
@@ -1042,7 +1378,7 @@ async function mergeSiteStaleBase(
     };
   }
   if (head.headRefOid !== approvalHeadSha) {
-    if (mergeableOperatorRound(issue.id, workflowInstanceId)) {
+    if (mergeLaneCarryOver(issue, workflowInstanceId)) {
       // NOT-1323 repair round 2: the last-look re-read can be the first
       // place recovery sees the sync's pushed head — resume the carry-over
       // on the exact audit proof instead of holding (see
@@ -1052,7 +1388,7 @@ async function mergeSiteStaleBase(
       }
       return {
         action: "result",
-        result: operatorHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, head.headRefOid),
+        result: laneHeadMovedHold(issue, workflowInstanceId, approvalHeadSha, head.headRefOid),
       };
     }
     return {
@@ -1707,6 +2043,13 @@ export function clearFinalizeInflightForTests(): void {
   speculativeLandingTrees.clear();
 }
 
+/** Test hook — issue ids whose finalize is registered and waiting behind
+ * another finalize on its repository queue (NOT-1739 one-lane proof: a
+ * landing is observably queued, not merely not-yet-run after a sleep). */
+export function waitingFinalizeIssueIdsForTests(): string[] {
+  return [...finalizeRepoQueues.values()].flatMap((q) => q.waiting.map((r) => r.issueId));
+}
+
 /** Test seam: replace finalizeAutoMergeOnce inside the host-awake hold (lifecycle tests). */
 let finalizeOnceForTests: ((issueId: string) => Promise<AutoMergeFinalizeResult>) | null = null;
 
@@ -1952,7 +2295,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         expectedHeadSha: approval.headSha,
       });
   if (!merge.ok && merge.headMoved) {
-    if (mergeableOperatorRound(issue.id, instance.id)) {
+    if (mergeLaneCarryOver(issue, instance.id)) {
       // NOT-1323 repair round 2: the pinned merge confirming the head moved
       // to Dealer's own cleanly-synced head (exact durable audit from the
       // pre-sync approval) resumes the carry-over merge instead of holding.
@@ -1966,7 +2309,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         if (resumed.action === "result") return resumed.result;
         merge = { ok: true, alreadyMerged: true };
       } else {
-        return operatorHeadMovedHold(issue, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
+        return laneHeadMovedHold(issue, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
       }
     } else {
       return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, merge.headMoved.currentHeadSha);
@@ -1989,11 +2332,13 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
       instanceId: instance.id,
       repo: issue.repo,
       branch: issue.branch,
+      headRemoteUrl: landingHeadRemoteUrl(issue.id, instance.id) ?? undefined,
       baseBranch: issue.baseBranch,
       prNumber: issue.prNumber,
       mergeReason: merge.reason,
       mergePr: checkedSyncRetry(issue, instance.id),
       approvedHeadSha: approval.headSha,
+      holdOnConflict: isLandingApproval(issue.id, instance.id),
     });
     if (sync.outcome === "merged") {
       merge = sync.alreadyMerged ? { ok: true, alreadyMerged: true } : { ok: true };
@@ -2005,7 +2350,18 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
           `Auto-merge failed: ${merge.reason} (synced ${issue.baseBranch} but could not read the new head to re-review)`
         );
       }
-      return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, sync.headSha);
+      if (mergeLaneCarryOver(issue, instance.id)) {
+        // NOT-1739: a landing/operator head synced here carries over like the
+        // stale-base path — never a reviewer round.
+        if (!syncPushedCleanHead(issue.id, instance.id, approval.headSha, sync.headSha)) {
+          return laneHeadMovedHold(issue, instance.id, approval.headSha, sync.headSha);
+        }
+        const resumed = await resumeOperatorCleanSync(issue, instance.id, approval.headSha, sync.headSha);
+        if (resumed.action === "result") return resumed.result;
+        merge = { ok: true, alreadyMerged: true };
+      } else {
+        return routeHeadMovedToReview(issue.id, instance.id, approval.headSha, sync.headSha);
+      }
     } else if (sync.outcome === "repair_queued") {
       return {
         applied: true,
@@ -2595,6 +2951,7 @@ export async function runHumanStaleBaseSync(issueId: string): Promise<AutoMergeF
     instanceId: instance.id,
     repo: issueNow.repo,
     branch,
+    headRemoteUrl: landingHeadRemoteUrl(issueNow.id, instance.id) ?? undefined,
     baseBranch: issueNow.baseBranch,
     prNumber: issueNow.prNumber!,
     mergeReason: "stale-base hold — operator requested base sync",
