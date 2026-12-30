@@ -1559,6 +1559,239 @@ async function ensureHeadRemote(
 }
 
 /**
+ * NOT-1800: the verdict of the post-push checks wait on a Dealer-synced head.
+ * `green` — checks passed on the exact synced head and it is still the PR
+ * tip. `checks_failed` — terminal failures on that head, already handled the
+ * way the sync handles them (post-sync CI repair round queued, or a landing
+ * / exhausted-budget hold); `outcome` is what to return. `unproven` — the
+ * wait timed out, the checks could not be read, or the tip could not be
+ * confirmed; `outcome` is the sync's own escalation for that case.
+ */
+export type SyncedHeadChecksVerdict =
+  | { kind: "green" }
+  | { kind: "checks_failed"; outcome: ConflictSyncOutcome }
+  | { kind: "unproven"; outcome: ConflictSyncOutcome };
+
+/**
+ * The post-push checks wait of the merge-entry sync: poll required checks
+ * pinned to `syncedHeadSha` (per-repo bound, {@link mergeSyncChecksTimeoutMs}),
+ * route terminal failures, and re-confirm the tip. Shared by
+ * {@link runMergeConflictSync} and {@link awaitDealerSyncedHeadChecks} so a
+ * resumed wait after a restart behaves exactly like the in-sync wait.
+ */
+async function awaitSyncedHeadChecksIn(input: {
+  cwd: string;
+  issueId: string;
+  instanceId: string;
+  repo: string;
+  branch: string;
+  baseBranch: string;
+  prNumber: number;
+  approvedHeadSha: string;
+  syncedHeadSha: string;
+  baseSha: string;
+  holdOnConflict: boolean;
+  headRemote: string;
+  auditInput: Parameters<typeof auditSync>[0];
+  lead: string;
+  escalationEvidence: Record<string, unknown>;
+  failed: (detail: string) => ConflictSyncOutcome;
+}): Promise<SyncedHeadChecksVerdict> {
+  const { cwd, syncedHeadSha: headAfterMerge, auditInput, lead, escalationEvidence } = input;
+  const timeoutMs = mergeSyncConfig.syncGitTimeoutMs;
+  const unproven = (detail: string): SyncedHeadChecksVerdict => ({ kind: "unproven", outcome: input.failed(detail) });
+  let checks: PollChecksResult;
+  try {
+    checks = await pollPrChecks(githubImpl, {
+      cwd,
+      number: input.prNumber,
+      // NOT-1373: pin to the head just pushed; the PR can still report the
+      // previous head (and its red checks) for a moment after the push.
+      expectedHeadSha: headAfterMerge,
+      // NOT-1467: per-repo bound (default 45 min) — a repo whose CI legitimately
+      // runs past the old shared 10 minutes must not park with checks pending.
+      timeoutMs: mergeSyncConfig.checksPollTimeoutMsForRepo(input.repo),
+      intervalMs: mergeSyncConfig.checksPollIntervalMs,
+    });
+  } catch (err) {
+    // NOT-670: surface the missing-permission message as-is so the operator
+    // sees what to grant, not a generic poll error.
+    if (err instanceof ChecksUnreadableError) return unproven(err.message);
+    const detail = err instanceof Error ? err.message : String(err);
+    return unproven(`checks poll errored: ${detail}`);
+  }
+  if (checks === "failure") {
+    // NOT-1534: terminal failures on this exact merged head (the poll above is
+    // pinned to `headAfterMerge`, so pending or prior-head verdicts never
+    // reach here) are the developer's to repair, not a human park: queue one
+    // repair round charging the normal CI budget, carrying the failing SHA
+    // and failure details. Only an exhausted budget holds for a human.
+    let details = `PR checks failed on the synced head ${headAfterMerge}`;
+    try {
+      const evidence = await githubImpl.fetchChecksFailureEvidence?.({
+        cwd,
+        number: input.prNumber,
+        branch: input.branch,
+        expectedHeadSha: headAfterMerge,
+        prNumber: input.prNumber,
+      });
+      if (evidence?.details?.trim()) details = evidence.details.trim();
+      else if (evidence && evidence.failedChecks.length > 0) {
+        details = `Failed checks on ${headAfterMerge}: ${evidence.failedChecks.map((c) => c.name).join(", ")}`;
+      }
+    } catch {
+      // Best-effort enrichment — the generic detail above still names the SHA.
+    }
+    // The repair round is pinned to the synced head: if the branch tip moved
+    // since the push, that head is no longer what's being repaired.
+    const tipNow = await readRemoteTip(cwd, input.branch, timeoutMs, input.headRemote);
+    if (!tipNow.ok || tipNow.sha !== headAfterMerge) {
+      return unproven(
+        `synced ${input.baseBranch} ${input.baseSha.slice(0, 12)} but the PR tip moved before its failed checks on ${headAfterMerge.slice(0, 12)} could be returned to the developer`
+      );
+    }
+    // NOT-1739: a landing request runs no developer round, so failed checks
+    // on its synced head hold for a human instead of queueing a CI repair.
+    if (input.holdOnConflict) {
+      auditSync(auditInput, "post_sync_ci_hold", { failedHeadSha: headAfterMerge, baseSha: input.baseSha });
+      return {
+        kind: "checks_failed",
+        outcome: {
+          outcome: "escalate",
+          reason:
+            `${lead} synced ${input.baseBranch} ${input.baseSha} but PR checks failed on the merged head ` +
+            `${headAfterMerge}: ${details} No repair round was queued for this landing. The PR stays unmerged.`,
+          evidence: escalationEvidence,
+        },
+      };
+    }
+    const queued = queuePostSyncCiRepairRound({
+      issueId: input.issueId,
+      instanceId: input.instanceId,
+      baseBranch: input.baseBranch,
+      branch: input.branch,
+      approvedHeadSha: input.approvedHeadSha,
+      syncedHeadSha: headAfterMerge,
+      baseSha: input.baseSha,
+      details,
+    });
+    if (queued?.outcome === "repair_queued") {
+      auditSync(auditInput, "post_sync_ci_repair_queued", {
+        failedHeadSha: headAfterMerge,
+        baseSha: input.baseSha,
+        deduped: queued.deduped === true,
+      });
+      return {
+        kind: "checks_failed",
+        outcome: { outcome: "repair_queued", workItemId: queued.workItemId, round: queued.round },
+      };
+    }
+    if (queued?.outcome === "exhausted") {
+      auditSync(auditInput, "post_sync_ci_repair_exhausted", {
+        failedHeadSha: headAfterMerge,
+        baseSha: input.baseSha,
+        ciAttemptsUsed: queued.used,
+        ciAttemptsAllowed: queued.allowed,
+      });
+      return {
+        kind: "checks_failed",
+        outcome: {
+          outcome: "escalate",
+          reason:
+            `${lead} synced ${input.baseBranch} ${input.baseSha.slice(0, 12)} but PR checks failed on the merged head ` +
+            `${headAfterMerge}: ${details} The CI repair budget is exhausted ` +
+            `(used ${queued.used} of ${queued.allowed} attempts), so no further repair round was queued. ` +
+            `The PR stays unmerged.`,
+          evidence: {
+            ...escalationEvidence,
+            postSyncCiRepairExhausted: {
+              failedHeadSha: headAfterMerge,
+              syncedHeadSha: headAfterMerge,
+              baseSha: input.baseSha,
+              ciAttemptsUsed: queued.used,
+              ciAttemptsAllowed: queued.allowed,
+              details,
+            },
+          },
+        },
+      };
+    }
+    return {
+      kind: "checks_failed",
+      outcome: input.failed(
+        `synced ${input.baseBranch} ${input.baseSha.slice(0, 12)} but PR checks failed on the merged head ${headAfterMerge.slice(0, 12)} and the issue left the merge park before a repair round could queue`
+      ),
+    };
+  }
+  if (checks === "timeout") {
+    return unproven(
+      `synced ${input.baseBranch} ${input.baseSha.slice(0, 12)} but timed out waiting for PR checks on the merged head`
+    );
+  }
+  const checkedTip = await readRemoteTip(cwd, input.branch, timeoutMs, input.headRemote);
+  if (!checkedTip.ok || checkedTip.sha !== headAfterMerge) {
+    return unproven("could not confirm the synced head is still the PR tip after polling checks");
+  }
+  return { kind: "green" };
+}
+
+/**
+ * NOT-1800: resume the post-push checks wait on a head Dealer's own merge-entry
+ * sync pushed (`base_update_pushed`) when the sync never reached its
+ * `rereview_queued` audit (a restart mid-wait). Same poll, pin, bound and
+ * failure routing as the in-sync wait; spends no base-sync budget (the push
+ * already charged it) and writes no `failed` audit for an unproven wait —
+ * the caller holds exactly as before.
+ */
+export async function awaitDealerSyncedHeadChecks(input: {
+  cwd: string;
+  issueId: string;
+  instanceId: string;
+  repo: string;
+  branch: string;
+  baseBranch: string;
+  prNumber: number;
+  approvedHeadSha: string;
+  syncedHeadSha: string;
+  baseSha: string;
+  holdOnConflict: boolean;
+  headRemoteUrl?: string;
+  mergeReason: string;
+}): Promise<SyncedHeadChecksVerdict> {
+  const lead = `Auto-merge failed: ${input.mergeReason}`;
+  const escalationEvidence: Record<string, unknown> = { [MERGE_FAILURE_EVIDENCE_KEY]: true };
+  const failed = (detail: string): ConflictSyncOutcome => ({
+    outcome: "escalate",
+    reason: `${lead} (base sync ${input.baseBranch}: ${detail})`,
+    evidence: escalationEvidence,
+  });
+  const headRemote = input.headRemoteUrl ? landingHeadRemoteName(input.issueId) : "origin";
+  if (input.headRemoteUrl) {
+    const remoteError = await ensureHeadRemote(
+      input.cwd,
+      input.headRemoteUrl,
+      mergeSyncConfig.syncGitTimeoutMs,
+      headRemote
+    );
+    if (remoteError) return { kind: "unproven", outcome: failed(`could not configure the head remote: ${remoteError}`) };
+  }
+  return awaitSyncedHeadChecksIn({
+    ...input,
+    headRemote,
+    auditInput: {
+      issueId: input.issueId,
+      instanceId: input.instanceId,
+      branch: input.branch,
+      baseBranch: input.baseBranch,
+      entry: "merge",
+    },
+    lead,
+    escalationEvidence,
+    failed,
+  });
+}
+
+/**
  * Runs the NOT-310 self-resolution for one not-mergeable failure. See the
  * module doc for the bound, the safety invariant, and the fail-closed shape:
  * every refusal returns `skipped` so the caller escalates exactly as today.
@@ -2317,131 +2550,26 @@ export async function runMergeConflictSync(opts: {
   // Wait for checks on the new head exactly as the developer effect does, then
   // retry the merge once. A failed/timed-out poll escalates directly — retrying
   // the merge against red or unknown checks cannot succeed.
-  let checks: PollChecksResult;
-  try {
-    checks = await pollPrChecks(githubImpl, {
-      cwd: syncPath,
-      number: opts.prNumber,
-      // NOT-1373: pin to the head just pushed; the PR can still report the
-      // previous head (and its red checks) for a moment after the push.
-      expectedHeadSha: headAfterMerge,
-      // NOT-1467: per-repo bound (default 45 min) — a repo whose CI legitimately
-      // runs past the old shared 10 minutes must not park with checks pending.
-      timeoutMs: mergeSyncConfig.checksPollTimeoutMsForRepo(opts.repo),
-      intervalMs: mergeSyncConfig.checksPollIntervalMs,
-    });
-  } catch (err) {
-    await cleanupSyncCheckout(repoPath, syncPath);
-    // NOT-670: surface the missing-permission message as-is so the operator
-    // sees what to grant, not a generic poll error.
-    if (err instanceof ChecksUnreadableError) return failed(err.message);
-    const detail = err instanceof Error ? err.message : String(err);
-    return failed(`checks poll errored: ${detail}`);
-  }
-  if (checks === "failure") {
-    // NOT-1534: terminal failures on this exact merged head (the poll above is
-    // pinned to `headAfterMerge`, so pending or prior-head verdicts never
-    // reach here) are the developer's to repair, not a human park: queue one
-    // repair round charging the normal CI budget, carrying the failing SHA
-    // and failure details. Only an exhausted budget holds for a human.
-    let details = `PR checks failed on the synced head ${headAfterMerge}`;
-    try {
-      const evidence = await githubImpl.fetchChecksFailureEvidence?.({
-        cwd: syncPath,
-        number: opts.prNumber,
-        branch: opts.branch,
-        expectedHeadSha: headAfterMerge,
-        prNumber: opts.prNumber,
-      });
-      if (evidence?.details?.trim()) details = evidence.details.trim();
-      else if (evidence && evidence.failedChecks.length > 0) {
-        details = `Failed checks on ${headAfterMerge}: ${evidence.failedChecks.map((c) => c.name).join(", ")}`;
-      }
-    } catch {
-      // Best-effort enrichment — the generic detail above still names the SHA.
-    }
-    // The repair round is pinned to the synced head: if the branch tip moved
-    // since the push, that head is no longer what's being repaired.
-    const tipNow = await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote);
-    if (!tipNow.ok || tipNow.sha !== headAfterMerge) {
-      await cleanupSyncCheckout(repoPath, syncPath);
-      return failed(
-        `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but the PR tip moved before its failed checks on ${headAfterMerge.slice(0, 12)} could be returned to the developer`
-      );
-    }
-    await cleanupSyncCheckout(repoPath, syncPath);
-    // NOT-1739: a landing request runs no developer round, so failed checks
-    // on its synced head hold for a human instead of queueing a CI repair.
-    if (opts.holdOnConflict === true) {
-      auditSync(auditInput, "post_sync_ci_hold", { failedHeadSha: headAfterMerge, baseSha: base.sha });
-      return {
-        outcome: "escalate",
-        reason:
-          `${lead} synced ${opts.baseBranch} ${base.sha} but PR checks failed on the merged head ` +
-          `${headAfterMerge}: ${details} No repair round was queued for this landing. The PR stays unmerged.`,
-        evidence: escalationEvidence,
-      };
-    }
-    const queued = queuePostSyncCiRepairRound({
-      issueId: opts.issueId,
-      instanceId: opts.instanceId,
-      baseBranch: opts.baseBranch,
-      branch: opts.branch,
-      approvedHeadSha: opts.approvedHeadSha!,
-      syncedHeadSha: headAfterMerge,
-      baseSha: base.sha,
-      details,
-    });
-    if (queued?.outcome === "repair_queued") {
-      auditSync(auditInput, "post_sync_ci_repair_queued", {
-        failedHeadSha: headAfterMerge,
-        baseSha: base.sha,
-        deduped: queued.deduped === true,
-      });
-      return { outcome: "repair_queued", workItemId: queued.workItemId, round: queued.round };
-    }
-    if (queued?.outcome === "exhausted") {
-      auditSync(auditInput, "post_sync_ci_repair_exhausted", {
-        failedHeadSha: headAfterMerge,
-        baseSha: base.sha,
-        ciAttemptsUsed: queued.used,
-        ciAttemptsAllowed: queued.allowed,
-      });
-      return {
-        outcome: "escalate",
-        reason:
-          `${lead} synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but PR checks failed on the merged head ` +
-          `${headAfterMerge}: ${details} The CI repair budget is exhausted ` +
-          `(used ${queued.used} of ${queued.allowed} attempts), so no further repair round was queued. ` +
-          `The PR stays unmerged.`,
-        evidence: {
-          ...escalationEvidence,
-          postSyncCiRepairExhausted: {
-            failedHeadSha: headAfterMerge,
-            syncedHeadSha: headAfterMerge,
-            baseSha: base.sha,
-            ciAttemptsUsed: queued.used,
-            ciAttemptsAllowed: queued.allowed,
-            details,
-          },
-        },
-      };
-    }
-    return failed(
-      `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but PR checks failed on the merged head ${headAfterMerge.slice(0, 12)} and the issue left the merge park before a repair round could queue`
-    );
-  }
-  if (checks === "timeout") {
-    await cleanupSyncCheckout(repoPath, syncPath);
-    return failed(
-      `synced ${opts.baseBranch} ${base.sha.slice(0, 12)} but timed out waiting for PR checks on the merged head`
-    );
-  }
-  const checkedTip = await readRemoteTip(syncPath, opts.branch, timeoutMs, headRemote);
+  const verdict = await awaitSyncedHeadChecksIn({
+    cwd: syncPath,
+    issueId: opts.issueId,
+    instanceId: opts.instanceId,
+    repo: opts.repo,
+    branch: opts.branch,
+    baseBranch: opts.baseBranch,
+    prNumber: opts.prNumber,
+    approvedHeadSha: opts.approvedHeadSha!,
+    syncedHeadSha: headAfterMerge,
+    baseSha: base.sha,
+    holdOnConflict: opts.holdOnConflict === true,
+    headRemote,
+    auditInput,
+    lead,
+    escalationEvidence,
+    failed,
+  });
   await cleanupSyncCheckout(repoPath, syncPath);
-  if (!checkedTip.ok || checkedTip.sha !== headAfterMerge) {
-    return failed("could not confirm the synced head is still the PR tip after polling checks");
-  }
+  if (verdict.kind !== "green") return verdict.outcome;
 
   // NOT-747: the pushed base merge is a new head the approval never covered —
   // re-review it (its checks just passed) instead of merging on the old approval.

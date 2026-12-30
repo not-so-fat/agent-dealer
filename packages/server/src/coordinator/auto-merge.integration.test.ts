@@ -1947,6 +1947,241 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
   }
 });
 
+// ---------------------------------------------------------------------------
+// NOT-1800: a restart inside the sync's post-push checks wait leaves only the
+// `base_update_pushed` audit (approved A -> synced B) — `rereview_queued` is
+// written only after the wait. Recovery, retry_merge and an operator
+// sync_base must still recognize B as Dealer's own clean sync, wait for
+// checks pinned to B, and merge it on green; a head with no exact audit keeps
+// today's head-moved hold.
+
+/** An operator-validated (`operator`) or landing-vouched (`land`) park on A,
+ *  then Dealer's sync pushed B and audited only `base_update_pushed`. */
+async function restartAfterPush1800(
+  vouch: "operator" | "land",
+  branch: string,
+  prNumber: number,
+  auditHead?: string
+): Promise<{ issueId: string; instanceId: string; A: string; syncedSha: string; local: string; origin: string }> {
+  const { recordMergeApproval } = await import("./auto-merge.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
+  const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch, conflict: false }]);
+  const A = heads[branch]!;
+  const issueId = newIssue({ autoMerge: true, repo: local });
+  startWorkflow(issueId);
+  await complete(issueId, { ...cleanHandoff, branch, headSha: A, prNumber, prUrl: `https://gh/pr/${prNumber}` });
+  await parkForAutoMerge(issueId);
+  const instanceId = getActiveWorkflowInstance(issueId)!.id;
+  if (vouch === "operator") {
+    createOperatorRound({ issueId, workflowInstanceId: instanceId, trigger: "changes_requested", findings: [], startHeadSha: A });
+    updateOperatorRound(issueId, { outcome: "awaiting_merge", validatedHeadSha: A });
+  } else {
+    recordMergeApproval({ issueId, workflowInstanceId: instanceId, headSha: A, source: "land", stage: "final_review", round: 1 });
+  }
+  const landedSha = landMergedPr();
+  const g = (...args: string[]) => execFileSync("git", args, { cwd: local, encoding: "utf8" }).trim();
+  g("checkout", "-q", branch);
+  g("fetch", "-q", "origin", "main");
+  g("merge", "-q", "--no-edit", "origin/main");
+  g("push", "-q", "origin", branch);
+  g("checkout", "-q", "main");
+  const syncedSha = g("rev-parse", branch);
+  // The interrupted sync's only durable proof: the push-time audit.
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "auto_merge.conflict_sync",
+    actorType: "system",
+    stage: "final_review",
+    payload: {
+      outcome: "base_update_pushed",
+      branch,
+      baseBranch: "main",
+      baseSha: landedSha,
+      approvedHeadSha: A,
+      headSha: auditHead ?? syncedSha,
+      mergeChangedHead: true,
+    },
+  });
+  makeGate1050({
+    head: syncedSha,
+    draft: true,
+    ancestryByHead: (head) => ({ tip: landedSha, ancestor: head !== A }),
+    runsByHead: { [syncedSha]: [[run1050(1, "success")]] },
+  }).use();
+  return { issueId, instanceId, A, syncedSha, local, origin };
+}
+
+test("NOT-1800: restart after base_update_pushed — green checks on the synced head merge it (operator, land); red checks never merge; a foreign head still holds", async () => {
+  const { finalizeAutoMerge, readMergeApproval } = await import("./auto-merge.js");
+  for (const vouch of ["operator", "land"] as const) {
+    // Green: the resumed wait is pinned to the synced head, then it merges.
+    {
+      const polled: Array<string | undefined> = [];
+      setConflictSyncGithubForTests({
+        checksSnapshot: async (o: { expectedHeadSha?: string }) => {
+          polled.push(o.expectedHeadSha);
+          return "success";
+        },
+      });
+      const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+      setMergePrForTests(async (opts) => {
+        mergeCalls.push(opts);
+        return { ok: true };
+      });
+      const s = await restartAfterPush1800(vouch, `pr-green-${vouch}`, 51);
+      const result = await finalizeAutoMerge(s.issueId);
+      const holds = listWorkflowEventsForIssue(s.issueId).filter((e) => e.type === "human_action.requested");
+      assert.deepEqual(holds.map((e) => e.payloadJson), [], `${vouch}: no human action`);
+      assert.equal(result.issueStatus, "done", `${vouch}: ${getIssue(s.issueId)!.currentIntent ?? ""}`);
+      assert.deepEqual(polled, [s.syncedSha], `${vouch}: one checks wait pinned to the synced head`);
+      assert.deepEqual(mergeCalls, [{ cwd: s.local, number: 51, expectedHeadSha: s.syncedSha }]);
+      assert.deepEqual(readMergeApproval(s.issueId, s.instanceId), { headSha: s.syncedSha });
+      const approvals = listWorkflowEventsForIssue(s.issueId)
+        .filter((e) => e.type === "auto_merge.approved")
+        .map((e) => JSON.parse(e.payloadJson!) as { headSha: string; source: string });
+      assert.deepEqual(approvals[approvals.length - 1], { headSha: s.syncedSha, source: vouch });
+      assert.equal(originTip(s.origin, `pr-green-${vouch}`), s.syncedSha, "no second sync push");
+    }
+    // Red: no merge, no approval for the synced head; operator -> CI repair, land -> hold.
+    {
+      setConflictSyncGithubForTests({ checksSnapshot: async () => "failure" });
+      const mergeCalls: string[] = [];
+      setMergePrForTests(async (opts) => {
+        mergeCalls.push(opts.expectedHeadSha);
+        return { ok: true };
+      });
+      const s = await restartAfterPush1800(vouch, `pr-red-${vouch}`, 52);
+      const result = await finalizeAutoMerge(s.issueId);
+      assert.deepEqual(mergeCalls, [], `${vouch}: red checks never merge`);
+      assert.deepEqual(readMergeApproval(s.issueId, s.instanceId), { headSha: s.A }, `${vouch}: no approval for the synced head`);
+      if (vouch === "operator") {
+        assert.equal(result.issueStatus, "repairing");
+        const pending = listWorkItemsForIssue(s.issueId).filter((i) => i.status === "pending");
+        assert.equal(pending.length, 1);
+        assert.equal(
+          (JSON.parse(pending[0]!.payloadJson!) as { postSyncCiRepair?: { failedHeadSha: string } }).postSyncCiRepair
+            ?.failedHeadSha,
+          s.syncedSha,
+          "today's post-sync CI repair round, pinned to the synced head"
+        );
+      } else {
+        assert.equal(result.issueStatus, "needs_human");
+        const open = listHumanActionsForIssue(s.issueId).filter((a) => a.status === "open");
+        assert.equal(open.length, 1);
+        assert.match(open[0]!.reason, /PR checks failed on the merged head/);
+        assert.match(open[0]!.reason, /No repair round was queued for this landing/);
+      }
+    }
+  }
+  // Foreign head: the only audit names a different synced SHA — today's hold, no checks wait.
+  {
+    let polls = 0;
+    setConflictSyncGithubForTests({
+      checksSnapshot: async () => {
+        polls += 1;
+        return "success";
+      },
+    });
+    const mergeCalls: string[] = [];
+    setMergePrForTests(async (opts) => {
+      mergeCalls.push(opts.expectedHeadSha);
+      return { ok: true };
+    });
+    const s = await restartAfterPush1800("operator", "pr-foreign", 53, "f".repeat(40));
+    const result = await finalizeAutoMerge(s.issueId);
+    assert.equal(result.issueStatus, "needs_human");
+    assert.deepEqual(mergeCalls, []);
+    assert.equal(polls, 0, "a foreign head never earns a checks wait");
+    const open = listHumanActionsForIssue(s.issueId).filter((a) => a.status === "open");
+    assert.equal(open.length, 1);
+    assert.match(open[0]!.reason, /^Operator round held: the PR head moved from the validated /);
+  }
+});
+
+test("NOT-1800: retry_merge on a landing head-moved hold whose head carries only base_update_pushed merges after green checks", async () => {
+  const { finalizeAutoMerge } = await import("./auto-merge.js");
+  const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
+  // The first recovery cannot read checks (the restart window): it holds with today's text.
+  let checks: "unreadable" | "success" = "unreadable";
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => {
+      if (checks === "unreadable") throw new Error("checks API unavailable");
+      return "success";
+    },
+  });
+  const mergeCalls: string[] = [];
+  setMergePrForTests(async (opts) => {
+    mergeCalls.push(opts.expectedHeadSha);
+    return { ok: true };
+  });
+  const s = await restartAfterPush1800("land", "pr-retry", 54);
+  const held = await finalizeAutoMerge(s.issueId);
+  assert.equal(held.issueStatus, "needs_human");
+  assert.deepEqual(mergeCalls, []);
+  const open = listHumanActionsForIssue(s.issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1);
+  assert.match(open[0]!.reason, /^Landing held: the PR head moved from the vouched /);
+
+  checks = "success";
+  const resolved = await resolveHumanActionAndAdvanceAsync(open[0]!.id, "op", "retry_merge");
+  assert.equal(resolved.ok, true);
+  assert.equal(
+    getIssue(s.issueId)!.status,
+    "done",
+    `retry_merge merges the synced head: ${getIssue(s.issueId)!.currentIntent ?? ""}`
+  );
+  assert.deepEqual(mergeCalls, [s.syncedSha], "merged pinned to the synced head");
+  assert.equal(listHumanActionsForIssue(s.issueId).filter((a) => a.status === "open").length, 0);
+});
+
+test("NOT-1800: operator sync_base carries a land/operator vouch onto Dealer's synced head and merges it — no review round", async () => {
+  const { runHumanStaleBaseSync, recordMergeApproval, readMergeApproval } = await import("./auto-merge.js");
+  const { cancelWorkItem } = await import("../repository/work-items.js");
+  const { transitionIssue } = await import("../repository/issues.js");
+  const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
+  for (const vouch of ["land", "operator"] as const) {
+    const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: false });
+    const A = handoff.headSha;
+    setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
+    const mergeCalls: string[] = [];
+    setMergePrForTests(async (opts) => {
+      mergeCalls.push(opts.expectedHeadSha);
+      return { ok: true };
+    });
+    const issueId = newIssue({ autoMerge: true, repo: local });
+    startWorkflow(issueId);
+    await complete(issueId, handoff);
+    for (const item of listWorkItemsForIssue(issueId)) {
+      if (item.status === "pending" || item.status === "leased") cancelWorkItem(item.id);
+    }
+    const instanceId = getActiveWorkflowInstance(issueId)!.id;
+    recordMergeApproval({ issueId, workflowInstanceId: instanceId, headSha: A, source: vouch, stage: "final_review", round: 1 });
+    if (vouch === "operator") {
+      createOperatorRound({ issueId, workflowInstanceId: instanceId, trigger: "changes_requested", findings: [], startHeadSha: A });
+      updateOperatorRound(issueId, { outcome: "final_review", validatedHeadSha: A });
+    }
+    transitionIssue(issueId, "needs_human", { currentOwner: "human", currentIntent: "stale base hold" });
+
+    const result = await runHumanStaleBaseSync(issueId);
+
+    const syncedSha = originTip(origin, "issue-1");
+    assert.notEqual(syncedSha, A);
+    assert.equal(branchContains(origin, baseMovedSha, "issue-1"), true);
+    assert.equal(result.issueStatus, "done", `${vouch}: ${getIssue(issueId)!.currentIntent ?? ""}`);
+    assert.ok(mergeCalls.length > 0 && mergeCalls.every((sha) => sha === syncedSha), `${vouch}: merged pinned to the synced head`);
+    assert.deepEqual(readMergeApproval(issueId, instanceId), { headSha: syncedSha });
+    assert.deepEqual(
+      listWorkItemsForIssue(issueId).filter((i) => i.status === "pending" || i.status === "leased"),
+      [],
+      `${vouch}: no review round opened`
+    );
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
+  }
+});
+
 /** Every git command: the sync's seam plus git-worktree's runner (fetch/probe/worktree). */
 function recordAllGit(): { calls: string[][]; stop: () => void } {
   const calls: string[][] = [];

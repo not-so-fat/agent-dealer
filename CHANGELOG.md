@@ -4,6 +4,8 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+- NOT-1800: agent-dealer: Keep the vouch on Dealer's own base-sync head across restart, retry_merge and sync_base — a head carrying only Dealer's `base_update_pushed` audit resumes the post-push checks wait pinned to it and merges on green instead of holding as a foreign push
+
 ## 1.11.1 — 2026-12-30
 
 Reviewers complete large reviews by reading changed hunks; coverage ledger gate removed
