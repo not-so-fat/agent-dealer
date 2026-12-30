@@ -232,6 +232,8 @@ interface VerdictOpts {
   verdict: Verdict;
   findings?: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
   productScopeQuestion?: string;
+  /** NOT-1779: complete bounded-read coverage for the pinned change (large changes require it to approve). */
+  coverageFiles?: Array<{ path: string; ranges: Array<{ start: number; end: number }> }>;
 }
 
 function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: string }): string {
@@ -243,6 +245,9 @@ function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: stri
     evidenceAssessment: "Evidence checked.",
     findings: opts.findings ?? [],
     risks: [],
+    ...(opts.coverageFiles
+      ? { coverage: { baseSha: opts.baseSha, headSha: opts.headSha, complete: true, files: opts.coverageFiles, gaps: [] } }
+      : {}),
     ...(opts.productScopeQuestion ? { productScopeQuestion: opts.productScopeQuestion } : {})};
   return `Some preamble.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 }
@@ -1223,7 +1228,14 @@ test("large change follows normal approval without an operator hold", async () =
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
 
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, {
+      // NOT-1779: the 20,000-line change is large, so approval requires a
+      // complete coverage ledger for big.txt at the pinned head.
+      spawn: verdictSpawn({ verdict: "approved", coverageFiles: [{ path: "big.txt", ranges: [{ start: 1, end: 20_000 }] }] }),
+      github,
+    })
+  );
   await pump(1);
 
   assert.notEqual(getIssue(issueId)!.status, "final_review");
@@ -1257,7 +1269,13 @@ test("large change with a blocking finding still goes to repair", async () => {
   // Fixture B: model reported approved despite blocking.
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, {
-      spawn: verdictSpawn({ verdict: "approved", findings: [finding] }),
+      // NOT-1779: complete coverage for big.txt so the blocking finding is
+      // evaluated on its merits instead of the verdict being incomplete.
+      spawn: verdictSpawn({
+        verdict: "approved",
+        findings: [finding],
+        coverageFiles: [{ path: "big.txt", ranges: [{ start: 1, end: 20_000 }] }],
+      }),
       github,
     })
   );
