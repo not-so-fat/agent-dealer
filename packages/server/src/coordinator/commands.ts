@@ -46,6 +46,10 @@ import {
   updateIssue,
   setIssueDeveloperAgentId,
   setIssueReviewerAgentId,
+  setIssueOperatorPause,
+  clearIssueOperatorPause,
+  operatorPauseReasonForIssue,
+  isOperatorPaused,
   type TransitionIssuePatch,
 } from "../repository/issues.js";
 import {
@@ -828,6 +832,13 @@ export function startWorkflowCore(
   }
   if (getActiveWorkflowInstance(issueId)) {
     throw new StartPreconditionError(409, activeWorkflowConflictMessage(issueId));
+  }
+  // NOT-1780: an operator hold is checked here, inside the start transaction,
+  // so admission and a park can never both succeed — whichever commits first
+  // wins, and the loser refuses without a partial write.
+  const pauseReason = operatorPauseReasonForIssue(issue);
+  if (pauseReason !== null) {
+    throw new StartPreconditionError(409, `Issue is paused by the operator: ${pauseReason}`);
   }
   const readiness = checkIssueReadiness(issue);
   if (!readiness.ok) {
@@ -3857,6 +3868,26 @@ export function resolveHumanActionAndAdvance(
     };
   }
 
+  // NOT-1780 (repair round 2): the special-action branches below
+  // (blocked_by_closed_blocker, muse_capability) and the terminal-leftover
+  // dismissal resolve an open action without ever reaching the operator-hold
+  // gate further down — an operator could park an issue and still dismiss
+  // one of its pending decisions without Resume. While held, refuse every
+  // non-release choice up front with the action left open; `resume`/`close`
+  // fall through (they are the explicit releases the gate below honors, and
+  // neither special branch accepts them, so their validation still applies).
+  if (action.issueId && choice !== "resume" && choice !== "close") {
+    const preBranchIssue = getIssue(action.issueId);
+    const preBranchHeldReason = preBranchIssue ? operatorPauseReasonForIssue(preBranchIssue) : null;
+    if (preBranchHeldReason !== null) {
+      return {
+        ok: false,
+        code: 409,
+        error: `Issue is paused by the operator: ${preBranchHeldReason} — resume it before resolving this action`,
+      };
+    }
+  }
+
   // NOT-1465: a dead-blocker action on a queued dependent resolves without touching
   // any workflow — it has no round to spend and no merge to park, and
   // parseHumanResolution (below) deliberately rejects it since there is no workflow
@@ -4045,6 +4076,26 @@ export function resolveHumanActionAndAdvance(
 
   const issue = getIssue(action.issueId);
   if (!issue) return { ok: false, code: 404, error: "Issue not found" };
+
+  // NOT-1780: while an operator hold is on the issue, no resolution may
+  // schedule work behind it. The existing action Resume (and Close) are the
+  // explicit releases: they clear the hold once — audited — and then proceed
+  // exactly as an unpaused resolution. Every other choice refuses with the
+  // action left open; Resume the issue first (its own paused-area Resume
+  // clears the hold without resolving this action).
+  const heldReason = operatorPauseReasonForIssue(issue);
+  if (heldReason !== null) {
+    if (resolution.choice === "resume" || resolution.choice === "close") {
+      resumeParkedIssue(issue.id, resolvedBy);
+    } else {
+      return {
+        ok: false,
+        code: 409,
+        error: `Issue is paused by the operator: ${heldReason} — resume it before resolving this action`,
+      };
+    }
+  }
+
   const instance = getActiveWorkflowInstance(action.issueId);
 
   // NOT-1081: an operator-round unavailable-command hold is an otherwise-proceeding
@@ -4740,7 +4791,15 @@ export async function resolveHumanActionAndAdvanceAsync(
       parseHumanResolution(pending.actionType, choice)
     ) {
       const terminalIssue = getIssue(pending.issueId);
-      if (terminalIssue && (terminalIssue.status === "done" || terminalIssue.status === "closed")) {
+      // NOT-1780 (repair round 2): never dismiss by system while the operator
+      // hold is on — a non-release choice falls through to the sync core,
+      // whose early hold gate refuses it with the action left open.
+      const terminalHeldReason = terminalIssue ? operatorPauseReasonForIssue(terminalIssue) : null;
+      if (
+        terminalIssue &&
+        (terminalIssue.status === "done" || terminalIssue.status === "closed") &&
+        !(terminalHeldReason !== null && choice !== "resume" && choice !== "close")
+      ) {
         const note = `dismissed by system: issue is already ${terminalIssue.status} (resolve "${choice}" on a terminal leftover)`;
         return getDb().transaction((): ResolveResult => {
           dismissHumanActionAsTerminalLeftover(actionId, note);
@@ -4754,6 +4813,27 @@ export async function resolveHumanActionAndAdvanceAsync(
             triggerReflect: false,
           };
         })();
+      }
+    }
+  }
+  // NOT-1780: the pre-resolution git branches below (lease push, base sync)
+  // schedule work before the sync core's operator-hold gate can run — refuse
+  // them up front while the issue is paused. `resume`/`close` fall through:
+  // the sync core clears the hold for those choices.
+  {
+    const pendingHeld = getHumanAction(actionId);
+    if (pendingHeld?.status === "open" && pendingHeld.issueId && choice !== "resume" && choice !== "close") {
+      const heldIssue = getIssue(pendingHeld.issueId);
+      const heldReason = heldIssue ? operatorPauseReasonForIssue(heldIssue) : null;
+      if (
+        heldReason !== null &&
+        (choice === "push_with_lease" || choice === "sync_base" || choice === "repair")
+      ) {
+        return {
+          ok: false,
+          code: 409,
+          error: `Issue is paused by the operator: ${heldReason} — resume it before resolving this action`,
+        };
       }
     }
   }
@@ -5411,6 +5491,9 @@ export function escalateForRecovery(
   return getDb().transaction(() => {
     const fresh = getIssue(issueId);
     if (!fresh || fresh.status === "done" || fresh.status === "closed") return null;
+    // NOT-1780: an operator-paused issue is intentionally idle — recovery
+    // never escalates over the hold or moves its saved step.
+    if (isOperatorPaused(fresh)) return null;
     const instance = getActiveWorkflowInstance(issueId);
     if (!instance) return null;
     const items = listWorkItemsForIssue(issueId);
@@ -5445,6 +5528,115 @@ export function escalateForRecovery(
       payload: { actionType: "policy_escalation", actionId: action.id, reason: input.reason, startupRecovery: true },
     });
     return { humanActionId: action.id, created: true };
+  })();
+}
+
+/**
+ * NOT-1780: park any idle issue for a human with an operator reason. The hold
+ * is a column on the issue row — status, queue place, pending work items,
+ * open human actions, branch and worktree are all untouched, so the saved
+ * step continues exactly where it parked once resumed. Admission, the worker
+ * loop, direct dispatch and the base-advance sync all honor the hold before
+ * superseding or scheduling anything (see the guards in admission.ts,
+ * worker-loop.ts, merge-conflict-sync.ts and this module).
+ *
+ * Rejected with 409 when a session is actively running or a work item is
+ * leased (the issue is not idle — interrupting in-flight work is out of
+ * scope), and for terminal issues. The check and the write run in one
+ * transaction, so a racing start cannot both succeed: either admission
+ * committed a leased item/session first (this answers 409) or the hold is
+ * set first and every start path refuses.
+ */
+export type ParkIssueWithReasonResult =
+  | { ok: true; issue: Issue }
+  | { ok: false; code: number; error: string };
+
+export function parkIssueWithReason(
+  issueId: string,
+  reason: string,
+  parkedBy: string
+): ParkIssueWithReasonResult {
+  const trimmed = reason.trim();
+  if (!trimmed) {
+    return { ok: false, code: 400, error: "A nonblank reason is required to park an issue for a human" };
+  }
+  const issue = getIssue(issueId);
+  if (!issue) return { ok: false, code: 404, error: "Issue not found" };
+  if (issue.status === "done" || issue.status === "closed") {
+    return { ok: false, code: 409, error: `Cannot park an issue that is ${issue.status}` };
+  }
+  if (getActiveWorkerSessionForIssue(issueId)) {
+    return { ok: false, code: 409, error: "Cannot park an issue with an actively running session" };
+  }
+  if (listWorkItemsForIssue(issueId).some((w) => w.status === "leased")) {
+    return { ok: false, code: 409, error: "Cannot park an issue with leased work — wait for the attempt to finish" };
+  }
+  return getDb().transaction((): ParkIssueWithReasonResult => {
+    const fresh = getIssue(issueId);
+    if (!fresh) return { ok: false, code: 404, error: "Issue not found" };
+    if (fresh.status === "done" || fresh.status === "closed") {
+      return { ok: false, code: 409, error: `Cannot park an issue that is ${fresh.status}` };
+    }
+    if (getActiveWorkerSessionForIssue(issueId)) {
+      return { ok: false, code: 409, error: "Cannot park an issue with an actively running session" };
+    }
+    if (listWorkItemsForIssue(issueId).some((w) => w.status === "leased")) {
+      return { ok: false, code: 409, error: "Cannot park an issue with leased work — wait for the attempt to finish" };
+    }
+    const alreadyPaused = operatorPauseReasonForIssue(fresh);
+    const paused = setIssueOperatorPause(issueId, trimmed);
+    if (alreadyPaused === null) {
+      const instance = getActiveWorkflowInstance(issueId);
+      appendWorkflowEvent({
+        issueId,
+        ...(instance ? { workflowInstanceId: instance.id } : {}),
+        type: "issue.operator_parked",
+        actorType: "human",
+        actorRef: parkedBy,
+        stage: fresh.status,
+        round: fresh.currentRound,
+        payload: { reason: trimmed, parkedBy },
+      });
+    }
+    return { ok: true, issue: paused };
+  })();
+}
+
+/**
+ * NOT-1780: clear the operator hold on an issue — nothing else. The saved
+ * step (queue place, pending work, open human actions, branch, worktree)
+ * resumes ordinary eligibility on the next tick; unresolved actions stay
+ * unresolved for their own Resume. Idempotent: resuming an unpaused issue
+ * writes and audits nothing.
+ */
+export type ResumeParkedIssueResult =
+  | { ok: true; issue: Issue; clearedReason: string | null }
+  | { ok: false; code: number; error: string };
+
+export function resumeParkedIssue(
+  issueId: string,
+  resumedBy: string
+): ResumeParkedIssueResult {
+  const issue = getIssue(issueId);
+  if (!issue) return { ok: false, code: 404, error: "Issue not found" };
+  return getDb().transaction((): ResumeParkedIssueResult => {
+    const fresh = getIssue(issueId);
+    if (!fresh) return { ok: false, code: 404, error: "Issue not found" };
+    const clearedReason = clearIssueOperatorPause(issueId);
+    if (clearedReason !== null) {
+      const instance = getActiveWorkflowInstance(issueId);
+      appendWorkflowEvent({
+        issueId,
+        ...(instance ? { workflowInstanceId: instance.id } : {}),
+        type: "issue.operator_resumed",
+        actorType: "human",
+        actorRef: resumedBy,
+        stage: fresh.status,
+        round: fresh.currentRound,
+        payload: { reason: clearedReason, resumedBy },
+      });
+    }
+    return { ok: true, issue: getIssue(issueId)!, clearedReason };
   })();
 }
 

@@ -40,6 +40,9 @@ interface IssueRow {
   status: string;
   current_owner: string;
   current_intent: string | null;
+  // NOT-1780: nullable/optional here so a row read from a database that
+  // predates the pause migration still maps (rowToIssue reads it as null).
+  operator_pause_reason?: string | null;
   developer_agent_id: string | null;
   reviewer_agent_id: string | null;
   max_review_rounds: number;
@@ -84,6 +87,7 @@ function rowToIssue(row: IssueRow): Issue {
     status: row.status as IssueStatus,
     currentOwner: row.current_owner as IssueOwner,
     currentIntent: row.current_intent,
+    operatorPauseReason: row.operator_pause_reason ?? null,
     developerAgentId: row.developer_agent_id,
     reviewerAgentId: row.reviewer_agent_id,
     maxReviewRounds: row.max_review_rounds,
@@ -700,4 +704,50 @@ export function grantReviewRetry(id: string): Issue {
   const updated = getIssue(id);
   if (!updated) throw new Error(`Issue vanished: ${id}`);
   return updated;
+}
+
+/**
+ * NOT-1780: the operator pause reason held on an issue, or null when it is
+ * not paused. This is the single read every scheduling guard uses — journaled
+ * on the issue row itself, so it survives restart with no derived state.
+ */
+export function operatorPauseReasonForIssue(issue: Issue | string): string | null {
+  const resolved = typeof issue === "string" ? getIssue(issue) : issue;
+  const reason = resolved?.operatorPauseReason?.trim();
+  return reason ? reason : null;
+}
+
+/** NOT-1780: true while an operator hold blocks admission/dispatch for this issue. */
+export function isOperatorPaused(issue: Issue | string): boolean {
+  return operatorPauseReasonForIssue(issue) !== null;
+}
+
+/** NOT-1780: set the operator hold (reason already trimmed by the caller). Status,
+ * owner/intent, branch and every other column are untouched — the hold is the
+ * only change, so the saved step resumes exactly where it parked. */
+export function setIssueOperatorPause(id: string, reason: string): Issue {
+  const current = getIssue(id);
+  if (!current) throw new Error(`Issue not found: ${id}`);
+  getDb()
+    .prepare(`UPDATE issues SET operator_pause_reason = @reason, updated_at = @updated_at WHERE id = @id`)
+    .run({ id, reason, updated_at: new Date().toISOString() });
+  const updated = getIssue(id);
+  if (!updated) throw new Error(`Issue vanished: ${id}`);
+  return updated;
+}
+
+/**
+ * NOT-1780: clear the operator hold. Returns the cleared reason, or null when
+ * the issue was not paused — so a repeated resume is a no-op that writes and
+ * audits nothing ("clears the hold once").
+ */
+export function clearIssueOperatorPause(id: string): string | null {
+  const current = getIssue(id);
+  if (!current) throw new Error(`Issue not found: ${id}`);
+  const reason = operatorPauseReasonForIssue(current);
+  if (reason === null) return null;
+  getDb()
+    .prepare(`UPDATE issues SET operator_pause_reason = NULL, updated_at = @updated_at WHERE id = @id`)
+    .run({ updated_at: new Date().toISOString(), id });
+  return reason;
 }

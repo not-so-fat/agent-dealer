@@ -2533,3 +2533,245 @@ test("NOT-1738: an ignored file landing after the pre-advance scan but before th
     "raced ignored file preserved byte-for-byte"
   );
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1780: NOT-1754 reproduced — an idle issue parked by the operator with a
+// pending human action must not re-enter repair/review when main advances.
+// The base sync (and the queueing helpers that supersede the parked step)
+// honor the hold before anything is dismissed or scheduled, twice in a row.
+// An unpaused control sibling still reacts exactly as before.
+
+test("NOT-1780: an operator-paused sibling with a pending human action survives two base advances untouched; the unpaused control still reacts", async () => {
+  const { createHumanAction, listHumanActionsForIssue } = await import("../repository/human-actions.js");
+  const { listWorkerSessionsForIssue } = await import("../repository/worker-sessions.js");
+  const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+  const commandsModule = await import("./commands.js");
+  const { transitionIssue: transition } = await import("../repository/issues.js");
+  const { queueChecksWaitAfterBaseSync } = await import("./merge-conflict-sync.js");
+  const g = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+
+  const setupParkedSibling = (local: string) => {
+    const { issueId, instanceId } = developingIssueIn(local);
+    transition(issueId, "needs_human");
+    const action = createHumanAction({
+      issueId,
+      workflowInstanceId: instanceId,
+      actionType: "policy_escalation",
+      reason: "PR conflicts with main — a human decision is pending",
+      question: "Resume development, or close the issue?",
+      responseOptions: [
+        { choice: "resume", label: "Resume development" },
+        { choice: "close", label: "Close" },
+      ],
+    });
+    return { issueId, instanceId, action };
+  };
+
+  // Paused sibling: advance main twice through the real base sync.
+  {
+    const { origin, local } = initChecksWaitRepos(true);
+    const { issueId, instanceId, action } = setupParkedSibling(local);
+    // Park through the real operator-park entry when it exists. On the
+    // pre-fix base this regression targets, that entry (and the hold column
+    // behind it) do not exist yet — falling back to a raw-column write, and
+    // if even that is absent, to leaving the issue unpaused, keeps the two
+    // advances below running through the OLD base sync so they observably
+    // supersede the pending action / saved step (the NOT-1754 defect)
+    // instead of the test dying on the missing API before either advance.
+    // At head the entry parks the issue and every assertion below is strict.
+    const maybePark = (commandsModule as unknown as Record<string, unknown>).parkIssueWithReason;
+    let parkedOk = false;
+    if (typeof maybePark === "function") {
+      const parked = (maybePark as (id: string, reason: string, by: string) => { ok: boolean })(
+        issueId,
+        "Waiting for upstream fix",
+        "operator"
+      );
+      parkedOk = parked.ok === true;
+    }
+    if (!parkedOk) {
+      try {
+        getDb()
+          .prepare("UPDATE issues SET operator_pause_reason = ? WHERE id = ?")
+          .run("Waiting for upstream fix", issueId);
+        parkedOk = getIssue(issueId)?.operatorPauseReason === "Waiting for upstream fix";
+      } catch {
+        parkedOk = false;
+      }
+    }
+    const pendingBefore = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+    assert.equal(pendingBefore.length, 1, "the saved pending item exists before the advances");
+    const itemsBefore = listWorkItemsForIssue(issueId).length;
+    const headBefore = g(origin, "rev-parse", "refs/heads/issue-1");
+    const calls = recordGit();
+    const syncOutcomes: string[] = [];
+    const queueResults: Array<string | null> = [];
+    try {
+      for (let advance = 1; advance <= 2; advance++) {
+        // Main advances again between the two sync attempts.
+        fs.writeFileSync(path.join(origin, `advance-${advance}.txt`), `advance ${advance}\n`);
+        g(origin, "add", ".");
+        g(origin, "commit", "-q", "-m", `C base advanced ${advance}`);
+        const sync = await runMergeConflictSync({
+          issueId,
+          instanceId,
+          repo: local,
+          branch: "issue-1",
+          baseBranch: "main",
+          prNumber: 7,
+          mergeReason: BASE_ADVANCED_REASON,
+          entry: "base_advanced",
+        });
+        syncOutcomes.push(sync.outcome);
+        // Even if a caller pressed on, the queueing helpers refuse.
+        const repairQueued = queueConflictRepairRound({
+          issueId,
+          instanceId,
+          baseBranch: "main",
+          branch: "issue-1",
+          files: ["shared.txt"],
+          entry: "base_advanced",
+        });
+        queueResults.push(repairQueued ? "queued" : null);
+        const checksQueued = queueChecksWaitAfterBaseSync({
+          issueId,
+          instanceId,
+          baseBranch: "main",
+          branch: "issue-1",
+          prNumber: 7,
+          headSha: headBefore,
+        });
+        queueResults.push(checksQueued ? "queued" : null);
+      }
+      // The saved step and its pending decision come first: on the pre-fix
+      // base these are exactly what the old base sync destroys (the action
+      // is dismissed as superseded and the pending item cancelled), so the
+      // red run fails HERE, on the defect, not on fixture setup.
+      const actionNow = listHumanActionsForIssue(issueId).find((a) => a.id === action.id);
+      assert.equal(actionNow?.status, "open", "the pending human action was not dismissed");
+      const pendingAfter = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+      assert.deepEqual(pendingAfter.map((w) => w.id), pendingBefore.map((w) => w.id), "pending work untouched");
+      assert.equal(parkedOk, true, "the sibling was parked by the operator hold");
+      assert.deepEqual(syncOutcomes, ["skipped", "skipped"], "both paused syncs are skipped");
+      assert.deepEqual(queueResults, [null, null, null, null], "no repair round or checks wait queued on either advance");
+      assert.equal(listWorkItemsForIssue(issueId).length, itemsBefore, "no new work items");
+      assert.equal(getIssue(issueId)!.status, "needs_human", "status parked where it was");
+      assert.equal(getIssue(issueId)!.currentRound, 1, "no round spent");
+      assert.equal(getIssue(issueId)!.operatorPauseReason, "Waiting for upstream fix");
+      assert.equal(listWorkerSessionsForIssue(issueId).length, 0, "no session started");
+      const events = listWorkflowEventsForIssue(issueId);
+      assert.equal(events.filter((e) => e.type === "repair.started").length, 0, "no repair round");
+      assert.equal(
+        events.filter((e) => e.type === "auto_merge.conflict_repair_queued").length,
+        0,
+        "no conflict-repair round queued"
+      );
+      assert.equal(conflictRepairSpent(issueId, instanceId).spent, false, "episode unspent");
+      assert.equal(calls.length, 0, "no git ran for the paused issue");
+      assert.equal(g(origin, "rev-parse", "refs/heads/issue-1"), headBefore, "origin branch unmoved");
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+
+  // Unpaused control: the same advance still syncs, supersedes the parked
+  // step, dismisses the action and queues the one repair round.
+  {
+    const { local } = initChecksWaitRepos(true);
+    const { issueId, instanceId, action } = setupParkedSibling(local);
+    const original = listWorkItemsForIssue(issueId).find((w) => w.status === "pending")!;
+    const calls = recordGit();
+    try {
+      const sync = await runMergeConflictSync({
+        issueId,
+        instanceId,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: BASE_ADVANCED_REASON,
+        entry: "base_advanced",
+      });
+      assert.equal(sync.outcome, "repair_needed");
+      const queued = queueConflictRepairRound({
+        issueId,
+        instanceId,
+        baseBranch: "main",
+        branch: "issue-1",
+        files: sync.outcome === "repair_needed" ? sync.files : [],
+        entry: "base_advanced",
+      });
+      assert.ok(queued, "control queues its repair round");
+      assert.equal(getWorkItem(original.id)!.status, "cancelled", "control supersedes the parked item");
+      assert.equal(
+        listHumanActionsForIssue(issueId).find((a) => a.id === action.id)?.status,
+        "resolved",
+        "control dismisses the superseded action"
+      );
+      assert.equal(getIssue(issueId)!.status, "repairing");
+      assert.equal(calls.some((a) => a.includes("merge")), true, "control ran the real sync");
+    } finally {
+      setConflictSyncGitExecForTests(null);
+    }
+  }
+});
+
+// NOT-1780 (repair round 4): a park that lands WHILE a base sync is in flight
+// must stop that sync before it pushes. The sync checks the hold at entry,
+// then awaits git operations; the issue is idle (no running session), so
+// parkIssueWithReason succeeds mid-sync. Without a recheck at the push, the
+// PR branch changed while the issue read Paused.
+test("NOT-1780: an operator park landing mid-sync stops the sync before the push — branch unmoved, nothing queued", async () => {
+  const { parkIssueWithReason } = await import("./commands.js");
+  const g = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  // Clean base advance: the sync merges and would plain-push the branch.
+  const { origin, local } = initChecksWaitRepos(false);
+  const { issueId, instanceId } = developingIssueIn(local);
+  const headBefore = g(origin, "rev-parse", "refs/heads/issue-1");
+  const itemsBefore = listWorkItemsForIssue(issueId).length;
+  const calls: string[][] = [];
+  const parkOutcome: { result: { ok: boolean } | null } = { result: null };
+  setConflictSyncGitExecForTests(async (args, opts) => {
+    calls.push(args);
+    if (parkOutcome.result === null && args.includes("merge")) {
+      // The sync is genuinely in flight (entry hold check already passed);
+      // the operator parks now, before the merge/push complete.
+      parkOutcome.result = parkIssueWithReason(issueId, "Waiting for upstream fix", "operator");
+    }
+    return defaultSyncGitExec(args, opts);
+  });
+  try {
+    const sync = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: CHECKS_WAIT_REASON,
+      entry: "checks_wait",
+    });
+    assert.equal(parkOutcome.result?.ok, true, "the mid-sync park itself succeeded");
+    assert.equal(getIssue(issueId)!.operatorPauseReason, "Waiting for upstream fix");
+    assert.equal(
+      sync.outcome,
+      "skipped",
+      `mid-sync park stops the sync before any push (got ${JSON.stringify(sync)})`
+    );
+    if (sync.outcome === "skipped") {
+      assert.match(sync.reason, /paused by the operator/);
+    }
+    assert.equal(
+      calls.some((a) => a[0] === "push"),
+      false,
+      "no push ran after the park landed"
+    );
+    assert.equal(g(origin, "rev-parse", "refs/heads/issue-1"), headBefore, "origin branch unmoved while paused");
+    assert.equal(listWorkItemsForIssue(issueId).length, itemsBefore, "no work queued by the stopped sync");
+    assert.equal(getIssue(issueId)!.currentRound, 1, "no round spent");
+  } finally {
+    setConflictSyncGitExecForTests(null);
+  }
+});
