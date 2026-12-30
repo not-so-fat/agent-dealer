@@ -1493,6 +1493,27 @@ test("a [ci] criterion naming a longer command does not own the shorter unavaila
   }
 });
 
+test("a [ci] criterion naming the command in unquoted prose followed by more prose owns it", () => {
+  const report = unavailableReport([{ command: "bash tests/install.sh", summary: "no network in the sandbox" }]);
+  for (const [label, acceptanceCriteria] of [
+    ["unquoted command followed by prose", "- [ ] Run bash tests/install.sh on a fresh host [ci]"],
+    [
+      "unquoted command followed by prose with an escaped tag",
+      "- [ ] Run bash tests/install.sh on a fresh host without GitHub credentials \\[ci\\]",
+    ],
+  ] as const) {
+    const decision = evaluate(report, { acceptanceCriteria });
+    assert.equal(decision.kind, "proceed", label);
+    if (decision.kind === "proceed") {
+      assert.deepEqual(
+        decision.deferredToCi,
+        [{ command: "bash tests/install.sh", summary: "no network in the sandbox", headSha: HEAD }],
+        label
+      );
+    }
+  }
+});
+
 test("NOT-1081: a real fail still holds as local validation failed, even alongside a paired expected_fail", () => {
   const cmd = "python -m pytest tests/test_qm_prune.py";
   const decision = evaluate({

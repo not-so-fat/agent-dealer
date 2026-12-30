@@ -331,14 +331,32 @@ function backtickSegments(haystack: string): BacktickSegment[] {
 }
 
 /**
+ * True when a token following a space continues the preceding command with
+ * an extra argument rather than starting criterion prose: a flag (`--fresh`,
+ * `-x`), an environment assignment (`FOO=bar`), a quoted/`$`-prefixed value,
+ * a number, or a path (`tests/other.sh`, `./run.sh`). A plain word (`on`,
+ * `without`, `passes`) is prose — the criterion's sentence continuing after
+ * the command as written.
+ */
+function tokenContinuesCommand(token: string): boolean {
+  if (token.length > 1 && token.startsWith("-")) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) return true;
+  if (/^[\d"$'`~]/.test(token)) return true;
+  if (token.includes("/") && token !== "and/or") return true;
+  return false;
+}
+
+/**
  * True when `needle` occurs in the normalized haystack as the command as
  * written, not as a prefix/substring of a longer command:
  * - inside a backtick span, only when it is the whole span (trimmed) —
  *   "`bash tests/install.sh --fresh`" does not own `bash tests/install.sh`;
  * - outside backticks, only when delimited by end-of-text or punctuation
- *   (or a trailing `[ci]` tag) — a following space means the criterion's
- *   command continues with more arguments, so it is a different command.
- *   This fails closed: an undelimited prose mention keeps the hold.
+ *   (or a trailing `[ci]` tag), or followed by a space and then criterion
+ *   prose ("Run bash tests/install.sh on a fresh host") — but a following
+ *   argument-like token (a flag such as `--fresh`, a path, an assignment)
+ *   means the criterion's command continues with more arguments, so it is a
+ *   different command and the shorter report command is not owned by it.
  */
 function containsCommandAsWritten(haystack: string, needle: string): boolean {
   const segments = backtickSegments(haystack);
@@ -358,9 +376,16 @@ function containsCommandAsWritten(haystack: string, needle: string): boolean {
       if (end >= haystack.length) return true;
       const next = haystack[end]!;
       if (next === " ") {
+        const rest = haystack.slice(end + 1).trim();
         // A space continues the command (extra arguments) — except when the
-        // only thing after it is the criterion's own trailing `[ci]` tag.
-        if (/^\\?\[ci\\?\]\s*$/i.test(haystack.slice(end + 1).trim())) return true;
+        // only thing after it is the criterion's own trailing `[ci]` tag, or
+        // when what follows is criterion prose rather than an argument-like
+        // token ("bash tests/install.sh on a fresh host [ci]" owns the
+        // command; "bash tests/install.sh --fresh on a fresh host [ci]" is a
+        // longer command and does not).
+        if (/^\\?\[ci\\?\]\s*$/i.test(rest)) return true;
+        const token = rest.split(" ")[0] ?? "";
+        if (token && !tokenContinuesCommand(token)) return true;
       } else if (!matchContinuesToken(haystack, end, false)) {
         return true;
       }
