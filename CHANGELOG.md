@@ -4,6 +4,24 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.11.0 — 2026-12-30
+
+Large checkout reviews read in bounded chunks with line-range coverage, and approved PRs land through one merge lane
+
+### Changes
+
+- NOT-1779: agent-dealer: Complete large checkout reviews with bounded reads and explicit coverage (#460)
+- agent-dealer: Operator round does not hold on a sandbox-unavailable command that a [ci] criterion owns (#459)
+- NOT-1757: Remove dead files-backend / ledger-file code paths from Dealer operator checks (#458)
+- NOT-1739: agent-dealer: Land every approved PR on a busy repository through one merge lane (#456)
+- NOT-1741: agent-dealer: Reject coordinator-local paths at intake and allow corrected source reload (#457)
+- NOT-1738: agent-dealer: Keep the developer worktree index in sync when publishing the branch tip (#455)
+- NOT-1717: agent-dealer: Run the pinned golden helper on clean box syncs after approval (#454)
+- NOT-1720: agent-dealer: Grant a full review budget on explicit retry at the limit (#453)
+- NOT-1714: agent-dealer: Move an unavailable review to the next healthy reviewer (#452)
+- NOT-1700: agent-dealer: Separate reproduction setup from the command and match final-head evidence by test target (#451)
+- NOT-1578: agent-dealer: Give reviewers the exact-head screenshots from Tack CI (#450)
+
 - Operator round: a sandbox-unavailable validation command named by a `[ci]` acceptance criterion no longer parks the issue on `needs_human` for operator verification — it is recorded as deferred to CI and decided by the PR-checks gate on the final head; unavailable commands no `[ci]` criterion owns still hold as before.
 - NOT-1757: agent-dealer: Record operator-only findings on the Dealer issue instead of leader files — the operator-only branch no longer scans or writes leader directories; the redacted finding stays once on the parent issue's operator round (stable finding key, no coding follow-up scheduled), while coding follow-ups keep their existing intake and replay recovery.
 - NOT-1714: agent-dealer: Move an unavailable review to the next healthy reviewer — on a reviewer infrastructure failure (auth, usage cap, Agent Deck bootstrap, or unreadable verdict) the coordinator refreshes reviewer health and retries on the next healthy independent reviewer at the same head and round, recording the reassignment; when every eligible reviewer has failed it holds once, naming the failed profiles and asking for a healthy reviewer assignment instead of cycling.
