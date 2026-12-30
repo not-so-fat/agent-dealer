@@ -463,6 +463,7 @@ function runningSessionFixture(): WorkerSession {
     startedAt: "2026-09-20T09:31:00.000Z",
     heartbeatAt: "2026-09-20T09:32:00.000Z",
     completedAt: null,
+    updatedAt: "2026-09-20T09:32:00.000Z",
   };
 }
 
