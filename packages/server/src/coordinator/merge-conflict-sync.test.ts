@@ -2716,3 +2716,62 @@ test("NOT-1780: an operator-paused sibling with a pending human action survives 
     }
   }
 });
+
+// NOT-1780 (repair round 4): a park that lands WHILE a base sync is in flight
+// must stop that sync before it pushes. The sync checks the hold at entry,
+// then awaits git operations; the issue is idle (no running session), so
+// parkIssueWithReason succeeds mid-sync. Without a recheck at the push, the
+// PR branch changed while the issue read Paused.
+test("NOT-1780: an operator park landing mid-sync stops the sync before the push — branch unmoved, nothing queued", async () => {
+  const { parkIssueWithReason } = await import("./commands.js");
+  const g = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  // Clean base advance: the sync merges and would plain-push the branch.
+  const { origin, local } = initChecksWaitRepos(false);
+  const { issueId, instanceId } = developingIssueIn(local);
+  const headBefore = g(origin, "rev-parse", "refs/heads/issue-1");
+  const itemsBefore = listWorkItemsForIssue(issueId).length;
+  const calls: string[][] = [];
+  const parkOutcome: { result: { ok: boolean } | null } = { result: null };
+  setConflictSyncGitExecForTests(async (args, opts) => {
+    calls.push(args);
+    if (parkOutcome.result === null && args.includes("merge")) {
+      // The sync is genuinely in flight (entry hold check already passed);
+      // the operator parks now, before the merge/push complete.
+      parkOutcome.result = parkIssueWithReason(issueId, "Waiting for upstream fix", "operator");
+    }
+    return defaultSyncGitExec(args, opts);
+  });
+  try {
+    const sync = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: CHECKS_WAIT_REASON,
+      entry: "checks_wait",
+    });
+    assert.equal(parkOutcome.result?.ok, true, "the mid-sync park itself succeeded");
+    assert.equal(getIssue(issueId)!.operatorPauseReason, "Waiting for upstream fix");
+    assert.equal(
+      sync.outcome,
+      "skipped",
+      `mid-sync park stops the sync before any push (got ${JSON.stringify(sync)})`
+    );
+    if (sync.outcome === "skipped") {
+      assert.match(sync.reason, /paused by the operator/);
+    }
+    assert.equal(
+      calls.some((a) => a[0] === "push"),
+      false,
+      "no push ran after the park landed"
+    );
+    assert.equal(g(origin, "rev-parse", "refs/heads/issue-1"), headBefore, "origin branch unmoved while paused");
+    assert.equal(listWorkItemsForIssue(issueId).length, itemsBefore, "no work queued by the stopped sync");
+    assert.equal(getIssue(issueId)!.currentRound, 1, "no round spent");
+  } finally {
+    setConflictSyncGitExecForTests(null);
+  }
+});

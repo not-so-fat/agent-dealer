@@ -490,6 +490,14 @@ test("a racing start and park cannot both succeed: the loser refuses, nothing st
 
     releaseHealth({ ok: true });
     const started = await startPromise;
+    // The mutual-exclusion contract, stated directly: park and admission
+    // must never both succeed. (With the in-transaction pause recheck in
+    // startWorkflowCore removed, this assertion is the one that fails —
+    // park returned 200 above and the start still admits.)
+    assert.ok(
+      !(parked.statusCode === 200 && started.state === "admitted"),
+      `racing start and park both succeeded (park ${parked.statusCode}, start ${JSON.stringify(started)}) — admission and park must be mutually exclusive`
+    );
     assert.equal(started.state, "queued", `start must not admit behind the hold: ${JSON.stringify(started)}`);
     assert.equal(getIssue(issueId)!.status, "ready");
     assert.equal(getActiveWorkflowInstance(issueId), null, "no workflow was started");
