@@ -69,7 +69,10 @@ test("mixed success: start, dispositions, validation, linked follow-up and merge
   const html = render([
     started,
     reported,
-    event("f", "operator_round.follow_ups_filed", { followUpIds: [CHILD_ID] }),
+    event("f", "operator_round.follow_ups_filed", {
+      followUpIds: [CHILD_ID],
+      operatorFindings: [{ findingKey: "host", title: "Follow-up: Capture sidebar screenshot", evidence: "needs host" }],
+    }),
     event("m", "operator_round.merged", { prNumber: 42, headSha: "2222222222222222222222222222222222222222" }),
   ]);
   assert.match(html, /Operator round started \(review limit reached with changes requested\)/);
@@ -80,9 +83,35 @@ test("mixed success: start, dispositions, validation, linked follow-up and merge
   assert.match(html, /node --test routing\.test\.ts<\/code> pass/);
   assert.match(html, /final 22222222/);
   assert.match(html, /Operator round filed 1 linked follow-up/);
-  assert.match(html, new RegExp(`href="/issues/${CHILD_ID}"`));
+  assert.match(html, /href="\/issues\/44444444-4444-4444-8444-444444444444"/);
+  assert.match(html, /operator finding/);
+  assert.match(html, /host/);
+  assert.match(html, /Capture sidebar screenshot/);
   assert.match(html, /Operator round merged the validated head/);
   assert.match(html, /PR #42/);
+});
+
+test("operator-only: the finding is recorded on this issue, with its redacted details, and no linked follow-up claimed", () => {
+  const html = render([
+    event("f", "operator_round.follow_ups_filed", {
+      followUpIds: [],
+      operatorFindings: [{
+        findingKey: "host",
+        title: "Follow-up: Capture sidebar screenshot",
+        description: "needs a real host browser screenshot",
+        acceptanceCriteria: "- [ ] Capture sidebar screenshot [operator]",
+        evidence: "Reviewer: [non_blocking] Capture sidebar screenshot: needs host — Operator: no browser in sandbox",
+      }],
+    }),
+  ]);
+  assert.match(html, /1 operator finding recorded on this issue/);
+  assert.doesNotMatch(html, /no follow-ups to file/);
+  assert.match(html, /Capture sidebar screenshot/);
+  // NOT-1757 repair: the timeline must show the redacted proposal + evidence the
+  // handoff stored, not only the key and title — otherwise the operator cannot act.
+  assert.match(html, /needs a real host browser screenshot/);
+  assert.match(html, /Capture sidebar screenshot \[operator\]/);
+  assert.match(html, /no browser in sandbox/);
 });
 
 test("mobile reflow: label and evidence take full lines under the metadata; desktop stays one row", () => {

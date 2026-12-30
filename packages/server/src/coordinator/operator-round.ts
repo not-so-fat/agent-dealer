@@ -10,8 +10,10 @@
 //     coordinator-verified head (never trusting a failed validation or an unresolved
 //     blocker as success),
 //   - stops safely (one needs_human action, one plain question) on an exception,
-//   - files each non-blocker once as a linked follow-up (resumable, IDs persisted
-//     before completion and reused on replay),
+//   - files each coding non-blocker once as a linked follow-up (resumable, IDs
+//     persisted before completion and reused on replay), and records each
+//     operator-only non-blocker once on the parent issue's round handoff
+//     (NOT-1757: redacted, keyed by finding fingerprint — no file, no child),
 //   - hands the validated head to the existing guarded merge policy.
 import { lastReportObject, sessionBlocks, tryParseJson, type SessionFence } from "../runners/session-report.js";
 import { z } from "zod";
@@ -37,7 +39,6 @@ import {
   type OperatorCarriedFinding,
   type OperatorRound,
 } from "../repository/operator-rounds.js";
-import { fileOperatorCheck } from "./operator-ledger.js";
 import { operatorIntake } from "./operator-intake.js";
 import { redactOperatorReport, redactProposal, redactSensitive } from "./operator-redact.js";
 
@@ -801,7 +802,39 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
             finding: round.findings.find((carried) => carried.fingerprint === f.fingerprint) ?? null,
           }));
 
-  const ledgerChecks: string[] = [];
+  // NOT-1757: operator-only findings (every criterion `[operator]`-tagged) are
+  // recorded once on this parent issue's round handoff — redacted proposal +
+  // evidence keyed by the stable finding fingerprint. No leader file is
+  // written or read, and no coding follow-up/child is scheduled for them.
+  // The list is built for EVERY operator-only finding up front, independently
+  // of the coding intake loop below: an intake failure breaks that loop at the
+  // failing coding finding, so a finding built only while iterating would be
+  // lost whenever it sorts after the failure — and the filing-exhaustion hold
+  // (NOT-1757 repair) must still persist it, because recovery never
+  // re-finalizes a held round. Emitted only by a follow_ups_filed transaction
+  // (the merge-park below, the unavailable-command hold, or the
+  // filing-exhaustion hold), each guarded on the round still being `filing`,
+  // so a partial-failure replay can never duplicate a finding.
+  const operatorFindings: Array<{
+    findingKey: string;
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    evidence: string;
+  }> = followUpsToFile.flatMap((f) => {
+    const proposal = f.followUp;
+    if (!proposal || !isOperatorOnly(proposal.acceptanceCriteria)) return [];
+    const redacted = redactProposal(proposal);
+    return [
+      {
+        findingKey: f.fingerprint,
+        title: redacted.title,
+        description: redacted.description,
+        acceptanceCriteria: redacted.acceptanceCriteria,
+        evidence: followUpEvidence(f),
+      },
+    ];
+  });
   const intake = operatorIntake();
   let failure: string | null = null;
   for (const f of followUpsToFile) {
@@ -814,6 +847,10 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
       failure = `could not file the follow-up for ${f.fingerprint}: missing followUp proposal`;
       break;
     }
+    // Operator-only findings are already collected above; scheduling them
+    // through coding intake (or reserving a child key for them) is exactly
+    // what NOT-1757 removed.
+    if (isOperatorOnly(proposal.acceptanceCriteria)) continue;
     try {
       // The key is durable before any child exists; a replay after a crash between
       // creating the child and linking it below lands on that same child.
@@ -826,10 +863,6 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         evidence: followUpEvidence(f),
         kind: "follow_up" as const,
       };
-      if (isOperatorOnly(proposal.acceptanceCriteria)) {
-        ledgerChecks.push(await fileOperatorCheck(request));
-        continue;
-      }
       const child = await intake.file(request);
       // Linked immediately; even if this never runs, the replay reuses the keyed child.
       linkOperatorFollowUp(issueId, f.fingerprint, child.issueId);
@@ -846,8 +879,32 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
       // Stays `filing`: recovery re-drives it; already-linked children are reused.
       return snapshot(issueId);
     }
+    // NOT-1757 (repair): retries are exhausted, so this hold is terminal for
+    // the round — recovery does not re-finalize a held round. Persist the
+    // operator-only findings (and any coding follow-ups filed before the
+    // failure) on the Dealer round handoff BEFORE the hold, inside the same
+    // transaction and only while still `filing` (the hold flips the outcome
+    // to `needs_human`, so a replay can never re-enter or duplicate it).
     return getDb().transaction(() => {
       updateOperatorRound(issueId, { filingAttempts: attempts });
+      const fresh = getOperatorRoundForIssue(issueId);
+      if (fresh?.outcome === "filing") {
+        const followUpIds = listOperatorFollowUps(issueId)
+          .filter((l) => l.findingKey !== OPERATOR_REPLACEMENT_KEY)
+          .map((l) => l.childIssueId);
+        if (operatorFindings.length > 0 || followUpIds.length > 0) {
+          appendWorkflowEvent({
+            issueId,
+            workflowInstanceId: instance.id,
+            workerSessionId: null,
+            type: "operator_round.follow_ups_filed",
+            actorType: "system",
+            stage: "repairing",
+            round: getIssue(issueId)!.currentRound,
+            payload: { followUpIds, operatorFindings },
+          });
+        }
+      }
       const reason = `Operator round held: ${failure}.`;
       const held = holdOperatorRoundTx({
         issue: parent,
@@ -862,9 +919,33 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
 
   // NOT-1081: follow-ups are filed — now hold for operator verification of the
   // sandbox-unavailable commands instead of parking for merge.
+  // NOT-1757 (repair): the operator-only finding handoff must persist BEFORE
+  // this hold — the hold action names only the unavailable commands, and a
+  // verified/waived resolution parks for merge without re-finalizing, so the
+  // merge-park emission below would never run on this path. Emitting the same
+  // follow_ups_filed event here, inside the hold transaction and only while
+  // still `filing` (the hold flips the outcome to `needs_human`, so a replay
+  // can never re-enter), records each finding exactly once.
   if (unavailableHold && decision.kind === "hold") {
     const holdDecision = decision;
     return getDb().transaction(() => {
+      const current = getIssue(issueId)!;
+      const fresh = getOperatorRoundForIssue(issueId)!;
+      if (fresh.outcome === "filing") {
+        const followUpIds = listOperatorFollowUps(issueId)
+          .filter((l) => l.findingKey !== OPERATOR_REPLACEMENT_KEY)
+          .map((l) => l.childIssueId);
+        appendWorkflowEvent({
+          issueId,
+          workflowInstanceId: instance.id,
+          workerSessionId: null,
+          type: "operator_round.follow_ups_filed",
+          actorType: "system",
+          stage: "repairing",
+          round: current.currentRound,
+          payload: { followUpIds, operatorFindings },
+        });
+      }
       const held = holdOperatorRoundTx({
         issue: parent,
         workflowInstanceId: instance.id,
@@ -895,7 +976,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         round: current.currentRound,
         payload,
       });
-    emit("operator_round.follow_ups_filed", "repairing", { followUpIds, ledgerChecks });
+    emit("operator_round.follow_ups_filed", "repairing", { followUpIds, operatorFindings });
     const headSha = fresh.validatedHeadSha!;
     if (current.autoMerge) {
       // Existing guarded merge: the approval pins the exact validated, CI-green head.

@@ -4,6 +4,7 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+- NOT-1757: agent-dealer: Record operator-only findings on the Dealer issue instead of leader files — the operator-only branch no longer scans or writes leader directories; the redacted finding stays once on the parent issue's operator round (stable finding key, no coding follow-up scheduled), while coding follow-ups keep their existing intake and replay recovery.
 - NOT-1714: agent-dealer: Move an unavailable review to the next healthy reviewer — on a reviewer infrastructure failure (auth, usage cap, Agent Deck bootstrap, or unreadable verdict) the coordinator refreshes reviewer health and retries on the next healthy independent reviewer at the same head and round, recording the reassignment; when every eligible reviewer has failed it holds once, naming the failed profiles and asking for a healthy reviewer assignment instead of cycling.
 
 ## 1.10.4 — 2026-12-26
