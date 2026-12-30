@@ -122,8 +122,16 @@ test("NOT-1802: capable prompt names the newest resolved headless shell and its 
     assert.equal(status.usable, true);
     assert.equal(status.binary, newest);
     const text = capableDeveloperVisualQaPromptSection(status).join("\n");
-    assert.ok(text.includes(newest), "prompt names the 1260 binary");
+    assert.ok(text.includes(`'${newest}'`), "prompt shell-quotes the 1260 binary");
     assert.doesNotMatch(text, /chromium_headless_shell-1255/);
+    // A resolved path containing spaces (or a quote) must be shell-quoted so
+    // the suggested probe command can actually launch it.
+    const spaced = "/tmp/with space/chrome-headless-shell's";
+    const spacedText = capableDeveloperVisualQaPromptSection({ ...status, binary: spaced }).join("\n");
+    assert.ok(
+      spacedText.includes(`'/tmp/with space/chrome-headless-shell'\\''`) && spacedText.includes("' --screenshot="),
+      "prompt shell-quotes a binary path containing spaces/quotes"
+    );
     assert.match(text, /--screenshot=\/tmp\/dealer-visual-probe\.png/);
     assert.match(text, /--window-size=\d+,\d+/);
     assert.match(text, /about:blank/);

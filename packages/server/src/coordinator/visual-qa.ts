@@ -88,6 +88,11 @@ export function developerVisualQaPolicy(runtime: Runtime | string | null | undef
  * exist on the host. When no shell resolves (or no verdict is supplied), the
  * section is exactly the long-standing generic probe wording.
  */
+/** POSIX single-quote a path for a shell command (embedded `'` → `'\''`). */
+function shellQuote(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
 export function capableDeveloperVisualQaPromptSection(
   headlessShell?: MuseVisualQaStatus | null
 ): string[] {
@@ -100,7 +105,9 @@ export function capableDeveloperVisualQaPromptSection(
           )
             .map((a) => a.replace("<png>", "/tmp/dealer-visual-probe.png"))
             .join(" ");
-          return `\`${headlessShell.binary} ${flags} about:blank\``;
+          // The resolver accepts absolute override/cache paths that may contain
+          // spaces or quotes; quote the binary so the suggested probe launches.
+          return `\`${shellQuote(headlessShell.binary)} ${flags} about:blank\``;
         })()
       : `\`chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank\``;
   return [

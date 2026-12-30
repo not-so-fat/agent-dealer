@@ -340,19 +340,26 @@ function visualViewportsForHold(input: {
   const visual = ciCriteria.filter((c) =>
     VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`)
   );
-  const sources: string[] = [
-    ...visual.map((c) => `${c.text} ${c.commands.join(" ")}`),
-    ...ciCriteria.map((c) => `${c.text} ${c.commands.join(" ")}`),
+  // Collect across every criterion in a tier before falling back to the next:
+  // two visual [ci] criteria may each name one viewport (1440×900 in one,
+  // 390×844 in another) and the hold must ask for both, not just the first.
+  const tiers: string[][] = [
+    visual.map((c) => `${c.text} ${c.commands.join(" ")}`),
+    ciCriteria.map((c) => `${c.text} ${c.commands.join(" ")}`),
   ];
-  if (input.acceptanceCriteria) sources.push(input.acceptanceCriteria);
-  for (const c of input.executionContract?.acceptanceCriteria ?? []) {
-    sources.push(`${c.text} ${c.evidence ?? ""}`);
-  }
+  if (input.acceptanceCriteria) tiers.push([input.acceptanceCriteria]);
+  tiers.push(
+    (input.executionContract?.acceptanceCriteria ?? []).map(
+      (c) => `${c.text} ${c.evidence ?? ""}`
+    )
+  );
   const found: string[] = [];
-  for (const source of sources) {
-    for (const m of source.matchAll(VIEWPORT_RE)) {
-      const vp = `${m[1]}x${m[2]}`;
-      if (!found.includes(vp)) found.push(vp);
+  for (const tier of tiers) {
+    for (const source of tier) {
+      for (const m of source.matchAll(VIEWPORT_RE)) {
+        const vp = `${m[1]}x${m[2]}`;
+        if (!found.includes(vp)) found.push(vp);
+      }
     }
     if (found.length > 0) break;
   }

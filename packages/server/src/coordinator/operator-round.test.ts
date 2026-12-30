@@ -1416,6 +1416,21 @@ test("NOT-1802: a report whose only unavailable command is the browser probe hol
       /chromium --headless/
     );
   }
+  // Two visual [ci] criteria, one viewport each: the hold must collect
+  // viewports across BOTH before falling back — never stop at the first size.
+  const split = evaluate(report, {
+    acceptanceCriteria: [
+      "- [ ] Capture a screenshot at 1440×900 of the board [ci]",
+      "- [ ] Capture a screenshot at 390×844 of the tack panel [ci]",
+    ].join("\n"),
+  });
+  assert.equal(split.kind, "hold");
+  if (split.kind === "hold") {
+    assert.match(split.question, /1440x900/, "hold names the first criterion's viewport");
+    assert.match(split.question, /390x844/, "hold names the second criterion's viewport");
+    assert.ok(split.question.includes(HEAD), "hold names the exact head");
+    assert.doesNotMatch(split.question, /chromium --headless/);
+  }
   // No visual criterion on the ticket: the default viewports are named instead.
   const fallback = evaluate(report, {});
   assert.equal(fallback.kind, "hold");
