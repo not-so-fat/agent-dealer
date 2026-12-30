@@ -1,3 +1,4 @@
+import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/reviewer-effect.test.ts
 //
 // NOT-62 acceptance test: a real Git repository (temp repo + bare "origin" remote) drives
@@ -232,6 +233,8 @@ interface VerdictOpts {
   verdict: Verdict;
   findings?: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
   productScopeQuestion?: string;
+  /** NOT-1779: complete bounded-read coverage for the pinned change (large changes require it to approve). */
+  coverageFiles?: Array<{ path: string; side?: "base" | "head"; ranges: Array<{ start: number; end: number }> }>;
 }
 
 function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: string }): string {
@@ -243,6 +246,9 @@ function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: stri
     evidenceAssessment: "Evidence checked.",
     findings: opts.findings ?? [],
     risks: [],
+    ...(opts.coverageFiles
+      ? { coverage: { baseSha: opts.baseSha, headSha: opts.headSha, complete: true, files: opts.coverageFiles, gaps: [] } }
+      : { coverage: featureCoverage(opts.baseSha, opts.headSha) }),
     ...(opts.productScopeQuestion ? { productScopeQuestion: opts.productScopeQuestion } : {})};
   return `Some preamble.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 }
@@ -260,7 +266,14 @@ function shasFromPrompt(prompt: string): { baseSha: string; headSha: string } {
 function verdictSpawn(opts: VerdictOpts): ReviewerSpawnFn {
   return async (input) => {
     const { baseSha, headSha } = shasFromPrompt(input.prompt);
-    return { exitCode: 0, transcript: reviewerTranscript({ ...opts, baseSha, headSha }), logPath: "/dev/null", timedOut: false };
+    const { changedCoverageLineCounts, listChangedFiles } = await import("../adapters/git-worktree.js");
+    const refs = { worktreePath: input.cwd, baseSha, headSha };
+    const counts = await changedCoverageLineCounts({ ...refs, paths: await listChangedFiles(refs) });
+    const coverageFiles = counts.flatMap(({ path, headLines, baseLines }) => [
+      ...(headLines ? [{ path, ranges: [{ start: 1, end: headLines }] }] : []),
+      ...(baseLines ? [{ path, side: "base" as const, ranges: [{ start: 1, end: baseLines }] }] : []),
+    ]);
+    return { exitCode: 0, transcript: reviewerTranscript({ coverageFiles, ...opts, baseSha, headSha }), logPath: "/dev/null", timedOut: false };
   };
 }
 
@@ -1223,7 +1236,14 @@ test("large change follows normal approval without an operator hold", async () =
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
 
-  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, {
+      // NOT-1779: the 20,000-line change is large, so approval requires a
+      // complete coverage ledger for big.txt at the pinned head.
+      spawn: verdictSpawn({ verdict: "approved", coverageFiles: [{ path: "big.txt", ranges: [{ start: 1, end: 20_000 }] }] }),
+      github,
+    })
+  );
   await pump(1);
 
   assert.notEqual(getIssue(issueId)!.status, "final_review");
@@ -1257,7 +1277,13 @@ test("large change with a blocking finding still goes to repair", async () => {
   // Fixture B: model reported approved despite blocking.
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, {
-      spawn: verdictSpawn({ verdict: "approved", findings: [finding] }),
+      // NOT-1779: complete coverage for big.txt so the blocking finding is
+      // evaluated on its merits instead of the verdict being incomplete.
+      spawn: verdictSpawn({
+        verdict: "approved",
+        findings: [finding],
+        coverageFiles: [{ path: "big.txt", ranges: [{ start: 1, end: 20_000 }] }],
+      }),
       github,
     })
   );
@@ -1309,6 +1335,23 @@ for (const operation of ["listChangedFiles", "diffShortstat"] as const) {
     assert.deepEqual(outcome, { kind: "session_failed", reason: "reviewer change set could not be computed: git failed" });
   });
 }
+
+test("NOT-1779 repair: coverage line-count failure ends the session before reviewer dispatch (never proceeds without expected coverage)", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctx = reviewerCtxFactory(issueId);
+  setWorkItemLease(item.id, "coverage-counts");
+  let spawned = false;
+  const outcome = await runReviewerEffect(ctx("coverage-counts"), {
+    github,
+    coverageLineCounts: async () => { throw new Error("git failed"); },
+    spawn: async () => { spawned = true; throw new Error("unexpected spawn"); },
+  });
+  assert.equal(spawned, false);
+  assert.deepEqual(outcome, { kind: "session_failed", reason: "reviewer coverage line counts could not be computed: git failed" });
+});
 
 test("changes_requested: findings thread onto the issue and a fresh developer repair round is queued", async () => {
   const issueId = await makeIssue();

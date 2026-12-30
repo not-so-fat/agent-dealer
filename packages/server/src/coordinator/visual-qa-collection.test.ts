@@ -1,3 +1,4 @@
+import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/visual-qa-collection.test.ts
 //
 // NOT-381: coordinator-side visual-QA collection — artifact persistence, safe
@@ -603,6 +604,7 @@ test("NOT-381: developer screenshots hand off a validated receipt bound to the P
       verdict: "approved",
       baseSha,
       headSha,
+      coverage: featureCoverage(baseSha, headSha),
       acceptanceCriteriaAssessment: "Met.",
       evidenceAssessment: "Visual receipt bound to this head; code reviewed.",
       findings: [],

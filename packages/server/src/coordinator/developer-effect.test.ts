@@ -1,3 +1,4 @@
+import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/developer-effect.test.ts
 //
 // NOT-61 acceptance test: a real Git repository (temp repo + bare "origin" remote) drives
@@ -2087,6 +2088,7 @@ test("adapter_failure: a PR number that changed between rounds is rejected rathe
       verdict: "changes_requested",
       baseSha,
       headSha,
+      coverage: featureCoverage(baseSha, headSha),
       acceptanceCriteriaAssessment: "Not yet.",
       evidenceAssessment: "Evidence checked.",
       findings: [{ fingerprint: "missing-test", severity: "blocking", title: "No test", rationale: "Add a test." }],
@@ -2304,6 +2306,7 @@ test("NOT-220: a repair round whose rebuild is patch-equivalent to the last push
       verdict,
       baseSha,
       headSha,
+      coverage: featureCoverage(baseSha, headSha, 1, revCalls > 1 ? ["feature2.txt"] : []),
       acceptanceCriteriaAssessment: verdict === "approved" ? "Met." : "Not yet — missing coverage.",
       evidenceAssessment: "Evidence checked.",
       findings:

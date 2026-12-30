@@ -1,7 +1,7 @@
 // packages/server/src/coordinator/reviewer-result.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReviewerResult } from "./reviewer-result.js";
+import { incompleteReviewReason, parseReviewerResult } from "./reviewer-result.js";
 
 const valid = {
   verdict: "approved",
@@ -99,6 +99,212 @@ test("non_blocking findings on approved pass through without remapping", () => {
   };
   const result = parseReviewerResult(`\`\`\`json\n${JSON.stringify(withNits)}\n\`\`\``);
   assert.deepEqual(result, withNits);
+});
+
+test("NOT-1779: an unrecoverable coverage gap routes to incomplete review with empty findings and cannot approve", () => {
+  const gapped = {
+    ...valid,
+    verdict: "approved",
+    findings: [{ fingerprint: "some-finding", severity: "non_blocking", title: "Nit", rationale: "style" }],
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "bbbb",
+      complete: false,
+      files: [{ path: "tests/test_dealer_quest_real.py", ranges: [{ start: 1, end: 260 }] }],
+      gaps: [{ path: "tests/test_dealer_quest_real.py", start: 261, end: 537 }],
+    },
+  };
+  const result = parseReviewerResult(`\`\`\`json\n${JSON.stringify(gapped)}\n\`\`\``);
+  assert.equal(result?.verdict, "changes_requested");
+  assert.deepEqual(result?.findings, []);
+  assert.match(result?.acceptanceCriteriaAssessment ?? "", /not reviewed: incomplete review/);
+  assert.match(result?.acceptanceCriteriaAssessment ?? "", /tests\/test_dealer_quest_real\.py/);
+  assert.match(result?.acceptanceCriteriaAssessment ?? "", /261-537/);
+  assert.ok(incompleteReviewReason(result!));
+});
+
+test("NOT-1779: coverage recorded for a different head is invalidated and cannot approve; complete coverage for the pinned head passes", () => {
+  const stale = {
+    ...valid,
+    verdict: "approved",
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "old-head",
+      complete: true,
+      files: [{ path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] }],
+      gaps: [],
+    },
+  };
+  const staleResult = parseReviewerResult(`\`\`\`json\n${JSON.stringify(stale)}\n\`\`\``);
+  assert.equal(staleResult?.verdict, "changes_requested");
+  assert.deepEqual(staleResult?.findings, []);
+  assert.match(staleResult?.acceptanceCriteriaAssessment ?? "", /core\/node-enrol\.sh/);
+
+  const fresh = {
+    ...valid,
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "bbbb",
+      complete: true,
+      files: [{ path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] }],
+      gaps: [],
+    },
+  };
+  const freshResult = parseReviewerResult(`\`\`\`json\n${JSON.stringify(fresh)}\n\`\`\``);
+  assert.equal(freshResult?.verdict, "approved");
+  assert.equal(incompleteReviewReason(freshResult!), undefined);
+});
+
+test("NOT-1779: approval requires coverage validated against the pinned change — missing, empty or short ledgers cannot approve", () => {
+  const expectedCoverage = {
+    baseSha: "aaaa",
+    headSha: "bbbb",
+    files: [
+      { path: "tests/test_dealer_quest_real.py", headLines: 537 },
+      { path: "core/node-enrol.sh", headLines: 3011 },
+    ],
+  };
+  const parse = (body: unknown) =>
+    parseReviewerResult(`\`\`\`json\n${JSON.stringify(body)}\n\`\`\``, { expectedCoverage });
+
+  // No ledger at all on a large pinned change: cannot approve, and the
+  // gap names the first required path's full range.
+  const missing = parse({ ...valid, verdict: "approved" });
+  assert.equal(missing?.verdict, "changes_requested");
+  assert.deepEqual(missing?.findings, []);
+  assert.match(missing?.acceptanceCriteriaAssessment ?? "", /tests\/test_dealer_quest_real\.py/);
+  assert.match(missing?.acceptanceCriteriaAssessment ?? "", /1-537/);
+
+  // complete:true with an empty file list proves nothing.
+  const empty = parse({
+    ...valid,
+    verdict: "approved",
+    coverage: { baseSha: "aaaa", headSha: "bbbb", complete: true, files: [], gaps: [] },
+  });
+  assert.equal(empty?.verdict, "changes_requested");
+  assert.match(empty?.acceptanceCriteriaAssessment ?? "", /tests\/test_dealer_quest_real\.py/);
+
+  // complete:true claiming only the pre-truncation range (1-260 of 537)
+  // with gaps omitted: validated against the pinned change, the omitted
+  // tail 261-537 is the named gap — a truncated read never counts as
+  // full-file coverage.
+  const short = parse({
+    ...valid,
+    verdict: "approved",
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "bbbb",
+      complete: true,
+      files: [
+        { path: "tests/test_dealer_quest_real.py", ranges: [{ start: 1, end: 260 }] },
+        { path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] },
+      ],
+      gaps: [],
+    },
+  });
+  assert.equal(short?.verdict, "changes_requested");
+  assert.deepEqual(short?.findings, []);
+  assert.match(short?.acceptanceCriteriaAssessment ?? "", /coverage gap: tests\/test_dealer_quest_real\.py lines 261-537/);
+
+  // A ledger for a different base is invalidated too.
+  const wrongBase = parse({
+    ...valid,
+    verdict: "approved",
+    coverage: {
+      baseSha: "zzzz",
+      headSha: "bbbb",
+      complete: true,
+      files: [
+        { path: "tests/test_dealer_quest_real.py", ranges: [{ start: 1, end: 537 }] },
+        { path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] },
+      ],
+      gaps: [],
+    },
+  });
+  assert.equal(wrongBase?.verdict, "changes_requested");
+  assert.match(wrongBase?.acceptanceCriteriaAssessment ?? "", /base zzzz/);
+});
+
+test("NOT-1779 repair: a deleted path's ledger side must match the required base side — omitted or head side cannot approve", () => {
+  const expectedCoverage = {
+    baseSha: "aaaa",
+    headSha: "bbbb",
+    files: [{ path: "core/deleted.sh", headLines: 3011, side: "base" as const, deleted: true }],
+  };
+  const parse = (entry: unknown) =>
+    parseReviewerResult(
+      `\`\`\`json\n${JSON.stringify({
+        ...valid,
+        verdict: "approved",
+        findings: [{ fingerprint: "nit", severity: "non_blocking", title: "Nit", rationale: "style" }],
+        coverage: { baseSha: "aaaa", headSha: "bbbb", complete: true, files: [entry], gaps: [] },
+      })}\n\`\`\``,
+      { expectedCoverage }
+    );
+
+  // The defect: full claimed ranges with NO side field passed as base
+  // coverage, because side was optional and only an explicit "head" was rejected.
+  for (const entry of [
+    { path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }] },
+    { path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }], side: "head" },
+  ]) {
+    const result = parse(entry);
+    assert.equal(result?.verdict, "changes_requested", JSON.stringify(entry));
+    assert.deepEqual(result?.findings, []);
+    assert.match(result?.acceptanceCriteriaAssessment ?? "", /coverage gap: core\/deleted\.sh lines 1-3011/);
+    assert.match(result?.acceptanceCriteriaAssessment ?? "", /base/);
+  }
+
+  // Explicit bounded base-side coverage for the deleted path passes.
+  const baseCovered = parse({ path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }], side: "base" });
+  assert.equal(baseCovered?.verdict, "approved");
+  assert.equal(incompleteReviewReason(baseCovered!, expectedCoverage), undefined);
+});
+
+test("NOT-1779: complete coverage for the pinned change retains a tail finding through parse (complete verdict, finding at line 537)", () => {
+  const expectedCoverage = {
+    baseSha: "aaaa",
+    headSha: "bbbb",
+    files: [
+      { path: "tests/test_dealer_quest_real.py", headLines: 537 },
+      { path: "core/node-enrol.sh", headLines: 3011 },
+    ],
+  };
+  const coverage = {
+    baseSha: "aaaa",
+    headSha: "bbbb",
+    complete: true,
+    files: [
+      { path: "tests/test_dealer_quest_real.py", ranges: [{ start: 1, end: 200 }, { start: 201, end: 537 }] },
+      { path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] },
+    ],
+    gaps: [],
+  };
+  const finding = {
+    fingerprint: "tail-finding",
+    severity: "blocking" as const,
+    title: "Tail defect",
+    rationale: "Found only by reading past the old 260-line truncation point.",
+    file: "tests/test_dealer_quest_real.py",
+    line: 537,
+  };
+  const blocked = parseReviewerResult(
+    `\`\`\`json\n${JSON.stringify({ ...valid, verdict: "approved", findings: [finding], coverage })}\n\`\`\``,
+    { expectedCoverage }
+  );
+  // Complete coverage: not an incomplete review — the blocking tail
+  // finding is retained and routes to changes_requested on its merits.
+  assert.equal(blocked?.verdict, "changes_requested");
+  assert.equal(blocked?.findings[0]?.fingerprint, "tail-finding");
+  assert.equal(blocked?.findings[0]?.line, 537);
+  assert.equal(incompleteReviewReason(blocked!, expectedCoverage), undefined);
+
+  const approved = parseReviewerResult(
+    `\`\`\`json\n${JSON.stringify({ ...valid, verdict: "approved", findings: [{ ...finding, severity: "non_blocking" }], coverage })}\n\`\`\``,
+    { expectedCoverage }
+  );
+  assert.equal(approved?.verdict, "approved");
+  assert.equal(approved?.findings[0]?.line, 537);
 });
 
 test("Runner uses the last object in the assistant response and ignores tools and users", () => {

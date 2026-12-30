@@ -1,3 +1,4 @@
+import { featureCoverage } from "./coordinator/fixtures/feature-coverage.js";
 // packages/server/src/dev-review-cli-happy-path.integration.test.ts
 //
 // NOT-79 acceptance test: the ticket's required scenario — an agent-operated Dev-review
@@ -155,6 +156,7 @@ function reviewerTranscript(baseSha: string, headSha: string): string {
     verdict: "approved",
     baseSha,
     headSha,
+    coverage: featureCoverage(baseSha, headSha),
     acceptanceCriteriaAssessment: "Met.",
     evidenceAssessment: "Evidence checked.",
     findings: [],

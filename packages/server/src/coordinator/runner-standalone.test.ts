@@ -240,7 +240,7 @@ function writeStubClaude(): void {
     '      say({ type: "assistant", message: { content: [{ type: "text", text: "Implemented." }] }, session_id: "standalone-fixture" });',
     '      result("done"); return 0; }',
     '    case "verdict": {',
-    '      const verdict = { verdict: "approved", baseSha: sc.baseSha, headSha: sc.headSha, acceptanceCriteriaAssessment: "All criteria met.", evidenceAssessment: "Diff reviewed.", findings: [], risks: [] };',
+    '      const verdict = { verdict: "approved", baseSha: sc.baseSha, headSha: sc.headSha, coverage: { baseSha: sc.baseSha, headSha: sc.headSha, complete: true, files: [{ path: "feature.txt", ranges: [{ start: 1, end: 1 }] }] }, acceptanceCriteriaAssessment: "All criteria met.", evidenceAssessment: "Diff reviewed.", findings: [], risks: [] };',
     '      const text = "Review complete.\\n\\n```json\\n" + JSON.stringify(verdict, null, 2) + "\\n```";',
     "      init();",
     '      say({ type: "assistant", message: { content: [{ type: "text", text }] }, session_id: "standalone-fixture" });',

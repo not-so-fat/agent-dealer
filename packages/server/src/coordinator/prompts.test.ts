@@ -388,6 +388,81 @@ test("NOT-630: a 450,000-character change stays out of the reviewer prompt", () 
   ]) assert.ok(prompt.includes(line), line);
 });
 
+test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gaps and the prompt now requires bounded coverage", () => {
+  // NOT-1754 fixture shape: 25 text paths, 30,779 lines total, incl. the
+  // 7,257- and 3,011-line scripts and the new 537-line test. Plain data
+  // only (no import of the new coverage module) so this test reaches its
+  // behavioral assertions on the pre-fix code: the old prompt gives no
+  // bounded strategy, so the prompt assertions below must fail there.
+  const files = [
+    { path: "core/supervisor.sh", headLines: 7257 },
+    { path: "core/node-enrol.sh", headLines: 3011 },
+    { path: "tests/test_dealer_quest_real.py", headLines: 537 },
+    { path: "core/remaining-a.sh", headLines: 2000 },
+    { path: "core/remaining-b.sh", headLines: 874 },
+    ...Array.from({ length: 20 }, (_, i) => ({ path: `src/module-${String(i).padStart(2, "0")}.ts`, headLines: 855 })),
+  ];
+  assert.equal(files.length, 25);
+  assert.equal(files.reduce((n, f) => n + f.headLines, 0), 30779);
+
+  // Old single-pass approach simulated directly: one whole-file read per
+  // path, tool output capped — the 537-line test read stopped at line 260
+  // (NOT-1754 session evidence), so every file past the cap keeps a tail
+  // gap that an empty-findings verdict would silently hide.
+  const CAP = 260;
+  const gaps = files
+    .filter((f) => f.headLines > CAP)
+    .map((f) => ({ path: f.path, start: CAP + 1, end: f.headLines }));
+  assert.deepEqual(gaps.find((g) => g.path === "tests/test_dealer_quest_real.py"), {
+    path: "tests/test_dealer_quest_real.py",
+    start: 261,
+    end: 537,
+  });
+  assert.deepEqual(gaps.find((g) => g.path === "core/node-enrol.sh"), {
+    path: "core/node-enrol.sh",
+    start: 261,
+    end: 3011,
+  });
+  assert.equal(gaps.length, 25, "every path exceeds the single-pass cap and keeps a gap");
+
+  // The prompt must now give the bounded strategy instead of one-shot reads.
+  const prompt = buildReviewerPrompt({ ...reviewerBase, changedFiles: files.map((f) => f.path) });
+  assert.match(prompt, /bounded/i);
+  assert.match(prompt, /200 lines/);
+  assert.match(prompt, /checkout-coverage/);
+  assert.match(prompt, /truncated/i);
+  assert.match(prompt, /never count.*diff/i);
+  assert.match(prompt, /coverage gap/);
+  // The ledger write must not contradict the read-only instruction: the
+  // prompt now carves out exactly one permitted write (the $TMPDIR scratch
+  // ledger, outside the checkout) instead of forbidding all writes while
+  // simultaneously requiring the ledger file.
+  assert.match(prompt, /sole permitted write is the bounded-coverage scratch ledger/);
+  assert.doesNotMatch(prompt, /commit or write files\./, "blanket no-write rule must not forbid the required ledger");
+  // NOT-1779 repair: a truncated per-path diff for a DELETED path has no
+  // head ranges to fall back on — the prompt must require bounded BASE-side
+  // reads for deleted paths, never tell the reviewer to skip them.
+  assert.doesNotMatch(prompt, /skip deleted paths/i, "deleted paths must not be skipped: their truncated diff is otherwise never recovered");
+  assert.match(prompt, /deleted paths must never be skipped/i);
+  assert.ok(
+    prompt.includes(`git show ${reviewerBase.baseSha}:<path>`),
+    "prompt names the bounded base-side read for deleted paths"
+  );
+  assert.match(prompt, /base-side/i);
+  assert.match(prompt, /truncated.*deletion diff|deletion diff.*truncated/i);
+  // Repair: a truncated MODIFIED-file diff must not fall back to head
+  // ranges — removed lines exist only at the base/in the diff. The prompt
+  // must require paging the diff itself in bounded slices, or bounded
+  // base-side reads of the omitted ranges.
+  assert.match(prompt, /modified.*truncated|truncated.*modified/i);
+  assert.match(prompt, /removed lines/);
+  assert.match(prompt, /bounded head (reads|ranges).*never cover/i);
+  assert.match(prompt, /page the diff output itself in bounded slices/i);
+  assert.match(prompt, /modified paths.*separate.*base.*head/i);
+  assert.match(prompt, /every hunk is seen/i);
+  assert.doesNotMatch(prompt, /rely on the bounded file ranges below for that path/i, "head ranges must not be stated as the recovery for a truncated modified-file diff");
+});
+
 test("reviewer prompt includes the developer's conclusion, checks summary, and prior findings when given", () => {
   const prompt = buildReviewerPrompt({
     ...reviewerBase,
