@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.11.1 — 2026-12-30
+
+Reviewers complete large reviews by reading changed hunks; coverage ledger gate removed
+
+### Changes
+
+- Review changed hunks; remove the reviewer coverage ledger gate (#463)
+
 ## 1.11.0 — 2026-12-30
 
 Large checkout reviews read in bounded chunks with line-range coverage, and approved PRs land through one merge lane
