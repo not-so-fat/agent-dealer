@@ -712,6 +712,12 @@ export function migrate(): void {
   if (!operatorRoundCols.some((c) => c.name === "report_error")) {
     db.exec("ALTER TABLE operator_rounds ADD COLUMN report_error TEXT");
   }
+  // `[ci]`-owned sandbox-unavailable commands deferred to the PR-checks gate,
+  // recorded on the round (command, summary, verified head SHA) beside the
+  // timeline's deferredToCi record.
+  if (!operatorRoundCols.some((c) => c.name === "deferred_to_ci_json")) {
+    db.exec("ALTER TABLE operator_rounds ADD COLUMN deferred_to_ci_json TEXT");
+  }
 
   seedBuiltinAgents(db);
   seedIntakeSettings(db);

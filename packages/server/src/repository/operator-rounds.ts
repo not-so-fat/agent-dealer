@@ -10,7 +10,7 @@ import {
 import type { ReviewerFinding } from "../coordinator/reviewer-result.js";
 import { v4 as uuid } from "uuid";
 import { getDb } from "../db/index.js";
-import { redactOperatorReport } from "../coordinator/operator-redact.js";
+import { redactOperatorReport, redactSensitive } from "../coordinator/operator-redact.js";
 
 export type OperatorRoundTrigger = "changes_requested" | "bare_escalation";
 
@@ -19,6 +19,13 @@ export type OperatorCarriedFinding = Pick<
   ReviewerFinding,
   "fingerprint" | "severity" | "title" | "rationale"
 > & { file?: string | null; line?: number | null };
+
+/** A sandbox-unavailable command a `[ci]` criterion owns, deferred to the PR-checks gate at `headSha`. */
+export interface OperatorDeferredToCiCommand {
+  command: string;
+  summary: string;
+  headSha: string;
+}
 
 export interface OperatorRound {
   id: string;
@@ -39,6 +46,8 @@ export interface OperatorRound {
   reportReaskError: string | null;
   /** NOT-1008: latest extraction error, so a publish-only replay still classifies a schema-failed report. */
   reportError: string | null;
+  /** Sandbox-unavailable commands owned by a `[ci]` criterion, deferred to CI at the verified head. */
+  deferredToCi: OperatorDeferredToCiCommand[];
   createdAt: string;
   updatedAt: string;
 }
@@ -59,6 +68,7 @@ interface Row {
   report_reask_attempts: number;
   report_reask_error: string | null;
   report_error: string | null;
+  deferred_to_ci_json: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -70,6 +80,24 @@ function parseReport(json: string | null): OperatorRoundReport | null {
     return parsed.success ? redactOperatorReport(parsed.data) : null;
   } catch {
     return null;
+  }
+}
+
+function parseDeferredToCi(json: string | null | undefined): OperatorDeferredToCiCommand[] {
+  if (!json) return [];
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (c): c is OperatorDeferredToCiCommand =>
+        !!c &&
+        typeof c === "object" &&
+        typeof (c as { command?: unknown }).command === "string" &&
+        typeof (c as { summary?: unknown }).summary === "string" &&
+        typeof (c as { headSha?: unknown }).headSha === "string"
+    );
+  } catch {
+    return [];
   }
 }
 
@@ -97,6 +125,7 @@ function rowTo(row: Row): OperatorRound {
     reportReaskAttempts: row.report_reask_attempts ?? 0,
     reportReaskError: row.report_reask_error ?? null,
     reportError: row.report_error ?? null,
+    deferredToCi: parseDeferredToCi(row.deferred_to_ci_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -155,6 +184,7 @@ export function updateOperatorRound(
     reportReaskAttempts: number;
     reportReaskError: string | null;
     reportError: string | null;
+    deferredToCi: OperatorDeferredToCiCommand[] | null;
   }>
 ): OperatorRound | null {
   const sets: string[] = [];
@@ -195,6 +225,21 @@ export function updateOperatorRound(
   if ("reportError" in patch) {
     sets.push("report_error = ?");
     params.push(patch.reportError ?? null);
+  }
+  if ("deferredToCi" in patch) {
+    sets.push("deferred_to_ci_json = ?");
+    // Redacted on every write, like the report — session text never reaches the DB raw.
+    params.push(
+      patch.deferredToCi
+        ? JSON.stringify(
+            patch.deferredToCi.map((c) => ({
+              command: redactSensitive(c.command),
+              summary: redactSensitive(c.summary),
+              headSha: redactSensitive(c.headSha),
+            }))
+          )
+        : null
+    );
   }
   if (sets.length === 0) return getOperatorRoundForIssue(issueId);
   sets.push("updated_at = ?");

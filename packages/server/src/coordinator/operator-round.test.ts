@@ -1331,6 +1331,189 @@ test("NOT-1081: an unavailable command holds for operator_verification naming th
   }
 });
 
+// A sandbox-unavailable command that a `[ci]` acceptance criterion owns is
+// deferred to CI (the green PR-checks gate on the final head is the proof)
+// instead of opening an `operator_verification` hold; every other unavailable
+// command keeps the NOT-1081 hold unchanged.
+const CI_UNAVAILABLE_CMD = "bash tests/public-component-install.sh";
+const CI_UNAVAILABLE_SUMMARY = "not run in this repair sandbox — CI runs it at the final head";
+const CI_CRITERION =
+  "- [ ] Add and run `bash tests/public-component-install.sh` on a fresh host without GitHub credentials [ci]";
+
+function unavailableReport(commands: Array<{ command: string; summary: string }>) {
+  return {
+    findings: FIXED_OMITTED,
+    validation: {
+      commands: [
+        { command: "npm test -- operator", result: "pass", summary: "ok" },
+        ...commands.map((c) => ({ ...c, result: "unavailable" })),
+      ],
+      passed: true,
+    },
+    finalSha: HEAD,
+    exception: null,
+  };
+}
+
+test("a report whose only unavailable command matches a [ci] criterion proceeds and records it deferred to CI at the verified head", () => {
+  const decision = evaluate(
+    unavailableReport([{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY }]),
+    { acceptanceCriteria: CI_CRITERION }
+  );
+  assert.equal(decision.kind, "proceed");
+  if (decision.kind === "proceed") {
+    assert.deepEqual(decision.followUps, []);
+    assert.deepEqual(decision.deferredToCi, [
+      { command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY, headSha: HEAD },
+    ]);
+  }
+});
+
+test("the same unavailable command under an [agent]/[operator] criterion, or no criterion, still holds with the unchanged reason", () => {
+  const report = unavailableReport([{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY }]);
+  const expectedReason =
+    `Operator round held: the sandbox cannot run local validation command(s) ` +
+    `${CI_UNAVAILABLE_CMD} (${CI_UNAVAILABLE_SUMMARY}) at head ${HEAD}.`;
+  for (const [label, overrides] of [
+    ["[agent] criterion", { acceptanceCriteria: CI_CRITERION.replace("[ci]", "[agent]") }],
+    ["[operator] criterion", { acceptanceCriteria: CI_CRITERION.replace("[ci]", "[operator]") }],
+    ["criterion naming another command", { acceptanceCriteria: "- [ ] Run `bash tests/other.sh` [ci]" }],
+    ["no acceptance criteria", {}],
+  ] as const) {
+    const decision = evaluate(report, overrides);
+    assert.equal(decision.kind, "hold", label);
+    if (decision.kind === "hold") {
+      assert.equal(decision.reason, expectedReason, label);
+      assert.deepEqual(
+        decision.unavailable,
+        { commands: [{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY }], headSha: HEAD },
+        label
+      );
+      assert.equal(decision.deferredToCi, undefined, label);
+    }
+  }
+});
+
+test("one CI-owned and one other unavailable command holds naming only the other command", () => {
+  const otherCmd = "npm run probe:postgres -- --pg-url disposable-instance";
+  const decision = evaluate(
+    unavailableReport([
+      { command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY },
+      { command: otherCmd, summary: "no Postgres or psycopg in the sandbox" },
+    ]),
+    { acceptanceCriteria: CI_CRITERION }
+  );
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.equal(
+      decision.reason,
+      `Operator round held: the sandbox cannot run local validation command(s) ` +
+        `${otherCmd} (no Postgres or psycopg in the sandbox) at head ${HEAD}.`
+    );
+    assert.equal(decision.reason.includes(CI_UNAVAILABLE_CMD), false, "hold reason names only the non-CI command");
+    assert.deepEqual(decision.unavailable, {
+      commands: [{ command: otherCmd, summary: "no Postgres or psycopg in the sandbox" }],
+      headSha: HEAD,
+    });
+    assert.deepEqual(decision.deferredToCi, [
+      { command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY, headSha: HEAD },
+    ]);
+  }
+});
+
+test("an escaped \\[ci\\] tag with the command in backticks is matched as CI-owned", () => {
+  const decision = evaluate(
+    unavailableReport([{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY }]),
+    {
+      acceptanceCriteria:
+        "- [ ] Add and run `bash tests/public-component-install.sh` on a fresh host without GitHub credentials \\[ci\\]",
+    }
+  );
+  assert.equal(decision.kind, "proceed");
+  if (decision.kind === "proceed") {
+    assert.deepEqual(decision.deferredToCi, [
+      { command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY, headSha: HEAD },
+    ]);
+  }
+});
+
+test("a leading [ci] tag (plain or Markdown-escaped) owns the named command", () => {
+  const report = unavailableReport([{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY }]);
+  for (const [label, acceptanceCriteria] of [
+    [
+      "leading [ci]",
+      "- [ ] [ci] Add and run `bash tests/public-component-install.sh` on a fresh host without GitHub credentials",
+    ],
+    [
+      "leading escaped \\[ci\\]",
+      "- [ ] \\[ci\\] Add and run `bash tests/public-component-install.sh` on a fresh host without GitHub credentials",
+    ],
+  ] as const) {
+    const decision = evaluate(report, { acceptanceCriteria });
+    assert.equal(decision.kind, "proceed", label);
+    if (decision.kind === "proceed") {
+      assert.deepEqual(
+        decision.deferredToCi,
+        [{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY, headSha: HEAD }],
+        label
+      );
+    }
+  }
+});
+
+test("a [ci] criterion naming a longer command does not own the shorter unavailable command it contains", () => {
+  const report = unavailableReport([{ command: "bash tests/install.sh", summary: "no network in the sandbox" }]);
+  const expectedReason =
+    `Operator round held: the sandbox cannot run local validation command(s) ` +
+    `bash tests/install.sh (no network in the sandbox) at head ${HEAD}.`;
+  for (const [label, acceptanceCriteria] of [
+    ["criterion names the .bak suffix", "- [ ] Run `bash tests/install.sh.bak` on a fresh host [ci]"],
+    ["criterion name extends the command token", "- [ ] Run `bash tests/install.sh-extra` on a fresh host [ci]"],
+    ["criterion prefixes the command token", "- [ ] Run `xbash tests/install.sh` on a fresh host [ci]"],
+    [
+      "criterion names an extra --fresh argument in backticks",
+      "- [ ] Run `bash tests/install.sh --fresh` on a fresh host [ci]",
+    ],
+    [
+      "criterion names an extra --fresh argument without backticks",
+      "- [ ] Run bash tests/install.sh --fresh on a fresh host [ci]",
+    ],
+  ] as const) {
+    const decision = evaluate(report, { acceptanceCriteria });
+    assert.equal(decision.kind, "hold", label);
+    if (decision.kind === "hold") {
+      assert.equal(decision.reason, expectedReason, label);
+      assert.deepEqual(
+        decision.unavailable,
+        { commands: [{ command: "bash tests/install.sh", summary: "no network in the sandbox" }], headSha: HEAD },
+        label
+      );
+      assert.equal(decision.deferredToCi, undefined, label);
+    }
+  }
+});
+
+test("a [ci] criterion naming the command in unquoted prose followed by more prose owns it", () => {
+  const report = unavailableReport([{ command: "bash tests/install.sh", summary: "no network in the sandbox" }]);
+  for (const [label, acceptanceCriteria] of [
+    ["unquoted command followed by prose", "- [ ] Run bash tests/install.sh on a fresh host [ci]"],
+    [
+      "unquoted command followed by prose with an escaped tag",
+      "- [ ] Run bash tests/install.sh on a fresh host without GitHub credentials \\[ci\\]",
+    ],
+  ] as const) {
+    const decision = evaluate(report, { acceptanceCriteria });
+    assert.equal(decision.kind, "proceed", label);
+    if (decision.kind === "proceed") {
+      assert.deepEqual(
+        decision.deferredToCi,
+        [{ command: "bash tests/install.sh", summary: "no network in the sandbox", headSha: HEAD }],
+        label
+      );
+    }
+  }
+});
+
 test("NOT-1081: a real fail still holds as local validation failed, even alongside a paired expected_fail", () => {
   const cmd = "python -m pytest tests/test_qm_prune.py";
   const decision = evaluate({

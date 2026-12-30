@@ -661,6 +661,7 @@ CREATE TABLE IF NOT EXISTS operator_rounds (
   report_reask_attempts INTEGER NOT NULL DEFAULT 0,
   report_reask_error TEXT,
   report_error TEXT,
+  deferred_to_ci_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
