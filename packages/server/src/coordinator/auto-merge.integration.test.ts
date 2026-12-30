@@ -2067,6 +2067,10 @@ test("NOT-1800: restart after base_update_pushed — green checks on the synced 
           s.syncedSha,
           "today's post-sync CI repair round, pinned to the synced head"
         );
+        // `claim()` leases the oldest pending item: retire this one so the next
+        // sub-case leases its own issue's work item.
+        const { cancelWorkItem } = await import("../repository/work-items.js");
+        cancelWorkItem(pending[0]!.id);
       } else {
         assert.equal(result.issueStatus, "needs_human");
         const open = listHumanActionsForIssue(s.issueId).filter((a) => a.status === "open");
