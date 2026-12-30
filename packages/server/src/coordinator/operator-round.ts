@@ -807,7 +807,8 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
   // proposal + evidence keyed by the stable finding fingerprint. No leader
   // file is written or read, and no coding follow-up/child is scheduled for
   // them. The list is rebuilt identically on every replay of this finalize
-  // and emitted only by the single follow_ups_filed transaction, so a
+  // and emitted only by a follow_ups_filed transaction (the merge-park below,
+  // or the unavailable-command hold, which returns earlier), so a
   // partial-failure replay can never duplicate a finding.
   const operatorFindings: Array<{
     findingKey: string;
@@ -883,9 +884,33 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
 
   // NOT-1081: follow-ups are filed — now hold for operator verification of the
   // sandbox-unavailable commands instead of parking for merge.
+  // NOT-1757 (repair): the operator-only finding handoff must persist BEFORE
+  // this hold — the hold action names only the unavailable commands, and a
+  // verified/waived resolution parks for merge without re-finalizing, so the
+  // merge-park emission below would never run on this path. Emitting the same
+  // follow_ups_filed event here, inside the hold transaction and only while
+  // still `filing` (the hold flips the outcome to `needs_human`, so a replay
+  // can never re-enter), records each finding exactly once.
   if (unavailableHold && decision.kind === "hold") {
     const holdDecision = decision;
     return getDb().transaction(() => {
+      const current = getIssue(issueId)!;
+      const fresh = getOperatorRoundForIssue(issueId)!;
+      if (fresh.outcome === "filing") {
+        const followUpIds = listOperatorFollowUps(issueId)
+          .filter((l) => l.findingKey !== OPERATOR_REPLACEMENT_KEY)
+          .map((l) => l.childIssueId);
+        appendWorkflowEvent({
+          issueId,
+          workflowInstanceId: instance.id,
+          workerSessionId: null,
+          type: "operator_round.follow_ups_filed",
+          actorType: "system",
+          stage: "repairing",
+          round: current.currentRound,
+          payload: { followUpIds, operatorFindings },
+        });
+      }
       const held = holdOperatorRoundTx({
         issue: parent,
         workflowInstanceId: instance.id,

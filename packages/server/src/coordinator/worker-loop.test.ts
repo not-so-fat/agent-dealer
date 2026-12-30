@@ -973,6 +973,84 @@ test("NOT-1757: operator-only findings stay once on the Dealer round (no leaders
     };
     assert.deepEqual(onlyPayload.operatorFindings?.map((f) => f.findingKey), ["host"]);
 
+    // Unavailable-command hold (NOT-1081 path): the operator-only finding must
+    // already be recorded once on the Dealer round BEFORE the hold returns —
+    // the hold action names only the unavailable command, and the resolution
+    // parks for merge without re-finalizing, so a finding emitted only on the
+    // merge-park path would never be visible.
+    const holdId = newOperatorIssue();
+    const intakeBeforeHold = [...h.intakeCalls];
+    const mergesBeforeHold = h.merges.length;
+    registerDeveloper(h, () =>
+      opHandoff("head1", {
+        findings: [
+          {
+            fingerprint: "host",
+            disposition: "follow_up",
+            blocking: false,
+            rationale: "needs host proof",
+            followUp: { title: "Follow-up: Capture sidebar screenshot", description: "needs host", acceptanceCriteria: "- [ ] Capture sidebar screenshot [operator]" },
+          },
+          {
+            fingerprint: "a-copy",
+            disposition: "follow_up",
+            blocking: false,
+            rationale: "wording polish",
+            followUp: { title: "Follow-up: Copy tweak", description: "wording", acceptanceCriteria: "- [ ] Copy tweak done" },
+          },
+        ],
+        validation: {
+          commands: [
+            { command: "npm test -- x", result: "pass" },
+            { command: "npm run probe:postgres", result: "unavailable", summary: "no Postgres in the sandbox" },
+          ],
+          passed: true,
+        },
+        finalSha: "head1",
+        exception: null,
+      })
+    );
+    registerEffectHandler("reviewer", async () =>
+      exhaustedVerdict("changes_requested", [
+        { fingerprint: "host", severity: "non_blocking", title: "Capture sidebar screenshot", rationale: "needs host" },
+        { fingerprint: "a-copy", severity: "non_blocking", title: "Copy tweak", rationale: "wording" },
+      ])
+    );
+    startWorkflow(holdId);
+    await pump();
+
+    const holdSummary = operatorRoundSummary(holdId)!;
+    assert.equal(holdSummary.outcome, "needs_human", "unavailable command holds the round");
+    assert.equal(getIssue(holdId)!.status, "needs_human");
+    assert.deepEqual(h.intakeCalls, [...intakeBeforeHold, "a-copy"], "coding follow-up filed once before the hold; operator-only finding scheduled no child");
+    assert.equal(holdSummary.followUpIds.length, 1);
+    assert.equal(h.merges.length, mergesBeforeHold, "held round never merges");
+    const holdActions = listHumanActionsForIssue(holdId);
+    assert.equal(holdActions.length, 1);
+    assert.equal(holdActions[0]!.actionType, "operator_verification");
+    assert.match(holdActions[0]!.question, /probe:postgres/, "hold names the unavailable command");
+    assert.doesNotMatch(holdActions[0]!.question, /Capture sidebar screenshot/, "hold question is not the operator-only proposal");
+
+    const holdFiled = listWorkflowEventsForIssue(holdId).filter((e) => e.type === "operator_round.follow_ups_filed");
+    assert.equal(holdFiled.length, 1, "operator finding handoff persisted once before the unavailable-command hold");
+    const holdPayload = JSON.parse(holdFiled[0]!.payloadJson ?? "{}") as {
+      followUpIds?: string[];
+      operatorFindings?: Array<{ findingKey: string; title: string; acceptanceCriteria: string; evidence: string }>;
+    };
+    assert.deepEqual(holdPayload.followUpIds, holdSummary.followUpIds);
+    assert.deepEqual(holdPayload.operatorFindings?.map((f) => f.findingKey), ["host"]);
+    assert.match(holdPayload.operatorFindings![0]!.title, /Capture sidebar screenshot/);
+    assert.match(holdPayload.operatorFindings![0]!.acceptanceCriteria, /\[operator\]/);
+    assert.ok(holdPayload.operatorFindings![0]!.evidence.length > 0);
+
+    // Replays while held duplicate neither the finding nor the coding child.
+    await recoverStrandedOperatorRounds();
+    assert.equal(
+      listWorkflowEventsForIssue(holdId).filter((e) => e.type === "operator_round.follow_ups_filed").length,
+      1
+    );
+    assert.deepEqual(h.intakeCalls, [...intakeBeforeHold, "a-copy"]);
+
     assert.equal(fs.existsSync(missingLeadersRoot), false, "no leaders tree read or created");
     assert.equal(fs.existsSync(missingSupervisorState), false, "no supervisor state read or created");
   } finally {
