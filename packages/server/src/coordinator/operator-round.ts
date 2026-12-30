@@ -10,8 +10,10 @@
 //     coordinator-verified head (never trusting a failed validation or an unresolved
 //     blocker as success),
 //   - stops safely (one needs_human action, one plain question) on an exception,
-//   - files each non-blocker once as a linked follow-up (resumable, IDs persisted
-//     before completion and reused on replay),
+//   - files each coding non-blocker once as a linked follow-up (resumable, IDs
+//     persisted before completion and reused on replay), and records each
+//     operator-only non-blocker once on the parent issue's round handoff
+//     (NOT-1757: redacted, keyed by finding fingerprint — no file, no child),
 //   - hands the validated head to the existing guarded merge policy.
 import { lastReportObject, sessionBlocks, tryParseJson, type SessionFence } from "../runners/session-report.js";
 import { z } from "zod";
@@ -37,7 +39,6 @@ import {
   type OperatorCarriedFinding,
   type OperatorRound,
 } from "../repository/operator-rounds.js";
-import { fileOperatorCheck } from "./operator-ledger.js";
 import { operatorIntake } from "./operator-intake.js";
 import { redactOperatorReport, redactProposal, redactSensitive } from "./operator-redact.js";
 
@@ -801,7 +802,20 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
             finding: round.findings.find((carried) => carried.fingerprint === f.fingerprint) ?? null,
           }));
 
-  const ledgerChecks: string[] = [];
+  // NOT-1757: operator-only findings (every criterion `[operator]`-tagged) are
+  // recorded once on this parent issue's round handoff below — redacted
+  // proposal + evidence keyed by the stable finding fingerprint. No leader
+  // file is written or read, and no coding follow-up/child is scheduled for
+  // them. The list is rebuilt identically on every replay of this finalize
+  // and emitted only by the single follow_ups_filed transaction, so a
+  // partial-failure replay can never duplicate a finding.
+  const operatorFindings: Array<{
+    findingKey: string;
+    title: string;
+    description: string;
+    acceptanceCriteria: string;
+    evidence: string;
+  }> = [];
   const intake = operatorIntake();
   let failure: string | null = null;
   for (const f of followUpsToFile) {
@@ -827,7 +841,14 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         kind: "follow_up" as const,
       };
       if (isOperatorOnly(proposal.acceptanceCriteria)) {
-        ledgerChecks.push(await fileOperatorCheck(request));
+        // `request` is already redacted (proposal + evidence) above.
+        operatorFindings.push({
+          findingKey: f.fingerprint,
+          title: request.proposal.title,
+          description: request.proposal.description,
+          acceptanceCriteria: request.proposal.acceptanceCriteria,
+          evidence: request.evidence,
+        });
         continue;
       }
       const child = await intake.file(request);
@@ -895,7 +916,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         round: current.currentRound,
         payload,
       });
-    emit("operator_round.follow_ups_filed", "repairing", { followUpIds, ledgerChecks });
+    emit("operator_round.follow_ups_filed", "repairing", { followUpIds, operatorFindings });
     const headSha = fresh.validatedHeadSha!;
     if (current.autoMerge) {
       // Existing guarded merge: the approval pins the exact validated, CI-green head.

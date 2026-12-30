@@ -1248,7 +1248,7 @@ test("NOT-1008: operator re-ask prompt carries the validation error and carried 
   const prompt = buildDeveloperPrompt({ ...base, operatorRound: { ...base.operatorRound, reask: { error } } });
   for (const text of [ordinary, prompt]) {
     assert.ok(text.includes("tag every criterion [operator]"));
-    assert.ok(text.includes("owning leader’s ledger"));
+    assert.ok(text.includes("records the finding on the parent issue"));
   }
   assert.match(prompt, /## Operator-round report re-ask — corrected report only/);
   assert.ok(prompt.includes(error), "prompt carries the payload-free validation error verbatim");

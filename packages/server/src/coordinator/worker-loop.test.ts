@@ -47,7 +47,6 @@ interface RunnerJobClient {
 import type { DeveloperSpawn, DeveloperSpawnInput, DeveloperSpawnResult } from "./spawn.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -832,7 +831,7 @@ test("NOT-961: duplicate reviewer completion and a restart never open a second o
   );
 });
 
-test("NOT-961: two developer follow-ups and two ledger checks are filed once each across a partial failure and restart, then merge", async () => {
+test("NOT-1757: operator-only findings stay once on the Dealer round (no leaders tree, no coding child), mixed coding follow-ups file once across a partial failure and restart, then merge", async () => {
   const h = installOperatorHarness();
   h.failIntakeOnce.add("b-docs");
   const findings = [
@@ -843,21 +842,16 @@ test("NOT-961: two developer follow-ups and two ledger checks are filed once eac
   ];
   const issueId = newOperatorIssue();
   const root = process.env.AGENT_DEALER_HOME!;
-  const ledger = path.join(root, "leaders", "example", "ledger");
-  const origins = path.join(root, "supervisor", "origins");
-  fs.mkdirSync(ledger, { recursive: true });
-  fs.mkdirSync(origins, { recursive: true });
-  const digest = createHash("sha256").update(issueId).digest("hex").slice(0, 12);
-  fs.writeFileSync(path.join(origins, issueId + "-" + digest + ".json"),
-    JSON.stringify({ issue_id: issueId, leader: "example", ledger_id: "parent" }));
-  const parent = "---\nid: parent\nowner: leader:example\ngoal_id: example/G1\nquest: example/G1/Q2\nstatus: done\n---\n";
-  fs.writeFileSync(path.join(ledger, "parent.md"), parent);
+  // No leaders tree exists at these paths — and none may be created or read,
+  // including on the filing-error/replay path below.
+  const missingLeadersRoot = path.join(root, "no-such-leaders-tree");
+  const missingSupervisorState = path.join(root, "no-such-supervisor-state");
   const previous = {
     AGENT_BOX_LEADERS_ROOT: process.env.AGENT_BOX_LEADERS_ROOT,
     AGENT_BOX_DEALER_SUPERVISOR_STATE: process.env.AGENT_BOX_DEALER_SUPERVISOR_STATE,
   };
-  process.env.AGENT_BOX_LEADERS_ROOT = path.join(root, "leaders");
-  process.env.AGENT_BOX_DEALER_SUPERVISOR_STATE = path.dirname(origins);
+  process.env.AGENT_BOX_LEADERS_ROOT = missingLeadersRoot;
+  process.env.AGENT_BOX_DEALER_SUPERVISOR_STATE = missingSupervisorState;
   // Observe the state the replay starts from: no false success after the partial failure.
   const seenAtRetry: Array<{ status: string; outcome: string; children: number; merges: number }> = [];
   setOperatorIntakeForTests({
@@ -897,34 +891,96 @@ test("NOT-961: two developer follow-ups and two ledger checks are filed once eac
   try {
     await pump(); // the first filing fails on b-docs; the next recovery tick replays it
     await recoverStrandedOperatorRounds();
+
+    assert.deepEqual(seenAtRetry, [{ status: "repairing", outcome: "filing", children: 1, merges: 0 }]);
+    // Operator-only findings never reach coding intake; the persisted coding
+    // child is reused and only the failed one is retried — one child per finding.
+    assert.deepEqual(h.intakeCalls, ["a-copy", "b-docs", "b-docs"]);
+    const summary = operatorRoundSummary(issueId)!;
+    assert.equal(summary.followUpIds.length, 2);
+    assert.equal(new Set(summary.followUpIds).size, 2);
+    assert.equal(summary.outcome, "merged");
+    assert.equal(getIssue(issueId)!.status, "done");
+    assert.equal(h.merges.length, 1);
+    assert.equal(listHumanActionsForIssue(issueId).length, 0);
+
+    // Each operator-only finding is visible exactly once on the existing
+    // Dealer round handoff: stable finding key, redacted evidence/proposal,
+    // and no claim that any file was created.
+    const filed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.follow_ups_filed");
+    assert.equal(filed.length, 1);
+    const payload = JSON.parse(filed[0]!.payloadJson ?? "{}") as {
+      followUpIds?: string[];
+      operatorFindings?: Array<{ findingKey: string; title: string; description: string; acceptanceCriteria: string; evidence: string }>;
+    };
+    assert.deepEqual(payload.followUpIds, summary.followUpIds);
+    assert.deepEqual(payload.operatorFindings?.map((f) => f.findingKey), ["host", "live"]);
+    for (const finding of payload.operatorFindings!) {
+      assert.match(finding.title, /Follow-up:/);
+      assert.match(finding.acceptanceCriteria, /\[operator\]/);
+      assert.ok(finding.evidence.length > 0);
+      assert.doesNotMatch(JSON.stringify(finding), /token=private/);
+    }
+    assert.match(payload.operatorFindings![1]!.description, /token=\[REDACTED\]/);
+    assert.doesNotMatch(filed[0]!.payloadJson ?? "", /dealer-check-|\.md\b|no-such-leaders-tree/);
+    assert.equal(
+      summary.report?.findings.filter((f) => f.fingerprint === "host").length,
+      1,
+      "the operator-only finding stays on the persisted round report"
+    );
+
+    // A further replay after completion files nothing twice.
+    await recoverStrandedOperatorRounds();
+    assert.equal(
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === "operator_round.follow_ups_filed").length,
+      1
+    );
+    assert.deepEqual(h.intakeCalls, ["a-copy", "b-docs", "b-docs"]);
+
+    // Operator-only report (no coding follow-up at all): one visible operator
+    // finding on the round, zero children, no intake call, parent still merges.
+    const onlyId = newOperatorIssue();
+    registerDeveloper(h, () =>
+      opHandoff("head1", {
+        findings: [{
+          fingerprint: "host",
+          disposition: "follow_up",
+          blocking: false,
+          rationale: "needs host proof",
+          followUp: { title: "Follow-up: Capture sidebar screenshot", description: "needs host", acceptanceCriteria: "- [ ] Capture sidebar screenshot [operator]" },
+        }],
+        validation: { commands: [{ command: "npm test -- x", result: "pass" }], passed: true },
+        finalSha: "head1",
+        exception: null,
+      })
+    );
+    registerEffectHandler("reviewer", async () =>
+      exhaustedVerdict("changes_requested", [
+        { fingerprint: "host", severity: "non_blocking", title: "Capture sidebar screenshot", rationale: "needs host" },
+      ])
+    );
+    startWorkflow(onlyId);
+    await pump();
+    const onlySummary = operatorRoundSummary(onlyId)!;
+    assert.deepEqual(onlySummary.followUpIds, []);
+    assert.equal(onlySummary.outcome, "merged");
+    assert.equal(getIssue(onlyId)!.status, "done");
+    assert.deepEqual(h.intakeCalls, ["a-copy", "b-docs", "b-docs"], "no coding child scheduled for the operator-only finding");
+    const onlyFiled = listWorkflowEventsForIssue(onlyId).filter((e) => e.type === "operator_round.follow_ups_filed");
+    assert.equal(onlyFiled.length, 1);
+    const onlyPayload = JSON.parse(onlyFiled[0]!.payloadJson ?? "{}") as {
+      operatorFindings?: Array<{ findingKey: string }>;
+    };
+    assert.deepEqual(onlyPayload.operatorFindings?.map((f) => f.findingKey), ["host"]);
+
+    assert.equal(fs.existsSync(missingLeadersRoot), false, "no leaders tree read or created");
+    assert.equal(fs.existsSync(missingSupervisorState), false, "no supervisor state read or created");
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
   }
-  assert.equal(fs.readFileSync(path.join(ledger, "parent.md"), "utf8"), parent);
-  const checks = fs.readdirSync(ledger).filter(name => name !== "parent.md");
-  assert.equal(checks.length, 2);
-  for (const name of checks) {
-    const check = fs.readFileSync(path.join(ledger, name), "utf8");
-    assert.match(check, /owner: leader:example/);
-    assert.match(check, /quest: example\/G1\/Q2/);
-    assert.match(check, /check_by: \d{4}-\d{2}-\d{2}/);
-    assert.ok(check.includes(issueId));
-    assert.doesNotMatch(check, /token=private/);
-  }
-
-  assert.deepEqual(seenAtRetry, [{ status: "repairing", outcome: "filing", children: 1, merges: 0 }]);
-  // The persisted child is reused; only the failed one is retried — one child per finding.
-  assert.deepEqual(h.intakeCalls, ["a-copy", "b-docs", "b-docs"]);
-  const summary = operatorRoundSummary(issueId)!;
-  assert.equal(summary.followUpIds.length, 2);
-  assert.equal(new Set(summary.followUpIds).size, 2);
-  assert.equal(summary.outcome, "merged");
-  assert.equal(getIssue(issueId)!.status, "done");
-  assert.equal(h.merges.length, 1);
-  assert.equal(listHumanActionsForIssue(issueId).length, 0);
 });
 
 test("NOT-961: a failed validation or an unfixed blocker holds once — never merged, nothing filed", async () => {

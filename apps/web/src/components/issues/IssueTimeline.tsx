@@ -63,8 +63,13 @@ const LABELS: Record<string, (e: WorkflowEvent) => string> = {
       : "Operator round started (review limit reached with changes requested)",
   "operator_round.reported": () => "Operator classified findings and validated",
   "operator_round.follow_ups_filed": (e) => {
-    const n = parseJson<{ followUpIds?: string[] }>(e.payloadJson)?.followUpIds?.length ?? 0;
-    return n === 0 ? "Operator round: no follow-ups to file" : `Operator round filed ${n} linked follow-up${n === 1 ? "" : "s"}`;
+    const p = parseJson<{ followUpIds?: string[]; operatorFindings?: unknown[] }>(e.payloadJson);
+    const n = p?.followUpIds?.length ?? 0;
+    const ops = p?.operatorFindings?.length ?? 0;
+    const parts: string[] = [];
+    if (n > 0) parts.push(`Operator round filed ${n} linked follow-up${n === 1 ? "" : "s"}`);
+    if (ops > 0) parts.push(`${ops} operator finding${ops === 1 ? "" : "s"} recorded on this issue`);
+    return parts.length ? parts.join(" · ") : "Operator round: no follow-ups to file";
   },
   "operator_round.held": () => "Operator round held for a human",
   "operator_round.merged": () => "Operator round merged the validated head",
@@ -137,8 +142,13 @@ function OperatorRoundBody({ e }: { e: WorkflowEvent }) {
     );
   }
   if (e.type === "operator_round.follow_ups_filed") {
-    const ids = parseJson<{ followUpIds?: string[] }>(e.payloadJson)?.followUpIds ?? [];
-    if (ids.length === 0) return null;
+    const p = parseJson<{
+      followUpIds?: string[];
+      operatorFindings?: Array<{ findingKey?: string; title?: string }>;
+    }>(e.payloadJson);
+    const ids = p?.followUpIds ?? [];
+    const ops = p?.operatorFindings ?? [];
+    if (ids.length === 0 && ops.length === 0) return null;
     return (
       <span className="text-xs">
         {ids.map((id, i) => (
@@ -147,6 +157,13 @@ function OperatorRoundBody({ e }: { e: WorkflowEvent }) {
             <Link to={`/issues/${id}`} className="text-cyber-teal hover:underline">
               {id.slice(0, 8)}
             </Link>
+          </span>
+        ))}
+        {ops.map((f, i) => (
+          <span key={f.findingKey ?? i} className="text-white/60">
+            {ids.length === 0 && i === 0 ? "· " : " · "}
+            operator finding <span className="text-amber-300">{f.findingKey}</span>
+            {f.title ? ` — ${f.title}` : ""}
           </span>
         ))}
       </span>

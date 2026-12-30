@@ -659,7 +659,7 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
 }
 
 /** NOT-961: the operator round's rules and its required structured report. */
-const followUpRouting = "Use top-level - [ ] checkboxes for followUp.acceptanceCriteria. End each operator-only criterion with [operator]. If only host proof (such as a real sidebar screenshot), live access verification (such as authenticated GitHub access), or other operator evidence remains, tag every criterion [operator] so Dealer sends a check to the owning leader’s ledger. Leave coding, test and documentation work untagged for developer intake.";
+const followUpRouting = "Use top-level - [ ] checkboxes for followUp.acceptanceCriteria. End each operator-only criterion with [operator]. If only host proof (such as a real sidebar screenshot), live access verification (such as authenticated GitHub access), or other operator evidence remains, tag every criterion [operator] so Dealer records the finding on the parent issue for an operator — no coding follow-up is filed for it. Leave coding, test and documentation work untagged for developer intake.";
 
 export function operatorRoundSection(op: DeveloperPromptInput["operatorRound"]): string[] {
   if (!op) return [];
