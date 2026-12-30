@@ -1328,6 +1328,23 @@ for (const operation of ["listChangedFiles", "diffShortstat"] as const) {
   });
 }
 
+test("NOT-1779 repair: coverage line-count failure ends the session before reviewer dispatch (never proceeds without expected coverage)", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctx = reviewerCtxFactory(issueId);
+  setWorkItemLease(item.id, "coverage-counts");
+  let spawned = false;
+  const outcome = await runReviewerEffect(ctx("coverage-counts"), {
+    github,
+    coverageLineCounts: async () => { throw new Error("git failed"); },
+    spawn: async () => { spawned = true; throw new Error("unexpected spawn"); },
+  });
+  assert.equal(spawned, false);
+  assert.deepEqual(outcome, { kind: "session_failed", reason: "reviewer coverage line counts could not be computed: git failed" });
+});
+
 test("changes_requested: findings thread onto the issue and a fresh developer repair round is queued", async () => {
   const issueId = await makeIssue();
   const github = fakeGithub();

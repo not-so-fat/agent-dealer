@@ -21,7 +21,10 @@ export interface ExpectedCoverage {
 
 /** Coverage is mandatory when the pinned change exceeds one bounded read. */
 export function coverageRequired(expected: ExpectedCoverage): boolean {
-  return expected.files.reduce((n, f) => n + f.headLines, 0) > REVIEW_READ_CHUNK_LINES;
+  return (
+    expected.files.some((f) => f.unreadable === true) ||
+    expected.files.reduce((n, f) => n + f.headLines, 0) > REVIEW_READ_CHUNK_LINES
+  );
 }
 
 export const ReviewerVerdict = z.enum(["approved", "changes_requested", "escalated"]);
@@ -54,6 +57,9 @@ export const ReviewerCoverage = z.object({
       z.object({
         path: z.string(),
         ranges: z.array(z.object({ start: z.number().int().positive(), end: z.number().int().positive() })),
+        // NOT-1779 repair: "base" marks bounded reads of a deleted path's
+        // base content (a truncated deletion diff has no head fallback).
+        side: z.enum(["head", "base"]).optional(),
       })
     )
     .optional(),
@@ -107,11 +113,21 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
   const coverage = result.coverage;
   const gap = (path: string, start: number, end: number): string =>
     `not reviewed: incomplete review — coverage gap: ${path} lines ${start}-${end}`;
+  // NOT-1779 repair: a required path whose line count could not be computed
+  // at the pinned change (unreadable) is an explicit uncovered path — no
+  // ledger, claimed range or diff can complete it, so it fails closed
+  // before any self-consistency check.
+  const unreadable = expected?.files.find((f) => f.unreadable === true);
+  if (unreadable) {
+    return `not reviewed: incomplete review — coverage gap: ${unreadable.path} unreadable (line count could not be computed for the pinned change at head ${expected!.headSha})`;
+  }
+  const sideSuffix = (f: RequiredCoverageFile): string =>
+    f.side === "base" ? ` at base ${expected!.baseSha} (deleted path — bounded base-side coverage required)` : ` at head ${result.headSha}`;
   if (!coverage) {
     if (expected && coverageRequired(expected)) {
       const first = expected.files[0];
       return first
-        ? `${gap(first.path, 1, first.headLines)} at head ${expected.headSha} (missing coverage ledger)`
+        ? `${gap(first.path, 1, first.headLines)}${sideSuffix(first)} (missing coverage ledger)`
         : `not reviewed: incomplete review at head ${expected.headSha} (missing coverage ledger)`;
     }
     return undefined;
@@ -135,7 +151,7 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
       for (const f of expected.files) {
         const entry = coverage.files?.find((c) => c.path === f.path);
         const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
-        if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)} at head ${result.headSha}`;
+        if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)}${sideSuffix(f)}`;
       }
     }
     return `not reviewed: incomplete review at head ${result.headSha}`;
@@ -151,8 +167,14 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
   if (expected) {
     for (const f of expected.files) {
       const entry = coverage.files.find((c) => c.path === f.path);
+      // A base-side (deleted) path must be covered by base reads: a ledger
+      // entry claiming it with side "head" does not prove the base content
+      // was read.
+      if (f.side === "base" && entry && entry.side === "head") {
+        return `${gap(f.path, 1, f.headLines)}${sideSuffix(f)} (ledger covers the head side, not the deleted path's base content)`;
+      }
       const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
-      if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)} at head ${result.headSha}`;
+      if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)}${sideSuffix(f)}`;
     }
     return undefined;
   }

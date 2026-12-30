@@ -27,6 +27,7 @@ const {
   commitsAhead,
   diffShortstat,
   listChangedFiles,
+  changedCoverageLineCounts,
   findWorktreeForBranch,
   resolveDeveloperWorktree,
   worktreesRoot,
@@ -2214,12 +2215,24 @@ test("NOT-1251: listChangedFiles includes both sides of a rename and deletions",
     assert.ok(afterDelete.includes("keep.txt"), `deleted path must be listed, got: ${afterDelete.join(", ")}`);
 
     // Modification and identical SHAs behave as before.
-    fs.writeFileSync(path.join(dir, "new.test.ts"), "export const x = 2;\n");
+    fs.writeFileSync(path.join(dir, "new.test.ts"), "export const x = 2;");
     git(dir, "add", ".");
     git(dir, "commit", "-q", "-m", "modify");
     const modified = git(dir, "rev-parse", "HEAD");
     assert.deepEqual(await listChangedFiles({ worktreePath: dir, baseSha: deleted, headSha: modified }), ["new.test.ts"]);
     assert.deepEqual(await listChangedFiles({ worktreePath: dir, baseSha: modified, headSha: modified }), []);
+
+    // NOT-1779 repair: coverage line counts keep every side recoverable —
+    // a deleted (or renamed-away) path carries its BASE line count instead
+    // of collapsing to 0, and a final line without a trailing newline
+    // still counts as a line.
+    const renameCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: base, headSha: renamed, paths: afterRename });
+    assert.deepEqual(renameCounts.find((c) => c.path === "new.test.ts"), { path: "new.test.ts", headLines: 1, baseLines: 0, deleted: false });
+    assert.deepEqual(renameCounts.find((c) => c.path === "old.test.ts"), { path: "old.test.ts", headLines: 0, baseLines: 1, deleted: true });
+    const deleteCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: renamed, headSha: deleted, paths: afterDelete });
+    assert.deepEqual(deleteCounts, [{ path: "keep.txt", headLines: 0, baseLines: 1, deleted: true }]);
+    const modifyCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: deleted, headSha: modified, paths: ["new.test.ts"] });
+    assert.deepEqual(modifyCounts, [{ path: "new.test.ts", headLines: 1, baseLines: 1, deleted: false }]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

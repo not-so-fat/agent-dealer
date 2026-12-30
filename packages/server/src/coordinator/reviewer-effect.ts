@@ -73,7 +73,7 @@ import {
   safeRemoveWorktree,
   isWorktreeClean,
   listChangedFiles,
-  headLineCounts,
+  changedCoverageLineCounts,
   mergeBase,
   fetchRef,
   diffShortstat,
@@ -179,6 +179,8 @@ async function acquireOrAwaitPublication(workItemId: string, leaseToken: string)
 export interface ReviewerEffectDeps {
   listChangedFiles?: typeof listChangedFiles;
   diffShortstat?: typeof diffShortstat;
+  /** NOT-1779 repair: coverage line-count seam (tests inject a failing count). */
+  coverageLineCounts?: typeof changedCoverageLineCounts;
   spawn: ReviewerSpawn;
   github: GithubAdapter;
   /** Test-only seam: fake Visual run lookup + artifact downloads so tests stage
@@ -700,16 +702,20 @@ export async function runReviewerEffect(
       const message = err instanceof Error ? err.message : String(err);
       return { kind: "session_failed", reason: `reviewer change set could not be computed: ${message}` };
     }
-    // NOT-1779: expected coverage for the pinned change — head line counts
-    // per changed path (deleted/old-rename-side paths count 0, generated/
-    // lock/vendored exempt). Best-effort: if the counts cannot be computed
-    // the verdict parser falls back to self-consistency validation of any
-    // coverage ledger the reviewer emits.
+    // NOT-1779: expected coverage for the pinned change — line counts per
+    // changed path at BOTH refs (deleted paths carry their base count for
+    // bounded base-side coverage; unreadable counts stay explicit uncovered
+    // paths in the expectation). If the counts cannot be computed at all,
+    // fail the review setup like a change-set failure above — never proceed
+    // without an expectation, or approval would rest on the reviewer's
+    // self-report alone.
     try {
-      const counts = await headLineCounts({ worktreePath, headSha, paths: changedFiles });
+      const counts = await (deps.coverageLineCounts ?? changedCoverageLineCounts)({ worktreePath, baseSha, headSha, paths: changedFiles });
       expectedCoverage = { baseSha, headSha, files: requiredCoverageFiles(counts) };
-    } catch {
-      expectedCoverage = undefined;
+    } catch (err) {
+      await bestEffortRemove(repoPath, worktreePath);
+      const message = err instanceof Error ? err.message : String(err);
+      return { kind: "session_failed", reason: `reviewer coverage line counts could not be computed: ${message}` };
     }
     // NOT-1087 repair round 3: the raw visual-review requirement is computed
     // here (changed files plus the screenshots-mention trigger) and handed

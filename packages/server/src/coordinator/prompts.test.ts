@@ -439,6 +439,17 @@ test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gap
   // simultaneously requiring the ledger file.
   assert.match(prompt, /sole permitted write is the bounded-coverage scratch ledger/);
   assert.doesNotMatch(prompt, /commit or write files\./, "blanket no-write rule must not forbid the required ledger");
+  // NOT-1779 repair: a truncated per-path diff for a DELETED path has no
+  // head ranges to fall back on — the prompt must require bounded BASE-side
+  // reads for deleted paths, never tell the reviewer to skip them.
+  assert.doesNotMatch(prompt, /skip deleted paths/i, "deleted paths must not be skipped: their truncated diff is otherwise never recovered");
+  assert.match(prompt, /deleted paths must never be skipped/i);
+  assert.ok(
+    prompt.includes(`git show ${reviewerBase.baseSha}:<path>`),
+    "prompt names the bounded base-side read for deleted paths"
+  );
+  assert.match(prompt, /base-side/i);
+  assert.match(prompt, /truncated.*deletion diff|deletion diff.*truncated/i);
 });
 
 test("reviewer prompt includes the developer's conclusion, checks summary, and prior findings when given", () => {

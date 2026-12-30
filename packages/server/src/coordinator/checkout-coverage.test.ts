@@ -116,3 +116,104 @@ test("NOT-1779: changing the head invalidates prior coverage; generated/lock/ven
   assert.match(moved.incompleteReason() ?? "", /not reviewed: incomplete review/);
   assert.match(moved.incompleteReason() ?? "", /src\/a\.ts/);
 });
+
+test("NOT-1779 repair: deleted paths require bounded base-side coverage; unreadable head files stay explicitly uncovered and cannot approve", () => {
+  // A large deleted text file: no head content, but its base content is the
+  // reviewable evidence — a truncated deletion diff must not leave it
+  // silently uncovered. Exempt (vendored) and empty deletions stay out.
+  const required = requiredCoverageFiles([
+    { path: "core/deleted.sh", headLines: 0, baseLines: 3011, deleted: true },
+    { path: "src/kept.ts", headLines: 537 },
+    { path: "vendor/lib/big.ts", headLines: 0, baseLines: 9999, deleted: true },
+    { path: "src/gone-empty.ts", headLines: 0, baseLines: 0, deleted: true },
+  ]);
+  assert.deepEqual(required, [
+    { path: "core/deleted.sh", headLines: 3011, side: "base", deleted: true },
+    { path: "src/kept.ts", headLines: 537 },
+  ]);
+
+  const tracker = new CheckoutCoverageTracker({ baseSha, headSha, files: required });
+  // The (possibly truncated) deletion diff alone never counts.
+  tracker.recordDiff("core/deleted.sh");
+  assert.deepEqual(tracker.gaps(), [
+    { path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }] },
+    { path: "src/kept.ts", ranges: [{ start: 1, end: 537 }] },
+  ]);
+  assert.match(tracker.incompleteReason() ?? "", /core\/deleted\.sh lines 1-3011/);
+
+  // Bounded base-side reads recover the deleted file in full.
+  const plan = planBoundedReads(required);
+  assert.ok(plan.every((r) => r.range.end - r.range.start + 1 <= 200));
+  assert.ok(plan.some((r) => r.path === "core/deleted.sh" && r.range.start === 3001));
+  for (const read of plan) tracker.recordFileRead(read.path, read.range);
+  assert.equal(tracker.isComplete(), true);
+  assert.equal(tracker.coverage().files.find((f) => f.path === "core/deleted.sh")?.side, "base");
+
+  const expectedCoverage = { baseSha, headSha, files: required };
+  const parse = (coverage: unknown) =>
+    parseReviewerResult(
+      `\`\`\`json\n${JSON.stringify({
+        verdict: "approved",
+        baseSha,
+        headSha,
+        acceptanceCriteriaAssessment: "Meets criteria.",
+        evidenceAssessment: "Read in full.",
+        findings: [{ fingerprint: "nit", severity: "non_blocking", title: "Nit", rationale: "style" }],
+        risks: [],
+        coverage,
+      })}\n\`\`\``,
+      { expectedCoverage }
+    );
+
+  // A ledger that omits the deleted path (or covers only head files) leaves
+  // the base-side gap named and cannot approve.
+  const omitted = parse({
+    baseSha, headSha, complete: true,
+    files: [{ path: "src/kept.ts", ranges: [{ start: 1, end: 537 }] }],
+    gaps: [],
+  });
+  assert.equal(omitted?.verdict, "changes_requested");
+  assert.deepEqual(omitted?.findings, []);
+  assert.match(omitted?.acceptanceCriteriaAssessment ?? "", /coverage gap: core\/deleted\.sh lines 1-3011/);
+  assert.match(omitted?.acceptanceCriteriaAssessment ?? "", /base/);
+
+  // The complete ledger including bounded base-side ranges for the deleted
+  // path reaches a complete verdict.
+  const complete = parse(tracker.coverage());
+  assert.equal(complete?.verdict, "approved");
+  assert.equal(incompleteReviewReason(complete!, expectedCoverage), undefined);
+
+  // Unreadable head file (line count could not be computed, e.g. the count
+  // read failed): retained as an explicit uncovered path — never dropped to
+  // zero lines — and no claimed range can complete it.
+  const unreadableRequired = requiredCoverageFiles([{ path: "core/huge.sh", headLines: 0, unreadable: true }]);
+  assert.deepEqual(unreadableRequired, [{ path: "core/huge.sh", headLines: 0, unreadable: true }]);
+  const stuck = new CheckoutCoverageTracker({ baseSha, headSha, files: unreadableRequired });
+  stuck.recordFileRead("core/huge.sh", { start: 1, end: 9999 });
+  assert.equal(stuck.isComplete(), false);
+  assert.match(stuck.incompleteReason() ?? "", /core\/huge\.sh/);
+  assert.match(stuck.incompleteReason() ?? "", /unreadable/);
+
+  const unreadableExpected = { baseSha, headSha, files: unreadableRequired };
+  const claimed = parseReviewerResult(
+    `\`\`\`json\n${JSON.stringify({
+      verdict: "approved",
+      baseSha,
+      headSha,
+      acceptanceCriteriaAssessment: "Meets criteria.",
+      evidenceAssessment: "Read in full.",
+      findings: [],
+      risks: [],
+      coverage: {
+        baseSha, headSha, complete: true,
+        files: [{ path: "core/huge.sh", ranges: [{ start: 1, end: 9999 }] }],
+        gaps: [],
+      },
+    })}\n\`\`\``,
+    { expectedCoverage: unreadableExpected }
+  );
+  assert.equal(claimed?.verdict, "changes_requested");
+  assert.deepEqual(claimed?.findings, []);
+  assert.match(claimed?.acceptanceCriteriaAssessment ?? "", /core\/huge\.sh/);
+  assert.match(claimed?.acceptanceCriteriaAssessment ?? "", /unreadable/);
+});

@@ -25,8 +25,23 @@ export const REVIEW_READ_CHUNK_LINES = 200;
 
 export interface RequiredCoverageFile {
   path: string;
-  /** Line count of the file at the pinned head (0 for an empty file). */
+  /**
+   * Line count at the required side: the pinned head normally, the pinned
+   * base for a deleted path (its base content is the reviewable evidence —
+   * a truncated deletion diff can never substitute for bounded base reads).
+   */
   headLines: number;
+  /** Which side's content the ranges refer to. Defaults to "head". */
+  side?: "head" | "base";
+  /** True when the path is absent at the head (deleted / renamed away). */
+  deleted?: boolean;
+  /**
+   * The line count at the required side could not be computed (the read at
+   * the pinned ref failed for a path that exists there). Retained as an
+   * explicit uncovered path — never collapsed to a droppable zero — so the
+   * review fails closed instead of approving sight-unseen.
+   */
+  unreadable?: boolean;
 }
 
 export interface CoverageRange {
@@ -54,7 +69,7 @@ export interface CheckoutCoverageSnapshot {
   baseSha: string;
   headSha: string;
   complete: boolean;
-  files: Array<{ path: string; ranges: CoverageRange[] }>;
+  files: Array<{ path: string; ranges: CoverageRange[]; side?: "head" | "base" }>;
   gaps: Array<{ path: string; start: number; end: number }>;
 }
 
@@ -85,16 +100,41 @@ export function isCoverageExemptPath(path: string): boolean {
 }
 
 /**
- * The files that must be read in full at the pinned head: every changed
- * text file except the generated/lock/vendored exemptions and deletions
- * (a deleted file has no head content to read — its diff is the review).
+ * The files that must be read in full: every changed text file except the
+ * generated/lock/vendored exemptions. Existing paths are read at the head;
+ * deleted paths (absent at the head, `baseLines` > 0) are read at the base
+ * — a truncated per-path deletion diff has no head ranges to fall back on,
+ * so base-side coverage is the only bounded recovery. A path whose line
+ * count could not be computed (`unreadable`) is retained explicitly so it
+ * stays a visible, fail-closed gap instead of vanishing from coverage.
  */
 export function requiredCoverageFiles(
-  changed: Array<{ path: string; headLines: number; deleted?: boolean }>
+  changed: Array<{
+    path: string;
+    headLines: number;
+    baseLines?: number;
+    deleted?: boolean;
+    side?: "head" | "base";
+    unreadable?: boolean;
+  }>
 ): RequiredCoverageFile[] {
-  return changed
-    .filter((f) => !f.deleted && f.headLines > 0 && !isCoverageExemptPath(f.path))
-    .map((f) => ({ path: f.path, headLines: Math.max(0, Math.floor(f.headLines)) }));
+  const required: RequiredCoverageFile[] = [];
+  for (const f of changed) {
+    if (isCoverageExemptPath(f.path)) continue;
+    if (f.unreadable) {
+      required.push({ path: f.path, headLines: 0, unreadable: true });
+      continue;
+    }
+    if (f.deleted || f.side === "base") {
+      const baseLines = Math.max(0, Math.floor(f.baseLines ?? 0));
+      if (baseLines > 0) required.push({ path: f.path, headLines: baseLines, side: "base", deleted: true });
+      continue;
+    }
+    if (f.headLines > 0) {
+      required.push({ path: f.path, headLines: Math.max(0, Math.floor(f.headLines)) });
+    }
+  }
+  return required;
 }
 
 /** Bounded read plan: consecutive ranges of at most `chunkLines` per file. */
@@ -161,7 +201,9 @@ export class CheckoutCoverageTracker {
   constructor(input: { baseSha: string; headSha: string; files: readonly RequiredCoverageFile[] }) {
     this.baseSha = input.baseSha;
     this.headSha = input.headSha;
-    this.files = input.files.filter((f) => f.headLines > 0 && !isCoverageExemptPath(f.path));
+    this.files = input.files.filter(
+      (f) => (f.headLines > 0 || f.unreadable === true) && !isCoverageExemptPath(f.path)
+    );
   }
 
   /**
@@ -173,7 +215,7 @@ export class CheckoutCoverageTracker {
   recordFileRead(path: string, range: CoverageRange, options: RecordReadOptions = {}): void {
     if (options.headSha !== undefined && options.headSha !== this.headSha) return;
     const file = this.files.find((f) => f.path === path);
-    if (!file) return;
+    if (!file || file.unreadable) return;
     let end = Math.min(range.end, file.headLines);
     if (options.truncated) {
       const through = options.returnedThroughLine;
@@ -199,7 +241,13 @@ export class CheckoutCoverageTracker {
 
   gaps(): CoverageGap[] {
     return this.files
-      .map((f) => ({ path: f.path, ranges: uncoveredRanges(f.headLines, this.covered.get(f.path) ?? []) }))
+      .map((f) =>
+        f.unreadable
+          ? // Unknown total: the whole file stays an explicit gap; no
+            // claimed range can shrink it (see incompleteReason).
+            { path: f.path, ranges: [{ start: 1, end: 1 }] }
+          : { path: f.path, ranges: uncoveredRanges(f.headLines, this.covered.get(f.path) ?? []) }
+      )
       .filter((g) => g.ranges.length > 0);
   }
 
@@ -219,19 +267,26 @@ export class CheckoutCoverageTracker {
   incompleteReason(): string | undefined {
     const [first] = this.gaps();
     if (!first) return undefined;
+    const file = this.files.find((f) => f.path === first.path);
+    if (file?.unreadable) {
+      return `not reviewed: incomplete review — coverage gap: ${first.path} unreadable at head ${this.headSha} (line count could not be computed)`;
+    }
     const range = first.ranges[0]!;
-    return `not reviewed: incomplete review — coverage gap: ${first.path} lines ${range.start}-${range.end} at head ${this.headSha}`;
+    const sideText = file?.side === "base" ? ` at base ${this.baseSha} (deleted path)` : ` at head ${this.headSha}`;
+    return `not reviewed: incomplete review — coverage gap: ${first.path} lines ${range.start}-${range.end}${sideText}`;
   }
 
   /** Human-readable per-path coverage lines for `evidenceAssessment`. */
   evidence(): string {
     return this.files
       .map((f) => {
+        if (f.unreadable) return `${f.path} (unreadable — line count could not be computed)`;
         const ranges = this.coveredRanges(f.path);
         const coveredText = ranges.length
           ? ranges.map((r) => (r.start === r.end ? `${r.start}` : `${r.start}-${r.end}`)).join(",")
           : "(none)";
-        return `${f.path} ${coveredText} of 1-${f.headLines}`;
+        const sideText = f.side === "base" ? " at base" : "";
+        return `${f.path} ${coveredText} of 1-${f.headLines}${sideText}`;
       })
       .join("; ");
   }
@@ -242,7 +297,11 @@ export class CheckoutCoverageTracker {
       baseSha: this.baseSha,
       headSha: this.headSha,
       complete: this.isComplete(),
-      files: this.files.map((f) => ({ path: f.path, ranges: this.coveredRanges(f.path) })),
+      files: this.files.map((f) => ({
+        path: f.path,
+        ranges: this.coveredRanges(f.path),
+        ...(f.side === "base" ? { side: "base" as const } : {}),
+      })),
       gaps: this.gaps().flatMap((g) => g.ranges.map((r) => ({ path: g.path, start: r.start, end: r.end }))),
     };
   }

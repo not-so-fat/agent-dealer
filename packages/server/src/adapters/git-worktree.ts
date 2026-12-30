@@ -8,7 +8,7 @@
 //
 // Lifted from archive/not-57-full-p0-slice and extended with role-aware creation,
 // safe (non-destructive) removal, and leftover inspection for crash recovery.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -926,29 +926,139 @@ export async function listChangedFiles(opts: {
 }
 
 /**
- * NOT-1779: head line counts for the given paths at `headSha`, for the
- * coordinator-side coverage expectation the reviewer verdict is validated
- * against. A path absent at the head (deleted, or the old side of a
- * rename) counts 0 — it has no head content to read in full. A final line
- * without a trailing newline still counts as a line. Best-effort per
- * path: an unreadable path counts 0 rather than failing the review setup.
+ * Stream-count the lines of `path` at `ref` (`git show ref:path`), never
+ * buffering the whole blob — a buffered read silently fails past its
+ * output cap and must never be read back as "0 lines". A final line
+ * without a trailing newline still counts. When the show fails, existence
+ * at the ref is probed separately (`cat-file -e`) so "absent" (deleted /
+ * renamed away) stays distinguishable from "present but unreadable".
+ */
+async function countLinesAtRef(
+  worktreePath: string,
+  ref: string,
+  path: string
+): Promise<{ exists: boolean; lines: number; unreadable?: boolean; error?: string }> {
+  const args = ["show", `${ref}:${path}`];
+  for (const observer of gitCommandObservers) observer(args, worktreePath);
+  const shown = await new Promise<{ ok: boolean; lines: number; error?: string }>((resolve) => {
+    let newlines = 0;
+    let bytes = 0;
+    let lastByte = -1;
+    let stderr = "";
+    let settled = false;
+    const done = (value: { ok: boolean; lines: number; error?: string }): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    let child;
+    try {
+      child = spawn("git", args, { cwd: worktreePath });
+    } catch (err) {
+      done({ ok: false, lines: 0, error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    child.stdout.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (chunk.length > 0) lastByte = chunk[chunk.length - 1]!;
+      for (const byte of chunk) if (byte === 0x0a) newlines++;
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 2000) stderr += chunk.toString("utf8").slice(0, 2000 - stderr.length);
+    });
+    child.on("error", (err) => done({ ok: false, lines: 0, error: err.message }));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        done({ ok: false, lines: 0, error: stderr.trim() || `git show exited ${code}` });
+        return;
+      }
+      done({ ok: true, lines: newlines + (bytes > 0 && lastByte !== 0x0a ? 1 : 0) });
+    });
+  });
+  if (shown.ok) return { exists: true, lines: shown.lines };
+  let exists = false;
+  try {
+    await git(worktreePath, ["cat-file", "-e", `${ref}:${path}`]);
+    exists = true;
+  } catch {
+    exists = false;
+  }
+  return exists
+    ? { exists: true, lines: 0, unreadable: true, error: shown.error }
+    : { exists: false, lines: 0 };
+}
+
+export interface CoverageLineCount {
+  path: string;
+  headLines: number;
+  baseLines: number;
+  /** Absent at the head (deleted, or the old side of a rename). */
+  deleted: boolean;
+  /** Present at a required side but its line count could not be read. */
+  unreadable?: boolean;
+}
+
+/**
+ * NOT-1779: line counts for the given changed paths at BOTH pinned refs,
+ * for the coordinator-side coverage expectation the reviewer verdict is
+ * validated against. A path absent at the head carries its base count
+ * (`deleted: true`) so a deleted file gets bounded BASE-side coverage
+ * instead of vanishing; a path present at a required side whose count
+ * cannot be read is `unreadable` (retained explicitly, fail closed) —
+ * never silently zeroed. A path absent at both refs is likewise
+ * unreadable rather than assumed deleted.
+ */
+export async function changedCoverageLineCounts(opts: {
+  worktreePath: string;
+  baseSha: string;
+  headSha: string;
+  paths: readonly string[];
+}): Promise<CoverageLineCount[]> {
+  const results: CoverageLineCount[] = [];
+  for (const path of opts.paths) {
+    const head = await countLinesAtRef(opts.worktreePath, opts.headSha, path);
+    const base = await countLinesAtRef(opts.worktreePath, opts.baseSha, path);
+    if (head.exists) {
+      results.push({
+        path,
+        headLines: head.unreadable ? 0 : head.lines,
+        baseLines: base.exists && !base.unreadable ? base.lines : 0,
+        deleted: false,
+        ...(head.unreadable ? { unreadable: true } : {}),
+      });
+    } else if (base.exists) {
+      results.push({
+        path,
+        headLines: 0,
+        baseLines: base.unreadable ? 0 : base.lines,
+        deleted: true,
+        ...(base.unreadable ? { unreadable: true } : {}),
+      });
+    } else {
+      results.push({ path, headLines: 0, baseLines: 0, deleted: false, unreadable: true });
+    }
+  }
+  return results;
+}
+
+/**
+ * NOT-1779: head-only line counts (legacy shape for callers that only need
+ * the head side). A path absent at the head counts 0; a path present but
+ * unreadable is flagged `unreadable`, never silently zeroed.
  */
 export async function headLineCounts(opts: {
   worktreePath: string;
   headSha: string;
   paths: readonly string[];
-}): Promise<Array<{ path: string; headLines: number }>> {
-  const results: Array<{ path: string; headLines: number }> = [];
+}): Promise<Array<{ path: string; headLines: number; unreadable?: boolean }>> {
+  const results: Array<{ path: string; headLines: number; unreadable?: boolean }> = [];
   for (const path of opts.paths) {
-    try {
-      const { stdout } = await git(opts.worktreePath, ["show", `${opts.headSha}:${path}`], {
-        maxBuffer: 64 * 1024 * 1024,
-      });
-      const headLines = stdout.length === 0 ? 0 : stdout.split("\n").length - (stdout.endsWith("\n") ? 1 : 0);
-      results.push({ path, headLines });
-    } catch {
-      results.push({ path, headLines: 0 });
-    }
+    const head = await countLinesAtRef(opts.worktreePath, opts.headSha, path);
+    results.push({
+      path,
+      headLines: head.exists && !head.unreadable ? head.lines : 0,
+      ...(head.exists && head.unreadable ? { unreadable: true } : {}),
+    });
   }
   return results;
 }
