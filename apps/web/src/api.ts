@@ -220,6 +220,8 @@ export interface IssueListRow {
   status: IssueStatus;
   currentOwner: string;
   currentIntent: string | null;
+  /** NOT-1780: operator hold reason while paused, else null/absent. */
+  operatorPauseReason?: string | null;
   updatedAt: string;
   hasOpenHumanAction: boolean;
 }
@@ -499,9 +501,32 @@ export async function abortIssue(id: string, resolvedBy = "web"): Promise<AbortI
  * NOT-358: park an issue waiting on a usage-cap window for a human.
  * Answers the updated issue plus the new `policy_escalation` action id — resolving
  * that action with `resume` continues with whichever agents are then set.
+ * NOT-1780: with a reason, this is the operator hold instead — park any idle
+ * issue until an explicit resume, touching no other state.
  */
-export async function parkIssueForHuman(id: string): Promise<Issue & { humanActionId: string }> {
-  const res = await fetch(`${API}/api/issues/${id}/park`, { method: "POST" });
+export async function parkIssueForHuman(
+  id: string,
+  reason?: string
+): Promise<Issue & { humanActionId?: string }> {
+  const res = await fetch(`${API}/api/issues/${id}/park`, {
+    method: "POST",
+    headers: reason !== undefined ? { "content-type": "application/json" } : undefined,
+    body: reason !== undefined ? JSON.stringify({ reason }) : undefined,
+  });
+  if (!res.ok) throw new Error(await readApiError(res));
+  return res.json();
+}
+
+/** NOT-1780: clear the operator hold only — the saved step and any open
+ * human actions are preserved for their own normal progression / Resume. */
+export async function resumeParkedIssue(
+  id: string
+): Promise<Issue & { clearedReason: string | null }> {
+  const res = await fetch(`${API}/api/issues/${id}/resume-park`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({}),
+  });
   if (!res.ok) throw new Error(await readApiError(res));
   return res.json();
 }
