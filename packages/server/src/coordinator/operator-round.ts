@@ -20,6 +20,7 @@ import { z } from "zod";
 import {
   OperatorRoundReport,
   validationCommandsPair,
+  type ExecutionContractV1,
   type Issue,
   type OperatorException,
   type OperatorFindingResult,
@@ -46,8 +47,12 @@ export { redactOperatorReport, redactSensitive };
 import { AUTO_MERGE_INTENT, finalizeAutoMerge, recordMergeApproval } from "./auto-merge.js";
 import {
   OPERATOR_VERIFICATION_RESPONSE_OPTIONS,
+  ciCriteriaForSnapshot,
+  isCiOwnedCommand,
   isOperatorOnly,
   operatorVerificationRequestId,
+  snapshotAcceptanceCriteria,
+  snapshotExecutionContract,
 } from "./operator-criteria.js";
 
 /** Work-item payload marker for the operator developer item (and its infra retries). */
@@ -231,8 +236,22 @@ export interface OperatorUnavailableCommand {
   summary: string;
 }
 
+/**
+ * A sandbox-unavailable command a `[ci]` acceptance criterion owns: no
+ * operator hold opens for it — the round records it as deferred to CI at the
+ * verified head and the existing green PR-checks gate on that head decides.
+ */
+export interface OperatorDeferredToCiCommand extends OperatorUnavailableCommand {
+  headSha: string;
+}
+
 export type OperatorDecision =
-  | { kind: "proceed"; followUps: Array<OperatorFindingResult & { finding: OperatorCarriedFinding | null }> }
+  | {
+      kind: "proceed";
+      followUps: Array<OperatorFindingResult & { finding: OperatorCarriedFinding | null }>;
+      /** Sandbox-unavailable commands owned by a `[ci]` criterion, deferred to the PR-checks gate. */
+      deferredToCi?: OperatorDeferredToCiCommand[];
+    }
   /**
    * NOT-1008: the report is repairable — a missing/invalid disposition, a duplicate
    * fingerprint, or a fingerprint the last review did not raise. The coordinator
@@ -252,6 +271,8 @@ export type OperatorDecision =
        * (NOT-314 verified/waive/repair semantics), never a generic escalation.
        */
       unavailable?: { commands: OperatorUnavailableCommand[]; headSha: string };
+      /** CI-owned unavailable commands deferred alongside the hold (never named by it). */
+      deferredToCi?: OperatorDeferredToCiCommand[];
     };
 
 const OPERATOR_DISPOSITIONS: ReadonlySet<string> = new Set(["fixed", "follow_up", "rejected"]);
@@ -314,6 +335,14 @@ export function evaluateOperatorHandoff(input: {
    * when it names that new head. Null/absent on the first handoff.
    */
   pinnedHeadSha?: string | null;
+  /**
+   * The frozen snapshot's acceptance criteria + execution contract. A
+   * sandbox-unavailable command named by a criterion tagged `[ci]` is
+   * deferred to CI instead of holding (see the NOT-1081 block below);
+   * absent/undefined keeps every unavailable command on the hold.
+   */
+  acceptanceCriteria?: string;
+  executionContract?: ExecutionContractV1 | null;
 }): OperatorDecision {
   const report = input.report ? redactOperatorReport(input.report) : null;
   const reasksSpent = input.reportReaskAttempts ?? 0;
@@ -512,12 +541,28 @@ export function evaluateOperatorHandoff(input: {
   // (no network, Postgres, browser or listening sockets) still needs evidence only
   // an operator can collect. Hold for `operator_verification` (NOT-314 semantics)
   // naming each command and the verified head — never the generic resume/close hold.
+  // Exception: a command a `[ci]`-tagged acceptance criterion owns is CI's
+  // evidence, not the operator's — defer it (recorded on the round and the
+  // timeline) and let the round continue to the existing PR-checks gate on
+  // the final head, which holds or repairs exactly as it does today when
+  // checks are red or missing. Only the remaining commands hold, unchanged.
   const unavailableCommands = (validation?.commands ?? [])
     .filter((c) => c.result === "unavailable")
     .map((c) => ({ command: c.command, summary: c.summary ?? "" }));
-  if (unavailableCommands.length > 0) {
+  const ciCriteria =
+    input.acceptanceCriteria !== undefined || input.executionContract
+      ? ciCriteriaForSnapshot({
+          acceptanceCriteria: input.acceptanceCriteria ?? "",
+          executionContract: input.executionContract ?? null,
+        })
+      : [];
+  const deferredToCi: OperatorDeferredToCiCommand[] = unavailableCommands
+    .filter((c) => isCiOwnedCommand(c.command, ciCriteria))
+    .map((c) => ({ ...c, headSha: input.verifiedHeadSha }));
+  const heldCommands = unavailableCommands.filter((c) => !isCiOwnedCommand(c.command, ciCriteria));
+  if (heldCommands.length > 0) {
     const headSha = input.verifiedHeadSha;
-    const list = unavailableCommands.map((c) => `${c.command} (${c.summary})`).join("; ");
+    const list = heldCommands.map((c) => `${c.command} (${c.summary})`).join("; ");
     const reason =
       `Operator round held: the sandbox cannot run local validation command(s) ${list} at head ${headSha}.`;
     return {
@@ -526,7 +571,8 @@ export function evaluateOperatorHandoff(input: {
       question:
         `${reason} Run each command at head ${headSha} outside the sandbox and paste the output ` +
         `to verify, waive it with a reason, or request another repair round.`,
-      unavailable: { commands: unavailableCommands, headSha },
+      unavailable: { commands: heldCommands, headSha },
+      ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
     };
   }
   const carried = new Map(input.findings.map((f) => [f.fingerprint, f]));
@@ -535,6 +581,7 @@ export function evaluateOperatorHandoff(input: {
     followUps: report.findings
       .filter((f) => f.disposition === "follow_up")
       .map((f) => ({ ...f, finding: carried.get(f.fingerprint) ?? null })),
+    ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
   };
 }
 
@@ -768,7 +815,15 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
     reportReaskAttempts: round.reportReaskAttempts,
     // Filing re-evaluates the stored report against the pinned head itself.
     pinnedHeadSha: round.validatedHeadSha,
+    // `[ci]`-owned unavailable commands defer from the frozen snapshot, never
+    // from live issue edits made after the round started.
+    acceptanceCriteria: snapshotAcceptanceCriteria(parent),
+    executionContract: snapshotExecutionContract(parent),
   });
+  // CI-deferred unavailable commands ride the round's timeline record
+  // (follow_ups_filed below) so the handoff shows what was left to CI.
+  const deferredToCi: OperatorDeferredToCiCommand[] =
+    decision.kind === "proceed" || decision.kind === "hold" ? (decision.deferredToCi ?? []) : [];
   // NOT-1081: an unavailable-commands hold is an otherwise-proceeding report, so
   // its follow-ups are still filed exactly once before the operator-verification
   // hold opens — verifying or waiving the commands merges the head without
@@ -892,7 +947,7 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         const followUpIds = listOperatorFollowUps(issueId)
           .filter((l) => l.findingKey !== OPERATOR_REPLACEMENT_KEY)
           .map((l) => l.childIssueId);
-        if (operatorFindings.length > 0 || followUpIds.length > 0) {
+        if (operatorFindings.length > 0 || followUpIds.length > 0 || deferredToCi.length > 0) {
           appendWorkflowEvent({
             issueId,
             workflowInstanceId: instance.id,
@@ -901,7 +956,11 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
             actorType: "system",
             stage: "repairing",
             round: getIssue(issueId)!.currentRound,
-            payload: { followUpIds, operatorFindings },
+            payload: {
+              followUpIds,
+              operatorFindings,
+              ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
+            },
           });
         }
       }
@@ -943,7 +1002,11 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
           actorType: "system",
           stage: "repairing",
           round: current.currentRound,
-          payload: { followUpIds, operatorFindings },
+          payload: {
+            followUpIds,
+            operatorFindings,
+            ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
+          },
         });
       }
       const held = holdOperatorRoundTx({
@@ -976,7 +1039,11 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
         round: current.currentRound,
         payload,
       });
-    emit("operator_round.follow_ups_filed", "repairing", { followUpIds, operatorFindings });
+    emit("operator_round.follow_ups_filed", "repairing", {
+      followUpIds,
+      operatorFindings,
+      ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
+    });
     const headSha = fresh.validatedHeadSha!;
     if (current.autoMerge) {
       // Existing guarded merge: the approval pins the exact validated, CI-green head.

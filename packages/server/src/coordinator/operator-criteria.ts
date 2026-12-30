@@ -71,6 +71,20 @@ export function hasTrailingOperatorTag(criterionText: string): boolean {
   return TRAILING_OPERATOR_TAG_RE.test(criterionText.trim());
 }
 
+/**
+ * The CI-owned counterpart (operator round): a criterion whose trailing tag
+ * is `[ci]` owns its validation command in CI, so a sandbox-unavailable run
+ * of that command defers to the PR-checks gate instead of holding for a
+ * human. Same trailing-tag rule and Markdown-escape tolerance as
+ * `[operator]` above (`\[ci\]` from Linear markdown counts as `[ci]`).
+ */
+const TRAILING_CI_TAG_RE = /\\?\[ci\\?\]\s*$/i;
+
+/** True when the criterion text carries a trailing `[ci]` tag. */
+export function hasTrailingCiTag(criterionText: string): boolean {
+  return TRAILING_CI_TAG_RE.test(criterionText.trim());
+}
+
 /** An indented checkbox (a nested sub-task) — never a command, never a gate. */
 const INDENTED_CHECKBOX_RE = /^\s+[-*]\s*\[[ xX]?\]/;
 /** An indented plain bullet — an evidence/command sub-bullet. */
@@ -106,13 +120,25 @@ export function isOperatorOnly(criteria: string): boolean {
  * skipped, not terminators.
  */
 export function extractOperatorCriteria(acceptanceCriteria: string): OperatorCriterion[] {
+  return extractCriteriaWithTrailingTag(acceptanceCriteria, hasTrailingOperatorTag);
+}
+
+/** The `[ci]`-tagged top-level criteria, with their evidence/command lines. */
+export function extractCiCriteria(acceptanceCriteria: string): OperatorCriterion[] {
+  return extractCriteriaWithTrailingTag(acceptanceCriteria, hasTrailingCiTag);
+}
+
+function extractCriteriaWithTrailingTag(
+  acceptanceCriteria: string,
+  hasTrailingTag: (criterionText: string) => boolean
+): OperatorCriterion[] {
   const found: OperatorCriterion[] = [];
   const lines = acceptanceCriteria.split("\n");
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
     const top = line.match(TOP_CHECKBOX);
-    if (top && hasTrailingOperatorTag(top[1] ?? "")) {
+    if (top && hasTrailingTag(top[1] ?? "")) {
       const criterion: OperatorCriterion = { text: (top[1] ?? "").trim(), commands: [] };
       i += 1;
       while (i < lines.length) {
@@ -194,6 +220,60 @@ export function operatorCriteriaForSnapshot(snapshot: {
     merged.push(criterion);
   }
   return merged;
+}
+
+/** The frozen snapshot's `[ci]` criteria from the structured contract. */
+export function extractCiCriteriaFromContract(
+  contract: ExecutionContractV1 | null | undefined
+): OperatorCriterion[] {
+  if (!contract) return [];
+  const found: OperatorCriterion[] = [];
+  for (const criterion of contract.acceptanceCriteria) {
+    if (!hasTrailingCiTag(criterion.text)) continue;
+    found.push({
+      text: criterion.text.trim(),
+      commands: criterion.evidence?.trim() ? [`Evidence: ${criterion.evidence.trim()}`] : [],
+    });
+  }
+  return found;
+}
+
+/** Union of AC-text and structured-contract `[ci]` criteria, deduped by text. */
+export function ciCriteriaForSnapshot(snapshot: {
+  acceptanceCriteria: string;
+  executionContract?: ExecutionContractV1 | null;
+}): OperatorCriterion[] {
+  const seen = new Set<string>();
+  const merged: OperatorCriterion[] = [];
+  for (const criterion of [
+    ...extractCiCriteria(snapshot.acceptanceCriteria),
+    ...extractCiCriteriaFromContract(snapshot.executionContract),
+  ]) {
+    if (seen.has(criterion.text)) continue;
+    seen.add(criterion.text);
+    merged.push(criterion);
+  }
+  return merged;
+}
+
+/** Backticks and whitespace runs carry no meaning when matching a command into criterion prose. */
+function normalizeForCommandMatch(value: string): string {
+  return value.replaceAll("`", "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * True when `command` (as written in the operator report) appears in one of
+ * the `[ci]` criteria — the criterion text itself or its evidence/command
+ * lines — ignoring surrounding backticks and whitespace differences.
+ */
+export function isCiOwnedCommand(command: string, ciCriteria: OperatorCriterion[]): boolean {
+  const needle = normalizeForCommandMatch(command);
+  if (!needle) return false;
+  return ciCriteria.some((criterion) =>
+    [criterion.text, ...criterion.commands].some((part) =>
+      normalizeForCommandMatch(part).includes(needle)
+    )
+  );
 }
 
 /** The frozen snapshot's acceptanceCriteria, falling back to the live issue

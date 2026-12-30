@@ -172,6 +172,8 @@ import {
   OPERATOR_VERIFICATION_RESPONSE_OPTIONS,
   criteriaTextsFromActionEvidence,
   getOperatorCriteriaForIssue,
+  snapshotAcceptanceCriteria,
+  snapshotExecutionContract,
 } from "./operator-criteria.js";
 import { externalMergeStateForIssue, type ExternalMergeState } from "./external-merge.js";
 import {
@@ -2839,6 +2841,10 @@ function applyOperatorHandoff(
     startHeadSha: round?.startHeadSha ?? null,
     reportReaskAttempts: round?.reportReaskAttempts ?? 0,
     pinnedHeadSha,
+    // `[ci]`-owned unavailable commands defer to the PR-checks gate from the
+    // frozen snapshot criteria, never from live issue edits.
+    acceptanceCriteria: snapshotAcceptanceCriteria(issue),
+    executionContract: snapshotExecutionContract(issue),
   });
   // NOT-1008: a repairable report error (missing/invalid disposition, duplicate or
   // unknown fingerprints) re-asks the operator once on the same branch/head instead
