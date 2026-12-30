@@ -925,6 +925,34 @@ export async function listChangedFiles(opts: {
   return paths;
 }
 
+/**
+ * NOT-1779: head line counts for the given paths at `headSha`, for the
+ * coordinator-side coverage expectation the reviewer verdict is validated
+ * against. A path absent at the head (deleted, or the old side of a
+ * rename) counts 0 — it has no head content to read in full. A final line
+ * without a trailing newline still counts as a line. Best-effort per
+ * path: an unreadable path counts 0 rather than failing the review setup.
+ */
+export async function headLineCounts(opts: {
+  worktreePath: string;
+  headSha: string;
+  paths: readonly string[];
+}): Promise<Array<{ path: string; headLines: number }>> {
+  const results: Array<{ path: string; headLines: number }> = [];
+  for (const path of opts.paths) {
+    try {
+      const { stdout } = await git(opts.worktreePath, ["show", `${opts.headSha}:${path}`], {
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      const headLines = stdout.length === 0 ? 0 : stdout.split("\n").length - (stdout.endsWith("\n") ? 1 : 0);
+      results.push({ path, headLines });
+    } catch {
+      results.push({ path, headLines: 0 });
+    }
+  }
+  return results;
+}
+
 /** Commit message for a timeout salvage tip (NOT-145). */
 export const SALVAGE_TIMEOUT_MESSAGE = "wip: timeout salvage";
 /** Commit message for a crash/non-zero exit salvage tip (NOT-145). */

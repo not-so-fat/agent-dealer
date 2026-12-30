@@ -963,7 +963,7 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     // NOT-1779: coverage rides with the verdict — an incomplete ledger or a
     // ledger for another head is canonicalized to incomplete review by the
     // coordinator, so it can never approve, whatever the verdict field says.
-    `- "coverage" is your bounded-read ledger for this pinned base/head: "complete": true only when every non-exempt changed text file was read in full at ${headSha} (a truncated response or a diff alone never counts as full-file coverage). "approved" requires complete coverage; if any range stays unreadable, set "complete": false, list each remaining range in "gaps" as {"path","start","end"}, return empty "findings", and put "not reviewed: incomplete review — coverage gap: <path> lines <x>-<y>" in "acceptanceCriteriaAssessment". Coverage recorded for a different head is invalidated.`,
+    `- "coverage" is your bounded-read ledger for this pinned base/head: "complete": true only when every non-exempt changed text file was read in full at ${headSha} (a truncated response or a diff alone never counts as full-file coverage). "approved" requires complete coverage — the coordinator validates the ledger against the pinned change (every required path's full range at this base/head), so a missing, short or mismatched ledger is canonicalized to incomplete review and can never approve; if any range stays unreadable, set "complete": false, list each remaining range in "gaps" as {"path","start","end"}, return empty "findings", and put "not reviewed: incomplete review — coverage gap: <path> lines <x>-<y>" in "acceptanceCriteriaAssessment". Coverage recorded for a different head is invalidated.`,
     `- "findings" holds every blocking AND non-blocking observation; "risks" is uncertainties that are not findings tied to a location.`,
     // NOT-306: the execution contract (when the task carries one) is judged,
     // not just the prose criteria — the exit predicate and each criterion's
@@ -1512,7 +1512,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     `baseSha ${input.baseSha}`,
     `headSha ${input.headSha}`,
     `Coordinator shortstat (trimmed): "${input.shortstat}"`,
-    `Use only read-only Git commands and file reads in the shell. Never fetch, push, checkout, commit or write files.`,
+    `Use only read-only Git commands and file reads in the shell. Never fetch, push, checkout or commit, and never write files in this checkout. The sole permitted write is the bounded-coverage scratch ledger under $TMPDIR described below — it lives outside the checkout and is never committed.`,
     `Step 0 (mandatory after any required Deck bootstrap): verify the checkout before reviewing.`,
     `- git rev-parse HEAD must equal ${input.headSha}`,
     `- git cat-file -e ${input.baseSha}^{commit} must succeed.`,
@@ -1530,9 +1530,9 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     // gap fail closed as an incomplete review.
     `Bounded full-file coverage (mandatory — never read a whole diff or a whole file in one tool result):`,
     `- Page the diff by path as above; if a per-path diff is itself truncated, do not treat the diff as read — rely on the bounded file ranges below for that path.`,
-    `- For each changed text file (generated, lock and vendored files exempt), get its head line count first (\`git show ${input.headSha}:<path> | wc -l\`, or \`wc -l\` at the pinned checkout; skip deleted paths).`,
+    `- For each changed text file (generated, lock and vendored files exempt), get its head line count first (\`git show ${input.headSha}:<path> | wc -l\`, or \`wc -l\` at the pinned checkout; skip deleted paths — a final line without a trailing newline still counts as a line).`,
     `- Read the file in bounded ranges of at most ${REVIEW_READ_CHUNK_LINES} lines (file-read offset/limit, or \`sed -n '<start>,<end>p'\`) until ranges cover 1..line-count at head ${input.headSha}.`,
-    `- Keep a coverage ledger at \`$TMPDIR/checkout-coverage.json\`: pinned baseSha/headSha, per-path covered ranges, and every finding noted so far (file+line). Update it after each range; a truncated response counts only through the last line actually returned to you — re-read the omitted range in smaller chunks instead of assuming it. Never count a truncated response or a diff alone as full-file coverage.`,
+    `- Keep a coverage ledger at \`$TMPDIR/checkout-coverage.json\` (the sole permitted write above — scratch outside the checkout, never committed): pinned baseSha/headSha, per-path covered ranges, and every finding noted so far (file+line). Update it after each range; a truncated response counts only through the last line actually returned to you — re-read the omitted range in smaller chunks instead of assuming it. Never count a truncated response or a diff alone as full-file coverage.`,
     `- The ledger survives context boundaries: if your context is compacted mid-review, reload \`$TMPDIR/checkout-coverage.json\`, resume from the uncovered ranges, and keep the findings already noted — do not restart the read from scratch and do not drop tail findings.`,
     `- Emit the ledger as "coverage" in the final JSON (see the verdict rules). "approved" requires "complete": true for this exact head; changing the head invalidates prior coverage (start a fresh ledger).`,
     `- If any range remains unreadable, emit "coverage" with "complete": false and each remaining range in "gaps", empty "findings", and "not reviewed: incomplete review — coverage gap: <path> lines <x>-<y>" — missing ranges stay visible and fail closed.`,

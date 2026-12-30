@@ -12,7 +12,6 @@ import {
   reviewerVisualReviewRequirement,
 } from "./prompts.js";
 import { capableDeveloperVisualQaPromptSection } from "./visual-qa.js";
-import { CheckoutCoverageTracker, type RequiredCoverageFile } from "./checkout-coverage.js";
 
 const taskSnapshot = {
   title: "Add widget",
@@ -391,8 +390,11 @@ test("NOT-630: a 450,000-character change stays out of the reviewer prompt", () 
 
 test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gaps and the prompt now requires bounded coverage", () => {
   // NOT-1754 fixture shape: 25 text paths, 30,779 lines total, incl. the
-  // 7,257- and 3,011-line scripts and the new 537-line test.
-  const files: RequiredCoverageFile[] = [
+  // 7,257- and 3,011-line scripts and the new 537-line test. Plain data
+  // only (no import of the new coverage module) so this test reaches its
+  // behavioral assertions on the pre-fix code: the old prompt gives no
+  // bounded strategy, so the prompt assertions below must fail there.
+  const files = [
     { path: "core/supervisor.sh", headLines: 7257 },
     { path: "core/node-enrol.sh", headLines: 3011 },
     { path: "tests/test_dealer_quest_real.py", headLines: 537 },
@@ -403,15 +405,25 @@ test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gap
   assert.equal(files.length, 25);
   assert.equal(files.reduce((n, f) => n + f.headLines, 0), 30779);
 
-  // Old single-pass approach: one whole-file read per path, tool output
-  // capped (the 537-line test read stopped at line 260).
-  const tracker = new CheckoutCoverageTracker({ baseSha: "a".repeat(40), headSha: "b".repeat(40), files });
-  for (const f of files) tracker.recordFileRead(f.path, { start: 1, end: f.headLines }, { truncated: true, returnedThroughLine: 260 });
-  assert.equal(tracker.isComplete(), false);
-  const gaps = tracker.gaps();
-  assert.deepEqual(gaps.find((g) => g.path === "tests/test_dealer_quest_real.py")?.ranges, [{ start: 261, end: 537 }]);
-  assert.deepEqual(gaps.find((g) => g.path === "core/node-enrol.sh")?.ranges, [{ start: 261, end: 3011 }]);
-  assert.match(tracker.incompleteReason() ?? "", /core\/supervisor\.sh/);
+  // Old single-pass approach simulated directly: one whole-file read per
+  // path, tool output capped — the 537-line test read stopped at line 260
+  // (NOT-1754 session evidence), so every file past the cap keeps a tail
+  // gap that an empty-findings verdict would silently hide.
+  const CAP = 260;
+  const gaps = files
+    .filter((f) => f.headLines > CAP)
+    .map((f) => ({ path: f.path, start: CAP + 1, end: f.headLines }));
+  assert.deepEqual(gaps.find((g) => g.path === "tests/test_dealer_quest_real.py"), {
+    path: "tests/test_dealer_quest_real.py",
+    start: 261,
+    end: 537,
+  });
+  assert.deepEqual(gaps.find((g) => g.path === "core/node-enrol.sh"), {
+    path: "core/node-enrol.sh",
+    start: 261,
+    end: 3011,
+  });
+  assert.equal(gaps.length, 25, "every path exceeds the single-pass cap and keeps a gap");
 
   // The prompt must now give the bounded strategy instead of one-shot reads.
   const prompt = buildReviewerPrompt({ ...reviewerBase, changedFiles: files.map((f) => f.path) });
@@ -421,6 +433,12 @@ test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gap
   assert.match(prompt, /truncated/i);
   assert.match(prompt, /never count.*diff/i);
   assert.match(prompt, /coverage gap/);
+  // The ledger write must not contradict the read-only instruction: the
+  // prompt now carves out exactly one permitted write (the $TMPDIR scratch
+  // ledger, outside the checkout) instead of forbidding all writes while
+  // simultaneously requiring the ledger file.
+  assert.match(prompt, /sole permitted write is the bounded-coverage scratch ledger/);
+  assert.doesNotMatch(prompt, /commit or write files\./, "blanket no-write rule must not forbid the required ledger");
 });
 
 test("reviewer prompt includes the developer's conclusion, checks summary, and prior findings when given", () => {

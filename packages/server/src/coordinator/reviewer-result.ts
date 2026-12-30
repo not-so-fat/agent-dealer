@@ -1,5 +1,28 @@
 import { sessionReport } from "../runners/session-report.js";
 import { z } from "zod";
+import {
+  REVIEW_READ_CHUNK_LINES,
+  uncoveredRanges,
+  type RequiredCoverageFile,
+} from "./checkout-coverage.js";
+
+/**
+ * NOT-1779: the coordinator-computed coverage expectation for the pinned
+ * change — every non-exempt changed text file at the pinned head with its
+ * head line count (see `requiredCoverageFiles`). Supplied by the
+ * production reviewer path so approval is validated against the change
+ * itself, never against the reviewer's self-report alone.
+ */
+export interface ExpectedCoverage {
+  baseSha: string;
+  headSha: string;
+  files: readonly RequiredCoverageFile[];
+}
+
+/** Coverage is mandatory when the pinned change exceeds one bounded read. */
+export function coverageRequired(expected: ExpectedCoverage): boolean {
+  return expected.files.reduce((n, f) => n + f.headLines, 0) > REVIEW_READ_CHUNK_LINES;
+}
 
 export const ReviewerVerdict = z.enum(["approved", "changes_requested", "escalated"]);
 export type ReviewerVerdict = z.infer<typeof ReviewerVerdict>;
@@ -16,9 +39,11 @@ export type ReviewerFinding = z.infer<typeof ReviewerFinding>;
 
 /**
  * NOT-1779: the reviewer's bounded-read coverage ledger for the pinned
- * base/head. Optional for backwards compatibility (legacy verdicts omit
- * it), but when present it is authoritative: an incomplete ledger, a gap,
- * or a ledger recorded for a different head can never approve.
+ * base/head. Optional on the wire for backwards compatibility (legacy
+ * verdicts omit it), but approval is gated on it whenever the coordinator
+ * supplies the expected coverage for the pinned change (see
+ * `coverageGapReason`): a missing, incomplete, mismatched or short ledger
+ * can never approve a large change.
  */
 export const ReviewerCoverage = z.object({
   baseSha: z.string(),
@@ -60,33 +85,94 @@ export const ReviewerResult = z.object({
 export type ReviewerResult = z.infer<typeof ReviewerResult>;
 
 /**
- * NOT-1779: why a self-reported coverage ledger fails closed, or undefined
- * when it proves complete coverage of the reviewed head. A ledger for a
- * different head is invalidated wholesale (its first covered/gapped path
- * is named); an incomplete ledger names its first gap's path and range.
- * Absent coverage (legacy verdicts) proves nothing either way here — the
- * prompt requires it going forward, and routing keeps legacy behaviour.
+ * NOT-1779: why a coverage ledger fails closed, or undefined when it
+ * proves complete coverage. Two layers:
+ *
+ * - Always (self-consistency): a present ledger must be for this result's
+ *   base/head, must not claim complete while listing gaps, and a
+ *   `complete: true` ledger must list files whose ranges each start at
+ *   line 1 contiguously — an empty file list proves nothing.
+ * - When `expected` is supplied (the production reviewer path, computed
+ *   from the pinned change): the ledger is validated against the change
+ *   itself. For a large change (see `coverageRequired`) a missing ledger
+ *   is a gap naming the first required file's full range; a present one
+ *   must cover every required file's full 1..headLines range and match
+ *   the expected base/head — a diff alone or a truncated range claimed
+ *   as complete leaves the uncovered range named here.
+ *
+ * A ledger for a different head is invalidated wholesale (its first
+ * covered/gapped path is named).
  */
-export function coverageGapReason(result: ReviewerResult): string | undefined {
+export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCoverage): string | undefined {
   const coverage = result.coverage;
-  if (!coverage) return undefined;
+  const gap = (path: string, start: number, end: number): string =>
+    `not reviewed: incomplete review — coverage gap: ${path} lines ${start}-${end}`;
+  if (!coverage) {
+    if (expected && coverageRequired(expected)) {
+      const first = expected.files[0];
+      return first
+        ? `${gap(first.path, 1, first.headLines)} at head ${expected.headSha} (missing coverage ledger)`
+        : `not reviewed: incomplete review at head ${expected.headSha} (missing coverage ledger)`;
+    }
+    return undefined;
+  }
   const gaps = coverage.gaps ?? [];
-  if (coverage.headSha !== result.headSha) {
-    const named = gaps[0] ?? (coverage.files?.[0] ? { path: coverage.files[0].path, start: coverage.files[0].ranges[0]?.start ?? 1, end: coverage.files[0].ranges[0]?.end ?? 1 } : undefined);
-    const where = named ? ` — coverage gap: ${named.path} lines ${named.start}-${named.end}` : "";
+  const firstNamed = gaps[0] ?? (coverage.files?.[0] ? { path: coverage.files[0].path, start: coverage.files[0].ranges[0]?.start ?? 1, end: coverage.files[0].ranges[0]?.end ?? 1 } : undefined);
+  if (coverage.baseSha !== result.baseSha || (expected && coverage.baseSha !== expected.baseSha)) {
+    const where = firstNamed ? ` — coverage gap: ${firstNamed.path} lines ${firstNamed.start}-${firstNamed.end}` : "";
+    return `not reviewed: incomplete review — coverage recorded for base ${coverage.baseSha} does not cover reviewed base ${result.baseSha}${where} (changing the base invalidates prior coverage)`;
+  }
+  if (coverage.headSha !== result.headSha || (expected && coverage.headSha !== expected.headSha)) {
+    const where = firstNamed ? ` — coverage gap: ${firstNamed.path} lines ${firstNamed.start}-${firstNamed.end}` : "";
     return `not reviewed: incomplete review — coverage recorded for head ${coverage.headSha} does not cover reviewed head ${result.headSha}${where} (changing the head invalidates prior coverage)`;
   }
   if (gaps.length > 0 || coverage.complete === false) {
     const first = gaps[0];
-    const where = first ? ` — coverage gap: ${first.path} lines ${first.start}-${first.end}` : "";
-    return `not reviewed: incomplete review${where} at head ${result.headSha}`;
+    if (first) return `${gap(first.path, first.start, first.end)} at head ${result.headSha}`;
+    // complete:false with no enumerated gaps: derive the first uncovered
+    // range when the pinned change is known so the gap stays visible.
+    if (expected) {
+      for (const f of expected.files) {
+        const entry = coverage.files?.find((c) => c.path === f.path);
+        const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
+        if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)} at head ${result.headSha}`;
+      }
+    }
+    return `not reviewed: incomplete review at head ${result.headSha}`;
+  }
+  // complete: true with no gaps — the claim itself must be evidenced.
+  if (!coverage.files || coverage.files.length === 0) {
+    if (expected && expected.files.length === 0) return undefined;
+    const first = expected?.files[0];
+    return first
+      ? `${gap(first.path, 1, first.headLines)} at head ${result.headSha} (complete coverage claimed with no files listed)`
+      : `not reviewed: incomplete review at head ${result.headSha} (complete coverage claimed with no files listed)`;
+  }
+  if (expected) {
+    for (const f of expected.files) {
+      const entry = coverage.files.find((c) => c.path === f.path);
+      const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
+      if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)} at head ${result.headSha}`;
+    }
+    return undefined;
+  }
+  // No expected change known: ranges must at least start at line 1 and be
+  // contiguous (a mid-file range can never be full-file coverage).
+  for (const file of coverage.files) {
+    const ranges = [...file.ranges].sort((a, b) => a.start - b.start);
+    let cursor = 1;
+    for (const r of ranges) {
+      if (r.start !== cursor) return `${gap(file.path, cursor, Math.max(cursor, r.start - 1))} at head ${result.headSha}`;
+      cursor = r.end + 1;
+    }
+    if (ranges.length === 0) return `${gap(file.path, 1, 1)} at head ${result.headSha} (no ranges listed)`;
   }
   return undefined;
 }
 
 /** A findings-free infrastructure report is neither publishable nor a completed review. */
-export function incompleteReviewReason(result: ReviewerResult): string | undefined {
-  const coverageReason = coverageGapReason(result);
+export function incompleteReviewReason(result: ReviewerResult, expected?: ExpectedCoverage): string | undefined {
+  const coverageReason = coverageGapReason(result, expected);
   if (coverageReason) return coverageReason;
   if (result.findings.length) return undefined;
   return [
@@ -110,15 +196,15 @@ export const BARE_ESCALATE_REMAP_FINGERPRINT = "escalated-without-product-scope-
  * - any `blocking` finding forbids `approved` (remap to `changes_requested`)
  * - bare escalate is never a valid routing input (avoids Resume|Close `policy_escalation`)
  */
-export function normalizeReviewerResult(raw: ReviewerResult): ReviewerResult {
+export function normalizeReviewerResult(raw: ReviewerResult, expected?: ExpectedCoverage): ReviewerResult {
   // Infrastructure reports have no findings. Canonicalize before a bare
   // escalation can synthesize one or an approval can escape as shippable.
-  const reason = incompleteReviewReason(raw);
+  const reason = incompleteReviewReason(raw, expected);
   if (reason) {
     const { productScopeQuestion: _drop, ...rest } = raw;
     // NOT-1779: a coverage gap routes to incomplete review with empty
     // findings — partially-read evidence is never published as findings.
-    const findings = coverageGapReason(raw) ? [] : raw.findings;
+    const findings = coverageGapReason(raw, expected) ? [] : raw.findings;
     return { ...rest, verdict: "changes_requested", findings, acceptanceCriteriaAssessment: reason };
   }
 
@@ -166,9 +252,9 @@ export function normalizeReviewerResult(raw: ReviewerResult): ReviewerResult {
 
 export function parseReviewerResult(
   text: string,
-  options: { normalize?: boolean } = {}
+  options: { normalize?: boolean; expectedCoverage?: ExpectedCoverage } = {}
 ): ReviewerResult | null {
   const parsed = ReviewerResult.safeParse(sessionReport(text));
   if (!parsed.success) return null;
-  return options.normalize === false ? parsed.data : normalizeReviewerResult(parsed.data);
+  return options.normalize === false ? parsed.data : normalizeReviewerResult(parsed.data, options.expectedCoverage);
 }

@@ -7,6 +7,7 @@ import {
   planBoundedReads,
   requiredCoverageFiles,
 } from "./checkout-coverage.js";
+import { incompleteReviewReason, parseReviewerResult } from "./reviewer-result.js";
 
 const baseSha = "a".repeat(40);
 const headSha = "b".repeat(40);
@@ -47,6 +48,46 @@ test("NOT-1779: bounded reads recover a truncated tail across a context boundary
   assert.equal(restored.coverage().complete, true);
   assert.deepEqual(restored.coverage().gaps, []);
   assert.match(restored.evidence(), /tests\/test_dealer_quest_real\.py 1-537/);
+
+  // The completed ledger plus the tail finding now go through the real
+  // verdict parser validated against the pinned change: a complete
+  // verdict is reached (not incomplete review) and the line-537 finding
+  // is retained — blocking routes to changes_requested on its merits,
+  // non-blocking approves.
+  const expectedCoverage = { baseSha, headSha, files };
+  const verdict = (severity: string) =>
+    parseReviewerResult(
+      `\`\`\`json\n${JSON.stringify({
+        verdict: "approved",
+        baseSha,
+        headSha,
+        acceptanceCriteriaAssessment: "Criteria met at the pinned head.",
+        evidenceAssessment: restored.evidence(),
+        findings: [
+          {
+            fingerprint: "tail-finding",
+            severity,
+            title: "Tail defect",
+            rationale: "Only visible in the recovered tail past line 260.",
+            file: "tests/test_dealer_quest_real.py",
+            line: 537,
+          },
+        ],
+        risks: [],
+        coverage: restored.coverage(),
+      })}\n\`\`\``,
+      { expectedCoverage }
+    );
+  const blocked = verdict("blocking");
+  assert.equal(blocked?.verdict, "changes_requested");
+  assert.equal(blocked?.findings[0]?.fingerprint, "tail-finding");
+  assert.equal(blocked?.findings[0]?.line, 537);
+  assert.equal(incompleteReviewReason(blocked!, expectedCoverage), undefined);
+
+  const approved = verdict("non_blocking");
+  assert.equal(approved?.verdict, "approved");
+  assert.equal(approved?.findings[0]?.line, 537);
+  assert.equal(incompleteReviewReason(approved!, expectedCoverage), undefined);
 });
 
 test("NOT-1779: changing the head invalidates prior coverage; generated/lock/vendored stay exempt", () => {
