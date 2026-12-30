@@ -53,7 +53,9 @@ import {
   operatorVerificationRequestId,
   snapshotAcceptanceCriteria,
   snapshotExecutionContract,
+  type OperatorCriterion,
 } from "./operator-criteria.js";
+import { DEFAULT_VISUAL_QA_VIEWPORTS } from "./visual-qa.js";
 
 /** Work-item payload marker for the operator developer item (and its infra retries). */
 export const OPERATOR_ROUND_PAYLOAD_KEY = "operatorRound";
@@ -310,6 +312,62 @@ function shaMatches(reported: string | undefined, verified: string): boolean {
 }
 
 /**
+ * NOT-1802: the Visual QA capability probe (a screenshot of `about:blank`,
+ * optionally at the probe's temp path) is a capability check, not a
+ * validation command — a real capture against the app URL is not a probe.
+ */
+function isBrowserProbeCommand(command: string): boolean {
+  const c = command.toLowerCase();
+  return (
+    c.includes("--screenshot") &&
+    (c.includes("about:blank") || c.includes("dealer-visual-probe"))
+  );
+}
+
+const VISUAL_CRITERION_RE = /screenshot|visual|viewport|browser|render/i;
+const VIEWPORT_RE = /(\d{3,4})\s*[x×]\s*(\d{3,4})/g;
+
+/**
+ * NOT-1802: what a probe-only hold asks the operator to capture — the
+ * viewports named by the ticket's visual `[ci]` criterion (then any `[ci]`
+ * criterion, then the frozen criteria/contract text), normalized to `WxH`,
+ * falling back to the default Visual QA viewports.
+ */
+function visualViewportsForHold(input: {
+  acceptanceCriteria?: string;
+  executionContract?: ExecutionContractV1 | null;
+}, ciCriteria: OperatorCriterion[]): string[] {
+  const visual = ciCriteria.filter((c) =>
+    VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`)
+  );
+  const sources: string[] = [
+    ...visual.map((c) => `${c.text} ${c.commands.join(" ")}`),
+    ...ciCriteria.map((c) => `${c.text} ${c.commands.join(" ")}`),
+  ];
+  if (input.acceptanceCriteria) sources.push(input.acceptanceCriteria);
+  for (const c of input.executionContract?.acceptanceCriteria ?? []) {
+    sources.push(`${c.text} ${c.evidence ?? ""}`);
+  }
+  const found: string[] = [];
+  for (const source of sources) {
+    for (const m of source.matchAll(VIEWPORT_RE)) {
+      const vp = `${m[1]}x${m[2]}`;
+      if (!found.includes(vp)) found.push(vp);
+    }
+    if (found.length > 0) break;
+  }
+  return found.length > 0 ? found : [...DEFAULT_VISUAL_QA_VIEWPORTS];
+}
+
+/** The `[ci]` visual criterion a probe-only hold names, when the ticket has one. */
+function visualCriterionForHold(ciCriteria: OperatorCriterion[]): string | null {
+  const hit = ciCriteria.find((c) => VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`));
+  if (!hit) return null;
+  // The hold never names a probe command line, even if a criterion quoted one.
+  return /chromium --headless|--screenshot/i.test(hit.text) ? null : hit.text.trim() || null;
+}
+
+/**
  * Decides what the coordinator may do with an operator handoff. Only a report that
  * classifies every carried finding, leaves no blocker unresolved, passed local
  * validation and names the exact verified head may proceed toward a merge.
@@ -560,6 +618,33 @@ export function evaluateOperatorHandoff(input: {
     .filter((c) => isCiOwnedCommand(c.command, ciCriteria))
     .map((c) => ({ ...c, headSha: input.verifiedHeadSha }));
   const heldCommands = unavailableCommands.filter((c) => !isCiOwnedCommand(c.command, ciCriteria));
+  // NOT-1802: when the only held command(s) are the browser capability probe,
+  // the probe verifies nothing — the hold names the visual criterion (what to
+  // capture, at which viewports) and the exact head, never the probe line.
+  if (heldCommands.length > 0 && heldCommands.every((c) => isBrowserProbeCommand(c.command))) {
+    const headSha = input.verifiedHeadSha;
+    const viewports = visualViewportsForHold(input, ciCriteria);
+    const list = viewports.join(", ");
+    const criterionText = visualCriterionForHold(ciCriteria);
+    const criterionPhrase = criterionText ? `the visual criterion "${criterionText}"` : "the visual criterion";
+    const reason =
+      `Operator round held: browser capture is unavailable in the sandbox, so ${criterionPhrase} ` +
+      `still needs screenshots at ${list} at head ${headSha}.`;
+    return {
+      kind: "hold",
+      reason,
+      question:
+        `${reason} Capture screenshots at ${list} at head ${headSha} outside the sandbox ` +
+        `and attach them to verify, waive it with a reason, or request another repair round.`,
+      unavailable: {
+        commands: [
+          { command: `Capture screenshots at ${list}`, summary: "browser capture unavailable in the sandbox" },
+        ],
+        headSha,
+      },
+      ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
+    };
+  }
   if (heldCommands.length > 0) {
     const headSha = input.verifiedHeadSha;
     const list = heldCommands.map((c) => `${c.command} (${c.summary})`).join("; ");

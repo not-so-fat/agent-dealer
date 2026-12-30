@@ -39,6 +39,7 @@ import path from "node:path";
 import type { Runtime } from "@agent-dealer/shared";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { getVisualQaDir } from "../paths.js";
+import type { MuseVisualQaStatus } from "../adapters/muse-visual-qa.js";
 import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 /** Worktree-relative directory carrying the worker's screenshots (transient). */
@@ -79,12 +80,33 @@ export function developerVisualQaPolicy(runtime: Runtime | string | null | undef
  * Cursor Local). One bounded probe, then the real application — never the
  * blanket no-browser assumption, and never an install/retry/sandbox-weakening
  * loop: the sandbox has no network and a failed capability is reported once.
+ *
+ * NOT-1802: `headlessShell` is the existing resolver verdict
+ * (`checkMuseVisualQa` in adapters/muse-visual-qa.ts — reused, not duplicated).
+ * When it resolves a pre-installed Playwright headless shell, the probe names
+ * that binary and its launch flags instead of a bare `chromium` that may not
+ * exist on the host. When no shell resolves (or no verdict is supplied), the
+ * section is exactly the long-standing generic probe wording.
  */
-export function capableDeveloperVisualQaPromptSection(): string[] {
+export function capableDeveloperVisualQaPromptSection(
+  headlessShell?: MuseVisualQaStatus | null
+): string[] {
+  const probeExample =
+    headlessShell?.usable && headlessShell.binary
+      ? (() => {
+          const flags = (headlessShell.args?.length
+            ? headlessShell.args
+            : ["--screenshot=<png>", "--window-size=800,600"]
+          )
+            .map((a) => a.replace("<png>", "/tmp/dealer-visual-probe.png"))
+            .join(" ");
+          return `\`${headlessShell.binary} ${flags} about:blank\``;
+        })()
+      : `\`chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank\``;
   return [
     `## Visual QA (in-session browser verification)`,
     `This runtime can usually launch a headless browser and serve the app on loopback — verify UI-visible work in-session instead of assuming visual QA is unavailable.`,
-    `- First run ONE bounded capability probe: launch headless Chromium once (for example \`chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank\`, or the runtime's installed equivalent) and confirm the app can listen on loopback. If either fails, stop PROBING only — the probe is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability, then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A failed probe is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
+    `- First run ONE bounded capability probe: launch headless Chromium once (for example ${probeExample}, or the runtime's installed equivalent) and confirm the app can listen on loopback. If either fails, stop PROBING only — the probe is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability, then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A failed probe is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
     `- When capable, run the REAL backend and frontend from this worktree at the current HEAD and exercise the affected interaction, not just a static route. Use mocks only when an acceptance criterion explicitly permits them, and say so in the receipt.`,
     `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory — never commit it.`,
     `- A new commit invalidates earlier rendered evidence: capture at the final HEAD and name it in the receipt (\`git rev-parse HEAD\`).`,

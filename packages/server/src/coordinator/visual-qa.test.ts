@@ -19,6 +19,7 @@ import {
   type ParsedVisualQaReceipt,
   type VisualQaRecord,
 } from "./visual-qa.js";
+import { checkMuseVisualQa } from "../adapters/muse-visual-qa.js";
 
 const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
@@ -94,6 +95,57 @@ test("NOT-381: capable section requires one bounded probe, the real app, default
   assert.match(text, /capability:/);
   assert.match(text, /Visual QA: not_required/);
   assert.doesNotMatch(text, /--yolo/);
+});
+
+// NOT-1802: capable runtimes reuse the Playwright headless-shell resolver.
+// With a fake cache holding two revisions, the prompt names the newest (1260)
+// binary and its launch flags; with no cache and no override it keeps today's
+// probe / unavailable wording.
+test("NOT-1802: capable prompt names the newest resolved headless shell and its flags", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visualqa-capable-home-"));
+  try {
+    let newest = "";
+    for (const version of ["1255", "1260"]) {
+      const binary = path.join(
+        home,
+        ".cache",
+        "ms-playwright",
+        `chromium_headless_shell-${version}`,
+        "chrome-headless-shell-linux64",
+        "chrome-headless-shell"
+      );
+      fs.mkdirSync(path.dirname(binary), { recursive: true });
+      fs.writeFileSync(binary, "fake-shell");
+      newest = binary;
+    }
+    const status = checkMuseVisualQa({ env: { HOME: home } });
+    assert.equal(status.usable, true);
+    assert.equal(status.binary, newest);
+    const text = capableDeveloperVisualQaPromptSection(status).join("\n");
+    assert.ok(text.includes(newest), "prompt names the 1260 binary");
+    assert.doesNotMatch(text, /chromium_headless_shell-1255/);
+    assert.match(text, /--screenshot=\/tmp\/dealer-visual-probe\.png/);
+    assert.match(text, /--window-size=\d+,\d+/);
+    assert.match(text, /about:blank/);
+    assert.match(text, /ONE bounded capability probe/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("NOT-1802: capable prompt with no shell keeps today's probe and unavailable wording", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visualqa-capable-empty-"));
+  try {
+    const status = checkMuseVisualQa({ env: { HOME: home }, exists: () => false });
+    assert.equal(status.usable, false);
+    const text = capableDeveloperVisualQaPromptSection(status).join("\n");
+    assert.match(text, /chromium --headless --screenshot=\/tmp\/dealer-visual-probe\.png --window-size=800,600 about:blank/);
+    assert.match(text, /Record `unavailable` with the concrete failed capability/);
+    assert.match(text, /never a gate on the ticket/);
+    assert.match(text, /Visual QA: unavailable/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 // Parsing.

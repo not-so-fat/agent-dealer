@@ -1394,6 +1394,39 @@ test("the same unavailable command under an [agent]/[operator] criterion, or no 
   }
 });
 
+test("NOT-1802: a report whose only unavailable command is the browser probe holds naming the visual criterion, its viewports and the head — never the probe command", () => {
+  const probe = "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank";
+  const report = unavailableReport([{ command: probe, summary: "chromium binary is not installed" }]);
+  const criterion =
+    "- [ ] Capture screenshots of the quest board at 1440×900 and 390×844 for the tack panel [ci]";
+  const decision = evaluate(report, { acceptanceCriteria: criterion });
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.ok(decision.unavailable, "hold is an operator_verification hold");
+    assert.equal(decision.unavailable.headSha, HEAD);
+    assert.match(decision.question, /1440/);
+    assert.match(decision.question, /390/);
+    assert.match(decision.question, /844/);
+    assert.ok(decision.question.includes(HEAD), "question names the exact head");
+    assert.match(decision.question, /screenshot/i);
+    assert.doesNotMatch(decision.question, /chromium --headless/);
+    assert.doesNotMatch(decision.reason, /chromium --headless/);
+    assert.doesNotMatch(
+      decision.unavailable.commands.map((c) => c.command).join("; "),
+      /chromium --headless/
+    );
+  }
+  // No visual criterion on the ticket: the default viewports are named instead.
+  const fallback = evaluate(report, {});
+  assert.equal(fallback.kind, "hold");
+  if (fallback.kind === "hold") {
+    assert.match(fallback.question, /1440x900/);
+    assert.match(fallback.question, /390x800/);
+    assert.ok(fallback.question.includes(HEAD));
+    assert.doesNotMatch(fallback.question, /chromium --headless/);
+  }
+});
+
 test("one CI-owned and one other unavailable command holds naming only the other command", () => {
   const otherCmd = "npm run probe:postgres -- --pg-url disposable-instance";
   const decision = evaluate(
