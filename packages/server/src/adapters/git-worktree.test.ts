@@ -2249,6 +2249,10 @@ test("NOT-1251: listChangedFiles includes both sides of a rename and deletions",
     git(dir, "add", ".");
     git(dir, "commit", "-q", "-m", "delete multi-line and grow mod-multi");
     const multiHead = git(dir, "rev-parse", "HEAD");
+    // An invalid base must not look like an addition with zero base lines.
+    await assert.rejects(changedCoverageLineCounts({
+      worktreePath: dir, baseSha: "missing-base", headSha: multiHead, paths: ["mod-multi.txt"],
+    }), /missing-base/);
     const multiCounts = await changedCoverageLineCounts({
       worktreePath: dir,
       baseSha: multiBase,
