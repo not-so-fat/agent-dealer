@@ -97,7 +97,7 @@ import { getAgent } from "../repository/agents.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
 import { getActiveWorkerSessionForIssue, getWorkerSession } from "../repository/worker-sessions.js";
 import { getDb } from "../db/index.js";
-import { getIssue, incrementIssueCiAttempts, incrementIssueRound, transitionIssue } from "../repository/issues.js";
+import { getIssue, incrementIssueCiAttempts, incrementIssueRound, isOperatorPaused, operatorPauseReasonForIssue, transitionIssue } from "../repository/issues.js";
 import {
   cancelWorkItem,
   enqueueWorkItem,
@@ -730,6 +730,9 @@ export function queueConflictRepairRound(input: {
   return getDb().transaction(() => {
     const current = getIssue(input.issueId);
     if (!current) return null;
+    // NOT-1780: an operator hold is honored before anything is superseded or
+    // queued — the pending item and open actions stay exactly as parked.
+    if (isOperatorPaused(current)) return null;
     const baseAdvanced = input.entry === "base_advanced";
     const developerStage =
       input.entry === "checks_wait" ||
@@ -915,6 +918,8 @@ export function queuePostSyncCiRepairRound(input: {
   return getDb().transaction(() => {
     const current = getIssue(input.issueId);
     if (!current) return null;
+    // NOT-1780: never queue a repair round behind an operator hold.
+    if (isOperatorPaused(current)) return null;
     const active = getActiveWorkflowInstance(input.issueId);
     if (!active || active.id !== input.instanceId) return null;
     // Dedupe: this exact synced head already queued its one repair round.
@@ -1072,8 +1077,10 @@ export const BASE_ADVANCED_STATUSES: IssueStatus[] = [
   "needs_human",
 ];
 
-/** No leased item, no running worker session, and the caller's guard has no objection. */
+/** No leased item, no running worker session, no operator hold (NOT-1780),
+ * and the caller's guard has no objection. */
 function siblingIdle(issueId: string, guard?: () => string | null): boolean {
+  if (isOperatorPaused(issueId)) return false;
   if (listWorkItemsForIssue(issueId).some((w) => w.status === "leased")) return false;
   if (getActiveWorkerSessionForIssue(issueId)) return false;
   return !guard?.();
@@ -1643,6 +1650,18 @@ export async function runMergeConflictSync(opts: {
       evidence: escalationEvidence,
     };
   };
+
+  // NOT-1780: an operator-paused issue is never synced — no checkout, no
+  // merge, no push, and (via the queue guards below) no superseded step, on
+  // any entry. The base may advance any number of times; the saved step
+  // stays parked until an explicit resume.
+  const pauseReason = (() => {
+    const held = getIssue(opts.issueId);
+    return held ? operatorPauseReasonForIssue(held) : null;
+  })();
+  if (pauseReason !== null) {
+    return skip(`issue is paused by the operator: ${pauseReason}`);
+  }
 
   // The conflict-repair round already ran for this episode and the merge still
   // conflicts — escalate once with the file list, never sync again. NOT-976: a

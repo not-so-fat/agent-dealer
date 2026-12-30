@@ -24,6 +24,11 @@ export const WorkflowEventType = z.enum([
    * source, external id/label, and previous/new task-text digests — never the
    * full description. Emitted transactionally with the reload. */
   "issue.source_reloaded",
+  /** NOT-1780: operator parked an idle issue with a reason (payload: reason,
+   * parkedBy). The status never moves — the hold is the only change. */
+  "issue.operator_parked",
+  /** NOT-1780: the operator hold was cleared (payload: reason, resumedBy). */
+  "issue.operator_resumed",
   "workflow.started",
   "worker.started",
   "worker.completed",

@@ -30,7 +30,7 @@ import {
 import { isApiRequestAuthorized, resolveApiToken } from "../config/remote-auth.js";
 import { listHumanActionsForIssue, listOpenHumanActions } from "../repository/human-actions.js";
 import { listFindingsForIssue } from "../repository/findings.js";
-import { abortIssueAsync, applyAutoMergePolicyUpdate, applyParkedEdit, autoMergePolicyEditability, canEditParkedIssue, capWaitForIssue, checkIssueReadiness, closeReadyIssue, diffTaskSnapshotFromLive, parkCapWait, parkedEditableFields, parkedEditableFieldsLabel } from "../coordinator/commands.js";
+import { abortIssueAsync, applyAutoMergePolicyUpdate, applyParkedEdit, autoMergePolicyEditability, canEditParkedIssue, capWaitForIssue, checkIssueReadiness, closeReadyIssue, diffTaskSnapshotFromLive, parkCapWait, parkIssueWithReason, resumeParkedIssue, parkedEditableFields, parkedEditableFieldsLabel } from "../coordinator/commands.js";
 import { deleteDealerIssue } from "../coordinator/delete-issue.js";
 import { getAgent, reviewerAssignmentError } from "../repository/agents.js";
 import {
@@ -111,6 +111,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       status: IssueStatus;
       currentOwner: string;
       currentIntent: string | null;
+      operatorPauseReason?: string | null;
       updatedAt: string;
     }) => ({
       id: issue.id,
@@ -118,6 +119,7 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       status: issue.status,
       currentOwner: issue.currentOwner,
       currentIntent: issue.currentIntent,
+      operatorPauseReason: issue.operatorPauseReason ?? null,
       updatedAt: issue.updatedAt,
       hasOpenHumanAction: openActionIssueIds.has(issue.id),
       operatorParentId: operatorParents.get(issue.id) ?? null,
@@ -678,11 +680,38 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
    */
   app.post("/api/issues/:id/park", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const body = (req.body ?? {}) as { parkedBy?: string };
+    const body = (req.body ?? {}) as { parkedBy?: string; reason?: unknown };
     const parkedBy = typeof body.parkedBy === "string" && body.parkedBy.trim() ? body.parkedBy.trim() : "human";
+    // NOT-1780: a supplied reason is the operator hold — park any idle issue
+    // until an explicit resume, touching nothing else. No reason keeps the
+    // NOT-358 usage-cap park exactly as before (including agent swap on the
+    // resumed round). A supplied-but-blank reason is a client error, never a
+    // silent fall-through to the cap park.
+    if (body.reason !== undefined) {
+      if (typeof body.reason !== "string" || !body.reason.trim()) {
+        return reply.status(400).send({ error: "A nonblank reason is required to park an issue for a human" });
+      }
+      const result = parkIssueWithReason(id, body.reason, parkedBy);
+      if (!result.ok) return reply.status(result.code).send({ error: result.error });
+      return result.issue;
+    }
     const result = parkCapWait(id, parkedBy);
     if (!result.ok) return reply.status(result.code).send({ error: result.error });
     return { ...getIssue(id)!, humanActionId: result.humanActionId };
+  });
+
+  /**
+   * NOT-1780: clear the operator hold from the paused area. Only the hold is
+   * cleared — the saved step (queue place, pending work, open human actions)
+   * is preserved for its own normal progression / Resume. Idempotent.
+   */
+  app.post("/api/issues/:id/resume-park", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { resumedBy?: string };
+    const resumedBy = typeof body.resumedBy === "string" && body.resumedBy.trim() ? body.resumedBy.trim() : "human";
+    const result = resumeParkedIssue(id, resumedBy);
+    if (!result.ok) return reply.status(result.code).send({ error: result.error });
+    return { ...result.issue, clearedReason: result.clearedReason };
   });
 
   app.post("/api/issues/:id/abort", async (req, reply) => {

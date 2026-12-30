@@ -46,7 +46,7 @@ import {
 } from "../adapters/git-worktree.js";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
 import { getDb } from "../db/index.js";
-import { getIssue, listIssues } from "../repository/issues.js";
+import { getIssue, listIssues, operatorPauseReasonForIssue } from "../repository/issues.js";
 import { getActiveWorkerSessionForIssue } from "../repository/worker-sessions.js";
 import { listWorkItemsForIssue } from "../repository/work-items.js";
 import { appendWorkflowEvent, getActiveWorkflowInstance } from "../repository/workflow-events.js";
@@ -175,6 +175,12 @@ async function scanSibling(
   const instance = getActiveWorkflowInstance(sibling.id);
   if (!issue || !instance || !SIBLING_STATUSES.includes(issue.status)) {
     return { action: "skipped", detail: { reason: "issue is no longer open" } };
+  }
+  // NOT-1780: an operator-paused sibling is not even probed — the hold is
+  // honored before any sync, supersede, or repair can be considered.
+  const pauseReason = operatorPauseReasonForIssue(issue);
+  if (pauseReason !== null) {
+    return { action: "skipped", detail: { reason: `operator paused: ${pauseReason}` } };
   }
   const branch = issue.branch!;
   const prNumber = issue.prNumber!;
@@ -329,6 +335,7 @@ async function scanSibling(
 function siblingDrift(expected: Issue, instanceId: string): string | null {
   const now = getIssue(expected.id);
   if (!now) return "issue no longer exists";
+  if (operatorPauseReasonForIssue(now) !== null) return "issue is operator-paused";
   if (!SIBLING_STATUSES.includes(now.status)) return `issue left its open stage (now ${now.status})`;
   if (getActiveWorkflowInstance(expected.id)?.id !== instanceId) return "its workflow instance is no longer active";
   if (
