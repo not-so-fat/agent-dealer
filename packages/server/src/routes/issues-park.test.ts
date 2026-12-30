@@ -360,6 +360,95 @@ test("the existing action Resume itself clears the hold and queues exactly one n
   }
 });
 
+test("special human actions (blocked_by_closed_blocker, muse_capability) cannot be dismissed while paused", async () => {
+  const app = await buildApp();
+  try {
+    // blocked_by_closed_blocker: resolving it records the operator's recovery
+    // and dismisses the decision — while parked it must refuse 409, open.
+    const blockedIssueId = await createIssueViaApi(app, "Blocked sibling", { enqueue: false });
+    const blockedAction = createHumanAction({
+      issueId: blockedIssueId,
+      actionType: "blocked_by_closed_blocker",
+      reason: "Blocked by a closed issue",
+      question: "Re-run the blocker, or drop the blocks relation?",
+      responseOptions: [
+        { choice: "rerun_blocker", label: "I re-ran the blocker" },
+        { choice: "drop_blocks_relation", label: "I dropped the blocks relation in Linear" },
+      ],
+    });
+    assert.equal((await parkWithReason(app, blockedIssueId)).statusCode, 200);
+
+    const blockedRefused = resolveHumanActionAndAdvance(blockedAction.id, "operator", "rerun_blocker");
+    assert.equal(blockedRefused.ok, false, JSON.stringify(blockedRefused));
+    if (!blockedRefused.ok) {
+      assert.equal(blockedRefused.code, 409);
+      assert.match(blockedRefused.error, /paused/);
+    }
+    assert.equal(
+      listHumanActionsForIssue(blockedIssueId).find((a) => a.id === blockedAction.id)?.status,
+      "open",
+      "the dead-blocker decision survives the park untouched"
+    );
+    assert.equal(getIssue(blockedIssueId)!.operatorPauseReason, REASON, "the hold survives the refused dismissal");
+
+    const blockedResumed = await app.inject({
+      method: "POST",
+      url: `/api/issues/${blockedIssueId}/resume-park`,
+      payload: {},
+    });
+    assert.equal(blockedResumed.statusCode, 200);
+    const blockedProceeded = resolveHumanActionAndAdvance(blockedAction.id, "operator", "rerun_blocker");
+    assert.equal(blockedProceeded.ok, true, JSON.stringify(blockedProceeded));
+    assert.equal(
+      listHumanActionsForIssue(blockedIssueId).find((a) => a.id === blockedAction.id)?.status,
+      "resolved",
+      "after Resume the same choice resolves exactly once"
+    );
+
+    // muse_capability: acknowledging dismisses the escalation — while parked
+    // it must refuse 409, open, with the hold intact.
+    const museIssueId = await createIssueViaApi(app, "Muse sibling", { enqueue: false });
+    const museAction = createHumanAction({
+      issueId: museIssueId,
+      actionType: "muse_capability",
+      reason: "Muse capability unverified",
+      question: "Acknowledge to admit developers anyway?",
+      evidence: { kind: "unverified", version: "0.0.0-park-test", from: null, detail: "probe inconclusive", durationMs: null, capability: "developer sessions" },
+      responseOptions: [{ choice: "acknowledge", label: "Acknowledge" }],
+    });
+    assert.equal((await parkWithReason(app, museIssueId)).statusCode, 200);
+
+    const museRefused = resolveHumanActionAndAdvance(museAction.id, "operator", "acknowledge");
+    assert.equal(museRefused.ok, false, JSON.stringify(museRefused));
+    if (!museRefused.ok) {
+      assert.equal(museRefused.code, 409);
+      assert.match(museRefused.error, /paused/);
+    }
+    assert.equal(
+      listHumanActionsForIssue(museIssueId).find((a) => a.id === museAction.id)?.status,
+      "open",
+      "the capability escalation survives the park untouched"
+    );
+    assert.equal(getIssue(museIssueId)!.operatorPauseReason, REASON, "the hold survives the refused dismissal");
+
+    const museResumed = await app.inject({
+      method: "POST",
+      url: `/api/issues/${museIssueId}/resume-park`,
+      payload: {},
+    });
+    assert.equal(museResumed.statusCode, 200);
+    const museProceeded = resolveHumanActionAndAdvance(museAction.id, "operator", "acknowledge");
+    assert.equal(museProceeded.ok, true, JSON.stringify(museProceeded));
+    assert.equal(
+      listHumanActionsForIssue(museIssueId).find((a) => a.id === museAction.id)?.status,
+      "resolved",
+      "after Resume the acknowledgement resolves exactly once"
+    );
+  } finally {
+    await app.close();
+  }
+});
+
 test("a racing start and park cannot both succeed: the loser refuses, nothing starts", async () => {
   const app = await buildApp();
   try {
