@@ -8,7 +8,7 @@
 //
 // Lifted from archive/not-57-full-p0-slice and extended with role-aware creation,
 // safe (non-destructive) removal, and leftover inspection for crash recovery.
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -923,118 +923,6 @@ export async function listChangedFiles(opts: {
     }
   }
   return paths;
-}
-
-/**
- * Stream-count the lines of `path` at `ref` (`git cat-file blob ref:path`), never
- * buffering the whole blob — a buffered read silently fails past its
- * output cap and must never be read back as "0 lines". A final line
- * without a trailing newline still counts. When the show fails, existence
- * at the ref is probed separately (`ls-tree`) so "absent" (deleted /
- * renamed away) stays distinguishable from "present but unreadable".
- */
-async function countLinesAtRef(
-  worktreePath: string,
-  ref: string,
-  path: string
-): Promise<{ exists: boolean; lines: number; unreadable?: boolean; error?: string }> {
-  const args = ["cat-file", "blob", `${ref}:${path}`];
-  for (const observer of gitCommandObservers) observer(args, worktreePath);
-  const shown = await new Promise<{ ok: boolean; lines: number; error?: string }>((resolve) => {
-    let newlines = 0;
-    let bytes = 0;
-    let lastByte = -1;
-    let stderr = "";
-    let settled = false;
-    const done = (value: { ok: boolean; lines: number; error?: string }): void => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-    let child;
-    try {
-      child = spawn("git", args, { cwd: worktreePath });
-    } catch (err) {
-      done({ ok: false, lines: 0, error: err instanceof Error ? err.message : String(err) });
-      return;
-    }
-    child.stdout.on("data", (chunk: Buffer) => {
-      bytes += chunk.length;
-      if (chunk.length > 0) lastByte = chunk[chunk.length - 1]!;
-      for (const byte of chunk) if (byte === 0x0a) newlines++;
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 2000) stderr += chunk.toString("utf8").slice(0, 2000 - stderr.length);
-    });
-    child.on("error", (err) => done({ ok: false, lines: 0, error: err.message }));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        done({ ok: false, lines: 0, error: stderr.trim() || `git cat-file exited ${code}` });
-        return;
-      }
-      done({ ok: true, lines: newlines + (bytes > 0 && lastByte !== 0x0a ? 1 : 0) });
-    });
-  });
-  if (shown.ok) return { exists: true, lines: shown.lines };
-  // Only a successful tree lookup can prove absence. A failed lookup
-  // (e.g. missing ref) must propagate to reviewer setup.
-  const { stdout } = await git(worktreePath, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", path]);
-  return stdout && !stdout.startsWith("040000 tree ")
-    ? { exists: true, lines: 0, unreadable: true, error: shown.error }
-    : { exists: false, lines: 0 };
-}
-
-export interface CoverageLineCount {
-  path: string;
-  headLines: number;
-  baseLines: number;
-  /** Absent at the head (deleted, or the old side of a rename). */
-  deleted: boolean;
-  /** Present at a required side but its line count could not be read. */
-  unreadable?: boolean;
-}
-
-/**
- * NOT-1779: line counts for the given changed paths at BOTH pinned refs,
- * for the coordinator-side coverage expectation the reviewer verdict is
- * validated against. A path absent at the head carries its base count
- * (`deleted: true`) so a deleted file gets bounded BASE-side coverage
- * instead of vanishing; a path present at a required side whose count
- * cannot be read is `unreadable` (retained explicitly, fail closed) —
- * never silently zeroed. A path absent at both refs is likewise
- * unreadable rather than assumed deleted.
- */
-export async function changedCoverageLineCounts(opts: {
-  worktreePath: string;
-  baseSha: string;
-  headSha: string;
-  paths: readonly string[];
-}): Promise<CoverageLineCount[]> {
-  const results: CoverageLineCount[] = [];
-  for (const path of opts.paths) {
-    const head = await countLinesAtRef(opts.worktreePath, opts.headSha, path);
-    const base = await countLinesAtRef(opts.worktreePath, opts.baseSha, path);
-    if (head.exists) {
-      results.push({
-        path,
-        headLines: head.unreadable ? 0 : head.lines,
-        baseLines: base.exists && !base.unreadable ? base.lines : 0,
-        deleted: false,
-        ...(head.unreadable || base.unreadable ? { unreadable: true } : {}),
-      });
-    } else if (base.exists) {
-      results.push({
-        path,
-        headLines: 0,
-        baseLines: base.unreadable ? 0 : base.lines,
-        deleted: true,
-        ...(base.unreadable ? { unreadable: true } : {}),
-      });
-    } else {
-      results.push({ path, headLines: 0, baseLines: 0, deleted: false, unreadable: true });
-    }
-  }
-  return results;
 }
 
 /** Commit message for a timeout salvage tip (NOT-145). */
