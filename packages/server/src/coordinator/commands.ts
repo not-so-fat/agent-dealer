@@ -2846,6 +2846,17 @@ function applyOperatorHandoff(
     acceptanceCriteria: snapshotAcceptanceCriteria(issue),
     executionContract: snapshotExecutionContract(issue),
   });
+  // `[ci]`-owned unavailable commands are recorded on the round itself (not
+  // only on the decision/timeline) so the round record shows what was left
+  // to CI at the verified head.
+  if (
+    round &&
+    (decision.kind === "proceed" || decision.kind === "hold") &&
+    decision.deferredToCi &&
+    decision.deferredToCi.length > 0
+  ) {
+    updateOperatorRound(issue.id, { deferredToCi: decision.deferredToCi });
+  }
   // NOT-1008: a repairable report error (missing/invalid disposition, duplicate or
   // unknown fingerprints) re-asks the operator once on the same branch/head instead
   // of holding a finished PR for a human. No runtime here resumes a finished

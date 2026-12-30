@@ -16,6 +16,7 @@ const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agen
 const { createIssue, getIssue } = await import("../repository/issues.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listWorkflowEventsForIssue } = await import("../repository/workflow-events.js");
+const { getOperatorRoundForIssue } = await import("../repository/operator-rounds.js");
 const { claimWorkItem } = await import("../repository/work-items.js");
 const { startWorkflow, applyCompletion } = await import("./commands.js");
 const { ReviewerResult } = await import("./reviewer-result.js");
@@ -155,6 +156,12 @@ function deferredToCiOnTimeline(issueId: string) {
   return payload.deferredToCi;
 }
 
+function deferredToCiOnRound(issueId: string) {
+  const round = getOperatorRoundForIssue(issueId);
+  assert.ok(round, "operator round persisted");
+  return round!.deferredToCi;
+}
+
 test("CI-owned unavailable command: no needs_human at handoff, merges when the final-head PR checks succeed", async () => {
   setReadyCiGateForTests(async () => ({ kind: "proceed" as const, headSha: HEAD2, waited: true }));
   const { issueId, result } = await runOperatorHandoff();
@@ -172,6 +179,9 @@ test("CI-owned unavailable command: no needs_human at handoff, merges when the f
     "the round never held"
   );
   assert.deepEqual(deferredToCiOnTimeline(issueId), [
+    { command: CI_CMD, summary: CI_SUMMARY, headSha: HEAD2 },
+  ]);
+  assert.deepEqual(deferredToCiOnRound(issueId), [
     { command: CI_CMD, summary: CI_SUMMARY, headSha: HEAD2 },
   ]);
 });
@@ -193,6 +203,9 @@ test("CI-owned unavailable command: does not merge when the final-head PR checks
   assert.equal(actions[0]!.actionType, "policy_escalation", "no operator_verification action for the CI-owned command");
   assert.match(actions[0]!.reason, /CI failed/);
   assert.deepEqual(deferredToCiOnTimeline(issueId), [
+    { command: CI_CMD, summary: CI_SUMMARY, headSha: HEAD2 },
+  ]);
+  assert.deepEqual(deferredToCiOnRound(issueId), [
     { command: CI_CMD, summary: CI_SUMMARY, headSha: HEAD2 },
   ]);
 });

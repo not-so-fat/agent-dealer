@@ -824,6 +824,12 @@ async function finalizeOperatorRoundOnce(issueId: string): Promise<OperatorFinal
   // (follow_ups_filed below) so the handoff shows what was left to CI.
   const deferredToCi: OperatorDeferredToCiCommand[] =
     decision.kind === "proceed" || decision.kind === "hold" ? (decision.deferredToCi ?? []) : [];
+  // Persist them on the round record too (re-evaluated here on filing replay
+  // or recovery), so getOperatorRoundForIssue carries the deferred list
+  // alongside the timeline event.
+  if (deferredToCi.length > 0) {
+    updateOperatorRound(issueId, { deferredToCi });
+  }
   // NOT-1081: an unavailable-commands hold is an otherwise-proceeding report, so
   // its follow-ups are still filed exactly once before the operator-verification
   // hold opens — verifying or waiving the commands merges the head without

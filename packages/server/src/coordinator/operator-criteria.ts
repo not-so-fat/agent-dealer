@@ -262,16 +262,52 @@ function normalizeForCommandMatch(value: string): string {
 }
 
 /**
+ * True when position `at` in the normalized haystack continues the token on
+ * that side of a match — i.e. the match is embedded in a longer command/path
+ * rather than written as its own command. Alphanumerics and `_` always
+ * continue a token; `.`, `-` and `/` continue it only when a word character
+ * follows on the far side (`install.sh.bak`, `install.sh-extra`,
+ * `foo/install.sh`), so a sentence-final period or a spaced dash in prose
+ * never counts as part of the command.
+ */
+function matchContinuesToken(haystack: string, at: number, before: boolean): boolean {
+  const ch = haystack[at];
+  if (ch === undefined) return false;
+  if (/[A-Za-z0-9_]/.test(ch)) return true;
+  // A `/` immediately before the match is a path prefix (`foo/…`, `./…`).
+  if (before && ch === "/") return true;
+  if (ch !== "." && ch !== "-" && ch !== "/") return false;
+  const far = haystack[before ? at - 1 : at + 1];
+  return far !== undefined && /[A-Za-z0-9_]/.test(far);
+}
+
+/** True when `needle` occurs in the normalized haystack as a whole command, not inside a longer token. */
+function containsCommandAsWritten(haystack: string, needle: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = haystack.indexOf(needle, from);
+    if (at < 0) return false;
+    const end = at + needle.length;
+    if (!matchContinuesToken(haystack, at - 1, true) && !matchContinuesToken(haystack, end, false)) {
+      return true;
+    }
+    from = at + 1;
+  }
+}
+
+/**
  * True when `command` (as written in the operator report) appears in one of
  * the `[ci]` criteria — the criterion text itself or its evidence/command
- * lines — ignoring surrounding backticks and whitespace differences.
+ * lines — ignoring surrounding backticks and whitespace differences, and as
+ * a whole command: a criterion naming `bash tests/install.sh.bak` does not
+ * own an unavailable `bash tests/install.sh`.
  */
 export function isCiOwnedCommand(command: string, ciCriteria: OperatorCriterion[]): boolean {
   const needle = normalizeForCommandMatch(command);
   if (!needle) return false;
   return ciCriteria.some((criterion) =>
     [criterion.text, ...criterion.commands].some((part) =>
-      normalizeForCommandMatch(part).includes(needle)
+      containsCommandAsWritten(normalizeForCommandMatch(part), needle)
     )
   );
 }

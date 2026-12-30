@@ -1437,6 +1437,30 @@ test("an escaped \\[ci\\] tag with the command in backticks is matched as CI-own
   }
 });
 
+test("a [ci] criterion naming a longer command does not own the shorter unavailable command it contains", () => {
+  const report = unavailableReport([{ command: "bash tests/install.sh", summary: "no network in the sandbox" }]);
+  const expectedReason =
+    `Operator round held: the sandbox cannot run local validation command(s) ` +
+    `bash tests/install.sh (no network in the sandbox) at head ${HEAD}.`;
+  for (const [label, acceptanceCriteria] of [
+    ["criterion names the .bak suffix", "- [ ] Run `bash tests/install.sh.bak` on a fresh host [ci]"],
+    ["criterion name extends the command token", "- [ ] Run `bash tests/install.sh-extra` on a fresh host [ci]"],
+    ["criterion prefixes the command token", "- [ ] Run `xbash tests/install.sh` on a fresh host [ci]"],
+  ] as const) {
+    const decision = evaluate(report, { acceptanceCriteria });
+    assert.equal(decision.kind, "hold", label);
+    if (decision.kind === "hold") {
+      assert.equal(decision.reason, expectedReason, label);
+      assert.deepEqual(
+        decision.unavailable,
+        { commands: [{ command: "bash tests/install.sh", summary: "no network in the sandbox" }], headSha: HEAD },
+        label
+      );
+      assert.equal(decision.deferredToCi, undefined, label);
+    }
+  }
+});
+
 test("NOT-1081: a real fail still holds as local validation failed, even alongside a paired expected_fail", () => {
   const cmd = "python -m pytest tests/test_qm_prune.py";
   const decision = evaluate({
