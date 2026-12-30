@@ -1442,6 +1442,29 @@ test("NOT-1802: a report whose only unavailable command is the browser probe hol
     assert.ok(fallback.question.includes(HEAD));
     assert.doesNotMatch(fallback.question, /chromium --headless/);
   }
+  // A real app capture that reuses the probe's output path is NOT a probe:
+  // distinguished by its target (the app URL, not about:blank), it keeps the
+  // ordinary unavailable-command hold naming the exact command.
+  const realCapture =
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 http://127.0.0.1:5173/board";
+  const realSummary = "browser unavailable in the sandbox";
+  const real = evaluate(unavailableReport([{ command: realCapture, summary: realSummary }]), {
+    acceptanceCriteria: criterion,
+  });
+  assert.equal(real.kind, "hold");
+  if (real.kind === "hold") {
+    assert.equal(
+      real.question,
+      `Operator round held: the sandbox cannot run local validation command(s) ` +
+        `${realCapture} (${realSummary}) at head ${HEAD}. ` +
+        `Run each command at head ${HEAD} outside the sandbox and paste the output ` +
+        `to verify, waive it with a reason, or request another repair round.`
+    );
+    assert.deepEqual(real.unavailable, {
+      commands: [{ command: realCapture, summary: realSummary }],
+      headSha: HEAD,
+    });
+  }
 });
 
 test("one CI-owned and one other unavailable command holds naming only the other command", () => {

@@ -315,13 +315,20 @@ function shaMatches(reported: string | undefined, verified: string): boolean {
  * NOT-1802: the Visual QA capability probe (a screenshot of `about:blank`,
  * optionally at the probe's temp path) is a capability check, not a
  * validation command — a real capture against the app URL is not a probe.
+ * Distinguished by TARGET, never by output path alone: a builder may reuse
+ * the suggested `/tmp/dealer-visual-probe.png` path for a real app capture,
+ * and that capture keeps the ordinary unavailable-command hold.
  */
 function isBrowserProbeCommand(command: string): boolean {
   const c = command.toLowerCase();
-  return (
-    c.includes("--screenshot") &&
-    (c.includes("about:blank") || c.includes("dealer-visual-probe"))
-  );
+  if (!c.includes("--screenshot")) return false;
+  // A real capture target (an app URL or local file) is never the probe,
+  // even when it reuses the probe's output path or mentions about:blank.
+  const hasRealTarget =
+    /(?:https?:\/\/|file:\/\/)/.test(c) ||
+    /(?:^|[\s'"])(?:localhost|127\.0\.0\.1)(?::|\/|\s|$)/.test(c);
+  if (hasRealTarget) return false;
+  return c.includes("about:blank") || c.includes("dealer-visual-probe");
 }
 
 const VISUAL_CRITERION_RE = /screenshot|visual|viewport|browser|render/i;
