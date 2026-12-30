@@ -32,7 +32,7 @@ import { pollPrChecksDetailed, realGithubAdapter } from "../adapters/github.js";
 import { fetchRemoteBase, listChangedFiles } from "../adapters/git-worktree.js";
 import { getDb } from "../db/index.js";
 import { latestIssueArtifact } from "../repository/artifacts.js";
-import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
+import { getIssue, isOperatorPaused, listIssues, transitionIssue } from "../repository/issues.js";
 import {
   appendWorkflowEvent,
   completeWorkflowInstance,
@@ -2193,6 +2193,18 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
   const instance = getActiveWorkflowInstance(issueId);
   if (!instance) {
     throw new Error(`finalizeAutoMerge: no active workflow for ${issueId}`);
+  }
+  // NOT-1780: an operator-paused issue never lands work — the finalize park
+  // (approval, head, instance) is preserved untouched until resumed.
+  if (isOperatorPaused(issue)) {
+    return {
+      applied: true,
+      issueStatus: issue.status,
+      nextWorkItemId: null,
+      humanActionId: null,
+      instanceCompleted: false,
+      triggerReflect: false,
+    };
   }
   if (issue.prNumber == null) {
     return escalateMergeFailure(issue, instance.id, "Reviewer approved but the issue has no PR number to merge.");

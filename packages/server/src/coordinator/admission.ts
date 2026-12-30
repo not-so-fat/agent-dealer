@@ -22,7 +22,7 @@ import { healthForAgent } from "../adapters/agent-health.js";
 import { ensureMuseCapabilityEscalation } from "../adapters/muse-capability.js";
 import { getDb } from "../db/index.js";
 import { getAgent } from "../repository/agents.js";
-import { getIssue, listIssues, transitionIssue } from "../repository/issues.js";
+import { getIssue, isOperatorPaused, listIssues, operatorPauseReasonForIssue, transitionIssue } from "../repository/issues.js";
 import {
   enqueueIssue,
   getQueuedEntryForIssue,
@@ -619,6 +619,12 @@ async function checkAgentsHealthy(issue: Issue, ctx: EligibilityContext): Promis
  * checkIssueReadiness must pass — never open product_scope_decision.
  */
 function issueReadinessRule(issue: Issue): EligibilityResult {
+  // NOT-1780: an operator hold parks the queue entry in place — it keeps its
+  // position and reads why, and admission admits nothing for it until resumed.
+  const pauseReason = operatorPauseReasonForIssue(issue);
+  if (pauseReason !== null) {
+    return { ok: false, reason: `Paused: ${pauseReason}` };
+  }
   if (!startableStatuses.has(issue.status)) {
     return { ok: false, reason: `issue status is ${issue.status} — not startable` };
   }
@@ -1052,6 +1058,18 @@ export async function startIssueViaQueue(issueId: string): Promise<StartIssueOut
   if (!startableStatuses.has(issue.status)) {
     return { state: "error", code: 409, error: `Issue is ${issue.status} — not startable` };
   }
+  // NOT-1780: Start on a paused issue starts nothing and moves nothing — a
+  // queued entry keeps its exact place and reads the pause as its wait reason.
+  const startPauseReason = operatorPauseReasonForIssue(issue);
+  if (startPauseReason !== null) {
+    const entry = getQueuedEntryForIssue(issueId);
+    if (entry) {
+      setQueueWaitReason(entry.id, `Paused: ${startPauseReason}`);
+      const queued = queueStatusForIssue(issueId);
+      if (queued) return { state: "queued", ...queued };
+    }
+    return { state: "error", code: 409, error: `Issue is paused by the operator: ${startPauseReason}` };
+  }
 
   try {
     enqueueIssue(issueId); // idempotent when it is already queued
@@ -1108,6 +1126,12 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
   }
   if (!startableStatuses.has(issue.status)) {
     return { state: "error", code: 409, error: `Issue is ${issue.status} — not startable` };
+  }
+  // NOT-1780: direct dispatch refuses while paused — nothing is enqueued,
+  // moved, or started.
+  const executePauseReason = operatorPauseReasonForIssue(issue);
+  if (executePauseReason !== null) {
+    return { state: "refused", reason: `Paused: ${executePauseReason}` };
   }
 
 

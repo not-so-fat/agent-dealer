@@ -55,6 +55,15 @@ export const Issue = z.object({
   status: IssueStatus,
   currentOwner: IssueOwner,
   currentIntent: z.string().nullable(),
+  /**
+   * NOT-1780: operator-imposed hold on an idle issue — the nonblank reason the
+   * operator saved when parking it for a human. Null/absent when not paused.
+   * The hold is orthogonal to `status`: parking never moves the issue, so
+   * branch, queue place, pending work and open human actions all survive
+   * until an explicit resume clears it. Optional so previously stored rows
+   * and existing fixtures parse unchanged.
+   */
+  operatorPauseReason: z.string().nullable().optional(),
   developerAgentId: z.string().uuid().nullable(),
   reviewerAgentId: z.string().uuid().nullable(),
   maxReviewRounds: z.number().int().min(1),

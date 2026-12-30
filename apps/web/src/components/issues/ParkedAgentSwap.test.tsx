@@ -16,7 +16,7 @@ import React from "react";
 (globalThis as { React?: unknown }).React ??= React;
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import type { AgentWithHealth, HumanAction, Issue } from "@agent-dealer/shared";
+import type { AgentWithHealth, HumanAction, Issue, WorkerSession } from "@agent-dealer/shared";
 import type { IssueDetail as WebIssueDetail } from "../../api.js";
 import IssueDetailBody, {
   AGENT_SWAP_SAVED_NOTICE,
@@ -376,10 +376,25 @@ test("a usage-cap wait shows the wait notice with a Park for human action", () =
   assert.match(html, /Waiting on usage cap/);
   assert.match(html, /five_hour limit rejected/);
   assert.match(html, /Park for human/);
+  // NOT-1780 (repair round 3): the offer above must be the NOT-358 cap Park
+  // (which cancels the wait), not the reason-based operator park — an idle
+  // cap-waiting issue must never lose the cap behavior to the new control.
+  assert.match(
+    html,
+    /cancels the wait without touching the worktree/,
+    "the visible Park is the usage-cap park while a cap wait is parkable"
+  );
+  assert.equal(
+    html.split("Park for human").length - 1,
+    1,
+    "exactly one Park offer while the cap wait owns it"
+  );
 
   // NOT-1257: an already-parked (needs_human) issue keeps the wait banner
-  // visible but must not offer a second Park action that can only 409 — the
-  // capped wait is already done; resumption is via the human action.
+  // visible but must not offer a second *cap* Park action that can only 409 —
+  // the capped wait is already done; resumption is via the human action.
+  // NOT-1780: it may still be operator-parked with a reason, so the one Park
+  // for human offer it shows is the operator-hold area below the banner.
   const parked = renderBody(
     detailFixture({
       issue: issueFixture({ status: "needs_human", currentOwner: "human" }),
@@ -394,15 +409,12 @@ test("a usage-cap wait shows the wait notice with a Park for human action", () =
   );
   assert.match(parked, /Waiting on usage cap/);
   assert.match(parked, /usage-capped until/);
-  assert.doesNotMatch(parked, /Park for human/);
-});
-
-test("no wait shows no park action", () => {
-  const idle = renderBody(
-    detailFixture({ issue: issueFixture({ status: "ready" }), humanActions: [] }),
-    agentsFixture()
+  assert.match(parked, /Park for human/, "operator park is offered for the idle needs_human issue");
+  assert.doesNotMatch(
+    parked,
+    /cancels the wait without touching the worktree/,
+    "no cap Park offered on an already-parked needs_human issue"
   );
-  assert.doesNotMatch(idle, /Park for human/);
 });
 
 test("the parked editor shows both agent selects with a Save action and the parked copy", () => {
@@ -439,4 +451,107 @@ test("the queued editor keeps its queue copy", () => {
   );
   assert.match(html, /queue position is kept/);
   assert.doesNotMatch(html, /resume continues with the new agents/);
+});
+
+function runningSessionFixture(): WorkerSession {
+  return {
+    id: "22222222-2222-4222-8222-222222222222",
+    issueId: "11111111-1111-4111-8111-111111111111",
+    role: "developer",
+    round: 1,
+    agentId: null,
+    runtime: "claude_code",
+    model: null,
+    budgetJson: null,
+    worktreePath: "/tmp/wt/issue-1",
+    inputSha: null,
+    status: "running",
+    sessionRef: null,
+    logPath: null,
+    exitCode: null,
+    deckCorrelationId: null,
+    queuedAtRunner: null,
+    errorJson: null,
+    metadataJson: null,
+    profileSnapshotJson: null,
+    processPid: null,
+    processOwner: null,
+    processStartedAt: null,
+    createdAt: "2026-09-20T09:30:00.000Z",
+    startedAt: "2026-09-20T09:31:00.000Z",
+    heartbeatAt: "2026-09-20T09:32:00.000Z",
+    completedAt: null,
+    updatedAt: "2026-09-20T09:32:00.000Z",
+  };
+}
+
+// NOT-1780: idle work offers Park for human; the reason field is revealed
+// only on demand, so the initial render carries no reason input.
+test("NOT-1780: an idle issue offers Park for human without a reason field, and shows no Paused state", () => {
+  for (const status of ["ready", "developing", "reviewing", "repairing", "final_review", "needs_human"] as const) {
+    const html = renderBody(
+      detailFixture({
+        issue: issueFixture({ status, currentOwner: status === "needs_human" ? "human" : "developer" }),
+        humanActions: status === "needs_human" ? [actionFixture()] : [],
+      }),
+      agentsFixture()
+    );
+    assert.match(html, /Park for human/, `park offered for idle ${status}`);
+    assert.doesNotMatch(html, /aria-label="Park reason"/, `no reason field before demand for ${status}`);
+    assert.doesNotMatch(html, /Paused ·/, `no paused line for ${status}`);
+  }
+});
+
+// NOT-1780: a paused issue shows the saved reason with Resume, offers no new
+// park, and the surrounding view (human action, swap box) is intact. The
+// resumed render restores the previous view.
+test("NOT-1780: a paused issue shows Paused and the reason with Resume; the resumed view is restored", () => {
+  const reason = "Waiting for upstream fix";
+  const paused = renderBody(
+    detailFixture({
+      issue: issueFixture({ operatorPauseReason: reason }),
+      humanActions: [actionFixture()],
+    }),
+    agentsFixture()
+  );
+  assert.match(paused, new RegExp(`Paused · ${reason}`), "saved reason is visible");
+  assert.match(paused, /<button[^>]*>Resume<\/button>/, "Resume offered from the paused area");
+  assert.doesNotMatch(paused, /Park for human/, "no second park offer while paused");
+  assert.doesNotMatch(paused, /aria-label="Park reason"/, "no reason field while paused");
+  assert.match(paused, /Human action needed/, "original pending decision intact");
+  assert.match(paused, /Swap the developer and\/or reviewer/, "agent swap area intact");
+
+  const resumed = renderBody(
+    detailFixture({
+      issue: issueFixture({ operatorPauseReason: null }),
+      humanActions: [actionFixture()],
+    }),
+    agentsFixture()
+  );
+  assert.doesNotMatch(resumed, /Paused ·/, "paused line gone after resume");
+  assert.match(resumed, /Park for human/, "previous idle view restored");
+  assert.match(resumed, /Human action needed/, "human action still there to resolve");
+  assert.match(resumed, /Swap the developer and\/or reviewer/, "swap area restored");
+});
+
+// NOT-1780: a running session or a terminal issue is never offered the park.
+test("NOT-1780: no Park offer while a session runs or the issue is terminal", () => {
+  const running = renderBody(
+    detailFixture({
+      issue: issueFixture({ status: "developing", currentOwner: "developer" }),
+      humanActions: [],
+      activeWorkerSession: runningSessionFixture(),
+    }),
+    agentsFixture()
+  );
+  assert.doesNotMatch(running, /Park for human/, "running session: no park offer");
+  assert.doesNotMatch(running, /Paused ·/);
+
+  for (const status of ["done", "closed"] as const) {
+    const terminal = renderBody(
+      detailFixture({ issue: issueFixture({ status }), humanActions: [] }),
+      agentsFixture()
+    );
+    assert.doesNotMatch(terminal, /Park for human/, `terminal ${status}: no park offer`);
+  }
 });

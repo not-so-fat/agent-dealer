@@ -402,6 +402,14 @@ export function migrate(): void {
     db.exec("ALTER TABLE issues ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0");
   }
 
+  // NOT-1780: operator pause hold — a nullable reason column; null means the
+  // issue is not held. Additive only, no backfill (a pre-existing row was
+  // never operator-parked).
+  const issueColsForPause = db.prepare("PRAGMA table_info(issues)").all() as Array<{ name: string }>;
+  if (!issueColsForPause.some((c) => c.name === "operator_pause_reason")) {
+    db.exec("ALTER TABLE issues ADD COLUMN operator_pause_reason TEXT");
+  }
+
   // NOT-93: Deck's own correlation id for the INTERACTION_REQUIRED response that raised a
   // deck_interaction_required action — lets a repeated signal for the same request dedupe
   // to one open action instead of piling up duplicates.

@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS issues (
   status TEXT NOT NULL,
   current_owner TEXT NOT NULL,
   current_intent TEXT,
+  operator_pause_reason TEXT,
   developer_agent_id TEXT REFERENCES agents(id),
   reviewer_agent_id TEXT REFERENCES agents(id),
   max_review_rounds INTEGER NOT NULL DEFAULT 3,

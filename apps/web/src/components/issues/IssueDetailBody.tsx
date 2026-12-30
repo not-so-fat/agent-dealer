@@ -15,6 +15,7 @@ import {
   patchIssue,
   reloadIssueSource,
   resolveHumanAction,
+  resumeParkedIssue,
   startIssue,
   type IssueDetail,
   type IssueEvidence,
@@ -412,6 +413,9 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
   /** NOT-314: required per-action result note for an operator_verification resolve —
    * the server 400s every choice without a non-empty note. */
   const [operatorNotes, setOperatorNotes] = useState<Record<string, string>>({});
+  /** NOT-1780: the operator-park reason field is revealed only on demand. */
+  const [parkReasonOpen, setParkReasonOpen] = useState(false);
+  const [parkReason, setParkReason] = useState("");
 
   const fail = (e: unknown) => onError(String(e));
 
@@ -429,6 +433,25 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
     issue.status === "needs_human" &&
     openActions.some((a) => a.actionType === "attempts_exhausted" || a.actionType === "policy_escalation");
   const hasRunningWorker = activeWorkerSession?.status === "running";
+  // NOT-1780: an operator hold parks any idle issue in place (status, queue
+  // place, pending work and open actions untouched). Offered only while no
+  // worker runs — the server 409s a park over a running session.
+  const operatorPauseReason = issue.operatorPauseReason?.trim() ? issue.operatorPauseReason.trim() : null;
+  const isOperatorPaused = operatorPauseReason !== null;
+  const canParkForHuman =
+    !isOperatorPaused &&
+    !hasRunningWorker &&
+    issue.status !== "done" &&
+    issue.status !== "closed";
+  // NOT-1780 (repair round 3): the usage-cap Park (NOT-358, no reason — it
+  // cancels the cap wait and creates the human action) is a different
+  // behavior from the reason-based operator park below. While a cap wait is
+  // actually parkable the cap button owns the Park offer and the operator
+  // area hides, so the cap behavior is never displaced by the new control;
+  // a needs_human issue keeps the reason-based offer (the cap button has
+  // nothing to cancel there, NOT-1257).
+  const showCapParkForHuman =
+    capWait != null && issue.status !== "needs_human" && !isOperatorPaused;
   const hasOpenScopeDecision = openActions.some((a) => a.actionType === "product_scope_decision");
   const hasActiveWorkflow = latestWorkflowInstance != null && latestWorkflowInstance.completedAt === null;
   // NOT-422: a product-scope pause on an active workflow is contract-editable
@@ -656,6 +679,44 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
     }
   };
 
+  // NOT-1780: park with the operator's reason. A failure (e.g. a session
+  // started elsewhere and won the race) shows the server error and refreshes
+  // to the live state instead of leaving a stale success on screen.
+  const doParkWithReason = async () => {
+    if (!parkReason.trim()) return;
+    setBusy(true);
+    onError(null);
+    try {
+      await parkIssueForHuman(issueId, parkReason.trim());
+      setParkReasonOpen(false);
+      setParkReason("");
+      refresh();
+    } catch (e) {
+      fail(e);
+      refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // NOT-1780: resume from the paused area — clears ONLY the operator hold;
+  // any open human action stays open for its own Resume.
+  const doResumeParked = async () => {
+    setBusy(true);
+    onError(null);
+    try {
+      await resumeParkedIssue(issueId);
+      setParkReasonOpen(false);
+      setParkReason("");
+      refresh();
+    } catch (e) {
+      fail(e);
+      refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const doDequeue = async () => {
     setBusy(true);
     onError(null);
@@ -856,7 +917,7 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
                 Wait until {new Date(capWait.until).toLocaleString()}
               </p>
             </div>
-            {issue.status !== "needs_human" && (
+            {showCapParkForHuman && (
               <button
                 type="button"
                 className="btn-gold px-3 py-1.5 text-xs shrink-0 disabled:opacity-50"
@@ -866,6 +927,75 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
               >
                 Park for human
               </button>
+            )}
+          </div>
+        )}
+
+        {/* NOT-1780: the operator hold, in the same Park-for-human area. While
+            paused the issue reads "Paused · <reason>" with Resume — the saved
+            step (status, queue place, pending work, open actions) is intact
+            below. While idle it offers Park for human, revealing the reason
+            field only on demand. */}
+        {isOperatorPaused && (
+          <div className="mb-4 p-3 rounded border border-amber-400/30 bg-amber-500/10 flex flex-wrap items-start justify-between gap-3">
+            <p className="text-sm text-white/85 min-w-0 flex-1 break-words">
+              Paused · {operatorPauseReason}
+            </p>
+            <button
+              type="button"
+              className="btn-gold px-3 py-1.5 text-xs shrink-0 disabled:opacity-50"
+              disabled={busy}
+              title="Clear the operator hold — the saved step continues; any open human action still needs its own decision"
+              onClick={doResumeParked}
+            >
+              Resume
+            </button>
+          </div>
+        )}
+        {!isOperatorPaused && canParkForHuman && !showCapParkForHuman && (
+          <div className="mb-4 p-3 rounded border border-white/10 bg-white/[0.03]">
+            {!parkReasonOpen ? (
+              <button
+                type="button"
+                className="font-ui-display text-xs text-cyber-teal hover:underline disabled:opacity-50"
+                disabled={busy}
+                onClick={() => setParkReasonOpen(true)}
+              >
+                Park for human
+              </button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm text-white/80">Park for human</span>
+                <input
+                  className="flex-1 min-w-40 bg-black/30 border border-white/10 rounded px-3 py-1.5 text-sm text-white/90 placeholder:text-white/30"
+                  placeholder="Reason — e.g. Waiting for upstream fix"
+                  aria-label="Park reason"
+                  value={parkReason}
+                  disabled={busy}
+                  onChange={(e) => setParkReason(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && void doParkWithReason()}
+                />
+                <button
+                  type="button"
+                  className="btn-gold px-3 py-1.5 text-xs disabled:opacity-50"
+                  disabled={busy || !parkReason.trim()}
+                  title={parkReason.trim() ? undefined : "Enter the reason this issue is parked"}
+                  onClick={doParkWithReason}
+                >
+                  Park
+                </button>
+                <button
+                  type="button"
+                  className="font-ui-display px-2 py-1.5 text-xs text-white/60 hover:text-white disabled:opacity-50"
+                  disabled={busy}
+                  onClick={() => {
+                    setParkReasonOpen(false);
+                    setParkReason("");
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
             )}
           </div>
         )}
