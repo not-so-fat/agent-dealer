@@ -63,17 +63,15 @@ import {
   parseReviewerResult,
   normalizeReviewerResult,
   ReviewerResult as ReviewerResultSchema,
-  type ExpectedCoverage,
   type ReviewerResult,
   type ReviewerVerdict,
 } from "./reviewer-result.js";
-import { requiredCoverageFiles } from "./checkout-coverage.js";
+import { renderReviewScopeDisclosure } from "./review-scope.js";
 import {
   createRoleWorktree,
   safeRemoveWorktree,
   isWorktreeClean,
   listChangedFiles,
-  changedCoverageLineCounts,
   mergeBase,
   fetchRef,
   diffShortstat,
@@ -179,8 +177,6 @@ async function acquireOrAwaitPublication(workItemId: string, leaseToken: string)
 export interface ReviewerEffectDeps {
   listChangedFiles?: typeof listChangedFiles;
   diffShortstat?: typeof diffShortstat;
-  /** NOT-1779 repair: coverage line-count seam (tests inject a failing count). */
-  coverageLineCounts?: typeof changedCoverageLineCounts;
   spawn: ReviewerSpawn;
   github: GithubAdapter;
   /** Test-only seam: fake Visual run lookup + artifact downloads so tests stage
@@ -457,7 +453,7 @@ function reviewMarker(workItemId: string): string {
   return `<!-- agent-dealer:review:${workItemId} -->`;
 }
 
-function renderReviewBody(result: ReviewerResult, marker: string): string {
+function renderReviewBody(result: ReviewerResult, marker: string, changedFiles: readonly string[] = []): string {
   const lines = [
     `**Verdict:** ${result.verdict}`,
     ``,
@@ -485,6 +481,9 @@ function renderReviewBody(result: ReviewerResult, marker: string): string {
   if (result.productScopeQuestion) {
     lines.push(``, `**Escalation — product scope question**`, result.productScopeQuestion);
   }
+  // NOT-1779 follow-up: disclose the coordinator-known scope (in scope vs
+  // generated/lock/vendored exempt). Disclosure only, never a gate.
+  if (changedFiles.length) lines.push(``, ...renderReviewScopeDisclosure(changedFiles));
   lines.push(``, `_agent-dealer automated review (base ${result.baseSha.slice(0, 8)} → head ${result.headSha.slice(0, 8)})_`, marker);
   return lines.join("\n");
 }
@@ -581,11 +580,9 @@ export async function runReviewerEffect(
   // only after publication ownership is resolved) can read the pair this
   // attempt actually staged.
   let baseSha = "";
-  // NOT-1779: coordinator-computed coverage expectation for the pinned
-  // change (set once the change set is known below) — approval of a large
-  // change is validated against it, never against the reviewer's
-  // self-report alone.
-  let expectedCoverage: ExpectedCoverage | undefined;
+  // NOT-1779 follow-up: the coordinator-listed changed paths, kept for the
+  // review-body scope disclosure (in scope / exempt) at publication.
+  let reviewChangedFiles: readonly string[] = [];
   let resolvedVisualEvidence: ResolvedReviewerVisualEvidence | undefined;
   // NOT-1578: supplemental Tack ci.yml bundle resolution for this attempt
   // (separate from the legacy gate above; never holds or releases it).
@@ -697,25 +694,11 @@ export async function runReviewerEffect(
     try {
       changedFiles = await (deps.listChangedFiles ?? listChangedFiles)(pair);
       shortstat = await (deps.diffShortstat ?? diffShortstat)(pair);
+      reviewChangedFiles = changedFiles;
     } catch (err) {
       await bestEffortRemove(repoPath, worktreePath);
       const message = err instanceof Error ? err.message : String(err);
       return { kind: "session_failed", reason: `reviewer change set could not be computed: ${message}` };
-    }
-    // NOT-1779: expected coverage for the pinned change — line counts per
-    // changed path at BOTH refs (deleted paths carry their base count for
-    // bounded base-side coverage; unreadable counts stay explicit uncovered
-    // paths in the expectation). If the counts cannot be computed at all,
-    // fail the review setup like a change-set failure above — never proceed
-    // without an expectation, or approval would rest on the reviewer's
-    // self-report alone.
-    try {
-      const counts = await (deps.coverageLineCounts ?? changedCoverageLineCounts)({ worktreePath, baseSha, headSha, paths: changedFiles });
-      expectedCoverage = { baseSha, headSha, files: requiredCoverageFiles(counts) };
-    } catch (err) {
-      await bestEffortRemove(repoPath, worktreePath);
-      const message = err instanceof Error ? err.message : String(err);
-      return { kind: "session_failed", reason: `reviewer coverage line counts could not be computed: ${message}` };
     }
     // NOT-1087 repair round 3: the raw visual-review requirement is computed
     // here (changed files plus the screenshots-mention trigger) and handed
@@ -1192,7 +1175,7 @@ export async function runReviewerEffect(
       }
     };
 
-    let parsed = parseReviewerResult(spawned.transcript, { expectedCoverage });
+    let parsed = parseReviewerResult(spawned.transcript);
     if (!parsed) {
       // NOT-1548: the turn exited cleanly (non-zero/timeout returned above)
       // with no parseable verdict — e.g. a Cursor ask-mode reviewer that
@@ -1255,7 +1238,7 @@ export async function runReviewerEffect(
         author: "system",
         blobPath: followUpSpawned.logPath,
       });
-      parsed = parseReviewerResult(followUpSpawned.transcript, { expectedCoverage });
+      parsed = parseReviewerResult(followUpSpawned.transcript);
       if (!parsed) {
         // Both turns ended without a verdict: exactly one infra attempt
         // with reason reviewer_no_verdict, never a second attempt and
@@ -1332,7 +1315,7 @@ export async function runReviewerEffect(
     }
 
     // Never publish an infrastructure report as a GitHub change request.
-    if (incompleteReviewReason(result, expectedCoverage)) {
+    if (incompleteReviewReason(result)) {
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "verdict", result };
     }
@@ -1350,7 +1333,7 @@ export async function runReviewerEffect(
       // attempt, or the winner itself failed) has nothing safe to report — escalate.
       if (claim.row?.state === "published" && claim.row.resultJson) {
         const winnerParsed = ReviewerResultSchema.parse(JSON.parse(claim.row.resultJson));
-        const winner = normalizeReviewerResult(winnerParsed, expectedCoverage);
+        const winner = normalizeReviewerResult(winnerParsed);
         // NOT-1087 operator round: this attempt's own pre-spawn resolution
         // record may be the latest `visual_evidence` row now, sitting on top
         // of the winner's post-verdict hold/judged record. Re-persist the
@@ -1370,7 +1353,7 @@ export async function runReviewerEffect(
     const marker = reviewMarker(workItem.id);
     const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-review-body-"));
     const bodyFilePath = path.join(bodyDir, "body.md");
-    fs.writeFileSync(bodyFilePath, renderReviewBody(result, marker));
+    fs.writeFileSync(bodyFilePath, renderReviewBody(result, marker, reviewChangedFiles));
     const published = await deps.github.publishReview({
       cwd: worktreePath,
       number: issue.prNumber,

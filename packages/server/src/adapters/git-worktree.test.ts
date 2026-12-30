@@ -27,7 +27,6 @@ const {
   commitsAhead,
   diffShortstat,
   listChangedFiles,
-  changedCoverageLineCounts,
   findWorktreeForBranch,
   resolveDeveloperWorktree,
   worktreesRoot,
@@ -2215,62 +2214,12 @@ test("NOT-1251: listChangedFiles includes both sides of a rename and deletions",
     assert.ok(afterDelete.includes("keep.txt"), `deleted path must be listed, got: ${afterDelete.join(", ")}`);
 
     // Modification and identical SHAs behave as before.
-    fs.writeFileSync(path.join(dir, "new.test.ts"), "export const x = 2;");
+    fs.writeFileSync(path.join(dir, "new.test.ts"), "export const x = 2;\n");
     git(dir, "add", ".");
     git(dir, "commit", "-q", "-m", "modify");
     const modified = git(dir, "rev-parse", "HEAD");
     assert.deepEqual(await listChangedFiles({ worktreePath: dir, baseSha: deleted, headSha: modified }), ["new.test.ts"]);
     assert.deepEqual(await listChangedFiles({ worktreePath: dir, baseSha: modified, headSha: modified }), []);
-
-    // NOT-1779 repair: coverage line counts keep every side recoverable —
-    // a deleted (or renamed-away) path carries its BASE line count instead
-    // of collapsing to 0, and a final line without a trailing newline
-    // still counts as a line.
-    const renameCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: base, headSha: renamed, paths: afterRename });
-    assert.deepEqual(renameCounts.find((c) => c.path === "new.test.ts"), { path: "new.test.ts", headLines: 1, baseLines: 0, deleted: false });
-    assert.deepEqual(renameCounts.find((c) => c.path === "old.test.ts"), { path: "old.test.ts", headLines: 0, baseLines: 1, deleted: true });
-    const deleteCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: renamed, headSha: deleted, paths: afterDelete });
-    assert.deepEqual(deleteCounts, [{ path: "keep.txt", headLines: 0, baseLines: 1, deleted: true }]);
-    const modifyCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: deleted, headSha: modified, paths: ["new.test.ts"] });
-    assert.deepEqual(modifyCounts, [{ path: "new.test.ts", headLines: 1, baseLines: 1, deleted: false }]);
-
-    // Behavioral red-first cases a naive counter gets wrong: a head-only
-    // counter collapses deleted files to 0, and a newline-only (`wc -l`)
-    // counter undercounts a final unterminated line by one — on either
-    // side. Multi-line bodies make both miscounts visible (a 1-line body
-    // cannot distinguish "missing function" from wrong counts).
-    fs.writeFileSync(path.join(dir, "gone-multi.txt"), "one\ntwo\nthree"); // 3 lines, no trailing newline
-    fs.writeFileSync(path.join(dir, "mod-multi.txt"), "a\nb\n"); // 2 lines
-    git(dir, "add", ".");
-    git(dir, "commit", "-q", "-m", "add multi-line fixtures");
-    const multiBase = git(dir, "rev-parse", "HEAD");
-    fs.writeFileSync(path.join(dir, "mod-multi.txt"), "a\nb\nc"); // 3 lines at head, no trailing newline
-    git(dir, "rm", "-q", "gone-multi.txt");
-    git(dir, "add", ".");
-    git(dir, "commit", "-q", "-m", "delete multi-line and grow mod-multi");
-    const multiHead = git(dir, "rev-parse", "HEAD");
-    // An invalid base must not look like an addition with zero base lines.
-    await assert.rejects(changedCoverageLineCounts({
-      worktreePath: dir, baseSha: "missing-base", headSha: multiHead, paths: ["mod-multi.txt"],
-    }), /missing-base/);
-    const multiCounts = await changedCoverageLineCounts({
-      worktreePath: dir,
-      baseSha: multiBase,
-      headSha: multiHead,
-      paths: ["gone-multi.txt", "mod-multi.txt"],
-    });
-    assert.deepEqual(multiCounts.find((c) => c.path === "gone-multi.txt"), {
-      path: "gone-multi.txt",
-      headLines: 0,
-      baseLines: 3,
-      deleted: true,
-    });
-    assert.deepEqual(multiCounts.find((c) => c.path === "mod-multi.txt"), {
-      path: "mod-multi.txt",
-      headLines: 3,
-      baseLines: 2,
-      deleted: false,
-    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
