@@ -366,12 +366,22 @@ function visualViewportsForHold(input: {
   return found.length > 0 ? found : [...DEFAULT_VISUAL_QA_VIEWPORTS];
 }
 
-/** The `[ci]` visual criterion a probe-only hold names, when the ticket has one. */
-function visualCriterionForHold(ciCriteria: OperatorCriterion[]): string | null {
-  const hit = ciCriteria.find((c) => VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`));
-  if (!hit) return null;
-  // The hold never names a probe command line, even if a criterion quoted one.
-  return /chromium --headless|--screenshot/i.test(hit.text) ? null : hit.text.trim() || null;
+/**
+ * The `[ci]` visual criteria a probe-only hold names, when the ticket has any.
+ * Every matching criterion contributes its text — two criteria may each name
+ * one capture target (the board at 1440×900, the tack panel at 390×844) and
+ * the hold must say what to capture for each, not just the first.
+ */
+function visualCriteriaForHold(ciCriteria: OperatorCriterion[]): string[] {
+  const texts: string[] = [];
+  for (const c of ciCriteria) {
+    if (!VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`)) continue;
+    // The hold never names a probe command line, even if a criterion quoted one.
+    if (/chromium --headless|--screenshot/i.test(c.text)) continue;
+    const text = c.text.trim();
+    if (text && !texts.includes(text)) texts.push(text);
+  }
+  return texts;
 }
 
 /**
@@ -632,8 +642,13 @@ export function evaluateOperatorHandoff(input: {
     const headSha = input.verifiedHeadSha;
     const viewports = visualViewportsForHold(input, ciCriteria);
     const list = viewports.join(", ");
-    const criterionText = visualCriterionForHold(ciCriteria);
-    const criterionPhrase = criterionText ? `the visual criterion "${criterionText}"` : "the visual criterion";
+    const criterionTexts = visualCriteriaForHold(ciCriteria);
+    const criterionPhrase =
+      criterionTexts.length === 1
+        ? `the visual criterion "${criterionTexts[0]}"`
+        : criterionTexts.length > 1
+          ? `the visual criteria ${criterionTexts.map((t) => `"${t}"`).join(", ")}`
+          : "the visual criterion";
     const reason =
       `Operator round held: browser capture is unavailable in the sandbox, so ${criterionPhrase} ` +
       `still needs screenshots at ${list} at head ${headSha}.`;

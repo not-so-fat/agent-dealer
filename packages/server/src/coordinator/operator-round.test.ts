@@ -1428,6 +1428,8 @@ test("NOT-1802: a report whose only unavailable command is the browser probe hol
   if (split.kind === "hold") {
     assert.match(split.question, /1440x900/, "hold names the first criterion's viewport");
     assert.match(split.question, /390x844/, "hold names the second criterion's viewport");
+    assert.match(split.question, /board/, "hold names the first criterion's capture target");
+    assert.match(split.question, /tack panel/, "hold names the second criterion's capture target");
     assert.ok(split.question.includes(HEAD), "hold names the exact head");
     assert.doesNotMatch(split.question, /chromium --headless/);
   }
