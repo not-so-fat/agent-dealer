@@ -31,7 +31,7 @@ const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
 const { listWorkerSessionsForIssue } = await import("../repository/worker-sessions.js");
 const { listWorkItemsForIssue, cancelWorkItem } = await import("../repository/work-items.js");
-const { createIssueArtifact } = await import("../repository/artifacts.js");
+const { createIssueArtifact, latestIssueArtifact } = await import("../repository/artifacts.js");
 const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listFindingsForIssue } = await import("../repository/findings.js");
@@ -42,6 +42,7 @@ const { claimReviewPublication, recordReviewPublishFailed } = await import("../r
 const { startWorkflow } = await import("./commands.js");
 const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
 const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { formatChecksWaitEscalationReason } = await import("./usage-cap-defer.js");
 const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import(
   "../capacity/live-probe.js"
 );
@@ -276,9 +277,11 @@ const crashingReviewerSpawn: ReviewerSpawnFn = async () => ({ exitCode: 1, trans
 const timedOutReviewerSpawn: ReviewerSpawnFn = async () => ({ exitCode: 1, transcript: "", logPath: "/dev/null", timedOut: true });
 
 interface FakeGithubOpts {
-  checks?: "success" | "failure" | "pending" | "skipped";
+  checks?: "success" | "failure" | "pending" | "skipped" | "none";
   publishFails?: boolean;
   rejectSelfReview?: boolean;
+  /** NOT-1825: trusted-base workflow scan for the reviewer ready-head gate. */
+  baseWorkflowScan?: { workflowCount: number; hasPullRequestWorkflow: boolean } | null;
 }
 
 /**
@@ -319,6 +322,9 @@ function fakeGithub(opts: FakeGithubOpts = {}): GithubFn & { publishCallCount():
     },
     async checksSnapshot() {
       return opts.checks ?? "success";
+    },
+    async baseWorkflowScan() {
+      return opts.baseWorkflowScan ?? null;
     },
     async publishReview({ event, bodyFilePath }) {
       publishCalls++;
@@ -1011,6 +1017,168 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
     "final review receives checks pinned to the reviewed head"
   );
   assert.ok(!capturedPinnedSkipped.includes("skipped (at"), "the reviewer never receives the pinned skipped snapshot");
+
+  // NOT-1825: a workflow-bearing base with pending checks still defers
+  // review — the zero-workflow completion below must never wave pending CI
+  // through. Pinned `none` evidence forces the ready-head poll on this
+  // already-ready PR (none is non-terminal, like skipped above).
+  draft = false;
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "none", prNumber: getIssue(issueId)!.prNumber, headSha },
+  });
+  github.checksSnapshot = async () => "pending";
+  github.baseWorkflowScan = async () => ({ workflowCount: 1, hasPullRequestWorkflow: true });
+  let pendingSpawnCalls = 0;
+  const pendingOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    spawn: async (input) => {
+      pendingSpawnCalls++;
+      return verdictSpawn({ verdict: "approved" })(input);
+    },
+    github,
+  });
+  assert.equal(pendingOutcome.kind, "checks_pending", "pending checks on a workflow-bearing base defer review");
+  assert.equal(pendingSpawnCalls, 0, "reviewer must not spawn while checks are pending");
+  if (pendingOutcome.kind === "checks_pending") {
+    assert.deepEqual(
+      routeReviewerOutcome(pendingOutcome, { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3 }, headSha),
+      { next: "defer_work", reason: pendingOutcome.reason }
+    );
+  }
+
+  // NOT-1825: workflows exist on the trusted base but none triggers on
+  // pull_request (hasPullRequestWorkflow=false alone covers this case as
+  // well as zero workflows) — checks can never arrive, so the wait stands
+  // and its reason, carried into the cap escalation, names that evidenced
+  // cause with the PR and head.
+  github.checksSnapshot = async () => "none";
+  github.baseWorkflowScan = async () => ({ workflowCount: 2, hasPullRequestWorkflow: false });
+  let nonPrSpawnCalls = 0;
+  const nonPrOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    spawn: async (input) => {
+      nonPrSpawnCalls++;
+      return verdictSpawn({ verdict: "approved" })(input);
+    },
+    github,
+  });
+  assert.equal(nonPrOutcome.kind, "checks_pending", "workflows without a pull_request trigger still wait, never spawn");
+  assert.equal(nonPrSpawnCalls, 0);
+  if (nonPrOutcome.kind === "checks_pending") {
+    assert.match(nonPrOutcome.reason, /none trigger on pull_request/);
+    assert.match(nonPrOutcome.reason, /last snapshot: none/);
+    assert.ok(nonPrOutcome.reason.includes(`PR #${nonPrOutcome.prNumber}`), "the wait names the PR");
+    assert.ok(nonPrOutcome.reason.includes(headSha), "the wait names the head");
+    const escalation = formatChecksWaitEscalationReason(nonPrOutcome, nonPrOutcome.waitStartedAt);
+    assert.match(escalation, /none trigger on pull_request/, "the cap escalation names why checks cannot arrive");
+    assert.ok(escalation.includes(`PR #${nonPrOutcome.prNumber}`), "the escalation names the PR");
+    assert.ok(escalation.includes(headSha), "the escalation names the head");
+  }
+
+  // NOT-1825: an unknown/failed base scan waits fail-closed and reports
+  // only the last observation — no guessed workflow cause.
+  github.baseWorkflowScan = async () => {
+    throw new Error("git ls-tree failed");
+  };
+  let unknownSpawnCalls = 0;
+  const unknownOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    spawn: async (input) => {
+      unknownSpawnCalls++;
+      return verdictSpawn({ verdict: "approved" })(input);
+    },
+    github,
+  });
+  assert.equal(unknownOutcome.kind, "checks_pending", "unknown workflow scan waits fail-closed");
+  assert.equal(unknownSpawnCalls, 0);
+  if (unknownOutcome.kind === "checks_pending") {
+    assert.match(unknownOutcome.reason, /last snapshot: none/, "unknown scan reports the last observation");
+    assert.doesNotMatch(unknownOutcome.reason, /none trigger on pull_request|zero workflows|no workflows/i, "unknown scan never guesses a cause");
+    const escalation = formatChecksWaitEscalationReason(unknownOutcome, unknownOutcome.waitStartedAt);
+    assert.doesNotMatch(escalation, /none trigger on pull_request|zero workflows/i);
+  }
+
+  // NOT-1825 regression: zero workflow YAML files confirmed on the trusted
+  // base plus a `none` rollup starts review on the FIRST gate evaluation —
+  // no checks_pending deferral and no cap wait — with complete-with-none
+  // evidence pinned to the reviewed head. Merge stays gated on approval:
+  // before any verdict the pending outcome defers, and the approved verdict
+  // routes to final_review (manual merge) or auto_merge (opted-in) only.
+  github.baseWorkflowScan = async () => ({ workflowCount: 0, hasPullRequestWorkflow: false });
+  github.checksSnapshot = async () => "none";
+  let capturedNone = "";
+  const noneOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    spawn: async (input) => {
+      capturedNone = input.prompt;
+      return verdictSpawn({ verdict: "approved" })(input);
+    },
+    github,
+  });
+  assert.equal(noneOutcome.kind, "verdict", "zero workflows + none starts review on the first gate evaluation");
+  assert.ok(
+    capturedNone.includes(`none (at ${headSha.slice(0, 8)})`) && capturedNone.includes("checks complete with none"),
+    "reviewer receives complete-with-none evidence for the pinned head"
+  );
+  const noneEvidence = latestIssueArtifact(issueId, "checks_evidence");
+  assert.ok(noneEvidence, "zero-workflow completion persists checks_evidence");
+  const noneEvidenceBody = JSON.parse(noneEvidence.contentJson!);
+  assert.equal(noneEvidenceBody.snapshot, "none");
+  assert.equal(noneEvidenceBody.headSha, headSha, "complete-with-none evidence is pinned to the reviewed head");
+  assert.equal(noneEvidenceBody.baseWorkflowCount, 0);
+  if (noneOutcome.kind === "verdict") {
+    assert.deepEqual(
+      routeReviewerOutcome(
+        noneOutcome,
+        { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3, autoMerge: false },
+        headSha
+      ),
+      { next: "final_review" },
+      "approved + none evidence still requires the final human approval before merge"
+    );
+    assert.deepEqual(
+      routeReviewerOutcome(
+        noneOutcome,
+        { currentRound: 1, maxReviewRounds: 3, infraAttempts: 0, maxInfraAttempts: 3, autoMerge: true },
+        headSha
+      ),
+      { next: "auto_merge" },
+      "after approval, an auto-merge issue can proceed to merge (other safeguards unchanged)"
+    );
+  }
+
+  // NOT-1825: the same zero-workflow completion when the poll times out
+  // with `none` as its last snapshot (streak not yet confirmed).
+  const prevPollTimeout = process.env.CHECKS_POLL_TIMEOUT_MS;
+  process.env.CHECKS_POLL_TIMEOUT_MS = "0";
+  try {
+    let capturedTimeoutNone = "";
+    const timeoutNoneOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+      spawn: async (input) => {
+        capturedTimeoutNone = input.prompt;
+        return verdictSpawn({ verdict: "approved" })(input);
+      },
+      github,
+    });
+    assert.equal(timeoutNoneOutcome.kind, "verdict", "timeout with last snapshot none + zero workflows starts review");
+    assert.ok(capturedTimeoutNone.includes("checks complete with none"), "timeout-none completion also presents complete-with-none evidence");
+  } finally {
+    if (prevPollTimeout === undefined) delete process.env.CHECKS_POLL_TIMEOUT_MS;
+    else process.env.CHECKS_POLL_TIMEOUT_MS = prevPollTimeout;
+  }
+
+  // NOT-1825: a failed poll is unchanged by the zero-workflow scan — it
+  // still proceeds on terminal failure evidence, never on none.
+  github.checksSnapshot = async () => "failure";
+  let capturedFailure = "";
+  const failureOutcome = await runReviewerEffect(ctxFactory("token-checks-wait"), {
+    spawn: async (input) => {
+      capturedFailure = input.prompt;
+      return verdictSpawn({ verdict: "approved" })(input);
+    },
+    github,
+  });
+  assert.equal(failureOutcome.kind, "verdict", "failed checks still proceed on terminal failure evidence");
+  assert.ok(capturedFailure.includes(`failure (at ${headSha.slice(0, 8)})`), "reviewer receives the failure evidence for the pinned head");
 });
 
 test("NOT-1106: a skipped-on-draft checks poll hands off to review and the reviewer prompt says CI did not run", async () => {

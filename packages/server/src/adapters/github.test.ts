@@ -13,6 +13,7 @@ import {
   pollPrChecks,
   pollPrChecksDetailed,
   baseRefHasPullRequestWorkflow,
+  baseWorkflowScan,
   workflowHasPullRequestTrigger,
   createGithubAdapter,
   fetchChecksFailureEvidence,
@@ -482,6 +483,12 @@ test("NOT-311: baseRefHasPullRequestWorkflow reads the base ref tree, false with
     assert.equal(await baseRefHasPullRequestWorkflow(pushOnly.repo, "main"), false);
     assert.equal(await baseRefHasPullRequestWorkflow(bare.repo, "main"), false);
     assert.equal(await baseRefHasPullRequestWorkflow(bare.repo, "no-such-branch"), null);
+    // NOT-1825: the scan distinguishes zero workflows from workflows that
+    // exist but never trigger on pull_request (both read false above).
+    assert.deepEqual(await baseWorkflowScan(withCi.repo, "main"), { workflowCount: 1, hasPullRequestWorkflow: true });
+    assert.deepEqual(await baseWorkflowScan(pushOnly.repo, "main"), { workflowCount: 1, hasPullRequestWorkflow: false });
+    assert.deepEqual(await baseWorkflowScan(bare.repo, "main"), { workflowCount: 0, hasPullRequestWorkflow: false });
+    assert.equal(await baseWorkflowScan(bare.repo, "no-such-branch"), null);
   } finally {
     for (const { repo, remote } of [withCi, pushOnly, bare]) {
       fs.rmSync(repo, { recursive: true, force: true });

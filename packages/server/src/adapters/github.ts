@@ -582,6 +582,14 @@ export type PublishReviewResult =
  */
 type PrSelector = { number: number; branch?: string } | { number?: number; branch: string };
 
+/** NOT-1825: result of one trusted-base (`origin/<baseRef>`) workflow scan. */
+export interface BaseWorkflowScan {
+  /** Workflow YAML files on the base ref (0 = confirmed empty workflow list). */
+  workflowCount: number;
+  /** True when at least one of those workflows triggers on `pull_request`. */
+  hasPullRequestWorkflow: boolean;
+}
+
 export interface GithubAdapter {
   /** Looks up an existing PR by an explicit selector (see `PrSelector`); null if none exists yet for it. */
   viewPr(opts: { cwd: string } & PrSelector): Promise<PrView | null>;
@@ -641,6 +649,16 @@ export interface GithubAdapter {
    * null (unknown), never as "no workflow".
    */
   hasPullRequestWorkflow?(opts: { cwd: string; baseRef: string }): Promise<boolean | null>;
+  /**
+   * NOT-1825: one trusted-base workflow scan distinguishing cases
+   * `hasPullRequestWorkflow === false` conflates: zero workflow YAML files
+   * on `origin/<baseRef>` (`workflowCount: 0`) versus workflows that exist
+   * (`workflowCount > 0`) but none trigger on `pull_request`. Null when
+   * the base tree cannot be read — callers fail closed (wait) rather than
+   * treating unknown as zero workflows. Optional like the method above: a
+   * missing implementation reads as null (unknown), never as empty.
+   */
+  baseWorkflowScan?(opts: { cwd: string; baseRef: string }): Promise<BaseWorkflowScan | null>;
   /**
    * NOT-354: the PR's mergeable state. GitHub creates no merge ref for a CONFLICTING
    * PR, so its `pull_request` workflow never starts — "no checks" then means "will
@@ -1024,6 +1042,14 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       }
     },
 
+    async baseWorkflowScan({ cwd, baseRef }) {
+      try {
+        return await baseWorkflowScan(cwd, baseRef);
+      } catch {
+        return null;
+      }
+    },
+
     async prMergeableState({ cwd, number }) {
       try {
         const raw = await ghPrView(exec, cwd, "mergeable", String(number));
@@ -1220,11 +1246,32 @@ function skipsDraftPullRequests(content: string): boolean {
   });
 }
 
-async function baseWorkflowMatches(
-  cwd: string,
-  baseRef: string,
-  matches: (content: string) => boolean
-): Promise<boolean | null> {
+/**
+ * NOT-1825: one trusted-base scan behind {@link baseRefHasPullRequestWorkflow}
+ * and the reviewer's zero-workflow gate. `workflowCount: 0` is a confirmed
+ * EMPTY workflow list — distinct from `workflowCount > 0` with
+ * `hasPullRequestWorkflow: false` (workflows exist, none triggers on
+ * `pull_request`). Null when the base tree (or any workflow file in it)
+ * cannot be read, so callers fail closed instead of guessing.
+ */
+export async function baseWorkflowScan(cwd: string, baseRef: string): Promise<BaseWorkflowScan | null> {
+  const files = await listBaseWorkflowFiles(cwd, baseRef);
+  if (files === null) return null;
+  let hasPullRequestWorkflow = false;
+  for (const file of files) {
+    let content: string;
+    try {
+      content = (await run("git", ["show", `origin/${baseRef}:${file}`], { cwd })).stdout;
+    } catch {
+      return null;
+    }
+    if (workflowHasPullRequestTrigger(content)) hasPullRequestWorkflow = true;
+  }
+  return { workflowCount: files.length, hasPullRequestWorkflow };
+}
+
+/** Workflow YAML paths on `origin/<baseRef>`, or null when the tree cannot be read. */
+async function listBaseWorkflowFiles(cwd: string, baseRef: string): Promise<string[] | null> {
   let listing: string;
   try {
     // `-r`: without it ls-tree prints the workflows *directory* entry itself rather
@@ -1233,10 +1280,19 @@ async function baseWorkflowMatches(
   } catch {
     return null;
   }
-  const files = listing
+  return listing
     .split("\n")
     .map((s) => s.trim())
     .filter((f) => f && /\.(ya?ml)$/i.test(f));
+}
+
+async function baseWorkflowMatches(
+  cwd: string,
+  baseRef: string,
+  matches: (content: string) => boolean
+): Promise<boolean | null> {
+  const files = await listBaseWorkflowFiles(cwd, baseRef);
+  if (files === null) return null;
   if (files.length === 0) return false;
   for (const file of files) {
     try {
