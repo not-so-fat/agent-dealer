@@ -36,6 +36,7 @@ import {
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput, TackVisualPromptInput } from "./reviewer-visual-evidence.js";
 import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
+import { REVIEW_READ_CHUNK_LINES } from "./checkout-coverage.js";
 
 export interface TaskSnapshot {
   title: string;
@@ -948,7 +949,7 @@ function redFirstProofSection(
 }
 
 const REVIEWER_RESULT_SHAPE =
-  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0}],"risks":["..."],"productScopeQuestion":"..."}';
+  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0}],"risks":["..."],"productScopeQuestion":"...","coverage":{"baseSha":"...","headSha":"...","complete":true,"files":[{"path":"...","ranges":[{"start":1,"end":200}]}],"gaps":[{"path":"...","start":0,"end":0}]}}';
 
 function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false, redFirstGate = false): string[] {
   // Verdict table matches docs/PRD_ISSUE_COORDINATION.md §6.4 / design NOT-150 — do not drift.
@@ -959,6 +960,10 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     `Rules (verdict contract):`,
     `- Set "baseSha" to exactly "${baseSha}" and "headSha" to exactly "${headSha}" — these are the coordinator-verified SHAs you were checked out at, not values you compute.`,
     `- "fingerprint" must be a short, stable slug for the finding (e.g. "missing-null-check-args-ts") so the same issue re-found next round is recognized as recurring, not duplicated.`,
+    // NOT-1779: coverage rides with the verdict — an incomplete ledger or a
+    // ledger for another head is canonicalized to incomplete review by the
+    // coordinator, so it can never approve, whatever the verdict field says.
+    `- "coverage" is your bounded-read ledger for this pinned base/head: "complete": true only when every non-exempt changed text file was read in full at ${headSha} (a truncated response or a diff alone never counts as full-file coverage). "approved" requires complete coverage; if any range stays unreadable, set "complete": false, list each remaining range in "gaps" as {"path","start","end"}, return empty "findings", and put "not reviewed: incomplete review — coverage gap: <path> lines <x>-<y>" in "acceptanceCriteriaAssessment". Coverage recorded for a different head is invalidated.`,
     `- "findings" holds every blocking AND non-blocking observation; "risks" is uncertainties that are not findings tied to a location.`,
     // NOT-306: the execution contract (when the task carries one) is judged,
     // not just the prose criteria — the exit predicate and each criterion's
@@ -1516,6 +1521,21 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     `Plan with git diff --stat ${input.baseSha} ${input.headSha}`,
     `Read git diff --no-ext-diff --no-textconv -M ${input.baseSha} ${input.headSha} (append -- <path> to page by file).`,
     `Read every changed file in full. Only generated, lock and vendored files may be skimmed by stat. Cite files read in evidenceAssessment.`,
+    // NOT-1779: bounded full-file coverage. A large change (tens of
+    // thousands of lines, single files of thousands of lines) cannot be
+    // read in one tool result — a capped or truncated single-pass read
+    // silently leaves the tail unseen, and an empty-findings verdict then
+    // looks complete. Page by bounded ranges, keep a coverage ledger
+    // pinned to base/head, recover omitted ranges, and let any remaining
+    // gap fail closed as an incomplete review.
+    `Bounded full-file coverage (mandatory — never read a whole diff or a whole file in one tool result):`,
+    `- Page the diff by path as above; if a per-path diff is itself truncated, do not treat the diff as read — rely on the bounded file ranges below for that path.`,
+    `- For each changed text file (generated, lock and vendored files exempt), get its head line count first (\`git show ${input.headSha}:<path> | wc -l\`, or \`wc -l\` at the pinned checkout; skip deleted paths).`,
+    `- Read the file in bounded ranges of at most ${REVIEW_READ_CHUNK_LINES} lines (file-read offset/limit, or \`sed -n '<start>,<end>p'\`) until ranges cover 1..line-count at head ${input.headSha}.`,
+    `- Keep a coverage ledger at \`$TMPDIR/checkout-coverage.json\`: pinned baseSha/headSha, per-path covered ranges, and every finding noted so far (file+line). Update it after each range; a truncated response counts only through the last line actually returned to you — re-read the omitted range in smaller chunks instead of assuming it. Never count a truncated response or a diff alone as full-file coverage.`,
+    `- The ledger survives context boundaries: if your context is compacted mid-review, reload \`$TMPDIR/checkout-coverage.json\`, resume from the uncovered ranges, and keep the findings already noted — do not restart the read from scratch and do not drop tail findings.`,
+    `- Emit the ledger as "coverage" in the final JSON (see the verdict rules). "approved" requires "complete": true for this exact head; changing the head invalidates prior coverage (start a fresh ledger).`,
+    `- If any range remains unreadable, emit "coverage" with "complete": false and each remaining range in "gaps", empty "findings", and "not reviewed: incomplete review — coverage gap: <path> lines <x>-<y>" — missing ranges stay visible and fail closed.`,
     `For binary-marked paths other than images or assets, and whenever .gitattributes changed, also run git diff --text --no-ext-diff --no-textconv -M ${input.baseSha} ${input.headSha} -- <path> for affected paths.`,
     `If you cannot finish reading the change, use the same empty-findings response with "not reviewed: incomplete review — <reason>".`,
     ``,

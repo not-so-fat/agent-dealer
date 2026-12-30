@@ -1,7 +1,7 @@
 // packages/server/src/coordinator/reviewer-result.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReviewerResult } from "./reviewer-result.js";
+import { incompleteReviewReason, parseReviewerResult } from "./reviewer-result.js";
 
 const valid = {
   verdict: "approved",
@@ -99,6 +99,60 @@ test("non_blocking findings on approved pass through without remapping", () => {
   };
   const result = parseReviewerResult(`\`\`\`json\n${JSON.stringify(withNits)}\n\`\`\``);
   assert.deepEqual(result, withNits);
+});
+
+test("NOT-1779: an unrecoverable coverage gap routes to incomplete review with empty findings and cannot approve", () => {
+  const gapped = {
+    ...valid,
+    verdict: "approved",
+    findings: [{ fingerprint: "some-finding", severity: "non_blocking", title: "Nit", rationale: "style" }],
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "bbbb",
+      complete: false,
+      files: [{ path: "tests/test_dealer_quest_real.py", ranges: [{ start: 1, end: 260 }] }],
+      gaps: [{ path: "tests/test_dealer_quest_real.py", start: 261, end: 537 }],
+    },
+  };
+  const result = parseReviewerResult(`\`\`\`json\n${JSON.stringify(gapped)}\n\`\`\``);
+  assert.equal(result?.verdict, "changes_requested");
+  assert.deepEqual(result?.findings, []);
+  assert.match(result?.acceptanceCriteriaAssessment ?? "", /not reviewed: incomplete review/);
+  assert.match(result?.acceptanceCriteriaAssessment ?? "", /tests\/test_dealer_quest_real\.py/);
+  assert.match(result?.acceptanceCriteriaAssessment ?? "", /261-537/);
+  assert.ok(incompleteReviewReason(result!));
+});
+
+test("NOT-1779: coverage recorded for a different head is invalidated and cannot approve; complete coverage for the pinned head passes", () => {
+  const stale = {
+    ...valid,
+    verdict: "approved",
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "old-head",
+      complete: true,
+      files: [{ path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] }],
+      gaps: [],
+    },
+  };
+  const staleResult = parseReviewerResult(`\`\`\`json\n${JSON.stringify(stale)}\n\`\`\``);
+  assert.equal(staleResult?.verdict, "changes_requested");
+  assert.deepEqual(staleResult?.findings, []);
+  assert.match(staleResult?.acceptanceCriteriaAssessment ?? "", /core\/node-enrol\.sh/);
+
+  const fresh = {
+    ...valid,
+    coverage: {
+      baseSha: "aaaa",
+      headSha: "bbbb",
+      complete: true,
+      files: [{ path: "core/node-enrol.sh", ranges: [{ start: 1, end: 3011 }] }],
+      gaps: [],
+    },
+  };
+  const freshResult = parseReviewerResult(`\`\`\`json\n${JSON.stringify(fresh)}\n\`\`\``);
+  assert.equal(freshResult?.verdict, "approved");
+  assert.equal(incompleteReviewReason(freshResult!), undefined);
 });
 
 test("Runner uses the last object in the assistant response and ignores tools and users", () => {

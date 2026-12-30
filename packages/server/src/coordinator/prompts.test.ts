@@ -12,6 +12,7 @@ import {
   reviewerVisualReviewRequirement,
 } from "./prompts.js";
 import { capableDeveloperVisualQaPromptSection } from "./visual-qa.js";
+import { CheckoutCoverageTracker, type RequiredCoverageFile } from "./checkout-coverage.js";
 
 const taskSnapshot = {
   title: "Add widget",
@@ -386,6 +387,40 @@ test("NOT-630: a 450,000-character change stays out of the reviewer prompt", () 
     `git diff --shortstat ${baseSha} ${headSha}`, `git diff --stat ${baseSha} ${headSha}`,
     `git diff --no-ext-diff --no-textconv -M ${baseSha} ${headSha}`,
   ]) assert.ok(prompt.includes(line), line);
+});
+
+test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gaps and the prompt now requires bounded coverage", () => {
+  // NOT-1754 fixture shape: 25 text paths, 30,779 lines total, incl. the
+  // 7,257- and 3,011-line scripts and the new 537-line test.
+  const files: RequiredCoverageFile[] = [
+    { path: "core/supervisor.sh", headLines: 7257 },
+    { path: "core/node-enrol.sh", headLines: 3011 },
+    { path: "tests/test_dealer_quest_real.py", headLines: 537 },
+    { path: "core/remaining-a.sh", headLines: 2000 },
+    { path: "core/remaining-b.sh", headLines: 874 },
+    ...Array.from({ length: 20 }, (_, i) => ({ path: `src/module-${String(i).padStart(2, "0")}.ts`, headLines: 855 })),
+  ];
+  assert.equal(files.length, 25);
+  assert.equal(files.reduce((n, f) => n + f.headLines, 0), 30779);
+
+  // Old single-pass approach: one whole-file read per path, tool output
+  // capped (the 537-line test read stopped at line 260).
+  const tracker = new CheckoutCoverageTracker({ baseSha: "a".repeat(40), headSha: "b".repeat(40), files });
+  for (const f of files) tracker.recordFileRead(f.path, { start: 1, end: f.headLines }, { truncated: true, returnedThroughLine: 260 });
+  assert.equal(tracker.isComplete(), false);
+  const gaps = tracker.gaps();
+  assert.deepEqual(gaps.find((g) => g.path === "tests/test_dealer_quest_real.py")?.ranges, [{ start: 261, end: 537 }]);
+  assert.deepEqual(gaps.find((g) => g.path === "core/node-enrol.sh")?.ranges, [{ start: 261, end: 3011 }]);
+  assert.match(tracker.incompleteReason() ?? "", /core\/supervisor\.sh/);
+
+  // The prompt must now give the bounded strategy instead of one-shot reads.
+  const prompt = buildReviewerPrompt({ ...reviewerBase, changedFiles: files.map((f) => f.path) });
+  assert.match(prompt, /bounded/i);
+  assert.match(prompt, /200 lines/);
+  assert.match(prompt, /checkout-coverage/);
+  assert.match(prompt, /truncated/i);
+  assert.match(prompt, /never count.*diff/i);
+  assert.match(prompt, /coverage gap/);
 });
 
 test("reviewer prompt includes the developer's conclusion, checks summary, and prior findings when given", () => {
