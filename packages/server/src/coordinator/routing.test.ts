@@ -1442,6 +1442,118 @@ test("NOT-1714: A then B failing skips failed profiles and exhausts to one actio
   assert.deepStrictEqual(repair, { next: "retry_developer_with_findings" });
 });
 
+// --- NOT-1797: one guided same-reviewer retry for a coverage-only rejection ---
+
+function coverageGapOutcome(assessment: string, coverage?: unknown): ReviewerOutcome {
+  return {
+    kind: "verdict",
+    result: {
+      verdict: "changes_requested",
+      baseSha: "b",
+      headSha: "h",
+      acceptanceCriteriaAssessment: assessment,
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+      ...(coverage ? { coverage: coverage as never } : {}),
+    },
+  };
+}
+
+const COVERAGE_GAP_ASSESSMENT =
+  "not reviewed: incomplete review — coverage gap: src/a.ts lines 201-201 at head h";
+const COVERAGE_GAP_LEDGER = {
+  baseSha: "b",
+  headSha: "h",
+  complete: false,
+  files: [{ path: "src/a.ts", ranges: [{ start: 1, end: 200 }] }],
+  gaps: [{ path: "src/a.ts", start: 201, end: 201 }],
+};
+
+test("NOT-1797: first coverage-only rejection retries the same reviewer guided; a second after the guided retry fails over as today", () => {
+  const outcome = coverageGapOutcome(COVERAGE_GAP_ASSESSMENT, COVERAGE_GAP_LEDGER);
+
+  // First rejection, with a healthy next reviewer available: the SAME
+  // reviewer retries at the same head/round (no nextReviewerAgentId, no
+  // failover reason, failed chain unchanged), carrying the rejection text
+  // and the guided-retry marker.
+  const first = routeWithFailover(outcome, INFRA_ATTEMPTS_LEFT, failoverContext());
+  assert.equal(first.next, "retry_reviewer");
+  assert.equal(first.headSha, PINNED_HEAD, "guided retry stays at the pinned head");
+  assert.equal(first.nextReviewerAgentId, undefined, "no failover on the first coverage gap");
+  assert.equal(first.reviewerFailoverReason, undefined);
+  assert.equal(first.failedReviewerAgentIds, undefined, "failed-reviewer chain unchanged (still empty)");
+  assert.match(first.reason ?? "", /coverage gap: src\/a\.ts lines 201-201/);
+  assert.equal((first as unknown as { reviewerCoverageGuidedRetry?: boolean }).reviewerCoverageGuidedRetry, true);
+  const projected = projectReviewerRoute(
+    first as unknown as Parameters<typeof projectReviewerRoute>[0],
+    INFRA_ATTEMPTS_LEFT.currentRound,
+    true
+  );
+  assert.equal(projected.advance, "infra", "guided retry spends one infra attempt");
+  assert.equal(projected.hasVerdict, false, "a coverage rejection is not a submitted review");
+
+  // Same rejection again after the guided retry was spent (the retry work
+  // item carried the marker): today's failover route, unchanged.
+  const spentLimits = {
+    ...INFRA_ATTEMPTS_LEFT,
+    reviewerCoverageGuidedRetrySpent: true,
+  } as unknown as RouteLimits;
+  const second = routeWithFailover(outcome, spentLimits, failoverContext());
+  assert.equal(second.next, "retry_reviewer");
+  assert.equal(second.headSha, PINNED_HEAD);
+  assert.equal(second.nextReviewerAgentId, REVIEWER_B, "second coverage rejection moves to the next reviewer");
+  assert.equal(second.reviewerFailoverReason, "reviewer_unreadable_verdict");
+  assert.deepEqual(second.failedReviewerAgentIds, [REVIEWER_A]);
+});
+
+test("NOT-1797: missing coverage ledger gets the guided retry; unreadable, checkout and complete-coverage incomplete verdicts keep today's failover route", () => {
+  // Missing ledger: guided same-reviewer retry, reason names the miss.
+  const missing = routeWithFailover(
+    coverageGapOutcome("not reviewed: incomplete review — coverage gap: src/a.ts lines 1-460 at head h (missing coverage ledger)"),
+    INFRA_ATTEMPTS_LEFT,
+    failoverContext()
+  );
+  assert.equal(missing.next, "retry_reviewer");
+  assert.equal(missing.nextReviewerAgentId, undefined, "missing ledger retries the same reviewer first");
+  assert.match(missing.reason ?? "", /missing coverage ledger/);
+
+  // Unreadable line count: the reviewer cannot fix this — failover as today.
+  const unreadable = routeWithFailover(
+    coverageGapOutcome(
+      "not reviewed: incomplete review — coverage gap: src/a.ts unreadable (line count could not be computed for the pinned change at head h)"
+    ),
+    INFRA_ATTEMPTS_LEFT,
+    failoverContext()
+  );
+  assert.equal(unreadable.nextReviewerAgentId, REVIEWER_B, "unreadable coverage keeps the failover route");
+  assert.equal(unreadable.reviewerFailoverReason, "reviewer_unreadable_verdict");
+
+  // Checkout failure: not a coverage defect — failover as today.
+  const checkout = routeWithFailover(
+    coverageGapOutcome("not reviewed: checkout failure — git rev-parse HEAD showed another sha"),
+    INFRA_ATTEMPTS_LEFT,
+    failoverContext()
+  );
+  assert.equal(checkout.nextReviewerAgentId, REVIEWER_B, "checkout failure keeps the failover route");
+
+  // Reviewer-reported incomplete review with a COMPLETE coverage record:
+  // no coverage defect — failover as today.
+  const completeButIncomplete = routeWithFailover(
+    coverageGapOutcome("not reviewed: incomplete review — ran out of time", {
+      baseSha: "b",
+      headSha: "h",
+      complete: true,
+      files: [{ path: "src/a.ts", ranges: [{ start: 1, end: 460 }] }],
+      gaps: [],
+    }),
+    INFRA_ATTEMPTS_LEFT,
+    failoverContext()
+  );
+  assert.equal(completeButIncomplete.nextReviewerAgentId, REVIEWER_B, "complete coverage keeps the failover route");
+  assert.equal(completeButIncomplete.reviewerFailoverReason, "reviewer_unreadable_verdict");
+});
+
 // --- NOT-1714: persisted reassignment, audit, reload + dispatch (DB fixture) ---
 //
 // The pure tests above prove the route pick. These two fixtures prove the

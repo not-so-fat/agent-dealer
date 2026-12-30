@@ -102,6 +102,7 @@ import { workerSessionPayload } from "./session-progress.js";
 import { reasonForWorkerFailedEvent, readSpawnLogFailureText } from "./failure-reason.js";
 import { classifyAttemptFailure, recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
+  REVIEWER_COVERAGE_GUIDED_RETRY_PAYLOAD_KEY,
   REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY,
   REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY,
   infraAttemptsRemain,
@@ -3109,6 +3110,11 @@ function applyReviewer(
       // as infrastructure instead of retrying a second time in this round.
       reviewerDeckBootstrapRetrySpent:
         parseWorkItemPayload(item.payloadJson)[REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY] === true,
+      // NOT-1797: this attempt was itself the one guided coverage retry
+      // when its payload carries the marker — a repeat coverage rejection
+      // then follows the failover route instead of re-guiding.
+      reviewerCoverageGuidedRetrySpent:
+        parseWorkItemPayload(item.payloadJson)[REVIEWER_COVERAGE_GUIDED_RETRY_PAYLOAD_KEY] === true,
       ...(authFailure ? { authFailure } : {}),
       // NOT-1714: health-refreshed next-reviewer context (prepared pre-txn).
       ...(failoverCtx ? { reviewerFailover: failoverCtx } : {}),
@@ -3414,6 +3420,15 @@ function applyEffect(
         // NOT-1145: persist that this reviewer retry spent the one deck-bootstrap retry.
         ...(effect.reviewerDeckBootstrapRetry
           ? { [REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY]: true }
+          : {}),
+        // NOT-1797: persist that this reviewer retry spent the one guided
+        // coverage retry (survives a reload), plus the verbatim rejection
+        // its prompt must state (guided route only).
+        ...(effect.reviewerCoverageGuidedRetry
+          ? { [REVIEWER_COVERAGE_GUIDED_RETRY_PAYLOAD_KEY]: true }
+          : {}),
+        ...(effect.coverageGuidedRetryReason
+          ? { coverageGuidedRetryReason: effect.coverageGuidedRetryReason }
           : {}),
         // NOT-1714: persist the failover chain so the next failure (including
         // after a reload) skips every profile already failed this round.

@@ -405,6 +405,61 @@ test("a failed, verdict-less, or deck-bootstrap-failed reviewer session resolves
   assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "no further retry");
 });
 
+// NOT-1797: a coverage-only rejection enqueues ONE guided same-reviewer
+// retry whose persisted payload carries the spent marker + the rejection
+// text; completing that retry item (read back from the DB) with the same
+// coverage gap does not grant a second guided retry.
+test("NOT-1797: coverage-only rejection persists the guided-retry marker read from the retry work item payload", async () => {
+  const issueId = newIssue({ maxReviewRounds: 3, maxInfraAttempts: 5 });
+  startWorkflow(issueId);
+  await complete(issueId, cleanHandoff);
+  const reviewerBefore = getIssue(issueId)!.reviewerAgentId;
+  const roundBefore = getIssue(issueId)!.currentRound;
+
+  const coverageGapVerdict = {
+    kind: "verdict" as const,
+    result: {
+      ...okReview("changes_requested"),
+      acceptanceCriteriaAssessment:
+        "not reviewed: incomplete review — coverage gap: src/a.ts lines 201-201 at head h",
+      evidenceAssessment: "no review evidence collected",
+      findings: [],
+      risks: [],
+      coverage: {
+        baseSha: "b",
+        headSha: "h",
+        complete: false,
+        files: [{ path: "src/a.ts", ranges: [{ start: 1, end: 200 }] }],
+        gaps: [{ path: "src/a.ts", start: 201, end: 201 }],
+      },
+    },
+  };
+
+  // First coverage rejection: same reviewer, same head/round, guided marker
+  // + rejection text persisted on the queued retry item.
+  await complete(issueId, coverageGapVerdict);
+  assert.equal(getIssue(issueId)!.reviewerAgentId, reviewerBefore, "no failover reassignment on the first coverage gap");
+  assert.equal(getIssue(issueId)!.currentRound, roundBefore, "guided retry stays in the same round");
+  assert.equal(getIssue(issueId)!.status, "reviewing");
+  const guidedItems = listWorkItemsForIssue(issueId).filter((i) => i.kind === "reviewer" && i.status === "pending");
+  assert.equal(guidedItems.length, 1, "one guided retry is queued");
+  const guidedPayload = JSON.parse(guidedItems[0]!.payloadJson!) as Record<string, unknown>;
+  assert.equal(guidedPayload.reviewerCoverageGuidedRetry, true, "spent marker persisted on the retry work item");
+  assert.match(String(guidedPayload.coverageGuidedRetryReason ?? ""), /coverage gap: src\/a\.ts lines 201-201/);
+  assert.match(String(guidedPayload.retryReason ?? ""), /coverage gap: src\/a\.ts lines 201-201/);
+
+  // Completing the guided retry (claimed from the persisted queue — the
+  // marker is read from its payload) with the same coverage gap must NOT
+  // grant a second guided retry: the next item carries the spent marker
+  // forward without a new guided prompt reason.
+  await complete(issueId, coverageGapVerdict);
+  const nextItems = listWorkItemsForIssue(issueId).filter((i) => i.kind === "reviewer" && i.status === "pending");
+  assert.equal(nextItems.length, 1, "the spent route still queues at most one retry");
+  const nextPayload = JSON.parse(nextItems[0]!.payloadJson!) as Record<string, unknown>;
+  assert.equal(nextPayload.reviewerCoverageGuidedRetry, true, "spent marker survives — no second guided retry is armed");
+  assert.equal(nextPayload.coverageGuidedRetryReason, undefined, "no second guided prompt reason is issued");
+});
+
 test("reviewer changes_requested at the round limit → attempts_exhausted", async () => {
   const issueId = newIssue({ maxReviewRounds: 1 });
   startWorkflow(issueId);

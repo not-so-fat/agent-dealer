@@ -135,6 +135,19 @@ function makeIssueWithReviewer(suffix: string, reviewerName: string) {
   return { issue, dev, rev };
 }
 
+test("NOT-1797: the verdict follow-up prompt names coverage as a required field with its required shape", async () => {
+  const { buildReviewerVerdictFollowUpPrompt } = await import("./reviewer-effect.js");
+  const prompt = buildReviewerVerdictFollowUpPrompt({
+    baseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    priorTranscript: "reviewed the diff",
+  });
+  assert.match(prompt, /coverage/);
+  assert.match(prompt, /"coverage"/);
+  assert.match(prompt, /"complete":\s*true/);
+  assert.match(prompt, /"ranges":\[\{"start":1,"end":200\}\]/);
+});
+
 test("NOT-1548: two consecutive reviewer_no_verdict outcomes mark the profile unhealthy; one parsed verdict clears it", async () => {
   assert.equal(REVIEWER_NO_VERDICT_STREAK_THRESHOLD, 2, "the streak threshold is the constant 2");
   const { issue, rev } = makeIssueWithReviewer("health", "Cursor No-Verdict");

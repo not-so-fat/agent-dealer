@@ -1,6 +1,6 @@
 // packages/server/src/coordinator/routing.ts
 import { DEFAULT_MAX_CI_ATTEMPTS, type OperatorRoundReport } from "@agent-dealer/shared";
-import { incompleteReviewReason, normalizeReviewerResult, type ReviewerResult } from "./reviewer-result.js";
+import { coverageGuidedRetryReason, incompleteReviewReason, normalizeReviewerResult, type ReviewerResult } from "./reviewer-result.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { PushRejectionFacts } from "../adapters/git-worktree.js";
 import {
@@ -235,6 +235,15 @@ export interface RouteLimits {
    */
   reviewerDeckBootstrapRetrySpent?: boolean;
   /**
+   * NOT-1797: true when the reviewer attempt being routed was itself the
+   * one guided retry after a coverage-only rejection (its work-item
+   * payload carries {@link REVIEWER_COVERAGE_GUIDED_RETRY_PAYLOAD_KEY},
+   * set by commands.ts from the retry enqueue). A second coverage
+   * rejection from the same profile at this head/round then follows the
+   * failover route unchanged.
+   */
+  reviewerCoverageGuidedRetrySpent?: boolean;
+  /**
    * NOT-1714: health-refreshed failover context for a reviewer infra failure.
    * commands.ts prepares it outside the routing transaction (live health +
    * capacity probes, lease renewed), naming the profile that just failed,
@@ -314,6 +323,9 @@ export const REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY = "reviewerFailoverFailedA
 
 /** NOT-1145: work-item payload key marking a reviewer retry that spent the one deck-bootstrap retry. */
 export const REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY = "reviewerDeckBootstrapRetry";
+
+/** NOT-1797: work-item payload key marking a reviewer retry that spent the one guided coverage retry; also stops a later legacy retry in the same chain from re-arming it. */
+export const REVIEWER_COVERAGE_GUIDED_RETRY_PAYLOAD_KEY = "reviewerCoverageGuidedRetry";
 
 function roundsRemain(limits: RouteLimits): boolean {
   return limits.currentRound < limits.maxReviewRounds;
@@ -748,6 +760,13 @@ export type ReviewerRouteResult =
       reason: string;
       authTransientRetry?: true;
       reviewerDeckBootstrapRetry?: true;
+      /** NOT-1797: persist the guided-coverage spent marker on the retry
+       * work item (set on the guided retry itself and propagated on a
+       * later legacy retry in the same chain so it never re-arms). */
+      reviewerCoverageGuidedRetry?: true;
+      /** NOT-1797: the previous coverage rejection, verbatim, for the
+       * guided retry's prompt — set only on the guided retry route. */
+      coverageGuidedRetryReason?: string;
       reviewIncomplete?: true;
       /** NOT-1714: dispatch the retry to this next healthy independent
        * reviewer (persisted as the issue's reviewer by commands.ts before
@@ -1121,13 +1140,45 @@ function routeVerdict(
   // neither spend the special Deck retry nor resolve earlier findings.
   const reason = incompleteReviewReason(result);
   if (reason) {
+    // NOT-1797: a parseable verdict whose only defect is a fixable coverage
+    // record gets ONE guided retry by the same reviewer at the same head
+    // and round, carrying the exact rejection for its prompt — the profile
+    // that did the reading should not lose the round for one missed range.
+    // A second coverage rejection (guided spent, read from the retry work
+    // item's payload by commands.ts) falls through to today's failover
+    // route below unchanged, as do unreadable-coverage, checkout-failure
+    // and complete-coverage incomplete verdicts. Spends one infra attempt
+    // like any other reviewer retry; no failover chain entry is added.
+    const guidedReason = coverageGuidedRetryReason(result);
+    if (guidedReason && !limits.reviewerCoverageGuidedRetrySpent && infraAttemptsRemain(limits)) {
+      // Chain unchanged: previously-failed profiles carry forward, but the
+      // current reviewer is NOT added (it has not failed over).
+      const previouslyFailed = [...(limits.reviewerFailover?.previouslyFailedReviewerIds ?? [])];
+      return {
+        next: "retry_reviewer",
+        headSha: pinnedHeadSha,
+        reason: guidedReason,
+        reviewIncomplete: true,
+        reviewerCoverageGuidedRetry: true,
+        coverageGuidedRetryReason: guidedReason,
+        ...(previouslyFailed.length ? { failedReviewerAgentIds: previouslyFailed } : {}),
+      };
+    }
     // NOT-1714: an unreadable/incomplete verdict moves to the next healthy
     // reviewer when one was health-refreshed, instead of re-asking the
     // profile that just failed to produce a verdict at the same head.
     const failover = routeReviewerFailover(limits, pinnedHeadSha, "reviewer_unreadable_verdict", reason, "incomplete");
     if (failover) return failover;
     return infraAttemptsRemain(limits)
-      ? { next: "retry_reviewer", headSha: pinnedHeadSha, reason, reviewIncomplete: true }
+      ? {
+          next: "retry_reviewer",
+          headSha: pinnedHeadSha,
+          reason,
+          reviewIncomplete: true,
+          // NOT-1797: a spent guided retry stays spent across this legacy
+          // retry in the same chain — never re-armed for this profile.
+          ...(limits.reviewerCoverageGuidedRetrySpent ? { reviewerCoverageGuidedRetry: true as const } : {}),
+        }
       : {
           next: "human_action",
           actionType: "policy_escalation",

@@ -179,6 +179,31 @@ export interface ConflictRepairDirective {
   failureDetails?: string;
 }
 
+/**
+ * NOT-1797: the previous coverage rejection, verbatim, on the one guided
+ * same-reviewer retry — the retry must be told exactly which path/side/
+ * lines (or the missing ledger) were rejected. Blank/absent renders
+ * nothing so ordinary reviewer prompts stay byte-for-byte.
+ */
+function coverageRetryReasonSection(retryReason: string | undefined): string[] {
+  if (!retryReason?.trim()) return [];
+  const rejection = redactCoordinatorLocalPaths(retryReason.trim());
+  const lines = [
+    `## Previous review rejected — coverage record incomplete (guided retry)`,
+    `Your previous review at this same head and round was rejected for this reason:`,
+    ``,
+    rejection,
+    ``,
+  ];
+  if (/coverage gap:|missing coverage ledger|coverage recorded for/i.test(rejection)) {
+    lines.push(
+      `Record every required path in contiguous ranges that cover that gap: each required path needs ranges starting at line 1 and continuing contiguously to its full line count on the required side, recorded in your "coverage" ledger for this exact base/head. Re-read any omitted range in bounded chunks instead of estimating it.`,
+      ``
+    );
+  }
+  return lines;
+}
+
 function guidanceSection(guidance: string[] | undefined): string[] {
   if (!guidance?.length) return [];
   return [
@@ -743,6 +768,12 @@ export interface ReviewerPromptInput {
   deckId?: string | null;
   /** See DeveloperPromptInput.guidance. */
   guidance?: string[];
+  /** NOT-1797: the previous coverage rejection, verbatim, when this session
+   * is the one guided retry of a coverage-only rejection at the same head
+   * and round (reviewer-effect passes the work item's
+   * `coverageGuidedRetryReason` payload field). Absent renders nothing so
+   * ordinary reviewer prompts stay byte-for-byte. */
+  retryReason?: string;
   /** NOT-314: the frozen snapshot's `[operator]` criteria, parsed by the
    * coordinator. Renders the not-a-defect section; empty/absent renders nothing. */
   operatorCriteria?: OperatorCriterion[];
@@ -1583,6 +1614,9 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
     parts.push(``);
   }
 
+  // NOT-1797: the guided coverage retry states its previous rejection
+  // verbatim; absent renders nothing (byte-identical prompt).
+  parts.push(...coverageRetryReasonSection(input.retryReason));
   parts.push(...guidanceSection(input.guidance));
   // NOT-964: reviewer-only Deck section — self-contained reviews skip
   // bootstrap when the MCP tools are absent; developers keep the hard gate.

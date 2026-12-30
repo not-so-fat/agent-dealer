@@ -463,6 +463,27 @@ test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gap
   assert.doesNotMatch(prompt, /rely on the bounded file ranges below for that path/i, "head ranges must not be stated as the recovery for a truncated modified-file diff");
 });
 
+test("NOT-1797: guided coverage retry prompt states the previous rejection verbatim and requires contiguous ranges; no retry reason stays byte-identical", () => {
+  const rejection =
+    "not reviewed: incomplete review — coverage gap: src/a.ts lines 201-201 at head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const guided = buildReviewerPrompt({ ...reviewerBase, retryReason: rejection });
+  assert.ok(guided.includes(rejection), "prompt carries the previous rejection verbatim, path and range included");
+  assert.match(guided, /record every required path in contiguous ranges/i);
+  assert.match(guided, /cover that gap/i);
+
+  const missingRejection =
+    "not reviewed: incomplete review — coverage gap: src/a.ts lines 1-460 at head bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb (missing coverage ledger)";
+  const missing = buildReviewerPrompt({ ...reviewerBase, retryReason: missingRejection });
+  assert.ok(missing.includes(missingRejection));
+  assert.match(missing, /missing coverage ledger/);
+  assert.match(missing, /contiguous ranges/i);
+
+  // No retry reason (and no coverage defect): byte-identical to today.
+  const plain = buildReviewerPrompt(reviewerBase);
+  assert.equal(buildReviewerPrompt({ ...reviewerBase, retryReason: undefined }), plain);
+  assert.doesNotMatch(plain, /contiguous ranges that cover that gap/i);
+});
+
 test("reviewer prompt includes the developer's conclusion, checks summary, and prior findings when given", () => {
   const prompt = buildReviewerPrompt({
     ...reviewerBase,

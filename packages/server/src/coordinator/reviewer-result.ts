@@ -166,6 +166,37 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
   return undefined;
 }
 
+/**
+ * NOT-1797: the coverage-gap reason a reviewer can fix by re-recording its
+ * ledger (missing record, missing path, short/non-contiguous ranges, wrong
+ * base/head), or undefined when the incomplete-review reason is not a
+ * fixable coverage defect. Two exclusions keep today's routes:
+ * - "unreadable (line count could not be computed…)" — coordinator-side
+ *   fact the reviewer cannot repair by recording ranges;
+ * - a reviewer-reported "not reviewed: incomplete review" whose coverage
+ *   record is complete (or a checkout failure) — no coverage defect.
+ * A present ledger that itself reports `complete: false` is a coverage
+ * defect even when its generic reason names no path.
+ */
+export function coverageGuidedRetryReason(
+  result: ReviewerResult,
+  expected?: ExpectedCoverage
+): string | undefined {
+  const reason = incompleteReviewReason(result, expected);
+  if (!reason) return undefined;
+  if (reason.includes("unreadable (line count could not be computed")) return undefined;
+  if (
+    reason.includes("coverage gap:") ||
+    reason.includes("missing coverage ledger") ||
+    reason.includes("coverage recorded for") ||
+    reason.includes("complete coverage claimed") ||
+    result.coverage?.complete === false
+  ) {
+    return reason;
+  }
+  return undefined;
+}
+
 /** A findings-free infrastructure report is neither publishable nor a completed review. */
 export function incompleteReviewReason(result: ReviewerResult, expected?: ExpectedCoverage): string | undefined {
   const coverageReason = coverageGapReason(result, expected);

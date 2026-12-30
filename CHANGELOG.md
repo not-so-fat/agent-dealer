@@ -4,6 +4,8 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+- NOT-1797: a review rejected only for an incomplete coverage record now gets one guided retry by the same reviewer at the same head and round, with the exact missing path/lines in its prompt, before any failover to another reviewer.
+
 ## 1.11.0 — 2026-12-30
 
 Large checkout reviews read in bounded chunks with line-range coverage, and approved PRs land through one merge lane

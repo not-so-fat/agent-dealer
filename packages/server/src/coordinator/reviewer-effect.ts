@@ -512,7 +512,8 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
     `Do not re-review from scratch and do not create a plan. Based on the work you already did, end this turn with exactly one JSON verdict object for the same revision:`,
     ``,
     `Set "baseSha" to exactly "${opts.baseSha}" and "headSha" to exactly "${opts.headSha}".`,
-    `The JSON object must carry: verdict ("approved" | "changes_requested" | "escalated"), baseSha, headSha, acceptanceCriteriaAssessment, evidenceAssessment, findings, and risks — the same reviewer verdict shape as the original task.`,
+    `The JSON object must carry: verdict ("approved" | "changes_requested" | "escalated"), baseSha, headSha, acceptanceCriteriaAssessment, evidenceAssessment, findings, risks, and coverage — the same reviewer verdict shape as the original task.`,
+    `"coverage" is required: your bounded-read ledger for this pinned base/head, shaped {"baseSha":"...","headSha":"...","complete":true,"files":[{"path":"...","side":"head","ranges":[{"start":1,"end":200}]}],"gaps":[]} — "complete": true only when every required path is recorded in contiguous ranges covering its full line count on the required side; a verdict without a complete, matching coverage ledger is rejected as an incomplete review.`,
     `Reply with the JSON verdict only.`,
     ``,
     `## Your previous turn's output (bounded tail)`,
@@ -559,6 +560,8 @@ export async function runReviewerEffect(
 
   let payload: {
     inputSha?: string | null;
+    /** NOT-1797: previous coverage rejection, verbatim, on the guided retry. */
+    coverageGuidedRetryReason?: string | null;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
     runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
   } = {};
@@ -908,6 +911,10 @@ export async function runReviewerEffect(
       worktreePath,
       deckId: snapshot?.deckId ?? null,
       guidance: guidance.length ? guidance : undefined,
+      // NOT-1797: the guided coverage retry is told its previous rejection
+      // verbatim (the work item's `coverageGuidedRetryReason`); every other
+      // reviewer prompt is unchanged.
+      ...(payload.coverageGuidedRetryReason ? { retryReason: payload.coverageGuidedRetryReason } : {}),
       operatorCriteria: operatorCriteria.length > 0 ? operatorCriteria : undefined,
       visualEvidence,
       // NOT-1578: supplemental Tack ci.yml bundle (separate from the legacy

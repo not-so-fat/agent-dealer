@@ -35,6 +35,12 @@ export type NextEffect =
       authTransientRetry?: true;
       /** NOT-1145: this enqueue spent the one same-round reviewer deck-bootstrap retry. */
       reviewerDeckBootstrapRetry?: true;
+      /** NOT-1797: this enqueue spent (or preserves the spent state of) the
+       * one guided coverage retry for this profile at this head/round. */
+      reviewerCoverageGuidedRetry?: true;
+      /** NOT-1797: previous coverage rejection verbatim, for the guided
+       * retry's reviewer prompt only. */
+      coverageGuidedRetryReason?: string;
       /** NOT-1714: this enqueue dispatches to the next healthy reviewer; the
        * issue's reviewer assignment is persisted before enqueue. */
       nextReviewerAgentId?: string;
@@ -273,6 +279,10 @@ export function projectReviewerRoute(
           // NOT-1145: mark the work item so a second consecutive deck bootstrap
           // failure in this round escalates as infrastructure instead of retrying.
           ...(route.reviewerDeckBootstrapRetry ? { reviewerDeckBootstrapRetry: true as const } : {}),
+          // NOT-1797: persist the guided-coverage spent marker (and, on the
+          // guided retry itself, the verbatim rejection for its prompt).
+          ...(route.reviewerCoverageGuidedRetry ? { reviewerCoverageGuidedRetry: true as const } : {}),
+          ...(route.coverageGuidedRetryReason ? { coverageGuidedRetryReason: route.coverageGuidedRetryReason } : {}),
           // NOT-1714: carry the failover target and chain so commands.ts
           // persists the reassignment before enqueue and the next failure
           // can skip every profile already failed in this round.
