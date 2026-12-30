@@ -72,17 +72,34 @@ export function hasTrailingOperatorTag(criterionText: string): boolean {
 }
 
 /**
- * The CI-owned counterpart (operator round): a criterion whose trailing tag
- * is `[ci]` owns its validation command in CI, so a sandbox-unavailable run
- * of that command defers to the PR-checks gate instead of holding for a
- * human. Same trailing-tag rule and Markdown-escape tolerance as
- * `[operator]` above (`\[ci\]` from Linear markdown counts as `[ci]`).
+ * The CI-owned counterpart (operator round): a criterion tagged `[ci]` owns
+ * its validation command in CI, so a sandbox-unavailable run of that command
+ * defers to the PR-checks gate instead of holding for a human. Same
+ * Markdown-escape tolerance as `[operator]` above (`\[ci\]` from Linear
+ * markdown counts as `[ci]`).
+ *
+ * Two tag positions count, matching how tickets actually write criteria:
+ * the planner deck's trailing tag (`… on a fresh host [ci]`) and the leading
+ * tag (`- [ ] [ci] Run …`, the form prompts.ts's `acceptanceCriteriaHasTag`
+ * also recognizes). A trailing `[agent]`/`[operator]` tag still wins over a
+ * leading `[ci]` — the trailing tag is the deliberate classification, so a
+ * mention of `[ci]` at the front never overrides it.
  */
 const TRAILING_CI_TAG_RE = /\\?\[ci\\?\]\s*$/i;
+const TRAILING_OTHER_TAG_RE = /\\?\[(?:agent|operator)\\?\]\s*$/i;
+const LEADING_CI_TAG_RE = /^(?:[-*]\s*\[[ xX]?\]\s*)?\\?\[ci\\?\](?:\s+|$)/i;
 
-/** True when the criterion text carries a trailing `[ci]` tag. */
+/** True when the criterion text carries a `[ci]` tag (trailing, or leading when no other trailing tag decides). */
+export function hasCiTag(criterionText: string): boolean {
+  const text = criterionText.trim();
+  if (TRAILING_CI_TAG_RE.test(text)) return true;
+  if (TRAILING_OTHER_TAG_RE.test(text)) return false;
+  return LEADING_CI_TAG_RE.test(text);
+}
+
+/** True when the criterion text carries a `[ci]` tag (see {@link hasCiTag}). */
 export function hasTrailingCiTag(criterionText: string): boolean {
-  return TRAILING_CI_TAG_RE.test(criterionText.trim());
+  return hasCiTag(criterionText);
 }
 
 /** An indented checkbox (a nested sub-task) — never a command, never a gate. */
@@ -125,7 +142,7 @@ export function extractOperatorCriteria(acceptanceCriteria: string): OperatorCri
 
 /** The `[ci]`-tagged top-level criteria, with their evidence/command lines. */
 export function extractCiCriteria(acceptanceCriteria: string): OperatorCriterion[] {
-  return extractCriteriaWithTrailingTag(acceptanceCriteria, hasTrailingCiTag);
+  return extractCriteriaWithTrailingTag(acceptanceCriteria, hasCiTag);
 }
 
 function extractCriteriaWithTrailingTag(
@@ -229,7 +246,7 @@ export function extractCiCriteriaFromContract(
   if (!contract) return [];
   const found: OperatorCriterion[] = [];
   for (const criterion of contract.acceptanceCriteria) {
-    if (!hasTrailingCiTag(criterion.text)) continue;
+    if (!hasCiTag(criterion.text)) continue;
     found.push({
       text: criterion.text.trim(),
       commands: criterion.evidence?.trim() ? [`Evidence: ${criterion.evidence.trim()}`] : [],
@@ -256,9 +273,21 @@ export function ciCriteriaForSnapshot(snapshot: {
   return merged;
 }
 
-/** Backticks and whitespace runs carry no meaning when matching a command into criterion prose. */
+/**
+ * Whitespace carries no meaning when matching a command into criterion
+ * prose. Backticks are KEPT in the haystack: they delimit the command as
+ * written, which is what distinguishes "`bash tests/install.sh` on a fresh
+ * host" (the command, then prose) from "`bash tests/install.sh --fresh`"
+ * (a different command, with extra arguments) — stripping them would erase
+ * that boundary and let the shorter command match inside the longer one.
+ */
 function normalizeForCommandMatch(value: string): string {
-  return value.replaceAll("`", "").replace(/\s+/g, " ").trim();
+  return value.replace(/\s+/g, " ").trim();
+}
+
+/** The report command as a needle: surrounding backticks carry no meaning. */
+function normalizeCommandNeedle(command: string): string {
+  return normalizeForCommandMatch(command.replaceAll("`", ""));
 }
 
 /**
@@ -281,15 +310,60 @@ function matchContinuesToken(haystack: string, at: number, before: boolean): boo
   return far !== undefined && /[A-Za-z0-9_]/.test(far);
 }
 
-/** True when `needle` occurs in the normalized haystack as a whole command, not inside a longer token. */
+/** One backtick-delimited span in a normalized haystack (inner offsets exclude the backticks). */
+interface BacktickSegment {
+  innerStart: number;
+  innerEnd: number;
+}
+
+function backtickSegments(haystack: string): BacktickSegment[] {
+  const segments: BacktickSegment[] = [];
+  const re = /`([^`]*)`/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(haystack)) !== null) {
+    segments.push({
+      innerStart: match.index + 1,
+      innerEnd: match.index + 1 + (match[1] ?? "").length,
+    });
+    if (match[0].length === 0) re.lastIndex += 1;
+  }
+  return segments;
+}
+
+/**
+ * True when `needle` occurs in the normalized haystack as the command as
+ * written, not as a prefix/substring of a longer command:
+ * - inside a backtick span, only when it is the whole span (trimmed) —
+ *   "`bash tests/install.sh --fresh`" does not own `bash tests/install.sh`;
+ * - outside backticks, only when delimited by end-of-text or punctuation
+ *   (or a trailing `[ci]` tag) — a following space means the criterion's
+ *   command continues with more arguments, so it is a different command.
+ *   This fails closed: an undelimited prose mention keeps the hold.
+ */
 function containsCommandAsWritten(haystack: string, needle: string): boolean {
+  const segments = backtickSegments(haystack);
   let from = 0;
   for (;;) {
     const at = haystack.indexOf(needle, from);
     if (at < 0) return false;
     const end = at + needle.length;
-    if (!matchContinuesToken(haystack, at - 1, true) && !matchContinuesToken(haystack, end, false)) {
-      return true;
+    const segment = segments.find((s) => at >= s.innerStart && end <= s.innerEnd);
+    if (segment) {
+      let start = segment.innerStart;
+      while (haystack[start] === " ") start += 1;
+      let stop = segment.innerEnd;
+      while (stop > start && haystack[stop - 1] === " ") stop -= 1;
+      if (at === start && end === stop) return true;
+    } else if (!matchContinuesToken(haystack, at - 1, true)) {
+      if (end >= haystack.length) return true;
+      const next = haystack[end]!;
+      if (next === " ") {
+        // A space continues the command (extra arguments) — except when the
+        // only thing after it is the criterion's own trailing `[ci]` tag.
+        if (/^\\?\[ci\\?\]\s*$/i.test(haystack.slice(end + 1).trim())) return true;
+      } else if (!matchContinuesToken(haystack, end, false)) {
+        return true;
+      }
     }
     from = at + 1;
   }
@@ -299,11 +373,12 @@ function containsCommandAsWritten(haystack: string, needle: string): boolean {
  * True when `command` (as written in the operator report) appears in one of
  * the `[ci]` criteria — the criterion text itself or its evidence/command
  * lines — ignoring surrounding backticks and whitespace differences, and as
- * a whole command: a criterion naming `bash tests/install.sh.bak` does not
- * own an unavailable `bash tests/install.sh`.
+ * the whole command as written: a criterion naming
+ * `bash tests/install.sh --fresh` does not own an unavailable
+ * `bash tests/install.sh`.
  */
 export function isCiOwnedCommand(command: string, ciCriteria: OperatorCriterion[]): boolean {
-  const needle = normalizeForCommandMatch(command);
+  const needle = normalizeCommandNeedle(command);
   if (!needle) return false;
   return ciCriteria.some((criterion) =>
     [criterion.text, ...criterion.commands].some((part) =>

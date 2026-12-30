@@ -1437,6 +1437,30 @@ test("an escaped \\[ci\\] tag with the command in backticks is matched as CI-own
   }
 });
 
+test("a leading [ci] tag (plain or Markdown-escaped) owns the named command", () => {
+  const report = unavailableReport([{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY }]);
+  for (const [label, acceptanceCriteria] of [
+    [
+      "leading [ci]",
+      "- [ ] [ci] Add and run `bash tests/public-component-install.sh` on a fresh host without GitHub credentials",
+    ],
+    [
+      "leading escaped \\[ci\\]",
+      "- [ ] \\[ci\\] Add and run `bash tests/public-component-install.sh` on a fresh host without GitHub credentials",
+    ],
+  ] as const) {
+    const decision = evaluate(report, { acceptanceCriteria });
+    assert.equal(decision.kind, "proceed", label);
+    if (decision.kind === "proceed") {
+      assert.deepEqual(
+        decision.deferredToCi,
+        [{ command: CI_UNAVAILABLE_CMD, summary: CI_UNAVAILABLE_SUMMARY, headSha: HEAD }],
+        label
+      );
+    }
+  }
+});
+
 test("a [ci] criterion naming a longer command does not own the shorter unavailable command it contains", () => {
   const report = unavailableReport([{ command: "bash tests/install.sh", summary: "no network in the sandbox" }]);
   const expectedReason =
@@ -1446,6 +1470,14 @@ test("a [ci] criterion naming a longer command does not own the shorter unavaila
     ["criterion names the .bak suffix", "- [ ] Run `bash tests/install.sh.bak` on a fresh host [ci]"],
     ["criterion name extends the command token", "- [ ] Run `bash tests/install.sh-extra` on a fresh host [ci]"],
     ["criterion prefixes the command token", "- [ ] Run `xbash tests/install.sh` on a fresh host [ci]"],
+    [
+      "criterion names an extra --fresh argument in backticks",
+      "- [ ] Run `bash tests/install.sh --fresh` on a fresh host [ci]",
+    ],
+    [
+      "criterion names an extra --fresh argument without backticks",
+      "- [ ] Run bash tests/install.sh --fresh on a fresh host [ci]",
+    ],
   ] as const) {
     const decision = evaluate(report, { acceptanceCriteria });
     assert.equal(decision.kind, "hold", label);
