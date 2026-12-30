@@ -136,7 +136,7 @@ test("NOT-1779 repair: deleted paths require bounded base-side coverage; unreada
   // The (possibly truncated) deletion diff alone never counts.
   tracker.recordDiff("core/deleted.sh");
   assert.deepEqual(tracker.gaps(), [
-    { path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }] },
+    { path: "core/deleted.sh", side: "base", ranges: [{ start: 1, end: 3011 }] },
     { path: "src/kept.ts", ranges: [{ start: 1, end: 537 }] },
   ]);
   assert.match(tracker.incompleteReason() ?? "", /core\/deleted\.sh lines 1-3011/);
@@ -145,7 +145,7 @@ test("NOT-1779 repair: deleted paths require bounded base-side coverage; unreada
   const plan = planBoundedReads(required);
   assert.ok(plan.every((r) => r.range.end - r.range.start + 1 <= 200));
   assert.ok(plan.some((r) => r.path === "core/deleted.sh" && r.range.start === 3001));
-  for (const read of plan) tracker.recordFileRead(read.path, read.range);
+  for (const read of plan) tracker.recordFileRead(read.path, read.range, { side: read.side });
   assert.equal(tracker.isComplete(), true);
   assert.equal(tracker.coverage().files.find((f) => f.path === "core/deleted.sh")?.side, "base");
 
@@ -216,4 +216,33 @@ test("NOT-1779 repair: deleted paths require bounded base-side coverage; unreada
   assert.deepEqual(claimed?.findings, []);
   assert.match(claimed?.acceptanceCriteriaAssessment ?? "", /core\/huge\.sh/);
   assert.match(claimed?.acceptanceCriteriaAssessment ?? "", /unreadable/);
+});
+
+test("NOT-1779: a truncated modified diff needs independent base and head reads across compaction", () => {
+  const path = "core/modified.sh";
+  const files = requiredCoverageFiles([{ path, headLines: 260, baseLines: 537 }]);
+  const expectedCoverage = { baseSha, headSha, files };
+  const tracker = new CheckoutCoverageTracker(expectedCoverage);
+  const parse = (ledger: CheckoutCoverageTracker) => parseReviewerResult(
+    `\`\`\`json\n${JSON.stringify({
+      verdict: "approved", baseSha, headSha, risks: [], acceptanceCriteriaAssessment: "Met",
+      evidenceAssessment: ledger.evidence(), findings: [{ fingerprint: "nit", severity: "non_blocking", title: "Nit", rationale: "style" }],
+      coverage: { ...ledger.coverage(), complete: true, gaps: [] },
+    })}\n\`\`\``, { expectedCoverage }
+  );
+  tracker.recordDiff(path);
+  const plan = planBoundedReads(files);
+  for (const read of plan.filter((r) => r.side !== "base")) tracker.recordFileRead(path, read.range);
+  const headOnly = parse(tracker);
+  assert.equal(headOnly?.verdict, "changes_requested");
+  assert.deepEqual(headOnly?.findings, []);
+  assert.match(headOnly!.acceptanceCriteriaAssessment, /modified\.sh lines 1-537 at base/);
+
+  tracker.recordFileRead(path, { start: 1, end: 200 }, { side: "base", truncated: true, returnedThroughLine: 137 });
+  const restored = CheckoutCoverageTracker.fromJSON(JSON.parse(JSON.stringify(tracker)));
+  assert.match(parse(restored)!.acceptanceCriteriaAssessment, /modified\.sh lines 138-537 at base/);
+  assert.deepEqual(restored.coverage().gaps, [{ path, side: "base", start: 138, end: 537 }]);
+  for (const read of plan.filter((r) => r.side === "base")) restored.recordFileRead(path, read.range, { side: read.side });
+  assert.equal(restored.isComplete(), true);
+  assert.equal(parse(restored)?.verdict, "approved");
 });

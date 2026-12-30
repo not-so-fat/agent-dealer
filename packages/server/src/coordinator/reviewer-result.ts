@@ -1,7 +1,6 @@
 import { sessionReport } from "../runners/session-report.js";
 import { z } from "zod";
 import {
-  REVIEW_READ_CHUNK_LINES,
   uncoveredRanges,
   type RequiredCoverageFile,
 } from "./checkout-coverage.js";
@@ -17,14 +16,6 @@ export interface ExpectedCoverage {
   baseSha: string;
   headSha: string;
   files: readonly RequiredCoverageFile[];
-}
-
-/** Coverage is mandatory when the pinned change exceeds one bounded read. */
-export function coverageRequired(expected: ExpectedCoverage): boolean {
-  return (
-    expected.files.some((f) => f.unreadable === true) ||
-    expected.files.reduce((n, f) => n + f.headLines, 0) > REVIEW_READ_CHUNK_LINES
-  );
 }
 
 export const ReviewerVerdict = z.enum(["approved", "changes_requested", "escalated"]);
@@ -64,7 +55,7 @@ export const ReviewerCoverage = z.object({
     )
     .optional(),
   gaps: z
-    .array(z.object({ path: z.string(), start: z.number().int().positive(), end: z.number().int().positive() }))
+    .array(z.object({ path: z.string(), side: z.enum(["head", "base"]).optional(), start: z.number().int().positive(), end: z.number().int().positive() }))
     .optional(),
 });
 export type ReviewerCoverage = z.infer<typeof ReviewerCoverage>;
@@ -100,7 +91,7 @@ export type ReviewerResult = z.infer<typeof ReviewerResult>;
  *   line 1 contiguously — an empty file list proves nothing.
  * - When `expected` is supplied (the production reviewer path, computed
  *   from the pinned change): the ledger is validated against the change
- *   itself. For a large change (see `coverageRequired`) a missing ledger
+ *   itself. For any required path a missing ledger
  *   is a gap naming the first required file's full range; a present one
  *   must cover every required file's full 1..headLines range and match
  *   the expected base/head — a diff alone or a truncated range claimed
@@ -122,9 +113,9 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
     return `not reviewed: incomplete review — coverage gap: ${unreadable.path} unreadable (line count could not be computed for the pinned change at head ${expected!.headSha})`;
   }
   const sideSuffix = (f: RequiredCoverageFile): string =>
-    f.side === "base" ? ` at base ${expected!.baseSha} (deleted path — bounded base-side coverage required)` : ` at head ${result.headSha}`;
+    f.side === "base" ? ` at base ${expected!.baseSha} (bounded base-side coverage required)` : ` at head ${result.headSha}`;
   if (!coverage) {
-    if (expected && coverageRequired(expected)) {
+    if (expected && expected.files.length > 0) {
       const first = expected.files[0];
       return first
         ? `${gap(first.path, 1, first.headLines)}${sideSuffix(first)} (missing coverage ledger)`
@@ -142,47 +133,24 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
     const where = firstNamed ? ` — coverage gap: ${firstNamed.path} lines ${firstNamed.start}-${firstNamed.end}` : "";
     return `not reviewed: incomplete review — coverage recorded for head ${coverage.headSha} does not cover reviewed head ${result.headSha}${where} (changing the head invalidates prior coverage)`;
   }
-  if (gaps.length > 0 || coverage.complete === false) {
-    const first = gaps[0];
-    if (first) return `${gap(first.path, first.start, first.end)} at head ${result.headSha}`;
-    // complete:false with no enumerated gaps: derive the first uncovered
-    // range when the pinned change is known so the gap stays visible.
-    if (expected) {
-      for (const f of expected.files) {
-        const entry = coverage.files?.find((c) => c.path === f.path);
-        const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
-        if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)}${sideSuffix(f)}`;
-      }
-    }
-    return `not reviewed: incomplete review at head ${result.headSha}`;
+  const first = gaps[0];
+  if (first) {
+    const side = first.side === "base" ? `base ${result.baseSha}` : `head ${result.headSha}`;
+    return `${gap(first.path, first.start, first.end)} at ${side}`;
   }
-  // complete: true with no gaps — the claim itself must be evidenced.
-  if (!coverage.files || coverage.files.length === 0) {
-    if (expected && expected.files.length === 0) return undefined;
-    const first = expected?.files[0];
-    return first
-      ? `${gap(first.path, 1, first.headLines)} at head ${result.headSha} (complete coverage claimed with no files listed)`
-      : `not reviewed: incomplete review at head ${result.headSha} (complete coverage claimed with no files listed)`;
+  // Validate both complete and incomplete reports against each pinned
+  // side. An unmarked range is only ever evidence for the head.
+  for (const file of expected?.files ?? []) {
+    const entry = coverage.files?.find(
+      (c) => c.path === file.path && (c.side ?? "head") === (file.side ?? "head")
+    );
+    const [missing] = uncoveredRanges(file.headLines, entry?.ranges ?? []);
+    if (missing) return `${gap(file.path, missing.start, missing.end)}${sideSuffix(file)}`;
   }
-  if (expected) {
-    for (const f of expected.files) {
-      const entry = coverage.files.find((c) => c.path === f.path);
-      // The ledger side must MATCH the required side: an omitted side
-      // defaults to "head", so a deleted (base-side) path claimed with no
-      // side — or side "head" — does not prove the base content was read,
-      // and symmetrically a head path claimed from base reads proves
-      // nothing about the head content.
-      const expectedSide = f.side ?? "head";
-      const ledgerSide = entry?.side ?? "head";
-      if (entry && ledgerSide !== expectedSide) {
-        return expectedSide === "base"
-          ? `${gap(f.path, 1, f.headLines)}${sideSuffix(f)} (ledger covers the head side, not the deleted path's base content — bounded base-side coverage with "side": "base" required)`
-          : `${gap(f.path, 1, f.headLines)}${sideSuffix(f)} (ledger covers the base side, not the head content — bounded head-side coverage required)`;
-      }
-      const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
-      if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)}${sideSuffix(f)}`;
-    }
-    return undefined;
+  if (!coverage.complete) return `not reviewed: incomplete review at head ${result.headSha}`;
+  if (expected) return undefined;
+  if (!coverage.files?.length) {
+    return `not reviewed: incomplete review at head ${result.headSha} (complete coverage claimed with no files listed)`;
   }
   // No expected change known: ranges must at least start at line 1 and be
   // contiguous (a mid-file range can never be full-file coverage).

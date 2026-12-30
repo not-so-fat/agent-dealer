@@ -27,7 +27,7 @@ export interface RequiredCoverageFile {
   path: string;
   /**
    * Line count at the required side: the pinned head normally, the pinned
-   * base for a deleted path (its base content is the reviewable evidence —
+   * base for a modified or deleted path (its base content is the reviewable evidence —
    * a truncated deletion diff can never substitute for bounded base reads).
    */
   headLines: number;
@@ -51,11 +51,13 @@ export interface CoverageRange {
 
 export interface CoverageGap {
   path: string;
+  side?: "head" | "base";
   ranges: CoverageRange[];
 }
 
 export interface PlannedRead {
   path: string;
+  side?: "head" | "base";
   range: CoverageRange;
 }
 
@@ -70,7 +72,7 @@ export interface CheckoutCoverageSnapshot {
   headSha: string;
   complete: boolean;
   files: Array<{ path: string; ranges: CoverageRange[]; side?: "head" | "base" }>;
-  gaps: Array<{ path: string; start: number; end: number }>;
+  gaps: Array<{ path: string; side?: "head" | "base"; start: number; end: number }>;
 }
 
 const LOCK_BASENAMES = new Set([
@@ -125,13 +127,12 @@ export function requiredCoverageFiles(
       required.push({ path: f.path, headLines: 0, unreadable: true });
       continue;
     }
-    if (f.deleted || f.side === "base") {
-      const baseLines = Math.max(0, Math.floor(f.baseLines ?? 0));
-      if (baseLines > 0) required.push({ path: f.path, headLines: baseLines, side: "base", deleted: true });
-      continue;
-    }
-    if (f.headLines > 0) {
-      required.push({ path: f.path, headLines: Math.max(0, Math.floor(f.headLines)) });
+    // Reading both versions guarantees recovery of removed lines even
+    // when the reviewer cannot tell which diff hunks were truncated.
+    const deleted = f.deleted || f.side === "base";
+    if (!deleted && f.headLines > 0) required.push({ path: f.path, headLines: f.headLines });
+    if (f.baseLines && f.baseLines > 0) {
+      required.push({ path: f.path, headLines: f.baseLines, side: "base", ...(deleted ? { deleted: true } : {}) });
     }
   }
   return required;
@@ -146,7 +147,7 @@ export function planBoundedReads(
   const plan: PlannedRead[] = [];
   for (const file of files) {
     for (let start = 1; start <= file.headLines; start += chunk) {
-      plan.push({ path: file.path, range: { start, end: Math.min(file.headLines, start + chunk - 1) } });
+      plan.push({ path: file.path, side: file.side, range: { start, end: Math.min(file.headLines, start + chunk - 1) } });
     }
   }
   return plan;
@@ -182,6 +183,7 @@ export function uncoveredRanges(total: number, covered: readonly CoverageRange[]
 }
 
 export interface RecordReadOptions {
+  side?: "head" | "base";
   /** The tool reported its output was truncated/capped. */
   truncated?: boolean;
   /** Last line actually returned to the reviewer (truncated reads). */
@@ -194,7 +196,7 @@ export class CheckoutCoverageTracker {
   readonly baseSha: string;
   readonly headSha: string;
   private readonly files: RequiredCoverageFile[];
-  private readonly covered = new Map<string, CoverageRange[]>();
+  private readonly covered = new Map<RequiredCoverageFile, CoverageRange[]>();
   /** Findings noted during the read — retained across context boundaries. */
   readonly findings: CoverageFindingNote[] = [];
 
@@ -214,7 +216,7 @@ export class CheckoutCoverageTracker {
    */
   recordFileRead(path: string, range: CoverageRange, options: RecordReadOptions = {}): void {
     if (options.headSha !== undefined && options.headSha !== this.headSha) return;
-    const file = this.files.find((f) => f.path === path);
+    const file = this.files.find((f) => f.path === path && (f.side ?? "head") === (options.side ?? "head"));
     if (!file || file.unreadable) return;
     let end = Math.min(range.end, file.headLines);
     if (options.truncated) {
@@ -223,9 +225,9 @@ export class CheckoutCoverageTracker {
       end = Math.min(end, through);
     }
     if (end < range.start || range.start < 1) return;
-    const ranges = this.covered.get(path) ?? [];
+    const ranges = this.covered.get(file) ?? [];
     ranges.push({ start: range.start, end });
-    this.covered.set(path, ranges);
+    this.covered.set(file, ranges);
   }
 
   /** A diff read never advances full-file coverage — by design. */
@@ -246,7 +248,7 @@ export class CheckoutCoverageTracker {
           ? // Unknown total: the whole file stays an explicit gap; no
             // claimed range can shrink it (see incompleteReason).
             { path: f.path, ranges: [{ start: 1, end: 1 }] }
-          : { path: f.path, ranges: uncoveredRanges(f.headLines, this.covered.get(f.path) ?? []) }
+          : { path: f.path, ...(f.side ? { side: f.side } : {}), ranges: uncoveredRanges(f.headLines, this.covered.get(f) ?? []) }
       )
       .filter((g) => g.ranges.length > 0);
   }
@@ -255,8 +257,8 @@ export class CheckoutCoverageTracker {
     return this.gaps().length === 0;
   }
 
-  coveredRanges(path: string): CoverageRange[] {
-    return mergeRanges(this.covered.get(path) ?? []);
+  coveredRanges(file: RequiredCoverageFile): CoverageRange[] {
+    return mergeRanges(this.covered.get(file) ?? []);
   }
 
   /**
@@ -267,12 +269,12 @@ export class CheckoutCoverageTracker {
   incompleteReason(): string | undefined {
     const [first] = this.gaps();
     if (!first) return undefined;
-    const file = this.files.find((f) => f.path === first.path);
+    const file = this.files.find((f) => f.path === first.path && f.side === first.side);
     if (file?.unreadable) {
       return `not reviewed: incomplete review — coverage gap: ${first.path} unreadable at head ${this.headSha} (line count could not be computed)`;
     }
     const range = first.ranges[0]!;
-    const sideText = file?.side === "base" ? ` at base ${this.baseSha} (deleted path)` : ` at head ${this.headSha}`;
+    const sideText = file?.side === "base" ? ` at base ${this.baseSha}` : ` at head ${this.headSha}`;
     return `not reviewed: incomplete review — coverage gap: ${first.path} lines ${range.start}-${range.end}${sideText}`;
   }
 
@@ -281,7 +283,7 @@ export class CheckoutCoverageTracker {
     return this.files
       .map((f) => {
         if (f.unreadable) return `${f.path} (unreadable — line count could not be computed)`;
-        const ranges = this.coveredRanges(f.path);
+        const ranges = this.coveredRanges(f);
         const coveredText = ranges.length
           ? ranges.map((r) => (r.start === r.end ? `${r.start}` : `${r.start}-${r.end}`)).join(",")
           : "(none)";
@@ -299,10 +301,10 @@ export class CheckoutCoverageTracker {
       complete: this.isComplete(),
       files: this.files.map((f) => ({
         path: f.path,
-        ranges: this.coveredRanges(f.path),
+        ranges: this.coveredRanges(f),
         ...(f.side === "base" ? { side: "base" as const } : {}),
       })),
-      gaps: this.gaps().flatMap((g) => g.ranges.map((r) => ({ path: g.path, start: r.start, end: r.end }))),
+      gaps: this.gaps().flatMap((g) => g.ranges.map((r) => ({ path: g.path, side: g.side, start: r.start, end: r.end }))),
     };
   }
 
@@ -319,14 +321,14 @@ export class CheckoutCoverageTracker {
     baseSha: string;
     headSha: string;
     files: RequiredCoverageFile[];
-    covered: Record<string, CoverageRange[]>;
+    covered: CheckoutCoverageSnapshot["files"];
     findings: CoverageFindingNote[];
   } {
     return {
       baseSha: this.baseSha,
       headSha: this.headSha,
       files: this.files.map((f) => ({ ...f })),
-      covered: Object.fromEntries([...this.covered.entries()].map(([p, rs]) => [p, mergeRanges(rs)])),
+      covered: this.coverage().files,
       findings: this.findings.map((f) => ({ ...f })),
     };
   }
@@ -334,8 +336,8 @@ export class CheckoutCoverageTracker {
   /** Restore a ledger serialized before a context boundary, then resume. */
   static fromJSON(snapshot: ReturnType<CheckoutCoverageTracker["toJSON"]>): CheckoutCoverageTracker {
     const tracker = new CheckoutCoverageTracker(snapshot);
-    for (const [path, ranges] of Object.entries(snapshot.covered ?? {})) {
-      for (const range of ranges) tracker.recordFileRead(path, range, { headSha: snapshot.headSha });
+    for (const { path, side, ranges } of snapshot.covered) {
+      for (const range of ranges) tracker.recordFileRead(path, range, { side, headSha: snapshot.headSha });
     }
     for (const finding of snapshot.findings ?? []) tracker.noteFinding(finding);
     return tracker;

@@ -1,3 +1,4 @@
+import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/reviewer-effect.test.ts
 //
 // NOT-62 acceptance test: a real Git repository (temp repo + bare "origin" remote) drives
@@ -233,7 +234,7 @@ interface VerdictOpts {
   findings?: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
   productScopeQuestion?: string;
   /** NOT-1779: complete bounded-read coverage for the pinned change (large changes require it to approve). */
-  coverageFiles?: Array<{ path: string; ranges: Array<{ start: number; end: number }> }>;
+  coverageFiles?: Array<{ path: string; side?: "base" | "head"; ranges: Array<{ start: number; end: number }> }>;
 }
 
 function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: string }): string {
@@ -247,7 +248,7 @@ function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: stri
     risks: [],
     ...(opts.coverageFiles
       ? { coverage: { baseSha: opts.baseSha, headSha: opts.headSha, complete: true, files: opts.coverageFiles, gaps: [] } }
-      : {}),
+      : { coverage: featureCoverage(opts.baseSha, opts.headSha) }),
     ...(opts.productScopeQuestion ? { productScopeQuestion: opts.productScopeQuestion } : {})};
   return `Some preamble.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 }
@@ -265,7 +266,14 @@ function shasFromPrompt(prompt: string): { baseSha: string; headSha: string } {
 function verdictSpawn(opts: VerdictOpts): ReviewerSpawnFn {
   return async (input) => {
     const { baseSha, headSha } = shasFromPrompt(input.prompt);
-    return { exitCode: 0, transcript: reviewerTranscript({ ...opts, baseSha, headSha }), logPath: "/dev/null", timedOut: false };
+    const { changedCoverageLineCounts, listChangedFiles } = await import("../adapters/git-worktree.js");
+    const refs = { worktreePath: input.cwd, baseSha, headSha };
+    const counts = await changedCoverageLineCounts({ ...refs, paths: await listChangedFiles(refs) });
+    const coverageFiles = counts.flatMap(({ path, headLines, baseLines }) => [
+      ...(headLines ? [{ path, ranges: [{ start: 1, end: headLines }] }] : []),
+      ...(baseLines ? [{ path, side: "base" as const, ranges: [{ start: 1, end: baseLines }] }] : []),
+    ]);
+    return { exitCode: 0, transcript: reviewerTranscript({ coverageFiles, ...opts, baseSha, headSha }), logPath: "/dev/null", timedOut: false };
   };
 }
 

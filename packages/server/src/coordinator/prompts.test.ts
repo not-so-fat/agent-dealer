@@ -458,6 +458,7 @@ test("NOT-1779: 25-path / 30,779-line change — old single-pass reads leave gap
   assert.match(prompt, /removed lines/);
   assert.match(prompt, /bounded head (reads|ranges).*never cover/i);
   assert.match(prompt, /page the diff output itself in bounded slices/i);
+  assert.match(prompt, /modified paths.*separate.*base.*head/i);
   assert.match(prompt, /every hunk is seen/i);
   assert.doesNotMatch(prompt, /rely on the bounded file ranges below for that path/i, "head ranges must not be stated as the recovery for a truncated modified-file diff");
 });
