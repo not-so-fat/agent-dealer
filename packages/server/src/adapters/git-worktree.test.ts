@@ -2233,6 +2233,40 @@ test("NOT-1251: listChangedFiles includes both sides of a rename and deletions",
     assert.deepEqual(deleteCounts, [{ path: "keep.txt", headLines: 0, baseLines: 1, deleted: true }]);
     const modifyCounts = await changedCoverageLineCounts({ worktreePath: dir, baseSha: deleted, headSha: modified, paths: ["new.test.ts"] });
     assert.deepEqual(modifyCounts, [{ path: "new.test.ts", headLines: 1, baseLines: 1, deleted: false }]);
+
+    // Behavioral red-first cases a naive counter gets wrong: a head-only
+    // counter collapses deleted files to 0, and a newline-only (`wc -l`)
+    // counter undercounts a final unterminated line by one — on either
+    // side. Multi-line bodies make both miscounts visible (a 1-line body
+    // cannot distinguish "missing function" from wrong counts).
+    fs.writeFileSync(path.join(dir, "gone-multi.txt"), "one\ntwo\nthree"); // 3 lines, no trailing newline
+    fs.writeFileSync(path.join(dir, "mod-multi.txt"), "a\nb\n"); // 2 lines
+    git(dir, "add", ".");
+    git(dir, "commit", "-q", "-m", "add multi-line fixtures");
+    const multiBase = git(dir, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(dir, "mod-multi.txt"), "a\nb\nc"); // 3 lines at head, no trailing newline
+    git(dir, "rm", "-q", "gone-multi.txt");
+    git(dir, "add", ".");
+    git(dir, "commit", "-q", "-m", "delete multi-line and grow mod-multi");
+    const multiHead = git(dir, "rev-parse", "HEAD");
+    const multiCounts = await changedCoverageLineCounts({
+      worktreePath: dir,
+      baseSha: multiBase,
+      headSha: multiHead,
+      paths: ["gone-multi.txt", "mod-multi.txt"],
+    });
+    assert.deepEqual(multiCounts.find((c) => c.path === "gone-multi.txt"), {
+      path: "gone-multi.txt",
+      headLines: 0,
+      baseLines: 3,
+      deleted: true,
+    });
+    assert.deepEqual(multiCounts.find((c) => c.path === "mod-multi.txt"), {
+      path: "mod-multi.txt",
+      headLines: 3,
+      baseLines: 2,
+      deleted: false,
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

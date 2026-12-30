@@ -225,6 +225,42 @@ test("NOT-1779: approval requires coverage validated against the pinned change â
   assert.match(wrongBase?.acceptanceCriteriaAssessment ?? "", /base zzzz/);
 });
 
+test("NOT-1779 repair: a deleted path's ledger side must match the required base side â€” omitted or head side cannot approve", () => {
+  const expectedCoverage = {
+    baseSha: "aaaa",
+    headSha: "bbbb",
+    files: [{ path: "core/deleted.sh", headLines: 3011, side: "base" as const, deleted: true }],
+  };
+  const parse = (entry: unknown) =>
+    parseReviewerResult(
+      `\`\`\`json\n${JSON.stringify({
+        ...valid,
+        verdict: "approved",
+        findings: [{ fingerprint: "nit", severity: "non_blocking", title: "Nit", rationale: "style" }],
+        coverage: { baseSha: "aaaa", headSha: "bbbb", complete: true, files: [entry], gaps: [] },
+      })}\n\`\`\``,
+      { expectedCoverage }
+    );
+
+  // The defect: full claimed ranges with NO side field passed as base
+  // coverage, because side was optional and only an explicit "head" was rejected.
+  for (const entry of [
+    { path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }] },
+    { path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }], side: "head" },
+  ]) {
+    const result = parse(entry);
+    assert.equal(result?.verdict, "changes_requested", JSON.stringify(entry));
+    assert.deepEqual(result?.findings, []);
+    assert.match(result?.acceptanceCriteriaAssessment ?? "", /coverage gap: core\/deleted\.sh lines 1-3011/);
+    assert.match(result?.acceptanceCriteriaAssessment ?? "", /base/);
+  }
+
+  // Explicit bounded base-side coverage for the deleted path passes.
+  const baseCovered = parse({ path: "core/deleted.sh", ranges: [{ start: 1, end: 3011 }], side: "base" });
+  assert.equal(baseCovered?.verdict, "approved");
+  assert.equal(incompleteReviewReason(baseCovered!, expectedCoverage), undefined);
+});
+
 test("NOT-1779: complete coverage for the pinned change retains a tail finding through parse (complete verdict, finding at line 537)", () => {
   const expectedCoverage = {
     baseSha: "aaaa",

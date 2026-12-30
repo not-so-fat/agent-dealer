@@ -167,11 +167,17 @@ export function coverageGapReason(result: ReviewerResult, expected?: ExpectedCov
   if (expected) {
     for (const f of expected.files) {
       const entry = coverage.files.find((c) => c.path === f.path);
-      // A base-side (deleted) path must be covered by base reads: a ledger
-      // entry claiming it with side "head" does not prove the base content
-      // was read.
-      if (f.side === "base" && entry && entry.side === "head") {
-        return `${gap(f.path, 1, f.headLines)}${sideSuffix(f)} (ledger covers the head side, not the deleted path's base content)`;
+      // The ledger side must MATCH the required side: an omitted side
+      // defaults to "head", so a deleted (base-side) path claimed with no
+      // side — or side "head" — does not prove the base content was read,
+      // and symmetrically a head path claimed from base reads proves
+      // nothing about the head content.
+      const expectedSide = f.side ?? "head";
+      const ledgerSide = entry?.side ?? "head";
+      if (entry && ledgerSide !== expectedSide) {
+        return expectedSide === "base"
+          ? `${gap(f.path, 1, f.headLines)}${sideSuffix(f)} (ledger covers the head side, not the deleted path's base content — bounded base-side coverage with "side": "base" required)`
+          : `${gap(f.path, 1, f.headLines)}${sideSuffix(f)} (ledger covers the base side, not the head content — bounded head-side coverage required)`;
       }
       const uncovered = uncoveredRanges(f.headLines, entry?.ranges ?? []);
       if (uncovered[0]) return `${gap(f.path, uncovered[0].start, uncovered[0].end)}${sideSuffix(f)}`;
