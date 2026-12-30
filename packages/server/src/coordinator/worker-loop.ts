@@ -11,7 +11,7 @@
 import { v4 as uuid } from "uuid";
 import { getDb } from "../db/index.js";
 import { getAgent } from "../repository/agents.js";
-import { getIssue } from "../repository/issues.js";
+import { getIssue, isOperatorPaused } from "../repository/issues.js";
 import {
   getWorkflowInstance,
   getActiveWorkflowInstance,
@@ -193,6 +193,14 @@ async function processWorkItemHeld(claimed: WorkItem, leaseToken: string): Promi
   const instance = getWorkflowInstance(claimed.workflowInstanceId);
   if (!issue || !instance) {
     handleEffectFailure(claimed.id, leaseToken, { reason: "issue or workflow instance vanished" });
+    return;
+  }
+
+  // NOT-1780: defense in depth behind the tick's peek gate — a hold that
+  // landed after the claim (a direct processWorkItem caller, a test seam)
+  // returns the item to pending untouched instead of spawning behind it.
+  if (isOperatorPaused(issue)) {
+    requeueWorkItem(claimed.id, leaseToken, { kind: "operator_paused" }, { backoffMs: 0, revertAttemptCount: true });
     return;
   }
 
@@ -489,9 +497,18 @@ export async function runCoordinatorTick(opts?: {
   // Peek before claiming so a gated review never spends its claim attempt bump;
   // gated items are excluded for this tick and later claimable work proceeds.
   const awaitingSlot = new Set<string>();
+  // NOT-1780: an operator-paused issue's pending work (a queued reviewer, a
+  // retry, a publish-only checks wait, already-queued anything) is never
+  // claimed while the hold is on — it stays pending, untouched, for its
+  // saved step after Resume.
+  const operatorPaused = new Set<string>();
   while (true) {
-    const candidate = peekClaimableWorkItem({ excludeIds: [...awaitingSlot] });
+    const candidate = peekClaimableWorkItem({ excludeIds: [...awaitingSlot, ...operatorPaused] });
     if (!candidate) break;
+    if (isOperatorPaused(candidate.issueId)) {
+      operatorPaused.add(candidate.id);
+      continue;
+    }
     if (cappedReviewAwaitingAdmissionSlot(candidate)) {
       awaitingSlot.add(candidate.id);
       // NOT-1448 (repair): replace the stale "slot released" intent so the

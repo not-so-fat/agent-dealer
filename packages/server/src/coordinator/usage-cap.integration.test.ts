@@ -980,3 +980,96 @@ test("fixture log records runtime_availability with resetsAt", () => {
   assert.ok(cap);
   assert.equal(cap!.unavailableUntil, new Date(1784283600 * 1000).toISOString());
 });
+
+// NOT-1780: an operator hold stacks on a cap park without disturbing it —
+// the cap evidence, the open policy_escalation and the agent assignments
+// survive, and the existing action Resume is the one release that clears
+// the hold and queues exactly one continuation.
+test("operator park over a cap wait preserves the cap park; action resume releases both holds once", async () => {
+  const { parkIssueWithReason, resumeParkedIssue } = await import("./commands.js");
+  const capUntil = new Date(Date.now() + 3 * 60 * 60_000).toISOString();
+  recordRuntimeAvailability({ runtime: "codex_local", unavailableUntil: capUntil, reason: "codex_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "cursor_local", unavailableUntil: capUntil, reason: "cursor_local usage capped — test" });
+  recordRuntimeAvailability({ runtime: "claude_code_meta", unavailableUntil: capUntil, reason: "claude_code_meta usage capped — test" });
+  setAdmissionHealthCheckerForTests(async () => ({ ok: true }));
+  const deckId = "00000000-0000-4000-a000-000000000099";
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cap-park-"));
+  const dev = createAgent({ name: "dev-cap-park", runtime: "claude_code", deckId });
+  const rev = createAgent({ name: "rev-cap-park", runtime: "claude_code", deckId });
+  const issueId = createIssue({
+    title: "Cap park then operator park",
+    description: "d",
+    acceptanceCriteria: "ac",
+    repo,
+    baseBranch: "main",
+    developerAgentId: dev.id,
+    reviewerAgentId: rev.id,
+    maxReviewRounds: 2,
+    maxInfraAttempts: 3,
+    source: "manual",
+  }).id;
+
+  registerEffectHandler("developer", async () => {
+    recordRuntimeAvailability({
+      runtime: "claude_code",
+      unavailableUntil: capUntil,
+      reason: "claude_code usage capped — five_hour limit rejected",
+    });
+    return {
+      kind: "usage_capped",
+      until: capUntil,
+      reason: "claude_code usage capped — five_hour limit rejected",
+      resume: { retryReason: "continue preserved branch after cap" },
+    } satisfies DeveloperOutcome;
+  });
+
+  assert.equal(startWorkflow(issueId).ok, true);
+  await pump(1);
+
+  // The NOT-358 cap park: needs_human, one open policy_escalation, capWait read.
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.deepEqual(capWaitForIssue(issueId), {
+    kind: "usage_capped",
+    until: capUntil,
+    reason: "claude_code usage capped — five_hour limit rejected",
+  });
+  const action = listHumanActionsForIssue(issueId).find((a) => a.status === "open")!;
+  assert.equal(action.actionType, "policy_escalation");
+
+  // Operator park stacks on top: reason persisted, cap park untouched.
+  const parked = parkIssueWithReason(issueId, "Waiting for upstream fix", "operator");
+  assert.equal(parked.ok, true);
+  assert.equal(getIssue(issueId)!.operatorPauseReason, "Waiting for upstream fix");
+  assert.equal(getIssue(issueId)!.status, "needs_human", "status unchanged by the operator hold");
+  assert.deepEqual(capWaitForIssue(issueId), {
+    kind: "usage_capped",
+    until: capUntil,
+    reason: "claude_code usage capped — five_hour limit rejected",
+  });
+  assert.equal(
+    listHumanActionsForIssue(issueId).find((a) => a.id === action.id)?.status,
+    "open",
+    "the cap-park action is preserved"
+  );
+  const pendingWhilePaused = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length;
+
+  // The existing action Resume clears the operator hold and continues the
+  // cap park's saved step exactly once, retry framing intact.
+  const resolved = resolveHumanActionAndAdvance(action.id, "operator", "resume");
+  assert.equal(resolved.ok, true, JSON.stringify(resolved));
+  assert.equal(getIssue(issueId)!.operatorPauseReason ?? null, null, "hold cleared by action resume");
+  assert.equal(getIssue(issueId)!.status, "developing");
+  const pending = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+  assert.equal(pending.length, pendingWhilePaused + 1, "exactly one continuation queued");
+  const payload = JSON.parse(pending[pending.length - 1]!.payloadJson!) as { retryReason?: string };
+  assert.equal(payload.retryReason, "continue preserved branch after cap");
+
+  // A second operator resume is a no-op: no second clear event, no new item.
+  const again = resumeParkedIssue(issueId, "operator");
+  assert.equal(again.ok, true);
+  if (again.ok) assert.equal(again.clearedReason, null);
+  assert.equal(
+    listWorkflowEventsForIssue(issueId).filter((e) => e.type === "issue.operator_resumed").length,
+    1
+  );
+});

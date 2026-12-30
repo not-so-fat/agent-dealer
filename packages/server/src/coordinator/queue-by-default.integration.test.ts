@@ -35,6 +35,12 @@ const {
 const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
   "./dependencies.js"
 );
+const { listWorkItemsForIssue } = await import("../repository/work-items.js");
+const { listWorkerSessionsForIssue } = await import("../repository/worker-sessions.js");
+const { registerEffectHandler, resetEffectHandlers } = await import("./effect-registry.js");
+const { runCoordinatorTick, drainCoordinator } = await import("./worker-loop.js");
+const { ReviewerResult } = await import("./reviewer-result.js");
+const { stubManagedCloneForTests } = await import("../adapters/managed-repo.js");
 
 before(() => migrate());
 
@@ -338,4 +344,185 @@ test("migrating an existing database does not enqueue or start pre-existing read
   assert.equal(getIssue(issueId)!.status, "ready");
   assert.equal(getActiveWorkflowInstance(issueId), null);
   await app.close();
+});
+
+// NOT-1780: an operator-parked queued issue keeps its place and starts zero
+// work through admission, Start, Execute-now and coordinator ticks; Resume
+// restores ordinary eligibility and the next tick admits it exactly once.
+test("operator park holds a queued issue through admission cycles, resume admits once", async () => {
+  const app = await buildApp();
+  try {
+    const issueId = await createIssueViaApi(app, "Parked in queue");
+    const ahead = await createIssueViaApi(app, "Ahead of it");
+    // Park the second entry: it must keep position 2 behind `ahead`.
+    const parked = await app.inject({
+      method: "POST",
+      url: `/api/issues/${issueId}/park`,
+      payload: { reason: "Waiting for upstream fix" },
+    });
+    assert.equal(parked.statusCode, 200, `park failed: ${parked.body}`);
+    assert.equal(getQueuedEntryForIssue(issueId)?.state, "queued");
+
+    // Admission admits only the unpaused head; the parked entry stays put.
+    const admitted = await admitNext();
+    assert.equal(admitted?.issueId, ahead);
+    // Free the slot again so only the pause can be holding the parked issue.
+    getDb().prepare("UPDATE work_items SET status = 'cancelled' WHERE issue_id = ? AND status = 'pending'").run(ahead);
+    getDb().prepare("UPDATE issues SET status = 'closed' WHERE id = ?").run(ahead);
+    getDb()
+      .prepare("UPDATE workflow_instances SET completed_at = ? WHERE issue_id = ? AND completed_at IS NULL")
+      .run(new Date().toISOString(), ahead);
+    assert.equal(await admitNext(), null, "paused issue is not admitted despite a free slot");
+    assert.equal(getIssue(issueId)!.status, "ready");
+    assert.equal(getActiveWorkflowInstance(issueId), null);
+    assert.equal(getQueuedEntryForIssue(issueId)?.state, "queued", "queue place retained");
+    assert.deepEqual(listQueuedEntries().map((e) => e.issueId), [issueId]);
+    assert.match(getQueuedEntryForIssue(issueId)?.waitReason ?? "", /Paused: Waiting for upstream fix/);
+
+    // Start and Execute-now start nothing behind the hold (and Start does not
+    // move the entry to the front).
+    const started = await startViaApi(app, issueId);
+    assert.equal(started.state, "queued");
+    assert.equal(getIssue(issueId)!.status, "ready");
+    const executed = await app.inject({ method: "POST", url: `/api/issues/${issueId}/execute` });
+    assert.equal(executed.statusCode, 409);
+    assert.match((executed.json() as { error: string }).error, /Paused/);
+    assert.equal(getActiveWorkflowInstance(issueId), null);
+
+    // A coordinator tick also starts zero work for it.
+    assert.equal(await runCoordinatorTick(), 0);
+    await drainCoordinator();
+    assert.equal(listWorkItemsForIssue(issueId).length, 0);
+    assert.equal(listWorkerSessionsForIssue(issueId).length, 0);
+
+    // Resume clears the hold; the next admission cycle admits it once.
+    const resumed = await app.inject({
+      method: "POST",
+      url: `/api/issues/${issueId}/resume-park`,
+      payload: {},
+    });
+    assert.equal(resumed.statusCode, 200);
+    const admittedAfter = await admitNext();
+    assert.equal(admittedAfter?.issueId, issueId);
+    assert.equal(getIssue(issueId)!.status, "developing");
+    assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.status === "pending").length, 1);
+    assert.equal(await admitNext(), null, "no duplicate admission");
+    assert.equal(listWorkItemsForIssue(issueId).filter((w) => w.kind === "developer").length, 1);
+  } finally {
+    await drainCoordinator().catch(() => {});
+    resetEffectHandlers();
+    await app.close();
+  }
+});
+
+// NOT-1780: already-queued developer/reviewer work is not claimed while
+// paused; after Resume the saved step continues with no duplicate work.
+test("pending developer and reviewer work start zero work while paused, then continue after resume", async () => {
+  const app = await buildApp();
+  stubManagedCloneForTests(repo);
+  let devCalls = 0;
+  let reviewerCalls = 0;
+  registerEffectHandler("developer", async () => {
+    devCalls++;
+    return {
+      kind: "clean_handoff" as const,
+      branch: "dealer/parked-step",
+      headSha: "head1",
+      baseSha: "base1",
+      prNumber: 7,
+      prUrl: "https://example.test/pr/7",
+    };
+  });
+  registerEffectHandler("reviewer", async () => {
+    reviewerCalls++;
+    return {
+      kind: "verdict" as const,
+      result: ReviewerResult.parse({
+        verdict: "approved",
+        baseSha: "base1",
+        headSha: "head1",
+        acceptanceCriteriaAssessment: "ok",
+        evidenceAssessment: "ok",
+        findings: [],
+        risks: [],
+      }),
+    };
+  });
+  try {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        title: "Saved step",
+        repo,
+        baseBranch: "main",
+        developerAgentId: dev.id,
+        reviewerAgentId: rev.id,
+        acceptanceCriteria: "It works",
+        autoMerge: false,
+      },
+    });
+    assert.equal(res.statusCode, 200, `create failed: ${res.body}`);
+    const issueId = (res.json() as { id: string }).id;
+    assert.equal((await startViaApi(app, issueId)).state, "admitted");
+    const branchBefore = getIssue(issueId)!.branch;
+
+    // Park the idle developing issue (pending developer item, no session).
+    const parked = await app.inject({
+      method: "POST",
+      url: `/api/issues/${issueId}/park`,
+      payload: { reason: "Waiting for upstream fix" },
+    });
+    assert.equal(parked.statusCode, 200, `park failed: ${parked.body}`);
+    await runCoordinatorTick();
+    await drainCoordinator();
+    assert.equal(devCalls, 0, "developer work is not claimed while paused");
+    assert.equal(reviewerCalls, 0);
+    assert.equal(listWorkerSessionsForIssue(issueId).length, 0, "no session was spawned");
+    const pendingDev = listWorkItemsForIssue(issueId).filter((w) => w.status === "pending");
+    assert.equal(pendingDev.length, 1, "the saved developer item is untouched");
+    assert.equal(getIssue(issueId)!.branch, branchBefore, "branch preserved");
+
+    // Resume: the saved developer step runs exactly once, queueing review.
+    assert.equal(
+      (await app.inject({ method: "POST", url: `/api/issues/${issueId}/resume-park`, payload: {} })).statusCode,
+      200
+    );
+    await runCoordinatorTick();
+    await drainCoordinator();
+    assert.equal(devCalls, 1, "developer ran exactly once after resume");
+    assert.equal(getIssue(issueId)!.status, "reviewing");
+    assert.equal(reviewerCalls, 0, "reviewer was not claimed in the same drain");
+
+    // Park again at review: the queued reviewer item waits behind the hold.
+    assert.equal(
+      (await app.inject({
+        method: "POST",
+        url: `/api/issues/${issueId}/park`,
+        payload: { reason: "Holding the review for the fix" },
+      })).statusCode,
+      200
+    );
+    await runCoordinatorTick();
+    await drainCoordinator();
+    assert.equal(reviewerCalls, 0, "review starts zero work while paused");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((w) => w.kind === "reviewer" && w.status === "pending").length,
+      1,
+      "reviewer item preserved"
+    );
+
+    assert.equal(
+      (await app.inject({ method: "POST", url: `/api/issues/${issueId}/resume-park`, payload: {} })).statusCode,
+      200
+    );
+    await runCoordinatorTick();
+    await drainCoordinator();
+    assert.equal(reviewerCalls, 1, "reviewer ran exactly once after resume");
+    assert.equal(devCalls, 1, "no duplicate developer work");
+    assert.equal(getIssue(issueId)!.status, "final_review");
+  } finally {
+    resetEffectHandlers();
+    await app.close();
+  }
 });

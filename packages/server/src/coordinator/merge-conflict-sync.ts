@@ -97,7 +97,7 @@ import { getAgent } from "../repository/agents.js";
 import { listHumanActionsForIssue, resolveHumanAction } from "../repository/human-actions.js";
 import { getActiveWorkerSessionForIssue, getWorkerSession } from "../repository/worker-sessions.js";
 import { getDb } from "../db/index.js";
-import { getIssue, incrementIssueCiAttempts, incrementIssueRound, transitionIssue } from "../repository/issues.js";
+import { getIssue, incrementIssueCiAttempts, incrementIssueRound, isOperatorPaused, operatorPauseReasonForIssue, transitionIssue } from "../repository/issues.js";
 import {
   cancelWorkItem,
   enqueueWorkItem,
@@ -730,6 +730,9 @@ export function queueConflictRepairRound(input: {
   return getDb().transaction(() => {
     const current = getIssue(input.issueId);
     if (!current) return null;
+    // NOT-1780: an operator hold is honored before anything is superseded or
+    // queued — the pending item and open actions stay exactly as parked.
+    if (isOperatorPaused(current)) return null;
     const baseAdvanced = input.entry === "base_advanced";
     const developerStage =
       input.entry === "checks_wait" ||
@@ -915,6 +918,8 @@ export function queuePostSyncCiRepairRound(input: {
   return getDb().transaction(() => {
     const current = getIssue(input.issueId);
     if (!current) return null;
+    // NOT-1780: never queue a repair round behind an operator hold.
+    if (isOperatorPaused(current)) return null;
     const active = getActiveWorkflowInstance(input.issueId);
     if (!active || active.id !== input.instanceId) return null;
     // Dedupe: this exact synced head already queued its one repair round.
@@ -1072,8 +1077,10 @@ export const BASE_ADVANCED_STATUSES: IssueStatus[] = [
   "needs_human",
 ];
 
-/** No leased item, no running worker session, and the caller's guard has no objection. */
+/** No leased item, no running worker session, no operator hold (NOT-1780),
+ * and the caller's guard has no objection. */
 function siblingIdle(issueId: string, guard?: () => string | null): boolean {
+  if (isOperatorPaused(issueId)) return false;
   if (listWorkItemsForIssue(issueId).some((w) => w.status === "leased")) return false;
   if (getActiveWorkerSessionForIssue(issueId)) return false;
   return !guard?.();
@@ -1644,6 +1651,24 @@ export async function runMergeConflictSync(opts: {
     };
   };
 
+  // NOT-1780: an operator-paused issue is never synced — no checkout, no
+  // merge, no push, and (via the queue guards below) no superseded step, on
+  // any entry. The base may advance any number of times; the saved step
+  // stays parked until an explicit resume. The hold is re-read at every
+  // mutation boundary below (before the marked-merge commit, before any
+  // escalate that would move the issue, and right before the push): a park
+  // that lands while this sync is in flight — the issue is idle, so the
+  // operator park happily succeeds mid-sync — must stop the sync before it
+  // changes the PR branch or schedules anything.
+  const pausedNow = (): string | null => {
+    const held = getIssue(opts.issueId);
+    return held ? operatorPauseReasonForIssue(held) : null;
+  };
+  const pauseReason = pausedNow();
+  if (pauseReason !== null) {
+    return skip(`issue is paused by the operator: ${pauseReason}`);
+  }
+
   // The conflict-repair round already ran for this episode and the merge still
   // conflicts — escalate once with the file list, never sync again. NOT-976: a
   // deferred base sync is exempt from this pre-check — it attempts the merge
@@ -1921,6 +1946,14 @@ export async function runMergeConflictSync(opts: {
         await cleanupSyncCheckout(repoPath, syncPath);
       }
     };
+    // NOT-1780: a park that landed during the merge/fetches above stops the
+    // sync here — no repair round, no escalate moving the issue, nothing
+    // pushed; the saved step stays exactly as parked.
+    const heldDuringMerge = pausedNow();
+    if (heldDuringMerge !== null) {
+      await abandonSyncCheckout();
+      return skip(`issue is paused by the operator: ${heldDuringMerge}`);
+    }
     if (mergeError.killed) {
       await abandonSyncCheckout();
       return failed(`merge of origin/${opts.baseBranch} timed out after ${timeoutMs}ms`);
@@ -1978,6 +2011,13 @@ export async function runMergeConflictSync(opts: {
       })
     );
     if (golden.kind === "failed") {
+      // NOT-1780: a park landing during golden regeneration stops the sync
+      // before any escalate can move the parked issue.
+      const heldDuringGolden = pausedNow();
+      if (heldDuringGolden !== null) {
+        await abandonSyncCheckout();
+        return skip(`issue is paused by the operator: ${heldDuringGolden}`);
+      }
       await abandonSyncCheckout();
       auditSync(auditInput, "golden_failed", { files: golden.files, baseSha: base.sha, detail: golden.detail });
       return {
@@ -2059,6 +2099,16 @@ export async function runMergeConflictSync(opts: {
     // carries markers before anything publishes. Skipped when NOT-1537
     // golden regeneration already committed the (marker-free) merge above.
     if (golden.kind !== "resolved") {
+      // NOT-1780: a park that landed while the conflict was being classified
+      // (or golden regeneration was attempted) stops the sync before the
+      // marked merge is committed or any repair round is queued/returned —
+      // the queue helper would refuse, but a `repair_needed` outcome must
+      // not escape either.
+      const heldBeforeRepair = pausedNow();
+      if (heldBeforeRepair !== null) {
+        await abandonSyncCheckout();
+        return skip(`issue is paused by the operator: ${heldBeforeRepair}`);
+      }
       let mergeCommitSha: string | null = null;
       try {
         await gitExecImpl(["add", "-A"], { cwd: syncPath, timeoutMs });
@@ -2151,8 +2201,12 @@ export async function runMergeConflictSync(opts: {
         })
       );
       if (golden.kind === "failed") {
+        // NOT-1780: a park landing during golden regeneration stops the sync
+        // before any escalate can move the parked issue.
+        const heldDuringGolden = pausedNow();
         await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
         await cleanupSyncCheckout(repoPath, syncPath);
+        if (heldDuringGolden !== null) return skip(`issue is paused by the operator: ${heldDuringGolden}`);
         auditSync(auditInput, "golden_failed", {
           files: golden.files,
           baseSha: base.sha,
@@ -2214,6 +2268,18 @@ export async function runMergeConflictSync(opts: {
     await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
     await cleanupSyncCheckout(repoPath, syncPath);
     return skip(refusal, "refused");
+  }
+  // NOT-1780: the operator hold is re-read here, at the mutation boundary,
+  // synchronously before the push starts — a park that landed at any await
+  // above (fetches, checkout, merge, golden regeneration) must not let this
+  // sync change the PR branch while the issue reads Paused. Internal to the
+  // sync, so callers that pass no `beforePush` guard are covered too. The
+  // unpushed base merge is dropped exactly like a refused push above.
+  const heldBeforePush = pausedNow();
+  if (heldBeforePush !== null) {
+    await gitExecImpl(["reset", "--hard", reused.remoteSha], { cwd: syncPath, timeoutMs }).catch(() => {});
+    await cleanupSyncCheckout(repoPath, syncPath);
+    return skip(`issue is paused by the operator: ${heldBeforePush}`, "refused");
   }
 
   // Plain push, never force — the refspec mirrors pushBranch exactly.
