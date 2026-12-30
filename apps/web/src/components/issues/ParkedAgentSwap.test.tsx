@@ -376,6 +376,19 @@ test("a usage-cap wait shows the wait notice with a Park for human action", () =
   assert.match(html, /Waiting on usage cap/);
   assert.match(html, /five_hour limit rejected/);
   assert.match(html, /Park for human/);
+  // NOT-1780 (repair round 3): the offer above must be the NOT-358 cap Park
+  // (which cancels the wait), not the reason-based operator park — an idle
+  // cap-waiting issue must never lose the cap behavior to the new control.
+  assert.match(
+    html,
+    /cancels the wait without touching the worktree/,
+    "the visible Park is the usage-cap park while a cap wait is parkable"
+  );
+  assert.equal(
+    html.split("Park for human").length - 1,
+    1,
+    "exactly one Park offer while the cap wait owns it"
+  );
 
   // NOT-1257: an already-parked (needs_human) issue keeps the wait banner
   // visible but must not offer a second *cap* Park action that can only 409 —
@@ -397,6 +410,11 @@ test("a usage-cap wait shows the wait notice with a Park for human action", () =
   assert.match(parked, /Waiting on usage cap/);
   assert.match(parked, /usage-capped until/);
   assert.match(parked, /Park for human/, "operator park is offered for the idle needs_human issue");
+  assert.doesNotMatch(
+    parked,
+    /cancels the wait without touching the worktree/,
+    "no cap Park offered on an already-parked needs_human issue"
+  );
 });
 
 test("the parked editor shows both agent selects with a Save action and the parked copy", () => {

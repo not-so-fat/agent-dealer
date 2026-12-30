@@ -443,6 +443,15 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
     !hasRunningWorker &&
     issue.status !== "done" &&
     issue.status !== "closed";
+  // NOT-1780 (repair round 3): the usage-cap Park (NOT-358, no reason — it
+  // cancels the cap wait and creates the human action) is a different
+  // behavior from the reason-based operator park below. While a cap wait is
+  // actually parkable the cap button owns the Park offer and the operator
+  // area hides, so the cap behavior is never displaced by the new control;
+  // a needs_human issue keeps the reason-based offer (the cap button has
+  // nothing to cancel there, NOT-1257).
+  const showCapParkForHuman =
+    capWait != null && issue.status !== "needs_human" && !isOperatorPaused;
   const hasOpenScopeDecision = openActions.some((a) => a.actionType === "product_scope_decision");
   const hasActiveWorkflow = latestWorkflowInstance != null && latestWorkflowInstance.completedAt === null;
   // NOT-422: a product-scope pause on an active workflow is contract-editable
@@ -908,7 +917,7 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
                 Wait until {new Date(capWait.until).toLocaleString()}
               </p>
             </div>
-            {issue.status !== "needs_human" && !isOperatorPaused && !canParkForHuman && (
+            {showCapParkForHuman && (
               <button
                 type="button"
                 className="btn-gold px-3 py-1.5 text-xs shrink-0 disabled:opacity-50"
@@ -943,7 +952,7 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
             </button>
           </div>
         )}
-        {!isOperatorPaused && canParkForHuman && (
+        {!isOperatorPaused && canParkForHuman && !showCapParkForHuman && (
           <div className="mb-4 p-3 rounded border border-white/10 bg-white/[0.03]">
             {!parkReasonOpen ? (
               <button
