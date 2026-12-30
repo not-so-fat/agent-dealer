@@ -807,7 +807,7 @@ type ReadyGateHandling =
  * move during the sync, or any push Dealer did not make — returns null and
  * keeps the NOT-961 head-moved hold.
  */
-type DealerCleanSyncProof = { checksGreen: true } | { checksGreen: false; baseSha: string };
+type DealerCleanSyncProof = { checksGreen: true } | { checksGreen: false; baseSha: string | null };
 
 function dealerOwnCleanSync(
   issueId: string,
@@ -828,13 +828,13 @@ function dealerOwnCleanSync(
       };
       if (payload.approvedHeadSha !== approvedHeadSha || payload.headSha !== headSha) continue;
       if (payload.outcome === "rereview_queued") return { checksGreen: true };
-      if (
-        payload.outcome === "base_update_pushed" &&
-        payload.mergeChangedHead !== false &&
-        typeof payload.baseSha === "string" &&
-        payload.baseSha
-      ) {
-        pushed = { checksGreen: false, baseSha: payload.baseSha };
+      if (payload.outcome === "base_update_pushed" && payload.mergeChangedHead !== false) {
+        // The proof is the exact A→B pair; a missing base SHA is resolved
+        // from the synced merge commit when the resumed wait needs it.
+        pushed = {
+          checksGreen: false,
+          baseSha: typeof payload.baseSha === "string" && payload.baseSha ? payload.baseSha : null,
+        };
       }
     } catch {
       // an unreadable audit payload proves nothing — keep scanning
@@ -910,6 +910,24 @@ async function resumeOperatorCleanSync(
         result: laneHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, syncedHeadSha),
       };
     }
+    // An audit without a base SHA still proves the push; the base Dealer
+    // merged is the synced merge commit's second parent. Unreadable: hold.
+    const baseSha =
+      proof.baseSha ??
+      (await run("git", ["rev-parse", "--verify", "--quiet", `${syncedHeadSha}^2`], {
+        cwd: cwd.cwd,
+        encoding: "utf8",
+        timeout: GH_MERGE_TIMEOUT_MS,
+      }).then(
+        (r) => r.stdout.trim() || null,
+        () => null
+      ));
+    if (!baseSha) {
+      return {
+        action: "result",
+        result: laneHeadMovedHold(issue, workflowInstanceId, approvedHeadSha, syncedHeadSha),
+      };
+    }
     const verdict = await awaitDealerSyncedHeadChecks({
       cwd: cwd.cwd,
       issueId: issue.id,
@@ -920,7 +938,7 @@ async function resumeOperatorCleanSync(
       prNumber: issue.prNumber,
       approvedHeadSha,
       syncedHeadSha,
-      baseSha: proof.baseSha,
+      baseSha,
       holdOnConflict: isLand,
       headRemoteUrl: landingHeadRemoteUrl(issue.id, workflowInstanceId) ?? undefined,
       mergeReason:

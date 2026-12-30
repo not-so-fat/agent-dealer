@@ -1961,8 +1961,17 @@ async function restartAfterPush1800(
   vouch: "operator" | "land",
   branch: string,
   prNumber: number,
-  auditHead?: string
-): Promise<{ issueId: string; instanceId: string; A: string; syncedSha: string; local: string; origin: string }> {
+  auditHead?: string,
+  omitBaseSha = false
+): Promise<{
+  issueId: string;
+  instanceId: string;
+  A: string;
+  syncedSha: string;
+  landedSha: string;
+  local: string;
+  origin: string;
+}> {
   const { recordMergeApproval } = await import("./auto-merge.js");
   const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
   const { createOperatorRound, updateOperatorRound } = await import("../repository/operator-rounds.js");
@@ -1999,7 +2008,8 @@ async function restartAfterPush1800(
       outcome: "base_update_pushed",
       branch,
       baseBranch: "main",
-      baseSha: landedSha,
+      // The A→B pair is the proof; an audit without a base SHA still counts.
+      ...(omitBaseSha ? {} : { baseSha: landedSha }),
       approvedHeadSha: A,
       headSha: auditHead ?? syncedSha,
       mergeChangedHead: true,
@@ -2011,7 +2021,7 @@ async function restartAfterPush1800(
     ancestryByHead: (head) => ({ tip: landedSha, ancestor: head !== A }),
     runsByHead: { [syncedSha]: [[run1050(1, "success")]] },
   }).use();
-  return { issueId, instanceId, A, syncedSha, local, origin };
+  return { issueId, instanceId, A, syncedSha, landedSha, local, origin };
 }
 
 test("NOT-1800: restart after base_update_pushed — green checks on the synced head merge it (operator, land); red checks never merge; a foreign head still holds", async () => {
@@ -2031,7 +2041,7 @@ test("NOT-1800: restart after base_update_pushed — green checks on the synced 
         mergeCalls.push(opts);
         return { ok: true };
       });
-      const s = await restartAfterPush1800(vouch, `pr-green-${vouch}`, 51);
+      const s = await restartAfterPush1800(vouch, `pr-green-${vouch}`, 51, undefined, vouch === "land");
       const result = await finalizeAutoMerge(s.issueId);
       const holds = listWorkflowEventsForIssue(s.issueId).filter((e) => e.type === "human_action.requested");
       assert.deepEqual(holds.map((e) => e.payloadJson), [], `${vouch}: no human action`);
@@ -2053,7 +2063,7 @@ test("NOT-1800: restart after base_update_pushed — green checks on the synced 
         mergeCalls.push(opts.expectedHeadSha);
         return { ok: true };
       });
-      const s = await restartAfterPush1800(vouch, `pr-red-${vouch}`, 52);
+      const s = await restartAfterPush1800(vouch, `pr-red-${vouch}`, 52, undefined, vouch === "operator");
       const result = await finalizeAutoMerge(s.issueId);
       assert.deepEqual(mergeCalls, [], `${vouch}: red checks never merge`);
       assert.deepEqual(readMergeApproval(s.issueId, s.instanceId), { headSha: s.A }, `${vouch}: no approval for the synced head`);
@@ -2061,12 +2071,11 @@ test("NOT-1800: restart after base_update_pushed — green checks on the synced 
         assert.equal(result.issueStatus, "repairing");
         const pending = listWorkItemsForIssue(s.issueId).filter((i) => i.status === "pending");
         assert.equal(pending.length, 1);
-        assert.equal(
-          (JSON.parse(pending[0]!.payloadJson!) as { postSyncCiRepair?: { failedHeadSha: string } }).postSyncCiRepair
-            ?.failedHeadSha,
-          s.syncedSha,
-          "today's post-sync CI repair round, pinned to the synced head"
-        );
+        const marker = (
+          JSON.parse(pending[0]!.payloadJson!) as { postSyncCiRepair?: { failedHeadSha: string; baseSha: string } }
+        ).postSyncCiRepair;
+        assert.equal(marker?.failedHeadSha, s.syncedSha, "today's post-sync CI repair round, pinned to the synced head");
+        assert.equal(marker?.baseSha, s.landedSha, "a base-less audit resolves the merged base from the synced head");
         // `claim()` leases the oldest pending item: retire this one so the next
         // sub-case leases its own issue's work item.
         const { cancelWorkItem } = await import("../repository/work-items.js");
