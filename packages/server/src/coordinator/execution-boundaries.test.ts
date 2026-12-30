@@ -1,4 +1,3 @@
-import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/execution-boundaries.test.ts
 //
 // NOT-169: durable setup / agent-process / validation-publish boundaries end to end
@@ -164,7 +163,6 @@ function reviewerTranscript(baseSha: string, headSha: string): string {
     verdict: "approved",
     baseSha,
     headSha,
-    coverage: featureCoverage(baseSha, headSha),
     acceptanceCriteriaAssessment: "Assessed.",
     evidenceAssessment: "Evidence checked.",
     findings: [],
