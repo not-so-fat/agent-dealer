@@ -1,4 +1,3 @@
-import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/repair-cycle.integration.test.ts
 //
 // NOT-63 acceptance test: the ticket's required end-to-end scenario — developer round 1
@@ -142,7 +141,6 @@ function reviewerTranscript(verdict: "changes_requested" | "approved", baseSha: 
     verdict,
     baseSha,
     headSha,
-    coverage: featureCoverage(baseSha, headSha, verdict === "approved" ? 2 : 1),
     acceptanceCriteriaAssessment: verdict === "approved" ? "Met." : "Not yet — missing test coverage.",
     evidenceAssessment: "Evidence checked.",
     findings: verdict === "changes_requested" ? [ROUND1_FINDING] : [],

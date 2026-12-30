@@ -1,4 +1,3 @@
-import { featureCoverage } from "./fixtures/feature-coverage.js";
 // packages/server/src/coordinator/reviewer-effect.test.ts
 //
 // NOT-62 acceptance test: a real Git repository (temp repo + bare "origin" remote) drives
@@ -233,8 +232,6 @@ interface VerdictOpts {
   verdict: Verdict;
   findings?: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
   productScopeQuestion?: string;
-  /** NOT-1779: complete bounded-read coverage for the pinned change (large changes require it to approve). */
-  coverageFiles?: Array<{ path: string; side?: "base" | "head"; ranges: Array<{ start: number; end: number }> }>;
 }
 
 function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: string }): string {
@@ -246,9 +243,6 @@ function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: stri
     evidenceAssessment: "Evidence checked.",
     findings: opts.findings ?? [],
     risks: [],
-    ...(opts.coverageFiles
-      ? { coverage: { baseSha: opts.baseSha, headSha: opts.headSha, complete: true, files: opts.coverageFiles, gaps: [] } }
-      : { coverage: featureCoverage(opts.baseSha, opts.headSha) }),
     ...(opts.productScopeQuestion ? { productScopeQuestion: opts.productScopeQuestion } : {})};
   return `Some preamble.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 }
@@ -266,14 +260,7 @@ function shasFromPrompt(prompt: string): { baseSha: string; headSha: string } {
 function verdictSpawn(opts: VerdictOpts): ReviewerSpawnFn {
   return async (input) => {
     const { baseSha, headSha } = shasFromPrompt(input.prompt);
-    const { changedCoverageLineCounts, listChangedFiles } = await import("../adapters/git-worktree.js");
-    const refs = { worktreePath: input.cwd, baseSha, headSha };
-    const counts = await changedCoverageLineCounts({ ...refs, paths: await listChangedFiles(refs) });
-    const coverageFiles = counts.flatMap(({ path, headLines, baseLines }) => [
-      ...(headLines ? [{ path, ranges: [{ start: 1, end: headLines }] }] : []),
-      ...(baseLines ? [{ path, side: "base" as const, ranges: [{ start: 1, end: baseLines }] }] : []),
-    ]);
-    return { exitCode: 0, transcript: reviewerTranscript({ coverageFiles, ...opts, baseSha, headSha }), logPath: "/dev/null", timedOut: false };
+    return { exitCode: 0, transcript: reviewerTranscript({ ...opts, baseSha, headSha }), logPath: "/dev/null", timedOut: false };
   };
 }
 
@@ -306,11 +293,12 @@ interface FakeGithubOpts {
  * two effect runs is actually exercising the caller's claim, not a dedup the fake would
  * have papered over on its own.
  */
-function fakeGithub(opts: FakeGithubOpts = {}): GithubFn & { publishCallCount(): number } {
+function fakeGithub(opts: FakeGithubOpts = {}): GithubFn & { publishCallCount(): number; publishedBodies(): string[] } {
   const prsByBranch = new Map<string, { number: number; url: string; base: string }>();
   const branchByNumber = new Map<number, string>();
   let nextNumber = 100;
   let publishCalls = 0;
+  const bodies: string[] = [];
   const currentBranch = (cwd: string) => git(cwd, "rev-parse", "--abbrev-ref", "HEAD");
   const remoteHead = (branch: string) => git(remote, "rev-parse", branch);
   const adapter: GithubAdapter = {
@@ -332,13 +320,14 @@ function fakeGithub(opts: FakeGithubOpts = {}): GithubFn & { publishCallCount():
     async checksSnapshot() {
       return opts.checks ?? "success";
     },
-    async publishReview({ event }) {
+    async publishReview({ event, bodyFilePath }) {
       publishCalls++;
+      bodies.push(fs.readFileSync(bodyFilePath, "utf8"));
       if (opts.publishFails) return { ok: false, reason: "boom" };
       const finalEvent: ReviewEvent = opts.rejectSelfReview && event !== "COMMENT" ? "COMMENT" : event;
       return { ok: true, event: finalEvent, usedCommentFallback: finalEvent !== event };
     }};
-  return Object.assign(adapter, { publishCallCount: () => publishCalls });
+  return Object.assign(adapter, { publishCallCount: () => publishCalls, publishedBodies: () => [...bodies] });
 }
 
 /** Advances the issue to "reviewing" with a real coordinator-verified head SHA. */
@@ -1236,14 +1225,7 @@ test("large change follows normal approval without an operator hold", async () =
   await pump(1);
   assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
 
-  registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, {
-      // NOT-1779: the 20,000-line change is large, so approval requires a
-      // complete coverage ledger for big.txt at the pinned head.
-      spawn: verdictSpawn({ verdict: "approved", coverageFiles: [{ path: "big.txt", ranges: [{ start: 1, end: 20_000 }] }] }),
-      github,
-    })
-  );
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: verdictSpawn({ verdict: "approved" }), github }));
   await pump(1);
 
   assert.notEqual(getIssue(issueId)!.status, "final_review");
@@ -1252,6 +1234,57 @@ test("large change follows normal approval without an operator hold", async () =
   assert.ok(!listArtifactsForIssue(issueId).some((a) => a.kind.includes("truncat")));
   assert.ok(!listHumanActionsForIssue(issueId).some((a) => a.actionType === "final_review"));
 });
+
+// NOT-1779 follow-up (1.11.1) regression: Dealer 1.11.0 failed every large
+// review with "coverage gap: <path> lines 1-N (missing coverage ledger)" —
+// a verdict without a "coverage" object was forced to changes_requested,
+// its findings dropped and nothing published. The ledger gate is removed:
+// a hunk-reviewed verdict with no coverage object is accepted and
+// published, on the main turn and on the one verdict follow-up turn, and
+// the review body discloses the coordinator-known scope.
+for (const via of ["main turn", "verdict follow-up turn"] as const) {
+  test(`NOT-1779 follow-up: a large-file review verdict with no coverage object is accepted and published (${via})`, async () => {
+    const issueId = await makeIssue();
+    const github = fakeGithub();
+    const largeSpawn: SpawnFn = async (input) => {
+      const lines = Array.from({ length: 7_500 }, (_, i) => `export const v${i} = ${i};`);
+      fs.mkdirSync(path.join(input.cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(input.cwd, "src", "big.ts"), `${lines.join("\n")}\n`);
+      fs.writeFileSync(path.join(input.cwd, "package-lock.json"), `{"lockfileVersion": 3}\n`);
+      git(input.cwd, "add", ".");
+      git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "add a large source file");
+      return { exitCode: 0, transcript: "Implementation conclusion: added a large source file.", logPath: "/dev/null", timedOut: false };
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: largeSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "reviewing", "test setup: developer stage did not reach reviewing");
+
+    const prompts: string[] = [];
+    const spawn: ReviewerSpawnFn = async (input) => {
+      prompts.push(input.prompt);
+      if (via === "verdict follow-up turn" && prompts.length === 1) {
+        return { exitCode: 0, transcript: "Reviewed the hunks of src/big.ts; writing the verdict next.", logPath: "/dev/null", timedOut: false };
+      }
+      return verdictSpawn({ verdict: "approved" })(input);
+    };
+    registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
+    await pump(1);
+
+    assert.equal(prompts.length, via === "main turn" ? 1 : 2);
+    assert.equal(github.publishCallCount(), 1, "the verdict is published");
+    const published = listArtifactsForIssue(issueId).find((a) => a.kind === "review_published");
+    assert.equal(JSON.parse(published!.contentJson!).event, "APPROVE");
+    const body = github.publishedBodies()[0]!;
+    assert.doesNotMatch(body, /coverage gap|missing coverage ledger|incomplete review/);
+    assert.match(body, /Paths in scope \(1\):\n- `src\/big\.ts`/);
+    assert.match(body, /Exempt — generated, lock or vendored, skimmed by stat \(1\):\n- `package-lock\.json`/);
+    assert.doesNotMatch(prompts[0]!, /Read every changed file in full/);
+    assert.doesNotMatch(prompts[0]!, /checkout-coverage/);
+    assert.match(prompts[0]!, /Review every changed hunk/);
+    assert.equal(getIssue(issueId)!.status, "final_review");
+  });
+}
 
 test("large change with a blocking finding still goes to repair", async () => {
   const issueId = await makeIssue();
@@ -1277,13 +1310,7 @@ test("large change with a blocking finding still goes to repair", async () => {
   // Fixture B: model reported approved despite blocking.
   registerEffectHandler("reviewer", (ctx) =>
     runReviewerEffect(ctx, {
-      // NOT-1779: complete coverage for big.txt so the blocking finding is
-      // evaluated on its merits instead of the verdict being incomplete.
-      spawn: verdictSpawn({
-        verdict: "approved",
-        findings: [finding],
-        coverageFiles: [{ path: "big.txt", ranges: [{ start: 1, end: 20_000 }] }],
-      }),
+      spawn: verdictSpawn({ verdict: "approved", findings: [finding] }),
       github,
     })
   );
@@ -1335,23 +1362,6 @@ for (const operation of ["listChangedFiles", "diffShortstat"] as const) {
     assert.deepEqual(outcome, { kind: "session_failed", reason: "reviewer change set could not be computed: git failed" });
   });
 }
-
-test("NOT-1779 repair: coverage line-count failure ends the session before reviewer dispatch (never proceeds without expected coverage)", async () => {
-  const issueId = await makeIssue();
-  const github = fakeGithub();
-  await advanceToReviewing(issueId, github);
-  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
-  const ctx = reviewerCtxFactory(issueId);
-  setWorkItemLease(item.id, "coverage-counts");
-  let spawned = false;
-  const outcome = await runReviewerEffect(ctx("coverage-counts"), {
-    github,
-    coverageLineCounts: async () => { throw new Error("git failed"); },
-    spawn: async () => { spawned = true; throw new Error("unexpected spawn"); },
-  });
-  assert.equal(spawned, false);
-  assert.deepEqual(outcome, { kind: "session_failed", reason: "reviewer coverage line counts could not be computed: git failed" });
-});
 
 test("changes_requested: findings thread onto the issue and a fresh developer repair round is queued", async () => {
   const issueId = await makeIssue();
