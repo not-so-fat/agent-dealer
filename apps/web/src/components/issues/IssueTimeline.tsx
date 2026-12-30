@@ -142,31 +142,65 @@ function OperatorRoundBody({ e }: { e: WorkflowEvent }) {
     );
   }
   if (e.type === "operator_round.follow_ups_filed") {
+    // NOT-1757: an operator-only finding carries its redacted proposal
+    // (description + acceptance criteria) and evidence on this handoff —
+    // render all of it, not only the key/title, or the operator sees a
+    // finding exists but has nothing actionable to act on.
     const p = parseJson<{
       followUpIds?: string[];
-      operatorFindings?: Array<{ findingKey?: string; title?: string }>;
+      operatorFindings?: Array<{
+        findingKey?: string;
+        title?: string;
+        description?: string;
+        acceptanceCriteria?: string;
+        evidence?: string;
+      }>;
     }>(e.payloadJson);
     const ids = p?.followUpIds ?? [];
     const ops = p?.operatorFindings ?? [];
     if (ids.length === 0 && ops.length === 0) return null;
     return (
-      <span className="text-xs">
-        {ids.map((id, i) => (
-          <span key={id}>
-            {i > 0 ? " · " : "· "}
-            <Link to={`/issues/${id}`} className="text-cyber-teal hover:underline">
-              {id.slice(0, 8)}
-            </Link>
-          </span>
-        ))}
+      <div className="text-xs space-y-1">
+        {ids.length > 0 ? (
+          <div>
+            {ids.map((id, i) => (
+              <span key={id}>
+                {i > 0 ? " · " : "· "}
+                <Link to={`/issues/${id}`} className="text-cyber-teal hover:underline">
+                  {id.slice(0, 8)}
+                </Link>
+              </span>
+            ))}
+          </div>
+        ) : null}
         {ops.map((f, i) => (
-          <span key={f.findingKey ?? i} className="text-white/60">
-            {ids.length === 0 && i === 0 ? "· " : " · "}
-            operator finding <span className="text-amber-300">{f.findingKey}</span>
-            {f.title ? ` — ${f.title}` : ""}
-          </span>
+          <div key={f.findingKey ?? i} data-testid="operator-finding" className="text-white/60 space-y-0.5">
+            <div>
+              {ids.length === 0 && i === 0 ? "· " : null}
+              operator finding <span className="text-amber-300">{f.findingKey}</span>
+              {f.title ? ` — ${f.title}` : ""}
+            </div>
+            {f.description ? (
+              <div className="text-white/55">
+                <span className="text-white/40">Proposal: </span>
+                {f.description}
+              </div>
+            ) : null}
+            {f.acceptanceCriteria ? (
+              <div className="text-white/55 whitespace-pre-wrap">
+                <span className="text-white/40">Acceptance criteria: </span>
+                {f.acceptanceCriteria}
+              </div>
+            ) : null}
+            {f.evidence ? (
+              <div className="text-white/55">
+                <span className="text-white/40">Evidence: </span>
+                {f.evidence}
+              </div>
+            ) : null}
+          </div>
         ))}
-      </span>
+      </div>
     );
   }
   if (e.type === "operator_round.held") {

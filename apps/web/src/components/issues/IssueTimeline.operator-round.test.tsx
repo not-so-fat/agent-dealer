@@ -91,16 +91,27 @@ test("mixed success: start, dispositions, validation, linked follow-up and merge
   assert.match(html, /PR #42/);
 });
 
-test("operator-only: the finding is recorded on this issue, with no linked follow-up claimed", () => {
+test("operator-only: the finding is recorded on this issue, with its redacted details, and no linked follow-up claimed", () => {
   const html = render([
     event("f", "operator_round.follow_ups_filed", {
       followUpIds: [],
-      operatorFindings: [{ findingKey: "host", title: "Follow-up: Capture sidebar screenshot", evidence: "needs host" }],
+      operatorFindings: [{
+        findingKey: "host",
+        title: "Follow-up: Capture sidebar screenshot",
+        description: "needs a real host browser screenshot",
+        acceptanceCriteria: "- [ ] Capture sidebar screenshot [operator]",
+        evidence: "Reviewer: [non_blocking] Capture sidebar screenshot: needs host — Operator: no browser in sandbox",
+      }],
     }),
   ]);
   assert.match(html, /1 operator finding recorded on this issue/);
   assert.doesNotMatch(html, /no follow-ups to file/);
   assert.match(html, /Capture sidebar screenshot/);
+  // NOT-1757 repair: the timeline must show the redacted proposal + evidence the
+  // handoff stored, not only the key and title — otherwise the operator cannot act.
+  assert.match(html, /needs a real host browser screenshot/);
+  assert.match(html, /Capture sidebar screenshot \[operator\]/);
+  assert.match(html, /no browser in sandbox/);
 });
 
 test("mobile reflow: label and evidence take full lines under the metadata; desktop stays one row", () => {

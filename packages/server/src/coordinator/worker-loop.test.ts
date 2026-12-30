@@ -1051,6 +1051,88 @@ test("NOT-1757: operator-only findings stay once on the Dealer round (no leaders
     );
     assert.deepEqual(h.intakeCalls, [...intakeBeforeHold, "a-copy"]);
 
+    // Coding follow-up filing exhausts its retries (NOT-1757 repair): the
+    // operator-only finding must STILL be persisted once on the Dealer round
+    // before the filing hold opens — recovery never re-finalizes a held round,
+    // so emitting only on the merge-park / unavailable-hold paths would lose it.
+    // The failing coding finding comes FIRST, so the operator finding is only
+    // reachable if it is built independently of the coding intake loop.
+    const exhaustId = newOperatorIssue();
+    const intakeBeforeExhaust = [...h.intakeCalls];
+    const mergesBeforeExhaust = h.merges.length;
+    setOperatorIntakeForTests({
+      async file(req) {
+        h.intakeCalls.push(req.findingKey);
+        throw new Error("Linear 502");
+      },
+    });
+    registerDeveloper(h, () =>
+      opHandoff("head1", {
+        findings: [
+          {
+            fingerprint: "a-copy",
+            disposition: "follow_up",
+            blocking: false,
+            rationale: "wording polish",
+            followUp: { title: "Follow-up: Copy tweak", description: "wording", acceptanceCriteria: "- [ ] Copy tweak done" },
+          },
+          {
+            fingerprint: "host",
+            disposition: "follow_up",
+            blocking: false,
+            rationale: "needs host proof token=private",
+            followUp: { title: "Follow-up: Capture sidebar screenshot", description: "needs host token=private", acceptanceCriteria: "- [ ] Capture sidebar screenshot [operator]" },
+          },
+        ],
+        validation: { commands: [{ command: "npm test -- x", result: "pass" }], passed: true },
+        finalSha: "head1",
+        exception: null,
+      })
+    );
+    registerEffectHandler("reviewer", async () =>
+      exhaustedVerdict("changes_requested", [
+        { fingerprint: "a-copy", severity: "non_blocking", title: "Copy tweak", rationale: "wording" },
+        { fingerprint: "host", severity: "non_blocking", title: "Capture sidebar screenshot", rationale: "needs host" },
+      ])
+    );
+    startWorkflow(exhaustId);
+    await pump();
+    for (let i = 0; i < 4; i++) await recoverStrandedOperatorRounds();
+
+    const exhaustSummary = operatorRoundSummary(exhaustId)!;
+    assert.equal(exhaustSummary.outcome, "needs_human", "exhausted filing holds the round");
+    assert.equal(getIssue(exhaustId)!.status, "needs_human");
+    assert.deepEqual(
+      h.intakeCalls.slice(intakeBeforeExhaust.length),
+      ["a-copy", "a-copy", "a-copy"],
+      "coding filing bounded by MAX_OPERATOR_FILING_ATTEMPTS; operator-only finding scheduled no child"
+    );
+    assert.deepEqual(exhaustSummary.followUpIds, []);
+    assert.equal(h.merges.length, mergesBeforeExhaust, "held round never merges");
+    assert.equal(listHumanActionsForIssue(exhaustId).length, 1);
+
+    const exhaustFiled = listWorkflowEventsForIssue(exhaustId).filter((e) => e.type === "operator_round.follow_ups_filed");
+    assert.equal(exhaustFiled.length, 1, "operator finding handoff persisted once before the filing-exhaustion hold");
+    const exhaustPayload = JSON.parse(exhaustFiled[0]!.payloadJson ?? "{}") as {
+      followUpIds?: string[];
+      operatorFindings?: Array<{ findingKey: string; title: string; description: string; acceptanceCriteria: string; evidence: string }>;
+    };
+    assert.deepEqual(exhaustPayload.followUpIds, []);
+    assert.deepEqual(exhaustPayload.operatorFindings?.map((f) => f.findingKey), ["host"]);
+    assert.match(exhaustPayload.operatorFindings![0]!.title, /Capture sidebar screenshot/);
+    assert.match(exhaustPayload.operatorFindings![0]!.acceptanceCriteria, /\[operator\]/);
+    assert.ok(exhaustPayload.operatorFindings![0]!.evidence.length > 0);
+    assert.doesNotMatch(JSON.stringify(exhaustPayload.operatorFindings), /token=private/);
+    assert.match(exhaustPayload.operatorFindings![0]!.description, /token=\[REDACTED\]/);
+
+    // Replays while held duplicate neither the finding nor the coding attempts.
+    await recoverStrandedOperatorRounds();
+    assert.equal(
+      listWorkflowEventsForIssue(exhaustId).filter((e) => e.type === "operator_round.follow_ups_filed").length,
+      1
+    );
+    assert.deepEqual(h.intakeCalls.slice(intakeBeforeExhaust.length), ["a-copy", "a-copy", "a-copy"]);
+
     assert.equal(fs.existsSync(missingLeadersRoot), false, "no leaders tree read or created");
     assert.equal(fs.existsSync(missingSupervisorState), false, "no supervisor state read or created");
   } finally {
