@@ -3868,26 +3868,6 @@ export function resolveHumanActionAndAdvance(
     };
   }
 
-  // NOT-1780 (repair round 2): the special-action branches below
-  // (blocked_by_closed_blocker, muse_capability) and the terminal-leftover
-  // dismissal resolve an open action without ever reaching the operator-hold
-  // gate further down — an operator could park an issue and still dismiss
-  // one of its pending decisions without Resume. While held, refuse every
-  // non-release choice up front with the action left open; `resume`/`close`
-  // fall through (they are the explicit releases the gate below honors, and
-  // neither special branch accepts them, so their validation still applies).
-  if (action.issueId && choice !== "resume" && choice !== "close") {
-    const preBranchIssue = getIssue(action.issueId);
-    const preBranchHeldReason = preBranchIssue ? operatorPauseReasonForIssue(preBranchIssue) : null;
-    if (preBranchHeldReason !== null) {
-      return {
-        ok: false,
-        code: 409,
-        error: `Issue is paused by the operator: ${preBranchHeldReason} — resume it before resolving this action`,
-      };
-    }
-  }
-
   // NOT-1465: a dead-blocker action on a queued dependent resolves without touching
   // any workflow — it has no round to spend and no merge to park, and
   // parseHumanResolution (below) deliberately rejects it since there is no workflow
@@ -4791,15 +4771,7 @@ export async function resolveHumanActionAndAdvanceAsync(
       parseHumanResolution(pending.actionType, choice)
     ) {
       const terminalIssue = getIssue(pending.issueId);
-      // NOT-1780 (repair round 2): never dismiss by system while the operator
-      // hold is on — a non-release choice falls through to the sync core,
-      // whose early hold gate refuses it with the action left open.
-      const terminalHeldReason = terminalIssue ? operatorPauseReasonForIssue(terminalIssue) : null;
-      if (
-        terminalIssue &&
-        (terminalIssue.status === "done" || terminalIssue.status === "closed") &&
-        !(terminalHeldReason !== null && choice !== "resume" && choice !== "close")
-      ) {
+      if (terminalIssue && (terminalIssue.status === "done" || terminalIssue.status === "closed")) {
         const note = `dismissed by system: issue is already ${terminalIssue.status} (resolve "${choice}" on a terminal leftover)`;
         return getDb().transaction((): ResolveResult => {
           dismissHumanActionAsTerminalLeftover(actionId, note);
