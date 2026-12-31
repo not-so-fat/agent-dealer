@@ -15,9 +15,11 @@ import { RunnerSilence } from "./session-timeouts.js";
 //
 // Dispatcher transport (direct Runner submission): Deck 3.0.0 has no
 // `/api/runner/jobs` route (loopback :1110 answers 404), so the production
-// transport submits straight to the agent-runner dispatcher through its
-// authenticated CLI (`submit`, `status --cursor`, `cancel` — see
-// `runnerCliJobClient` below and docs/RUNNER_DISPATCHER.md). The Dealer
+// transport submits straight to the agent-runner dispatcher: `submit` and
+// `cancel` through its authenticated CLI (once per job), and the
+// status/event poll in-process over loopback HTTP (NOT-1838 — one
+// long-lived `createSubmitClient`/`createHttpTransport`, no CLI process
+// per poll). See `runnerCliJobClient` below and docs/RUNNER_DISPATCHER.md. The Dealer
 // `RunnerJobClient` interface and the attempt state machine are unchanged;
 // only the wire mapping to the Runner v2 job contract (`contract/` in this
 // repo, copied from agent-runner) is new. Dealer marks a self-contained
@@ -362,6 +364,29 @@ export class RunnerUnknownStatusError extends Error {
     super(`runner_unknown_status: unknown Runner job status ${JSON.stringify(typeof status === "string" ? status : status ?? null)}`);
     this.name = "RunnerUnknownStatusError";
     this.status = typeof status === "string" ? status : String(status ?? "");
+  }
+}
+
+/**
+ * NOT-1838: the dispatcher answered with a protocol envelope (or a
+ * status/event payload) shaped for a different agent-runner protocol
+ * version than Dealer's in-process client speaks. Terminal and named —
+ * a version-skewed dispatcher must fail loudly here, never park the
+ * attempt in a silent queue wait. Carries the two version strings only.
+ */
+export class RunnerProtocolMismatchError extends Error {
+  readonly code = "runner_protocol_mismatch";
+  readonly serverVersion: string | null;
+  readonly expectedVersion: string | null;
+  constructor(serverVersion: unknown, expectedVersion: unknown, detail?: string) {
+    const server = typeof serverVersion === "string" ? serverVersion : null;
+    const expected = typeof expectedVersion === "string" ? expectedVersion : null;
+    super(
+      `runner_protocol_mismatch: dispatcher protocol version ${JSON.stringify(server)} does not match Dealer's agent-runner client version ${JSON.stringify(expected)}${detail ? ` (${detail})` : ""}`
+    );
+    this.name = "RunnerProtocolMismatchError";
+    this.serverVersion = server;
+    this.expectedVersion = expected;
   }
 }
 
@@ -1181,14 +1206,258 @@ async function enrichRunnerView(
 }
 
 /**
- * Production transport over the authenticated agent-runner CLI, submitting
- * directly to the Runner dispatcher (`submit`, `status --cursor`,
- * `cancel`). The Dealer interface above is unchanged; error messages carry
- * codes only — never the job prompt or any credential material. An
- * unavailable dispatcher surfaces as `RunnerTransientError` so the existing
- * state machine keeps the attempt queued/recoverable on its persisted job
- * id. (Standalone Dealer never reaches this client: with no Runner
- * configured, `getRunnerJobClient` returns the in-process local client.)
+ * NOT-1838: the in-process status poll. `get` used to spawn one
+ * `agent-runner status` CLI process per active attempt per poll
+ * interval; the process start (loading the whole Runner to send one
+ * HTTP request) was the CPU cost. Dealer now keeps one long-lived
+ * `createSubmitClient({ transport: createHttpTransport(...) })` from
+ * the same endpoint/owner/grant settings it passes to the CLI, and
+ * calls `client.resume(jobId, { cursor })` — the exact RPC the CLI's
+ * `status --cursor` sends (`job.resume` on `POST /v1/rpc`). `submit`
+ * and `cancel` stay on the CLI (once per job).
+ *
+ * This is only sound because Dealer's `@not-so-fat/agent-runner`
+ * dependency is pinned to the same commit the box deploys (v0.14.0,
+ * `0d89c25…`): the in-process client validates snapshots/events with
+ * its own protocol schemas, so a stale pin would speak a dead
+ * protocol. A dispatcher whose envelope version still differs fails
+ * with `RunnerProtocolMismatchError`, never a silent queue wait.
+ */
+interface RunnerPollResumeResult {
+  events?: unknown[];
+  cursor?: unknown;
+  status?: Record<string, unknown>;
+}
+
+interface RunnerPollClientLike {
+  resume(jobId: string, opts: { cursor: string; timeoutMs?: number }): Promise<RunnerPollResumeResult>;
+  status?(jobId: string, opts?: { timeoutMs?: number }): Promise<Record<string, unknown>>;
+}
+
+interface RunnerPollClientHandle {
+  client: RunnerPollClientLike;
+  /** The protocol version the bundled client speaks (envelope check). */
+  expectedVersion: string | null;
+  protocolMismatch(): RunnerProtocolMismatchError | null;
+}
+
+type RunnerPollClientFactory = (
+  config: RunnerDispatcherConfig,
+  env: NodeJS.ProcessEnv
+) => Promise<RunnerPollClientHandle>;
+
+let runnerPollClientFactoryForTests: RunnerPollClientFactory | null = null;
+let runnerPollClientCache: { key: string; handle: Promise<RunnerPollClientHandle> } | null = null;
+
+/** Test seam: inject a fake poll client (or restore the real one with null). */
+export function setRunnerPollClientFactoryForTests(factory: RunnerPollClientFactory | null): void {
+  runnerPollClientFactoryForTests = factory;
+  runnerPollClientCache = null;
+}
+
+let runnerPollModulesPromise: Promise<{
+  createSubmitClient: (opts: Record<string, unknown>) => RunnerPollClientLike;
+  createHttpTransport: (opts: Record<string, unknown>) => unknown;
+  PROTOCOL_NAME: string;
+  PROTOCOL_VERSION: string;
+  createLeaderGrant: (name: string, opts: { reference: string; deckIds: string[] }) => { id: string };
+}> | null = null;
+
+function loadRunnerPollModules(): Promise<{
+  createSubmitClient: (opts: Record<string, unknown>) => RunnerPollClientLike;
+  createHttpTransport: (opts: Record<string, unknown>) => unknown;
+  PROTOCOL_NAME: string;
+  PROTOCOL_VERSION: string;
+  createLeaderGrant: (name: string, opts: { reference: string; deckIds: string[] }) => { id: string };
+}> {
+  runnerPollModulesPromise ??= (async () => {
+    const [clientMod, httpMod, protocolMod] = await Promise.all([
+      importRunnerModule("@not-so-fat/agent-runner/client"),
+      importRunnerModule("@not-so-fat/agent-runner/http"),
+      importRunnerModule("@not-so-fat/agent-runner/protocol"),
+    ]);
+    return {
+      createSubmitClient: clientMod.createSubmitClient,
+      createHttpTransport: httpMod.createHttpTransport,
+      PROTOCOL_NAME: protocolMod.PROTOCOL_NAME,
+      PROTOCOL_VERSION: protocolMod.PROTOCOL_VERSION,
+      createLeaderGrant: protocolMod.createLeaderGrant,
+    };
+  })();
+  return runnerPollModulesPromise;
+}
+
+/**
+ * The configured leader's provisioned deck ids from
+ * `AGENT_RUNNER_LEADERS` (`<name>:<deck>[|<deck>...]` entries separated
+ * by commas) — the same parsing the Runner CLI's `httpClient` does, so
+ * a configured `leader:<name>` owner authenticates in-process with its
+ * full deck-bound grant exactly as the CLI would. Null when the owner
+ * is not a configured leader. A malformed entry fails closed naming
+ * the variable (values are never echoed).
+ */
+function runnerConfiguredLeaderDeckIds(env: NodeJS.ProcessEnv, ownerId: string): string[] | null {
+  if (!ownerId.startsWith("leader:")) return null;
+  const name = ownerId.slice("leader:".length);
+  const raw = env.AGENT_RUNNER_LEADERS?.trim();
+  if (!raw) return null;
+  const seen = new Set<string>();
+  let found: string[] | null = null;
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    const separator = entry.indexOf(":");
+    const entryName = separator > 0 ? entry.slice(0, separator).trim() : "";
+    const decksPart = separator > 0 ? entry.slice(separator + 1) : "";
+    const deckIds = decksPart ? decksPart.split("|").map((deck) => deck.trim()) : [];
+    if (!entryName || deckIds.length === 0 || deckIds.some((deckId) => !deckId)) {
+      throw new RunnerConfigError(
+        "runner dispatcher authentication is not configured: AGENT_RUNNER_LEADERS entries must be <name>:<deck>[|<deck>...] with no empty deck entries"
+      );
+    }
+    if (seen.has(entryName)) {
+      throw new RunnerConfigError(
+        "runner dispatcher authentication is not configured: AGENT_RUNNER_LEADERS lists a duplicate leader"
+      );
+    }
+    seen.add(entryName);
+    if (entryName === name) found = deckIds;
+  }
+  return found;
+}
+
+async function createRealRunnerPollClient(
+  config: RunnerDispatcherConfig,
+  env: NodeJS.ProcessEnv
+): Promise<RunnerPollClientHandle> {
+  const mods = await loadRunnerPollModules();
+  const endpoint = env.AGENT_RUNNER_DISPATCHER?.trim() || "127.0.0.1:2210";
+  const reference = env[RUNNER_GRANT_REFERENCE_ENV]?.trim() ?? "";
+  // The HTTP transport discards the dispatcher's response envelope
+  // (protocol/version) and synthesizes its own, so the version check
+  // rides the fetch seam: a mismatched envelope is recorded (and the
+  // fetch rejected, which the submit client surfaces as a transport
+  // error) and `get` rethrows it as the named mismatch error.
+  let mismatch: RunnerProtocolMismatchError | null = null;
+  const checkingFetch: typeof fetch = async (input, init) => {
+    const response = await fetch(input as Parameters<typeof fetch>[0], init);
+    try {
+      const body = JSON.parse(await response.clone().text()) as Record<string, unknown>;
+      if (body && typeof body === "object" && ("version" in body || "protocol" in body)) {
+        if (body.protocol !== mods.PROTOCOL_NAME || body.version !== mods.PROTOCOL_VERSION) {
+          mismatch = new RunnerProtocolMismatchError(body.version ?? null, mods.PROTOCOL_VERSION);
+          throw new Error("runner protocol mismatch");
+        }
+      }
+    } catch (err) {
+      if (mismatch) throw err;
+      // Non-JSON bodies fall through: the transport reports them.
+    }
+    return response;
+  };
+  const transport = mods.createHttpTransport({ endpoint, fetchFn: checkingFetch });
+  let client: RunnerPollClientLike;
+  const leaderDeckIds = runnerConfiguredLeaderDeckIds(env, config.ownerId);
+  if (leaderDeckIds) {
+    const name = config.ownerId.slice("leader:".length);
+    const grant = mods.createLeaderGrant(name, { reference, deckIds: leaderDeckIds });
+    const envGrantId = env[RUNNER_GRANT_ID_ENV]?.trim();
+    if (envGrantId && envGrantId !== grant.id) {
+      throw new RunnerConfigError(
+        `runner dispatcher authentication is not configured: ${RUNNER_GRANT_ID_ENV} does not match the leader grant for owner ${config.ownerId}`
+      );
+    }
+    client = mods.createSubmitClient({ transport, grant, ownerId: config.ownerId });
+  } else {
+    client = mods.createSubmitClient({
+      transport,
+      ownerId: config.ownerId,
+      grantId: config.grantId,
+      authReference: reference,
+    });
+  }
+  return {
+    client,
+    expectedVersion: mods.PROTOCOL_VERSION,
+    protocolMismatch: () => mismatch,
+  };
+}
+
+/**
+ * The one long-lived poll client for the current dispatcher
+ * configuration (endpoint + owner + grant), rebuilt when the
+ * configuration changes. The cache key never leaves the process and
+ * the grant reference is never logged.
+ */
+function runnerPollClientFor(
+  config: RunnerDispatcherConfig,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<RunnerPollClientHandle> {
+  const key = JSON.stringify([
+    env.AGENT_RUNNER_DISPATCHER?.trim() || "",
+    config.ownerId,
+    config.grantId,
+    env[RUNNER_GRANT_REFERENCE_ENV]?.trim() || "",
+    env.AGENT_RUNNER_LEADERS?.trim() || "",
+  ]);
+  if (runnerPollClientFactoryForTests) {
+    runnerPollClientCache ??= {
+      key,
+      handle: runnerPollClientFactoryForTests(config, env),
+    };
+    if (runnerPollClientCache.key !== key) {
+      runnerPollClientCache = { key, handle: runnerPollClientFactoryForTests(config, env) };
+    }
+    return runnerPollClientCache.handle;
+  }
+  if (!runnerPollClientCache || runnerPollClientCache.key !== key) {
+    runnerPollClientCache = { key, handle: createRealRunnerPollClient(config, env) };
+    // A failed creation (e.g. an unbuilt package) must not poison the
+    // cache forever: drop it so the next poll retries the import.
+    runnerPollClientCache.handle.catch(() => {
+      if (runnerPollClientCache?.key === key) runnerPollClientCache = null;
+    });
+  }
+  return runnerPollClientCache.handle;
+}
+
+/**
+ * Map an in-process poll failure onto the handling the CLI status poll
+ * produced: an unreachable dispatcher is transient (the attempt keeps
+ * retrying on its persisted job id), `job_not_found` keeps its typed
+ * recovery error, an invalid snapshot/event is the named protocol
+ * mismatch, and recognized service codes surface by code only.
+ */
+function mapRunnerPollError(err: unknown, jobId: string, handle: RunnerPollClientHandle | null): Error {
+  const mismatch = handle?.protocolMismatch() ?? null;
+  if (mismatch) return mismatch;
+  if (err instanceof RunnerProtocolMismatchError || err instanceof RunnerConfigError) return err;
+  const code = (err as { code?: unknown } | null)?.code;
+  const codeText = typeof code === "string" ? code : null;
+  if (codeText === "transport_error") {
+    return new RunnerTransientError("runner dispatcher unreachable while running agent-runner status");
+  }
+  if (codeText === "job_not_found") {
+    return new RunnerJobNotFoundError("runner status failed: job_not_found", jobId);
+  }
+  if (codeText === "unschedulable") {
+    return new RunnerUnschedulableError(err instanceof Error ? err.message : "Runner cannot schedule this job on any node");
+  }
+  if (codeText === "invalid_status" || codeText === "invalid_event") {
+    return new RunnerProtocolMismatchError(null, handle?.expectedVersion ?? null, codeText);
+  }
+  return new Error(`runner status failed: ${codeText ?? "service_error"}`);
+}
+
+/**
+ * Production transport over the authenticated agent-runner CLI for
+ * `submit`/`cancel` (once per job) and the in-process HTTP client for
+ * the status/event poll (`get`, every poll interval). Error messages
+ * carry codes only — never the job prompt or any credential material.
+ * An unavailable dispatcher surfaces as `RunnerTransientError` so the
+ * existing state machine keeps the attempt queued/recoverable on its
+ * persisted job id. (Standalone Dealer never reaches this client:
+ * with no Runner configured, `getRunnerJobClient` returns the
+ * in-process local client.)
  */
 export const runnerCliJobClient: RunnerJobClient = {
   async submit(job) {
@@ -1223,13 +1492,46 @@ export const runnerCliJobClient: RunnerJobClient = {
   async get(jobId, cursor) {
     const config = resolveRunnerDispatcherConfig();
     const context = submittedContextFor(jobId);
-    const { stdout } = await runRunnerCli(config, [
-      "status",
-      jobId,
-      "--cursor",
-      encodeRunnerCursor(jobId, cursor),
-    ]);
-    const payload = parseCliJson(stdout, "status");
+    let handle: RunnerPollClientHandle | null = null;
+    let resumed: RunnerPollResumeResult;
+    try {
+      handle = await runnerPollClientFor(config);
+      resumed = await handle.client.resume(jobId, {
+        cursor: encodeRunnerCursor(jobId, cursor),
+        timeoutMs: 15_000,
+      });
+    } catch (err) {
+      if (err instanceof RunnerConfigError || err instanceof RunnerProtocolMismatchError) throw err;
+      const mismatch = handle?.protocolMismatch() ?? null;
+      if (mismatch) throw mismatch;
+      // Client construction failures (package import, fetch seam) are
+      // transport failures to the poll loop: transient, exactly like an
+      // unreachable dispatcher on the CLI path. Coded resume failures
+      // (job_not_found, invalid_status, …) map by code instead.
+      const code = (err as { code?: unknown } | null)?.code;
+      if (typeof code !== "string") {
+        throw new RunnerTransientError("runner dispatcher unreachable while running agent-runner status");
+      }
+      throw mapRunnerPollError(err, jobId, handle);
+    }
+    const mismatch = handle.protocolMismatch();
+    if (mismatch) throw mismatch;
+    // Mirror the CLI's `status --cursor`: resume first, and only fall
+    // back to a plain status fetch when the resume reply carried no
+    // snapshot (the post-resume snapshot is the current one).
+    let snapshot = resumed.status;
+    if (!snapshot && handle.client.status) {
+      try {
+        snapshot = await handle.client.status(jobId, { timeoutMs: 15_000 });
+      } catch (err) {
+        throw mapRunnerPollError(err, jobId, handle);
+      }
+    }
+    const payload = {
+      ...(snapshot ?? {}),
+      events: Array.isArray(resumed.events) ? resumed.events : [],
+      cursor: resumed.cursor,
+    } as Record<string, unknown>;
     return enrichRunnerView(viewFromWire(jobId, payload, cursor, context), context);
   },
   async cancel(jobId) {
