@@ -163,15 +163,14 @@ export interface DeveloperPromptInput {
  * else. `files` holds the conflicting paths observed when the coordinator's own
  * base merge failed; empty when the conflict was only ever seen via `gh` (the
  * agent then discovers the files from its own merge output).
- * NOT-1384: `mergeCommitSha`, when present, is the coordinator's marked merge
- * commit the round is pinned to — the branch already sits on it, so the worker
- * resolves markers instead of fetching and merging itself.
+ * NOT-1889: the coordinator aborts its conflicted merge without committing
+ * it, so no merge commit is pinned here — the worker starts on its untouched
+ * branch tip and merges the base itself.
  */
 export interface ConflictRepairDirective {
   baseBranch: string;
   branch: string;
   files: string[];
-  mergeCommitSha?: string;
   /** NOT-1534: present when this round repairs terminally failed checks on the
    * coordinator-synced merged head instead of a textual conflict. */
   failedHeadSha?: string;
@@ -198,7 +197,6 @@ function conflictRepairSection(directive: ConflictRepairDirective | undefined): 
   const branch = directive?.branch?.trim() ? redactCoordinatorLocalPaths(directive.branch.trim()) : undefined;
   if (!base || !branch) return [];
   const files = (directive?.files ?? []).map((f) => redactCoordinatorLocalPaths(f.trim())).filter((f) => f.length > 0);
-  const mergeCommitSha = directive?.mergeCommitSha?.trim();
   // NOT-1534: post-sync CI failure — the base already merged cleanly and was
   // pushed; required checks on that exact merged head failed terminally.
   if (directive?.failedHeadSha?.trim()) {
@@ -224,31 +222,18 @@ function conflictRepairSection(directive: ConflictRepairDirective | undefined): 
     `This PR's branch \`${branch}\` cannot merge into \`${base}\`: the base moved and merging it conflicts. Do this before any other work in this round:`,
     ``,
   ];
-  if (mergeCommitSha) {
-    // NOT-1384: the coordinator already committed the base merge (markers and
-    // all) and pinned this round to it — the worker starts on that merge, so
-    // it resolves markers in place instead of fetching/merging (which a
-    // sandboxed or Runner worker cannot do).
-    lines.push(
-      `1. Your branch already sits on the coordinator's merge commit \`${mergeCommitSha}\` (both parents: your branch and \`origin/${base}\`), committed with conflict markers. Do not fetch or merge again — resolve the markers in place.`,
-      `2. Resolve every conflict marker preserving both sides' intent — the base side carries other tickets' merged work, never discard it to keep your side.`,
-      files.length > 0
-        ? `   Files carrying markers at merge time: ${files.map((f) => `\`${f}\``).join(", ")}.`
-        : `   The conflicting files are unknown — resolve the markers in every file the merge touched.`,
-      `3. Run the full verification suite on the resolved tree, then commit the resolution.`,
-      `4. Never rebase this published branch and never force-push — the coordinator publishes your tip with a plain push.`
-    );
-  } else {
-    lines.push(
-      `1. In your worktree: \`git fetch origin ${base}\` and \`git merge origin/${base}\`.`,
-      `2. Resolve every conflict preserving both sides' intent — the base side carries other tickets' merged work, never discard it to keep your side.`,
-      files.length > 0
-        ? `   Files seen conflicting at merge time: ${files.map((f) => `\`${f}\``).join(", ")}.`
-        : `   The conflicting files are unknown — your own merge output lists them; resolve all of them.`,
-      `3. Run the full verification suite on the resolved tree, then commit the resolution.`,
-      `4. Never rebase this published branch and never force-push — the coordinator publishes your tip with a plain push.`
-    );
-  }
+  // NOT-1889: the coordinator aborts its conflicted merge without committing
+  // it, so the worker starts on its untouched branch tip and merges the base
+  // itself — it is never handed a commit carrying conflict markers.
+  lines.push(
+    `1. In your worktree: \`git fetch origin ${base}\` and \`git merge origin/${base}\`.`,
+    `2. Resolve every conflict preserving both sides' intent — the base side carries other tickets' merged work, never discard it to keep your side.`,
+    files.length > 0
+      ? `   Files seen conflicting at merge time: ${files.map((f) => `\`${f}\``).join(", ")}.`
+      : `   The conflicting files are unknown — your own merge output lists them; resolve all of them.`,
+    `3. Run the full verification suite on the resolved tree, then commit the resolution.`,
+    `4. Never rebase this published branch and never force-push — the coordinator publishes your tip with a plain push.`
+  );
   lines.push(``);
   return lines;
 }

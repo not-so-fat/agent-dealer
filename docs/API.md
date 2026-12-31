@@ -134,11 +134,13 @@ Notes on the table:
 - `sync_base` (pure stale-base merge-failure holds, NOT-1167) likewise runs
   git — the coordinator post-approval base sync — through the async resolver
   only; the sync entry point answers `409`. (NOT-1384: a textual conflict now
-  stages the merge (`git add -A`) and commits it with both parents and its
-  markers intact instead of aborting; that marked merge is never pushed — it
-  pins the one conflict-repair round, whose prompt tells the worker to
-  resolve the markers in the listed files, run the suite and commit, with no
-  fetch or re-merge of its own. A head still carrying markers is rejected
+  aborts the merge instead of committing it — NOT-1889 replaced the marked
+  commit: `git add -A` + `git commit --no-edit` had put unresolved markers
+  into a temporary two-parent commit on the local branch. The sync now drops
+  the conflicted merge with the branch ref untouched and queues the one
+  conflict-repair round unpinned on the untouched tip with the conflicting
+  file list; the worker merges the base itself, resolves the conflicts in its
+  own worktree, and commits. A head still carrying markers is rejected
   before publishing (Runner import and the developer push both run
   `git diff --check` plus a changed-file scan), so only a marker-free
   resolution — with the base as its ancestor — can publish.) (NOT-1323: at merge finalize the

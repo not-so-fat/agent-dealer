@@ -303,11 +303,13 @@ remains success-only (#367); salvage of an unsuccessful terminal never
 continues to push or PR creation on that attempt. NOT-1384: the import also rejects a head still carrying unresolved
 conflict markers (`git diff --check` plus a changed-file scan against the
 expected base, including the change a merge-commit base itself introduced)
-before the real branch moves — a conflict-repair round pinned to the
-coordinator's marked merge imports only once its resolution is marker-free.
-The absent-temp-ref idempotent re-import (real branch already at the expected
-head after a crash) runs the same marker verification before accepting, so a
-real branch pinned at the marked merge can never be accepted unverified.
+before the real branch moves — a head carrying unresolved conflict markers
+never imports (NOT-1889: the coordinator no longer commits a marked merge
+for the repair round to sit on; the round starts on the untouched branch tip
+and merges the base itself). The absent-temp-ref idempotent re-import (real
+branch already at the expected head after a crash) runs the same marker
+verification before accepting, so a real branch already sitting at a marked
+head can never be accepted unverified.
 NOT-1847: a gated UI developer attempt's screenshots return on this same
 temp ref as one transport commit on top of its final code commit,
 containing only `.agent-dealer-visual-qa/` PNGs (the Runner temp-ref

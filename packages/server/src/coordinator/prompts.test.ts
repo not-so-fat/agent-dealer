@@ -634,8 +634,8 @@ test("a deckless developer prompt still fails closed", () => {
 
 // NOT-310: the conflict-repair directive renders the base, the branch, and the
 // conflicting files first — the developer merges the base before any other work.
-// NOT-1384: a pinned directive (coordinator's marked merge commit) instead tells
-// the worker it already sits on that merge — resolve the markers, no fetch.
+// NOT-1889: the directive never pins a coordinator-committed marked merge —
+// the worker starts on its untouched branch tip and merges the base itself.
 test("NOT-310: conflict repair directive renders base, branch, and files before the task", () => {
   const prompt = buildDeveloperPrompt({
     taskSnapshot,
@@ -644,15 +644,14 @@ test("NOT-310: conflict repair directive renders base, branch, and files before 
       baseBranch: "main",
       branch: "issue-9",
       files: ["a.ts", "b.ts"],
-      mergeCommitSha: "abc1234mergesha",
     },
   });
   assert.match(prompt, /## Merge conflict with main/);
   assert.ok(prompt.includes("`issue-9`"), "branch must be named");
   assert.ok(prompt.includes("`a.ts`") && prompt.includes("`b.ts`"), "files must be named");
-  assert.ok(prompt.includes("`abc1234mergesha`"), "the pinned merge commit must be named");
-  assert.match(prompt, /do not fetch/i, "a pinned repair never fetches or re-merges");
-  assert.doesNotMatch(prompt, /git fetch origin main/, "a pinned repair never fetches or re-merges");
+  assert.doesNotMatch(prompt, /already sits on/, "the worker is never told it sits on a coordinator merge commit");
+  assert.ok(prompt.includes("git fetch origin main"), "the repair merges the base itself");
+  assert.ok(prompt.includes("git merge origin/main"), "the repair merges the base itself");
   assert.match(prompt, /never force-push/i);
   assert.match(prompt, /never rebase/i);
   assert.ok(

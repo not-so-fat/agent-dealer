@@ -1396,7 +1396,7 @@ test("NOT-1167: stale-base hold merges latest base when budget remains and refus
   }
 });
 
-test("NOT-310: textual conflict commits a marked merge and queues a pinned conflict-repair round, no human action yet", async () => {
+test("NOT-310: textual conflict aborts the merge (no marked commit) and queues an unpinned conflict-repair round, no human action yet", async () => {
   const { origin, local, baseMovedSha, handoff } = initNot310Repos({ conflict: true });
   let merges = 0;
   setMergePrForTests(async () => {
@@ -1420,11 +1420,14 @@ test("NOT-310: textual conflict commits a marked merge and queues a pinned confl
   assert.equal(pending.length, 1);
   assert.equal(pending[0]!.kind, "developer");
   const payload = JSON.parse(pending[0]!.payloadJson!) as {
-    conflictRepair?: { baseBranch: string; branch: string; files: string[]; mergeCommitSha?: string };
+    conflictRepair?: { baseBranch: string; branch: string; files: string[] };
   };
-  const { mergeCommitSha, ...directive } = payload.conflictRepair ?? { baseBranch: "", branch: "", files: [] };
-  assert.deepEqual(directive, { baseBranch: "main", branch: "issue-1", files: ["shared.txt"] });
-  assert.match(mergeCommitSha ?? "", /^[0-9a-f]{40}$/, "NOT-1384: the repair round is pinned to the marked merge");
+  assert.deepEqual(payload.conflictRepair, { baseBranch: "main", branch: "issue-1", files: ["shared.txt"] });
+  assert.equal(
+    (payload.conflictRepair as Record<string, unknown> | undefined)?.mergeCommitSha,
+    undefined,
+    "NOT-1889: the repair round is not pinned to a marked merge commit"
+  );
   const prompt = buildDeveloperPrompt({
     taskSnapshot: { title: "t", description: "d", acceptanceCriteria: "a", repo: local, baseBranch: "main" },
     round: pending[0]!.round,
@@ -1432,9 +1435,15 @@ test("NOT-310: textual conflict commits a marked merge and queues a pinned confl
   });
   assert.ok(prompt.includes("main"), "repair prompt names the base branch");
   assert.ok(prompt.includes("shared.txt"), "repair prompt names the conflicting files");
-  // NOT-1384: the marked merge is committed on the local branch (pinned for
-  // the repair round) but never published — origin still lacks the moved base.
-  assert.equal(branchContains(local, baseMovedSha, "issue-1"), true);
+  // NOT-1889: the conflicted merge was aborted, never committed — the local
+  // branch still sits at the handed-off tip (no marked merge pinned for the
+  // repair round) and origin still lacks the moved base.
+  assert.equal(
+    execFileSync("git", ["rev-parse", "refs/heads/issue-1"], { cwd: local, encoding: "utf8" }).trim(),
+    handoff.headSha,
+    "the local branch is untouched by the aborted conflicted merge"
+  );
+  assert.equal(branchContains(local, baseMovedSha, "issue-1"), false);
   assert.equal(branchContains(origin, baseMovedSha, "issue-1"), false);
   // ... and no merge-sync checkout is left behind.
   const root = path.join(local, ".agent-dealer-worktrees");
@@ -1793,19 +1802,18 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
     assert.equal(pending.length, 1);
     assert.equal(pending[0]!.kind, "developer");
     const parsedPayload = JSON.parse(pending[0]!.payloadJson!) as {
-      conflictRepair?: { baseBranch: string; branch: string; files: string[]; mergeCommitSha?: string };
+      conflictRepair?: { baseBranch: string; branch: string; files: string[] };
     };
-    const { mergeCommitSha: pinnedSha, ...directive1537 } = parsedPayload.conflictRepair ?? {
-      baseBranch: "",
-      branch: "",
-      files: [],
-    };
-    assert.deepEqual(directive1537, {
+    assert.deepEqual(parsedPayload.conflictRepair, {
       baseBranch: "main",
       branch: "issue-1",
       files: ["shared.txt"],
     });
-    assert.match(pinnedSha ?? "", /^[0-9a-f]{40}$/, "NOT-1384: the repair round is pinned to the marked merge");
+    assert.equal(
+      (parsedPayload.conflictRepair as Record<string, unknown> | undefined)?.mergeCommitSha,
+      undefined,
+      "NOT-1889: the repair round is not pinned to a marked merge commit"
+    );
 
     await complete(issueId, handoff);
     await complete(issueId, { kind: "verdict", result: okReview("approved") });
@@ -2274,19 +2282,18 @@ test("NOT-356: an idle sibling that now conflicts is probed, synced, and sent on
   assert.equal(pending.length, 1);
   assert.equal(pending[0]!.kind, "developer");
   const parsedSiblingPayload = JSON.parse(pending[0]!.payloadJson!) as {
-    conflictRepair?: { baseBranch: string; branch: string; files: string[]; mergeCommitSha?: string };
+    conflictRepair?: { baseBranch: string; branch: string; files: string[] };
   };
-  const { mergeCommitSha: siblingPin, ...siblingDirective } = parsedSiblingPayload.conflictRepair ?? {
-    baseBranch: "",
-    branch: "",
-    files: [],
-  };
-  assert.deepEqual(siblingDirective, {
+  assert.deepEqual(parsedSiblingPayload.conflictRepair, {
     baseBranch: "main",
     branch: "sib-a",
     files: ["shared.txt"],
   });
-  assert.match(siblingPin ?? "", /^[0-9a-f]{40}$/, "NOT-1384: the repair round is pinned to the marked merge");
+  assert.equal(
+    (parsedSiblingPayload.conflictRepair as Record<string, unknown> | undefined)?.mergeCommitSha,
+    undefined,
+    "NOT-1889: the repair round is not pinned to a marked merge commit"
+  );
   assert.equal(listHumanActionsForIssue(siblingId).filter((a) => a.status === "open").length, 0);
 });
 

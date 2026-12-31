@@ -1061,7 +1061,6 @@ async function checksConflictOutcome(
         sync: {
           result: "repair",
           files: result.files,
-          ...(result.mergeCommitSha ? { mergeCommitSha: result.mergeCommitSha } : {}),
         },
       };
     case "escalate":
@@ -1155,7 +1154,6 @@ async function deferredBaseSyncOutcome(
       sync: {
         result: "repair",
         files: result.files,
-        ...(result.mergeCommitSha ? { mergeCommitSha: result.mergeCommitSha } : {}),
       },
     };
   }
@@ -1775,7 +1773,7 @@ export async function runDeveloperEffect(
     publishOnly?: boolean;
     branch?: string;
     scopeDecisionNote?: string | null;
-    conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; mergeCommitSha?: unknown; failedHeadSha?: unknown; syncedHeadSha?: unknown; failureDetails?: unknown } | null;
+    conflictRepair?: { baseBranch?: unknown; branch?: unknown; files?: unknown; failedHeadSha?: unknown; syncedHeadSha?: unknown; failureDetails?: unknown } | null;
     operatorRepairNote?: string | null;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
     runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean; ref?: string; headSha?: string; baseSha?: string } | null;
@@ -2145,10 +2143,6 @@ export async function runDeveloperEffect(
             files: Array.isArray(payload.conflictRepair.files)
               ? payload.conflictRepair.files.filter((f): f is string => typeof f === "string")
               : [],
-            // NOT-1384: the pinned marked merge, when the queued round carries one.
-            ...(typeof payload.conflictRepair.mergeCommitSha === "string" && payload.conflictRepair.mergeCommitSha.trim()
-              ? { mergeCommitSha: payload.conflictRepair.mergeCommitSha }
-              : {}),
             // NOT-1534: post-sync CI-failure repair fields ride the same directive.
             ...(typeof payload.conflictRepair.failedHeadSha === "string" && payload.conflictRepair.failedHeadSha.trim()
               ? { failedHeadSha: payload.conflictRepair.failedHeadSha }
@@ -3077,8 +3071,7 @@ export async function runDeveloperEffect(
     }
 
     // NOT-1384: reject unresolved conflict markers before publishing. A
-    // repair round pinned to the coordinator's marked merge (or any session
-    // that committed markers) must not push a marker-laden head:
+    // session that committed markers must not push a marker-laden head:
     // `git diff --check` + a changed-file scan against the fetched base.
     // Commits stay local in the preserved worktree for a human decision.
     const markerBaseSha = await revParseRef(worktreePath, `origin/${baseBranch}`).catch(() => null);
