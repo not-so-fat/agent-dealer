@@ -806,16 +806,35 @@ async function checksFailedOutcome(opts: {
     } else if (!opts.github.rerunWorkflowRun) {
       interruptedOutcome = hold({});
     } else {
+      const rerunSucceeded: string[] = [];
       try {
         for (const runId of decision.runIds) {
           await opts.github.rerunWorkflowRun({ cwd: opts.cwd, runId });
+          rerunSucceeded.push(runId);
+          // NOT-1845: persist this run's marker BEFORE requesting the next
+          // rerun. With several interrupted runs, a later rerun failing (or
+          // the process stopping) between calls must not leave an already-
+          // succeeded rerun unmarked — recovery would rerun it a second time.
+          createIssueArtifact({
+            issueId: opts.issueId,
+            workerSessionId: opts.sessionId,
+            kind: "checks_evidence",
+            author: "system",
+            content: {
+              ...baseContent,
+              ...extra,
+              ciInterrupted: { conclusions, runIds: [...rerunSucceeded] },
+              ciRerunRequested: ciRerunMarkerPayload(opts.headSha, rerunSucceeded, evidence),
+            },
+          });
         }
         // Only a successful rerun consumes the one rerun: the marker is
-        // persisted (in the artifact below) before returning the CI wait.
+        // persisted per successful run above (and folded into the artifact
+        // below) before returning the CI wait.
         extra = {
           ...extra,
-          ciInterrupted: { conclusions, runIds: decision.runIds },
-          ciRerunRequested: ciRerunMarkerPayload(opts.headSha, decision.runIds, evidence),
+          ciInterrupted: { conclusions, runIds: rerunSucceeded },
+          ciRerunRequested: ciRerunMarkerPayload(opts.headSha, rerunSucceeded, evidence),
         };
         interruptedOutcome = {
           kind: "checks_pending",
@@ -828,6 +847,14 @@ async function checksFailedOutcome(opts: {
           waitStartedAt,
         };
       } catch (err) {
+        // Partial success stays marked: runs already rerun above keep their
+        // per-run markers; the failed run consumed no rerun.
+        if (rerunSucceeded.length > 0) {
+          extra = {
+            ...extra,
+            ciRerunRequested: ciRerunMarkerPayload(opts.headSha, rerunSucceeded, evidence),
+          };
+        }
         interruptedOutcome = hold({ rerunError: err instanceof Error ? err.message : String(err) });
       }
     }

@@ -14,7 +14,11 @@
 // row) matters: a slow rerun outliving one poll window writes a later
 // timeout artifact over the marker's row. No new table, counter, or payload
 // field — and the marker is only written after `gh run rerun` succeeded, so
-// a failed rerun attempt never consumes the one rerun.
+// a failed rerun attempt never consumes the one rerun. With several
+// interrupted runs, each run's marker is written immediately after its own
+// rerun succeeds, before the next run is requested — a partial multi-run
+// rerun (a later rerun failing, or the process stopping between calls)
+// never leaves a successful rerun unmarked for recovery to rerun again.
 //
 // NOT-1845 repair (round 3): two ways the marker used to misread reality.
 // (1) GitHub can keep reporting the ORIGINAL cancelled attempt for a few
@@ -271,8 +275,11 @@ export function classifyInterruptedRerun(
 }
 
 /**
- * Persist the rerun marker for a head/run set whose `gh run rerun` calls all
- * succeeded. Callers that already write a `checks_evidence` artifact for the
+ * Persist the rerun marker for a head/run set whose `gh run rerun` calls
+ * succeeded. Callers rerunning several runs call this after EACH successful
+ * run (with the runs succeeded so far), before requesting the next one, so
+ * a partial multi-run rerun never leaves a succeeded rerun unmarked.
+ * Callers that already write a `checks_evidence` artifact for the
  * observation fold {@link ciRerunMarkerPayload} into that row instead (see
  * developer-effect); this standalone write serves the merge-conflict sync,
  * which writes none.

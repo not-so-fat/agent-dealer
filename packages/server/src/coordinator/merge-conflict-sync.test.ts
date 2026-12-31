@@ -167,6 +167,7 @@ const {
 } = await import("./merge-conflict-sync.js");
 const { claimWorkItem, getWorkItem, listWorkItemsForIssue } = await import("../repository/work-items.js");
 const { getIssue } = await import("../repository/issues.js");
+const { classifyInterruptedRerun, collectCiRerunMarkers } = await import("./checks-rerun.js");
 
 /** origin + clone where `issue-1` is pushed, then origin/main moves. `conflict`
  * makes the base edit the same line of shared.txt the branch edited. */
@@ -1366,6 +1367,107 @@ test("NOT-1845: post-sync interrupted checks rerun every interrupted run once; a
     const reason = result.outcome === "escalate" ? result.reason : "";
     assert.match(reason, /CI infrastructure/, "the hold names CI infrastructure, not a code failure");
     assert.match(reason, /https:\/\/github\.com\/o\/r\/actions\/runs\/777\/attempts\/2/, "the hold carries the rerun's link");
+    assert.equal(getIssue(issueId)!.ciAttempts, 0, "no CI repair attempt is spent on an interrupted synced head");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+      pendingBefore,
+      "no repair round is queued"
+    );
+  } finally {
+    restoreEnv();
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
+test("NOT-1845: a partial multi-run post-sync rerun persists each successful run before the next, so recovery reruns only the failed one", async () => {
+  // Same partial-success window as the developer path: the first post-sync
+  // rerun succeeds and the second fails. Run 777's marker must be durable
+  // BEFORE run 888's rerun is requested (asserted from inside that call), so
+  // a process stop or later same-head resume reruns only 888 — never 777 twice.
+  const { origin, local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  const pendingBefore = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length;
+  const attempts: string[] = [];
+  let syncedHeadSha: string | null = null;
+  let markedBeforeSecond: string[] | null = null;
+  let lastEvidence: Parameters<typeof classifyInterruptedRerun>[2] | null = null;
+  const evidenceFor = (expectedHeadSha: string) => ({
+    headSha: expectedHeadSha,
+    prNumber: 7,
+    failedChecks: [
+      {
+        name: "build",
+        workflowName: "CI",
+        conclusion: "cancelled",
+        detailsUrl: "https://github.com/o/r/actions/runs/777",
+        runId: "777",
+        runAttempt: 1,
+      },
+      {
+        name: "test",
+        workflowName: "CI",
+        conclusion: "timed_out",
+        detailsUrl: "https://github.com/o/r/actions/runs/888",
+        runId: "888",
+        runAttempt: 1,
+      },
+    ],
+    interruptedRuns: [
+      { runId: "777", attempt: 1, completedAt: "2026-11-15T18:01:00Z" },
+      { runId: "888", attempt: 1, completedAt: "2026-11-15T18:02:00Z" },
+    ],
+    failureKind: "interrupted" as const,
+    excerpt: "",
+    excerptTruncated: false,
+    logsUnavailable: true,
+    details: "Developer's PR checks failed: build, test.",
+  });
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => "interrupted",
+    fetchChecksFailureEvidence: async ({ expectedHeadSha }) => {
+      syncedHeadSha = expectedHeadSha;
+      lastEvidence = evidenceFor(expectedHeadSha);
+      return lastEvidence;
+    },
+    rerunWorkflowRun: async ({ runId }) => {
+      attempts.push(runId);
+      if (runId === "888") {
+        markedBeforeSecond = collectCiRerunMarkers(issueId, syncedHeadSha!).flatMap((m) => m.runIds);
+        throw new Error("gh run rerun 888 failed");
+      }
+    },
+  });
+  const restoreEnv = withNot1467Env({ CHECKS_POLL_INTERVAL_MS: "5" });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.deepEqual(attempts, ["777", "888"], "both interrupted runs are attempted in order");
+    assert.deepEqual(markedBeforeSecond, ["777"], "run 777's marker is persisted before run 888's rerun is requested");
+    const marked = collectCiRerunMarkers(issueId, syncedHeadSha!).flatMap((m) => m.runIds);
+    assert.ok(marked.includes("777"), "the successful first rerun keeps its durable marker after the second fails");
+    assert.ok(!marked.includes("888"), "the failed second rerun consumes no rerun");
+    assert.deepEqual(
+      classifyInterruptedRerun(issueId, syncedHeadSha!, lastEvidence!),
+      { action: "rerun", runIds: ["888"] },
+      "a later same-head resume reruns only the unmarked run, never the already-rerun one"
+    );
+    assert.equal(result.outcome, "escalate", "a rerun that cannot be requested holds as CI infrastructure");
+    const reason = result.outcome === "escalate" ? result.reason : "";
+    assert.match(reason, /CI infrastructure/, "the hold names CI infrastructure, not a code failure");
+    assert.match(reason, /https:\/\/github\.com\/o\/r\/actions\/runs\/777/, "the hold carries a run link");
     assert.equal(getIssue(issueId)!.ciAttempts, 0, "no CI repair attempt is spent on an interrupted synced head");
     assert.equal(
       listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,

@@ -4037,6 +4037,101 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
   }
 });
 
+test("NOT-1845: a partial multi-run rerun persists each successful run before the next, so recovery never reruns it again", async () => {
+  // Two interrupted runs are rerun targets. The first rerun succeeds, the
+  // second fails: the first run's marker must already be durable BEFORE the
+  // second rerun is requested (asserted from inside the second `gh run
+  // rerun` call), so a process stop or a later same-head resume cannot rerun
+  // the first run again. The failed second run consumes no rerun.
+  const prevBase = process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+  const prevMax = process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+  process.env.DECK_OUTAGE_BACKOFF_BASE_MS = "10";
+  process.env.DECK_OUTAGE_BACKOFF_MAX_MS = "10";
+  try {
+    const issueId = await makeIssue();
+    let spawns = 0;
+    const countingSpawn: SpawnFn = async (input) => {
+      spawns++;
+      fs.writeFileSync(path.join(input.cwd, "feature.txt"), `implemented ${spawns}\n`);
+      git(input.cwd, "add", ".");
+      git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", `implement ${spawns}`);
+      return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
+    };
+    const markedRunIds = () => {
+      const ids = new Set<string>();
+      for (const artifact of listArtifactsForIssue(issueId).filter((a) => a.kind === "checks_evidence")) {
+        if (!artifact.contentJson) continue;
+        const marker = (JSON.parse(artifact.contentJson) as { ciRerunRequested?: { runIds?: string[] } }).ciRerunRequested;
+        for (const runId of marker?.runIds ?? []) ids.add(runId);
+      }
+      return ids;
+    };
+    const attempts: string[] = [];
+    let markedBeforeSecond: Set<string> = new Set();
+    const github = fakeGithub({ checks: "failure" });
+    github.fetchChecksFailureEvidence = async ({ expectedHeadSha, prNumber }) => ({
+      headSha: expectedHeadSha,
+      prNumber,
+      failedChecks: [
+        {
+          name: "build",
+          workflowName: "CI",
+          conclusion: "cancelled",
+          detailsUrl: "https://github.com/o/r/actions/runs/777",
+          runId: "777",
+          runAttempt: 1,
+        },
+        {
+          name: "test",
+          workflowName: "CI",
+          conclusion: "timed_out",
+          detailsUrl: "https://github.com/o/r/actions/runs/888",
+          runId: "888",
+          runAttempt: 1,
+        },
+      ],
+      interruptedRuns: [
+        { runId: "777", attempt: 1, completedAt: "2026-11-15T18:01:00Z" },
+        { runId: "888", attempt: 1, completedAt: "2026-11-15T18:02:00Z" },
+      ],
+      failureKind: "interrupted" as const,
+      excerpt: "",
+      excerptTruncated: false,
+      logsUnavailable: true,
+      details: `Developer's PR checks failed at ${expectedHeadSha}: build, test.`,
+    });
+    github.rerunWorkflowRun = async ({ runId }) => {
+      attempts.push(runId);
+      if (runId === "888") {
+        markedBeforeSecond = markedRunIds();
+        throw new Error("gh run rerun 888 failed");
+      }
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+
+    assert.deepEqual(attempts, ["777", "888"], "both interrupted runs are attempted in order");
+    assert.ok(markedBeforeSecond.has("777"), "run 777's marker is persisted before run 888's rerun is requested");
+    assert.ok(!markedBeforeSecond.has("888"), "run 888 has no marker before its rerun succeeds");
+    const marked = markedRunIds();
+    assert.ok(marked.has("777"), "the successful first rerun keeps its durable marker after the second fails");
+    assert.ok(!marked.has("888"), "the failed second rerun consumes no rerun — a later same-head resume may retry only it");
+    assert.equal(spawns, 1, "no developer round is spent on an interrupted check");
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.ciAttempts, 0, "the partial rerun leaves ci_attempts unchanged");
+    assert.equal(issue.status, "needs_human", "a rerun that cannot be requested holds as CI infrastructure");
+    const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation");
+    assert.match(action!.reason, /CI infrastructure/, "the hold names CI infrastructure, not a code failure");
+    assert.match(action!.reason, /https:\/\/github\.com\/o\/r\/actions\/runs\/777/, "the hold carries a run link");
+  } finally {
+    if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;
+    if (prevMax === undefined) delete process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_MAX_MS = prevMax;
+  }
+});
+
 test("NOT-1845: an interrupted poll whose evidence read is unavailable waits without spending ci_attempts or a developer round", async () => {
   // The poll's interrupted verdict must survive a failed enrichment read: when
   // the second GitHub read returns null (or throws), the outcome waits for CI

@@ -1702,18 +1702,24 @@ async function awaitSyncedHeadChecksIn(input: {
         };
       };
       if (decision.action === "rerun" && githubImpl.rerunWorkflowRun) {
+        const rerunSucceeded: string[] = [];
         try {
           for (const runId of decision.runIds) {
             await githubImpl.rerunWorkflowRun({ cwd, runId });
+            rerunSucceeded.push(runId);
+            // NOT-1845: persist this run's marker BEFORE requesting the next
+            // rerun, so a later rerun failing (or the process stopping)
+            // between calls never leaves a succeeded rerun unmarked for
+            // recovery to rerun a second time.
+            recordCiRerunMarker({
+              issueId: input.issueId,
+              headSha: headAfterMerge,
+              prNumber: input.prNumber,
+              runIds: [...rerunSucceeded],
+              failedChecks: evidence.failedChecks,
+              evidence,
+            });
           }
-          recordCiRerunMarker({
-            issueId: input.issueId,
-            headSha: headAfterMerge,
-            prNumber: input.prNumber,
-            runIds: decision.runIds,
-            failedChecks: evidence.failedChecks,
-            evidence,
-          });
           auditSync(auditInput, "post_sync_ci_interrupted_rerun", {
             failedHeadSha: headAfterMerge,
             baseSha: input.baseSha,
