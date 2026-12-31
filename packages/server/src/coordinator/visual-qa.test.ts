@@ -154,6 +154,20 @@ test("NOT-1802: capable prompt names the newest resolved headless shell and its 
     assert.match(text, /--window-size=\d+,\d+/);
     assert.match(text, /about:blank/);
     assert.match(text, /ONE bounded capability probe/);
+    // Round-7 repair: the resolved shell is a worker-usable fallback, not a
+    // coordinator-only diagnostic. When node browser tools are absent the
+    // builder must be told to run the shell itself to capture screenshots.
+    assert.doesNotMatch(text, /Coordinator diagnostic only/);
+    assert.doesNotMatch(text, /do not run in the worker/);
+    assert.doesNotMatch(text, /Never fall back to a shell launch/);
+    assert.match(text, /fall back to the (?:coordinator-)?resolved headless shell/i);
+    assert.match(text, /run ONE bounded capability probe/);
+    assert.ok(
+      text.includes("--screenshot=.agent-dealer-visual-qa/<name>.png"),
+      "prompt names a capture command using the resolved shell into the visual-QA dir"
+    );
+    assert.match(text, /browser tools are not offered or not reachable/);
+    assert.match(text, /instead of reporting `unavailable` solely/);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
