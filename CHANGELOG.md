@@ -8,6 +8,8 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 Visual QA gets the node browser and delivers screenshots to review
 
+The node browser is requested only when `AGENT_DEALER_BROWSER_PROVIDER` is set. Screenshots reach review from local attempts; a Runner (remote) attempt cannot return them and records `Visual QA: unavailable`.
+
 ### Changes
 
 - NOT-1822: agent-dealer: Request the node browser for visual QA and deliver screenshots to review (#469)
