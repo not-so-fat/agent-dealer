@@ -29,6 +29,7 @@ const {
   listChangedFiles,
   findWorktreeForBranch,
   resolveDeveloperWorktree,
+  resyncCleanWorktreeToRemoteHead,
   worktreesRoot,
   WORKTREES_DIR_NAME,
 } = await import("./git-worktree.js");
@@ -1701,6 +1702,333 @@ test("NOT-219: a clean leftover holding the stale local branch is reused at the 
     fs.rmSync(leftover.path, { recursive: true, force: true });
     await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
     execFileSync("git", ["branch", "-D", "issue-219-leftover"], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: a rewritten remote branch resets a clean leftover with no unpushed commits", async () => {
+  // The NOT-1754 incident shape: the developer worktree sits at the head Dealer
+  // pushed, the operator rebases (cherry-picks) that work onto the remote with
+  // new SHAs and force-pushes while the issue is held, then Resume reuses the
+  // leftover. The round must start at the rewritten remote head so the next
+  // push descends from the operator's head instead of diverging again.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncRewrite");
+  const branch = "issue-resync-rewrite";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-left", ref: branch });
+    // The developer's round-1 work, committed in the leftover and pushed by Dealer.
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "developer work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "developer work");
+    const oldHead = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+
+    // The operator rewrites the branch: same patch, new committer date => new SHA.
+    const other = freshIsoOther(isoRemote, "dealer-wt-resync-other-");
+    let rewritten: string;
+    try {
+      git(other, "fetch", "-q", "origin", branch);
+      git(other, "checkout", "-q", branch);
+      git(other, "reset", "-q", "--hard", base);
+      gitEnv(other, { GIT_COMMITTER_DATE: "2021-01-01T00:00:00Z" }, "cherry-pick", oldHead);
+      rewritten = git(other, "rev-parse", "HEAD");
+      assert.notEqual(rewritten, oldHead, "the rewrite must mint a new SHA for the same patch");
+      git(other, "push", "-q", "--force", "origin", branch);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the held worktree still sits at the pre-rewrite head");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      // The previously pushed PR head Dealer knows about; the worktree HEAD is
+      // one rebased commit past it, so the reset must be proven by patch
+      // equivalence, not by known-head equality.
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.path, leftover.path);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), rewritten, "the reused worktree is reset to the rewritten remote head");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "work.txt"), "utf8"), "developer work\n");
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: unpushed local commits refuse the reset and stay held, untouched", async () => {
+  // Same rewrite setting, but the leftover carries a commit that was never
+  // pushed: resetting to the rewritten remote head would silently destroy it,
+  // so resolution must refuse with the named reason, leave HEAD and tree
+  // exactly as found, and surface as a conflict (held/needs-human upstream).
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncUnpushed");
+  const branch = "issue-resync-unpushed";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-unpushed-left", ref: branch });
+    fs.writeFileSync(path.join(leftover.path, "unpushed.txt"), "unpushed work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "unpushed work");
+    const localTip = git(leftover.path, "rev-parse", "HEAD");
+
+    // The remote moves on from the shared base (never containing localTip).
+    const remoteTip = advanceOriginBranch(isoRemote, branch, ["remote-only.txt"]);
+    assert.notEqual(remoteTip, localTip);
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-unpushed-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /developer_worktree_unpushed_commits/);
+    assert.match(resolved.reason, new RegExp(localTip.slice(0, 12)));
+    assert.match(resolved.reason, /unpushed work/);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), localTip, "the refused resync leaves the worktree HEAD untouched");
+    assert.equal(fs.existsSync(path.join(leftover.path, "unpushed.txt")), true);
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: unpushed commits on a local branch ref with no leftover worktree hold as a conflict, no worktree created", async () => {
+  // Same operator-rewrite shape as the leftover test above, but the previous
+  // round's worktree is gone: only the local `refs/heads/<branch>` ref still
+  // carries a commit the (rewritten) remote lacks. Resolution must refuse
+  // with the named reason BEFORE creating a worktree from that ref — creating
+  // one would silently launch the next round on the unpushed divergent
+  // commits. The local ref is preserved untouched for a human.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncNoLeftover");
+  const branch = "issue-resync-no-leftover";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const localTip = commitLocally(isoRepo, branch, "local-only.txt");
+    assert.equal(await findWorktreeForBranch(isoRepo, branch), null, "setup: no leftover worktree holds the branch");
+
+    // The remote moves on from the shared base (never containing localTip).
+    const remoteTip = advanceOriginBranch(isoRemote, branch, ["remote-only.txt"]);
+    assert.notEqual(remoteTip, localTip);
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-no-leftover-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /developer_worktree_unpushed_commits/);
+    assert.match(resolved.reason, new RegExp(localTip.slice(0, 12)));
+    assert.match(resolved.reason, /local work/);
+    assert.equal(git(isoRepo, "rev-parse", branch), localTip, "the refused resync leaves the local branch ref untouched");
+    assert.equal(
+      fs.existsSync(path.join(worktreesRoot(isoRepo), "s-resync-no-leftover-new-developer")),
+      false,
+      "no developer worktree is created from the unpushed divergent ref"
+    );
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: an ignored file under a directory the rewritten tree tracks as a file refuses the reset, untouched", async () => {
+  // Ancestor collision (repair round 3 finding): the leftover holds an IGNORED
+  // file at `foo/bar`, and the operator's rewritten tree tracks `foo` as a
+  // FILE. Checking only the exact path (`ls-tree <tree> -- foo/bar` finds
+  // nothing under a blob `foo`) misses it, so the reset would remove the `foo`
+  // directory to write the file — silently erasing `foo/bar`. The resync must
+  // refuse as a conflict before any reset, leaving HEAD and `foo/bar` intact.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncAncestorCollision");
+  const branch = "issue-resync-ancestor-collision";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-collision-left", ref: branch });
+    // The developer's round-1 work, committed in the leftover and pushed by Dealer.
+    // `.gitignore` makes the later `foo/bar` ignored (but not untracked-dirty).
+    fs.writeFileSync(path.join(leftover.path, ".gitignore"), "/foo/\n");
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "developer work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "developer work");
+    const oldHead = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+
+    // The operator rewrites the branch: same patch, new SHA — plus `foo` newly
+    // tracked as a regular file where the leftover can only hold a directory.
+    const other = freshIsoOther(isoRemote, "dealer-wt-resync-collision-other-");
+    let rewritten: string;
+    try {
+      git(other, "fetch", "-q", "origin", branch);
+      git(other, "checkout", "-q", branch);
+      git(other, "reset", "-q", "--hard", base);
+      gitEnv(other, { GIT_COMMITTER_DATE: "2021-01-01T00:00:00Z" }, "cherry-pick", oldHead);
+      fs.writeFileSync(path.join(other, "foo"), "operator foo file\n");
+      git(other, "add", "foo");
+      git(other, "commit", "-q", "-m", "track foo as a file");
+      rewritten = git(other, "rev-parse", "HEAD");
+      assert.notEqual(rewritten, oldHead, "the rewrite must mint a new SHA for the same patch");
+      assert.match(git(other, "ls-tree", "HEAD", "--", "foo"), / blob /, "setup: the rewritten tree tracks foo as a file");
+      git(other, "push", "-q", "--force", "origin", branch);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+
+    // The ignored local file the reset must not erase. Ignored => status stays
+    // clean, so the leftover reaches the resync reset proof.
+    fs.mkdirSync(path.join(leftover.path, "foo"));
+    fs.writeFileSync(path.join(leftover.path, "foo", "bar"), "ignored local file\n");
+    assert.equal(git(leftover.path, "status", "--porcelain"), "", "setup: foo/bar is ignored, so the worktree reads clean");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the held worktree still sits at the pre-rewrite head");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-collision-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      // HEAD is exactly the last pushed head Dealer knows, so only the
+      // untracked/ignored collision check stands between here and the reset.
+      lastKnownHeadSha: oldHead,
+    });
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /unsafe update/);
+    assert.match(resolved.reason, /untracked or ignored files the rewritten .* tree would overwrite/);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the refused resync leaves the worktree HEAD untouched");
+    assert.equal(
+      fs.readFileSync(path.join(leftover.path, "foo", "bar"), "utf8"),
+      "ignored local file\n",
+      "the ignored file beneath the newly tracked `foo` file survives untouched"
+    );
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: work landing after the safety proofs refuses the mutation untouched, a clean resync completes", async () => {
+  // Operator round (resync-reset-clobbers-concurrent-work): the proofs that a
+  // reset loses nothing run BEFORE the mutation, but blob materialization used
+  // to run between them and `reset --hard` — an edit, ignored file, or commit
+  // landing in that interval was silently erased by the reset. The mutation
+  // itself must now reject late work: this test injects exactly that late work
+  // (an uncommitted edit, then a commit, both after the expected head was
+  // recorded) directly at the mutation helper resolveDeveloperWorktree calls.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncRace");
+  const branch = "issue-resync-race";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-race-left", ref: branch });
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "developer work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "developer work");
+    const oldHead = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+
+    // The operator rewrites the branch: same patch, new SHA, force-pushed.
+    const other = freshIsoOther(isoRemote, "dealer-wt-resync-race-other-");
+    let rewritten: string;
+    try {
+      git(other, "fetch", "-q", "origin", branch);
+      git(other, "checkout", "-q", branch);
+      git(other, "reset", "-q", "--hard", base);
+      gitEnv(other, { GIT_COMMITTER_DATE: "2021-01-01T00:00:00Z" }, "cherry-pick", oldHead);
+      rewritten = git(other, "rev-parse", "HEAD");
+      assert.notEqual(rewritten, oldHead, "the rewrite must mint a new SHA for the same patch");
+      git(other, "push", "-q", "--force", "origin", branch);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+
+    // The objects must be local for the helper's tree listing — the caller
+    // (resolveDeveloperWorktree) fetches the branch before resyncing.
+    git(isoRepo, "fetch", "-q", "origin", branch);
+
+    // Late uncommitted edit on a file the rewrite changes: git's own checkout
+    // must refuse to overwrite it, leaving HEAD, branch ref, and edit intact.
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "late edit\n");
+    const racedEdit = await resyncCleanWorktreeToRemoteHead({
+      worktreePath: leftover.path,
+      branch,
+      expectedSha: oldHead,
+      remoteSha: rewritten,
+    });
+    assert.equal(racedEdit.kind, "refused", "a late edit must refuse the resync instead of being reset away");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the refused resync leaves HEAD untouched");
+    assert.equal(git(isoRepo, "rev-parse", `refs/heads/${branch}`), oldHead, "the refused resync leaves the branch ref untouched");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "work.txt"), "utf8"), "late edit\n", "the late edit survives untouched");
+
+    // Late commit: HEAD/branch moved past the expected head after the proofs.
+    // The expected-head revalidation (and the CAS ref update behind it) must
+    // refuse, preserving the commit on the branch.
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "late commit");
+    const lateSha = git(leftover.path, "rev-parse", "HEAD");
+    const racedCommit = await resyncCleanWorktreeToRemoteHead({
+      worktreePath: leftover.path,
+      branch,
+      expectedSha: oldHead,
+      remoteSha: rewritten,
+    });
+    assert.equal(racedCommit.kind, "refused", "a late commit must refuse the resync");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), lateSha, "the late commit stays checked out");
+    assert.equal(git(isoRepo, "rev-parse", `refs/heads/${branch}`), lateSha, "the late commit is preserved on the branch");
+
+    // Clean again (the test itself discards its late commit): the same call
+    // completes the resync — branch attached at the rewritten head, clean.
+    git(leftover.path, "reset", "-q", "--hard", oldHead);
+    const clean = await resyncCleanWorktreeToRemoteHead({
+      worktreePath: leftover.path,
+      branch,
+      expectedSha: oldHead,
+      remoteSha: rewritten,
+    });
+    assert.equal(clean.kind, "resynced", clean.kind === "refused" ? clean.detail : "");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), rewritten, "the clean resync lands on the rewritten remote head");
+    assert.equal(git(isoRepo, "rev-parse", `refs/heads/${branch}`), rewritten, "the local branch ref moves to the rewritten head");
+    assert.equal(git(leftover.path, "symbolic-ref", "HEAD"), `refs/heads/${branch}`, "HEAD is reattached to the branch, not left detached");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "work.txt"), "utf8"), "developer work\n");
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
   } finally {
     fs.rmSync(isoRepo, { recursive: true, force: true });
     fs.rmSync(isoRemote, { recursive: true, force: true });

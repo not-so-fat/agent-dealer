@@ -38,6 +38,11 @@ export const WorkflowEventType = z.enum([
   "worktree.ready",
   /** NOT-315: pre-spawn dependency provisioning settled (ran or skipped). */
   "worktree.deps_ready",
+  /** Operator-rewrite resync: the remote branch was rewritten (not a
+   * fast-forward) while held, and a clean reused developer worktree proven to
+   * hold no commits absent from the remote was reset to the new remote head
+   * before launch. Payload carries fromSha/toSha/branch. Audit only. */
+  "worktree.resynced",
   /** NOT-364: frozen Linear source attachments materialized into the worktree. */
   "inputs.materialized",
   "deck.connected",
