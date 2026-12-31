@@ -2,35 +2,7 @@
 
 > **Cursor:** `.cursor/rules/agent-dealer-release.mdc`
 
-## npm package
-
-| npm package | Purpose |
-|-------------|---------|
-| `agent-dealer` | CLI (`setup`, `start`, `doctor`) + bundled `@agent-dealer/server` and `@agent-dealer/shared` |
-
-One install — no scoped org required on npm.
-
-## Friend install path
-
-**Recommended (managed — auto-updates; existing `~/.agent-dealer` data kept):**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/not-so-fat/agent-dealer/main/scripts/install.sh | bash
-# or: npx agent-dealer@latest install
-export PATH="$HOME/.local/bin:$PATH"
-agent-dealer setup
-agent-dealer start --open
-```
-
-Compat: `npm install -g agent-dealer` still works.
-
-| Command / env | Behavior |
-|---------------|----------|
-| `agent-dealer install` | Versions under `~/.agent-dealer/versions/` + `~/.local/bin/agent-dealer` |
-| `agent-dealer upgrade` | Managed activate or npm-global reinstall |
-| `AGENT_DEALER_DISABLE_AUTOUPDATER=1` | Disable background managed updates |
-
-Dashboard + API: **http://localhost:2222** (single port when UI is bundled).
+See [deployment](../ARCHITECTURE.md#deploy) for packaging, installation and rollback.
 
 ## Prerequisites (agent)
 

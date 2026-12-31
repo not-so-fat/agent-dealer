@@ -1,5 +1,7 @@
 # Dealer API reference: guidance and human-action resolution (NOT-575)
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries and interfaces.
+
 The two operator-facing writes the dashboard, the CLI, and coding agents use
 to steer a running issue. Payload shapes are validated at runtime: a wrong
 type answers `400`, never `500`.
