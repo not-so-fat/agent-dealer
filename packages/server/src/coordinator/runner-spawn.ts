@@ -2525,7 +2525,21 @@ export const reviewerSpawnDispatcher: ReviewerSpawn = async (input) => {
 };
 
 export type RunnerRefImportOutcome =
-  | { ok: true; sha: string; ref: string; cleanupError: string | null }
+  | {
+      ok: true;
+      sha: string;
+      ref: string;
+      cleanupError: string | null;
+      /**
+       * NOT-1847 (repair): the code commit beneath a stripped visual-QA
+       * transport commit, when one was present. The worker's receipt names
+       * this SHA (the only HEAD it could know at capture); adoption may
+       * push a DIFFERENT stripped merge commit as `sha`, so the developer
+       * effect passes this coordinator-verified alias to visual-QA
+       * collection, which persists the receipt bound to `sha`.
+       */
+      visualQaCodeSha?: string | null;
+    }
   | { ok: false; reason: string };
 
 // ---------------------------------------------------------------------------
@@ -2701,18 +2715,83 @@ async function visualDirTouchedSince(repoPath: string, baseSha: string, headSha:
   return String(stdout).trim().length > 0;
 }
 
+/** Remove `p` without ever following a symlink: a symlink (to a file or a
+ * directory) is unlinked itself, a real directory is emptied entry by entry
+ * (each entry judged by its own `lstat`), a file is unlinked. */
+function removePathWithoutFollowingSymlinks(p: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    fs.unlinkSync(p);
+    return;
+  }
+  for (const entry of fs.readdirSync(p)) {
+    removePathWithoutFollowingSymlinks(path.join(p, entry));
+  }
+  fs.rmdirSync(p);
+}
+
+/** Ensure `dir` is a REAL directory (never a symlink): an existing symlink
+ * or non-directory at that path is unlinked/replaced first, so a later
+ * mkdir/write can never traverse through it to somewhere else. */
+function ensureRealDirectory(dir: string): void {
+  let st: fs.Stats | null = null;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    st = null;
+  }
+  if (!st) {
+    fs.mkdirSync(dir);
+    return;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    removePathWithoutFollowingSymlinks(dir);
+    fs.mkdirSync(dir);
+  }
+}
+
 function writeVisualQaTransportBlobs(worktreePath: string, blobs: VisualQaTransportBlob[]): void {
+  const visualDir = path.join(worktreePath, VISUAL_QA_DIR_NAME);
   for (const blob of blobs) {
     if (!blob.bytes) continue;
-    const rel = blob.path.slice(VISUAL_QA_DIR_NAME.length + 1);
-    if (!rel || rel.split("/").includes("..")) continue;
-    const dest = path.join(worktreePath, VISUAL_QA_DIR_NAME, ...rel.split("/"));
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.rmSync(dest, { force: true });
+    if (!blob.path.startsWith(`${VISUAL_QA_DIR_NAME}/`)) continue;
+    const segments = blob.path.slice(VISUAL_QA_DIR_NAME.length + 1).split("/");
+    // Reject empty/dot/dot-dot segments outright: extraction must never
+    // address anything outside (or equal to) the visual directory.
+    if (segments.length === 0 || segments.some((s) => !s || s === "." || s === "..")) continue;
+    if (blob.mode !== "100644" && blob.mode !== "100755" && blob.mode !== "120000") continue;
+    // A symlinked subdirectory already inside the (git-ignored, so
+    // `git clean -fd`-surviving) visual dir must never be traversed:
+    // build every parent segment-by-segment as a real directory,
+    // unlinking any symlink/file in the way, BEFORE any write. The
+    // collector's later realpath checks cannot undo a write that
+    // already escaped through such a symlink.
+    ensureRealDirectory(visualDir);
+    let parent = visualDir;
+    for (const segment of segments.slice(0, -1)) {
+      parent = path.join(parent, segment);
+      ensureRealDirectory(parent);
+    }
+    const dest = path.join(visualDir, ...segments);
+    // Lexical containment defense-in-depth (segments are already vetted).
+    const visualResolved = path.resolve(visualDir);
+    if (path.resolve(dest) !== visualResolved && !path.resolve(dest).startsWith(visualResolved + path.sep)) {
+      continue;
+    }
+    removePathWithoutFollowingSymlinks(dest);
     // A symlinked transport entry is recreated as a symlink so the
-    // collector rejects it exactly as a local symlink.
+    // collector rejects it exactly as a local symlink. Creating the link
+    // itself writes nothing through it; any later blob needing it as a
+    // parent segment replaces it via `ensureRealDirectory` above.
     if (blob.mode === "120000") fs.symlinkSync(blob.bytes.toString("utf8"), dest);
-    else fs.writeFileSync(dest, blob.bytes);
+    // Exclusive create: never write through a path that appeared (or was
+    // swapped) between the removal above and this write.
+    else fs.writeFileSync(dest, blob.bytes, { flag: "wx" });
   }
 }
 
@@ -2773,6 +2852,7 @@ export async function importSpawnedRunnerRef(opts: {
   const realRef = `refs/heads/${opts.realBranch}`;
   let effectiveSha = imported.sha;
   let transportBlobs: VisualQaTransportBlob[] = [];
+  let visualQaCodeSha: string | null = null;
   const rollbackImport = async (): Promise<void> => {
     const prev = imported.previousRealBranchSha;
     const baseSha: string = runner.baseSha as string;
@@ -2809,6 +2889,7 @@ export async function importSpawnedRunnerRef(opts: {
       };
     }
     if (transportParent) {
+      visualQaCodeSha = transportParent;
       const entries = await visualQaTreeEntries(repoPath, headSha);
       transportBlobs = await readVisualQaTransportBlobs(repoPath, entries);
       if (imported.integrated === "fast_forward" && imported.sha === headSha) {
@@ -2853,13 +2934,19 @@ export async function importSpawnedRunnerRef(opts: {
           reason: `runner attempt import rejected (visual_qa_in_head): stripped head still contains ${VISUAL_QA_DIR_NAME}/ paths; refusing to publish screenshots`,
         };
       }
-      if (await visualDirTouchedSince(repoPath, baseSha, effectiveSha)) {
-        await rollbackImport();
-        return {
-          ok: false,
-          reason: `runner attempt import rejected (visual_qa_in_head): a commit since the attempt base touches ${VISUAL_QA_DIR_NAME}/; refusing to publish screenshots`,
-        };
-      }
+    }
+    // Unconditional (transport or not): a clean head TREE is not enough.
+    // A no-transport attempt that committed a PNG under the visual dir and
+    // deleted it in a later code commit leaves a clean tree yet publishes
+    // the PNG commit when the head is pushed — so EVERY import, not only
+    // transport-shaped ones, must prove no commit since the attempt base
+    // (reachable from the effective head) touches the visual dir.
+    if (await visualDirTouchedSince(repoPath, baseSha, effectiveSha)) {
+      await rollbackImport();
+      return {
+        ok: false,
+        reason: `runner attempt import rejected (visual_qa_in_head): a commit since the attempt base touches ${VISUAL_QA_DIR_NAME}/; refusing to publish screenshots`,
+      };
     }
   } catch (err) {
     await rollbackImport().catch(() => undefined);
@@ -2913,6 +3000,7 @@ export async function importSpawnedRunnerRef(opts: {
     ok: true,
     sha: effectiveSha,
     ref: runner.ref,
+    visualQaCodeSha,
     // Cleanup is idempotent housekeeping after a durable import; a failure
     // leaves the temp ref for inspection/recovery, never un-imports work.
     cleanupError: cleanup.ok ? null : cleanup.reason,

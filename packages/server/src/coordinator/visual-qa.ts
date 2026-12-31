@@ -324,6 +324,18 @@ export function parseVisualQaReceipt(conclusion: string): VisualQaParse {
 export interface ValidateVisualQaOpts {
   /** The coordinator-verified developer handoff SHA the receipt must name. */
   expectedHeadSha: string;
+  /**
+   * NOT-1847 (repair): additional coordinator-verified SHAs a verified
+   * receipt may name instead of `expectedHeadSha`. A Runner adoption that
+   * merges a transport head onto a diverged branch creates a NEW stripped
+   * merge commit as the pushed head, while the receipt necessarily names
+   * the code commit beneath the transport commit (the only SHA the worker
+   * could know at capture time). The import proves that code SHA is an
+   * ancestor parent of the stripped head and passes it here; persistence
+   * normalizes the binding to `expectedHeadSha` so the reviewer sees a
+   * receipt bound to the pinned pushed head. Never caller/worker supplied.
+   */
+  acceptedHeadShas?: readonly string[];
   /** Managed worktree root the screenshot paths resolve against. */
   worktreePath: string;
 }
@@ -359,7 +371,10 @@ export function validateVisualQaReceipt(
     return invalid(`verified Visual QA receipt names an invalid HEAD SHA ("${receipt.headRaw}")`);
   }
   const expected = opts.expectedHeadSha.trim().toLowerCase();
-  if (receipt.headSha !== expected) {
+  const accepted = new Set(
+    (opts.acceptedHeadShas ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+  if (receipt.headSha !== expected && !accepted.has(receipt.headSha)) {
     return invalid(
       `verified Visual QA receipt is bound to ${receipt.headSha.slice(0, 8)} but the developer handoff is ${expected.slice(0, 8)}`
     );
@@ -546,6 +561,14 @@ export interface CollectVisualQaOpts {
    * receipt instead of a rejection.
    */
   remoteAttempt?: boolean;
+  /**
+   * Coordinator-verified alias SHAs for the receipt binding (see
+   * `ValidateVisualQaOpts.acceptedHeadShas`): the code commit beneath a
+   * Runner transport commit when adoption rewrote the pushed head into a
+   * new stripped merge commit. A verified receipt naming an alias is
+   * persisted bound to `expectedHeadSha` (the pushed head).
+   */
+  acceptedHeadShas?: readonly string[];
   now?: () => string;
 }
 
@@ -647,7 +670,10 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
         author: "agent",
         content: {
           status: "unavailable",
-          headSha: receipt.headSha,
+          // Bound to the pushed head this collection ran against: a receipt
+          // naming the verified transport code-parent alias normalizes to
+          // the effective head exactly like an accepted verified receipt.
+          headSha: opts.expectedHeadSha.trim().toLowerCase(),
           realApp: receipt.realApp,
           scenario: receipt.scenario,
           viewports: receipt.viewports,
@@ -725,7 +751,11 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
     author: "agent",
     content: {
       status: receipt.status,
-      headSha: receipt.headSha,
+      // Persist bound to the pushed/effective head: validation accepted
+      // either that SHA or a coordinator-verified alias (the transport
+      // code parent under an adoption merge), and the reviewer binds the
+      // receipt to the pinned pushed head.
+      headSha: opts.expectedHeadSha.trim().toLowerCase(),
       realApp: receipt.realApp,
       scenario: receipt.scenario,
       viewports: receipt.viewports,

@@ -60,6 +60,7 @@ const {
   VISUAL_QA_REJECTED_KIND,
   collectDeveloperVisualQa,
   readLatestVisualQa,
+  visualQaReviewerSection,
 } = await import("./visual-qa.js");
 type SpawnFn = typeof realDeveloperSpawn;
 type ReviewerSpawnFn = typeof realReviewerSpawn;
@@ -1246,14 +1247,20 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
   }
 });
 
-// NOT-1847 (repair): two import-boundary guarantees the fast-forward path
+// NOT-1847 (repair): import-boundary guarantees the fast-forward path
 // cannot prove. (A) When adoption MERGES a transport head onto a diverged
 // real branch, the rewritten head must not keep the transport commit as a
 // parent — otherwise pushing it publishes the PNG commit in PR history even
-// though the head tree is clean. (B) When the required visual-path tree
+// though the head tree is clean — AND the worker's receipt (naming the code
+// commit beneath the transport) must still collect as `verified` against
+// the new stripped merge head and reach the reviewer bound to it. (B) When the required visual-path tree
 // inspection cannot complete (ls-tree output over the buffer limit), the
 // import must fail closed and roll the branch back instead of treating the
-// tree as clean and publishing the unstripped head.
+// tree as clean and publishing the unstripped head. (C) A no-transport
+// attempt that commits a PNG and deletes it in a later code commit must
+// refuse the import (clean head tree, dirty history). (D) Transport
+// extraction must never write through a symlinked subdirectory/file that
+// pre-exists inside the git-ignored visual dir.
 test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual inspection fails closed", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-adopt-"));
   const gitIn = (cwd: string, args: string[], input?: string, env?: Record<string, string>): string =>
@@ -1343,6 +1350,140 @@ test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual in
       fs.readFileSync(path.join(dealerWorktree, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "utf8"),
       "desktop-bytes-adopt"
     );
+    // (A cont.) The receipt names the CODE commit beneath the transport
+    // commit, but the pushed head is the new stripped merge commit. The
+    // import must hand back that verified code SHA as the receipt alias,
+    // collection must store the receipt `verified` bound to the pushed
+    // head, and the reviewer section must present it as such (never
+    // `Visual QA: unavailable`, never stale/rejected).
+    assert.equal(importedA.visualQaCodeSha, codeSha, "import returns the transport code-parent SHA as the receipt alias");
+    assert.notEqual(effectiveA, codeSha, "adoption pushed a new stripped merge head, not the code SHA itself");
+    const collectedA = collectDeveloperVisualQa({
+      issueId,
+      sessionId,
+      worktreePath: dealerWorktree,
+      conclusion: verifiedConclusion(codeSha),
+      expectedHeadSha: effectiveA,
+      remoteAttempt: true,
+      acceptedHeadShas: [codeSha],
+    });
+    assert.deepEqual(
+      { kind: collectedA.kind, status: collectedA.kind === "receipt" ? collectedA.status : null },
+      { kind: "receipt", status: "verified" },
+      `adopted receipt naming the code SHA must verify against the stripped merge head: ${JSON.stringify(collectedA)}`
+    );
+    const recordA = readLatestVisualQa(issueId);
+    assert.equal(recordA?.kind, "receipt");
+    if (recordA?.kind === "receipt") {
+      assert.equal(recordA.content.status, "verified");
+      assert.equal(recordA.content.headSha, effectiveA, "persisted receipt is bound to the pushed merge head");
+      const deskRef = recordA.content.screenshots.find((s) => s.fileName.endsWith("desktop-1440x900.png"));
+      assert.equal(
+        deskRef?.sha256,
+        createHash("sha256").update("desktop-bytes-adopt").digest("hex"),
+        "stored PNG bytes are exactly the transported bytes"
+      );
+    }
+    const reviewerA = visualQaReviewerSection(recordA, effectiveA).join("\n");
+    assert.doesNotMatch(reviewerA, /Visual QA: unavailable/);
+    assert.doesNotMatch(reviewerA, /stale receipt|INVALID receipt/);
+    assert.match(reviewerA, /SHA-bound to this head/);
+    // Unrelated SHAs are NOT aliases: a receipt naming any other head
+    // still rejects exactly as a migrated local mismatch would.
+    assert.equal(git(managed, "ls-tree", "-r", "--name-only", effectiveA).includes(VISUAL_QA_DIR_NAME), false);
+
+    // Phase C: no transport-shaped top commit; a PNG committed under the
+    // visual dir in an early code commit and deleted later. The head tree
+    // is clean, but pushing it would publish the PNG commit — the history
+    // check must refuse the import even without a transport commit.
+    const { issueId: issueIdC, sessionId: sessionIdC } = freshIds();
+    const realBranchC = `issue-history-${sessionIdC.slice(0, 8)}`;
+    const refC = `refs/heads/runner/${issueIdC}/${sessionIdC}`;
+    const managedC = path.join(root, "managed-c");
+    execFileSync("git", ["clone", "-q", bare, managedC]);
+    git(managedC, "config", "user.email", "t@example.com");
+    git(managedC, "config", "user.name", "T");
+    git(managedC, "update-ref", `refs/heads/${realBranchC}`, baseSha);
+    const workerC = path.join(root, "worker-c");
+    execFileSync("git", ["clone", "-q", bare, workerC]);
+    git(workerC, "config", "user.email", "t@example.com");
+    git(workerC, "config", "user.name", "T");
+    fs.writeFileSync(path.join(workerC, "feature.txt"), "implemented\n");
+    git(workerC, "add", ".");
+    git(workerC, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    fs.mkdirSync(path.join(workerC, VISUAL_QA_DIR_NAME), { recursive: true });
+    fs.writeFileSync(path.join(workerC, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "history-png-bytes");
+    git(workerC, "add", "-f", `${VISUAL_QA_DIR_NAME}/desktop-1440x900.png`);
+    git(workerC, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "commit png in code history");
+    git(workerC, "rm", "-q", "-f", `${VISUAL_QA_DIR_NAME}/desktop-1440x900.png`);
+    git(workerC, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "delete png again");
+    const headC = git(workerC, "rev-parse", "HEAD");
+    assert.equal(git(workerC, "ls-tree", "-r", "--name-only", headC).includes(VISUAL_QA_DIR_NAME), false, "phase C head tree is clean (only history is dirty)");
+    git(workerC, "push", "-q", "origin", `HEAD:${refC}`);
+    const importedC = await importSpawnedRunnerRef({
+      checkout: { kind: "legacy_local", repoPath: managedC, identity: null } as never,
+      spawned: { runner: { jobId: `dealer:${sessionIdC}`, ref: refC, headSha: headC, baseSha } } as never,
+      issueId: issueIdC,
+      sessionId: sessionIdC,
+      realBranch: realBranchC,
+    });
+    assert.equal(importedC.ok, false, "a PNG committed-then-deleted in code history must refuse the import");
+    if (!importedC.ok) assert.match(importedC.reason, /visual_qa_in_head/);
+    assert.equal(git(managedC, "rev-parse", `refs/heads/${realBranchC}`), baseSha, "history rejection leaves the real branch untouched");
+    assert.equal(git(bare, "rev-parse", refC), headC, "history rejection preserves the temp ref");
+
+    // Phase D: extraction must not write through pre-existing symlinks
+    // inside Dealer's (git-ignored) visual dir. A symlinked subdirectory
+    // and a symlinked destination file both point OUTSIDE; the transport
+    // blobs must land as real files inside the visual dir and the outside
+    // sentinel must be untouched.
+    const { issueId: issueIdD, sessionId: sessionIdD } = freshIds();
+    const realBranchD = `issue-symlink-${sessionIdD.slice(0, 8)}`;
+    const refD = `refs/heads/runner/${issueIdD}/${sessionIdD}`;
+    const managedD = path.join(root, "managed-d");
+    execFileSync("git", ["clone", "-q", bare, managedD]);
+    git(managedD, "config", "user.email", "t@example.com");
+    git(managedD, "config", "user.name", "T");
+    git(managedD, "update-ref", `refs/heads/${realBranchD}`, baseSha);
+    const workerD = path.join(root, "worker-d");
+    execFileSync("git", ["clone", "-q", bare, workerD]);
+    git(workerD, "config", "user.email", "t@example.com");
+    git(workerD, "config", "user.name", "T");
+    fs.writeFileSync(path.join(workerD, "feature.txt"), "implemented\n");
+    git(workerD, "add", ".");
+    git(workerD, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    fs.mkdirSync(path.join(workerD, VISUAL_QA_DIR_NAME, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(workerD, VISUAL_QA_DIR_NAME, "sub", "nested.png"), "nested-bytes-d");
+    fs.writeFileSync(path.join(workerD, VISUAL_QA_DIR_NAME, "direct.png"), "direct-bytes-d");
+    git(workerD, "add", "-f", `${VISUAL_QA_DIR_NAME}/sub/nested.png`, `${VISUAL_QA_DIR_NAME}/direct.png`);
+    git(workerD, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "visual QA transport");
+    const transportD = git(workerD, "rev-parse", "HEAD");
+    git(workerD, "push", "-q", "origin", `HEAD:${refD}`);
+    const dealerWorktreeD = path.join(root, "dealer-wt-d");
+    git(managedD, "worktree", "add", "--detach", "-q", dealerWorktreeD, baseSha);
+    const outsideD = path.join(root, "outside-d");
+    fs.mkdirSync(outsideD, { recursive: true });
+    fs.writeFileSync(path.join(outsideD, "sentinel.txt"), "outside-untouched");
+    fs.mkdirSync(path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME), { recursive: true });
+    fs.symlinkSync(outsideD, path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME, "sub"));
+    fs.symlinkSync(path.join(outsideD, "sentinel.txt"), path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME, "direct.png"));
+    const importedD = await importSpawnedRunnerRef({
+      checkout: { kind: "legacy_local", repoPath: managedD, identity: null } as never,
+      spawned: { runner: { jobId: `dealer:${sessionIdD}`, ref: refD, headSha: transportD, baseSha } } as never,
+      issueId: issueIdD,
+      sessionId: sessionIdD,
+      realBranch: realBranchD,
+      worktreePath: dealerWorktreeD,
+    });
+    assert.equal(importedD.ok, true, importedD.ok ? "" : importedD.reason);
+    assert.equal(fs.readFileSync(path.join(outsideD, "sentinel.txt"), "utf8"), "outside-untouched", "extraction never writes through the destination symlink");
+    assert.equal(fs.existsSync(path.join(outsideD, "nested.png")), false, "extraction never writes through the symlinked subdirectory");
+    const subStat = fs.lstatSync(path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME, "sub"));
+    assert.equal(subStat.isDirectory() && !subStat.isSymbolicLink(), true, "symlinked subdir is replaced by a real directory");
+    assert.equal(fs.readFileSync(path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME, "sub", "nested.png"), "utf8"), "nested-bytes-d");
+    const directStat = fs.lstatSync(path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME, "direct.png"));
+    assert.equal(directStat.isFile() && !directStat.isSymbolicLink(), true, "symlinked destination is replaced by a real file");
+    assert.equal(fs.readFileSync(path.join(dealerWorktreeD, VISUAL_QA_DIR_NAME, "direct.png"), "utf8"), "direct-bytes-d");
 
     // Phase B: the base tree already carries a visual listing too large for
     // the inspection buffer (built plumbing-only, one reused blob). The
