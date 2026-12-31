@@ -138,7 +138,7 @@ import {
 import { withRepoLock } from "../runners/process-registry.js";
 import {
   ciInfrastructureHoldReason,
-  ciRerunAlreadyRequested,
+  classifyInterruptedRerun,
   interruptedRunIds,
   isInterruptedOnlyEvidence,
   recordCiRerunMarker,
@@ -1611,7 +1611,7 @@ async function awaitSyncedHeadChecksIn(input: {
   lead: string;
   escalationEvidence: Record<string, unknown>;
   failed: (detail: string) => ConflictSyncOutcome;
-}): Promise<SyncedHeadChecksVerdict> {
+}, staleRerunDeadlineMs?: number): Promise<SyncedHeadChecksVerdict> {
   const { cwd, syncedHeadSha: headAfterMerge, auditInput, lead, escalationEvidence } = input;
   const timeoutMs = mergeSyncConfig.syncGitTimeoutMs;
   const unproven = (detail: string): SyncedHeadChecksVerdict => ({ kind: "unproven", outcome: input.failed(detail) });
@@ -1671,9 +1671,14 @@ async function awaitSyncedHeadChecksIn(input: {
     // cancelled again on the same head — or a rerun that cannot be
     // requested — escalates as CI infrastructure with the run link. A
     // genuine failure falls through to the repair routing below, log in hand.
+    // NOT-1845 repair: the decision is per run, and a hold requires evidence
+    // the cancellation belongs to a NEWER attempt than the one rerun — the
+    // recursive re-poll below otherwise reads GitHub's stale pre-rerun
+    // report (still showing the original cancelled attempt) as a second
+    // cancellation and holds a rerun that has not even started.
     if (isInterruptedOnlyEvidence(evidence)) {
       const runIds = interruptedRunIds(evidence);
-      const alreadyRerun = ciRerunAlreadyRequested(input.issueId, headAfterMerge, runIds);
+      const decision = classifyInterruptedRerun(input.issueId, headAfterMerge, evidence);
       const interruptedHold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }) => {
         auditSync(auditInput, "post_sync_ci_interrupted_hold", {
           failedHeadSha: headAfterMerge,
@@ -1696,29 +1701,48 @@ async function awaitSyncedHeadChecksIn(input: {
           },
         };
       };
-      if (!alreadyRerun && runIds.length > 0 && githubImpl.rerunWorkflowRun) {
+      if (decision.action === "rerun" && githubImpl.rerunWorkflowRun) {
         try {
-          for (const runId of runIds) {
+          for (const runId of decision.runIds) {
             await githubImpl.rerunWorkflowRun({ cwd, runId });
           }
           recordCiRerunMarker({
             issueId: input.issueId,
             headSha: headAfterMerge,
             prNumber: input.prNumber,
-            runIds,
+            runIds: decision.runIds,
             failedChecks: evidence.failedChecks,
+            evidence,
           });
           auditSync(auditInput, "post_sync_ci_interrupted_rerun", {
             failedHeadSha: headAfterMerge,
             baseSha: input.baseSha,
-            runIds,
+            runIds: decision.runIds,
           });
-          return await awaitSyncedHeadChecksIn(input);
+          return await awaitSyncedHeadChecksIn(input, staleRerunDeadlineMs);
         } catch (err) {
           return interruptedHold({ rerunError: err instanceof Error ? err.message : String(err) });
         }
       }
-      return interruptedHold({ alreadyRerun });
+      if (decision.action === "wait_for_rerun") {
+        // The rerun was requested but GitHub still reports the pre-rerun
+        // attempt. Wait one poll interval and re-enter the wait — bounded by
+        // the per-repo checks-poll timeout, after which the standing
+        // cancelled rollup holds as CI infrastructure like any second
+        // cancellation (the rerun never materialised visibly).
+        const deadlineMs = staleRerunDeadlineMs ?? Date.now() + mergeSyncConfig.checksPollTimeoutMsForRepo(input.repo);
+        if (Date.now() >= deadlineMs) return interruptedHold({ alreadyRerun: true });
+        auditSync(auditInput, "post_sync_ci_interrupted_rerun_wait", {
+          failedHeadSha: headAfterMerge,
+          baseSha: input.baseSha,
+          runIds,
+        });
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(mergeSyncConfig.checksPollIntervalMs, Math.max(0, deadlineMs - Date.now())))
+        );
+        return await awaitSyncedHeadChecksIn(input, deadlineMs);
+      }
+      return interruptedHold({ alreadyRerun: decision.action === "hold" ? decision.alreadyRerun : undefined });
     }
     if (!evidence && pollDetail?.lastSnapshot === "interrupted") {
       // NOT-1845 repair: the poll observed an interrupted-only rollup on the

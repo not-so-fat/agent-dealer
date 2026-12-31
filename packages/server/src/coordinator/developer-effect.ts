@@ -114,7 +114,8 @@ import {
 import { checksWaitCeilingExceeded, checksWaitCeilingMs } from "./checks-wait-config.js";
 import {
   ciInfrastructureHoldReason,
-  ciRerunAlreadyRequested,
+  ciRerunMarkerPayload,
+  classifyInterruptedRerun,
   interruptedRunIds,
   isInterruptedOnlyEvidence,
 } from "./checks-rerun.js";
@@ -764,6 +765,14 @@ async function checksFailedOutcome(opts: {
   let interruptedOutcome: DeveloperOutcome | undefined;
   if (isInterruptedOnlyEvidence(evidence)) {
     const runIds = interruptedRunIds(evidence);
+    // NOT-1845 repair: the decision is per run against the durable markers.
+    // A run never rerun on this head is rerun (even beside an already-rerun
+    // run); a rerun already requested whose observation still shows the
+    // pre-rerun attempt is GitHub lag, not a second cancellation — wait for
+    // the rerun to register (bounded by the wait ceiling below); only a
+    // newer attempt's own cancellation holds.
+    const decision = classifyInterruptedRerun(opts.issueId, opts.headSha, evidence);
+    const waitStartedAt = opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString();
     const conclusions = [...new Set(evidence.failedChecks.map((c) => c.conclusion))];
     const firstLink = evidence.failedChecks.find((c) => c.detailsUrl)?.detailsUrl;
     const hold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }): DeveloperOutcome => ({
@@ -778,21 +787,35 @@ async function checksFailedOutcome(opts: {
       prNumber: opts.prNumber,
       ...(firstLink ? { runUrl: firstLink } : {}),
     });
-    if (ciRerunAlreadyRequested(opts.issueId, opts.headSha, runIds)) {
-      interruptedOutcome = hold({ alreadyRerun: true });
-    } else if (runIds.length === 0 || !opts.github.rerunWorkflowRun) {
+    if (decision.action === "hold") {
+      interruptedOutcome = hold({ alreadyRerun: decision.alreadyRerun });
+    } else if (decision.action === "wait_for_rerun") {
+      interruptedOutcome = checksWaitCeilingExceeded(waitStartedAt)
+        ? hold({ alreadyRerun: true })
+        : {
+            kind: "checks_pending",
+            reason:
+              `CI interrupted (${conclusions.join(", ")}) on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+              `a rerun was already requested on this head and GitHub still reports the pre-rerun attempt — ` +
+              `waiting for the rerun to register, no attempt spent`,
+            branch: opts.branch,
+            prNumber: opts.prNumber,
+            headSha: opts.headSha,
+            waitStartedAt,
+          };
+    } else if (!opts.github.rerunWorkflowRun) {
       interruptedOutcome = hold({});
     } else {
       try {
-        for (const runId of runIds) {
+        for (const runId of decision.runIds) {
           await opts.github.rerunWorkflowRun({ cwd: opts.cwd, runId });
         }
         // Only a successful rerun consumes the one rerun: the marker is
         // persisted (in the artifact below) before returning the CI wait.
         extra = {
           ...extra,
-          ciInterrupted: { conclusions, runIds },
-          ciRerunRequested: { headSha: opts.headSha, runIds },
+          ciInterrupted: { conclusions, runIds: decision.runIds },
+          ciRerunRequested: ciRerunMarkerPayload(opts.headSha, decision.runIds, evidence),
         };
         interruptedOutcome = {
           kind: "checks_pending",
@@ -802,13 +825,13 @@ async function checksFailedOutcome(opts: {
           branch: opts.branch,
           prNumber: opts.prNumber,
           headSha: opts.headSha,
-          waitStartedAt: opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString(),
+          waitStartedAt,
         };
       } catch (err) {
         interruptedOutcome = hold({ rerunError: err instanceof Error ? err.message : String(err) });
       }
     }
-    if (interruptedOutcome?.kind === "checks_interrupted") {
+    if (interruptedOutcome?.kind === "checks_interrupted" || decision.action === "wait_for_rerun") {
       extra = { ...extra, ciInterrupted: { conclusions, runIds } };
     }
   } else if (!evidence && opts.lastSnapshot === "interrupted") {

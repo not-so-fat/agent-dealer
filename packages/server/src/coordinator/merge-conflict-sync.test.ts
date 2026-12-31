@@ -1291,6 +1291,94 @@ test("NOT-1845: interrupted post-sync checks whose evidence is unavailable hold 
   }
 });
 
+test("NOT-1845: post-sync interrupted checks rerun every interrupted run once; a stale pre-rerun report does not hold, the rerun's own cancellation does", async () => {
+  // The synced head's rollup has eleven cancelled checks across two runs;
+  // the diagnostic cap keeps only ten checks, but BOTH runs are rerun
+  // targets. After `gh run rerun` returns, GitHub can still report the
+  // original attempt-1 cancellation (the recursive re-poll here makes that
+  // likely) — that stale report must not hold as CI infrastructure. Only
+  // attempt 2 being cancelled on the same head holds.
+  const { origin, local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  const pendingBefore = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length;
+  const reruns: string[] = [];
+  let attempt = 1;
+  let evidenceReads = 0;
+  const evidenceFor = (expectedHeadSha: string) => ({
+    headSha: expectedHeadSha,
+    prNumber: 7,
+    failedChecks: [
+      {
+        name: "build",
+        workflowName: "CI",
+        conclusion: "cancelled",
+        detailsUrl:
+          attempt > 1
+            ? `https://github.com/o/r/actions/runs/777/attempts/${attempt}`
+            : "https://github.com/o/r/actions/runs/777",
+        runId: "777",
+        runAttempt: attempt,
+      },
+    ],
+    // Run 888's only cancelled check is the eleventh — outside the
+    // diagnostic cap above, carried separately from the full rollup.
+    interruptedRuns: [
+      { runId: "777", attempt, completedAt: "2026-11-15T18:01:00Z" },
+      { runId: "888", attempt, completedAt: "2026-11-15T18:02:00Z" },
+    ],
+    failureKind: "interrupted" as const,
+    excerpt: "",
+    excerptTruncated: false,
+    logsUnavailable: true,
+    details: "Developer's PR checks failed: build (CI · cancelled).",
+  });
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => "interrupted",
+    fetchChecksFailureEvidence: async ({ expectedHeadSha }) => {
+      evidenceReads++;
+      // The stale report: the read right after the rerun (the 2nd) still
+      // shows attempt 1. Attempt 2 appears only from the 3rd read on.
+      if (evidenceReads >= 3) attempt = 2;
+      return evidenceFor(expectedHeadSha);
+    },
+    rerunWorkflowRun: async ({ runId }) => {
+      reruns.push(runId);
+    },
+  });
+  const restoreEnv = withNot1467Env({ CHECKS_POLL_INTERVAL_MS: "5" });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.deepEqual(reruns, ["777", "888"], "both interrupted runs are rerun exactly once, including the capped-out one");
+    assert.equal(result.outcome, "escalate", "attempt 2 cancelled on the same head holds for a human");
+    const reason = result.outcome === "escalate" ? result.reason : "";
+    assert.match(reason, /CI infrastructure/, "the hold names CI infrastructure, not a code failure");
+    assert.match(reason, /https:\/\/github\.com\/o\/r\/actions\/runs\/777\/attempts\/2/, "the hold carries the rerun's link");
+    assert.equal(getIssue(issueId)!.ciAttempts, 0, "no CI repair attempt is spent on an interrupted synced head");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+      pendingBefore,
+      "no repair round is queued"
+    );
+  } finally {
+    restoreEnv();
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
 test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 min, and pending past the bound times out", async () => {
   const restoreEnv = withNot1467Env({});
   try {

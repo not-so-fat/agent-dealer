@@ -3906,6 +3906,12 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
       return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
     };
     const reruns: string[] = [];
+    // The rollup this fake reports: attempt 1 is the original cancelled run.
+    // A rerun produces attempt 2 — GitHub reports it under
+    // `/actions/runs/777/attempts/2`. Until the test advances `attempt`, the
+    // fake keeps reporting the stale attempt-1 cancellation, exactly as
+    // GitHub can for a few seconds after `gh run rerun` returns.
+    let attempt = 1;
     const github = fakeGithub({ checks: "failure" });
     github.fetchChecksFailureEvidence = async ({ expectedHeadSha, prNumber }) => ({
       headSha: expectedHeadSha,
@@ -3915,8 +3921,12 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
           name: "build",
           workflowName: "CI",
           conclusion: "cancelled",
-          detailsUrl: "https://github.com/o/r/actions/runs/777",
+          detailsUrl:
+            attempt > 1
+              ? `https://github.com/o/r/actions/runs/777/attempts/${attempt}`
+              : "https://github.com/o/r/actions/runs/777",
           runId: "777",
+          runAttempt: attempt,
         },
       ],
       excerpt: "",
@@ -3953,6 +3963,10 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
       .find((c) => c.ciRerunRequested);
     assert.ok(marker?.ciRerunRequested, "the rerun request is recorded durably for this head/run");
     assert.deepEqual(marker!.ciRerunRequested!.runIds, ["777"]);
+    assert.ok(
+      (marker!.ciRerunRequested as { runAttempts?: Record<string, number> }).runAttempts?.["777"] === 1,
+      "the marker records the attempt that was cancelled, so a stale report of it is not a second cancellation"
+    );
 
     // A slow rerun outliving one poll window writes a later timeout
     // checks_evidence artifact over the marker's row — the rerun-once guard
@@ -3964,19 +3978,43 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
       content: { snapshot: "timeout", prNumber: 100, headSha: marker!.ciRerunRequested!.headSha },
     });
 
-    // The deferred re-poll (publish-only, no spawn) observes the same head's
-    // run cancelled again: hold as CI infrastructure with the run link, still
-    // without spending a developer round or ci_attempts, and without rerunning.
+    // The deferred re-poll (publish-only, no spawn) observes this head again.
     // Poll the real condition (docs/TESTING.md) instead of sleeping a guessed
     // interval: the deferred re-poll becomes claimable at its `availableAt`.
-    const deadline = Date.now() + 5_000;
-    for (;;) {
-      const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending");
-      if (pending && Date.parse(pending.availableAt) <= Date.now()) break;
-      assert.ok(Date.now() < deadline, "the deferred re-poll never became available");
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    await pump(1);
+    const pumpWhenDeferredDue = async () => {
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending");
+        if (pending && Date.parse(pending.availableAt) <= Date.now()) break;
+        assert.ok(Date.now() < deadline, "the deferred re-poll never became available");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await pump(1);
+    };
+
+    // NOT-1845 repair: GitHub can still report the ORIGINAL attempt-1
+    // cancellation for a few seconds after `gh run rerun` returns, before
+    // attempt 2 registers in the rollup. That stale observation is the rerun
+    // we just requested still becoming visible — not a second cancellation.
+    // It must neither hold as CI infrastructure nor rerun again: the issue
+    // simply keeps waiting on CI.
+    await pumpWhenDeferredDue();
+    assert.deepEqual(reruns, ["777"], "a stale pre-rerun observation does not rerun again");
+    assert.equal(spawns, 1, "a stale pre-rerun observation spends no developer round");
+    assert.equal(getIssue(issueId)!.ciAttempts, 0, "a stale pre-rerun observation leaves ci_attempts unchanged");
+    assert.equal(getIssue(issueId)!.status, "developing", "a stale pre-rerun observation holds nothing");
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "a stale pre-rerun observation opens no human action"
+    );
+
+    // Attempt 2 — the rerun we requested — is cancelled again on the same
+    // head: now, and only now, hold as CI infrastructure with the run link,
+    // still without spending a developer round or ci_attempts, and without
+    // rerunning.
+    attempt = 2;
+    await pumpWhenDeferredDue();
 
     assert.deepEqual(reruns, ["777"], "a run cancelled again on the same head is not rerun a second time");
     assert.equal(spawns, 1, "the hold spends no developer round");
