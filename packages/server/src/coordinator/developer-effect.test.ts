@@ -3886,6 +3886,100 @@ test("NOT-252: checks_failed enriches checks_evidence and the retry prompt with 
   assert.match(prompts[1]!, /untrusted/);
 });
 
+test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_attempts spent; cancelled again on the same head holds as CI infrastructure", async () => {
+  // A cancelled macOS CI job is not a code failure: Dealer reruns the run once
+  // on the same head (no agent session, no ci_attempts), and only when that
+  // rerun is cancelled again does it hold for a human as CI infrastructure.
+  const prevBase = process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+  const prevMax = process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+  process.env.DECK_OUTAGE_BACKOFF_BASE_MS = "10";
+  process.env.DECK_OUTAGE_BACKOFF_MAX_MS = "10";
+  try {
+    const issueId = await makeIssue();
+    let spawns = 0;
+    const countingSpawn: SpawnFn = async (input) => {
+      spawns++;
+      fs.writeFileSync(path.join(input.cwd, "feature.txt"), `implemented ${spawns}\n`);
+      git(input.cwd, "add", ".");
+      git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", `implement ${spawns}`);
+      return { exitCode: 0, transcript: "Implementation conclusion: added the widget.", logPath: "/dev/null", timedOut: false };
+    };
+    const reruns: string[] = [];
+    const github = fakeGithub({ checks: "failure" });
+    github.fetchChecksFailureEvidence = async ({ expectedHeadSha, prNumber }) => ({
+      headSha: expectedHeadSha,
+      prNumber,
+      failedChecks: [
+        {
+          name: "build",
+          workflowName: "CI",
+          conclusion: "cancelled",
+          detailsUrl: "https://github.com/o/r/actions/runs/777",
+          runId: "777",
+        },
+      ],
+      excerpt: "",
+      excerptTruncated: false,
+      logsUnavailable: true,
+      details: `Developer's PR checks failed at ${expectedHeadSha}: build (CI · cancelled).`,
+    });
+    github.rerunWorkflowRun = async ({ runId }) => {
+      reruns.push(runId);
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+
+    assert.deepEqual(reruns, ["777"], "the cancelled run is rerun exactly once");
+    assert.equal(spawns, 1, "no developer round is spent on an interrupted check");
+    const afterRerun = getIssue(issueId)!;
+    assert.equal(afterRerun.ciAttempts, 0, "the rerun leaves ci_attempts unchanged");
+    assert.equal(afterRerun.infraAttempts, 0, "the rerun leaves infra_attempts unchanged");
+    assert.equal(afterRerun.status, "developing", "the issue waits on the rerun instead of repairing");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((i) => i.kind === "reviewer").length,
+      0,
+      "no review handoff on an interrupted check"
+    );
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length,
+      0,
+      "a first cancellation does not hold for a human"
+    );
+    const marker = listArtifactsForIssue(issueId)
+      .filter((a) => a.kind === "checks_evidence")
+      .map((a) => JSON.parse(a.contentJson!) as { ciRerunRequested?: { headSha?: string; runIds?: string[] } })
+      .find((c) => c.ciRerunRequested);
+    assert.ok(marker?.ciRerunRequested, "the rerun request is recorded durably for this head/run");
+    assert.deepEqual(marker!.ciRerunRequested!.runIds, ["777"]);
+
+    // The deferred re-poll (publish-only, no spawn) observes the same head's
+    // run cancelled again: hold as CI infrastructure with the run link, still
+    // without spending a developer round or ci_attempts, and without rerunning.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await pump(1);
+
+    assert.deepEqual(reruns, ["777"], "a run cancelled again on the same head is not rerun a second time");
+    assert.equal(spawns, 1, "the hold spends no developer round");
+    const held = getIssue(issueId)!;
+    assert.equal(held.ciAttempts, 0, "the hold leaves ci_attempts unchanged");
+    assert.equal(held.status, "needs_human", "cancelled again on the same head holds for a human");
+    const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "policy_escalation");
+    assert.ok(action, "expected a policy_escalation hold");
+    assert.match(action!.reason, /CI infrastructure/, "the hold names CI infrastructure, not a code failure");
+    assert.match(
+      action!.reason,
+      /https:\/\/github\.com\/o\/r\/actions\/runs\/777/,
+      "the hold carries the cancelled run's link"
+    );
+  } finally {
+    if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;
+    if (prevMax === undefined) delete process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_MAX_MS = prevMax;
+  }
+});
+
 test("NOT-252: publish-only retry on checks_failed enriches evidence and the next agent prompt", async () => {
   const issueId = await makeIssue();
   let createAttempt = 0;

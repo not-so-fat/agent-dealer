@@ -69,7 +69,14 @@ export interface RawCheck {
   createdAt?: string;
 }
 
-export type ChecksSnapshot = "success" | "failure" | "pending" | "none" | "skipped";
+/**
+ * NOT-1845: `"interrupted"` is a terminal rollup whose only non-green
+ * conclusions are `cancelled`/`timed_out` — CI never finished judging the
+ * code (a cancelled macOS job, a runner timeout), so it must not be read as
+ * a code failure or handed to a repair round. Genuine failures still read
+ * `"failure"`; still-running checks still read `"pending"`.
+ */
+export type ChecksSnapshot = "success" | "failure" | "pending" | "none" | "skipped" | "interrupted";
 
 /**
  * NOT-670: fine-grained PATs have no "Checks" permission, so check-run data on
@@ -157,6 +164,34 @@ const FAILURE_STATES = new Set([
   "stale",
   "startup_failure",
 ]);
+/**
+ * NOT-1845: conclusions where CI was interrupted before it could judge the
+ * code — a cancelled run (concurrency, runner loss, manual cancel) or a
+ * timed-out run. These are infrastructure events, not evidence the code is
+ * wrong, so they are rerun once instead of becoming a repair round.
+ */
+const INTERRUPTED_STATES = new Set(["cancelled", "timed_out"]);
+
+/** True when a check conclusion means CI was interrupted (`cancelled`/`timed_out`), case-insensitively. */
+export function isInterruptedCheckConclusion(conclusion: string): boolean {
+  return INTERRUPTED_STATES.has(conclusion.toLowerCase());
+}
+
+/** NOT-1845: how a terminal checks failure should be routed — rerun (interrupted) vs repair (genuine). */
+export type ChecksFailureKind = "interrupted" | "genuine";
+
+/**
+ * NOT-1845: classify a failed-checks list. `"interrupted"` only when every
+ * failed check was cancelled/timed out (CI never judged the code); any
+ * genuine failure makes the whole verdict `"genuine"` so the repair round
+ * still gets its log. Null when there are no failed checks.
+ */
+export function classifyChecksFailure(
+  failedChecks: ReadonlyArray<Pick<FailedCheckInfo, "conclusion">>
+): ChecksFailureKind | null {
+  if (failedChecks.length === 0) return null;
+  return failedChecks.every((c) => isInterruptedCheckConclusion(c.conclusion)) ? "interrupted" : "genuine";
+}
 const PENDING_STATES = new Set(["pending", "queued", "in_progress", "expected", "waiting", "requested"]);
 /** Every terminal-and-genuinely-ok conclusion `gh` can report — anything else fails closed. */
 const SUCCESS_STATES = new Set(["success", "neutral", "skipped"]);
@@ -209,8 +244,19 @@ export function summarizeChecks(rollup: RawCheck[]): ChecksSnapshot {
   const currentChecks = newestChecks(rollup);
   if (currentChecks.length === 0) return "none";
   const states = currentChecks.map((c) => (c.conclusion || c.state || c.status || "").toLowerCase());
-  if (states.some((s) => FAILURE_STATES.has(s))) return "failure";
+  // NOT-1845: a genuine failure anywhere wins — that is real repair evidence.
+  if (states.some((s) => FAILURE_STATES.has(s) && !INTERRUPTED_STATES.has(s))) return "failure";
   if (states.some((s) => PENDING_STATES.has(s))) return "pending";
+  // NOT-1845: otherwise interrupted conclusions (cancelled/timed_out beside
+  // green checks) are their own terminal verdict — CI never judged this head,
+  // so the caller reruns instead of repairing. An unrecognized state beside
+  // an interrupted one keeps the fail-closed `failure` below.
+  if (
+    states.some((s) => INTERRUPTED_STATES.has(s)) &&
+    states.every((s) => SUCCESS_STATES.has(s) || INTERRUPTED_STATES.has(s))
+  ) {
+    return "interrupted";
+  }
   if (states.every((s) => SUCCESS_STATES.has(s))) {
     // NOT-1106: an all-skipped/neutral rollup (for example a draft PR whose CI
     // skips drafts) never ran, so it must not read as success. Only an actual
@@ -278,6 +324,13 @@ export interface ChecksFailureEvidence {
   headSha: string;
   prNumber?: number;
   failedChecks: FailedCheckInfo[];
+  /**
+   * NOT-1845: `"interrupted"` when every failed check was cancelled/timed
+   * out (CI never judged this head — rerun, don't repair), else `"genuine"`.
+   * Optional so hand-built fakes keep compiling; callers classify via
+   * {@link classifyChecksFailure} when absent.
+   */
+  failureKind?: ChecksFailureKind;
   excerpt: string;
   excerptTruncated: boolean;
   logsUnavailable: boolean;
@@ -638,6 +691,15 @@ export interface GithubAdapter {
     expectedHeadSha: string;
     prNumber?: number;
   }): Promise<ChecksFailureEvidence | null>;
+  /**
+   * NOT-1845: rerun one interrupted (cancelled/timed-out) Actions run on the
+   * same head (`gh run rerun <run-id>`) — the run re-executes unchanged, so
+   * no code repair round is spent proving anything about it. Throws on any
+   * `gh` failure. Optional so existing fakes keep compiling — a missing
+   * implementation means an interrupted check cannot be rerun and the caller
+   * holds it as CI infrastructure instead.
+   */
+  rerunWorkflowRun?(opts: { cwd: string; runId: string }): Promise<void>;
   /**
    * NOT-311: does the PR base ref carry a workflow triggered by `pull_request`?
    * Lets the coordinator tell "CI not yet registered" (wait) from "no CI configured"
@@ -1034,6 +1096,10 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       }
     },
 
+    async rerunWorkflowRun({ cwd, runId }) {
+      await exec(["run", "rerun", runId], { cwd });
+    },
+
     async hasPullRequestWorkflow({ cwd, baseRef }) {
       try {
         return await baseRefHasPullRequestWorkflow(cwd, baseRef);
@@ -1207,6 +1273,9 @@ export async function fetchChecksFailureEvidence(
     headSha,
     ...(opts.prNumber != null ? { prNumber: opts.prNumber } : {}),
     failedChecks,
+    // NOT-1845: interrupted-only failures carry no code verdict — callers
+    // rerun them once instead of threading this evidence into a repair prompt.
+    failureKind: classifyChecksFailure(failedChecks) ?? "genuine",
     excerpt,
     excerptTruncated: truncated,
     logsUnavailable,
@@ -1438,6 +1507,11 @@ export async function pollPrChecksDetailed(
       ...(opts.expectedHeadSha ? { expectedHeadSha: opts.expectedHeadSha } : {}),
     });
     lastSnapshot = snapshot;
+    // NOT-1845: an interrupted snapshot is terminal for this poll (CI will
+    // not finish judging on its own), but existing poll callers keep their
+    // collapsed contract — it still reports `failure`, distinguished only
+    // via `lastSnapshot` for the rerun routing above the poll.
+    if (snapshot === "interrupted") return { result: "failure", lastSnapshot: snapshot, aborted: false };
     if (snapshot === "failure" || snapshot === "success" || (snapshot === "skipped" && opts.acceptSkipped !== false))
       return { result: snapshot, lastSnapshot, aborted: false };
     if (snapshot === "none") {

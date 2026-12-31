@@ -136,6 +136,14 @@ import {
   type PollChecksResult,
 } from "../adapters/github.js";
 import { withRepoLock } from "../runners/process-registry.js";
+import {
+  ciInfrastructureHoldReason,
+  ciRerunAlreadyRequestedFor,
+  interruptedRunIds,
+  isInterruptedOnlyEvidence,
+  latestCiRerunMarker,
+  recordCiRerunMarker,
+} from "./checks-rerun.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
 import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapshot.js";
 
@@ -217,8 +225,9 @@ export function setConflictSyncGitExecForTests(exec: SyncGitExec | null): void {
 
 /** The checks poll only ever needs `checksSnapshot` — the seam takes that
  * narrow slice so tests inject one function, while production passes the full
- * real adapter. */
-export type ConflictSyncGithub = Pick<GithubAdapter, "checksSnapshot" | "fetchChecksFailureEvidence">;
+ * real adapter. NOT-1845 adds the optional rerun (absent on legacy fakes,
+ * which then hold an interrupted synced head as CI infrastructure). */
+export type ConflictSyncGithub = Pick<GithubAdapter, "checksSnapshot" | "fetchChecksFailureEvidence" | "rerunWorkflowRun">;
 
 let githubImpl: ConflictSyncGithub = realGithubAdapter;
 
@@ -1634,20 +1643,82 @@ async function awaitSyncedHeadChecksIn(input: {
     // repair round charging the normal CI budget, carrying the failing SHA
     // and failure details. Only an exhausted budget holds for a human.
     let details = `PR checks failed on the synced head ${headAfterMerge}`;
+    let evidence: Awaited<ReturnType<NonNullable<GithubAdapter["fetchChecksFailureEvidence"]>>> = null;
     try {
-      const evidence = await githubImpl.fetchChecksFailureEvidence?.({
-        cwd,
-        number: input.prNumber,
-        branch: input.branch,
-        expectedHeadSha: headAfterMerge,
-        prNumber: input.prNumber,
-      });
+      evidence =
+        (await githubImpl.fetchChecksFailureEvidence?.({
+          cwd,
+          number: input.prNumber,
+          branch: input.branch,
+          expectedHeadSha: headAfterMerge,
+          prNumber: input.prNumber,
+        })) ?? null;
       if (evidence?.details?.trim()) details = evidence.details.trim();
       else if (evidence && evidence.failedChecks.length > 0) {
         details = `Failed checks on ${headAfterMerge}: ${evidence.failedChecks.map((c) => c.name).join(", ")}`;
       }
     } catch {
       // Best-effort enrichment — the generic detail above still names the SHA.
+    }
+    // NOT-1845: interrupted-only failures on the synced head (cancelled/
+    // timed out) never judged the merged code, so they must not queue a
+    // repair round either. Rerun the interrupted run(s) once on this head
+    // and re-enter the wait (the durable marker bounds it to one rerun);
+    // cancelled again on the same head — or a rerun that cannot be
+    // requested — escalates as CI infrastructure with the run link. A
+    // genuine failure falls through to the repair routing below, log in hand.
+    if (isInterruptedOnlyEvidence(evidence)) {
+      const runIds = interruptedRunIds(evidence);
+      const alreadyRerun = ciRerunAlreadyRequestedFor(
+        latestCiRerunMarker(input.issueId),
+        headAfterMerge,
+        runIds
+      );
+      const interruptedHold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }) => {
+        auditSync(auditInput, "post_sync_ci_interrupted_hold", {
+          failedHeadSha: headAfterMerge,
+          baseSha: input.baseSha,
+          runIds,
+        });
+        return {
+          kind: "checks_failed" as const,
+          outcome: {
+            outcome: "escalate" as const,
+            reason:
+              `${lead} synced ${input.baseBranch} ${input.baseSha} but PR checks were interrupted on the merged head ` +
+              `${headAfterMerge}: ${ciInfrastructureHoldReason({
+                headSha: headAfterMerge,
+                prNumber: input.prNumber,
+                failedChecks: evidence!.failedChecks,
+                ...holdOpts,
+              })} No repair round was queued. The PR stays unmerged.`,
+            evidence: escalationEvidence,
+          },
+        };
+      };
+      if (!alreadyRerun && runIds.length > 0 && githubImpl.rerunWorkflowRun) {
+        try {
+          for (const runId of runIds) {
+            await githubImpl.rerunWorkflowRun({ cwd, runId });
+          }
+          recordCiRerunMarker({
+            issueId: input.issueId,
+            headSha: headAfterMerge,
+            prNumber: input.prNumber,
+            runIds,
+            failedChecks: evidence.failedChecks,
+          });
+          auditSync(auditInput, "post_sync_ci_interrupted_rerun", {
+            failedHeadSha: headAfterMerge,
+            baseSha: input.baseSha,
+            runIds,
+          });
+          return await awaitSyncedHeadChecksIn(input);
+        } catch (err) {
+          return interruptedHold({ rerunError: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      return interruptedHold({ alreadyRerun });
     }
     // The repair round is pinned to the synced head: if the branch tip moved
     // since the push, that head is no longer what's being repaired.

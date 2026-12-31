@@ -20,6 +20,8 @@ import {
   sanitizeCiText,
   sanitizeUrl,
   extractActionsRunId,
+  classifyChecksFailure,
+  isInterruptedCheckConclusion,
   buildFailureExcerpt,
   formatChecksFailureDetails,
   CHECKS_EVIDENCE_MAX_EXCERPT_CHARS,
@@ -60,7 +62,31 @@ test("summarizeChecks: empty rollup is none, any failure wins over pending, pend
   assert.equal(summarizeChecks([{ state: "success" }, { state: "success" }]), "success");
   assert.equal(summarizeChecks([{ state: "success" }, { status: "in_progress" }]), "pending");
   assert.equal(summarizeChecks([{ conclusion: "failure" }, { status: "in_progress" }]), "failure");
-  assert.equal(summarizeChecks([{ conclusion: "cancelled" }]), "failure");
+  assert.equal(summarizeChecks([{ conclusion: "cancelled" }]), "interrupted");
+});
+
+test("NOT-1845: cancelled/timed_out read as interrupted, never as a code failure", () => {
+  assert.equal(isInterruptedCheckConclusion("cancelled"), true);
+  assert.equal(isInterruptedCheckConclusion("TIMED_OUT"), true);
+  assert.equal(isInterruptedCheckConclusion("failure"), false);
+  // Both interrupted conclusions, alone or beside green checks, are interrupted.
+  assert.equal(summarizeChecks([{ conclusion: "timed_out" }]), "interrupted");
+  assert.equal(summarizeChecks([{ conclusion: "success" }, { conclusion: "cancelled" }]), "interrupted");
+  assert.equal(
+    summarizeChecks([{ conclusion: "cancelled" }, { conclusion: "timed_out" }]),
+    "interrupted"
+  );
+  // A genuine failure anywhere still wins; still-running checks still win over interrupted.
+  assert.equal(summarizeChecks([{ conclusion: "cancelled" }, { conclusion: "failure" }]), "failure");
+  assert.equal(summarizeChecks([{ conclusion: "cancelled" }, { status: "in_progress" }]), "pending");
+});
+
+test("NOT-1845: classifyChecksFailure splits interrupted-only failures from genuine ones", () => {
+  assert.equal(classifyChecksFailure([{ conclusion: "cancelled" }]), "interrupted");
+  assert.equal(classifyChecksFailure([{ conclusion: "cancelled" }, { conclusion: "timed_out" }]), "interrupted");
+  assert.equal(classifyChecksFailure([{ conclusion: "failure" }]), "genuine");
+  assert.equal(classifyChecksFailure([{ conclusion: "cancelled" }, { conclusion: "failure" }]), "genuine");
+  assert.equal(classifyChecksFailure([]), null);
 });
 
 test("NOT-1106: summarizeChecks never calls an all-skipped/neutral rollup success, and fails closed on an unrecognized conclusion", () => {
@@ -351,6 +377,31 @@ test("NOT-1106: pollPrChecksDetailed returns skipped terminally on the first all
   const detail = await pollPrChecksDetailed(adapter, { cwd: "/x", timeoutMs: 1000, intervalMs: 5000 });
   assert.deepEqual(detail, { result: "skipped", lastSnapshot: "skipped", aborted: false });
   assert.equal(reads, 1);
+});
+
+test("NOT-1845: pollPrChecksDetailed stops terminally on an interrupted snapshot but still reports failure", async () => {
+  let reads = 0;
+  const adapter: GithubAdapter = {
+    viewPr: async () => null,
+    createDraftPr: async () => ({ ok: false, reason: "unused", noCommits: false }),
+    checksSnapshot: async () => {
+      reads++;
+      return "interrupted";
+    },
+    publishReview: async () => ({ ok: false, reason: "unused" }),
+  };
+  const detail = await pollPrChecksDetailed(adapter, { cwd: "/x", timeoutMs: 1000, intervalMs: 5000 });
+  // Existing poll callers keep their collapsed contract (`failure`); the detail
+  // carries the interrupted distinction for the rerun routing above the poll.
+  assert.deepEqual(detail, { result: "failure", lastSnapshot: "interrupted", aborted: false });
+  assert.equal(reads, 1);
+  assert.equal(await pollPrChecks(fakeAdapter(["interrupted"]), { cwd: "/x", timeoutMs: 1000, intervalMs: 5 }), "failure");
+});
+
+test("NOT-1845: rerunWorkflowRun shells out to `gh run rerun <id>`", async () => {
+  const rerun = queuedExec([{ stdout: "" }]);
+  await createGithubAdapter(rerun.exec).rerunWorkflowRun!({ cwd: "/repo", runId: "424242" });
+  assert.deepEqual(rerun.calls[0], ["run", "rerun", "424242"]);
 });
 
 test("pollPrChecks requires none to be read twice in a row before concluding no checks are configured", async () => {
