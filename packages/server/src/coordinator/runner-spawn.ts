@@ -231,6 +231,13 @@ export interface RunnerJobV1 {
    * submit; only `{path, sha256, sizeBytes}` rides the wire job.
    */
   inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
+  /**
+   * NOT-1822: capability requirements the job requests from the Runner
+   * (e.g. `["tool:browser"]` for a UI developer job when a browser provider
+   * is offered). Only a non-empty list rides the wire job; every other job
+   * submits without a `requires` key.
+   */
+  requires?: string[];
 }
 
 export interface RunnerJobResult {
@@ -714,6 +721,9 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     // No `result`: Dealer judges its own reports. Permission narrowing
     // is implied by `mode`.
     ...(selfContained ? { placement: { remote: true } } : {}),
+    // NOT-1822: a pilot requirement (e.g. tool:browser) rides the wire only
+    // when the job carries one; all other jobs submit without the key.
+    ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     // NOT-1458: a developer job lists its frozen ticket files and a
     // reviewer job lists its staged visual evidence; Runner delivers the
     // staged bytes into the node's checkout at these paths. Operator and
@@ -1978,6 +1988,9 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     ...((role === "developer" || role === "reviewer") && input.inputFiles && input.inputFiles.length > 0
       ? { inputFiles: input.inputFiles }
       : {}),
+    // NOT-1822: pass through the spawn input's capability requirement
+    // (tool:browser for a gated UI developer job) when one was decided.
+    ...(input.requires && input.requires.length > 0 ? { requires: [...input.requires] } : {}),
   };
   // NOT-1452: the self-contained prompt guard runs at build time, before
   // any client contact, for every transport (configured Runner or

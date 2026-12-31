@@ -509,7 +509,7 @@ async function makeIssue(): Promise<string> {
   return createIssue({
     title: "Add widget",
     description: "Build the widget.",
-    acceptanceCriteria: "Widget renders.",
+    acceptanceCriteria: "Widget renders at 1440x900 and 390x800 in a browser.",
     repo,
     baseBranch: "main",
     developerAgentId: dev.id,
@@ -562,7 +562,9 @@ function fakeGithub(): GithubFn {
 
 /** The worker implements, captures desktop + mobile at the final HEAD, and
  * closes with a structured receipt naming that exact SHA. */
+const developerSpawnInputs: Array<{ prompt: string; requires?: string[] }> = [];
 const visualSpawn: SpawnFn = async (input) => {
+  developerSpawnInputs.push({ prompt: input.prompt, requires: input.requires });
   fs.writeFileSync(path.join(input.cwd, "feature.txt"), "implemented\n");
   git(input.cwd, "add", ".");
   git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
@@ -594,10 +596,25 @@ function shasFromPrompt(prompt: string): { baseSha: string; headSha: string } {
 }
 
 test("NOT-381: developer screenshots hand off a validated receipt bound to the PR head into the reviewer input", async () => {
-  const issueId = await makeIssue();
+  // NOT-1822: a browser provider is offered here, so the UI developer payload
+  // must request the node browser and its prompt must name the six tools.
+  const savedBrowserProvider = process.env.AGENT_DEALER_BROWSER_PROVIDER;
+  process.env.AGENT_DEALER_BROWSER_PROVIDER = "1";
+  developerSpawnInputs.length = 0;
+  const stagedPngContents: string[] = [];
+  try {
+    const issueId = await makeIssue();
   const reviewerPrompts: string[] = [];
   const approvingSpawn: ReviewerSpawnFn = async (input) => {
     reviewerPrompts.push(input.prompt);
+    // NOT-1822/1087: the receipt PNGs must already be staged read-only inside
+    // this reviewer worktree by the time the reviewer session starts.
+    const stagedDir = path.join(input.cwd, ".agent-dealer-visual", "developer-screenshots");
+    if (fs.existsSync(stagedDir)) {
+      for (const name of fs.readdirSync(stagedDir)) {
+        stagedPngContents.push(fs.readFileSync(path.join(stagedDir, name), "utf8"));
+      }
+    }
     const { baseSha, headSha } = shasFromPrompt(input.prompt);
     const body = {
       verdict: "approved",
@@ -659,4 +676,28 @@ test("NOT-381: developer screenshots hand off a validated receipt bound to the P
   assert.match(reviewerPrompt, /mobile-390x800\.png/);
   assert.match(reviewerPrompt, /real \(no mocks\)/);
   assert.match(reviewerPrompt, /1440x900, 390x800/);
+
+  // NOT-1822: the UI developer payload requested the node browser and its
+  // prompt prescribed the six browser tools (no shell-launch probe).
+  assert.equal(developerSpawnInputs.length, 1, "developer ran exactly once");
+  assert.deepEqual(developerSpawnInputs[0]!.requires, ["tool:browser"]);
+  for (const tool of [
+    "browser_navigate",
+    "browser_resize",
+    "browser_wait_for",
+    "browser_take_screenshot",
+    "browser_snapshot",
+    "browser_close",
+  ]) {
+    assert.ok(developerSpawnInputs[0]!.prompt.includes(tool), `developer prompt names ${tool}`);
+  }
+  assert.doesNotMatch(developerSpawnInputs[0]!.prompt, /chromium --headless/);
+
+  // NOT-1822/1087: both receipt PNGs reached reviewer staging in the
+  // reviewer's own worktree before its session started.
+  assert.deepEqual([...stagedPngContents].sort(), ["desktop-bytes", "mobile-bytes"]);
+  } finally {
+    if (savedBrowserProvider === undefined) delete process.env.AGENT_DEALER_BROWSER_PROVIDER;
+    else process.env.AGENT_DEALER_BROWSER_PROVIDER = savedBrowserProvider;
+  }
 });

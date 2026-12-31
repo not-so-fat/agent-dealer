@@ -390,4 +390,12 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
     "the attachment-free wire job is deep-equal to the pre-change job shape"
   );
   assert.ok(validate(bare), "attachment-free wire job validates against the schema");
+
+  // NOT-1822: a capability requirement rides the wire only when the job
+  // carries one (the B3 browser-provider contract); the attachment-free job
+  // above submits without a requires key. Not schema-validated here: the
+  // pinned contract copy predates the pilot field.
+  assert.equal("requires" in bare, false, "a job with no requirement carries no requires key");
+  const gated = toRunnerWireJob(baseDealerJob({ requires: ["tool:browser"] }));
+  assert.deepEqual(gated.requires, ["tool:browser"], "a gated UI developer job requests tool:browser");
 });

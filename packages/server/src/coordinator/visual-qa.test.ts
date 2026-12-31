@@ -10,9 +10,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  BROWSER_TOOL_REQUIREMENT,
+  BROWSER_VISUAL_QA_TOOLS,
   VISUAL_QA_DIR_NAME,
+  browserProviderOffered,
   capableDeveloperVisualQaPromptSection,
   developerVisualQaPolicy,
+  developerVisualQaRequires,
   parseVisualQaReceipt,
   validateVisualQaReceipt,
   visualQaReviewerSection,
@@ -70,15 +74,29 @@ test("NOT-381: unknown runtimes default to capable — the probe degrades to una
   assert.equal(developerVisualQaPolicy("some_future_runtime"), "capable");
 });
 
-test("NOT-381: capable section requires one bounded probe, the real app, defaults, and a structured receipt", () => {
+test("NOT-1822: capable section drives the node browser tools instead of a shell launch probe", () => {
   const text = capableDeveloperVisualQaPromptSection().join("\n");
   assert.match(text, /## Visual QA/);
-  assert.match(text, /ONE bounded capability probe/);
+  for (const tool of BROWSER_VISUAL_QA_TOOLS) {
+    assert.match(text, new RegExp(tool), tool);
+  }
+  assert.deepEqual([...BROWSER_VISUAL_QA_TOOLS], [
+    "browser_navigate",
+    "browser_resize",
+    "browser_wait_for",
+    "browser_take_screenshot",
+    "browser_snapshot",
+    "browser_close",
+  ]);
+  // The shell-launch probe is gone: no chromium binary invocation is prescribed.
+  assert.doesNotMatch(text, /chromium --headless/);
+  assert.doesNotMatch(text, /--screenshot=\/tmp\/dealer-visual-probe\.png/);
   assert.match(text, /loopback/);
   assert.match(text, /do not install browsers or packages/);
   assert.match(text, /do not retry the failed capability/);
   assert.match(text, /do not weaken any sandbox flag/);
-  // A failed probe must never end the session: the worker keeps implementing.
+  // A missing browser provider must never end the session: the worker keeps implementing.
+  assert.match(text, /not offered/);
   assert.match(text, /never a gate on the ticket/);
   assert.match(text, /continue the implementation as normal/);
   assert.match(text, /REAL backend and frontend/);
@@ -94,6 +112,35 @@ test("NOT-381: capable section requires one bounded probe, the real app, default
   assert.match(text, /capability:/);
   assert.match(text, /Visual QA: not_required/);
   assert.doesNotMatch(text, /--yolo/);
+});
+
+// NOT-1822 payload gate: a UI developer job on a capable runtime requests the
+// node browser only when a browser provider is offered; every other payload
+// (muse, non-UI, reviewer/operator, no provider) submits without requires.
+test("NOT-1822: developer payload requests tool:browser only for a UI job with a provider offered", () => {
+  assert.equal(BROWSER_TOOL_REQUIREMENT, "tool:browser");
+  const base = {
+    role: "developer",
+    runtime: "claude_code",
+    renderedUiEvidence: true,
+    browserOffered: true,
+  } as const;
+  assert.deepEqual(developerVisualQaRequires(base), ["tool:browser"]);
+  // Non-UI payload stays unchanged.
+  assert.equal(developerVisualQaRequires({ ...base, renderedUiEvidence: false }), undefined);
+  // Muse keeps its preflight path — never a node-browser request.
+  assert.equal(developerVisualQaRequires({ ...base, runtime: "muse_code" }), undefined);
+  // Reviewer/operator jobs never request it.
+  assert.equal(developerVisualQaRequires({ ...base, role: "reviewer" }), undefined);
+  assert.equal(developerVisualQaRequires({ ...base, role: "operator" }), undefined);
+  // No provider offered: submit without requires (the unavailable receipt path
+  // in the prompt is the retained record).
+  assert.equal(developerVisualQaRequires({ ...base, browserOffered: false }), undefined);
+  assert.equal(browserProviderOffered({ AGENT_DEALER_BROWSER_PROVIDER: "1" }), true);
+  assert.equal(browserProviderOffered({ AGENT_DEALER_BROWSER_PROVIDER: "true" }), true);
+  assert.equal(browserProviderOffered({}), false);
+  assert.equal(browserProviderOffered({ AGENT_DEALER_BROWSER_PROVIDER: "0" }), false);
+  assert.equal(browserProviderOffered({ AGENT_DEALER_BROWSER_PROVIDER: "off" }), false);
 });
 
 // Parsing.

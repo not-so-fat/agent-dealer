@@ -171,6 +171,12 @@ export interface DeveloperSpawnInput {
    * job). Absent otherwise.
    */
   inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
+  /**
+   * NOT-1822: capability requirements the Runner job requests (e.g.
+   * `["tool:browser"]` for a UI developer job when a browser provider is
+   * offered). Absent on every other payload — the local spawn ignores it.
+   */
+  requires?: string[];
 }
 
 export function developerSessionLogPath(sessionId: string): string {
