@@ -2594,6 +2594,114 @@ export async function salvagePredecessorWorktree(
   return { ok: false, reason: salvaged.reason };
 }
 
+/**
+ * Resync after an outside rewrite of the remote issue branch (rebase /
+ * cherry-pick / force-push while the issue was held): the developer must not
+ * keep working from its stale checkout and push a diverged branch again.
+ *
+ * - `developer_worktree_unpushed_commits`: the histories diverged AND the
+ *   local side carries commits with no patch-equivalent on the remote. The
+ *   resync is refused — untouched local work stays exactly where it is and
+ *   the caller holds the issue with this named reason naming the commits.
+ *   Patch equivalence (`git cherry`, the NOT-220 test) is what separates an
+ *   operator-rebased branch (every local-only commit reappears on the remote
+ *   under a new SHA, `-`) from genuinely unpushed local work (`+`); a merge
+ *   in the local-only range or any unreadable comparison fails closed to
+ *   the refusal, never to a reset.
+ */
+export const DEVELOPER_WORKTREE_UNPUSHED_COMMITS_REASON = "developer_worktree_unpushed_commits";
+
+type RemoteBranchResyncPlan =
+  /** Equal, or the remote is an ancestor of local (local work is simply ahead of an unmoved remote): keep local exactly as-is. */
+  | { kind: "current" }
+  /** Local is an ancestor of the remote (clean fast-forward): advance to the remote tip. */
+  | { kind: "fast_forward" }
+  /** Diverged, but every local-only commit has a patch-equivalent on the remote (an operator rebase): reset to the remote tip loses nothing. */
+  | { kind: "reset" }
+  /** Diverged with local-only commits the remote lacks: refuse, naming them. */
+  | { kind: "unpushed"; commits: { sha: string; subject: string }[] };
+
+async function planRemoteBranchResync(
+  repo: string,
+  localSha: string,
+  remoteSha: string
+): Promise<RemoteBranchResyncPlan> {
+  if (localSha === remoteSha) return { kind: "current" };
+  if (await isAncestor(repo, localSha, remoteSha)) return { kind: "fast_forward" };
+  if (await isAncestor(repo, remoteSha, localSha)) return { kind: "current" };
+  // Diverged: the remote was rewritten (or both sides moved independently).
+  const commits: { sha: string; subject: string }[] = [];
+  try {
+    const { stdout } = await git(repo, ["log", "--format=%H%x00%s", `${remoteSha}..${localSha}`]);
+    for (const line of stdout.split("\n")) {
+      if (!line.trim()) continue;
+      const [sha, subject] = line.split("\0");
+      if (sha) commits.push({ sha, subject: subject ?? "" });
+    }
+  } catch {
+    // Fail closed below: an unreadable local-only range can never prove equivalence.
+  }
+  try {
+    const { stdout: merges } = await git(repo, ["rev-list", "--merges", `${remoteSha}..${localSha}`]);
+    const { stdout: cherry } = await git(repo, ["cherry", remoteSha, localSha]);
+    const lines = cherry.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+    if (
+      merges.trim().length === 0 &&
+      lines.length > 0 &&
+      lines.length === commits.length &&
+      lines.every((l) => l.startsWith("-"))
+    ) {
+      return { kind: "reset" };
+    }
+  } catch {
+    // Fail closed to the refusal: equivalence unproven, so nothing is reset.
+  }
+  return { kind: "unpushed", commits };
+}
+
+/** The held conflict for a refused remote-branch resync (see {@link DEVELOPER_WORKTREE_UNPUSHED_COMMITS_REASON}). */
+async function unpushedResyncConflict(opts: {
+  path: string;
+  branch: string;
+  localSha: string;
+  remoteSha: string;
+  commits: { sha: string; subject: string }[];
+  /** True when `path` is the developer checkout itself; false when the commits live only on the clone's branch ref. */
+  inCheckout: boolean;
+}): Promise<Extract<DeveloperWorktreeResolution, { kind: "conflict" }>> {
+  const named = opts.commits.slice(0, 10);
+  const extra = opts.commits.length - named.length;
+  const list = named.length > 0
+    ? `: ${named.map((c) => `${shortSha(c.sha)}${c.subject ? ` ${c.subject}` : ""}`).join("; ")}${extra > 0 ? `; and ${extra} more` : ""}`
+    : "";
+  const where = opts.inCheckout
+    ? `the developer worktree at ${opts.path} for branch ${opts.branch}`
+    : `the local branch ${opts.branch} (no developer worktree exists yet)`;
+  const reason =
+    `${DEVELOPER_WORKTREE_UNPUSHED_COMMITS_REASON}: origin/${opts.branch} at ${shortSha(opts.remoteSha)} was rewritten ` +
+    `(diverged from local ${shortSha(opts.localSha)}), and ${where} has ${opts.commits.length} commit(s) not present on the ` +
+    `remote branch${list}. The resync was refused — no reset was made and the local work was left untouched; a human must ` +
+    `decide how to integrate it (push it, cherry-pick it onto the remote head, or discard it deliberately).`;
+  return {
+    kind: "conflict",
+    path: opts.path,
+    reason,
+    recoveryCommands: opts.inCheckout
+      ? [
+          `cd ${opts.path}`,
+          "git status",
+          `git log --oneline origin/${opts.branch}..HEAD`,
+          `# inspect the rewritten remote head: git log --oneline HEAD..origin/${opts.branch}`,
+        ]
+      : [
+          `git -C ${opts.path} log --oneline origin/${opts.branch}..${opts.branch}`,
+          `git -C ${opts.path} show ${opts.localSha}`,
+          `# inspect the rewritten remote head: git -C ${opts.path} log --oneline ${opts.branch}..origin/${opts.branch}`,
+        ],
+    fingerprint: await leftoverFingerprint(opts.path, reason),
+  };
+}
+
 /** Whether HEAD's subject is a resume-salvage tip (restart after the commit landed). */
 async function headIsResumeSalvage(worktreePath: string): Promise<string | null> {
   try {
@@ -2729,24 +2837,68 @@ export async function resolveDeveloperWorktree(opts: {
         reuseRemoteSha = reused.remoteSha;
         // NOT-219: a clean leftover holding a stale local branch advances to the
         // fetched remote tip when that is a strict fast-forward (nothing unique to
-        // lose — the local tip is already an ancestor of the remote one). Any other
-        // relationship (ahead, diverged) keeps the leftover exactly as-is.
+        // lose — the local tip is already an ancestor of the remote one).
+        // Outside-rewrite resync: when the remote was rewritten (diverged) and
+        // every local-only commit has a patch-equivalent on the remote, reset
+        // the clean checkout to the new remote head instead of launching the
+        // developer from the stale tip (its next push would diverge again);
+        // when local commits are genuinely not on the remote, refuse with
+        // `developer_worktree_unpushed_commits` and leave the checkout untouched.
+        // A local tip simply ahead of an unmoved remote keeps today's behaviour.
         if (reuseRemoteSha !== null) {
           const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`).catch(() => null);
-          if (
-            localSha !== null &&
-            localSha !== reuseRemoteSha &&
-            (await isAncestor(opts.repo, localSha, reuseRemoteSha))
-          ) {
-            // NOT-917: surfaced, never swallowed — a silently failed catch-up launched
-            // the developer on the stale checkout it then could not update itself.
-            try {
-              await git(existing, ["merge", "--ff-only", "-q", `origin/${opts.branchName}`]);
-            } catch (err) {
-              return {
-                kind: "base_unavailable",
-                reason: refreshStopReason(opts.branchName, `fast-forward to origin/${opts.branchName}`, (err as Error).message),
-              };
+          if (localSha !== null && localSha !== reuseRemoteSha) {
+            const resync = await planRemoteBranchResync(opts.repo, localSha, reuseRemoteSha);
+            if (resync.kind === "unpushed") {
+              return await unpushedResyncConflict({
+                path: existing,
+                branch: opts.branchName,
+                localSha,
+                remoteSha: reuseRemoteSha,
+                commits: resync.commits,
+                inCheckout: true,
+              });
+            }
+            if (resync.kind === "fast_forward") {
+              // NOT-917: surfaced, never swallowed — a silently failed catch-up launched
+              // the developer on the stale checkout it then could not update itself.
+              try {
+                await git(existing, ["merge", "--ff-only", "-q", `origin/${opts.branchName}`]);
+              } catch (err) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `fast-forward to origin/${opts.branchName}`, (err as Error).message),
+                };
+              }
+            }
+            if (resync.kind === "reset") {
+              // Re-checked right before touching the checkout: never reset over dirt.
+              if (!(await isWorktreeClean(existing))) {
+                const reason = refreshStopReason(
+                  opts.branchName,
+                  "unsafe update",
+                  `the checkout at ${existing} has uncommitted or untracked changes, so it was not reset to origin/${opts.branchName} ${shortSha(reuseRemoteSha)}`
+                );
+                return {
+                  kind: "conflict",
+                  path: existing,
+                  reason,
+                  recoveryCommands: [`cd ${existing}`, "git status", `# commit or remove the changes, then Resume`],
+                  fingerprint: await leftoverFingerprint(existing, reason),
+                };
+              }
+              try {
+                await git(existing, ["reset", "--hard", "-q", reuseRemoteSha]);
+                const after = await revParseHead(existing);
+                if (after !== reuseRemoteSha) {
+                  throw new Error(`HEAD is ${shortSha(after)} after the reset, expected ${shortSha(reuseRemoteSha)}`);
+                }
+              } catch (err) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `reset to origin/${opts.branchName}`, (err as Error).message),
+                };
+              }
             }
           }
         }
@@ -2947,12 +3099,43 @@ export async function resolveDeveloperWorktree(opts: {
       // NOT-219: when the remote tip is known and the local ref is strictly behind
       // it (an ancestor of it), advance the local ref to the pushed tip before
       // checking it out — the repair worktree then starts at HEAD == origin/<branch>.
-      // A local ref with commits the remote lacks (ahead or diverged) is preserved
-      // untouched: it is checked out as-is, exactly like the pre-NOT-219 behavior.
+      // Outside-rewrite resync (no checkout exists yet, so a reset is a ref-only
+      // move): a diverged remote whose every local-only commit is patch-equivalent
+      // on it resets the local ref to the remote head; genuinely unpushed local
+      // commits refuse the resync (`developer_worktree_unpushed_commits`) with
+      // the branch ref left untouched. A local ref simply ahead of an unmoved
+      // remote is preserved untouched, checked out as-is.
       if (reuseRemoteSha !== null && (await branchExists(opts.repo, opts.branchName))) {
         const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`);
-        if (localSha !== reuseRemoteSha && (await isAncestor(opts.repo, localSha, reuseRemoteSha))) {
-          await git(opts.repo, ["update-ref", `refs/heads/${opts.branchName}`, reuseRemoteSha, localSha]);
+        if (localSha !== reuseRemoteSha) {
+          const resync = await planRemoteBranchResync(opts.repo, localSha, reuseRemoteSha);
+          if (resync.kind === "unpushed") {
+            return await unpushedResyncConflict({
+              path: tryRealpath(opts.repo),
+              branch: opts.branchName,
+              localSha,
+              remoteSha: reuseRemoteSha,
+              commits: resync.commits,
+              inCheckout: false,
+            });
+          }
+          if (resync.kind === "fast_forward" || resync.kind === "reset") {
+            try {
+              // Compare-and-swap on the classified local tip: only ever moves
+              // an ancestor tip forward, or replaces a diverged tip whose
+              // every commit is patch-equivalent on the remote.
+              await git(opts.repo, ["update-ref", `refs/heads/${opts.branchName}`, reuseRemoteSha, localSha]);
+            } catch (err) {
+              return {
+                kind: "base_unavailable",
+                reason: refreshStopReason(
+                  opts.branchName,
+                  resync.kind === "reset" ? `reset to origin/${opts.branchName}` : `fast-forward to origin/${opts.branchName}`,
+                  (err as Error).message
+                ),
+              };
+            }
+          }
         }
       }
       ref = opts.branchName;

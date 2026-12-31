@@ -1617,7 +1617,10 @@ test("NOT-219: a repair round cuts the local branch at the pushed tip when the c
   }
 });
 
-test("NOT-219: local commits the remote lacks are preserved, never reset away", async () => {
+test("outside rewrite: local commits the remote lacks refuse the resync (developer_worktree_unpushed_commits) — branch untouched, no worktree created", async () => {
+  // Supersedes the NOT-219 "preserved diverged local tip" expectation: launching
+  // from a locally-diverged tip after the remote moved is exactly how a stale
+  // worktree re-diverges a rewritten branch. The resync now refuses loudly.
   const { isoRepo, isoRemote } = makeIsoRepoPair("219diverged");
   try {
     const base = git(isoRepo, "rev-parse", "main");
@@ -1636,15 +1639,80 @@ test("NOT-219: local commits the remote lacks are preserved, never reset away", 
       baseBranch: "main",
       reuseBranch: true,
     });
-    assert.equal(resolved.kind, "created");
-    if (resolved.kind !== "created") return;
-    assert.equal(
-      git(resolved.path, "rev-parse", "HEAD"),
-      localTip,
-      "the worktree must keep the local tip — its unique commits are never discarded"
-    );
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /developer_worktree_unpushed_commits/);
+    assert.match(resolved.reason, /local work/, "the refusal names the unpushed commit by subject");
+    assert.ok(resolved.reason.includes(localTip.slice(0, 12)), "the refusal names the unpushed commit SHA");
     assert.equal(git(isoRepo, "rev-parse", "issue-219-diverged"), localTip, "the local ref itself is untouched");
-    await removeIsoWorktree(isoRepo, resolved.path, "issue-219-diverged");
+    assert.equal(
+      fs.existsSync(path.join(worktreesRoot(isoRepo), "s-219-diverged-developer")),
+      false,
+      "no developer worktree may be created for a refused resync"
+    );
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("outside rewrite: a rebased remote branch resets the clean leftover worktree to the new remote head before the round starts", async () => {
+  const { isoRepo, isoRemote } = makeIsoRepoPair("rewrite219");
+  const branch = "issue-rewrite-219";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    // Round 1: the developer worktree commits and pushes work.txt.
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-rewrite-left", ref: branch });
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "round-1 work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "round-1 work");
+    const staleTip = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+    // While held, the operator advances main and rebases the PR branch onto it,
+    // force-pushing the rewritten head (same patch, new SHA, new parent).
+    const operator = freshIsoOther(isoRemote, "dealer-wt219-operator-");
+    let rewrittenTip: string;
+    try {
+      git(operator, "fetch", "-q", "origin", "main", branch);
+      git(operator, "checkout", "-q", "main");
+      fs.writeFileSync(path.join(operator, "upstream.txt"), "new base\n");
+      git(operator, "add", ".");
+      git(operator, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "upstream change");
+      git(operator, "push", "-q", "origin", "main");
+      git(operator, "checkout", "-q", branch);
+      git(operator, "-c", "user.email=test@example.com", "-c", "user.name=Test", "rebase", "-q", "origin/main");
+      git(operator, "push", "-q", "--force-with-lease", "origin", branch);
+      rewrittenTip = git(operator, "rev-parse", "HEAD");
+    } finally {
+      fs.rmSync(operator, { recursive: true, force: true });
+    }
+    assert.notEqual(rewrittenTip, staleTip, "the rewrite must produce a new head SHA");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), staleTip, "the leftover still sits at the stale pre-rewrite tip");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-rewrite-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+    });
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.path, leftover.path);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), rewrittenTip, "the worktree is reset to the rewritten remote head");
+    assert.equal(git(isoRepo, "rev-parse", branch), rewrittenTip, "the local branch ref follows the reset");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "work.txt"), "utf8"), "round-1 work\n", "the rebased patch is present");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "upstream.txt"), "utf8"), "new base\n", "the new base is present");
+    // The next developer commit descends from the operator's head (pushable, no re-divergence).
+    fs.writeFileSync(path.join(leftover.path, "next.txt"), "next round\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "next round");
+    execFileSync("git", ["merge-base", "--is-ancestor", rewrittenTip, "HEAD"], { cwd: leftover.path });
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
   } finally {
     fs.rmSync(isoRepo, { recursive: true, force: true });
     fs.rmSync(isoRemote, { recursive: true, force: true });
