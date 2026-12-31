@@ -12,9 +12,6 @@ Runner jobs get the node browser, and a below-minimum runnerVersion during a rol
 
 - agent-dealer: Send tool:browser as the top-level Runner job requirement (#483)
 - agent-dealer: below-minimum runnerVersion during a rollout keeps the issue queued and retries instead of needs_human (#484)
-
-### Changes
-
 - Send `tool:browser` as the top-level Runner job `requires` for gated UI developer jobs (the field Runner 0.15.0 reads for node placement and browser attach), keeping the audit copy for traceability; non-UI jobs are unchanged.
 
 ## 1.13.1 — 2026-12-30
