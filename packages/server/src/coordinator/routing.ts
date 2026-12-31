@@ -251,6 +251,18 @@ export interface RouteLimits {
    * pre-NOT-1714 route byte-identical (legacy same-reviewer retries).
    */
   reviewerFailover?: ReviewerFailoverContext;
+  /**
+   * Operator already chose merge on this workflow instance (a durable
+   * `final_review`-sourced merge approval) and the head being reviewed is
+   * Dealer's own clean base-sync of the approved head (exact
+   * `auto_merge.conflict_sync` audit pair). An approving verdict then parks
+   * for the pinned finalize instead of opening a second `final_review`
+   * human action the operator would have to answer again after every base
+   * move. Absent/false keeps the human final_review route. Prepared by
+   * commands.ts from the instance's durable events; a head Dealer did not
+   * sync never sets it.
+   */
+  humanMergeChoiceOnDealerSyncHead?: boolean;
 }
 
 /** NOT-1714: one health-refreshed reviewer candidate offered to routing. */
@@ -790,8 +802,12 @@ function emptyTipNoProgressGate(
 
 export type ReviewerRouteResult =
   | { next: "final_review"; reason?: string }
-  /** Reviewer approved and the issue opted into per-issue auto-merge (NOT-102). */
-  | { next: "auto_merge" }
+  /** Reviewer approved and the issue opted into per-issue auto-merge (NOT-102).
+   * `humanMergeChoiceCarried` marks the non-autoMerge variant: the operator
+   * already chose merge on this instance and this head is Dealer's own
+   * base-sync of the approved head, so the finalize preserves the human
+   * choice as the new approval's source instead of a fresh reviewer one. */
+  | { next: "auto_merge"; humanMergeChoiceCarried?: true }
   | { next: "retry_developer_with_findings" }
   /** NOT-961: the last allowed review ended without approval — run the issue's one
    * automatic operator round (fresh developer session, same branch and head, frozen
@@ -1247,7 +1263,14 @@ function routeVerdict(
   }
   switch (normalized.verdict) {
     case "approved":
-      return limits.autoMerge ? { next: "auto_merge" } : { next: "final_review" };
+      if (limits.autoMerge) return { next: "auto_merge" };
+      // Operator already chose merge on this instance and Dealer itself
+      // synced the base onto this head: the approving re-review parks for
+      // the pinned finalize (merge once green) instead of asking again.
+      if (limits.humanMergeChoiceOnDealerSyncHead) {
+        return { next: "auto_merge", humanMergeChoiceCarried: true };
+      }
+      return { next: "final_review" };
     case "changes_requested":
       if (roundsRemain(limits)) return { next: "retry_developer_with_findings" };
       // NOT-150 remaps a bare escalate to changes_requested before routing; the raw

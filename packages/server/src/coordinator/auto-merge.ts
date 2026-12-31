@@ -438,6 +438,77 @@ export function mergeLaneCarryOver(issue: Issue, workflowInstanceId: string): bo
   return source === "operator" || source === "land";
 }
 
+/**
+ * Operator chose merge on this workflow instance and Dealer's own clean
+ * base sync carried that choice onto `headSha` — true only when `headSha`
+ * is reachable from a `final_review`-sourced merge approval through one or
+ * more exact Dealer sync audits (`base_update_pushed` / `rereview_queued`
+ * merge-entry pairs, or a push-only `synced` audit stamped `postApproval`).
+ * The `final_review` approval is the durable record of the human's merge
+ * choice; scanning every approval in the instance (not just the latest)
+ * lets it survive repeated base syncs, and preserving its source on each
+ * carried approval (commands.ts) keeps the chain alive across rounds.
+ * A head Dealer did not sync — a developer repair push, an external push,
+ * another instance's events — is never reachable and returns false, so its
+ * approving re-review still opens a human `final_review`.
+ */
+export function hasHumanMergeChoiceOnDealerSyncHead(
+  issueId: string,
+  workflowInstanceId: string,
+  headSha: string
+): boolean {
+  if (!headSha) return false;
+  const humanApprovedHeads = new Set<string>();
+  const syncEdges = new Map<string, Set<string>>();
+  for (const e of listWorkflowEventsForIssue(issueId)) {
+    if (e.workflowInstanceId !== workflowInstanceId) continue;
+    if (e.type !== "auto_merge.approved" && e.type !== "auto_merge.conflict_sync") continue;
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as {
+        headSha?: unknown;
+        source?: unknown;
+        outcome?: unknown;
+        approvedHeadSha?: unknown;
+        mergeChangedHead?: unknown;
+        postApproval?: unknown;
+      };
+      if (e.type === "auto_merge.approved") {
+        if (payload.source === "final_review" && typeof payload.headSha === "string" && payload.headSha) {
+          humanApprovedHeads.add(payload.headSha);
+        }
+        continue;
+      }
+      const dealerSync =
+        payload.outcome === "rereview_queued" ||
+        (payload.outcome === "base_update_pushed" && payload.mergeChangedHead !== false) ||
+        (payload.outcome === "synced" && payload.postApproval === true && payload.mergeChangedHead !== false);
+      if (!dealerSync) continue;
+      if (typeof payload.approvedHeadSha !== "string" || !payload.approvedHeadSha) continue;
+      if (typeof payload.headSha !== "string" || !payload.headSha) continue;
+      if (payload.approvedHeadSha === payload.headSha) continue;
+      const targets = syncEdges.get(payload.approvedHeadSha) ?? new Set<string>();
+      targets.add(payload.headSha);
+      syncEdges.set(payload.approvedHeadSha, targets);
+    } catch {
+      // an unreadable audit payload proves nothing — keep scanning
+    }
+  }
+  if (humanApprovedHeads.size === 0 || syncEdges.size === 0) return false;
+  // Walk the sync chains outward from every human-approved head; a carried
+  // head becomes the source of the next sync, so chains compose.
+  const carried = new Set<string>();
+  const frontier = [...humanApprovedHeads];
+  while (frontier.length > 0) {
+    const from = frontier.pop()!;
+    for (const to of syncEdges.get(from) ?? []) {
+      if (carried.has(to)) continue;
+      carried.add(to);
+      frontier.push(to);
+    }
+  }
+  return carried.has(headSha);
+}
+
 /** NOT-1739: a landing whose head moved (not by Dealer's own sync) holds for a human — no review runs for a landing. */
 function landingHeadMovedHold(
   issue: Issue,

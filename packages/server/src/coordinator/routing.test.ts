@@ -472,6 +472,33 @@ test("approved verdict with autoMerge routes to auto_merge instead of final_revi
   );
 });
 
+test("approved verdict carrying a human merge choice on a Dealer base-sync head routes to auto_merge; changes_requested still repairs", () => {
+  const approved: ReviewerOutcome = {
+    kind: "verdict",
+    result: { verdict: "approved", baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "met", evidenceAssessment: "ok", findings: [], risks: [] },
+  };
+  assert.deepStrictEqual(
+    routeReviewerOutcome(
+      approved,
+      { ...REVIEW_ROUNDS_LEFT, autoMerge: false, humanMergeChoiceOnDealerSyncHead: true },
+      PINNED_HEAD
+    ),
+    { next: "auto_merge", humanMergeChoiceCarried: true }
+  );
+  const changes: ReviewerOutcome = {
+    kind: "verdict",
+    result: { verdict: "changes_requested", baseSha: "b", headSha: "h", acceptanceCriteriaAssessment: "partial", evidenceAssessment: "ok", findings: [{ fingerprint: "f1", severity: "blocking", title: "T", rationale: "R" }], risks: [] },
+  };
+  assert.deepStrictEqual(
+    routeReviewerOutcome(
+      changes,
+      { ...REVIEW_ROUNDS_LEFT, autoMerge: false, humanMergeChoiceOnDealerSyncHead: true },
+      PINNED_HEAD
+    ),
+    { next: "retry_developer_with_findings" }
+  );
+});
+
 test("changes_requested with rounds remaining retries the developer with findings", () => {
   const outcome: ReviewerOutcome = {
     kind: "verdict",
