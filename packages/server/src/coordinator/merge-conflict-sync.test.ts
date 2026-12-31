@@ -3014,14 +3014,19 @@ test("NOT-1780: an operator park landing mid-sync stops the sync before the push
 // when plumbing must move the ref, Dealer records the leftover (holder,
 // old tree, new sha) and the post-approval sync releases ONLY that exact
 // recorded shape — the same tree state without the record still holds.
+// The scenarios are separate tests (repair round 2) so each fails
+// independently red-first: a combined test's first failing assertion
+// (adoption) would never reach the base-sync release assertion.
 
-test("NOT-1882: adoption advances a managed-layout holder in place; a recorded stale-index leftover is released by the base sync; the same shape without a Dealer record still holds dirty", async () => {
+function git1882(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+type Fixture1882 = Awaited<ReturnType<typeof publicationFixture1882>>;
+
+async function publicationFixture1882(opts: { layout: "legacy" | "managed"; running: boolean }) {
   const { createWorkerSession, startSession, completeSession } = await import("../repository/worker-sessions.js");
-  const { importRunnerAttemptForCheckout, adoptRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
-  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-
-  type Fixture = ReturnType<typeof publicationFixture1882>;
-  function publicationFixture1882(opts: { layout: "legacy" | "managed"; running: boolean }) {
+  const g = git1882;
     const origin = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-not1882-origin-"));
     g(origin, "init", "-q", "-b", "main");
     g(origin, "config", "user.email", "test@example.com");
@@ -3072,16 +3077,17 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
     const runnerRef = `refs/heads/runner/${issueId}/attempt-1`;
     g(worker, "push", "-q", "origin", `HEAD:${runnerRef}`);
     return { origin, local, holder, sessionId: session.id, issueId, instanceId, baseSha, parentSha, workerSha, runnerRef };
-  }
+}
 
-  function advanceMain(origin: string): string {
-    fs.writeFileSync(path.join(origin, "other.txt"), "c\n");
-    g(origin, "add", ".");
-    g(origin, "commit", "-q", "-m", "C base moved (sibling PR merged)");
-    return g(origin, "rev-parse", "HEAD");
-  }
+function advanceMain1882(origin: string): string {
+  const g = git1882;
+  fs.writeFileSync(path.join(origin, "other.txt"), "c\n");
+  g(origin, "add", ".");
+  g(origin, "commit", "-q", "-m", "C base moved (sibling PR merged)");
+  return g(origin, "rev-parse", "HEAD");
+}
 
-  async function runMergeSync(fixture: Fixture) {
+async function runMergeSync1882(fixture: Fixture1882) {
     const calls = recordGit();
     setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
     try {
@@ -3104,7 +3110,8 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
     }
   }
 
-  function assertStaleShape(fixture: Fixture, label: string): void {
+function assertStaleShape1882(fixture: Fixture1882, label: string): void {
+  const g = git1882;
     assert.equal(g(fixture.holder, "rev-parse", "HEAD"), fixture.workerSha, `${label}: HEAD at the published tip`);
     assert.equal(
       g(fixture.holder, "write-tree"),
@@ -3114,11 +3121,15 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
     assert.notEqual(g(fixture.holder, "status", "--porcelain"), "", `${label}: reads dirty (staged inverses)`);
   }
 
+test("NOT-1882: adoption advances a managed-layout holder in place so its index and files match the new tip", async () => {
+  const { adoptRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  const g = git1882;
+
   // Prevention: adoption onto a re-cut branch (merge path) with the retained
   // checkout in the MANAGED layout (parent dir is the repo name, not
   // `.agent-dealer-worktrees`) must advance the holder in place.
   {
-    const fixture = publicationFixture1882({ layout: "managed", running: false });
+    const fixture = await publicationFixture1882({ layout: "managed", running: false });
     // Re-cut the real branch at B (disjoint from the attempt W) so adoption
     // takes the plumbing-merge path; the holder commits B itself and pushes
     // by ref, so it stays clean at B throughout.
@@ -3151,12 +3162,19 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
     assert.equal(fs.readFileSync(path.join(fixture.holder, "b.txt"), "utf8"), "re-cut base work\n");
   }
 
+});
+
+test("NOT-1882: post-approval base sync releases a Dealer-recorded stale-index leftover; the same shape without a Dealer record still holds dirty", async () => {
+  const { completeSession } = await import("../repository/worker-sessions.js");
+  const { importRunnerAttemptForCheckout } = await import("../adapters/managed-repo.js");
+  const g = git1882;
+
   // Recorded leftover: at publication the holder's session is still running,
   // so the in-place advance is refused and plumbing moves the ref — Dealer
   // records the leftover. Once the session has finished, the post-approval
   // base sync releases the exact recorded shape instead of holding dirty.
   {
-    const fixture = publicationFixture1882({ layout: "legacy", running: true });
+    const fixture = await publicationFixture1882({ layout: "legacy", running: true });
     const imported = await importRunnerAttemptForCheckout({
       checkout: { kind: "legacy_local", repoPath: fixture.local, identity: null },
       ref: fixture.runnerRef,
@@ -3168,11 +3186,11 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
     });
     assert.equal(imported.ok, true, `fenced import publishes (${JSON.stringify(imported)})`);
     g(fixture.local, "push", "-q", "origin", "issue-1");
-    assertStaleShape(fixture, "recorded leftover after publication");
+    assertStaleShape1882(fixture, "recorded leftover after publication");
     completeSession(fixture.sessionId, { status: "done" });
 
-    const baseMoved = advanceMain(fixture.origin);
-    const result = await runMergeSync(fixture);
+    const baseMoved = advanceMain1882(fixture.origin);
+    const result = await runMergeSync1882(fixture);
     assert.notEqual(result.outcome, "skipped", `recorded leftover must not hold (${JSON.stringify(result)})`);
     assert.notEqual(result.outcome, "escalate", `recorded leftover must not escalate (${JSON.stringify(result)})`);
     assert.equal(fs.existsSync(fixture.holder), false, "the recorded leftover checkout is released by the sync");
@@ -3182,15 +3200,15 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
   // Same stale shape WITHOUT a Dealer record (the ref was moved by hand in
   // the test setup, not by a Dealer advance): still not released.
   {
-    const fixture = publicationFixture1882({ layout: "legacy", running: false });
+    const fixture = await publicationFixture1882({ layout: "legacy", running: false });
     g(fixture.local, "fetch", "-q", "origin", fixture.runnerRef);
     g(fixture.local, "update-ref", "refs/heads/issue-1", fixture.workerSha);
     g(fixture.local, "push", "-q", "origin", "issue-1");
-    assertStaleShape(fixture, "manually moved shape");
+    assertStaleShape1882(fixture, "manually moved shape");
     const statusBefore = g(fixture.holder, "status", "--porcelain");
 
-    const baseMoved = advanceMain(fixture.origin);
-    const result = await runMergeSync(fixture);
+    const baseMoved = advanceMain1882(fixture.origin);
+    const result = await runMergeSync1882(fixture);
     assert.equal(result.outcome, "skipped", `unrecorded stale shape must still hold (${JSON.stringify(result)})`);
     if (result.outcome === "skipped") {
       assert.ok(result.reason.endsWith("(the checkout is dirty)"), result.reason);

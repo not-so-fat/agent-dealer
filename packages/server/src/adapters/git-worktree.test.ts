@@ -2802,3 +2802,86 @@ test("NOT-1882: resume resets a Dealer-recorded stale-index leftover to the tip 
     await dropWorktree(leftover.path);
   }
 });
+
+// NOT-1882 (repair round 2): the recorded-leftover reset used to prove the
+// exact match, scan collisions, and only then run `git reset --hard HEAD` —
+// work an operator staged or wrote into the checkout in that interval was
+// silently discarded by the reset. The mutation now holds git's index.lock
+// from the final proof through an atomic temp-index install, so concurrent
+// work refuses the reset and survives byte-for-byte.
+test("NOT-1882: recorded-leftover reset refuses work that lands after the exact-match check", async () => {
+  const {
+    fastForwardLocalBranchToSha,
+    resetRecordedStaleIndexLeftoverToTip,
+    readStaleIndexLeftoverRecord,
+    observeGitCommands,
+  } = await import("./git-worktree.js");
+
+  const branch = "issue-1882-concurrent";
+  const oldSha = git(repo, "rev-parse", "main");
+  git(repo, "branch", branch, "main");
+  git(repo, "push", "-q", "origin", branch);
+  const leftover = await createRoleWorktree({ repo, role: "developer", sessionId: "s-1882-concurrent", ref: branch });
+  const other = freshOtherClone("dealer-wt-1882-concurrent-");
+  git(other, "fetch", "-q", "origin", branch);
+  git(other, "checkout", "-q", branch);
+  const tipSha = commitFileAs(other, `attempt-${branch}.txt`, "attempt work\n", "W attempt work");
+  git(other, "push", "-q", "origin", branch);
+  fs.rmSync(other, { recursive: true, force: true });
+  git(repo, "fetch", "-q", "origin", branch);
+  const advanced = await fastForwardLocalBranchToSha({ repo, branch, sha: tipSha, expectedIssueId: "issue-1882" });
+  assert.equal(advanced, true, "Dealer branch advance publishes the tip and records the leftover");
+  assert.equal(git(leftover.path, "rev-parse", "HEAD"), tipSha, "leftover HEAD is at the published tip");
+  assert.equal(
+    git(leftover.path, "write-tree"),
+    git(leftover.path, "rev-parse", `${oldSha}^{tree}`),
+    "leftover index still equals the old tree"
+  );
+
+  // Operator work lands after the exact-match proof, at the last possible
+  // moment before the destructive step. Pre-fix that step is `git reset
+  // --hard` (the observer fires before it spawns, and reset then discards
+  // both edits). Post-fix the mutation runs under index.lock through a
+  // temp index, so the first temp-index plumbing (`read-tree`) is the
+  // trigger: the staged add refuses on the lock and the unstaged edit is
+  // caught by the re-verification before any file is overwritten.
+  let landed = false;
+  const stop = observeGitCommands((args, cwd) => {
+    if (landed || cwd !== leftover.path) return;
+    if (!args.includes("reset") && !args.includes("read-tree")) return;
+    landed = true;
+    fs.writeFileSync(path.join(leftover.path, "concurrent.txt"), "operator staged work\n");
+    try {
+      execFileSync("git", ["add", "concurrent.txt"], { cwd: leftover.path });
+    } catch {
+      // Post-fix: git refuses under the held index.lock.
+    }
+    fs.writeFileSync(path.join(leftover.path, "README.md"), "hello\noperator edit\n");
+  });
+  let result: Awaited<ReturnType<typeof resetRecordedStaleIndexLeftoverToTip>>;
+  try {
+    result = await resetRecordedStaleIndexLeftoverToTip({
+      repo,
+      holderPath: leftover.path,
+      branch,
+      issueId: "issue-1882",
+    });
+  } finally {
+    stop();
+  }
+  assert.equal(landed, true, "the concurrent edit landed at the mutation point");
+  assert.equal(result.ok, false, `concurrent work must refuse the reset (${JSON.stringify(result)})`);
+  assert.equal(
+    fs.readFileSync(path.join(leftover.path, "concurrent.txt"), "utf8"),
+    "operator staged work\n",
+    "staged concurrent work survives"
+  );
+  assert.equal(
+    fs.readFileSync(path.join(leftover.path, "README.md"), "utf8"),
+    "hello\noperator edit\n",
+    "unstaged concurrent edit survives"
+  );
+  const record = await readStaleIndexLeftoverRecord({ repo, holderPath: leftover.path });
+  assert.ok(record, "the leftover record is kept for a later retry");
+  await dropWorktree(leftover.path);
+});

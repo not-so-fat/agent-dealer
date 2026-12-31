@@ -49,7 +49,7 @@ export function observeGitCommands(observer: GitCommandObserver): () => void {
 function run(
   file: "git",
   args: string[],
-  opts: { cwd: string; timeout?: number; maxBuffer?: number }
+  opts: { cwd: string; timeout?: number; maxBuffer?: number; env?: Record<string, string> }
 ): Promise<{ stdout: string; stderr: string }> {
   for (const observer of gitCommandObservers) observer(args, opts.cwd);
   return execFileAsync(file, args, { ...opts, encoding: "utf8" });
@@ -58,10 +58,14 @@ function run(
 async function git(
   cwd: string,
   args: string[],
-  options: { timeout?: number; maxBuffer?: number } = {}
+  options: { timeout?: number; maxBuffer?: number; env?: Record<string, string> } = {}
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await run("git", args, { cwd, ...options });
+    return await run("git", args, {
+      cwd,
+      ...options,
+      env: options.env ? { ...process.env, ...options.env } as Record<string, string> : undefined,
+    });
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string };
     throw new Error(`git ${args.join(" ")} failed: ${e.stderr?.trim() || e.message}`);
@@ -340,6 +344,29 @@ async function indexTreeOf(holderPath: string): Promise<string | null> {
     .then((r) => r.stdout.trim(), () => null);
 }
 
+/**
+ * Index tree read from a COPY of the index file. `git write-tree` takes
+ * `index.lock` (it writes the cache-tree extension), so it cannot run
+ * against the real index while the recorded-leftover reset holds that lock
+ * itself — measured: it fails "Unable to create index.lock" even with
+ * `--no-optional-locks`. Under the held lock the real index file is stable
+ * (no git writer can replace it), so copying it and running write-tree
+ * against the copy (`GIT_INDEX_FILE`) proves the same tree.
+ */
+async function indexTreeFromCopy(opts: {
+  holderPath: string;
+  indexPath: string;
+  copyPath: string;
+}): Promise<string | null> {
+  try {
+    fs.copyFileSync(opts.indexPath, opts.copyPath);
+  } catch {
+    return null;
+  }
+  return git(opts.holderPath, ["write-tree"], { env: { GIT_INDEX_FILE: opts.copyPath } })
+    .then((r) => r.stdout.trim(), () => null);
+}
+
 // ---------------------------------------------------------------------------
 // NOT-1882: Dealer-recorded stale-index leftovers.
 //
@@ -600,8 +627,7 @@ export async function matchRecordedStaleIndexLeftover(opts: {
 
 /**
  * NOT-1882: bring a holder whose state exactly matches its Dealer-recorded
- * leftover to the recorded tip (`git reset --hard HEAD`, HEAD already being
- * the recorded new sha) and forget the record. Caller MUST hold
+ * leftover to the recorded tip and forget the record. Caller MUST hold
  * `withRepoLock(repo)` — this runs under the same lock as the callers'
  * eligibility checks (merge-conflict-sync's release; resolveDeveloper-
  * worktree's whole resolution). The exact-match re-verification inside the
@@ -609,6 +635,40 @@ export async function matchRecordedStaleIndexLeftover(opts: {
  * recorded old tree itself, byte-for-byte, with nothing staged, unstaged
  * or untracked on top of it. Ignored files colliding with the new tree
  * still refuse (fail closed, as in {@link advanceCleanBranchHolder}).
+ *
+ * Repair round 2 (TOCTOU): the repo lock serializes Dealer's own git
+ * operations, but an operator can still edit the checkout between the
+ * exact-match check and a `git reset --hard HEAD` — and reset never
+ * refuses, so work staged or written in that interval was silently
+ * discarded (post-reset verification cannot recover it). The mutation
+ * therefore runs under git's own per-worktree `index.lock`, held from the
+ * FINAL re-verification through the install:
+ *
+ * 1. Acquire `index.lock` (`wx`, fail closed when already held). Any
+ *    concurrent git-mediated change — `add`, `reset`, `checkout`,
+ *    `commit` — now refuses with git's own lock error instead of landing
+ *    between check and reset. (The lock is the one git itself uses; a
+ *    pre-existing lock fails closed rather than being stolen.)
+ * 2. Re-verify the exact recorded shape (record, HEAD, index tree,
+ *    working-tree==index, untracked/ignored collisions) UNDER the lock.
+ * 3. Mutate through a TEMPORARY index (`GIT_INDEX_FILE`): `read-tree HEAD`
+ *    builds the tip's index beside the real one, paths the tip deletes
+ *    are removed from the working tree, the recorded shape is re-verified
+ *    once more immediately before `checkout-index -f -a` writes files,
+ *    and the temp index must verify `write-tree` == HEAD tree and clean
+ *    status. The verified temp index is then installed with one atomic
+ *    `rename` over the real index — all while `index.lock` is held, so no
+ *    git operation can interleave, and the real index is never half-reset.
+ * 4. Release the lock and post-verify as before.
+ *
+ * A direct filesystem edit (an editor that ignores git locks) landing
+ * before step 3's last re-verification is caught and refused there; the
+ * residual window is the `checkout-index` spawn itself, the same residual
+ * {@link advanceCleanBranchHolder}'s in-holder merge carries. A submodule
+ * (gitlink) path the tip actually changes refuses rather than guess — the
+ * temp-index path cannot update a submodule working tree — so release
+ * falls back to today's hold/salvage behaviour there; unchanged gitlinks
+ * pass through untouched, as `reset --hard` would leave them.
  */
 export async function resetRecordedStaleIndexLeftoverToTip(opts: {
   repo: string;
@@ -616,22 +676,185 @@ export async function resetRecordedStaleIndexLeftoverToTip(opts: {
   branch: string;
   issueId?: string;
 }): Promise<{ ok: true; record: StaleIndexLeftoverRecord } | { ok: false; reason: string }> {
-  const match = await matchRecordedStaleIndexLeftover(opts);
-  if (!match.matched) return { ok: false, reason: match.reason };
-  const { record } = match;
+  const pre = await matchRecordedStaleIndexLeftover(opts);
+  if (!pre.matched) return { ok: false, reason: pre.reason };
+  const { record } = pre;
   if (await untrackedConflictsWithTree(opts.holderPath, record.newSha)) {
     return {
       ok: false,
       reason: `checkout at ${opts.holderPath} has untracked or ignored files the recorded tip ${shortSha(record.newSha)} would overwrite`,
     };
   }
+  let gitDir: string;
   try {
-    await git(opts.holderPath, ["reset", "--hard", "-q", "HEAD"]);
+    gitDir = (await git(opts.holderPath, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+  } catch {
+    return {
+      ok: false,
+      reason: `could not locate the git directory of the checkout at ${opts.holderPath}; refusing to reset it to its recorded tip`,
+    };
+  }
+  const indexPath = path.join(gitDir, "index");
+  const lockPath = path.join(gitDir, "index.lock");
+  let lockFd: number;
+  try {
+    lockFd = fs.openSync(lockPath, "wx");
+    fs.writeFileSync(lockFd, `${process.pid}\n`);
+  } catch {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} is busy (its index.lock is held by a concurrent git operation); refusing to reset it to its recorded tip`,
+    };
+  }
+  const tmpIndex = path.join(
+    gitDir,
+    `index.dealer-stale-${process.pid}-${Math.floor(Math.random() * 1e9)}`
+  );
+  const indexCopy = `${tmpIndex}.copy`;
+  try {
+    // Final exact-match + collision proof, under the index lock. The index
+    // tree is read from a copy (see indexTreeFromCopy): write-tree against
+    // the real index would deadlock on the lock we now hold. The record's
+    // branch/issue/path fields were proven by the pre-lock match and
+    // cannot change under the caller's repo lock; HEAD, index tree and
+    // working-tree equality are re-proven here against live state.
+    const headNow = await revParseHead(opts.holderPath).catch(() => null);
+    if (headNow !== record.newSha) {
+      return {
+        ok: false,
+        reason: `HEAD ${headNow ? shortSha(headNow) : "(unreadable)"} is not the recorded new sha ${shortSha(record.newSha)}`,
+      };
+    }
+    if ((await indexTreeFromCopy({ holderPath: opts.holderPath, indexPath, copyPath: indexCopy })) !== record.oldTree) {
+      return { ok: false, reason: "the index tree is no longer the recorded old tree" };
+    }
+    if (!(await workingTreeMatchesIndex(opts.holderPath))) {
+      return { ok: false, reason: "the working tree no longer equals the recorded index" };
+    }
+    if (await untrackedConflictsWithTree(opts.holderPath, record.newSha)) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} has untracked or ignored files the recorded tip ${shortSha(record.newSha)} would overwrite`,
+      };
+    }
+    // Paths the tip deletes (or type-changes) leave the working tree first,
+    // so checkout-index can create a directory/file at the same path.
+    const { stdout: diffOut } = await git(opts.holderPath, [
+      "diff",
+      "--name-status",
+      "-z",
+      "--no-renames",
+      record.oldTree,
+      record.newSha,
+    ]);
+    const fields = diffOut.split("\0");
+    const changedPaths = new Set<string>();
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      if (fields[i + 1]) changedPaths.add(fields[i + 1]);
+    }
+    // A gitlink the tip actually changes cannot be updated by the temp-index
+    // path below (checkout-index does not populate submodules), so refuse
+    // rather than guess. An UNCHANGED gitlink — including an embedded
+    // checkout some other commit recorded — passes through read-tree
+    // untouched, exactly as `reset --hard` would leave it.
+    for (const treeish of [record.oldTree, record.newSha]) {
+      const { stdout } = await git(opts.holderPath, ["ls-tree", "-r", "-z", treeish]);
+      for (const entry of stdout.split("\0")) {
+        if (!entry.startsWith("160000 ")) continue;
+        const p = entry.slice(entry.indexOf("\t") + 1);
+        if (p && changedPaths.has(p)) {
+          return {
+            ok: false,
+            reason: `checkout at ${opts.holderPath} involves a submodule at ${p} that the recorded tip changes; refusing to release it automatically (it keeps today's hold/salvage behaviour)`,
+          };
+        }
+      }
+    }
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const status = fields[i];
+      const p = fields[i + 1];
+      if (!p || (status !== "D" && status !== "T")) continue;
+      const abs = path.join(opts.holderPath, p);
+      fs.rmSync(abs, { force: true });
+      let dir = path.dirname(abs);
+      while (dir.startsWith(opts.holderPath + path.sep)) {
+        try {
+          fs.rmdirSync(dir);
+        } catch {
+          break;
+        }
+        dir = path.dirname(dir);
+      }
+    }
+    const env = { GIT_INDEX_FILE: tmpIndex };
+    await git(opts.holderPath, ["read-tree", "HEAD"], { env });
+    // Last re-verification, immediately before files are overwritten: any
+    // edit that landed after the under-lock proof — staged work cannot
+    // land at all (index.lock), a direct write can — refuses here with
+    // the real index and every file still exactly as found.
+    if ((await indexTreeFromCopy({ holderPath: opts.holderPath, indexPath, copyPath: indexCopy })) !== record.oldTree) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} changed while its recorded-leftover release was being prepared; refusing to reset it`,
+      };
+    }
+    if (!(await workingTreeMatchesIndex(opts.holderPath))) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} gained staged, unstaged or untracked changes while its recorded-leftover release was being prepared; refusing to reset it`,
+      };
+    }
+    await git(opts.holderPath, ["checkout-index", "-f", "-a"], { env });
+    try {
+      await git(opts.holderPath, ["update-index", "--refresh"], { env });
+    } catch {
+      // Stat-cache refresh is best-effort; the temp index is fully verified
+      // (write-tree + clean status) before it is installed below.
+    }
+    const tmpTree = await git(opts.holderPath, ["write-tree"], { env })
+      .then((r) => r.stdout.trim(), () => null);
+    const headTree = await git(opts.holderPath, ["rev-parse", "HEAD^{tree}"])
+      .then((r) => r.stdout.trim(), () => null);
+    if (!tmpTree || !headTree || tmpTree !== headTree) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} does not verify at its recorded tip ${shortSha(record.newSha)} before the reset is installed; refusing`,
+      };
+    }
+    const tmpStatus = await git(opts.holderPath, ["--no-optional-locks", "status", "--porcelain"], { env })
+      .then((r) => r.stdout, () => "unreadable");
+    if (tmpStatus !== "") {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} does not verify clean against its recorded tip ${shortSha(record.newSha)} before the reset is installed; refusing`,
+      };
+    }
+    // Atomic install of the verified tip index, still under index.lock.
+    fs.renameSync(tmpIndex, indexPath);
   } catch (err) {
     return {
       ok: false,
       reason: `resetting the checkout at ${opts.holderPath} to its recorded tip ${shortSha(record.newSha)} failed: ${(err as Error).message}`,
     };
+  } finally {
+    try {
+      fs.closeSync(lockFd);
+    } catch {
+      // lock already released
+    }
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // our lock file; a failure here leaves git's own lock error to surface
+    }
+    try {
+      fs.rmSync(tmpIndex, { force: true });
+      fs.rmSync(`${tmpIndex}.lock`, { force: true });
+      fs.rmSync(indexCopy, { force: true });
+      fs.rmSync(`${indexCopy}.lock`, { force: true });
+    } catch {
+      // temp index already renamed into place, or best-effort cleanup
+    }
   }
   const headAfter = await revParseHead(opts.holderPath).catch(() => null);
   const indexTree = await indexTreeOf(opts.holderPath);
@@ -680,7 +903,7 @@ async function untrackedConflictsWithTree(holderPath: string, treeSha: string): 
   let stdout: string;
   let treeStdout: string;
   try {
-    stdout = (await git(holderPath, ["ls-files", "-z", "--others"])).stdout;
+    stdout = (await git(holderPath, ["--no-optional-locks", "ls-files", "-z", "--others"])).stdout;
     treeStdout = (await git(holderPath, ["ls-tree", "-r", "-z", treeSha])).stdout;
   } catch {
     return true;
