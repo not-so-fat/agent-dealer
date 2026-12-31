@@ -4,6 +4,20 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.13.0 — 2026-12-30
+
+Runner status is polled in-process, Runner screenshots reach the reviewer, and cancelled checks rerun instead of being repaired
+
+### Changes
+
+- NOT-1838: agent-dealer: Poll Runner status in-process instead of starting a CLI per job every 2 s (#474)
+- NOT-1845: agent-dealer: Rerun a cancelled or timed-out check instead of repairing it. (#479)
+- NOT-1847: agent-dealer: Return screenshots from Runner developer attempts to the reviewer (#477)
+- Redact red-first proof entry fields in the reviewer prompt (#478)
+- Resync the developer worktree safely on resume after an outside branch rewrite (#472)
+- docs: clarify module coupling and ownership approval (#476)
+- Document agent-dealer architecture and link the operator guides (#475)
+
 ## 1.12.0 — 2026-12-30
 
 Visual QA gets the node browser and delivers screenshots to review
