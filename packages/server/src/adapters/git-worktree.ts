@@ -322,32 +322,53 @@ async function indexTreeOf(holderPath: string): Promise<string | null> {
 }
 
 /**
- * Untracked paths in the checkout — including IGNORED files — that also exist
- * in `treeSha`'s tree: advancing the checkout to that tree would overwrite
- * them, so they block it. `git ls-files --others` WITHOUT `--exclude-standard`
- * lists ignored files too (measured: `--exclude-standard` hides exactly the
- * ignored file a published tree may newly track, and `git merge --ff-only`
- * silently overwrites ignored files, unlike plain untracked ones). Every
- * failure fails closed (reports a conflict): a check that could not run must
- * never read as "no conflict". `ls-tree` exits 0 with empty output for a
- * pathspec absent from the tree, and returns the tree entry itself for a
- * directory prefix, so presence — file or directory prefix — is exact.
+ * Untracked paths in the checkout — including IGNORED files — that collide
+ * with `treeSha`'s tree: advancing the checkout to that tree would overwrite
+ * them (or remove a directory to write a file over it), so they block it.
+ * `git ls-files --others` WITHOUT `--exclude-standard` lists ignored files
+ * too (measured: `--exclude-standard` hides exactly the ignored file a
+ * published tree may newly track, and `git merge --ff-only` silently
+ * overwrites ignored files, unlike plain untracked ones). Every failure
+ * fails closed (reports a conflict): a check that could not run must never
+ * read as "no conflict".
+ *
+ * The collision test is path-relational, not exact-path only, because a
+ * directory/file (D/F) collision loses local work in EITHER direction:
+ * an ignored file at `foo/bar` while the new tree tracks `foo` as a file
+ * (an exact `ls-tree <tree> -- foo/bar` finds nothing under the blob `foo`,
+ * yet writing `foo` must remove the `foo/` directory — and `foo/bar` with
+ * it), and a local file at `foo` while the new tree tracks paths beneath
+ * `foo/`. So the whole tree is listed once (`ls-tree -r` gives every tracked
+ * blob/submodule path) and a local path conflicts when it is tracked, is an
+ * ancestor directory of a tracked path, or sits beneath a tracked file.
+ * A local path merely sharing a tracked DIRECTORY ancestor (the tree tracks
+ * `foo/other` beside ignored `foo/bar`) does not conflict.
  */
 async function untrackedConflictsWithTree(holderPath: string, treeSha: string): Promise<boolean> {
   let stdout: string;
+  let treeStdout: string;
   try {
     stdout = (await git(holderPath, ["ls-files", "-z", "--others"])).stdout;
+    treeStdout = (await git(holderPath, ["ls-tree", "-r", "-z", treeSha])).stdout;
   } catch {
     return true;
   }
+  const tracked = new Set<string>();
+  const trackedAncestors = new Set<string>();
+  for (const entry of treeStdout.split("\0").filter(Boolean)) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) return true;
+    const trackedPath = entry.slice(tab + 1);
+    tracked.add(trackedPath);
+    const parts = trackedPath.split("/");
+    for (let i = 1; i < parts.length; i++) trackedAncestors.add(parts.slice(0, i).join("/"));
+  }
   for (const p of stdout.split("\0").filter(Boolean)) {
-    let out: string;
-    try {
-      out = (await git(holderPath, ["ls-tree", "-z", treeSha, "--", `:(literal)${p}`])).stdout;
-    } catch {
-      return true;
+    if (tracked.has(p) || trackedAncestors.has(p)) return true;
+    const parts = p.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      if (tracked.has(parts.slice(0, i).join("/"))) return true;
     }
-    if (out.trim().length > 0) return true;
   }
   return false;
 }

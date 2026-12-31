@@ -1861,6 +1861,85 @@ test("developer worktree resync: unpushed commits on a local branch ref with no 
   }
 });
 
+test("developer worktree resync: an ignored file under a directory the rewritten tree tracks as a file refuses the reset, untouched", async () => {
+  // Ancestor collision (repair round 3 finding): the leftover holds an IGNORED
+  // file at `foo/bar`, and the operator's rewritten tree tracks `foo` as a
+  // FILE. Checking only the exact path (`ls-tree <tree> -- foo/bar` finds
+  // nothing under a blob `foo`) misses it, so the reset would remove the `foo`
+  // directory to write the file — silently erasing `foo/bar`. The resync must
+  // refuse as a conflict before any reset, leaving HEAD and `foo/bar` intact.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncAncestorCollision");
+  const branch = "issue-resync-ancestor-collision";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-collision-left", ref: branch });
+    // The developer's round-1 work, committed in the leftover and pushed by Dealer.
+    // `.gitignore` makes the later `foo/bar` ignored (but not untracked-dirty).
+    fs.writeFileSync(path.join(leftover.path, ".gitignore"), "/foo/\n");
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "developer work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "developer work");
+    const oldHead = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+
+    // The operator rewrites the branch: same patch, new SHA — plus `foo` newly
+    // tracked as a regular file where the leftover can only hold a directory.
+    const other = freshIsoOther(isoRemote, "dealer-wt-resync-collision-other-");
+    let rewritten: string;
+    try {
+      git(other, "fetch", "-q", "origin", branch);
+      git(other, "checkout", "-q", branch);
+      git(other, "reset", "-q", "--hard", base);
+      gitEnv(other, { GIT_COMMITTER_DATE: "2021-01-01T00:00:00Z" }, "cherry-pick", oldHead);
+      fs.writeFileSync(path.join(other, "foo"), "operator foo file\n");
+      git(other, "add", "foo");
+      git(other, "commit", "-q", "-m", "track foo as a file");
+      rewritten = git(other, "rev-parse", "HEAD");
+      assert.notEqual(rewritten, oldHead, "the rewrite must mint a new SHA for the same patch");
+      assert.match(git(other, "ls-tree", "HEAD", "--", "foo"), / blob /, "setup: the rewritten tree tracks foo as a file");
+      git(other, "push", "-q", "--force", "origin", branch);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+
+    // The ignored local file the reset must not erase. Ignored => status stays
+    // clean, so the leftover reaches the resync reset proof.
+    fs.mkdirSync(path.join(leftover.path, "foo"));
+    fs.writeFileSync(path.join(leftover.path, "foo", "bar"), "ignored local file\n");
+    assert.equal(git(leftover.path, "status", "--porcelain"), "", "setup: foo/bar is ignored, so the worktree reads clean");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the held worktree still sits at the pre-rewrite head");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-collision-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      // HEAD is exactly the last pushed head Dealer knows, so only the
+      // untracked/ignored collision check stands between here and the reset.
+      lastKnownHeadSha: oldHead,
+    });
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /unsafe update/);
+    assert.match(resolved.reason, /untracked or ignored files the rewritten .* tree would overwrite/);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the refused resync leaves the worktree HEAD untouched");
+    assert.equal(
+      fs.readFileSync(path.join(leftover.path, "foo", "bar"), "utf8"),
+      "ignored local file\n",
+      "the ignored file beneath the newly tracked `foo` file survives untouched"
+    );
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
 test("NOT-219: fastForwardLocalBranchToSha advances a stale ref, creates a missing one, and never discards local-only commits", async () => {
   const { fastForwardLocalBranchToSha } = await import("./git-worktree.js");
   const { isoRepo, isoRemote } = makeIsoRepoPair("219ff");
