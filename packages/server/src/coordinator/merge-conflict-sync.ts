@@ -138,10 +138,9 @@ import {
 import { withRepoLock } from "../runners/process-registry.js";
 import {
   ciInfrastructureHoldReason,
-  ciRerunAlreadyRequestedFor,
+  ciRerunAlreadyRequested,
   interruptedRunIds,
   isInterruptedOnlyEvidence,
-  latestCiRerunMarker,
   recordCiRerunMarker,
 } from "./checks-rerun.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
@@ -1669,11 +1668,7 @@ async function awaitSyncedHeadChecksIn(input: {
     // genuine failure falls through to the repair routing below, log in hand.
     if (isInterruptedOnlyEvidence(evidence)) {
       const runIds = interruptedRunIds(evidence);
-      const alreadyRerun = ciRerunAlreadyRequestedFor(
-        latestCiRerunMarker(input.issueId),
-        headAfterMerge,
-        runIds
-      );
+      const alreadyRerun = ciRerunAlreadyRequested(input.issueId, headAfterMerge, runIds);
       const interruptedHold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }) => {
         auditSync(auditInput, "post_sync_ci_interrupted_hold", {
           failedHeadSha: headAfterMerge,

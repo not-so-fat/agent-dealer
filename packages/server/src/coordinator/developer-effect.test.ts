@@ -33,6 +33,7 @@ const { listWorkItemsForIssue, claimWorkItem, bindWorkItemSession, cancelWorkIte
   "../repository/work-items.js"
 );
 const { listArtifactsForIssue } = await import("../repository/artifacts-for-issue.js");
+const { createIssueArtifact } = await import("../repository/artifacts.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { listUsageEventsForIssue } = await import("../repository/usage-events.js");
 const { replaceSourceAttachments } = await import("../repository/source-attachments.js");
@@ -3952,6 +3953,16 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
       .find((c) => c.ciRerunRequested);
     assert.ok(marker?.ciRerunRequested, "the rerun request is recorded durably for this head/run");
     assert.deepEqual(marker!.ciRerunRequested!.runIds, ["777"]);
+
+    // A slow rerun outliving one poll window writes a later timeout
+    // checks_evidence artifact over the marker's row — the rerun-once guard
+    // must survive that overwrite rather than rerunning a second time.
+    createIssueArtifact({
+      issueId,
+      kind: "checks_evidence",
+      author: "system",
+      content: { snapshot: "timeout", prNumber: 100, headSha: marker!.ciRerunRequested!.headSha },
+    });
 
     // The deferred re-poll (publish-only, no spawn) observes the same head's
     // run cancelled again: hold as CI infrastructure with the run link, still

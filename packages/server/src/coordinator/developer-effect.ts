@@ -113,10 +113,9 @@ import {
 import { checksWaitCeilingExceeded, checksWaitCeilingMs } from "./checks-wait-config.js";
 import {
   ciInfrastructureHoldReason,
-  ciRerunAlreadyRequestedFor,
+  ciRerunAlreadyRequested,
   interruptedRunIds,
   isInterruptedOnlyEvidence,
-  latestCiRerunMarker,
 } from "./checks-rerun.js";
 import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-cap-defer.js";
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
@@ -763,7 +762,7 @@ async function checksFailedOutcome(opts: {
       prNumber: opts.prNumber,
       ...(firstLink ? { runUrl: firstLink } : {}),
     });
-    if (ciRerunAlreadyRequestedFor(latestCiRerunMarker(opts.issueId), opts.headSha, runIds)) {
+    if (ciRerunAlreadyRequested(opts.issueId, opts.headSha, runIds)) {
       interruptedOutcome = hold({ alreadyRerun: true });
     } else if (runIds.length === 0 || !opts.github.rerunWorkflowRun) {
       interruptedOutcome = hold({});

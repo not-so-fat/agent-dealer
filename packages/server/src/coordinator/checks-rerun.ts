@@ -9,12 +9,15 @@
 // The "already rerun" marker rides the existing `checks_evidence` artifact:
 // the rerunning caller writes `ciRerunRequested: { headSha, runIds }` into
 // the artifact it persists for that observation, and the next interrupted
-// observation for the same head+run reads the latest artifact back. No new
+// observation for the same head+run scans the issue's evidence artifacts for
+// it. Scanning (not just the latest row) matters: a slow rerun outliving one
+// poll window writes a later timeout artifact over the marker's row. No new
 // table, counter, or payload field — and the marker is only written after
 // `gh run rerun` succeeded, so a failed rerun attempt never consumes the one
 // rerun.
 import { classifyChecksFailure, type ChecksFailureEvidence } from "../adapters/github.js";
-import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
+import { createIssueArtifact } from "../repository/artifacts.js";
+import { listArtifactsForIssueByKind } from "../repository/artifacts-for-issue.js";
 
 export const CHECKS_EVIDENCE_ARTIFACT_KIND = "checks_evidence";
 
@@ -45,32 +48,42 @@ export interface CiRerunMarker {
   runIds: string[];
 }
 
-/** The durable rerun marker from the latest `checks_evidence` artifact, when present and well-formed. */
-export function latestCiRerunMarker(issueId: string): CiRerunMarker | null {
-  const artifact = latestIssueArtifact(issueId, CHECKS_EVIDENCE_ARTIFACT_KIND);
-  if (!artifact?.contentJson) return null;
-  try {
-    const content = JSON.parse(artifact.contentJson) as {
-      ciRerunRequested?: { headSha?: unknown; runIds?: unknown };
-    };
-    const marker = content.ciRerunRequested;
-    if (!marker || typeof marker.headSha !== "string" || !marker.headSha) return null;
-    if (!Array.isArray(marker.runIds)) return null;
-    const runIds = marker.runIds.filter((id): id is string => typeof id === "string" && id.length > 0);
-    return runIds.length > 0 ? { headSha: marker.headSha, runIds } : null;
-  } catch {
-    return null;
+/**
+ * The durable rerun marker for this head+run set, scanning every
+ * `checks_evidence` artifact newest-first. A later artifact without a marker
+ * (a poll-timeout write while a slow rerun is still running) must not hide
+ * the marker — the rerun was still requested exactly once.
+ */
+export function findCiRerunMarker(
+  issueId: string,
+  headSha: string,
+  runIds: readonly string[]
+): CiRerunMarker | null {
+  if (runIds.length === 0) return null;
+  for (const artifact of listArtifactsForIssueByKind(issueId, CHECKS_EVIDENCE_ARTIFACT_KIND)) {
+    if (!artifact.contentJson) continue;
+    let marker: { headSha?: unknown; runIds?: unknown } | undefined;
+    try {
+      marker = (JSON.parse(artifact.contentJson) as { ciRerunRequested?: typeof marker }).ciRerunRequested;
+    } catch {
+      continue;
+    }
+    if (!marker || marker.headSha !== headSha || !Array.isArray(marker.runIds)) continue;
+    const markedRunIds = marker.runIds.filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (runIds.some((runId) => markedRunIds.includes(runId))) {
+      return { headSha, runIds: markedRunIds };
+    }
   }
+  return null;
 }
 
 /** True when this head's run(s) were already rerun once — a second cancellation holds instead of looping. */
-export function ciRerunAlreadyRequestedFor(
-  marker: CiRerunMarker | null,
+export function ciRerunAlreadyRequested(
+  issueId: string,
   headSha: string,
   runIds: readonly string[]
 ): boolean {
-  if (!marker || marker.headSha !== headSha || runIds.length === 0) return false;
-  return runIds.some((runId) => marker.runIds.includes(runId));
+  return findCiRerunMarker(issueId, headSha, runIds) !== null;
 }
 
 /**
