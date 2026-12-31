@@ -1741,7 +1741,7 @@ function initGoldenRepos(opts: {
     const body = `#!/bin/bash
 echo called >> "${origin}/calls"
 cd "$(dirname "$0")/.." || exit 2
-test "$(git rev-parse --show-toplevel)" = "$PWD" || exit 2
+test "$(git rev-parse --show-toplevel)" = "$(pwd -P)" || exit 2
 test -z "$(git status --porcelain)" || exit 2
 git merge --no-edit "$1" || test -f "$(git rev-parse --git-path MERGE_HEAD)" || exit 2
 ${generator}`;
@@ -2357,7 +2357,10 @@ test("NOT-1539: post-approval sync releases this issue's finished clean develope
     assert.equal(held.result.outcome, "skipped", `${kind}: ${JSON.stringify(held.result)}`);
     assert.match(
       held.result.outcome === "skipped" ? held.result.reason : "",
-      new RegExp(`^branch already checked out at ${escape(held.holder)}`),
+      // Git reports the canonical worktree path (/private/var/... on macOS,
+      // where os.tmpdir() keeps the symlinked /var/... form) — canonicalize
+      // the expectation the same way; the anchored exact-path match is unchanged.
+      new RegExp(`^branch already checked out at ${escape(fs.realpathSync(held.holder))}`),
       kind
     );
     assert.equal(fs.existsSync(held.holder), true, `${kind}: the holder is left untouched`);
