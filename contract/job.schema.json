@@ -46,13 +46,6 @@
       ]
     },
     "prompt": { "type": "string", "minLength": 1 },
-    "requires": {
-      "type": "array",
-      "description": "Capability strings a node must offer before it may claim this job (advertised by node discovery, enforced by eligibility). The pilot vector is tool:browser, the node's browser MCP server; unknown requirements are rejected at submit. Only requesting edit jobs receive the browser and its tool permissions.",
-      "minItems": 1,
-      "uniqueItems": true,
-      "items": { "enum": ["tool:browser"] }
-    },
     "model": { "type": "string", "minLength": 1 },
     "effort": { "type": "string", "minLength": 1 },
     "wakeTarget": {
@@ -72,7 +65,7 @@
     },
     "placement": {
       "type": "object",
-      "description": "Where the job may run. Carries host, remote: true, node, or a combination: host pins the job to that host; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host); node pins the job to the one named node (and is itself the remote opt-in for that node only). An empty placement object is not allowed.",
+      "description": "Where the job may run. Carries host, remote: true, or both: host pins the job to that host; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host). An empty placement object is not allowed.",
       "additionalProperties": false,
       "anyOf": [
         { "type": "object", "required": ["host"] },
@@ -82,13 +75,11 @@
           "properties": {
             "remote": { "const": true }
           }
-        },
-        { "type": "object", "required": ["node"] }
+        }
       ],
       "properties": {
         "host": { "enum": ["vps", "mac"] },
-        "remote": { "type": "boolean" },
-        "node": { "type": "string", "minLength": 1 }
+        "remote": { "type": "boolean" }
       }
     },
     "outboxReturn": {
