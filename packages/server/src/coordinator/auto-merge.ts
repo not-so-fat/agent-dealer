@@ -36,6 +36,7 @@ import { getIssue, isOperatorPaused, listIssues, transitionIssue } from "../repo
 import {
   appendWorkflowEvent,
   completeWorkflowInstance,
+  eventCursor,
   getActiveWorkflowInstance,
   listWorkflowEventsForIssue,
 } from "../repository/workflow-events.js";
@@ -436,6 +437,156 @@ export function mergeLaneCarryOver(issue: Issue, workflowInstanceId: string): bo
   if (mergeableOperatorRound(issue.id, workflowInstanceId)) return true;
   const source = readMergeApprovalSource(issue.id, workflowInstanceId);
   return source === "operator" || source === "land";
+}
+
+/**
+ * Operator chose merge on this workflow instance and Dealer's own clean
+ * base sync carried that choice onto `headSha` — true only inside the
+ * *current* head-moved episode: the latest `auto_merge.head_moved` event
+ * (in durable rowid order) moved a `final_review`-sourced approved head to
+ * `headSha` through an exact Dealer sync audit (`base_update_pushed` /
+ * `rereview_queued` merge-entry pairs, or a push-only `synced` audit
+ * stamped `postApproval`), and nothing since has moved the head by other
+ * means. The `final_review` approval is the durable record of the human's
+ * merge choice; preserving its source on each carried approval
+ * (commands.ts) lets the *next* sync start a fresh episode from the
+ * synced head.
+ *
+ * The episode ends — and a historical sync edge stops authorizing — at any
+ * intervening developer/external move: a developer `branch.pushed` (or an
+ * equivalent push checkpoint), a repair round queued by a sync, or a
+ * non-approving `review.submitted` verdict on the episode. In particular a
+ * previously synced SHA an external push later restores is not the current
+ * episode's head once the repair head intervened, so its approving
+ * re-review opens a human `final_review` instead of merging on the stale
+ * choice. A head Dealer did not sync — a developer repair push, an external
+ * push, another instance's events — never starts an episode.
+ */
+export function hasHumanMergeChoiceOnDealerSyncHead(
+  issueId: string,
+  workflowInstanceId: string,
+  headSha: string
+): boolean {
+  if (!headSha) return false;
+  // Walk in durable insertion (rowid) order, not the `ts` order the issue
+  // listing returns: same-millisecond events have no defined `ts` order,
+  // and episode boundaries are order-sensitive.
+  const events = listWorkflowEventsForIssue(issueId)
+    .filter((e) => e.workflowInstanceId === workflowInstanceId)
+    .map((e, i) => ({ e, order: eventCursor(e.id) ?? i }))
+    .sort((a, b) => a.order - b.order)
+    .map(({ e }) => e);
+  const humanApprovedHeads = new Set<string>();
+  const syncEdges = new Map<string, Set<string>>();
+  // The head the current head-moved episode authorizes, or null outside one.
+  let episodeHead: string | null = null;
+  for (const e of events) {
+    try {
+      const payload = JSON.parse(e.payloadJson ?? "{}") as {
+        headSha?: unknown;
+        source?: unknown;
+        outcome?: unknown;
+        approvedHeadSha?: unknown;
+        currentHeadSha?: unknown;
+        mergeChangedHead?: unknown;
+        postApproval?: unknown;
+        verdict?: unknown;
+        kind?: unknown;
+      };
+      switch (e.type) {
+        case "auto_merge.approved": {
+          // Any new approval supersedes the previous episode: a carried
+          // `final_review` approval re-arms the choice for the *next* sync,
+          // a plain reviewer approval parks for a fresh human choice.
+          episodeHead = null;
+          if (payload.source === "final_review" && typeof payload.headSha === "string" && payload.headSha) {
+            humanApprovedHeads.add(payload.headSha);
+          }
+          break;
+        }
+        case "auto_merge.conflict_sync": {
+          const dealerSync =
+            payload.outcome === "rereview_queued" ||
+            (payload.outcome === "base_update_pushed" && payload.mergeChangedHead !== false) ||
+            (payload.outcome === "synced" && payload.postApproval === true && payload.mergeChangedHead !== false);
+          if (
+            dealerSync &&
+            typeof payload.approvedHeadSha === "string" &&
+            payload.approvedHeadSha &&
+            typeof payload.headSha === "string" &&
+            payload.headSha &&
+            payload.approvedHeadSha !== payload.headSha
+          ) {
+            const targets = syncEdges.get(payload.approvedHeadSha) ?? new Set<string>();
+            targets.add(payload.headSha);
+            syncEdges.set(payload.approvedHeadSha, targets);
+          } else if (payload.outcome === "repair_queued") {
+            // A conflict repair queues a developer round — the head is about
+            // to move by the developer, not by Dealer's sync.
+            episodeHead = null;
+          } else if (
+            payload.outcome === "head_moved" &&
+            typeof payload.headSha === "string" &&
+            payload.headSha &&
+            episodeHead !== null &&
+            payload.headSha !== episodeHead
+          ) {
+            episodeHead = null;
+          }
+          break;
+        }
+        case "auto_merge.head_moved": {
+          // The episode boundary: only a move off a human-approved head via
+          // an exact Dealer sync edge recorded before this event carries.
+          const { approvedHeadSha, currentHeadSha } = payload;
+          episodeHead =
+            typeof approvedHeadSha === "string" &&
+            typeof currentHeadSha === "string" &&
+            humanApprovedHeads.has(approvedHeadSha) &&
+            (syncEdges.get(approvedHeadSha)?.has(currentHeadSha) ?? false)
+              ? currentHeadSha
+              : null;
+          break;
+        }
+        case "auto_merge.conflict_repair_queued":
+        case "auto_merge.post_sync_ci_repair_queued":
+          // A developer repair round is queued — its push ends the episode.
+          episodeHead = null;
+          break;
+        case "branch.pushed":
+          // A publish of developer commits (the only producer of this event
+          // on an issue branch) is a developer move, never Dealer's sync.
+          episodeHead = null;
+          break;
+        case "checkpoint.observed":
+          if (payload.kind === "branch_pushed") episodeHead = null;
+          break;
+        case "review.submitted":
+          // A completed non-approving verdict on the episode sends the head
+          // to a developer repair round; a later approval of a restored
+          // episode SHA must not inherit the choice. The verdict being
+          // routed now is submitted only after this check runs, so an
+          // approving re-review never invalidates its own episode.
+          if (typeof payload.verdict === "string" && payload.verdict !== "approved") {
+            episodeHead = null;
+          }
+          break;
+        case "worker.completed":
+        case "worker.failed":
+          // A reviewer reporting `stale` proves the head moved off the
+          // episode head by means Dealer did not sync — even when an
+          // external push later restores the episode SHA, the retry at
+          // that SHA is a new, unapproved move.
+          if (payload.outcome === "stale") episodeHead = null;
+          break;
+        default:
+          break;
+      }
+    } catch {
+      // an unreadable audit payload proves nothing — keep scanning
+    }
+  }
+  return episodeHead !== null && episodeHead === headSha;
 }
 
 /** NOT-1739: a landing whose head moved (not by Dealer's own sync) holds for a human — no review runs for a landing. */

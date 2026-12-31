@@ -150,6 +150,7 @@ import {
   AUTO_MERGE_INTENT,
   OPERATOR_VERIFICATION_INTENT,
   finalizeAutoMerge,
+  hasHumanMergeChoiceOnDealerSyncHead,
   recordMergeApproval,
   resolveAutoMergeCwd,
   runHumanStaleBaseSync,
@@ -3146,6 +3147,18 @@ function applyReviewer(
       infraAttempts: issue.infraAttempts,
       maxInfraAttempts: issue.maxInfraAttempts,
       autoMerge: issue.autoMerge,
+      // Operator already chose merge on this instance and the reviewed head
+      // is Dealer's own base-sync of the approved head: an approval parks
+      // for the pinned finalize instead of opening a fresh final_review
+      // action after every base move. Only an approving verdict consumes
+      // this — changes_requested keeps the normal repair route.
+      humanMergeChoiceOnDealerSyncHead:
+        outcome.kind === "verdict" &&
+        hasHumanMergeChoiceOnDealerSyncHead(
+          issue.id,
+          instance.id,
+          reviewerPinnedHeadSha(item.id) ?? issue.headSha ?? ""
+        ),
       // NOT-961: the owner's rule applies once per issue.
       operatorRoundAvailable: getOperatorRoundForIssue(issue.id) == null,
       // NOT-1145: this attempt was itself the one deck-bootstrap retry when its
@@ -3569,13 +3582,16 @@ function applyEffect(
     // PR head before publishing (the issue.headSha fallback mirrors its legacy
     // fallback). Recorded in this routing txn, with the park; with no SHA nothing
     // is recorded and finalize fails closed.
+    // A carried human merge choice keeps its `final_review` source on the
+    // synced head, so the choice survives the next Dealer base sync too.
     const approvedHeadSha = reviewerPinnedHeadSha(causativeItemId) ?? issueNow.headSha;
     if (approvedHeadSha) {
       recordMergeApproval({
         issueId: issue.id,
         workflowInstanceId: instance.id,
         headSha: approvedHeadSha,
-        source: "reviewer",
+        source:
+          route.next === "auto_merge" && route.humanMergeChoiceCarried ? "final_review" : "reviewer",
         stage: issueNow.status,
         round: issueNow.currentRound,
         actorType: "reviewer",

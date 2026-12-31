@@ -286,6 +286,183 @@ test("autoMerge off: final_review complete with merge failure escalates (never d
   assert.ok(listHumanActionsForIssue(issueId).some((a) => a.actionType === "policy_escalation" && a.status === "open"));
 });
 
+/**
+ * Operator chose merge on a non-autoMerge issue (head abc123), then the head
+ * moved to `movedHead` and Dealer queued the head-moved re-review pinned to
+ * it. `dealerSync` audits Dealer's own clean base push for exactly that pair
+ * (approvedHeadSha abc123 → movedHead) before routing to review, mirroring
+ * finalize's stale-base sync. The sync resolve parks for merge without
+ * running finalize, so the merge fake only observes the re-review outcome.
+ */
+async function operatorMergeChoiceHeadMoved(opts: { dealerSync: boolean; movedHead: string }): Promise<{
+  issueId: string;
+  instanceId: string;
+  mergeCalls: Array<{ number: number; expectedHeadSha: string }>;
+}> {
+  const { resolveHumanActionAndAdvance } = await import("./commands.js");
+  const { routeHeadMovedToReview } = await import("./auto-merge.js");
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const mergeCalls: Array<{ number: number; expectedHeadSha: string }> = [];
+  setMergePrForTests(async (o) => {
+    mergeCalls.push({ number: o.number, expectedHeadSha: o.expectedHeadSha });
+    return { ok: true };
+  });
+
+  const issueId = newIssue({ autoMerge: false });
+  startWorkflow(issueId);
+  await complete(issueId, cleanHandoff);
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+  const action = listHumanActionsForIssue(issueId).find((a) => a.actionType === "final_review")!;
+  const resolved = resolveHumanActionAndAdvance(action.id, "yusuke", "merge");
+  assert.equal(resolved.ok, true);
+  if (resolved.ok) assert.equal(resolved.pendingMerge, true);
+  assert.equal(getIssue(issueId)!.status, "final_review");
+
+  const instanceId = getActiveWorkflowInstance(issueId)!.id;
+  if (opts.dealerSync) {
+    appendWorkflowEvent({
+      issueId,
+      workflowInstanceId: instanceId,
+      workerSessionId: null,
+      type: "auto_merge.conflict_sync",
+      actorType: "system",
+      stage: "final_review",
+      payload: {
+        outcome: "base_update_pushed",
+        branch: "issue-1",
+        baseBranch: "main",
+        baseSha: "base-new",
+        approvedHeadSha: "abc123",
+        headSha: opts.movedHead,
+        mergeChangedHead: true,
+      },
+    });
+  }
+  const routed = routeHeadMovedToReview(issueId, instanceId, "abc123", opts.movedHead);
+  assert.equal(routed.issueStatus, "reviewing");
+  assertOneReviewerPinnedTo(issueId, opts.movedHead);
+  return { issueId, instanceId, mergeCalls };
+}
+
+test("operator merge choice: Dealer base-sync re-review approval merges synced head with no new final_review action", async () => {
+  const { issueId, mergeCalls } = await operatorMergeChoiceHeadMoved({
+    dealerSync: true,
+    movedHead: "synced456",
+  });
+  const finalReviewActionsBefore = listHumanActionsForIssue(issueId).filter(
+    (a) => a.actionType === "final_review"
+  ).length;
+
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(issueId)!.status, "done");
+  assert.equal(getActiveWorkflowInstance(issueId), null);
+  assert.deepEqual(mergeCalls, [{ number: 42, expectedHeadSha: "synced456" }]);
+  assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "final_review").length,
+    finalReviewActionsBefore,
+    "no new final_review human action opened"
+  );
+});
+
+test("operator merge choice: base-sync re-review requesting changes repairs and never merges", async () => {
+  const { issueId, mergeCalls } = await operatorMergeChoiceHeadMoved({
+    dealerSync: true,
+    movedHead: "synced456",
+  });
+
+  await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
+
+  assert.equal(getIssue(issueId)!.status, "repairing");
+  assert.deepEqual(mergeCalls, []);
+  const pending = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]!.kind, "developer");
+  assert.equal(
+    listHumanActionsForIssue(issueId).filter((a) => a.actionType === "final_review" && a.status === "open").length,
+    0
+  );
+});
+
+test("operator merge choice: red checks on the synced head never merge", async () => {
+  setReadyCiGateForTests(async (o) => ({
+    kind: "ci_failed",
+    reason: "required checks failed on the synced head",
+    headSha: o.expectedHeadSha ?? null,
+  }));
+  const { issueId, mergeCalls } = await operatorMergeChoiceHeadMoved({
+    dealerSync: true,
+    movedHead: "synced456",
+  });
+
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.deepEqual(mergeCalls, [], "red checks on the synced head never merge");
+  assert.equal(getIssue(issueId)!.status, "needs_human");
+  assert.ok(
+    listHumanActionsForIssue(issueId).some((a) => a.actionType === "policy_escalation" && a.status === "open"),
+    "the existing CI-failure hold runs instead of merging"
+  );
+});
+
+test("operator merge choice: a head move Dealer did not make still opens a fresh final_review", async () => {
+  const { issueId, mergeCalls } = await operatorMergeChoiceHeadMoved({
+    dealerSync: false,
+    movedHead: "foreign789",
+  });
+
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.deepEqual(mergeCalls, []);
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1);
+  assert.equal(open[0]!.actionType, "final_review");
+});
+
+test("operator merge choice: a previously Dealer-synced SHA restored after a repair push still opens a fresh final_review", async () => {
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { issueId, instanceId, mergeCalls } = await operatorMergeChoiceHeadMoved({
+    dealerSync: true,
+    movedHead: "synced456",
+  });
+
+  // The Dealer-synced re-review requests changes: the normal repair path runs
+  // and the merge choice stops authorizing the synced head.
+  await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
+  assert.equal(getIssue(issueId)!.status, "repairing");
+  assert.deepEqual(mergeCalls, []);
+
+  // The developer repair pushes a new head (the developer-effect branch.pushed
+  // milestone), and that head hands off to a reviewer pinned to it.
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "branch.pushed",
+    actorType: "developer",
+    stage: "developing",
+    payload: { branch: "issue-1", commitsAhead: 1 },
+  });
+  await complete(issueId, { ...cleanHandoff, headSha: "repair789" });
+  assertOneReviewerPinnedTo(issueId, "repair789");
+
+  // An external push restores the previously Dealer-synced SHA; the reviewer
+  // pinned to the repair head goes stale and a re-review at the restored head
+  // queues. That current move was NOT Dealer's base sync.
+  await complete(issueId, { kind: "stale", currentHeadSha: "synced456" });
+  assertOneReviewerPinnedTo(issueId, "synced456");
+
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.deepEqual(mergeCalls, [], "the restored synced SHA never merges on the stale choice");
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1);
+  assert.equal(open[0]!.actionType, "final_review");
+});
+
 test("autoMerge on: reviewer approve merges PR, marks done, skips final_review human action", async () => {
   const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
