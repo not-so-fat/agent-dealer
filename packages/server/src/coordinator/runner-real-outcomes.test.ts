@@ -4,10 +4,10 @@
 // parameterized scenario drives Dealer's real v2 jobs through the REAL
 // agent-runner dispatcher and the REAL Runner node (both from the pinned
 // dependency `@not-so-fat/agent-runner` — contract/SOURCE.md's commit
-// 610a01a7083366544926a8fb27e85cf89783e8df, agent-runner NOT-1451 #93,
-// which contains #74 contract v2, #78 eligibility, #79 failure
-// codes/completion and self-contained placement), with only the agent
-// CLI (`claude`) stubbed on PATH.
+// 0d89c25eb8be04e49907595f20329a35d139c767, agent-runner v0.14.0, the
+// commit agent-box pins; NOT-1838 moved the pin from v0.8.0 so Dealer's
+// in-process status poll speaks the deployed dispatcher's protocol),
+// with only the agent CLI (`claude`) stubbed on PATH.
 // The stub emits the CLI's native stream-json records and performs real
 // git work in the node's REAL workspace checkout (the production
 // WorkspacePreparer clones the fixture bare remote and fenced-pushes
@@ -15,7 +15,10 @@
 //
 // Dealer side is production code throughout: `toRunnerWireJob` (inside
 // `runnerCliJobClient`), the real `agent-runner` CLI bin for
-// submit/status/cancel, `createRemoteSpawn`'s terminal reading, the
+// submit/cancel (the status poll is in-process HTTP since NOT-1838 —
+// the wrapper bin below logs every CLI argv so the fixture can assert
+// zero `status` spawns while events still arrive), `createRemoteSpawn`'s
+// terminal reading, the
 // base-pin publish, the effects' classification order (lost → setup
 // failure → usage cap → exit code → import → commitsAhead/no_pr), and
 // `importSpawnedRunnerRef`'s fence (descendant + conflict markers)
@@ -120,8 +123,8 @@ async function pump(max = 1): Promise<void> {
   }
 }
 
-/** Pinned Runner commit (contract/SOURCE.md): #74 + #78 + #79 + NOT-1451 placement. */
-const PINNED_RUNNER_COMMIT = "610a01a7083366544926a8fb27e85cf89783e8df";
+/** Pinned Runner commit (contract/SOURCE.md): v0.14.0, the agent-box pin. */
+const PINNED_RUNNER_COMMIT = "0d89c25eb8be04e49907595f20329a35d139c767";
 const DECK_UUID = "11111111-2222-4333-8444-555555555555";
 const LEADER = "fixture";
 const REPO = "acme/app";
@@ -155,6 +158,15 @@ let stubBinDir = "";
 let scenarioFile = "";
 let recordFile = "";
 let nodeScriptPath = "";
+/** NOT-1838: every argv the production CLI client spawns, one per line. */
+let cliArgvLog = "";
+function cliStatusInvocations(): string[] {
+  if (!cliArgvLog || !fs.existsSync(cliArgvLog)) return [];
+  return fs
+    .readFileSync(cliArgvLog, "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("status "));
+}
 const savedEnv: Record<string, string | undefined> = {};
 const RUNNER_ENV_KEYS = [
   "AGENT_DEALER_RUNNER_BIN",
@@ -360,7 +372,16 @@ function writeNodeScript(): void {
     "  runtimeCapabilities: capabilitiesView,",
     "});",
     "const snapshot = () => ({ runningJobIds: budget.runningJobIds(), runnerVersion: proto.PROTOCOL_VERSION, runtimeCapabilities: capabilitiesView });",
-    "const pull = createPullNode({ dispatcher: proxy, nodeId: cfg.nodeName, credential: enrolled.credential, snapshot });",
+    "// NOT-1838 (pin 0.14.0): the dispatcher's eligibility gate requires a",
+    "// runner.fleet.headroom.v1 sample from every node (an unmeasured node",
+    "// waits forever). Production nodes report the OS sampler (service.js:",
+    "// createOsHeadroomSampler); the fixture reports one deterministic",
+    "// healthy sample, like its other seams (launcher, credentials).",
+    "const headroomSampler = ({ runningJobIds = [] } = {}) => ({",
+    '  contract: "runner.fleet.headroom.v1", observedAt: Date.now(), load1: 0.1, cpuCount: 4,',
+    "  availableMemoryMiB: 1048576, swapUsedMiB: 0, runningJobIds,",
+    "});",
+    "const pull = createPullNode({ dispatcher: proxy, nodeId: cfg.nodeName, credential: enrolled.credential, snapshot, headroomSampler });",
     "// Transport redirect only: production git (clone/checkout/push through",
     "// the production WorkspacePreparer) with the fixture bare remote",
     "// substituted for the github.com URL via git's own insteadOf config.",
@@ -721,7 +742,17 @@ before(async () => {
   process.env.AGENT_RUNNER_OWNER_ID = `leader:${LEADER}`;
   process.env.AGENT_RUNNER_LEADERS = `${LEADER}:${DECK_UUID}`;
   delete process.env.AGENT_RUNNER_GRANT_ID;
-  process.env.AGENT_DEALER_RUNNER_BIN = runnerBin;
+  // NOT-1838: wrap the real CLI bin so every spawn's argv is logged.
+  // `submit`/`cancel` still spawn it (once per job); the status poll
+  // must never appear here — it rides the in-process HTTP client.
+  cliArgvLog = path.join(scratch, "agent-runner-cli-argv.log");
+  const wrapperBin = path.join(scratch, "agent-runner-wrapper");
+  fs.writeFileSync(
+    wrapperBin,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(cliArgvLog)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(runnerBin)} "$@"\n`,
+    { mode: 0o755 }
+  );
+  process.env.AGENT_DEALER_RUNNER_BIN = wrapperBin;
   process.env.AGENT_DEALER_RUNNER_REMOTE_URL = bareRemote;
 
   mainDispatcher = await startDispatcher("main");
@@ -731,6 +762,9 @@ before(async () => {
 });
 
 after(async () => {
+  // NOT-1838: across every row (the whole poll window), the production
+  // client never spawned `agent-runner status`.
+  assert.deepEqual(cliStatusInvocations(), [], "zero agent-runner status CLI processes across all rows");
   for (const n of nodes) {
     try { n.child.kill("SIGKILL"); } catch { /* already gone */ }
   }
@@ -753,6 +787,15 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     assert.equal(run.outcome?.kind, "clean_handoff", JSON.stringify(run.outcome));
     assert.equal(run.capture.submits, 1);
     assert.equal(run.capture.results[0]?.runner?.status, "succeeded");
+    // NOT-1838: the job's events/status arrived over the in-process HTTP
+    // poll while the CLI wrapper logged zero `status` spawns (submit did
+    // spawn the real CLI exactly once).
+    assert.deepEqual(cliStatusInvocations(), [], "zero agent-runner status CLI processes during the poll window");
+    assert.match(
+      fs.existsSync(cliArgvLog) ? fs.readFileSync(cliArgvLog, "utf8") : "",
+      /^submit /m,
+      "submit still rides the CLI"
+    );
     // Checkout proof: the stub CLI ran in a checkout at the pinned sha.
     const sessionId = run.capture.inputs[0]!.sessionId;
     const records = stubRecordsFor(`dealer:${sessionId}`);
