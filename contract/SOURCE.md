@@ -7,9 +7,9 @@ below the recorded hash is byte-for-byte the source commit's file, and the
 hash describes this actual copy.
 
 - Source repository: https://github.com/not-so-fat/agent-runner
-- Source commit: `1cdea69ffb95512ad8a87fbebd53129fc36b2074` (agent-runner NOT-1457: a node puts a job's input files into its checkout before the agent starts; includes NOT-1456: a job can list input files, and the dispatcher takes and keeps their bytes; this is also the `@not-so-fat/agent-runner` dependency pin `runner-real-outcomes.test.ts` drives)
-- Copied: 2026-12-24 (re-copied at NOT-1458 from the pinned commit above. The delta over the NOT-1452 copy (`610a01a7083366544926a8fb27e85cf89783e8df`) is input files: `inputFiles` on the job (relative POSIX `path`, `sha256`, `sizeBytes`; not allowed with a `{path}` workspace), the new `dealer-developer-inputs.json` Dealer vector carrying one, and the reject vectors for bad input-file entries.)
-- Copy hash (sha256): `b95d7129a608fbb07a1cc9f1f1e6dadf7ba4d07f8618b3e424339c8ff20f7e4f`
+- Source commit: `0d89c25eb8be04e49907595f20329a35d139c767` (agent-runner v0.14.0, the commit agent-box pins as `AGENT_RUNNER_COMMIT`; this is also the `@not-so-fat/agent-runner` dependency pin, moved at NOT-1838 so the in-process status poll speaks the same protocol as the dispatcher the box deploys)
+- Copied: 2026-12-30 (re-copied at NOT-1838 from the pinned commit above. The delta over the NOT-1458 copy (`1cdea69ffb95512ad8a87fbebd53129fc36b2074`, v0.8.0) is additive: the job schema gains the `requires` capability array and `placement.node`, the placement description names both, the Dealer vectors carry a fixture deck UUID, and new leader/reject vectors arrive. Dealer's wire job is unchanged and still valid under the new schema.)
+- Copy hash (sha256): `1800c01ba0cd6601dcc580ba66fab714a5d89305294a8d752e7e81eaf2c5de90`
 
 Dealer narrowing note (NOT-1452, extended NOT-1458): the Dealer vectors'
 `job` objects in this copy are Runner's generic v2 shapes. They carry fields
@@ -41,7 +41,7 @@ it and compares it with the pinned Runner package
 else the package root of the `agent-runner` binary on `PATH`).
 
 The pinned dependency (`@not-so-fat/agent-runner` at the commit above,
-NOT-1458) ships `contract/`, so `npm run check:runner-contract` compares
+NOT-1838) ships `contract/`, so `npm run check:runner-contract` compares
 the two hashes for real and a mismatch fails the build.
 
 The pin is a git URL, not a registry version: agent-runner is a private
