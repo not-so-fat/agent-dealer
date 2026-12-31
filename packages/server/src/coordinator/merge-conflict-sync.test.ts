@@ -3183,6 +3183,7 @@ test("NOT-1882: adoption advances a managed-layout holder in place; a recorded s
   // the test setup, not by a Dealer advance): still not released.
   {
     const fixture = publicationFixture1882({ layout: "legacy", running: false });
+    g(fixture.local, "fetch", "-q", "origin", fixture.runnerRef);
     g(fixture.local, "update-ref", "refs/heads/issue-1", fixture.workerSha);
     g(fixture.local, "push", "-q", "origin", "issue-1");
     assertStaleShape(fixture, "manually moved shape");

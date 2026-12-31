@@ -286,30 +286,49 @@ async function localCommitsAllPresentInRemote(
 }
 
 /**
- * NOT-1738 (repair round 2): whether `holderPath` is this Dealer's own
- * *finished* developer checkout — a `<sessionId>-developer` directory directly
- * under `.agent-dealer-worktrees` whose owning session is a developer session
- * (for `expectedIssueId`, of exactly that issue) and is no longer running.
- * Foreign/operator checkouts, reviewer checkouts, other issues' sessions and
- * live sessions never qualify: publication must never reset a checkout the
- * merge-conflict-sync protections would refuse to release. The liveness
- * module is imported lazily to avoid a static adapter → coordinator cycle
- * (it imports `sessionIdFromRoleWorktreePath` from here); any lookup failure
- * (e.g. no DB in a bare adapter test) fails closed to "not eligible".
+ * NOT-1738 (repair round 2), NOT-1882: whether `holderPath` is this Dealer's
+ * own *finished* developer checkout — a `<sessionId>-developer` directory
+ * whose owning session is a developer session (for `expectedIssueId`, of
+ * exactly that issue) and is no longer running. Foreign/operator checkouts,
+ * reviewer checkouts, other issues' sessions and live sessions never
+ * qualify: publication must never reset a checkout the merge-conflict-sync
+ * protections would refuse to release.
+ *
+ * NOT-1882: eligibility is the DB session's ownership, NOT the parent
+ * directory's name. The managed layout roots worktrees at
+ * `<executionRoot>/worktrees/github.com/<owner>/<repo>` (see
+ * managed-repo.ts), whose parent basename is the repo name — requiring
+ * `.agent-dealer-worktrees` there made EVERY managed holder ineligible, so
+ * publication fell back to plumbing, moved HEAD, and stranded the managed
+ * holder's index at the old tree (the recurrence this ticket fixes). A
+ * candidate qualifies only when the DB ties it to this exact path: its
+ * recorded `worktreePath` is this holder, or it is the basename session
+ * with no path recorded yet (rows created before the path is stamped).
+ * The liveness module is imported lazily to avoid a static adapter →
+ * coordinator cycle (it imports `sessionIdFromRoleWorktreePath` from
+ * here); any lookup failure (e.g. no DB in a bare adapter test) fails
+ * closed to "not eligible".
  */
 async function isFinishedDealerDeveloperHolder(
   holderPath: string,
   expectedIssueId: string
 ): Promise<boolean> {
   if (!path.basename(holderPath).endsWith("-developer")) return false;
-  if (path.basename(path.dirname(holderPath)) !== WORKTREES_DIR_NAME) return false;
   try {
     const { listWorkerSessionsOwningWorktree } =
       await import("../coordinator/worktree-owner-liveness.js");
     const candidates = listWorkerSessionsOwningWorktree(holderPath);
     if (candidates.length === 0) return false;
     if (candidates.some((s) => s.status === "running")) return false;
-    return candidates.some((s) => s.role === "developer" && s.issueId === expectedIssueId);
+    const fromPath = sessionIdFromRoleWorktreePath(holderPath);
+    const real = tryRealpath(holderPath);
+    return candidates.some(
+      (s) =>
+        s.role === "developer" &&
+        s.issueId === expectedIssueId &&
+        ((s.worktreePath != null && tryRealpath(s.worktreePath) === real) ||
+          (s.id === fromPath && !s.worktreePath))
+    );
   } catch {
     return false;
   }
@@ -319,6 +338,319 @@ async function isFinishedDealerDeveloperHolder(
 async function indexTreeOf(holderPath: string): Promise<string | null> {
   return git(holderPath, ["write-tree"])
     .then((r) => r.stdout.trim(), () => null);
+}
+
+// ---------------------------------------------------------------------------
+// NOT-1882: Dealer-recorded stale-index leftovers.
+//
+// Prevention (NOT-1738) advances a provably finished, clean holder in place
+// with the branch ref, so no torn state arises. But a plumbing advance
+// (`update-ref`) still moves a branch ref whose holder could not be
+// advanced in place (snapshot ineligible for any reason) — and if that
+// holder was clean at the previous tip, its HEAD now reads the new tip
+// while its index and files still equal the OLD tree: staged inverses of
+// the published commit, indistinguishable by tree shape alone from a
+// deliberately staged revert. NOT-1738 round 3 removed the tree-equality
+// recovery heuristic for exactly that reason, and this ticket forbids
+// bringing it back.
+//
+// Instead, Dealer records the leftover ITSELF, before the ref moves: the
+// holder path, the branch, the issue, the old tree left behind, the
+// previous sha and the new sha — one JSON file per holder in the shared
+// git dir (`dealer-stale-index-leftovers/<sha256(holder path)>.json`).
+// Release (merge-conflict-sync's holder release; resolveDeveloperWorktree's
+// resume path) is allowed only when the holder's live state EXACTLY
+// matches that record — HEAD == recorded new sha, index tree == recorded
+// old tree, working tree == index (no unstaged changes, no untracked
+// files) — on top of each caller's own eligibility checks (this issue's
+// finished developer checkout, owner not live). The identical tree shape
+// with no record, or a record whose state has since diverged, is never
+// released: it keeps today's hold/salvage behaviour.
+
+export type StaleIndexLeftoverRecord = {
+  holderPath: string;
+  branch: string;
+  issueId: string;
+  previousSha: string;
+  newSha: string;
+  /** Tree the holder's index (and files) still equal after the ref moved. */
+  oldTree: string;
+};
+
+const STALE_INDEX_LEFTOVER_DIR = "dealer-stale-index-leftovers";
+
+async function gitCommonDirOf(anyPath: string): Promise<string | null> {
+  try {
+    const { stdout } = await git(anyPath, ["rev-parse", "--git-common-dir"]);
+    const resolved = stdout.trim();
+    if (!resolved) return null;
+    return path.isAbsolute(resolved) ? resolved : path.resolve(anyPath, resolved);
+  } catch {
+    return null;
+  }
+}
+
+function staleIndexLeftoverRecordPath(commonDir: string, holderPath: string): string {
+  const key = createHash("sha256").update(tryRealpath(holderPath)).digest("hex");
+  return path.join(commonDir, STALE_INDEX_LEFTOVER_DIR, `${key}.json`);
+}
+
+/** The Dealer-recorded leftover for `holderPath`, or null when Dealer holds none. */
+export async function readStaleIndexLeftoverRecord(opts: {
+  repo: string;
+  holderPath: string;
+}): Promise<StaleIndexLeftoverRecord | null> {
+  const commonDir = await gitCommonDirOf(opts.repo);
+  if (!commonDir) return null;
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(staleIndexLeftoverRecordPath(commonDir, opts.holderPath), "utf8")
+    ) as Partial<StaleIndexLeftoverRecord>;
+    if (
+      typeof parsed.holderPath !== "string" ||
+      typeof parsed.branch !== "string" ||
+      typeof parsed.issueId !== "string" ||
+      typeof parsed.previousSha !== "string" ||
+      typeof parsed.newSha !== "string" ||
+      typeof parsed.oldTree !== "string"
+    ) {
+      return null;
+    }
+    return parsed as StaleIndexLeftoverRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** Forget a holder's recorded leftover (after it was reset/released). Best-effort. */
+export async function clearStaleIndexLeftoverRecord(opts: {
+  repo: string;
+  holderPath: string;
+}): Promise<void> {
+  const commonDir = await gitCommonDirOf(opts.repo);
+  if (!commonDir) return;
+  try {
+    fs.rmSync(staleIndexLeftoverRecordPath(commonDir, opts.holderPath), { force: true });
+  } catch {
+    // A leftover record for a checkout that no longer matches is inert.
+  }
+}
+
+/**
+ * NOT-1882: record the leftover Dealer is about to create by moving
+ * `branch` from `previousSha` to `newSha` with plumbing — but only when the
+ * attached holder is provably in the exact pre-move shape that produces
+ * the stale-index state: HEAD at `previousSha`, index tree == HEAD tree,
+ * working tree clean (== index). Eligibility (finished/this-issue/not
+ * live) is deliberately NOT required here: the record alone never
+ * authorises release — every release path re-verifies it — and a holder
+ * whose snapshot failed for a transient reason (live at publication,
+ * DB lookup failure) is exactly the one that needs the record once it is
+ * finished. A dirty holder records nothing: its index is genuine work
+ * Dealer must preserve, and its post-move state can never match a record.
+ *
+ * Written BEFORE the ref moves, so a crash between the two still leaves
+ * the record (inert while HEAD != newSha). A failed write after the
+ * candidate shape was proven throws, so the caller aborts the plumbing
+ * advance rather than tearing the holder without a record.
+ */
+async function recordStaleIndexLeftoverIfCandidate(opts: {
+  repo: string;
+  branch: string;
+  previousSha: string;
+  newSha: string;
+  expectedIssueId: string;
+}): Promise<void> {
+  const holder = await findWorktreeForBranch(opts.repo, opts.branch).catch(() => null);
+  if (!holder || !fs.existsSync(holder)) return;
+  const head = await revParseHead(holder).catch(() => null);
+  if (head !== opts.previousSha) return;
+  const indexTree = await indexTreeOf(holder);
+  const headTree = await git(holder, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (!indexTree || !headTree || indexTree !== headTree) return;
+  if (!(await isWorktreeClean(holder).catch(() => false))) return;
+  const commonDir = await gitCommonDirOf(opts.repo);
+  if (!commonDir) {
+    throw new Error(
+      `could not locate the shared git directory to record the stale-index leftover for ${opts.branch} at ${holder}`
+    );
+  }
+  const record: StaleIndexLeftoverRecord = {
+    holderPath: tryRealpath(holder),
+    branch: opts.branch,
+    issueId: opts.expectedIssueId,
+    previousSha: opts.previousSha,
+    newSha: opts.newSha,
+    oldTree: indexTree,
+  };
+  const file = staleIndexLeftoverRecordPath(commonDir, holder);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // best-effort cleanup of the temp file
+    }
+    throw new Error(
+      `recording the stale-index leftover for ${opts.branch} at ${holder} failed (${(err as Error).message}); refusing to move the branch ref out from under the checkout without a record`
+    );
+  }
+}
+
+/**
+ * NOT-1882: advance `refs/heads/<branch>` with plumbing, recording a
+ * stale-index leftover first when the attached holder is in the exact
+ * clean-at-previous-tip shape (see {@link recordStaleIndexLeftoverIfCandidate}).
+ * With no previous sha there is no holder state to strand.
+ */
+async function advanceBranchRefWithLeftoverRecord(opts: {
+  repo: string;
+  branch: string;
+  previousSha: string | null;
+  newSha: string;
+  expectedIssueId: string;
+}): Promise<void> {
+  if (opts.previousSha !== null) {
+    await recordStaleIndexLeftoverIfCandidate({
+      repo: opts.repo,
+      branch: opts.branch,
+      previousSha: opts.previousSha,
+      newSha: opts.newSha,
+      expectedIssueId: opts.expectedIssueId,
+    });
+    await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.newSha, opts.previousSha]);
+  } else {
+    await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.newSha]);
+  }
+}
+
+/** Working tree == index: no unstaged changes and no untracked (non-ignored) files. */
+async function workingTreeMatchesIndex(holderPath: string): Promise<boolean> {
+  try {
+    await git(holderPath, ["--no-optional-locks", "diff", "--quiet"]);
+  } catch {
+    return false;
+  }
+  try {
+    const { stdout } = await git(holderPath, [
+      "--no-optional-locks",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    return stdout.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+export type StaleIndexLeftoverMatch =
+  | { matched: true; record: StaleIndexLeftoverRecord }
+  | { matched: false; reason: string };
+
+/**
+ * NOT-1882: whether `holderPath`'s CURRENT state exactly matches the
+ * leftover Dealer recorded for it — record exists for this branch (and
+ * issue, when given), HEAD == recorded new sha, index tree == recorded
+ * old tree, working tree == index. Read-only; eligibility beyond the
+ * record (finished checkout of this issue, owner not live) is each
+ * caller's own check.
+ */
+export async function matchRecordedStaleIndexLeftover(opts: {
+  repo: string;
+  holderPath: string;
+  branch: string;
+  issueId?: string;
+}): Promise<StaleIndexLeftoverMatch> {
+  const record = await readStaleIndexLeftoverRecord({ repo: opts.repo, holderPath: opts.holderPath });
+  if (!record) {
+    return { matched: false, reason: "Dealer holds no stale-index leftover record for this checkout" };
+  }
+  if (record.branch !== opts.branch) {
+    return { matched: false, reason: `the recorded leftover is for branch ${record.branch}, not ${opts.branch}` };
+  }
+  if (opts.issueId !== undefined && record.issueId !== opts.issueId) {
+    return { matched: false, reason: "the recorded leftover belongs to a different issue" };
+  }
+  if (record.holderPath !== tryRealpath(opts.holderPath)) {
+    return { matched: false, reason: "the recorded leftover is for a different checkout path" };
+  }
+  const head = await revParseHead(opts.holderPath).catch(() => null);
+  if (head !== record.newSha) {
+    return {
+      matched: false,
+      reason: `HEAD ${head ? shortSha(head) : "(unreadable)"} is not the recorded new sha ${shortSha(record.newSha)}`,
+    };
+  }
+  const indexTree = await indexTreeOf(opts.holderPath);
+  if (indexTree !== record.oldTree) {
+    return { matched: false, reason: "the index tree is no longer the recorded old tree" };
+  }
+  if (!(await workingTreeMatchesIndex(opts.holderPath))) {
+    return { matched: false, reason: "the working tree no longer equals the recorded index" };
+  }
+  return { matched: true, record };
+}
+
+/**
+ * NOT-1882: bring a holder whose state exactly matches its Dealer-recorded
+ * leftover to the recorded tip (`git reset --hard HEAD`, HEAD already being
+ * the recorded new sha) and forget the record. Caller MUST hold
+ * `withRepoLock(repo)` — this runs under the same lock as the callers'
+ * eligibility checks (merge-conflict-sync's release; resolveDeveloper-
+ * worktree's whole resolution). The exact-match re-verification inside the
+ * lock is what makes the reset safe: the only content it discards is the
+ * recorded old tree itself, byte-for-byte, with nothing staged, unstaged
+ * or untracked on top of it. Ignored files colliding with the new tree
+ * still refuse (fail closed, as in {@link advanceCleanBranchHolder}).
+ */
+export async function resetRecordedStaleIndexLeftoverToTip(opts: {
+  repo: string;
+  holderPath: string;
+  branch: string;
+  issueId?: string;
+}): Promise<{ ok: true; record: StaleIndexLeftoverRecord } | { ok: false; reason: string }> {
+  const match = await matchRecordedStaleIndexLeftover(opts);
+  if (!match.matched) return { ok: false, reason: match.reason };
+  const { record } = match;
+  if (await untrackedConflictsWithTree(opts.holderPath, record.newSha)) {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} has untracked or ignored files the recorded tip ${shortSha(record.newSha)} would overwrite`,
+    };
+  }
+  try {
+    await git(opts.holderPath, ["reset", "--hard", "-q", "HEAD"]);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `resetting the checkout at ${opts.holderPath} to its recorded tip ${shortSha(record.newSha)} failed: ${(err as Error).message}`,
+    };
+  }
+  const headAfter = await revParseHead(opts.holderPath).catch(() => null);
+  const indexTree = await indexTreeOf(opts.holderPath);
+  const headTree = await git(opts.holderPath, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (headAfter !== record.newSha || !indexTree || indexTree !== headTree) {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} does not verify at its recorded tip ${shortSha(record.newSha)} after the reset`,
+    };
+  }
+  if (!(await isWorktreeClean(opts.holderPath).catch(() => false))) {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} is not clean after resetting it to its recorded tip`,
+    };
+  }
+  await clearStaleIndexLeftoverRecord({ repo: opts.repo, holderPath: opts.holderPath });
+  return { ok: true, record };
 }
 
 /**
@@ -394,6 +726,12 @@ type CleanBranchHolder = { path: string; oldTree: string; expectedIssueId: strin
  * branch ref away from the holder's index in the first place. Anything that
  * is not provably the clean shape snapshots null and is never touched:
  * genuine staged/unstaged edits survive the advance exactly as found.
+ *
+ * NOT-1882: when a null-snapshot holder was nevertheless clean at the
+ * previous tip (ineligible only for the finished-holder proof), the
+ * plumbing advance records its exact leftover before moving the ref
+ * ({@link recordStaleIndexLeftoverIfCandidate}) — release later keys on
+ * that Dealer-written record, never on tree shape alone.
  */
 async function snapshotCleanBranchHolder(opts: {
   repo: string;
@@ -690,7 +1028,15 @@ export async function fastForwardLocalBranchToSha(opts: {
         // working files move together or not at all.
         await advanceCleanBranchHolder(holder, opts.sha);
       } else {
-        await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.sha, localSha]);
+        // Plumbing moves the ref alone; record a clean holder's exact
+        // leftover first so a later release can recognise it (NOT-1882).
+        await advanceBranchRefWithLeftoverRecord({
+          repo: opts.repo,
+          branch: opts.branch,
+          previousSha: localSha,
+          newSha: opts.sha,
+          expectedIssueId: opts.expectedIssueId,
+        });
       }
       return true;
     } catch {
@@ -2263,10 +2609,16 @@ export async function importRunnerAttemptRef(opts: {
               });
         if (cleanHolder) {
           await advanceCleanBranchHolder(cleanHolder, observedSha);
-        } else if (previousRealBranchSha !== null) {
-          await git(opts.repo, ["update-ref", realRef, observedSha, previousRealBranchSha]);
         } else {
-          await git(opts.repo, ["update-ref", realRef, observedSha]);
+          // Plumbing moves the ref alone; record a clean holder's exact
+          // leftover first so a later release can recognise it (NOT-1882).
+          await advanceBranchRefWithLeftoverRecord({
+            repo: opts.repo,
+            branch: opts.realBranch,
+            previousSha: previousRealBranchSha,
+            newSha: observedSha,
+            expectedIssueId: opts.expectedIssueId,
+          });
         }
       } catch (err) {
         return reject(
@@ -2480,7 +2832,15 @@ export async function adoptRunnerAttemptRef(opts: {
         if (cleanHolder) {
           await advanceCleanBranchHolder(cleanHolder, mergeSha);
         } else {
-          await git(opts.repo, ["update-ref", realRef, mergeSha, realTip]);
+          // Plumbing moves the ref alone; record a clean holder's exact
+          // leftover first so a later release can recognise it (NOT-1882).
+          await advanceBranchRefWithLeftoverRecord({
+            repo: opts.repo,
+            branch: opts.realBranch,
+            previousSha: realTip,
+            newSha: mergeSha,
+            expectedIssueId: opts.expectedIssueId,
+          });
         }
       } catch (err) {
         return {
@@ -2917,6 +3277,31 @@ export async function resolveDeveloperWorktree(opts: {
       let state = await inspectLeftoverWorktree(existing);
       let salvage: PredecessorSalvage | undefined;
       let salvageFailure: string | null = null;
+      // NOT-1882: a dirty leftover whose state EXACTLY matches a leftover
+      // Dealer itself recorded (its own branch advance moved HEAD to the
+      // new tip and left index/files at the old tree) is reset to the tip
+      // instead of being salvaged — a `wip: resume salvage` commit here
+      // would revert the published commits. Eligibility beyond the record
+      // is already proven above: under the managed root, owner proven
+      // dead (`deadPredecessor`). A reset that refuses (state diverged
+      // since the match) falls through to today's salvage untouched.
+      // This whole resolution already holds the repo lock the reset
+      // requires.
+      if (state === "dirty_or_unpushed" && deadPredecessor) {
+        const leftover = await matchRecordedStaleIndexLeftover({
+          repo: opts.repo,
+          holderPath: existing,
+          branch: opts.branchName,
+        });
+        if (leftover.matched) {
+          const reset = await resetRecordedStaleIndexLeftoverToTip({
+            repo: opts.repo,
+            holderPath: existing,
+            branch: opts.branchName,
+          });
+          if (reset.ok) state = await inspectLeftoverWorktree(existing);
+        }
+      }
       if (state === "dirty_or_unpushed" && deadPredecessor) {
         const salvaged = await salvagePredecessorWorktree(existing, opts.branchName);
         if (salvaged.ok) {
