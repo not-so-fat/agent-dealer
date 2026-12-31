@@ -80,6 +80,7 @@ import type {
   DeveloperSpawnResult,
   ReviewerSpawn,
 } from "./spawn.js";
+import { BROWSER_TOOL_REQUIREMENT, VISUAL_QA_DIR_NAME } from "./visual-qa.js";
 
 const runGit = promisify(execFile);
 
@@ -631,7 +632,7 @@ function runnerTempRefContract(job: RunnerJobV1): string {
     throw new RunnerVerificationUnsupportedError();
   }
   if (job.jobProfile === "edit") {
-    return [
+    const lines = [
       "",
       "---",
       "Runner attempt contract:",
@@ -639,7 +640,19 @@ function runnerTempRefContract(job: RunnerJobV1): string {
       `- On successful completion the Runner node publishes your HEAD to exactly ${job.ref} through its fenced credential; do not push any ref yourself.`,
       "- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.",
       "- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
-    ].join("\n");
+    ];
+    // NOT-1847: a gated UI developer job's screenshots return on the temp
+    // ref as ONE transport commit on top of the final code commit,
+    // containing only the captured PNGs. The coordinator strips it at
+    // import (pushed head = code HEAD, tree carries no visual path) and
+    // extracts the PNGs for validation/reviewer staging. The receipt
+    // names the CODE commit beneath the transport commit.
+    if (job.requires?.includes(BROWSER_TOOL_REQUIREMENT)) {
+      lines.push(
+        `- Visual QA transport (only when you capture screenshots for a verified receipt): after your final code commit, capture the PNGs under ${VISUAL_QA_DIR_NAME}/ at that HEAD, then make ONE additional transport commit containing ONLY those PNG files (\`git add -f ${VISUAL_QA_DIR_NAME}/<name>.png ...\` and commit it) on top of the code commit. Name the CODE commit (the parent of the transport commit) as \`head:\` in your Visual QA receipt, not the transport commit. The coordinator strips the transport commit before push, so screenshots never land in the PR branch.`
+      );
+    }
+    return lines.join("\n");
   }
   return [
     "",
@@ -2515,6 +2528,153 @@ export type RunnerRefImportOutcome =
   | { ok: true; sha: string; ref: string; cleanupError: string | null }
   | { ok: false; reason: string };
 
+// ---------------------------------------------------------------------------
+// NOT-1847: visual-QA transport commit on the fenced temp ref. A gated UI
+// developer attempt captures PNGs under `.agent-dealer-visual-qa/` at its
+// final code commit, then adds ONE transport commit containing only those
+// PNGs (see runnerTempRefContract). The temp ref is the return channel
+// Dealer already fetches on both transports. At import the coordinator
+// strips that commit — the branch head becomes the code commit (or, in
+// adoption-merge cases, a rewrite of the adopted commit with the visual
+// tree entries removed) — and extracts the PNG blobs into the worktree's
+// transient visual dir so collection validates them exactly as local
+// files. Screenshots committed into code commits (visual paths in the
+// code tree) refuse the import instead of publishing.
+// ---------------------------------------------------------------------------
+
+const VISUAL_TRANSPORT_MAX_BLOB_BYTES = 64 * 1024 * 1024;
+
+interface VisualQaTreeEntry {
+  mode: string;
+  oid: string;
+  path: string;
+}
+
+interface VisualQaTransportBlob {
+  path: string;
+  mode: string;
+  bytes: Buffer | null;
+}
+
+async function visualQaTreeEntries(repoPath: string, commit: string): Promise<VisualQaTreeEntry[]> {
+  const { stdout } = await runGit("git", ["ls-tree", "-r", "-z", commit, "--", VISUAL_QA_DIR_NAME], {
+    cwd: repoPath,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const entries: VisualQaTreeEntry[] = [];
+  for (const record of String(stdout).split("\0")) {
+    if (!record) continue;
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, , oid] = record.slice(0, tab).split(" ");
+    if (mode && oid) entries.push({ mode, oid, path: record.slice(tab + 1) });
+  }
+  return entries;
+}
+
+/** The code-commit parent when `headSha` is a transport-shaped commit:
+ * single parent, and its diff adds only files under the visual dir. */
+async function visualQaTransportParent(repoPath: string, headSha: string): Promise<string | null> {
+  const { stdout } = await runGit("git", ["rev-list", "--parents", "-n", "1", headSha], {
+    cwd: repoPath,
+    encoding: "utf8",
+  });
+  const parts = String(stdout).trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const parent = parts[1]!;
+  const { stdout: diff } = await runGit(
+    "git",
+    ["diff", "--name-status", "-z", "--no-renames", parent, headSha],
+    { cwd: repoPath, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }
+  );
+  const tokens = String(diff).split("\0").filter(Boolean);
+  if (tokens.length < 2 || tokens.length % 2 !== 0) return null;
+  for (let i = 0; i < tokens.length; i += 2) {
+    if (tokens[i] !== "A" || !tokens[i + 1]!.startsWith(`${VISUAL_QA_DIR_NAME}/`)) return null;
+  }
+  return parent;
+}
+
+async function readVisualQaTransportBlobs(
+  repoPath: string,
+  entries: VisualQaTreeEntry[]
+): Promise<VisualQaTransportBlob[]> {
+  const blobs: VisualQaTransportBlob[] = [];
+  for (const entry of entries) {
+    let bytes: Buffer | null = null;
+    try {
+      const { stdout: sizeOut } = await runGit("git", ["cat-file", "-s", entry.oid], {
+        cwd: repoPath,
+        encoding: "utf8",
+      });
+      const size = Number(String(sizeOut).trim());
+      if (Number.isFinite(size) && size <= VISUAL_TRANSPORT_MAX_BLOB_BYTES) {
+        bytes = await new Promise<Buffer>((resolve, reject) => {
+          execFile(
+            "git",
+            ["cat-file", "blob", entry.oid],
+            { cwd: repoPath, encoding: "buffer", maxBuffer: VISUAL_TRANSPORT_MAX_BLOB_BYTES + 1024 * 1024 },
+            (err, stdout) => (err ? reject(err) : resolve(Buffer.from(stdout as unknown as Buffer)))
+          );
+        });
+      }
+    } catch {
+      bytes = null;
+    }
+    blobs.push({ path: entry.path, mode: entry.mode, bytes });
+  }
+  return blobs;
+}
+
+/** Rewrite `commitSha` with the visual dir removed from its tree
+ * (parents preserved). Used only when adoption merged the transport
+ * head, so the imported sha is not itself the transport commit. */
+async function stripVisualDirFromCommit(repoPath: string, commitSha: string): Promise<string | null> {
+  const { stdout } = await runGit("git", ["rev-list", "--parents", "-n", "1", commitSha], {
+    cwd: repoPath,
+    encoding: "utf8",
+  });
+  const parts = String(stdout).trim().split(/\s+/).filter(Boolean);
+  if (parts.length < 2) return null;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visual-strip-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, "index") };
+    await runGit("git", ["read-tree", commitSha], { cwd: repoPath, encoding: "utf8", env });
+    await runGit("git", ["rm", "-r", "--cached", "--ignore-unmatch", "--quiet", "--", VISUAL_QA_DIR_NAME], {
+      cwd: repoPath,
+      encoding: "utf8",
+      env,
+    });
+    const { stdout: treeOut } = await runGit("git", ["write-tree"], { cwd: repoPath, encoding: "utf8", env });
+    const tree = String(treeOut).trim();
+    if (!/^[0-9a-f]{40}$/.test(tree)) return null;
+    const args = ["-c", "user.name=Agent Dealer", "-c", "user.email=agent-dealer@localhost", "commit-tree", tree];
+    for (const parent of parts.slice(1)) args.push("-p", parent);
+    args.push("-m", "Agent Dealer: strip visual QA transport");
+    const { stdout: shaOut } = await runGit("git", args, { cwd: repoPath, encoding: "utf8", env });
+    const sha = String(shaOut).trim().toLowerCase();
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function writeVisualQaTransportBlobs(worktreePath: string, blobs: VisualQaTransportBlob[]): void {
+  for (const blob of blobs) {
+    if (!blob.bytes) continue;
+    const rel = blob.path.slice(VISUAL_QA_DIR_NAME.length + 1);
+    if (!rel || rel.split("/").includes("..")) continue;
+    const dest = path.join(worktreePath, VISUAL_QA_DIR_NAME, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.rmSync(dest, { force: true });
+    // A symlinked transport entry is recreated as a symlink so the
+    // collector rejects it exactly as a local symlink.
+    if (blob.mode === "120000") fs.symlinkSync(blob.bytes.toString("utf8"), dest);
+    else fs.writeFileSync(dest, blob.bytes);
+  }
+}
+
 /**
  * NOT-1302 coordinator side of a successful remote attempt: import the
  * worker's fenced temporary ref into the resolved checkout (NOT-1301
@@ -2564,20 +2724,103 @@ export async function importSpawnedRunnerRef(opts: {
   if (!imported.ok) {
     return { ok: false, reason: `runner attempt import rejected (${imported.code}): ${imported.reason}` };
   }
+  // NOT-1847: strip a visual-QA transport commit and extract its PNGs (see
+  // the transport helpers above). The branch returns to the code head —
+  // screenshots never enter the PR branch's commits — and the extracted
+  // files land in the worktree's transient visual dir for collection.
+  const repoPath = opts.checkout.repoPath;
+  const realRef = `refs/heads/${opts.realBranch}`;
+  let effectiveSha = imported.sha;
+  let transportBlobs: VisualQaTransportBlob[] = [];
+  const rollbackImport = async (): Promise<void> => {
+    const prev = imported.previousRealBranchSha;
+    const baseSha: string = runner.baseSha as string;
+    try {
+      if (prev) await runGit("git", ["update-ref", realRef, prev, imported.sha], { cwd: repoPath, encoding: "utf8" });
+      else await runGit("git", ["update-ref", "-d", realRef], { cwd: repoPath, encoding: "utf8" });
+    } catch {
+      // Best-effort: the rejection below still fails the attempt closed.
+    }
+    if (opts.worktreePath) {
+      try {
+        await runGit("git", ["reset", "--hard", prev ?? baseSha], { cwd: opts.worktreePath, encoding: "utf8" });
+        await runGit("git", ["clean", "-fd"], { cwd: opts.worktreePath, encoding: "utf8" });
+      } catch {
+        // The worktree is left for the retry/successor to converge.
+      }
+    }
+  };
+  try {
+    const headSha = runner.headSha.toLowerCase();
+    const transportParent = await visualQaTransportParent(repoPath, headSha).catch(() => null);
+    const codeVisual = await visualQaTreeEntries(repoPath, transportParent ?? headSha).catch(() => []);
+    if (codeVisual.length > 0) {
+      await rollbackImport();
+      return {
+        ok: false,
+        reason: `runner attempt import rejected (visual_qa_in_head): imported head contains ${VISUAL_QA_DIR_NAME}/ paths in code commits; refusing to publish screenshots`,
+      };
+    }
+    if (transportParent) {
+      const entries = await visualQaTreeEntries(repoPath, headSha).catch(() => []);
+      transportBlobs = await readVisualQaTransportBlobs(repoPath, entries);
+      if (imported.integrated === "fast_forward" && imported.sha === headSha) {
+        effectiveSha = transportParent;
+      } else {
+        const stripped = await stripVisualDirFromCommit(repoPath, imported.sha).catch(() => null);
+        if (!stripped) {
+          await rollbackImport();
+          return {
+            ok: false,
+            reason: `runner attempt import rejected (visual_qa_in_head): could not strip the visual QA transport from the adopted head; refusing to publish screenshots`,
+          };
+        }
+        effectiveSha = stripped;
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[dealer] visual QA transport analysis failed for ${opts.issueId}: ${err instanceof Error ? err.message : String(err)}`
+    );
+    effectiveSha = imported.sha;
+    transportBlobs = [];
+  }
   if (opts.worktreePath) {
     try {
-      await runGit("git", ["reset", "--hard", imported.sha], { cwd: opts.worktreePath, encoding: "utf8" });
+      await runGit("git", ["reset", "--hard", effectiveSha], { cwd: opts.worktreePath, encoding: "utf8" });
+      // The worktree may not hold the real branch (detached holder): move
+      // the branch ref itself to the stripped head when it still points
+      // at the unstripped import.
+      if (effectiveSha !== imported.sha) {
+        const branchNow = await runGit("git", ["rev-parse", realRef], { cwd: repoPath, encoding: "utf8" })
+          .then((r) => String(r.stdout).trim().toLowerCase())
+          .catch(() => null);
+        if (branchNow === imported.sha) {
+          await runGit("git", ["update-ref", realRef, effectiveSha, imported.sha], {
+            cwd: repoPath,
+            encoding: "utf8",
+          });
+        }
+      }
       await runGit("git", ["clean", "-fd"], { cwd: opts.worktreePath, encoding: "utf8" });
+      if (transportBlobs.length > 0) writeVisualQaTransportBlobs(opts.worktreePath, transportBlobs);
     } catch (err) {
       return {
         ok: false,
-        reason: `imported ${imported.sha.slice(0, 7)} onto ${opts.realBranch} but the worktree did not converge: ${err instanceof Error ? err.message : String(err)}`,
+        reason: `imported ${effectiveSha.slice(0, 7)} onto ${opts.realBranch} but the worktree did not converge: ${err instanceof Error ? err.message : String(err)}`,
       };
+    }
+  } else if (effectiveSha !== imported.sha) {
+    try {
+      await runGit("git", ["update-ref", realRef, effectiveSha, imported.sha], { cwd: repoPath, encoding: "utf8" });
+    } catch {
+      // No worktree to converge; the branch move is best-effort here and
+      // the returned sha still names the stripped head.
     }
   }
   // Record the verified branch advance before deleting the only remote
   // evidence of this job. A successor can now publish without the temp ref.
-  mergeSessionMetadata(opts.sessionId, { runnerJobId: runner.jobId, runnerImportedSha: imported.sha });
+  mergeSessionMetadata(opts.sessionId, { runnerJobId: runner.jobId, runnerImportedSha: effectiveSha });
   const cleanup = await cleanupRunnerAttemptForCheckout({
     checkout: opts.checkout,
     remote: opts.remote,
@@ -2585,7 +2828,7 @@ export async function importSpawnedRunnerRef(opts: {
   });
   return {
     ok: true,
-    sha: imported.sha,
+    sha: effectiveSha,
     ref: runner.ref,
     // Cleanup is idempotent housekeeping after a durable import; a failure
     // leaves the temp ref for inspection/recovery, never un-imports work.

@@ -3080,15 +3080,15 @@ export async function runDeveloperEffect(
       });
     }
 
-    // NOT-381: collect the structured Visual QA receipt against the just-pushed
-    // head, before the checks wait. Accepted screenshots move to Dealer-owned
-    // storage and the transient worktree directory is removed; a rejection is
-    // persisted loudly but never blocks the handoff — visual QA is evidence
-    // for review, not a gate, so a bad receipt must not burn another round.
-    // NOT-1822: a Runner attempt (`spawned.runner` set) returns only its
-    // fenced temp git ref, so node-captured PNGs under the git-excluded
-    // `.agent-dealer-visual-qa/` cannot reach this worktree; collection
-    // degrades that receipt to explicit `unavailable` for the reviewer.
+    // NOT-381/NOT-1847: collect the structured Visual QA receipt against the
+    // just-pushed head, before the checks wait. Accepted screenshots move
+    // to Dealer-owned storage and the transient worktree directory is
+    // removed; a rejection is persisted loudly but never blocks the
+    // handoff — visual QA is evidence for review, not a gate, so a bad
+    // receipt must not burn another round. A Runner attempt's PNGs rode
+    // the temp-ref transport commit and were extracted into this
+    // worktree at import (the transport commit itself was stripped); a
+    // named PNG that did not return degrades to explicit `unavailable`.
     try {
       const visual = collectDeveloperVisualQa({
         issueId: issue.id,
