@@ -23,6 +23,7 @@ import {
   type ParsedVisualQaReceipt,
   type VisualQaRecord,
 } from "./visual-qa.js";
+import { checkMuseVisualQa } from "../adapters/muse-visual-qa.js";
 
 const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
@@ -112,6 +113,79 @@ test("NOT-1822: capable section drives the node browser tools instead of a shell
   assert.match(text, /capability:/);
   assert.match(text, /Visual QA: not_required/);
   assert.doesNotMatch(text, /--yolo/);
+});
+
+// NOT-1802: capable runtimes reuse the Playwright headless-shell resolver.
+// With a fake cache holding two revisions, the prompt names the newest (1260)
+// binary and its launch flags; with no cache and no override it keeps today's
+// probe / unavailable wording.
+test("NOT-1802: capable prompt names the newest resolved headless shell and its flags", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visualqa-capable-home-"));
+  try {
+    let newest = "";
+    for (const version of ["1255", "1260"]) {
+      const binary = path.join(
+        home,
+        ".cache",
+        "ms-playwright",
+        `chromium_headless_shell-${version}`,
+        "chrome-headless-shell-linux64",
+        "chrome-headless-shell"
+      );
+      fs.mkdirSync(path.dirname(binary), { recursive: true });
+      fs.writeFileSync(binary, "fake-shell");
+      newest = binary;
+    }
+    const status = checkMuseVisualQa({ env: { HOME: home } });
+    assert.equal(status.usable, true);
+    assert.equal(status.binary, newest);
+    const text = capableDeveloperVisualQaPromptSection(status).join("\n");
+    assert.ok(text.includes(`'${newest}'`), "prompt shell-quotes the 1260 binary");
+    assert.doesNotMatch(text, /chromium_headless_shell-1255/);
+    // A resolved path containing spaces (or a quote) must be shell-quoted so
+    // the suggested probe command can actually launch it.
+    const spaced = "/tmp/with space/chrome-headless-shell's";
+    const spacedText = capableDeveloperVisualQaPromptSection({ ...status, binary: spaced }).join("\n");
+    assert.ok(
+      spacedText.includes(`'/tmp/with space/chrome-headless-shell'\\''`) && spacedText.includes("' --screenshot="),
+      "prompt shell-quotes a binary path containing spaces/quotes"
+    );
+    assert.match(text, /--screenshot=\/tmp\/dealer-visual-probe\.png/);
+    assert.match(text, /--window-size=\d+,\d+/);
+    assert.match(text, /about:blank/);
+    assert.match(text, /ONE bounded capability probe/);
+    // Round-7 repair: the resolved shell is a worker-usable fallback, not a
+    // coordinator-only diagnostic. When node browser tools are absent the
+    // builder must be told to run the shell itself to capture screenshots.
+    assert.doesNotMatch(text, /Coordinator diagnostic only/);
+    assert.doesNotMatch(text, /do not run in the worker/);
+    assert.doesNotMatch(text, /Never fall back to a shell launch/);
+    assert.match(text, /fall back to the (?:coordinator-)?resolved headless shell/i);
+    assert.match(text, /run ONE bounded capability probe/);
+    assert.ok(
+      text.includes("--screenshot=.agent-dealer-visual-qa/<name>.png"),
+      "prompt names a capture command using the resolved shell into the visual-QA dir"
+    );
+    assert.match(text, /browser tools are not offered or not reachable/);
+    assert.match(text, /instead of reporting `unavailable` solely/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("NOT-1802: capable prompt with no shell keeps today's probe and unavailable wording", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visualqa-capable-empty-"));
+  try {
+    const status = checkMuseVisualQa({ env: { HOME: home }, exists: () => false });
+    assert.equal(status.usable, false);
+    const text = capableDeveloperVisualQaPromptSection(status).join("\n");
+    assert.match(text, /chromium --headless --screenshot=\/tmp\/dealer-visual-probe\.png --window-size=800,600 about:blank/);
+    assert.match(text, /Record `unavailable` with the concrete failed capability/);
+    assert.match(text, /never a gate on the ticket/);
+    assert.match(text, /Visual QA: unavailable/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 // NOT-1822 payload gate: a UI developer job on a capable runtime requests the

@@ -1394,6 +1394,153 @@ test("the same unavailable command under an [agent]/[operator] criterion, or no 
   }
 });
 
+test("NOT-1802: a report whose only unavailable command is the browser probe holds naming the visual criterion, its viewports and the head — never the probe command", () => {
+  const probe = "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank";
+  const report = unavailableReport([{ command: probe, summary: "chromium binary is not installed" }]);
+  const criterion =
+    "- [ ] Capture screenshots of the quest board at 1440×900 and 390×844 for the tack panel [ci]";
+  const decision = evaluate(report, { acceptanceCriteria: criterion });
+  assert.equal(decision.kind, "hold");
+  if (decision.kind === "hold") {
+    assert.ok(decision.unavailable, "hold is an operator_verification hold");
+    assert.equal(decision.unavailable.headSha, HEAD);
+    assert.match(decision.question, /1440/);
+    assert.match(decision.question, /390/);
+    assert.match(decision.question, /844/);
+    assert.ok(decision.question.includes(HEAD), "question names the exact head");
+    assert.match(decision.question, /screenshot/i);
+    assert.doesNotMatch(decision.question, /chromium --headless/);
+    assert.doesNotMatch(decision.reason, /chromium --headless/);
+    assert.doesNotMatch(
+      decision.unavailable.commands.map((c) => c.command).join("; "),
+      /chromium --headless/
+    );
+  }
+  // Two visual [ci] criteria, one viewport each: the hold must collect
+  // viewports across BOTH before falling back — never stop at the first size.
+  const split = evaluate(report, {
+    acceptanceCriteria: [
+      "- [ ] Capture a screenshot at 1440×900 of the board [ci]",
+      "- [ ] Capture a screenshot at 390×844 of the tack panel [ci]",
+    ].join("\n"),
+  });
+  assert.equal(split.kind, "hold");
+  if (split.kind === "hold") {
+    assert.match(split.question, /1440x900/, "hold names the first criterion's viewport");
+    assert.match(split.question, /390x844/, "hold names the second criterion's viewport");
+    assert.match(split.question, /board/, "hold names the first criterion's capture target");
+    assert.match(split.question, /tack panel/, "hold names the second criterion's capture target");
+    assert.ok(split.question.includes(HEAD), "hold names the exact head");
+    assert.doesNotMatch(split.question, /chromium --headless/);
+  }
+  // No visual criterion on the ticket: the default viewports are named instead.
+  const fallback = evaluate(report, {});
+  assert.equal(fallback.kind, "hold");
+  if (fallback.kind === "hold") {
+    assert.match(fallback.question, /1440x900/);
+    assert.match(fallback.question, /390x800/);
+    assert.ok(fallback.question.includes(HEAD));
+    assert.doesNotMatch(fallback.question, /chromium --headless/);
+  }
+  // A real app capture that reuses the probe's output path is NOT a probe:
+  // distinguished by its target (the app URL, not about:blank), it keeps the
+  // ordinary unavailable-command hold naming the exact command.
+  const realCapture =
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 http://127.0.0.1:5173/board";
+  const realSummary = "browser unavailable in the sandbox";
+  const real = evaluate(unavailableReport([{ command: realCapture, summary: realSummary }]), {
+    acceptanceCriteria: criterion,
+  });
+  assert.equal(real.kind, "hold");
+  if (real.kind === "hold") {
+    assert.equal(
+      real.question,
+      `Operator round held: the sandbox cannot run local validation command(s) ` +
+        `${realCapture} (${realSummary}) at head ${HEAD}. ` +
+        `Run each command at head ${HEAD} outside the sandbox and paste the output ` +
+        `to verify, waive it with a reason, or request another repair round.`
+    );
+    assert.deepEqual(real.unavailable, {
+      commands: [{ command: realCapture, summary: realSummary }],
+      headSha: HEAD,
+    });
+  }
+  // Same output path, real-app targets in other shapes (relative file path,
+  // space-separated screenshot output, bare hostname): still NOT probes —
+  // the probe is distinguished by its about:blank target alone, so each
+  // keeps the ordinary hold naming the exact command.
+  for (const realCapture of [
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 dist/index.html",
+    "chromium --headless --screenshot /tmp/dealer-visual-probe.png --window-size=1440,900 ./dist/index.html",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 example.com/board",
+    // Real-app URL reusing the probe output path: never a probe, even when
+    // the command also runs the about:blank probe (chained or extra target).
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 http://localhost:5173/board",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 about:blank http://127.0.0.1:5173/board",
+    // Target shapes with no scheme/path marks that a target-like heuristic
+    // used to let through beside about:blank: a plain word, a shell
+    // variable, a --url= flag value, a target before the flags, and a real
+    // capture chained after the probe. Any positional other than
+    // about:blank is a real target — fail closed.
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 about:blank board",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 about:blank $APP_URL",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 --url=example.com/board about:blank",
+    "chromium dist/index.html --headless --screenshot=/tmp/dealer-visual-probe.png about:blank",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png about:blank && chromium --headless --screenshot=/tmp/dealer-visual-probe.png board",
+  ]) {
+    const decision = evaluate(unavailableReport([{ command: realCapture, summary: realSummary }]), {
+      acceptanceCriteria: criterion,
+    });
+    assert.equal(decision.kind, "hold", realCapture);
+    if (decision.kind === "hold") {
+      assert.ok(
+        decision.question.includes(realCapture),
+        `ordinary hold names the exact real-capture command: ${realCapture}`
+      );
+      assert.deepEqual(decision.unavailable, {
+        commands: [{ command: realCapture, summary: realSummary }],
+        headSha: HEAD,
+      });
+    }
+  }
+  // The space-separated probe form (screenshot output as its own token,
+  // about:blank target) is still the capability probe, never a hold command.
+  const spacedProbe =
+    "chromium --headless --screenshot /tmp/dealer-visual-probe.png --window-size=800,600 about:blank";
+  const spaced = evaluate(
+    unavailableReport([{ command: spacedProbe, summary: "chromium binary is not installed" }]),
+    {
+      acceptanceCriteria: criterion,
+    }
+  );
+  assert.equal(spaced.kind, "hold");
+  if (spaced.kind === "hold") {
+    assert.match(spaced.question, /1440x900/);
+    assert.doesNotMatch(spaced.question, /chromium --headless/);
+    assert.doesNotMatch(spaced.question, /dealer-visual-probe/);
+  }
+  // Probe variants builders plausibly run stay probes: space-separated
+  // numeric flag values, a redirect, an env prefix with a space-separated
+  // --user-data-dir, and the quoted resolved-shell binary path.
+  for (const probeVariant of [
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size 800,600 about:blank",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --virtual-time-budget 5000 about:blank 2>/dev/null",
+    "FOO=bar chromium --headless --user-data-dir /tmp/profile --screenshot=/tmp/dealer-visual-probe.png about:blank",
+    "'/home/jane doe/.cache/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell' --headless --no-sandbox --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank",
+  ]) {
+    const variant = evaluate(unavailableReport([{ command: probeVariant, summary: "chromium binary is not installed" }]), {
+      acceptanceCriteria: criterion,
+    });
+    assert.equal(variant.kind, "hold", probeVariant);
+    if (variant.kind === "hold") {
+      assert.match(variant.question, /1440x900/, `probe variant holds naming viewports: ${probeVariant}`);
+      assert.doesNotMatch(variant.question, /chromium --headless/);
+      assert.doesNotMatch(variant.question, /dealer-visual-probe/);
+      assert.ok(variant.question.includes(HEAD));
+    }
+  }
+});
+
 test("one CI-owned and one other unavailable command holds naming only the other command", () => {
   const otherCmd = "npm run probe:postgres -- --pg-url disposable-instance";
   const decision = evaluate(
