@@ -69,7 +69,14 @@ export interface RawCheck {
   createdAt?: string;
 }
 
-export type ChecksSnapshot = "success" | "failure" | "pending" | "none" | "skipped";
+/**
+ * NOT-1845: `"interrupted"` is a terminal rollup whose only non-green
+ * conclusions are `cancelled`/`timed_out` — CI never finished judging the
+ * code (a cancelled macOS job, a runner timeout), so it must not be read as
+ * a code failure or handed to a repair round. Genuine failures still read
+ * `"failure"`; still-running checks still read `"pending"`.
+ */
+export type ChecksSnapshot = "success" | "failure" | "pending" | "none" | "skipped" | "interrupted";
 
 /**
  * NOT-670: fine-grained PATs have no "Checks" permission, so check-run data on
@@ -157,6 +164,34 @@ const FAILURE_STATES = new Set([
   "stale",
   "startup_failure",
 ]);
+/**
+ * NOT-1845: conclusions where CI was interrupted before it could judge the
+ * code — a cancelled run (concurrency, runner loss, manual cancel) or a
+ * timed-out run. These are infrastructure events, not evidence the code is
+ * wrong, so they are rerun once instead of becoming a repair round.
+ */
+const INTERRUPTED_STATES = new Set(["cancelled", "timed_out"]);
+
+/** True when a check conclusion means CI was interrupted (`cancelled`/`timed_out`), case-insensitively. */
+export function isInterruptedCheckConclusion(conclusion: string): boolean {
+  return INTERRUPTED_STATES.has(conclusion.toLowerCase());
+}
+
+/** NOT-1845: how a terminal checks failure should be routed — rerun (interrupted) vs repair (genuine). */
+export type ChecksFailureKind = "interrupted" | "genuine";
+
+/**
+ * NOT-1845: classify a failed-checks list. `"interrupted"` only when every
+ * failed check was cancelled/timed out (CI never judged the code); any
+ * genuine failure makes the whole verdict `"genuine"` so the repair round
+ * still gets its log. Null when there are no failed checks.
+ */
+export function classifyChecksFailure(
+  failedChecks: ReadonlyArray<Pick<FailedCheckInfo, "conclusion">>
+): ChecksFailureKind | null {
+  if (failedChecks.length === 0) return null;
+  return failedChecks.every((c) => isInterruptedCheckConclusion(c.conclusion)) ? "interrupted" : "genuine";
+}
 const PENDING_STATES = new Set(["pending", "queued", "in_progress", "expected", "waiting", "requested"]);
 /** Every terminal-and-genuinely-ok conclusion `gh` can report — anything else fails closed. */
 const SUCCESS_STATES = new Set(["success", "neutral", "skipped"]);
@@ -209,8 +244,19 @@ export function summarizeChecks(rollup: RawCheck[]): ChecksSnapshot {
   const currentChecks = newestChecks(rollup);
   if (currentChecks.length === 0) return "none";
   const states = currentChecks.map((c) => (c.conclusion || c.state || c.status || "").toLowerCase());
-  if (states.some((s) => FAILURE_STATES.has(s))) return "failure";
+  // NOT-1845: a genuine failure anywhere wins — that is real repair evidence.
+  if (states.some((s) => FAILURE_STATES.has(s) && !INTERRUPTED_STATES.has(s))) return "failure";
   if (states.some((s) => PENDING_STATES.has(s))) return "pending";
+  // NOT-1845: otherwise interrupted conclusions (cancelled/timed_out beside
+  // green checks) are their own terminal verdict — CI never judged this head,
+  // so the caller reruns instead of repairing. An unrecognized state beside
+  // an interrupted one keeps the fail-closed `failure` below.
+  if (
+    states.some((s) => INTERRUPTED_STATES.has(s)) &&
+    states.every((s) => SUCCESS_STATES.has(s) || INTERRUPTED_STATES.has(s))
+  ) {
+    return "interrupted";
+  }
   if (states.every((s) => SUCCESS_STATES.has(s))) {
     // NOT-1106: an all-skipped/neutral rollup (for example a draft PR whose CI
     // skips drafts) never ran, so it must not read as success. Only an actual
@@ -271,13 +317,53 @@ export interface FailedCheckInfo {
   conclusion: string;
   detailsUrl?: string;
   runId?: string | null;
+  /**
+   * NOT-1845 repair: the Actions attempt this check belongs to (`.../runs/<id>/attempts/<n>`;
+   * a run's first attempt omits the segment and reads as attempt 1). After a
+   * rerun is requested GitHub can keep reporting the pre-rerun attempt for a
+   * few seconds — the attempt number is how a later observation proves it is
+   * seeing the rerun's own (newer) attempt rather than that stale report.
+   */
+  runAttempt?: number;
+  /** Check-run completion time (or start, when no completion is reported) — the attempt's timeline stamp. */
+  completedAt?: string;
   logUnavailable?: boolean;
+}
+
+/**
+ * NOT-1845 repair: one interrupted Actions run from the FULL failed rollup —
+ * distinct run id with the (latest) attempt it was cancelled/timed out on and
+ * when that attempt ended. Kept separately from the ten-check diagnostic cap
+ * on `failedChecks`: a run whose only interrupted check falls past the cap is
+ * still a rerun target, and its attempt is still the evidence that separates
+ * a stale pre-rerun report from the rerun's own second cancellation.
+ */
+export interface InterruptedRunSummary {
+  runId: string;
+  attempt?: number;
+  completedAt?: string;
 }
 
 export interface ChecksFailureEvidence {
   headSha: string;
   prNumber?: number;
   failedChecks: FailedCheckInfo[];
+  /**
+   * NOT-1845: `"interrupted"` when every failed check was cancelled/timed
+   * out (CI never judged this head — rerun, don't repair), else `"genuine"`.
+   * Optional so hand-built fakes keep compiling; callers classify via
+   * {@link classifyChecksFailure} when absent.
+   */
+  failureKind?: ChecksFailureKind;
+  /**
+   * NOT-1845 repair: every interrupted (cancelled/timed_out) Actions run in
+   * the full failed rollup, uncapped — the rerun targets. `failedChecks` is a
+   * diagnostic sample capped at {@link CHECKS_EVIDENCE_MAX_FAILED_CHECKS}, so
+   * deriving rerun targets from it alone missed any run whose interrupted
+   * checks all fell past the cap. Absent on hand-built fakes (callers then
+   * derive from `failedChecks`).
+   */
+  interruptedRuns?: InterruptedRunSummary[];
   excerpt: string;
   excerptTruncated: boolean;
   logsUnavailable: boolean;
@@ -314,6 +400,23 @@ export function extractActionsRunId(detailsUrl: string | undefined): string | nu
   if (!detailsUrl) return null;
   const match = detailsUrl.match(/\/actions\/runs\/(\d+)/i);
   return match ? match[1] : null;
+}
+
+/**
+ * NOT-1845 repair: the Actions attempt a check URL belongs to
+ * (`.../runs/<id>/attempts/<n>/...`). A run's first attempt omits the
+ * `attempts/<n>` segment, so a run URL without it reads as attempt 1; a URL
+ * with no run id at all yields undefined. This is the evidence that a
+ * cancelled observation after a rerun belongs to the rerun's newer attempt,
+ * not to the stale pre-rerun report GitHub can serve for a few seconds.
+ */
+export function extractActionsRunAttempt(detailsUrl: string | undefined): number | undefined {
+  if (!detailsUrl) return undefined;
+  const match = detailsUrl.match(/\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?/i);
+  if (!match) return undefined;
+  if (!match[2]) return 1;
+  const attempt = Number.parseInt(match[2], 10);
+  return Number.isFinite(attempt) && attempt > 0 ? attempt : undefined;
 }
 
 /** Drop URL query strings and fragments — tokens routinely hide in both. */
@@ -638,6 +741,15 @@ export interface GithubAdapter {
     expectedHeadSha: string;
     prNumber?: number;
   }): Promise<ChecksFailureEvidence | null>;
+  /**
+   * NOT-1845: rerun one interrupted (cancelled/timed-out) Actions run on the
+   * same head (`gh run rerun <run-id>`) — the run re-executes unchanged, so
+   * no code repair round is spent proving anything about it. Throws on any
+   * `gh` failure. Optional so existing fakes keep compiling — a missing
+   * implementation means an interrupted check cannot be rerun and the caller
+   * holds it as CI infrastructure instead.
+   */
+  rerunWorkflowRun?(opts: { cwd: string; runId: string }): Promise<void>;
   /**
    * NOT-311: does the PR base ref carry a workflow triggered by `pull_request`?
    * Lets the coordinator tell "CI not yet registered" (wait) from "no CI configured"
@@ -1034,6 +1146,10 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       }
     },
 
+    async rerunWorkflowRun({ cwd, runId }) {
+      await exec(["run", "rerun", runId], { cwd });
+    },
+
     async hasPullRequestWorkflow({ cwd, baseRef }) {
       try {
         return await baseRefHasPullRequestWorkflow(cwd, baseRef);
@@ -1146,19 +1262,69 @@ export async function fetchChecksFailureEvidence(
   const failed = rollup.filter((c) => isFailedCheckState(rawCheckState(c)));
   if (failed.length === 0) return null;
 
-  const failedChecks: FailedCheckInfo[] = failed.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS).map((c) => {
+  const allFailedChecks: FailedCheckInfo[] = failed.map((c) => {
     const rawUrl = checkDetailsUrl(c);
     const detailsUrl = rawUrl ? sanitizeUrl(rawUrl) : undefined;
     const workflowName =
       typeof c.workflowName === "string" && c.workflowName.trim() ? c.workflowName.trim().slice(0, 200) : undefined;
+    const runAttempt = extractActionsRunAttempt(rawUrl);
+    // The attempt's timeline stamp: its completion time, or its start when
+    // the rollup reports no completion. Kept only when it parses.
+    const stamp =
+      typeof c.completedAt === "string" && c.completedAt && !Number.isNaN(Date.parse(c.completedAt))
+        ? c.completedAt
+        : typeof c.startedAt === "string" && c.startedAt && !Number.isNaN(Date.parse(c.startedAt))
+          ? c.startedAt
+          : undefined;
     return {
       name: checkDisplayName(c),
       ...(workflowName ? { workflowName } : {}),
       conclusion: rawCheckState(c) || "failure",
       ...(detailsUrl ? { detailsUrl } : {}),
       runId: extractActionsRunId(rawUrl),
+      ...(runAttempt != null ? { runAttempt } : {}),
+      ...(stamp ? { completedAt: stamp } : {}),
     };
   });
+  // NOT-1845 repair: classify the FULL failed rollup before capping the
+  // diagnostic details. Classifying only the capped slice let ten cancelled
+  // checks hide a genuine failure behind them — the poll reported failure
+  // while the evidence said "interrupted", so Dealer reran/held instead of
+  // repairing with the genuine failure's log. The cap still bounds what's
+  // carried, but a genuine failure is kept inside it (stable partition:
+  // genuine first) so its run log is fetched below.
+  const failureKind = classifyChecksFailure(allFailedChecks) ?? "genuine";
+  // NOT-1845 repair: the rerun targets are derived from the FULL failed
+  // rollup, never the diagnostic cap below — an interrupted run whose checks
+  // all fall past the cap is still rerun (its attempt/completion stamp ride
+  // along as the newer-attempt evidence for the next observation).
+  const interruptedRuns: InterruptedRunSummary[] = [];
+  const interruptedByRunId = new Map<string, InterruptedRunSummary>();
+  for (const check of allFailedChecks) {
+    if (!check.runId || !isInterruptedCheckConclusion(check.conclusion)) continue;
+    const existing = interruptedByRunId.get(check.runId);
+    if (!existing) {
+      const summary: InterruptedRunSummary = {
+        runId: check.runId,
+        ...(check.runAttempt != null ? { attempt: check.runAttempt } : {}),
+        ...(check.completedAt ? { completedAt: check.completedAt } : {}),
+      };
+      interruptedByRunId.set(check.runId, summary);
+      interruptedRuns.push(summary);
+      continue;
+    }
+    if (check.runAttempt != null) existing.attempt = Math.max(existing.attempt ?? 0, check.runAttempt);
+    if (check.completedAt && (!existing.completedAt || Date.parse(check.completedAt) > Date.parse(existing.completedAt))) {
+      existing.completedAt = check.completedAt;
+    }
+  }
+  const failedChecks =
+    failureKind === "genuine"
+      ? [
+          ...allFailedChecks.filter((c) => !isInterruptedCheckConclusion(c.conclusion)),
+          ...allFailedChecks.filter((c) => isInterruptedCheckConclusion(c.conclusion)),
+        ].slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS)
+      : allFailedChecks.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS);
 
   // One log fetch per distinct Actions run — multiple failed checks in one run share it.
   const runIds = [...new Set(failedChecks.map((c) => c.runId).filter((id): id is string => id != null))].slice(
@@ -1207,6 +1373,12 @@ export async function fetchChecksFailureEvidence(
     headSha,
     ...(opts.prNumber != null ? { prNumber: opts.prNumber } : {}),
     failedChecks,
+    // NOT-1845: interrupted-only failures carry no code verdict — callers
+    // rerun them once instead of threading this evidence into a repair prompt.
+    // Computed from the full failed rollup above (`failureKind`), never from
+    // the capped diagnostic slice.
+    failureKind,
+    ...(interruptedRuns.length > 0 ? { interruptedRuns } : {}),
     excerpt,
     excerptTruncated: truncated,
     logsUnavailable,
@@ -1438,6 +1610,11 @@ export async function pollPrChecksDetailed(
       ...(opts.expectedHeadSha ? { expectedHeadSha: opts.expectedHeadSha } : {}),
     });
     lastSnapshot = snapshot;
+    // NOT-1845: an interrupted snapshot is terminal for this poll (CI will
+    // not finish judging on its own), but existing poll callers keep their
+    // collapsed contract — it still reports `failure`, distinguished only
+    // via `lastSnapshot` for the rerun routing above the poll.
+    if (snapshot === "interrupted") return { result: "failure", lastSnapshot: snapshot, aborted: false };
     if (snapshot === "failure" || snapshot === "success" || (snapshot === "skipped" && opts.acceptSkipped !== false))
       return { result: snapshot, lastSnapshot, aborted: false };
     if (snapshot === "none") {
