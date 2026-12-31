@@ -1149,10 +1149,13 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     resetQueueState();
     const counter = { submits: 0 };
     const statusBefore = cliStatusInvocations().length;
-    // Stub emits one chunk every 2s, 30 times (plus a trailing 2s sleep):
-    // each job stays running for the full 60s window at the production
-    // 2s poll cadence, so the window is 30 real poll intervals per job.
-    writeScenario("hold", { chunks: 30, intervalMs: 2000, tailSleep: true });
+    // Stub emits one chunk every 2s, 40 times (plus a trailing 2s sleep):
+    // each job stays running for ~80s at the production 2s poll cadence.
+    // The extra ~20s over the required window is headroom so the common
+    // overlap assertion below can demand a full 60s of simultaneous
+    // running despite submit/claim stagger between the five jobs and
+    // 2s poll quantization at both edges.
+    writeScenario("hold", { chunks: 40, intervalMs: 2000, tailSleep: true });
     const jobs = Array.from({ length: 5 }, (_, i) => {
       const issueId = makeEffectIssue();
       const sessionId = randomUUID();
@@ -1185,13 +1188,15 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     });
     const startedMs = Date.now();
     const results = await Promise.all(jobs.map((j) => spawn(j.input)));
-    const elapsedMs = Date.now() - startedMs;
-    assert.ok(elapsedMs >= 60_000, `poll window lasted ${elapsedMs}ms (expected a full 60s with five jobs running)`);
     // Simultaneous running state across the window: each job must be
     // observed `running` by the poller, and the five running intervals
-    // must share a common overlap covering the window (allowing a few
-    // seconds of submit/claim stagger at the edges) — successive
-    // queued waves have no such common overlap.
+    // must share a common overlap of at least the full 60s window the
+    // ticket requires. Total elapsed time is NOT asserted as proof:
+    // it can be consumed by submit/claim queueing before any job runs
+    // (successive queued waves would still sum past 60s), so only the
+    // common overlap of the observed running intervals proves all
+    // five jobs were running together for 60s — successive queued
+    // waves have no such common overlap.
     const runningByJob = new Map<string, { firstMs: number; lastMs: number; count: number }>();
     for (const poll of polls) {
       if (poll.status !== "running") continue;
@@ -1218,10 +1223,18 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     const commonStartMs = Math.max(...intervals.map((i) => i.firstMs));
     const commonEndMs = Math.min(...intervals.map((i) => i.lastMs));
     assert.ok(
-      commonEndMs - commonStartMs >= 40_000,
-      `all five jobs simultaneously running for ${commonEndMs - commonStartMs}ms (expected the shared 60s window; intervals: ${intervals
+      commonEndMs - commonStartMs >= 60_000,
+      `all five jobs simultaneously running for ${commonEndMs - commonStartMs}ms (expected a shared 60s window; intervals: ${intervals
         .map((i) => `${i.firstMs - startedMs}..${i.lastMs - startedMs}ms`)
         .join(", ")})`
+    );
+    // Zero status CLI spawns throughout that shared window (every poll
+    // in it must observe the spawn count unchanged), not just overall.
+    const pollsInWindow = polls.filter((p) => p.atMs >= commonStartMs && p.atMs <= commonEndMs);
+    assert.ok(pollsInWindow.length > 0, "poller observed polls inside the shared 60s running window");
+    assert.ok(
+      pollsInWindow.every((p) => p.statusSpawns === statusBefore),
+      "zero agent-runner status CLI processes at every poll during the shared 60s window"
     );
     assert.ok(
       polls.every((p) => p.statusSpawns === statusBefore),
@@ -1233,12 +1246,13 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
       assert.equal(results[i]!.runner?.status, "succeeded", `job ${i} terminal status arrived over the in-process poll`);
       const transcript = fs.readFileSync(jobs[i]!.logPath, "utf8");
       assert.ok(transcript.length > 0, `job ${i} delivered new events during the window`);
-      for (const marker of ["chunk-0", "chunk-15", "chunk-29"]) {
+      for (const marker of ["chunk-0", "chunk-15", "chunk-29", "chunk-39"]) {
         assert.equal(transcript.split(marker).length - 1, 1, `job ${i}: ${marker} delivered exactly once`);
       }
       assert.ok(
         transcript.indexOf("chunk-0") < transcript.indexOf("chunk-15") &&
-          transcript.indexOf("chunk-15") < transcript.indexOf("chunk-29"),
+          transcript.indexOf("chunk-15") < transcript.indexOf("chunk-29") &&
+          transcript.indexOf("chunk-29") < transcript.indexOf("chunk-39"),
         `job ${i}: events in order`
       );
     }
