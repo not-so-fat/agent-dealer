@@ -7,9 +7,9 @@ below the recorded hash is byte-for-byte the source commit's file, and the
 hash describes this actual copy.
 
 - Source repository: https://github.com/not-so-fat/agent-runner
-- Source commit: `0d89c25eb8be04e49907595f20329a35d139c767` (agent-runner v0.14.0, the commit agent-box pins as `AGENT_RUNNER_COMMIT`; this is also the `@not-so-fat/agent-runner` dependency pin, moved at NOT-1838 so the in-process status poll speaks the same protocol as the dispatcher the box deploys)
-- Copied: 2026-12-30 (re-copied at NOT-1838 from the pinned commit above. The delta over the NOT-1458 copy (`1cdea69ffb95512ad8a87fbebd53129fc36b2074`, v0.8.0) is additive: the job schema gains the `requires` capability array and `placement.node`, the placement description names both, the Dealer vectors carry a fixture deck UUID, and new leader/reject vectors arrive. Dealer's wire job is unchanged and still valid under the new schema.)
-- Copy hash (sha256): `1800c01ba0cd6601dcc580ba66fab714a5d89305294a8d752e7e81eaf2c5de90`
+- Source commit: `0ca8994dce378d776f8853516443685de74c8614` (agent-runner v0.15.0, the commit agent-box pins as `AGENT_RUNNER_COMMIT`; this is also the `@not-so-fat/agent-runner` dependency pin, moved at NOT-1838 so the in-process status poll speaks the same protocol as the dispatcher the box deploys)
+- Copied: 2026-12-30 (re-copied from the pinned commit above. The delta over the v0.14.0 copy is additive: a node report schema, node-selection vectors and new reject vectors arrive, and the job schema and agent-result notes are updated. Dealer's wire job is unchanged.)
+- Copy hash (sha256): `6acf1cff4ad9dd8e398b8f763b6e6360a283b2299e6c35113f231897f929f56a`
 
 Dealer narrowing note (NOT-1452, extended NOT-1458): the Dealer vectors'
 `job` objects in this copy are Runner's generic v2 shapes. They carry fields
