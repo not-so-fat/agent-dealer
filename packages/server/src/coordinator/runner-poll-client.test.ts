@@ -146,6 +146,38 @@ test("NOT-1838: protocol version mismatch fails with the named error", async () 
   );
 });
 
+test("NOT-1838 repair: a later expected envelope clears an earlier mismatch instead of poisoning the cached poll client", async () => {
+  // One long-lived poll handle serves every active job. A foreign
+  // envelope must fail that poll with the named error, but once the
+  // dispatcher answers with the expected protocol again, the next
+  // poll must map by its own result — never rethrow the stale
+  // mismatch recorded for the earlier response.
+  let skewed = true;
+  await withRpcServer(
+    () =>
+      skewed
+        ? envelope({ jobId: "dealer:poll-recover", events: [], afterSeq: 0 }, "0.0.0-skewed")
+        : envelope({ error: { code: "job_not_found", message: "job not found" }, jobId: "dealer:poll-recover" }),
+    async (endpoint) => {
+      useAuth(endpoint);
+      await assert.rejects(
+        runnerCliJobClient.get("dealer:poll-recover", 0),
+        (err: any) => err instanceof RunnerProtocolMismatchError && err.serverVersion === "0.0.0-skewed",
+        "the skewed response fails with the named mismatch error"
+      );
+      skewed = false;
+      await assert.rejects(
+        runnerCliJobClient.get("dealer:poll-recover", 0),
+        (err: any) =>
+          err instanceof RunnerJobNotFoundError &&
+          !(err instanceof RunnerProtocolMismatchError) &&
+          err.code === "job_not_found",
+        "after an expected envelope, the poll maps by its own job_not_found result, not the stale mismatch"
+      );
+    }
+  );
+});
+
 test("NOT-1838: unknown status keeps RunnerUnknownStatusError; get starts zero status CLI processes and delivers events", async () => {
   // Counting fake CLI: any spawn appends its argv to the log. The poll
   // must never spawn it (pre-fix `get` spawned `status` per poll).

@@ -1336,20 +1336,29 @@ async function createRealRunnerPollClient(
   // (protocol/version) and synthesizes its own, so the version check
   // rides the fetch seam: a mismatched envelope is recorded (and the
   // fetch rejected, which the submit client surfaces as a transport
-  // error) and `get` rethrows it as the named mismatch error.
+  // error) and `get` rethrows it as the named mismatch error. The
+  // record is per-response, never sticky: a later response carrying
+  // the expected envelope clears it, so one foreign response cannot
+  // poison this long-lived handle (shared by every active job) into
+  // throwing that stale mismatch until Dealer restarts.
   let mismatch: RunnerProtocolMismatchError | null = null;
   const checkingFetch: typeof fetch = async (input, init) => {
     const response = await fetch(input as Parameters<typeof fetch>[0], init);
+    let thisMismatch: RunnerProtocolMismatchError | null = null;
     try {
       const body = JSON.parse(await response.clone().text()) as Record<string, unknown>;
       if (body && typeof body === "object" && ("version" in body || "protocol" in body)) {
         if (body.protocol !== mods.PROTOCOL_NAME || body.version !== mods.PROTOCOL_VERSION) {
-          mismatch = new RunnerProtocolMismatchError(body.version ?? null, mods.PROTOCOL_VERSION);
+          thisMismatch = new RunnerProtocolMismatchError(body.version ?? null, mods.PROTOCOL_VERSION);
+          mismatch = thisMismatch;
           throw new Error("runner protocol mismatch");
         }
+        // Expected envelope: any earlier mismatch no longer describes
+        // the dispatcher this poll just talked to.
+        mismatch = null;
       }
     } catch (err) {
-      if (mismatch) throw err;
+      if (thisMismatch) throw err;
       // Non-JSON bodies fall through: the transport reports them.
     }
     return response;
