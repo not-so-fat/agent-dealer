@@ -231,6 +231,17 @@ export interface RunnerJobV1 {
    * submit; only `{path, sha256, sizeBytes}` rides the wire job.
    */
   inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
+  /**
+   * NOT-1822: capability requirements the job requests from the Runner
+   * (e.g. `["tool:browser"]` for a UI developer job when a browser provider
+   * is offered). Only a non-empty list is carried; every other job submits
+   * with no requirement. On the wire it rides `audit.requires` — the pinned
+   * Runner contract is a closed schema (`additionalProperties: false`) with
+   * no top-level capability field, so a top-level `requires` would be
+   * rejected `invalid_job` at submit. Move it top-level when a Runner
+   * release ships that field in `contract/`.
+   */
+  requires?: string[];
 }
 
 export interface RunnerJobResult {
@@ -731,6 +742,14 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
       role: job.role,
       issueId: job.issueId,
       attemptId: job.attemptId,
+      // NOT-1822: the pilot capability request (e.g. tool:browser) rides
+      // the audit record — the one open object in the pinned closed schema.
+      // Runner stores audit verbatim and never reads it today, so the
+      // request is advisory on the pinned fleet (a node without the browser
+      // tools yields the prompt's unavailable receipt, never a queued job);
+      // it becomes scheduling input when a Runner release ships a top-level
+      // capability field. Absent entirely when the job carries none.
+      ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     },
   };
 }
@@ -1978,6 +1997,9 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     ...((role === "developer" || role === "reviewer") && input.inputFiles && input.inputFiles.length > 0
       ? { inputFiles: input.inputFiles }
       : {}),
+    // NOT-1822: pass through the spawn input's capability requirement
+    // (tool:browser for a gated UI developer job) when one was decided.
+    ...(input.requires && input.requires.length > 0 ? { requires: [...input.requires] } : {}),
   };
   // NOT-1452: the self-contained prompt guard runs at build time, before
   // any client contact, for every transport (configured Runner or
