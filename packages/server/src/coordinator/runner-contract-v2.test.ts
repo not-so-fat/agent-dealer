@@ -392,10 +392,24 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 
   // NOT-1822: a capability requirement rides the wire only when the job
-  // carries one (the B3 browser-provider contract); the attachment-free job
-  // above submits without a requires key. Not schema-validated here: the
-  // pinned contract copy predates the pilot field.
-  assert.equal("requires" in bare, false, "a job with no requirement carries no requires key");
+  // carries one. The pinned Runner contract is a closed schema
+  // (`additionalProperties: false`, verified against the pinned package's
+  // validator): a top-level `requires` field is rejected at submit, so the
+  // requirement rides inside `audit` (stored verbatim, schema-valid) until a
+  // Runner release ships a top-level capability field. The gated wire job
+  // must therefore validate against the copied schema AND carry the request.
+  assert.equal("requires" in bare, false, "a job with no requirement carries no top-level requires key");
+  assert.equal(
+    (bare.audit as { requires?: string[] }).requires,
+    undefined,
+    "a job with no requirement carries no audit requires"
+  );
   const gated = toRunnerWireJob(baseDealerJob({ requires: ["tool:browser"] }));
-  assert.deepEqual(gated.requires, ["tool:browser"], "a gated UI developer job requests tool:browser");
+  assert.equal("requires" in gated, false, "the closed pinned schema admits no top-level requires field");
+  assert.deepEqual(
+    (gated.audit as { requires?: string[] }).requires,
+    ["tool:browser"],
+    "a gated UI developer job requests tool:browser in its audit record"
+  );
+  assert.ok(validate(gated), "the gated wire job validates against the pinned schema (no invalid_job rejection)");
 });
