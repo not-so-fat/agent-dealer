@@ -251,7 +251,7 @@ test("extractPrDescription returns null for a blank block", () => {
  * tolerated it would let a regression back in silently.
  */
 function fakeGithub(opts: {
-  checks?: "success" | "failure" | "pending" | "none" | (() => "success" | "failure" | "pending" | "none");
+  checks?: "success" | "failure" | "pending" | "none" | "interrupted" | (() => "success" | "failure" | "pending" | "none" | "interrupted");
   createFails?: boolean | (() => boolean);
   createdBodies?: string[];
   updatedBodies?: string[];
@@ -3967,7 +3967,15 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
     // The deferred re-poll (publish-only, no spawn) observes the same head's
     // run cancelled again: hold as CI infrastructure with the run link, still
     // without spending a developer round or ci_attempts, and without rerunning.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Poll the real condition (docs/TESTING.md) instead of sleeping a guessed
+    // interval: the deferred re-poll becomes claimable at its `availableAt`.
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending");
+      if (pending && Date.parse(pending.availableAt) <= Date.now()) break;
+      assert.ok(Date.now() < deadline, "the deferred re-poll never became available");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     await pump(1);
 
     assert.deepEqual(reruns, ["777"], "a run cancelled again on the same head is not rerun a second time");
@@ -3983,6 +3991,65 @@ test("NOT-1845: cancelled CI is rerun once with no developer round and no ci_att
       /https:\/\/github\.com\/o\/r\/actions\/runs\/777/,
       "the hold carries the cancelled run's link"
     );
+  } finally {
+    if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;
+    if (prevMax === undefined) delete process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_MAX_MS = prevMax;
+  }
+});
+
+test("NOT-1845: an interrupted poll whose evidence read is unavailable waits without spending ci_attempts or a developer round", async () => {
+  // The poll's interrupted verdict must survive a failed enrichment read: when
+  // the second GitHub read returns null (or throws), the outcome waits for CI
+  // instead of falling back to checks_failed, which would spend ci_attempts
+  // and queue a developer repair round for code CI never judged.
+  const prevBase = process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+  const prevMax = process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+  process.env.DECK_OUTAGE_BACKOFF_BASE_MS = "60000";
+  process.env.DECK_OUTAGE_BACKOFF_MAX_MS = "60000";
+  try {
+    for (const mode of ["null", "throws"] as const) {
+      const issueId = await makeIssue();
+      let spawns = 0;
+      const countingSpawn: SpawnFn = async (input) => {
+        spawns++;
+        return commitingSpawn(input);
+      };
+      const reruns: string[] = [];
+      const github = fakeGithub({ checks: "interrupted" });
+      github.fetchChecksFailureEvidence =
+        mode === "null"
+          ? async () => null
+          : async () => {
+              throw new Error("gh evidence read failed");
+            };
+      github.rerunWorkflowRun = async ({ runId }) => {
+        reruns.push(runId);
+      };
+      registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawn, github }));
+      startWorkflow(issueId);
+      await pump(1);
+
+      assert.equal(spawns, 1, `${mode}: no developer repair round is spent`);
+      assert.deepEqual(reruns, [], `${mode}: no run id is known, so nothing is rerun blind`);
+      const issue = getIssue(issueId)!;
+      assert.equal(issue.ciAttempts, 0, `${mode}: ci_attempts is unchanged`);
+      assert.equal(issue.infraAttempts, 0, `${mode}: infra_attempts is unchanged`);
+      assert.equal(issue.status, "developing", `${mode}: the issue waits instead of repairing or holding`);
+      assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, `${mode}: a wait opens no human action`);
+      const items = listWorkItemsForIssue(issueId);
+      assert.equal(items.length, 1, `${mode}: the deferred re-poll is the only work item`);
+      assert.equal(items[0]!.status, "pending", `${mode}: the item waits for a re-poll`);
+      const deferred = listWorkflowEventsForIssue(issueId).find((e) => e.type === "worker.deferred");
+      assert.ok(deferred, `${mode}: the outcome defers as a CI wait`);
+      assert.equal(JSON.parse(deferred!.payloadJson ?? "{}").outcome, "checks_pending");
+      const evidence = listArtifactsForIssue(issueId).find((a) => a.kind === "checks_evidence");
+      assert.ok(evidence, `${mode}: the interrupted observation is recorded`);
+      const content = JSON.parse(evidence!.contentJson!) as { snapshot?: string; ciInterrupted?: unknown };
+      assert.equal(content.snapshot, "interrupted", `${mode}: the artifact keeps the interrupted verdict`);
+      assert.ok(content.ciInterrupted, `${mode}: the artifact marks the interruption`);
+    }
   } finally {
     if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
     else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;

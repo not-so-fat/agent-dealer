@@ -639,6 +639,32 @@ test("NOT-252: multiple failed checks in one run share a single log fetch; disti
   assert.match(evidence.excerpt, /nit/);
 });
 
+test("NOT-1845: a genuine failure beyond the tenth failed check is genuine, not interrupted, and its log is fetched", async () => {
+  // Ten cancelled checks fill the diagnostic cap before a genuine failure:
+  // classifying only the capped list would call this "interrupted" and rerun
+  // or hold instead of repairing with the genuine failure's log.
+  const cancelled = Array.from({ length: 10 }, (_, i) => actionsCheck(`cancelled-${i}`, "CANCELLED", "777"));
+  const { exec, calls } = queuedExec([
+    { stdout: prViewWithRollup([...cancelled, actionsCheck("build", "FAILURE", "888")]) },
+    { stdout: "build failed\nError: genuine boom\n" },
+    { stdout: "" },
+  ]);
+  const evidence = await fetchChecksFailureEvidence(exec, {
+    cwd: "/repo",
+    number: 42,
+    expectedHeadSha: HEAD_SHA,
+    prNumber: 42,
+  });
+  assert.ok(evidence);
+  assert.equal(evidence.failureKind, "genuine", "the full failed rollup classifies before the ten-check diagnostic cap");
+  assert.equal(evidence.failedChecks.length, 10, "diagnostic details stay capped at ten");
+  assert.equal(evidence.failedChecks[0]?.name, "build", "the genuine failure survives the cap");
+  assert.equal(evidence.failedChecks[0]?.conclusion, "failure");
+  assert.deepEqual(calls.filter((c) => c[0] === "run")[0], ["run", "view", "888", "--log-failed"]);
+  assert.match(evidence.excerpt, /genuine boom/);
+  assert.match(evidence.details, /genuine boom/);
+});
+
 test("NOT-252: head mismatch yields no enrichment and fetches no logs", async () => {
   const { exec, calls } = queuedExec([
     { stdout: prViewWithRollup([actionsCheck("build", "FAILURE", "111")], "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef") },

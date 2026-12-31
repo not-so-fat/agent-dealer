@@ -1250,6 +1250,47 @@ test("NOT-1467: failed checks on the merged head still park with the failed-chec
   }
 });
 
+test("NOT-1845: interrupted post-sync checks whose evidence is unavailable hold as CI infrastructure instead of queueing a repair", async () => {
+  const { origin, local } = initChecksWaitRepos(false);
+  const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+  const { issueId, instanceId } = developingIssueIn(local);
+  recordGit();
+  const pendingBefore = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length;
+  setConflictSyncGithubForTests({
+    checksSnapshot: async () => "interrupted",
+    fetchChecksFailureEvidence: async () => null,
+  });
+  const restoreEnv = withNot1467Env({ CHECKS_POLL_INTERVAL_MS: "5" });
+  try {
+    const result = await runMergeConflictSync({
+      issueId,
+      instanceId,
+      repo: local,
+      branch: "issue-1",
+      baseBranch: "main",
+      prNumber: 7,
+      mergeReason: "Pull request #7 is not mergeable",
+      mergePr: async () => ({ ok: true }),
+      approvedHeadSha,
+    });
+    assert.equal(result.outcome, "escalate");
+    const reason = result.outcome === "escalate" ? result.reason : "";
+    assert.match(reason, /CI infrastructure/, "the hold names CI infrastructure, not a code failure");
+    assert.match(reason, /interrupted/);
+    assert.equal(getIssue(issueId)!.ciAttempts, 0, "no CI repair attempt is spent on an interrupted synced head");
+    assert.equal(
+      listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+      pendingBefore,
+      "no repair round is queued"
+    );
+  } finally {
+    restoreEnv();
+    setConflictSyncGitExecForTests(null);
+    setConflictSyncGithubForTests(null);
+  }
+});
+
 test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 min, and pending past the bound times out", async () => {
   const restoreEnv = withNot1467Env({});
   try {
