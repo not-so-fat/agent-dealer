@@ -192,7 +192,7 @@ function guidanceSection(guidance: string[] | undefined): string[] {
 
 /** NOT-310: the merge-conflict repair directive. Empty/absent renders nothing so
  * ordinary rounds produce byte-for-byte the prompt they always did. */
-function conflictRepairSection(directive: ConflictRepairDirective | undefined): string[] {
+function conflictRepairSection(directive: ConflictRepairDirective | undefined, offline = false): string[] {
   const base = directive?.baseBranch?.trim() ? redactCoordinatorLocalPaths(directive.baseBranch.trim()) : undefined;
   const branch = directive?.branch?.trim() ? redactCoordinatorLocalPaths(directive.branch.trim()) : undefined;
   if (!base || !branch) return [];
@@ -225,8 +225,16 @@ function conflictRepairSection(directive: ConflictRepairDirective | undefined): 
   // NOT-1889: the coordinator aborts its conflicted merge without committing
   // it, so the worker starts on its untouched branch tip and merges the base
   // itself — it is never handed a commit carrying conflict markers.
+  // NOT-1889 repair round 2: a Muse worker runs with network `none`
+  // (muse-code-args.ts), so it cannot run the fetch below. The pre-launch
+  // worktree setup already fetched `origin/<base>` and materialized its
+  // objects for exactly this offline merge (git-worktree.ts
+  // `planRetryBaseRefresh` under the "integrate" policy), so the Muse
+  // rendering forbids the fetch and merges the local ref directly.
   lines.push(
-    `1. In your worktree: \`git fetch origin ${base}\` and \`git merge origin/${base}\`.`,
+    offline
+      ? `1. In your worktree: do NOT run \`git fetch\` — this sandbox has no network. Dealer already fetched \`${base}\` before launch and materialized its objects for an offline merge, so merge the local ref directly: \`git merge origin/${base}\`. If \`origin/${base}\` does not resolve, stop and report instead of retrying a fetch.`
+      : `1. In your worktree: \`git fetch origin ${base}\` and \`git merge origin/${base}\`.`,
     `2. Resolve every conflict preserving both sides' intent — the base side carries other tickets' merged work, never discard it to keep your side.`,
     files.length > 0
       ? `   Files seen conflicting at merge time: ${files.map((f) => `\`${f}\``).join(", ")}.`
@@ -542,7 +550,7 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
   // NOT-310: the conflict repair leads — it is this round's purpose, read before the task.
   // NOT-1008 repair: none of these work directives render on a report-only re-ask.
   if (!isReportReask) {
-    parts.push(...conflictRepairSection(input.conflictRepair));
+    parts.push(...conflictRepairSection(input.conflictRepair, Boolean(input.museDeveloper || input.runtime === "muse_code")));
     // NOT-272: the scope decision leads — the developer reads it before the task itself.
     parts.push(...scopeDecisionSection(input.scopeDecisionNote));
     // NOT-314: operator repair feedback leads for the same reason.

@@ -660,6 +660,32 @@ test("NOT-310: conflict repair directive renders base, branch, and files before 
   );
 });
 
+// NOT-1889 repair round 2: a Muse repair worker runs with network `none`
+// (muse-code-args.ts), so a directive that requires `git fetch origin <base>`
+// as its first step can never be completed. The pre-launch worktree setup
+// already fetched `origin/<base>` and materialized its objects (git-worktree.ts
+// `planRetryBaseRefresh`, "integrate" policy), so the Muse rendering must say
+// to merge that local ref offline and never fetch — while a network-capable
+// runtime keeps the fetch-then-merge instruction.
+test("NOT-1889 repair: Muse conflict-repair prompt merges the pre-fetched base offline without a fetch", () => {
+  const base = {
+    taskSnapshot,
+    round: 3,
+    conflictRepair: { baseBranch: "main", branch: "issue-9", files: ["a.ts"] },
+  };
+  const musePrompt = buildDeveloperPrompt({ ...base, museDeveloper: true, runtime: "muse_code" });
+  assert.match(musePrompt, /## Merge conflict with main/);
+  assert.doesNotMatch(musePrompt, /git fetch origin main/, "a Muse worker (network none) must not be told to fetch");
+  assert.match(musePrompt, /do NOT run `git fetch`/, "the offline instruction must explicitly forbid the fetch");
+  assert.match(musePrompt, /already fetched.*before launch|materialized/, "must name the pre-launch fetch/materialization it relies on");
+  assert.match(musePrompt, /no network/, "must say why the fetch is skipped");
+  assert.ok(musePrompt.includes("git merge origin/main"), "the Muse repair merges the already-fetched local base ref");
+  // A network-capable runtime keeps the original fetch-then-merge step.
+  const capablePrompt = buildDeveloperPrompt(base);
+  assert.ok(capablePrompt.includes("git fetch origin main"), "a capable runtime still fetches the base first");
+  assert.ok(capablePrompt.includes("git merge origin/main"));
+});
+
 test("NOT-310: unknown conflicting files render the discover-from-merge instruction", () => {
   const prompt = buildDeveloperPrompt({
     taskSnapshot,
