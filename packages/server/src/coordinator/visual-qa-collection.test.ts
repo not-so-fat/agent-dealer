@@ -10,7 +10,8 @@
 import { test, before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,7 +41,15 @@ const { realDeveloperSpawn, realReviewerSpawn } = await import("./spawn.js");
 // NOT-1822 (repair): the remote-attempt integration drives the production
 // developer effect through `createRemoteSpawn` over a Runner client double
 // whose node works in its own checkout and returns only the temp git ref.
-const { createRemoteSpawn } = await import("./runner-spawn.js");
+const {
+  createLocalRunnerJobClient,
+  createRemoteSpawn,
+  developerSpawnDispatcher,
+  setRunnerJobClientForTests,
+  clearSubmittedRunnerJobsForTests,
+} = await import("./runner-spawn.js");
+const { managedRepoPath } = await import("../adapters/managed-repo.js");
+const { setLiveProbeForTests, resetLiveProbeStateForTests } = await import("../capacity/live-probe.js");
 type RunnerJobClient = import("./runner-spawn.js").RunnerJobClient;
 type RunnerJobView = import("./runner-spawn.js").RunnerJobView;
 const { realGithubAdapter } = await import("../adapters/github.js");
@@ -769,13 +778,15 @@ test("NOT-381: developer screenshots hand off a validated receipt bound to the P
   }
 });
 
-// NOT-1822 (repair): end-to-end through the Runner client with a remote
-// worktree. The fake node works in its OWN clone, captures screenshots there,
-// and returns only the fenced temp git ref — the PNGs never reach Dealer.
-// The reviewer must therefore receive an explicit `unavailable` receipt (not
-// a rejected receipt, not a silent pass, not a stuck job), while the handoff
-// itself completes reviewer staging normally.
-test("NOT-1822: remote Runner attempt degrades the verified receipt to explicit unavailable for the reviewer", async () => {
+// NOT-1847: end-to-end through the Runner client with a remote worktree.
+// The fake node works in its OWN clone, captures screenshots there after
+// its final code commit, and returns them on the fenced temp git ref as
+// one transport commit containing only `.agent-dealer-visual-qa/` PNGs
+// (the receipt names the code HEAD beneath it). The coordinator strips
+// that transport commit at import — the pushed PR head is the code HEAD,
+// its tree carries no visual path — and the extracted PNGs flow through
+// the ordinary verified collection into reviewer staging.
+test("NOT-1847: remote Runner attempt returns screenshots on the temp ref transport commit into reviewer staging", async () => {
   const savedBrowserProvider = process.env.AGENT_DEALER_BROWSER_PROVIDER;
   process.env.AGENT_DEALER_BROWSER_PROVIDER = "1";
   const submittedJobs: Array<{ prompt: string; requires?: string[] }> = [];
@@ -794,11 +805,18 @@ test("NOT-1822: remote Runner attempt degrades the verified receipt to explicit 
         git(nodeDir, "add", ".");
         git(nodeDir, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
         const headSha = git(nodeDir, "rev-parse", "HEAD");
-        // The builder really captured both PNGs — on the node.
+        // The builder really captured both PNGs — on the node, at the code HEAD.
         const visualDir = path.join(nodeDir, VISUAL_QA_DIR_NAME);
         fs.mkdirSync(visualDir, { recursive: true });
         fs.writeFileSync(path.join(visualDir, "desktop-1440x900.png"), "desktop-bytes");
         fs.writeFileSync(path.join(visualDir, "mobile-390x800.png"), "mobile-bytes");
+        // NOT-1847 transport: one commit on top carrying ONLY the PNGs, so
+        // the fenced temp ref (the channel that returns) carries them. The
+        // receipt names the code HEAD beneath it; the coordinator strips
+        // this commit before push.
+        git(nodeDir, "add", "-f", `${VISUAL_QA_DIR_NAME}/desktop-1440x900.png`, `${VISUAL_QA_DIR_NAME}/mobile-390x800.png`);
+        git(nodeDir, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "visual QA transport");
+        const transportHeadSha = git(nodeDir, "rev-parse", "HEAD");
         // The only return channel: committed HEAD to the fenced temp ref.
         git(nodeDir, "push", "-q", "origin", `HEAD:${job.ref}`);
         const transcript = [
@@ -819,7 +837,7 @@ test("NOT-1822: remote Runner attempt degrades the verified receipt to explicit 
           cursor: 1,
           events: [{ seq: 1, chunk: transcript }],
           queuedAtRunner: null,
-          result: { ref: job.ref, headSha, baseSha: job.baseSha, exitCode: 0 },
+          result: { ref: job.ref, headSha: transportHeadSha, baseSha: job.baseSha, exitCode: 0 },
           error: null,
         };
         return view;
@@ -846,7 +864,7 @@ test("NOT-1822: remote Runner attempt degrades the verified receipt to explicit 
         baseSha,
         headSha,
         acceptanceCriteriaAssessment: "Met.",
-        evidenceAssessment: "Remote visual receipt degraded to unavailable; code reviewed.",
+        evidenceAssessment: "Remote visual receipt verified via transport commit; code reviewed.",
         findings: [],
         risks: [],
       };
@@ -883,33 +901,346 @@ test("NOT-1822: remote Runner attempt degrades the verified receipt to explicit 
     assert.ok(afterDev.headSha);
     const prHead = afterDev.headSha!;
 
-    // The PNGs exist on the node but never reached Dealer's worktree…
+    // The PNGs exist on the node in its own checkout (never Dealer's).
     assert.equal(nodeDirs.length, 1);
     assert.ok(
       fs.existsSync(path.join(nodeDirs[0]!, VISUAL_QA_DIR_NAME, "desktop-1440x900.png")),
       "node captured the desktop PNG"
     );
+
+    // …and the coordinator stripped the transport commit: the pushed head
+    // is the receipt's code HEAD and its tree carries no visual path.
     const branch = `issue-${issueId}`;
     assert.doesNotMatch(git(repo, "ls-tree", "-r", branch, "--name-only"), new RegExp(VISUAL_QA_DIR_NAME));
+    assert.equal(git(remote, "rev-parse", branch), prHead);
 
-    // …so the persisted receipt is explicit unavailable, bound to this head,
-    // with no rejected artifact and no staged blobs.
+    // The persisted receipt is verified, bound to the pushed code head,
+    // with both blobs in Dealer storage at the captured bytes.
     const content = receiptContent(issueId);
-    assert.equal(content.status, "unavailable");
+    assert.equal(content.status, "verified");
     assert.equal(content.headSha, prHead);
-    assert.deepEqual(content.screenshots, []);
-    assert.match(content.capability ?? "", /remote Runner attempt/);
+    assert.equal(content.screenshots.length, 2);
+    assert.deepEqual(
+      content.screenshots.map((s) => fs.readFileSync(s.blobPath, "utf8")).sort(),
+      ["desktop-bytes", "mobile-bytes"]
+    );
+    assert.equal(content.capability, null);
     assert.equal(latestIssueArtifact(issueId, VISUAL_QA_REJECTED_KIND), null);
 
     await pump(1);
     assert.equal(reviewerPrompts.length, 1, "reviewer ran exactly once");
     const reviewerPrompt = reviewerPrompts[0]!;
-    assert.match(reviewerPrompt, /## Visual QA \(UNAVAILABLE — not verified\)/);
-    assert.match(reviewerPrompt, /remote Runner attempt/);
-    assert.deepEqual(stagedPngContents, [], "no PNG bytes were staged for the reviewer");
+    assert.match(reviewerPrompt, /## Visual QA \(developer receipt — SHA-bound to this head\)/);
+    assert.doesNotMatch(reviewerPrompt, /Visual QA: unavailable/);
+    assert.doesNotMatch(reviewerPrompt, /UNAVAILABLE — not verified/);
+    assert.deepEqual([...stagedPngContents].sort(), ["desktop-bytes", "mobile-bytes"]);
   } finally {
     if (savedBrowserProvider === undefined) delete process.env.AGENT_DEALER_BROWSER_PROVIDER;
     else process.env.AGENT_DEALER_BROWSER_PROVIDER = savedBrowserProvider;
     for (const d of nodeDirs) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+// NOT-1847/AC2: files that DID return from a remote attempt go through the
+// same checks as local files — a symlink, an empty file, a path escaping
+// the visual dir, or a mismatched head SHA rejects loudly (the remote
+// degrade-to-unavailable is only for a named PNG that did not come back).
+test("NOT-1847: returned remote files reject exactly as local on symlink, empty, escape, and SHA mismatch", () => {
+  const cases: Array<{
+    name: string;
+    setup: (dir: string) => void;
+    conclusion: string;
+    reason: RegExp;
+  }> = [
+    {
+      name: "symlink",
+      setup: (dir) => {
+        fs.writeFileSync(path.join(dir, "real.png"), "x");
+        fs.mkdirSync(path.join(dir, VISUAL_QA_DIR_NAME), { recursive: true });
+        fs.writeFileSync(path.join(dir, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "x");
+        fs.symlinkSync(path.join(dir, "real.png"), path.join(dir, VISUAL_QA_DIR_NAME, "mobile-390x800.png"));
+      },
+      conclusion: verifiedConclusion(HEAD_A),
+      reason: /is a symlink, refusing/,
+    },
+    {
+      name: "empty",
+      setup: (dir) => {
+        fs.mkdirSync(path.join(dir, VISUAL_QA_DIR_NAME), { recursive: true });
+        fs.writeFileSync(path.join(dir, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "x");
+        fs.writeFileSync(path.join(dir, VISUAL_QA_DIR_NAME, "mobile-390x800.png"), "");
+      },
+      conclusion: verifiedConclusion(HEAD_A),
+      reason: /is empty/,
+    },
+    {
+      name: "escape",
+      setup: (dir) => {
+        fs.mkdirSync(path.join(dir, VISUAL_QA_DIR_NAME), { recursive: true });
+        fs.writeFileSync(path.join(dir, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "x");
+        fs.writeFileSync(path.join(dir, "evil.png"), "x");
+      },
+      conclusion: verifiedConclusion(HEAD_A).replace(
+        `${VISUAL_QA_DIR_NAME}/mobile-390x800.png`,
+        "../evil.png"
+      ),
+      reason: /escapes the visual-artifact directory/,
+    },
+    {
+      name: "sha mismatch",
+      setup: (dir) => {
+        fs.mkdirSync(path.join(dir, VISUAL_QA_DIR_NAME), { recursive: true });
+        fs.writeFileSync(path.join(dir, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "x");
+        fs.writeFileSync(path.join(dir, VISUAL_QA_DIR_NAME, "mobile-390x800.png"), "x");
+      },
+      conclusion: verifiedConclusion(HEAD_B),
+      reason: /bound to bbbbbbbb but the developer handoff is aaaaaaaa/,
+    },
+  ];
+  for (const c of cases) {
+    const { issueId, sessionId } = freshIds();
+    const dir = writeWorktree({});
+    try {
+      c.setup(dir);
+      const opts = {
+        issueId,
+        sessionId,
+        worktreePath: dir,
+        conclusion: c.conclusion,
+        expectedHeadSha: HEAD_A,
+        remoteAttempt: true,
+      };
+      const result = collectDeveloperVisualQa(opts);
+      assert.equal(result.kind, "rejected", c.name);
+      assert.match((result as { reason: string }).reason, c.reason, c.name);
+      assert.equal(latestIssueArtifact(issueId, VISUAL_QA_RECEIPT_KIND), null, c.name);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+// NOT-1847/AC1 (real job path): a developer attempt through the REAL
+// agent-runner dispatcher + worker (the standalone in-process client —
+// production `createLocalRunnerJobClient` + `developerSpawnDispatcher`),
+// whose worker runs in its own scratch checkout, separate from Dealer's
+// worktree. The stub `claude` CLI commits code, captures PNGs at the code
+// HEAD, transport-commits only the PNGs, and names the code HEAD in a
+// verified receipt. The PNGs must travel the temp-ref channel: stripped
+// at import, extracted, validated, blob-stored with matching SHA-256,
+// and staged for the reviewer — with no visual path in the pushed head.
+test("NOT-1847: real agent-runner standalone attempt returns screenshots to reviewer staging", async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-realrunner-"));
+  const stubBinDir = path.join(scratch, "stub-bin");
+  const recordFile = path.join(scratch, "stub-invocations.ndjson");
+  fs.mkdirSync(stubBinDir, { recursive: true });
+  const DESKTOP_BYTES = "desktop-png-bytes-NOT1847";
+  const MOBILE_BYTES = "mobile-png-bytes-NOT1847";
+  const stubScript = [
+    "#!/usr/bin/env node",
+    '"use strict";',
+    'const fs = require("node:fs");',
+    'const { execFileSync } = require("node:child_process");',
+    `const RECORD_FILE = ${JSON.stringify(recordFile)};`,
+    'const argv = process.argv.slice(2);',
+    'function git(args) { return execFileSync("git", args, { encoding: "utf8" }).trim(); }',
+    "async function main() {",
+    '  if (argv[0] === "auth" && argv[1] === "status") process.exit(0);',
+    "  let prompt = \"\";",
+    '  await new Promise((res) => { process.stdin.on("data", (d) => { prompt += d; }); process.stdin.on("end", res); process.stdin.resume(); });',
+    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ cwd: process.cwd(), promptHasTransport: prompt.includes("transport commit") }) + "\\n");',
+    '  if (!argv.join(" ").includes("acceptEdits")) return 0;',
+    '  fs.writeFileSync("feature.txt", "implemented\\n"); git(["add", "."]);',
+    '  git(["-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-q", "-m", "fixture implement"]);',
+    '  const codeHead = git(["rev-parse", "HEAD"]);',
+    '  fs.mkdirSync(".agent-dealer-visual-qa", { recursive: true });',
+    `  fs.writeFileSync(".agent-dealer-visual-qa/desktop-1440x900.png", ${JSON.stringify(DESKTOP_BYTES)});`,
+    `  fs.writeFileSync(".agent-dealer-visual-qa/mobile-390x800.png", ${JSON.stringify(MOBILE_BYTES)});`,
+    '  git(["add", "-f", ".agent-dealer-visual-qa/desktop-1440x900.png", ".agent-dealer-visual-qa/mobile-390x800.png"]);',
+    '  git(["-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-q", "-m", "visual QA transport"]);',
+    '  const say = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
+    '  say({ type: "system", subtype: "init", session_id: "not1847-fixture" });',
+    "  const receipt = [\"Implemented the widget with real-app visual verification.\", \"\", \"Visual QA: verified\", \"head: \" + codeHead, \"app: real (no mocks)\", \"scenario: /widgets/new - fill the form and submit\", \"viewports: 1440x900, 390x800\", \"commands: npm run dev; capture via browser_take_screenshot\", \"screenshots: .agent-dealer-visual-qa/desktop-1440x900.png, .agent-dealer-visual-qa/mobile-390x800.png\", \"\"].join(\"\\n\");",
+    '  say({ type: "assistant", message: { content: [{ type: "text", text: receipt }] }, session_id: "not1847-fixture" });',
+    '  say({ type: "result", subtype: "success", result: receipt, session_id: "not1847-fixture" });',
+    "  return 0; }",
+    'main().then((c) => process.exit(c), (e) => { process.stderr.write(String((e && e.stack) || e) + "\\n"); process.exit(1); });',
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(stubBinDir, "claude"), stubScript, { mode: 0o755 });
+
+  // Fixture Deck: loopback MCP endpoint accepting the worker bind check.
+  const deckServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "fixture-deck-session" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "fixture-deck", version: "0" } } }));
+    });
+  });
+  await new Promise<void>((resolve) => deckServer.listen(0, "127.0.0.1", resolve));
+  const deckAddr = deckServer.address();
+  assert.ok(deckAddr && typeof deckAddr === "object", "fixture Deck listened on loopback");
+
+  const savedEnv: Record<string, string | undefined> = {};
+  for (const k of ["AGENT_DEALER_BROWSER_PROVIDER", "AGENT_DEALER_RUNNER_REMOTE_URL", "AGENT_DEALER_RUNNER_ENABLED"]) {
+    savedEnv[k] = process.env[k];
+  }
+  let client: { close(): Promise<void> } | null = null;
+  try {
+    process.env.AGENT_DEALER_BROWSER_PROVIDER = "1";
+    process.env.AGENT_DEALER_RUNNER_REMOTE_URL = remote;
+    delete process.env.AGENT_DEALER_RUNNER_ENABLED;
+    setLiveProbeForTests(async () => ({
+      status: "unknown",
+      accountId: null,
+      resetAt: null,
+      providerMessage: "not1847 fixture stub",
+      observedAt: new Date().toISOString(),
+    }));
+
+    // Coordinator managed checkout for github.com/acme/app (origin = fixture bare).
+    const managedClone = managedRepoPath("github.com/acme/app" as never);
+    if (!fs.existsSync(path.join(managedClone, ".git"))) {
+      fs.mkdirSync(path.dirname(managedClone), { recursive: true });
+      execFileSync("git", ["clone", "-q", remote, managedClone]);
+      git(managedClone, "config", "user.email", "fixture@example.com");
+      git(managedClone, "config", "user.name", "Fixture");
+    }
+
+    const workspaceSpec: string = "@not-so-fat/agent-runner/workspace";
+    const workspaceMod: any = await import(/* @vite-ignore */ workspaceSpec);
+    const baseGit = workspaceMod.createSpawnGitRunner();
+    const parentEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: [stubBinDir, path.dirname(process.execPath), "/usr/bin:/bin"].join(path.delimiter),
+      HOME: scratch,
+      ANTHROPIC_API_KEY: "fixture-anthropic-key",
+      AGENT_DEALER_DECK_KEY: "adg_fixture-not1847-deck-key",
+    };
+    delete parentEnv.AGENT_DEALER_RUNNER_ENABLED;
+    client = createLocalRunnerJobClient({
+      rootDir: path.join(scratch, "runner-local"),
+      parentEnv,
+      deckMcpUrl: `http://127.0.0.1:${(deckAddr as { port: number }).port}`,
+      pollMs: 10,
+      credentialProvider: async ({ repository, ref, sha, mode }: any) => {
+        const canPush = mode === "edit";
+        if (canPush && !/^runner\/[^/]+\/[^/]+$/.test(ref)) {
+          const err = new Error("edit jobs require a runner/<issue>/<session> branch") as Error & { code?: string };
+          err.code = "workspace_push_denied";
+          throw err;
+        }
+        return { repository, ref, sha, canPush, token: "fixture-workspace-token" };
+      },
+      runGit: ((argv: string[], opts: unknown) =>
+        baseGit(["-c", `url.${remote}.insteadOf=https://github.com/acme/app.git`, ...argv], opts)) as never,
+    }) as unknown as { close(): Promise<void> };
+    setRunnerJobClientForTests(client as never);
+
+    const dev = createAgent({ name: `not1847-dev-${randomUUID()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+    const rev = createAgent({ name: `not1847-rev-${randomUUID()}`, runtime: "claude_code", deckId: TEST_DECK_ID });
+    const issueId = createIssue({
+      title: "Add widget (real runner visual return)",
+      description: "Build the widget UI; it renders in a browser at desktop and mobile sizes.",
+      acceptanceCriteria: "Widget renders at 1440x900 and 390x800 in a browser.",
+      repo: "github.com/acme/app",
+      baseBranch: "main",
+      developerAgentId: dev.id,
+      reviewerAgentId: rev.id,
+      maxReviewRounds: 3,
+      maxInfraAttempts: 3,
+      source: "manual",
+    }).id;
+
+    const github = fakeGithub();
+    const reviewerPrompts: string[] = [];
+    const stagedPngContents: string[] = [];
+    const approvingSpawn: ReviewerSpawnFn = async (input) => {
+      reviewerPrompts.push(input.prompt);
+      const stagedDir = path.join(input.cwd, ".agent-dealer-visual", "developer-screenshots");
+      if (fs.existsSync(stagedDir)) {
+        for (const name of fs.readdirSync(stagedDir)) {
+          stagedPngContents.push(fs.readFileSync(path.join(stagedDir, name), "utf8"));
+        }
+      }
+      const { baseSha, headSha } = shasFromPrompt(input.prompt);
+      const body = {
+        verdict: "approved",
+        baseSha,
+        headSha,
+        acceptanceCriteriaAssessment: "Met.",
+        evidenceAssessment: "Real Runner visual receipt verified; code reviewed.",
+        findings: [],
+        risks: [],
+      };
+      return { exitCode: 0, transcript: `Review done.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`, logPath: "/dev/null", timedOut: false };
+    };
+    registerEffectHandler("developer", (ctx) =>
+      runDeveloperEffect(ctx, { spawn: developerSpawnDispatcher as never, github })
+    );
+    registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn: approvingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+
+    // The stub CLI ran in the Runner node's own scratch checkout — a
+    // worktree that is NOT Dealer's — and its wire prompt carried the
+    // transport instruction.
+    assert.ok(fs.existsSync(recordFile), "stub claude recorded its invocation");
+    const record = JSON.parse(fs.readFileSync(recordFile, "utf8").split("\n").filter(Boolean).pop()!) as {
+      cwd: string;
+      promptHasTransport: boolean;
+    };
+    assert.ok(record.cwd.startsWith(fs.realpathSync(scratch)), `node cwd under runner scratch: ${record.cwd}`);
+    assert.doesNotMatch(record.cwd, /worktrees/);
+    assert.equal(record.promptHasTransport, true);
+
+    const afterDev = getIssue(issueId)!;
+    assert.equal(afterDev.status, "reviewing", `developer handed off (status ${afterDev.status})`);
+    assert.ok(afterDev.headSha);
+    const prHead = afterDev.headSha!;
+
+    // Verified receipt bound to the pushed code head; blobs byte-equal.
+    const content = receiptContent(issueId);
+    assert.equal(content.status, "verified");
+    assert.equal(content.headSha, prHead);
+    assert.equal(content.screenshots.length, 2);
+    const expectedSha = (bytes: string) => createHash("sha256").update(bytes, "utf8").digest("hex");
+    const byName = new Map(content.screenshots.map((s) => [s.fileName, s]));
+    for (const [name, bytes] of [
+      ["desktop-1440x900.png", DESKTOP_BYTES],
+      ["mobile-390x800.png", MOBILE_BYTES],
+    ] as const) {
+      const ref = [...byName.values()].find((s) => s.fileName.endsWith(name));
+      assert.ok(ref, `blob ref for ${name}`);
+      assert.equal(ref.sha256, expectedSha(bytes), `sha256 of ${name} equals bytes written`);
+      assert.equal(fs.readFileSync(ref.blobPath, "utf8"), bytes);
+    }
+    assert.equal(latestIssueArtifact(issueId, VISUAL_QA_REJECTED_KIND), null);
+
+    // Pushed head tree carries no screenshot path.
+    const tree = git(remote, "ls-tree", "-r", "--name-only", prHead);
+    assert.doesNotMatch(tree, new RegExp(VISUAL_QA_DIR_NAME));
+    assert.match(tree, /feature\.txt/);
+
+    await pump(1);
+    assert.equal(reviewerPrompts.length, 1, "reviewer ran exactly once");
+    const reviewerPrompt = reviewerPrompts[0]!;
+    assert.match(reviewerPrompt, /## Visual QA \(developer receipt — SHA-bound to this head\)/);
+    assert.doesNotMatch(reviewerPrompt, /Visual QA: unavailable/);
+    assert.doesNotMatch(reviewerPrompt, /UNAVAILABLE — not verified/);
+    assert.deepEqual([...stagedPngContents].sort(), [DESKTOP_BYTES, MOBILE_BYTES].sort());
+  } finally {
+    setRunnerJobClientForTests(null);
+    await client?.close().catch(() => undefined);
+    clearSubmittedRunnerJobsForTests();
+    await new Promise<void>((resolve) => deckServer.close(() => resolve()));
+    setLiveProbeForTests(null);
+    resetLiveProbeStateForTests();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
