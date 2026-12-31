@@ -13,10 +13,10 @@
 //
 // - `developerVisualQaPolicy` resolves the runtime to the Muse preflight or the
 //   capable-runtime section (`capableDeveloperVisualQaPromptSection`). Only
-//   `muse_code` takes the Muse path; every other runtime attempts one bounded
-//   in-session probe and reports a structured receipt. Unknown runtimes default
-//   to capable: the probe degrades gracefully to `unavailable`, so a wrong
-//   default costs one probe, never a missed verification.
+//   `muse_code` takes the Muse path; every other runtime uses the node browser
+//   tools in-session and reports a structured receipt. Unknown runtimes default
+//   to capable: a missing browser provider degrades gracefully to
+//   `unavailable`, so a wrong default costs nothing, never a missed verification.
 // - `parseVisualQaReceipt` reads the structured `Visual QA:` block from the
 //   implementation conclusion (status, HEAD SHA, real-app/mocks declaration,
 //   scenario, viewports, commands, screenshots; `capability` for unavailable).
@@ -30,9 +30,33 @@
 //   into the reviewer input, SHA-checked against the pinned head. An unavailable
 //   receipt is never presented as a verification.
 //
-// Out of scope (see ticket non-goals): reviewer-side browsers, CI/operator
-// verification changes, pixel diffs, cross-browser testing, committing screenshots
-// to the product repository.
+// NOT-1822: the capable-runtime path no longer prescribes a shell-launched
+// headless Chromium probe. A developer job that passes the existing visual
+// gate (capable runtime + rendered-UI evidence demanded) requests the node
+// browser — `requires: ["tool:browser"]` — when a browser provider is
+// offered, and its prompt drives the actual app with the six node browser
+// tools (`browser_navigate`, `browser_resize`, `browser_wait_for`,
+// `browser_take_screenshot`, `browser_snapshot`, `browser_close`) instead.
+// Screenshots still land under `.agent-dealer-visual-qa/` in the worktree and
+// flow through the same SHA-bound receipt collection and reviewer staging
+// below. With no provider offered the job submits without `requires` and the
+// prompt retains the `Visual QA: unavailable` receipt as the record.
+//
+// Remote-return caveat (NOT-1822 repair): a Runner attempt's only return
+// channel is the fenced temp git ref — committed work. Screenshots under
+// `.agent-dealer-visual-qa/` are git-excluded by design, so PNGs captured on
+// a remote node never reach Dealer's worktree (proven end-to-end through the
+// Runner client in visual-qa-collection.test.ts). `collectDeveloperVisualQa`
+// therefore degrades a remote attempt's verified-but-locally-absent receipt
+// to an explicit `unavailable` receipt naming that failed capability: the
+// reviewer routes rendered verification to CI/operator instead of judging a
+// phantom rejection, and the handoff completes without a stuck job. When the
+// files do reach Dealer (local attempt), the verified path is unchanged.
+//
+// Out of scope (see ticket non-goals): changing the gate, installing browsers,
+// weakening sandboxes, reviewer-side browsers, CI/operator verification
+// changes, pixel diffs, cross-browser testing, committing screenshots to the
+// product repository.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -74,21 +98,78 @@ export function developerVisualQaPolicy(runtime: Runtime | string | null | undef
   return runtime === "muse_code" ? "muse" : "capable";
 }
 
+/** NOT-1822: the six node browser tools the capable-runtime prompt prescribes. */
+export const BROWSER_VISUAL_QA_TOOLS = [
+  "browser_navigate",
+  "browser_resize",
+  "browser_wait_for",
+  "browser_take_screenshot",
+  "browser_snapshot",
+  "browser_close",
+] as const;
+
+/** NOT-1822: the Runner capability a gated developer job requests. */
+export const BROWSER_TOOL_REQUIREMENT = "tool:browser";
+
+/**
+ * NOT-1822 pilot signal: set `AGENT_DEALER_BROWSER_PROVIDER=1` on a host whose
+ * Runner fleet includes a node offering the browser tools (e.g. the B3 node).
+ * Unset/off means no provider is offered to Dealer, so developer jobs submit
+ * without `requires` and visual QA keeps the `unavailable` receipt path.
+ * Mirrors the `AGENT_DEALER_RUNNER_ENABLED` opt-in shape in runner-spawn.ts.
+ *
+ * Queue safety (repair): the flag is a host assertion, not a per-node check —
+ * the pinned Runner cannot answer "which live nodes offer tool:browser", and
+ * its closed contract carries no capability-request field at all (the
+ * requirement rides `audit`, stored verbatim — see runner-spawn.ts), so the
+ * request cannot queue-block a job on the pinned Runner. A future Runner
+ * that honors capability requests still bounds the wait itself: a job every
+ * node answers `never` for expires to terminal `failed: unschedulable` after
+ * BLOCKED_EXPIRY_MS continuously blocked, which Dealer's existing policy
+ * turns into a bounded infra retry and visible park — never an endless queue.
+ */
+export const BROWSER_PROVIDER_ENV = "AGENT_DEALER_BROWSER_PROVIDER";
+
+export function browserProviderOffered(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[BROWSER_PROVIDER_ENV]?.trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+/**
+ * NOT-1822: the `requires` a developer job carries, or undefined when it must
+ * submit without one. Only a developer job on a browser-capable runtime whose
+ * ticket demands rendered-UI evidence, with a browser provider offered,
+ * requests `tool:browser`; muse (preflight path), non-UI, reviewer/operator,
+ * and no-provider payloads stay unchanged.
+ */
+export function developerVisualQaRequires(opts: {
+  role: string;
+  runtime: Runtime | string | null | undefined;
+  renderedUiEvidence: boolean;
+  browserOffered: boolean;
+}): string[] | undefined {
+  if (opts.role !== "developer") return undefined;
+  if (developerVisualQaPolicy(opts.runtime) !== "capable") return undefined;
+  if (!opts.renderedUiEvidence) return undefined;
+  if (!opts.browserOffered) return undefined;
+  return [BROWSER_TOOL_REQUIREMENT];
+}
+
 /**
  * Worker-prompt section for browser-capable runtimes (Claude Code, Codex Local,
- * Cursor Local). One bounded probe, then the real application — never the
- * blanket no-browser assumption, and never an install/retry/sandbox-weakening
- * loop: the sandbox has no network and a failed capability is reported once.
+ * Cursor Local). The node browser tools drive the real application — never a
+ * shell-launched browser probe, and never an install/retry/sandbox-weakening
+ * loop: the sandbox has no network and a missing provider is reported once.
  */
 export function capableDeveloperVisualQaPromptSection(): string[] {
   return [
     `## Visual QA (in-session browser verification)`,
-    `This runtime can usually launch a headless browser and serve the app on loopback — verify UI-visible work in-session instead of assuming visual QA is unavailable.`,
-    `- First run ONE bounded capability probe: launch headless Chromium once (for example \`chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank\`, or the runtime's installed equivalent) and confirm the app can listen on loopback. If either fails, stop PROBING only — the probe is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability, then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A failed probe is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
-    `- When capable, run the REAL backend and frontend from this worktree at the current HEAD and exercise the affected interaction, not just a static route. Use mocks only when an acceptance criterion explicitly permits them, and say so in the receipt.`,
+    `This runtime is offered node browser tools — verify UI-visible work in-session with them instead of assuming visual QA is unavailable. The six tools are \`browser_navigate\`, \`browser_resize\`, \`browser_wait_for\`, \`browser_take_screenshot\`, \`browser_snapshot\`, and \`browser_close\`.`,
+    `- When capable, run the REAL backend and frontend from this worktree at the current HEAD (served on loopback) and exercise the affected interaction, not just a static route: \`browser_navigate\` to the app URL, \`browser_resize\` per viewport, \`browser_wait_for\` the exercised interaction state, \`browser_snapshot\` to confirm the rendered structure, \`browser_take_screenshot\` to save the PNG, and \`browser_close\` when done. Use mocks only when an acceptance criterion explicitly permits them, and say so in the receipt.`,
+    `- If the browser tools are not offered or not reachable in this session, stop PROBING only — that is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability (for example \`browser tool provider not offered\`), then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A missing provider is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
     `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory — never commit it.`,
     `- A new commit invalidates earlier rendered evidence: capture at the final HEAD and name it in the receipt (\`git rev-parse HEAD\`).`,
-    `End your implementation conclusion with a structured \`Visual QA:\` receipt block: \`Visual QA: verified\` plus \`head:\`, \`app:\`, \`scenario:\`, \`viewports:\`, \`commands:\`, \`screenshots:\` lines (screenshot paths relative to the worktree root, inside \`.agent-dealer-visual-qa/\`); or \`Visual QA: unavailable\` plus \`capability:\` naming the one concrete failed capability (browser launch, loopback listen, or another concrete failure); or \`Visual QA: not_required\` when the change has no UI-visible surface.`,
+    `End your implementation conclusion with a structured \`Visual QA:\` receipt block: \`Visual QA: verified\` plus \`head:\`, \`app:\`, \`scenario:\`, \`viewports:\`, \`commands:\`, \`screenshots:\` lines (screenshot paths relative to the worktree root, inside \`.agent-dealer-visual-qa/\`); or \`Visual QA: unavailable\` plus \`capability:\` naming the one concrete failed capability (browser tool provider not offered, browser launch, loopback listen, or another concrete failure); or \`Visual QA: not_required\` when the change has no UI-visible surface.`,
     ``,
   ];
 }
@@ -451,8 +532,21 @@ export interface CollectVisualQaOpts {
   conclusion: string;
   /** The coordinator-verified handoff SHA (pushed local head). */
   expectedHeadSha: string;
+  /**
+   * NOT-1822: true when the attempt ran as a remote Runner job (its only
+   * return channel is the fenced temp git ref). A verified receipt whose
+   * screenshots are absent from Dealer's worktree then degrades to an
+   * explicit `unavailable` receipt instead of a rejection — the files were
+   * captured on the node and structurally cannot return. Absent files on a
+   * local attempt still reject loudly.
+   */
+  remoteAttempt?: boolean;
   now?: () => string;
 }
+
+/** Failed capability recorded when a remote attempt's PNGs cannot return. */
+export const REMOTE_VISUAL_QA_CAPABILITY =
+  "remote Runner attempt: screenshots captured on the node under .agent-dealer-visual-qa/ do not return to Dealer (only the fenced temp git ref returns); no browser PNGs delivered for coordinator staging";
 
 export type CollectVisualQaResult =
   | { kind: "none" }
@@ -535,6 +629,34 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
 
   const validation = validateVisualQaReceipt(receipt, opts);
   if (!validation.ok) {
+    // NOT-1822: a remote attempt's verified receipt failing ONLY because the
+    // screenshots are absent from Dealer's worktree degrades to an explicit
+    // unavailable receipt bound to this head — the node captured the PNGs but
+    // only the temp git ref returns (the visual dir is git-excluded), so the
+    // honest record is "unavailable to the coordinator", routing rendered
+    // verification to CI/operator. Every other failure (SHA mismatch, symlink,
+    // escape, empty file) still rejects loudly, remote or not.
+    if (opts.remoteAttempt && /screenshot is missing/.test(validation.reason)) {
+      const art = createIssueArtifact({
+        issueId: opts.issueId,
+        workerSessionId: opts.sessionId,
+        kind: VISUAL_QA_RECEIPT_KIND,
+        author: "agent",
+        content: {
+          status: "unavailable",
+          headSha: receipt.headSha,
+          realApp: receipt.realApp,
+          scenario: receipt.scenario,
+          viewports: receipt.viewports,
+          commands: receipt.commands,
+          screenshots: [],
+          capability: REMOTE_VISUAL_QA_CAPABILITY,
+          note: receipt.note,
+          recordedAt: now(),
+        } satisfies VisualQaReceiptContent,
+      });
+      return { kind: "receipt", artifactId: art.id, status: "unavailable" };
+    }
     // Rejected files stay in the worktree for inspection — the directory is
     // git-excluded, so they can neither dirty the tree nor leak into a commit.
     const art = createIssueArtifact({

@@ -41,7 +41,13 @@ import { extractOperatorReport, isOperatorRoundPayload } from "./operator-round.
 import { redactSensitive } from "./operator-redact.js";
 import { getOperatorRoundForIssue, updateOperatorRound } from "../repository/operator-rounds.js";
 import type { OperatorReportEnvelope } from "./routing.js";
-import { VISUAL_QA_EXCLUDE_LINE, collectDeveloperVisualQa } from "./visual-qa.js";
+import {
+  VISUAL_QA_EXCLUDE_LINE,
+  browserProviderOffered,
+  collectDeveloperVisualQa,
+  developerVisualQaRequires,
+} from "./visual-qa.js";
+import { needsRenderedUiEvidence } from "./rendered-ui-routing.js";
 import { SANDBOX_MOUNTPOINT_EXCLUDE_LINE, ensureWorktreeExcluded } from "../adapters/worktree-exclude.js";
 import { guidanceForNextSession } from "./guidance.js";
 import { developerSessionLogPath, type DeveloperSpawn, type DeveloperSpawnResult } from "./spawn.js";
@@ -2105,6 +2111,17 @@ export async function runDeveloperEffect(
       issue.baseSha ?? null
     );
     let agentPid: number | null = null;
+    // NOT-1822: a UI developer job requests the node browser only when it
+    // passes the existing visual gate (capable runtime + rendered-UI evidence
+    // demanded by the ticket) and a browser provider is offered. Every other
+    // payload submits without requires; the prompt's unavailable receipt
+    // remains the record when no browser is available in-session.
+    const visualQaRequires = developerVisualQaRequires({
+      role: operatorRound ? "operator" : "developer",
+      runtime,
+      renderedUiEvidence: needsRenderedUiEvidence(taskSnapshot),
+      browserOffered: browserProviderOffered(),
+    });
     let spawned;
     try {
       spawned = await deps.spawn({
@@ -2141,6 +2158,8 @@ export async function runDeveloperEffect(
         runnerSawQueued: payload.runnerResume?.sawQueued ?? null,
         // NOT-1458: the frozen ticket files ride this developer job.
         ...(preparedInputFiles.length > 0 ? { inputFiles: preparedInputFiles } : {}),
+        // NOT-1822: gated UI developer jobs request the node browser.
+        ...(visualQaRequires ? { requires: visualQaRequires } : {}),
         logPath,
         // NOT-126: without this the abort stops at the handler — the CLI itself keeps
         // running, editing this worktree under a session already marked failed.
@@ -3066,6 +3085,10 @@ export async function runDeveloperEffect(
     // storage and the transient worktree directory is removed; a rejection is
     // persisted loudly but never blocks the handoff — visual QA is evidence
     // for review, not a gate, so a bad receipt must not burn another round.
+    // NOT-1822: a Runner attempt (`spawned.runner` set) returns only its
+    // fenced temp git ref, so node-captured PNGs under the git-excluded
+    // `.agent-dealer-visual-qa/` cannot reach this worktree; collection
+    // degrades that receipt to explicit `unavailable` for the reviewer.
     try {
       const visual = collectDeveloperVisualQa({
         issueId: issue.id,
@@ -3073,6 +3096,7 @@ export async function runDeveloperEffect(
         worktreePath,
         conclusion: extractConclusion(evidenceTranscript),
         expectedHeadSha: localHead,
+        remoteAttempt: spawned.runner != null,
       });
       if (visual.kind === "rejected") {
         console.warn(`[dealer] visual QA receipt rejected for ${issue.id}: ${visual.reason}`);
