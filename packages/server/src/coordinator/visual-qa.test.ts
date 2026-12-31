@@ -115,7 +115,6 @@ test("NOT-1822: capable section drives the node browser tools instead of a shell
   assert.doesNotMatch(text, /--yolo/);
 });
 
-<<<<<<< HEAD
 // NOT-1802: capable runtimes reuse the Playwright headless-shell resolver.
 // With a fake cache holding two revisions, the prompt names the newest (1260)
 // binary and its launch flags; with no cache and no override it keeps today's
@@ -173,7 +172,8 @@ test("NOT-1802: capable prompt with no shell keeps today's probe and unavailable
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
-=======
+});
+
 // NOT-1822 payload gate: a UI developer job on a capable runtime requests the
 // node browser only when a browser provider is offered; every other payload
 // (muse, non-UI, reviewer/operator, no provider) submits without requires.
@@ -201,7 +201,6 @@ test("NOT-1822: developer payload requests tool:browser only for a UI job with a
   assert.equal(browserProviderOffered({}), false);
   assert.equal(browserProviderOffered({ AGENT_DEALER_BROWSER_PROVIDER: "0" }), false);
   assert.equal(browserProviderOffered({ AGENT_DEALER_BROWSER_PROVIDER: "off" }), false);
->>>>>>> origin/main
 });
 
 // Parsing.

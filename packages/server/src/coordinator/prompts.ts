@@ -614,10 +614,9 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     if (visualQaPolicy === "muse") {
       parts.push(...museVisualQaPromptSection(input.museVisualQa ?? checkMuseVisualQa()));
     } else {
-      // NOT-1802: capable runtimes reuse the same headless-shell resolver so
-      // the probe names the installed Playwright shell (when one resolves)
-      // instead of a bare `chromium` that may not exist on the host.
-      parts.push(...capableDeveloperVisualQaPromptSection(input.museVisualQa ?? checkMuseVisualQa()));
+      // Include the host resolver verdict for diagnostics only. Runner owns browser capture.
+      const shell = input.museVisualQa ?? checkMuseVisualQa();
+      parts.push(...capableDeveloperVisualQaPromptSection(shell.usable ? shell : undefined));
     }
   }
 
