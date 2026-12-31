@@ -40,6 +40,14 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ru
 
 const { toRunnerWireJob } = await import("./runner-spawn.js");
 const { roleCeiling } = await import("@agent-dealer/shared");
+// NOT-18xx (repair): placement is judged by Runner's OWN eligibility
+// rule (the one function its dispatcher runs at submit/claim), loaded
+// from the pinned package — never by a Dealer-side reimplementation of
+// the capability filter, which would only prove Dealer agrees with
+// itself. Variable specifier keeps the untyped JS package out of the
+// type-checker's module graph (same pattern as runner-spawn.ts).
+const eligibilitySpec: string = "@not-so-fat/agent-runner/eligibility";
+const { eligibility, eligibilityAcrossNodes } = (await import(/* @vite-ignore */ eligibilitySpec)) as any;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const contractDir = path.join(repoRoot, "contract");
@@ -391,13 +399,13 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   );
   assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 
-  // NOT-1822: a capability requirement rides the wire only when the job
-  // carries one. The pinned Runner contract is a closed schema
-  // (`additionalProperties: false`, verified against the pinned package's
-  // validator): a top-level `requires` field is rejected at submit, so the
-  // requirement rides inside `audit` (stored verbatim, schema-valid) until a
-  // Runner release ships a top-level capability field. The gated wire job
-  // must therefore validate against the copied schema AND carry the request.
+  // NOT-1822/NOT-18xx: a capability requirement rides the wire only when the
+  // job carries one. The pinned Runner 0.15.0 contract (contract/SOURCE.md)
+  // ships a top-level `requires` field — the field Runner 0.15.0 reads for
+  // node selection and browser attach — so a gated UI developer job sends
+  // `tool:browser` top-level (the audit copy stays for traceability). The
+  // gated wire job must validate against the copied schema AND carry the
+  // request where Runner reads it.
   assert.equal("requires" in bare, false, "a job with no requirement carries no top-level requires key");
   assert.equal(
     (bare.audit as { requires?: string[] }).requires,
@@ -405,11 +413,77 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
     "a job with no requirement carries no audit requires"
   );
   const gated = toRunnerWireJob(baseDealerJob({ requires: ["tool:browser"] }));
-  assert.equal("requires" in gated, false, "the closed pinned schema admits no top-level requires field");
+  assert.deepEqual(
+    gated.requires,
+    ["tool:browser"],
+    "a gated UI developer job requests tool:browser top-level (the field Runner 0.15.0 reads for placement/browser attach)"
+  );
   assert.deepEqual(
     (gated.audit as { requires?: string[] }).requires,
     ["tool:browser"],
-    "a gated UI developer job requests tool:browser in its audit record"
+    "a gated UI developer job also keeps tool:browser in its audit record for traceability"
   );
   assert.ok(validate(gated), "the gated wire job validates against the pinned schema (no invalid_job rejection)");
+  // Same shape as Runner's own browser vector (contract fixture): top-level
+  // requires ["tool:browser"] on an edit job.
+  const browserVector = readVector("leader-browser-edit");
+  assert.deepEqual(
+    gated.requires,
+    browserVector.job.requires,
+    "the gated Dealer job's top-level requires matches the Runner leader-browser-edit contract vector"
+  );
+  assert.equal(gated.mode, "edit", "the gated job is an edit job (only requesting edit jobs receive the browser per the schema)");
+  // Placement through Runner's own eligibility rule against the Runner
+  // contract fixture inventory (contract/vectors/node-selection/
+  // enrolled-nodes.json): `eligibilityAcrossNodes` is the exact verdict
+  // function the pinned dispatcher runs. Each fixture report becomes a
+  // node record carrying it as `runtimeCapabilities` (plus an
+  // `unknown`-state Claude client, which is schedulable, so the only
+  // thing that can exclude a node here is its capability report).
+  // node-b and node-mac-1 (conforming, advertising `browser`) are
+  // eligible; node-old (failed profile, no capabilities) is not.
+  const enrolled = JSON.parse(
+    fs.readFileSync(path.join(contractDir, "vectors", "node-selection", "enrolled-nodes.json"), "utf8")
+  );
+  const nodeForEligibility = (nodeId: string, report: any): any => ({
+    nodeId,
+    runnerVersion: "0.15.0",
+    runtimeCapabilities: {
+      ...structuredClone(report),
+      clients: { claude: { state: "unknown" } },
+    },
+  });
+  const fixtureNodes = enrolled.nodes.map((n: any) => nodeForEligibility(n.nodeId, n.report));
+  // A CONFORMING non-browser node: node-b's exact report minus its
+  // `browser` capability entry. It satisfies every other check, so if
+  // Runner's eligibility excludes it from the gated job — while still
+  // admitting it for the identical job with no requirement — the
+  // exclusion is the browser requirement itself, exercised through
+  // Runner's rule rather than a Dealer-side filter.
+  const conformingNoBrowser = nodeForEligibility(
+    "node-conforming-no-browser",
+    (() => {
+      const report = structuredClone(enrolled.nodes.find((n: any) => n.nodeId === "node-b").report);
+      report.capabilities = report.capabilities.filter((c: any) => c.name !== "browser");
+      report.nodeId = "node-conforming-no-browser";
+      return report;
+    })()
+  );
+  const across = eligibilityAcrossNodes(gated, [...fixtureNodes, conformingNoBrowser]);
+  const verdictByNode = new Map<string, any>(across.verdicts.map((v: any) => [v.nodeId, v] as [string, any]));
+  assert.equal(across.state, "eligible", "Runner eligibility finds the gated job schedulable somewhere in the fixture fleet");
+  for (const nodeId of ["node-b", "node-mac-1"]) {
+    assert.equal(verdictByNode.get(nodeId)?.ok, true, `Runner eligibility admits the gated job on browser node ${nodeId}`);
+  }
+  for (const nodeId of ["node-old", "node-conforming-no-browser"]) {
+    const verdict: any = verdictByNode.get(nodeId);
+    assert.equal(verdict?.ok, false, `Runner eligibility excludes ${nodeId} from the gated job`);
+    assert.equal(verdict?.kind, "never", `Runner eligibility never places the gated job on ${nodeId} (got ${JSON.stringify(verdict)})`);
+    assert.match(String(verdict?.reason ?? ""), /missing tool:browser/, `exclusion of ${nodeId} names the missing browser requirement`);
+  }
+  assert.equal(
+    eligibility(bare, conformingNoBrowser).ok,
+    true,
+    "the conforming non-browser node IS eligible for the same job without the browser requirement (the exclusion is tool:browser, nothing else)"
+  );
 });

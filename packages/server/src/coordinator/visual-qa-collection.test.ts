@@ -1035,6 +1035,11 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-realrunner-"));
   const stubBinDir = path.join(scratch, "stub-bin");
   const recordFile = path.join(scratch, "stub-invocations.ndjson");
+  // The fixture browser MCP server records every tools/call it serves
+  // here, so the test can prove the launched builder session listed
+  // AND invoked the browser tools (not merely that a stub CLI wrote
+  // screenshot-shaped bytes and claimed a verified receipt).
+  const browserRecordFile = path.join(scratch, "browser-invocations.ndjson");
   fs.mkdirSync(stubBinDir, { recursive: true });
   const DESKTOP_BYTES = "desktop-png-bytes-NOT1847";
   const MOBILE_BYTES = "mobile-png-bytes-NOT1847";
@@ -1042,24 +1047,58 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
     "#!/usr/bin/env node",
     '"use strict";',
     'const fs = require("node:fs");',
-    'const { execFileSync } = require("node:child_process");',
+    'const { execFileSync, spawn } = require("node:child_process");',
     `const RECORD_FILE = ${JSON.stringify(recordFile)};`,
     'const argv = process.argv.slice(2);',
     'function git(args) { return execFileSync("git", args, { encoding: "utf8" }).trim(); }',
+    // The launched session's browser attach, exercised the way a real
+    // Claude Code session consumes it: the worker's --mcp-config names
+    // the node-local `browser` server; the session spawns it, lists
+    // its tools, and invokes them. Screenshot bytes written below are
+    // the browser_take_screenshot results, so a session with no
+    // browser tools cannot produce the receipt this stub claims.
+    "async function browserSession(mcpConfig) {",
+    "  const entry = mcpConfig?.mcpServers?.browser;",
+    '  if (!entry?.command) throw new Error("launched session has no browser MCP server in its --mcp-config");',
+    '  const child = spawn(entry.command, entry.args ?? [], { stdio: ["pipe", "pipe", "pipe"] });',
+    '  let buffer = ""; const pending = new Map();',
+    '  child.stdout.setEncoding("utf8");',
+    "  child.stdout.on(\"data\", (d) => { buffer += d; let i; while ((i = buffer.indexOf(\"\\n\")) >= 0) { const line = buffer.slice(0, i).trim(); buffer = buffer.slice(i + 1); if (!line) continue; const msg = JSON.parse(line); const pendingResolve = pending.get(msg.id); if (pendingResolve) { pending.delete(msg.id); pendingResolve(msg); } } });",
+    "  let nextId = 1;",
+    "  const rpc = (method, params) => new Promise((resolve, reject) => { const id = nextId++; pending.set(id, resolve); const timer = setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error(\"browser MCP rpc timeout: \" + method)); } }, 10000); timer.unref?.(); child.stdin.write(JSON.stringify({ jsonrpc: \"2.0\", id, method, params }) + \"\\n\"); });",
+    '  const notify = (method, params) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\\n");',
+    "  try {",
+    '    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fixture-claude", version: "0" } });',
+    '    notify("notifications/initialized", {});',
+    '    const list = await rpc("tools/list", {});',
+    "    const tools = (list.result?.tools ?? []).map((t) => t.name);",
+    "    const calls = [];",
+    '    const call = async (name, args) => { const r = await rpc("tools/call", { name, arguments: args }); const text = (r.result?.content ?? []).map((c) => c.text ?? "").join(""); calls.push({ name, args, resultBytes: Buffer.byteLength(text) }); return text; };',
+    '    await call("browser_navigate", { url: "http://127.0.0.1:5173/widgets/new" });',
+    '    const desktop = await call("browser_take_screenshot", { file: "desktop-1440x900.png" });',
+    '    const mobile = await call("browser_take_screenshot", { file: "mobile-390x800.png" });',
+    '    return { tools, calls, shots: { "desktop-1440x900.png": desktop, "mobile-390x800.png": mobile } };',
+    "  } finally { try { child.stdin.end(); } catch {} try { child.kill(); } catch {} }",
+    "}",
     "async function main() {",
     '  if (argv[0] === "auth" && argv[1] === "status") process.exit(0);',
-    "  let prompt = \"\";",
+    '  let prompt = "";',
     '  await new Promise((res) => { process.stdin.on("data", (d) => { prompt += d; }); process.stdin.on("end", res); process.stdin.resume(); });',
-    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ cwd: process.cwd(), promptHasTransport: prompt.includes("transport commit") }) + "\\n");',
-    '  if (!argv.join(" ").includes("acceptEdits")) return 0;',
+    '  const mcpConfigArg = argv.find((a) => a.startsWith("--mcp-config="));',
+    "  let mcpConfig = null;",
+    '  if (mcpConfigArg) { const p = mcpConfigArg.slice("--mcp-config=".length); mcpConfig = JSON.parse(p.startsWith("{") ? p : fs.readFileSync(p, "utf8")); }',
+    "  const recordBase = { cwd: process.cwd(), promptHasTransport: prompt.includes(\"transport commit\"), argv, mcpServerNames: Object.keys(mcpConfig?.mcpServers ?? {}), browserCommand: mcpConfig?.mcpServers?.browser?.command ?? null };",
+    '  if (!argv.join(" ").includes("acceptEdits")) { fs.appendFileSync(RECORD_FILE, JSON.stringify(recordBase) + "\\n"); return 0; }',
     '  fs.writeFileSync("feature.txt", "implemented\\n"); git(["add", "."]);',
     '  git(["-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-q", "-m", "fixture implement"]);',
     '  const codeHead = git(["rev-parse", "HEAD"]);',
+    "  const session = await browserSession(mcpConfig);",
     '  fs.mkdirSync(".agent-dealer-visual-qa", { recursive: true });',
-    `  fs.writeFileSync(".agent-dealer-visual-qa/desktop-1440x900.png", ${JSON.stringify(DESKTOP_BYTES)});`,
-    `  fs.writeFileSync(".agent-dealer-visual-qa/mobile-390x800.png", ${JSON.stringify(MOBILE_BYTES)});`,
+    '  fs.writeFileSync(".agent-dealer-visual-qa/desktop-1440x900.png", session.shots["desktop-1440x900.png"]);',
+    '  fs.writeFileSync(".agent-dealer-visual-qa/mobile-390x800.png", session.shots["mobile-390x800.png"]);',
     '  git(["add", "-f", ".agent-dealer-visual-qa/desktop-1440x900.png", ".agent-dealer-visual-qa/mobile-390x800.png"]);',
     '  git(["-c", "user.email=fixture@example.com", "-c", "user.name=Fixture", "commit", "-q", "-m", "visual QA transport"]);',
+    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ ...recordBase, browserToolsListed: session.tools, browserCalls: session.calls }) + "\\n");',
     '  const say = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
     '  say({ type: "system", subtype: "init", session_id: "not1847-fixture" });',
     "  const receipt = [\"Implemented the widget with real-app visual verification.\", \"\", \"Visual QA: verified\", \"head: \" + codeHead, \"app: real (no mocks)\", \"scenario: /widgets/new - fill the form and submit\", \"viewports: 1440x900, 390x800\", \"commands: npm run dev; capture via browser_take_screenshot\", \"screenshots: .agent-dealer-visual-qa/desktop-1440x900.png, .agent-dealer-visual-qa/mobile-390x800.png\", \"\"].join(\"\\n\");",
@@ -1113,12 +1152,166 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
     const workspaceSpec: string = "@not-so-fat/agent-runner/workspace";
     const workspaceMod: any = await import(/* @vite-ignore */ workspaceSpec);
     const baseGit = workspaceMod.createSpawnGitRunner();
+    // The gated developer job now sends top-level `requires:
+    // ["tool:browser"]`, which the real dispatcher honors at submit:
+    // a node that does not advertise the browser capability answers
+    // `never` and the job is unschedulable. This fixture node is a
+    // browser node (the stub CLI below plays the worker), so advertise
+    // through Runner's own discovery seam — the worker-MCP-servers
+    // file named by RUNNER_WORKER_MCP_SERVERS_FILE, filtered by
+    // RUNNER_WORKER_MCP_ALLOWED_NAMES — exactly as a provisioned node
+    // presents `browser` in its capability report. The command is a
+    // real (fixture) MCP stdio server: it serves initialize /
+    // tools/list / tools/call for the six browser tools, records
+    // every call, and returns the screenshot bytes above as the
+    // browser_take_screenshot results — so the PNGs that reach the
+    // reviewer exist only because the launched builder session
+    // listed and invoked the browser tools through Runner's attach.
+    const browserMcpStub = path.join(stubBinDir, "browser-mcp-stub");
+    const browserStubScript = [
+      "#!/usr/bin/env node",
+      '"use strict";',
+      'const fs = require("node:fs");',
+      'const { createHash } = require("node:crypto");',
+      `const RECORD_FILE = ${JSON.stringify(browserRecordFile)};`,
+      `const SCREENSHOTS = { "desktop-1440x900.png": ${JSON.stringify(DESKTOP_BYTES)}, "mobile-390x800.png": ${JSON.stringify(MOBILE_BYTES)} };`,
+      'const TOOLS = ["browser_navigate", "browser_resize", "browser_wait_for", "browser_take_screenshot", "browser_snapshot", "browser_close"];',
+      "function send(obj) { process.stdout.write(JSON.stringify(obj) + \"\\n\"); }",
+      "function handle(msg) {",
+      "  const id = msg.id; const method = msg.method; const params = msg.params ?? {};",
+      '  if (method === "initialize") { send({ jsonrpc: "2.0", id, result: { protocolVersion: params.protocolVersion ?? "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fixture-browser", version: "0" } } }); return; }',
+      '  if (id === undefined || id === null) return;',
+      '  if (method === "tools/list") { send({ jsonrpc: "2.0", id, result: { tools: TOOLS.map((name) => ({ name, description: "fixture " + name, inputSchema: { type: "object", properties: {} } })) } }); return; }',
+      '  if (method === "tools/call") {',
+      "    const name = params.name; const args = params.arguments ?? {};",
+      "    let text;",
+      '    if (name === "browser_take_screenshot") text = SCREENSHOTS[args.file] ?? "";',
+      '    else if (name === "browser_navigate") text = "navigated:" + String(args.url ?? "");',
+      '    else text = "ok:" + name;',
+      '    try { fs.appendFileSync(RECORD_FILE, JSON.stringify({ tool: name, args, resultSha256: createHash("sha256").update(text).digest("hex"), resultBytes: Buffer.byteLength(text) }) + "\\n"); } catch {}',
+      '    send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], isError: false } }); return; }',
+      '  send({ jsonrpc: "2.0", id, error: { code: -32601, message: "method not found: " + method } });',
+      "}",
+      'let buffer = "";',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => { buffer += chunk; let i; while ((i = buffer.indexOf("\\n")) >= 0) { const line = buffer.slice(0, i).trim(); buffer = buffer.slice(i + 1); if (!line) continue; let msg; try { msg = JSON.parse(line); } catch { continue; } handle(msg); } });',
+      "",
+    ].join("\n");
+    fs.writeFileSync(browserMcpStub, browserStubScript, { mode: 0o755 });
+    const browserMcpFile = path.join(scratch, "worker-mcp-servers.json");
+    fs.writeFileSync(
+      browserMcpFile,
+      JSON.stringify({
+        browser: {
+          command: browserMcpStub,
+          tools: {
+            edit: [
+              "browser_navigate",
+              "browser_resize",
+              "browser_wait_for",
+              "browser_take_screenshot",
+              "browser_snapshot",
+              "browser_close",
+            ],
+            readonly: [],
+          },
+        },
+      })
+    );
+    // NOT-18xx (repair) exclusion phase: the same gated job submitted
+    // to a real dispatcher whose only node does NOT advertise the
+    // browser capability (no worker-MCP file in its env — a conforming
+    // node that simply offers no browser) must be refused at submit
+    // naming the missing tool:browser requirement, and no builder CLI
+    // may launch. This is Runner's own submit-time eligibility
+    // (check 1c) over a real dispatcher enrolment, not a Dealer-side
+    // reimplementation of the filter.
+    const noBrowserEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: [stubBinDir, path.dirname(process.execPath), "/usr/bin:/bin"].join(path.delimiter),
+      HOME: scratch,
+      ANTHROPIC_API_KEY: "fixture-anthropic-key",
+      AGENT_DEALER_DECK_KEY: "adg_fixture-not1847-deck-key",
+    };
+    delete noBrowserEnv.AGENT_DEALER_RUNNER_ENABLED;
+    delete noBrowserEnv.RUNNER_WORKER_MCP_SERVERS_FILE;
+    delete noBrowserEnv.RUNNER_WORKER_MCP_ALLOWED_NAMES;
+    delete noBrowserEnv.AGENT_RUNNER_WORKER_MCP_SERVERS_FILE;
+    delete noBrowserEnv.AGENT_RUNNER_WORKER_MCP_ALLOWED_NAMES;
+    const noBrowserClient = createLocalRunnerJobClient({
+      rootDir: path.join(scratch, "runner-local-no-browser"),
+      parentEnv: noBrowserEnv,
+      deckMcpUrl: `http://127.0.0.1:${(deckAddr as { port: number }).port}`,
+      pollMs: 10,
+      credentialProvider: async ({ repository, ref, sha, mode }: any) => {
+        const canPush = mode === "edit";
+        if (canPush && !/^runner\/[^/]+\/[^/]+$/.test(ref)) {
+          const err = new Error("edit jobs require a runner/<issue>/<session> branch") as Error & { code?: string };
+          err.code = "workspace_push_denied";
+          throw err;
+        }
+        return { repository, ref, sha, canPush, token: "fixture-workspace-token" };
+      },
+      runGit: ((argv: string[], opts: unknown) =>
+        baseGit(["-c", `url.${remote}.insteadOf=https://github.com/acme/app.git`, ...argv], opts)) as never,
+    }) as unknown as { submit(job: any): Promise<any>; close(): Promise<void> };
+    try {
+      const nbIssueId = randomUUID();
+      const nbAttemptId = randomUUID();
+      const recordsOf = () =>
+        (fs.existsSync(recordFile) ? fs.readFileSync(recordFile, "utf8").split("\n").filter(Boolean) : []).map((l) => JSON.parse(l) as any);
+      const recordsBefore = recordsOf().length;
+      await assert.rejects(
+        noBrowserClient.submit({
+          version: 1,
+          jobId: `dealer:${nbAttemptId}`,
+          issueId: nbIssueId,
+          attemptId: nbAttemptId,
+          role: "developer",
+          repo: "github.com/acme/app",
+          baseSha: git(remote, "rev-parse", "main"),
+          ref: `refs/heads/runner/${nbIssueId}/${nbAttemptId}`,
+          realBranch: "main",
+          runtime: "claude_code",
+          model: null,
+          effort: null,
+          permissionPolicy: "allow_all",
+          deckId: TEST_DECK_ID,
+          deckCorrelationId: null,
+          jobProfile: "edit",
+          prompt: "Implement the widget UI.",
+          timeoutMs: 60_000,
+          requires: ["tool:browser"],
+        }),
+        (err: any) => {
+          assert.match(
+            String(err?.message ?? err),
+            /tool:browser/,
+            `non-browser node refusal names the missing browser requirement: ${String(err?.message ?? err)}`
+          );
+          return true;
+        },
+        "a gated job is refused at submit when no enrolled node advertises tool:browser"
+      );
+      const newRecords = recordsOf().slice(recordsBefore);
+      assert.equal(
+        newRecords.some((r) => JSON.stringify(r.argv ?? []).includes("acceptEdits")),
+        false,
+        "no builder CLI launched for the gated job on the non-browser node"
+      );
+      assert.equal(fs.existsSync(browserRecordFile), false, "no browser tool was invoked on the non-browser node");
+    } finally {
+      await noBrowserClient.close().catch(() => undefined);
+    }
+
     const parentEnv: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: [stubBinDir, path.dirname(process.execPath), "/usr/bin:/bin"].join(path.delimiter),
       HOME: scratch,
       ANTHROPIC_API_KEY: "fixture-anthropic-key",
       AGENT_DEALER_DECK_KEY: "adg_fixture-not1847-deck-key",
+      RUNNER_WORKER_MCP_SERVERS_FILE: browserMcpFile,
+      RUNNER_WORKER_MCP_ALLOWED_NAMES: "browser",
     };
     delete parentEnv.AGENT_DEALER_RUNNER_ENABLED;
     client = createLocalRunnerJobClient({
@@ -1189,13 +1382,105 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
     // worktree that is NOT Dealer's — and its wire prompt carried the
     // transport instruction.
     assert.ok(fs.existsSync(recordFile), "stub claude recorded its invocation");
-    const record = JSON.parse(fs.readFileSync(recordFile, "utf8").split("\n").filter(Boolean).pop()!) as {
+    // The developer launch record is the one carrying the browser
+    // session evidence (capability-discovery probes also invoke the
+    // stub CLI and record argv-less lines, so select, don't pop).
+    const allRecords = fs
+      .readFileSync(recordFile, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as any);
+    const record = allRecords.find((r) => Array.isArray(r.browserToolsListed)) as {
       cwd: string;
       promptHasTransport: boolean;
+      argv: string[];
+      mcpServerNames: string[];
+      browserCommand: string | null;
+      browserToolsListed: string[];
+      browserCalls: { name: string; args: Record<string, unknown>; resultBytes: number }[];
     };
+    assert.ok(record, "a developer launch record carrying browser session evidence exists");
     assert.ok(record.cwd.startsWith(fs.realpathSync(scratch)), `node cwd under runner scratch: ${record.cwd}`);
     assert.doesNotMatch(record.cwd, /worktrees/);
     assert.equal(record.promptHasTransport, true);
+
+    // NOT-18xx (repair) browser attach in the launched builder
+    // session: Runner's worker attached the node-local browser server
+    // to this gated edit launch — the session's --mcp-config names it,
+    // its --allowedTools pre-approve the six mcp__browser__* tools,
+    // tools/list returned exactly the six browser tools, and the
+    // session invoked browser_navigate + browser_take_screenshot
+    // (twice). The screenshot PNGs asserted below are byte-equal to
+    // what those browser_take_screenshot calls returned, and the
+    // browser server's own invocation record agrees.
+    assert.deepEqual(
+      [...record.mcpServerNames].sort(),
+      ["agent-deck", "browser"],
+      "the launched session's --mcp-config carries both the Deck server and the attached browser server"
+    );
+    assert.equal(record.browserCommand, browserMcpStub, "the attached browser server is the node-local browser MCP command");
+    const argvText = record.argv.join(" ");
+    assert.match(argvText, /--strict-mcp-config/, "the launched session is pinned to its --mcp-config (strict)");
+    for (const tool of [
+      "browser_navigate",
+      "browser_resize",
+      "browser_wait_for",
+      "browser_take_screenshot",
+      "browser_snapshot",
+      "browser_close",
+    ]) {
+      assert.ok(argvText.includes(`mcp__browser__${tool}`), `the launched session pre-approves mcp__browser__${tool}`);
+    }
+    assert.deepEqual(
+      record.browserToolsListed,
+      [
+        "browser_navigate",
+        "browser_resize",
+        "browser_wait_for",
+        "browser_take_screenshot",
+        "browser_snapshot",
+        "browser_close",
+      ],
+      "the launched builder session lists exactly the six browser_* tools from the attached browser server"
+    );
+    assert.deepEqual(
+      record.browserCalls.map((c) => c.name),
+      ["browser_navigate", "browser_take_screenshot", "browser_take_screenshot"],
+      "the launched builder session invoked browser_navigate and browser_take_screenshot (desktop + mobile)"
+    );
+    const screenshotCalls = record.browserCalls.filter((c) => c.name === "browser_take_screenshot");
+    assert.deepEqual(
+      screenshotCalls.map((c) => String((c.args as { file?: unknown }).file)).sort(),
+      ["desktop-1440x900.png", "mobile-390x800.png"],
+      "browser_take_screenshot was invoked once per viewport screenshot"
+    );
+    assert.deepEqual(
+      screenshotCalls.map((c) => c.resultBytes).sort((a, b) => a - b),
+      [Buffer.byteLength(DESKTOP_BYTES), Buffer.byteLength(MOBILE_BYTES)].sort((a, b) => a - b),
+      "each screenshot's bytes came back from its browser_take_screenshot call"
+    );
+    const browserInvocations = fs
+      .readFileSync(browserRecordFile, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { tool: string; args: { file?: string }; resultSha256: string });
+    assert.deepEqual(
+      browserInvocations.map((c) => c.tool),
+      ["browser_navigate", "browser_take_screenshot", "browser_take_screenshot"],
+      "the browser server itself recorded the session's navigate + screenshot invocations"
+    );
+    for (const [file, bytes] of [
+      ["desktop-1440x900.png", DESKTOP_BYTES],
+      ["mobile-390x800.png", MOBILE_BYTES],
+    ] as const) {
+      const inv = browserInvocations.find((c) => c.args.file === file);
+      assert.ok(inv, `browser server recorded a screenshot call for ${file}`);
+      assert.equal(
+        inv.resultSha256,
+        createHash("sha256").update(bytes, "utf8").digest("hex"),
+        `the ${file} bytes returned to the session hash to the bytes that reach the reviewer`
+      );
+    }
 
     const afterDev = getIssue(issueId)!;
     assert.equal(afterDev.status, "reviewing", `developer handed off (status ${afterDev.status})`);
