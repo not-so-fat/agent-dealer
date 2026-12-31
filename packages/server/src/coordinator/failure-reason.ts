@@ -263,6 +263,8 @@ function fallbackReasonForKind(outcome: DeveloperOutcome | ReviewerOutcome): str
       return "Developer session produced no PR.";
     case "checks_failed":
       return "Developer's PR checks failed.";
+    case "checks_interrupted":
+      return "CI infrastructure: checks were interrupted (cancelled/timed out) and held instead of repaired.";
     case "publish_failed":
       return "Review publication to GitHub failed.";
     case "unpushed_commit":

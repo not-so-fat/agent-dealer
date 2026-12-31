@@ -105,11 +105,20 @@ import {
   realGithubAdapter,
   pollPrChecksDetailed,
   type GithubAdapter,
+  type ChecksFailureEvidence,
+  type ChecksSnapshot,
   type PollChecksDetail,
   type PrMergeableState,
   type PrView,
 } from "../adapters/github.js";
 import { checksWaitCeilingExceeded, checksWaitCeilingMs } from "./checks-wait-config.js";
+import {
+  ciInfrastructureHoldReason,
+  ciRerunMarkerPayload,
+  classifyInterruptedRerun,
+  interruptedRunIds,
+  isInterruptedOnlyEvidence,
+} from "./checks-rerun.js";
 import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-cap-defer.js";
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
 import { getOrAssignSessionCorrelationId, getWorkerSession, mergeSessionMetadata, patchRunningSession, setSessionInputSha } from "../repository/worker-sessions.js";
@@ -689,9 +698,10 @@ async function promoteDraftPrBeforeChecks(opts: {
  * best-effort fetch the failing check names + a bounded sanitized log excerpt, persist
  * them in the existing `checks_evidence` artifact, and thread the prompt-ready summary
  * into `checks_failed.details` (routing prefers it; `buildDeveloperPrompt` carries it
- * into "Last failure" unchanged). Never throws and never changes the retry route: any
- * enrichment failure — or an adapter without the method — yields the shapeless outcome
- * and routing falls back to the exact generic reason.
+ * into "Last failure" unchanged). Never throws; enrichment failures yield the shapeless
+ * outcome and routing falls back to the exact generic reason. NOT-1845 exception: an
+ * interrupted-only failure (cancelled/timed_out) is rerun once or held as CI
+ * infrastructure instead of becoming a repair round (see below).
  */
 async function checksFailedOutcome(opts: {
   github: GithubAdapter;
@@ -701,18 +711,37 @@ async function checksFailedOutcome(opts: {
   headSha: string;
   issueId: string;
   sessionId: string;
+  /** NOT-1845: anchors the CI wait a requested rerun defers into. */
+  pollStartedAt?: string;
+  /**
+   * NOT-1845 repair: the poll's last snapshot. `"interrupted"` is a verdict
+   * the poll already reached — if the enrichment re-read below is unavailable
+   * (null or thrown), that verdict is preserved (wait, or hold past the wait
+   * ceiling) instead of degrading to a generic `checks_failed`, which would
+   * spend `ci_attempts` and queue a developer repair round.
+   */
+  lastSnapshot?: ChecksSnapshot | null;
+  /**
+   * NOT-1845 repair: the anchored CI-wait start (the prior deferral's
+   * `checksWaitStartedAt`, else the poll start) so a preserved-interrupted
+   * wait shares the NOT-311 ceiling across re-polls instead of resetting it
+   * every round.
+   */
+  waitStartedAt?: string;
 }): Promise<DeveloperOutcome> {
   const baseContent = { snapshot: "failure", prNumber: opts.prNumber, headSha: opts.headSha };
   let details: string | undefined;
   let extra: Record<string, unknown> = {};
+  let evidence: ChecksFailureEvidence | null = null;
   try {
-    const evidence = await opts.github.fetchChecksFailureEvidence?.({
-      cwd: opts.cwd,
-      number: opts.prNumber,
-      branch: opts.branch,
-      expectedHeadSha: opts.headSha,
-      prNumber: opts.prNumber,
-    });
+    evidence =
+      (await opts.github.fetchChecksFailureEvidence?.({
+        cwd: opts.cwd,
+        number: opts.prNumber,
+        branch: opts.branch,
+        expectedHeadSha: opts.headSha,
+        prNumber: opts.prNumber,
+      })) ?? null;
     if (evidence) {
       details = evidence.details;
       extra = {
@@ -724,6 +753,152 @@ async function checksFailedOutcome(opts: {
     }
   } catch {
     // best-effort — fall through to the generic outcome below
+    evidence = null;
+  }
+  // NOT-1845: an interrupted-only failure (every failed check cancelled/timed
+  // out) never judged this code, so it must not become a repair round. Rerun
+  // the interrupted run(s) once on the same head and wait on CI (no attempt
+  // spent, no developer round); cancelled again on the same head — or a
+  // rerun that cannot be requested — holds as CI infrastructure with the run
+  // link. A genuine failure anywhere keeps today's checks_failed path below,
+  // log excerpt and all.
+  let interruptedOutcome: DeveloperOutcome | undefined;
+  if (isInterruptedOnlyEvidence(evidence)) {
+    const runIds = interruptedRunIds(evidence);
+    // NOT-1845 repair: the decision is per run against the durable markers.
+    // A run never rerun on this head is rerun (even beside an already-rerun
+    // run); a rerun already requested whose observation still shows the
+    // pre-rerun attempt is GitHub lag, not a second cancellation — wait for
+    // the rerun to register (bounded by the wait ceiling below); only a
+    // newer attempt's own cancellation holds.
+    const decision = classifyInterruptedRerun(opts.issueId, opts.headSha, evidence);
+    const waitStartedAt = opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString();
+    const conclusions = [...new Set(evidence.failedChecks.map((c) => c.conclusion))];
+    const firstLink = evidence.failedChecks.find((c) => c.detailsUrl)?.detailsUrl;
+    const hold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }): DeveloperOutcome => ({
+      kind: "checks_interrupted",
+      reason: ciInfrastructureHoldReason({
+        headSha: opts.headSha,
+        prNumber: opts.prNumber,
+        failedChecks: evidence!.failedChecks,
+        ...holdOpts,
+      }),
+      headSha: opts.headSha,
+      prNumber: opts.prNumber,
+      ...(firstLink ? { runUrl: firstLink } : {}),
+    });
+    if (decision.action === "hold") {
+      interruptedOutcome = hold({ alreadyRerun: decision.alreadyRerun });
+    } else if (decision.action === "wait_for_rerun") {
+      interruptedOutcome = checksWaitCeilingExceeded(waitStartedAt)
+        ? hold({ alreadyRerun: true })
+        : {
+            kind: "checks_pending",
+            reason:
+              `CI interrupted (${conclusions.join(", ")}) on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+              `a rerun was already requested on this head and GitHub still reports the pre-rerun attempt — ` +
+              `waiting for the rerun to register, no attempt spent`,
+            branch: opts.branch,
+            prNumber: opts.prNumber,
+            headSha: opts.headSha,
+            waitStartedAt,
+          };
+    } else if (!opts.github.rerunWorkflowRun) {
+      interruptedOutcome = hold({});
+    } else {
+      const rerunSucceeded: string[] = [];
+      try {
+        for (const runId of decision.runIds) {
+          await opts.github.rerunWorkflowRun({ cwd: opts.cwd, runId });
+          rerunSucceeded.push(runId);
+          // NOT-1845: persist this run's marker BEFORE requesting the next
+          // rerun. With several interrupted runs, a later rerun failing (or
+          // the process stopping) between calls must not leave an already-
+          // succeeded rerun unmarked — recovery would rerun it a second time.
+          createIssueArtifact({
+            issueId: opts.issueId,
+            workerSessionId: opts.sessionId,
+            kind: "checks_evidence",
+            author: "system",
+            content: {
+              ...baseContent,
+              ...extra,
+              ciInterrupted: { conclusions, runIds: [...rerunSucceeded] },
+              ciRerunRequested: ciRerunMarkerPayload(opts.headSha, rerunSucceeded, evidence),
+            },
+          });
+        }
+        // Only a successful rerun consumes the one rerun: the marker is
+        // persisted per successful run above (and folded into the artifact
+        // below) before returning the CI wait.
+        extra = {
+          ...extra,
+          ciInterrupted: { conclusions, runIds: rerunSucceeded },
+          ciRerunRequested: ciRerunMarkerPayload(opts.headSha, rerunSucceeded, evidence),
+        };
+        interruptedOutcome = {
+          kind: "checks_pending",
+          reason:
+            `CI interrupted (${conclusions.join(", ")}) on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+            `reran the interrupted run(s) once on the same head — waiting for CI, no attempt spent`,
+          branch: opts.branch,
+          prNumber: opts.prNumber,
+          headSha: opts.headSha,
+          waitStartedAt,
+        };
+      } catch (err) {
+        // Partial success stays marked: runs already rerun above keep their
+        // per-run markers; the failed run consumed no rerun.
+        if (rerunSucceeded.length > 0) {
+          extra = {
+            ...extra,
+            ciRerunRequested: ciRerunMarkerPayload(opts.headSha, rerunSucceeded, evidence),
+          };
+        }
+        interruptedOutcome = hold({ rerunError: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    if (interruptedOutcome?.kind === "checks_interrupted" || decision.action === "wait_for_rerun") {
+      extra = { ...extra, ciInterrupted: { conclusions, runIds } };
+    }
+  } else if (!evidence && opts.lastSnapshot === "interrupted") {
+    // NOT-1845 repair: the poll observed an interrupted-only rollup, but the
+    // enrichment re-read is unavailable (null, thrown, or no adapter method),
+    // so there are no run ids to rerun and no log to thread into a prompt.
+    // The poll's interrupted verdict still stands — CI never judged this
+    // head — so preserve it instead of falling through to `checks_failed`
+    // below: wait on CI (anchored to the shared wait ceiling, so repeated
+    // unavailable reads eventually hold), and once the ceiling is spent hold
+    // as CI infrastructure. Fresher genuine evidence, when the re-read does
+    // succeed, still wins via the branches above/below.
+    const waitStartedAt = opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString();
+    extra = {
+      ...extra,
+      snapshot: "interrupted",
+      ciInterrupted: { conclusions: [] as string[], runIds: [] as string[] },
+      interruptedEvidenceUnavailable: true,
+    };
+    interruptedOutcome =
+      checksWaitCeilingExceeded(waitStartedAt)
+        ? {
+            kind: "checks_interrupted",
+            reason:
+              `CI infrastructure: the interrupted check on PR #${opts.prNumber} @ ${opts.headSha} ` +
+              `could not be rerun because its failure evidence stayed unavailable past the CI wait ceiling, ` +
+              `so it holds here instead of spending a repair round on code CI never judged.`,
+            headSha: opts.headSha,
+            prNumber: opts.prNumber,
+          }
+        : {
+            kind: "checks_pending",
+            reason:
+              `CI interrupted on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+              `rerun evidence unavailable — waiting for CI, no attempt spent`,
+            branch: opts.branch,
+            prNumber: opts.prNumber,
+            headSha: opts.headSha,
+            waitStartedAt,
+          };
   }
   createIssueArtifact({
     issueId: opts.issueId,
@@ -732,6 +907,7 @@ async function checksFailedOutcome(opts: {
     author: "system",
     content: { ...baseContent, ...extra },
   });
+  if (interruptedOutcome) return interruptedOutcome;
   return details ? { kind: "checks_failed", details } : { kind: "checks_failed" };
 }
 
@@ -1517,6 +1693,9 @@ async function runPublishOnlyHandoff(
         headSha: prView.headRefOid,
         issueId: issue.id,
         sessionId,
+        pollStartedAt,
+        lastSnapshot: poll.lastSnapshot,
+        waitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson) ?? pollStartedAt,
       });
       // NOT-976: a deferred base advance syncs before this becomes a CI
       // repair attempt (a publish-only re-poll is where a still-red head
@@ -3222,6 +3401,9 @@ export async function runDeveloperEffect(
         headSha: prView.headRefOid,
         issueId: issue.id,
         sessionId,
+        pollStartedAt,
+        lastSnapshot: poll.lastSnapshot,
+        waitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson) ?? pollStartedAt,
       });
       await bestEffortRemove(repoPath, worktreePath);
       // NOT-976: the session has ended and its worktree is gone — run any
