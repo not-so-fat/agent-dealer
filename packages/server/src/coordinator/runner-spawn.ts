@@ -1972,6 +1972,25 @@ async function startLocalRunnerRuntime(opts: LocalRunnerJobClientOpts): Promise<
         scratchRoot,
         workspacePreparer,
         ...deckOptions,
+        // NOT-1820/NOT-18xx browser attach, standalone parity with
+        // Runner's own node wiring (`service.js` `runNodeService`):
+        // the node-local worker-MCP skill-server factories (the pilot
+        // `browser` server from RUNNER_WORKER_MCP_SERVERS_FILE) attach
+        // only to an edit job declaring top-level
+        // `requires: ["tool:browser"]` — a job without the requirement
+        // gets neither the server nor any browser permission in its
+        // launch. `capabilitiesView` above advertises `tool:browser`
+        // from the same env snapshot, so the advertisement the
+        // dispatcher schedules on and the server the worker attaches
+        // cannot drift apart. Without this the standalone worker
+        // claimed gated jobs browser-less: eligibility passed on the
+        // advertisement, but no browser server reached the launch.
+        skillServers: [
+          ...((deckOptions.skillServers as unknown[]) ?? []),
+          ...(typeof serviceMod?.nodeWorkerMcpSkillServers === "function"
+            ? serviceMod.nodeWorkerMcpSkillServers(parentEnv)
+            : []),
+        ],
         capabilityCheck: (spec: any) => {
           let missing = adaptersMod.missingCapabilities(
             adaptersMod.capabilityStringsForView(capabilitiesView),
