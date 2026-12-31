@@ -665,6 +665,41 @@ test("NOT-1845: a genuine failure beyond the tenth failed check is genuine, not 
   assert.match(evidence.details, /genuine boom/);
 });
 
+test("NOT-1845: interrupted runs beyond the ten-check diagnostic cap still surface as rerun targets with their attempt", async () => {
+  // Eleven cancelled checks across two Actions runs: the eleventh (run 888,
+  // attempt 3, completed at a known time) falls outside the ten-check
+  // diagnostic cap, but it is still a rerun target — capping the targets
+  // with the diagnostics left run 888 cancelled forever while the marker
+  // for run 777 held the observation as CI infrastructure.
+  const cancelled = Array.from({ length: 10 }, (_, i) =>
+    actionsCheck(`cancelled-${i}`, "CANCELLED", "777", { completedAt: "2026-11-15T18:01:00Z" })
+  );
+  const late = actionsCheck("late-jobs", "CANCELLED", "888", {
+    detailsUrl: "https://github.com/o/r/actions/runs/888/attempts/3/job/4242",
+    completedAt: "2026-11-15T18:05:00Z",
+  });
+  const { exec } = queuedExec([{ stdout: prViewWithRollup([...cancelled, late]) }, { stdout: "" }]);
+  const evidence = await fetchChecksFailureEvidence(exec, {
+    cwd: "/repo",
+    number: 42,
+    expectedHeadSha: HEAD_SHA,
+    prNumber: 42,
+  });
+  assert.ok(evidence);
+  assert.equal(evidence.failureKind, "interrupted");
+  assert.equal(evidence.failedChecks.length, 10, "diagnostic details stay capped at ten");
+  assert.deepEqual(
+    evidence.interruptedRuns,
+    [
+      { runId: "777", attempt: 1, completedAt: "2026-11-15T18:01:00Z" },
+      { runId: "888", attempt: 3, completedAt: "2026-11-15T18:05:00Z" },
+    ],
+    "rerun targets come from the full rollup: both runs, with the attempt each was cancelled on"
+  );
+  const lateCheck = evidence.failedChecks.find((c) => c.runId === "888");
+  assert.equal(lateCheck, undefined, "the eleventh check is diagnostic-capped out of failedChecks");
+});
+
 test("NOT-252: head mismatch yields no enrichment and fetches no logs", async () => {
   const { exec, calls } = queuedExec([
     { stdout: prViewWithRollup([actionsCheck("build", "FAILURE", "111")], "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef") },

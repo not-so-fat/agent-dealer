@@ -317,7 +317,31 @@ export interface FailedCheckInfo {
   conclusion: string;
   detailsUrl?: string;
   runId?: string | null;
+  /**
+   * NOT-1845 repair: the Actions attempt this check belongs to (`.../runs/<id>/attempts/<n>`;
+   * a run's first attempt omits the segment and reads as attempt 1). After a
+   * rerun is requested GitHub can keep reporting the pre-rerun attempt for a
+   * few seconds — the attempt number is how a later observation proves it is
+   * seeing the rerun's own (newer) attempt rather than that stale report.
+   */
+  runAttempt?: number;
+  /** Check-run completion time (or start, when no completion is reported) — the attempt's timeline stamp. */
+  completedAt?: string;
   logUnavailable?: boolean;
+}
+
+/**
+ * NOT-1845 repair: one interrupted Actions run from the FULL failed rollup —
+ * distinct run id with the (latest) attempt it was cancelled/timed out on and
+ * when that attempt ended. Kept separately from the ten-check diagnostic cap
+ * on `failedChecks`: a run whose only interrupted check falls past the cap is
+ * still a rerun target, and its attempt is still the evidence that separates
+ * a stale pre-rerun report from the rerun's own second cancellation.
+ */
+export interface InterruptedRunSummary {
+  runId: string;
+  attempt?: number;
+  completedAt?: string;
 }
 
 export interface ChecksFailureEvidence {
@@ -331,6 +355,15 @@ export interface ChecksFailureEvidence {
    * {@link classifyChecksFailure} when absent.
    */
   failureKind?: ChecksFailureKind;
+  /**
+   * NOT-1845 repair: every interrupted (cancelled/timed_out) Actions run in
+   * the full failed rollup, uncapped — the rerun targets. `failedChecks` is a
+   * diagnostic sample capped at {@link CHECKS_EVIDENCE_MAX_FAILED_CHECKS}, so
+   * deriving rerun targets from it alone missed any run whose interrupted
+   * checks all fell past the cap. Absent on hand-built fakes (callers then
+   * derive from `failedChecks`).
+   */
+  interruptedRuns?: InterruptedRunSummary[];
   excerpt: string;
   excerptTruncated: boolean;
   logsUnavailable: boolean;
@@ -367,6 +400,23 @@ export function extractActionsRunId(detailsUrl: string | undefined): string | nu
   if (!detailsUrl) return null;
   const match = detailsUrl.match(/\/actions\/runs\/(\d+)/i);
   return match ? match[1] : null;
+}
+
+/**
+ * NOT-1845 repair: the Actions attempt a check URL belongs to
+ * (`.../runs/<id>/attempts/<n>/...`). A run's first attempt omits the
+ * `attempts/<n>` segment, so a run URL without it reads as attempt 1; a URL
+ * with no run id at all yields undefined. This is the evidence that a
+ * cancelled observation after a rerun belongs to the rerun's newer attempt,
+ * not to the stale pre-rerun report GitHub can serve for a few seconds.
+ */
+export function extractActionsRunAttempt(detailsUrl: string | undefined): number | undefined {
+  if (!detailsUrl) return undefined;
+  const match = detailsUrl.match(/\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?/i);
+  if (!match) return undefined;
+  if (!match[2]) return 1;
+  const attempt = Number.parseInt(match[2], 10);
+  return Number.isFinite(attempt) && attempt > 0 ? attempt : undefined;
 }
 
 /** Drop URL query strings and fragments — tokens routinely hide in both. */
@@ -1217,12 +1267,23 @@ export async function fetchChecksFailureEvidence(
     const detailsUrl = rawUrl ? sanitizeUrl(rawUrl) : undefined;
     const workflowName =
       typeof c.workflowName === "string" && c.workflowName.trim() ? c.workflowName.trim().slice(0, 200) : undefined;
+    const runAttempt = extractActionsRunAttempt(rawUrl);
+    // The attempt's timeline stamp: its completion time, or its start when
+    // the rollup reports no completion. Kept only when it parses.
+    const stamp =
+      typeof c.completedAt === "string" && c.completedAt && !Number.isNaN(Date.parse(c.completedAt))
+        ? c.completedAt
+        : typeof c.startedAt === "string" && c.startedAt && !Number.isNaN(Date.parse(c.startedAt))
+          ? c.startedAt
+          : undefined;
     return {
       name: checkDisplayName(c),
       ...(workflowName ? { workflowName } : {}),
       conclusion: rawCheckState(c) || "failure",
       ...(detailsUrl ? { detailsUrl } : {}),
       runId: extractActionsRunId(rawUrl),
+      ...(runAttempt != null ? { runAttempt } : {}),
+      ...(stamp ? { completedAt: stamp } : {}),
     };
   });
   // NOT-1845 repair: classify the FULL failed rollup before capping the
@@ -1233,6 +1294,30 @@ export async function fetchChecksFailureEvidence(
   // carried, but a genuine failure is kept inside it (stable partition:
   // genuine first) so its run log is fetched below.
   const failureKind = classifyChecksFailure(allFailedChecks) ?? "genuine";
+  // NOT-1845 repair: the rerun targets are derived from the FULL failed
+  // rollup, never the diagnostic cap below — an interrupted run whose checks
+  // all fall past the cap is still rerun (its attempt/completion stamp ride
+  // along as the newer-attempt evidence for the next observation).
+  const interruptedRuns: InterruptedRunSummary[] = [];
+  const interruptedByRunId = new Map<string, InterruptedRunSummary>();
+  for (const check of allFailedChecks) {
+    if (!check.runId || !isInterruptedCheckConclusion(check.conclusion)) continue;
+    const existing = interruptedByRunId.get(check.runId);
+    if (!existing) {
+      const summary: InterruptedRunSummary = {
+        runId: check.runId,
+        ...(check.runAttempt != null ? { attempt: check.runAttempt } : {}),
+        ...(check.completedAt ? { completedAt: check.completedAt } : {}),
+      };
+      interruptedByRunId.set(check.runId, summary);
+      interruptedRuns.push(summary);
+      continue;
+    }
+    if (check.runAttempt != null) existing.attempt = Math.max(existing.attempt ?? 0, check.runAttempt);
+    if (check.completedAt && (!existing.completedAt || Date.parse(check.completedAt) > Date.parse(existing.completedAt))) {
+      existing.completedAt = check.completedAt;
+    }
+  }
   const failedChecks =
     failureKind === "genuine"
       ? [
@@ -1293,6 +1378,7 @@ export async function fetchChecksFailureEvidence(
     // Computed from the full failed rollup above (`failureKind`), never from
     // the capped diagnostic slice.
     failureKind,
+    ...(interruptedRuns.length > 0 ? { interruptedRuns } : {}),
     excerpt,
     excerptTruncated: truncated,
     logsUnavailable,
