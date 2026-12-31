@@ -49,7 +49,7 @@ export function observeGitCommands(observer: GitCommandObserver): () => void {
 function run(
   file: "git",
   args: string[],
-  opts: { cwd: string; timeout?: number; maxBuffer?: number }
+  opts: { cwd: string; timeout?: number; maxBuffer?: number; env?: Record<string, string> }
 ): Promise<{ stdout: string; stderr: string }> {
   for (const observer of gitCommandObservers) observer(args, opts.cwd);
   return execFileAsync(file, args, { ...opts, encoding: "utf8" });
@@ -58,10 +58,14 @@ function run(
 async function git(
   cwd: string,
   args: string[],
-  options: { timeout?: number; maxBuffer?: number } = {}
+  options: { timeout?: number; maxBuffer?: number; env?: Record<string, string> } = {}
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await run("git", args, { cwd, ...options });
+    return await run("git", args, {
+      cwd,
+      ...options,
+      env: options.env ? { ...process.env, ...options.env } as Record<string, string> : undefined,
+    });
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string };
     throw new Error(`git ${args.join(" ")} failed: ${e.stderr?.trim() || e.message}`);
@@ -286,30 +290,49 @@ async function localCommitsAllPresentInRemote(
 }
 
 /**
- * NOT-1738 (repair round 2): whether `holderPath` is this Dealer's own
- * *finished* developer checkout — a `<sessionId>-developer` directory directly
- * under `.agent-dealer-worktrees` whose owning session is a developer session
- * (for `expectedIssueId`, of exactly that issue) and is no longer running.
- * Foreign/operator checkouts, reviewer checkouts, other issues' sessions and
- * live sessions never qualify: publication must never reset a checkout the
- * merge-conflict-sync protections would refuse to release. The liveness
- * module is imported lazily to avoid a static adapter → coordinator cycle
- * (it imports `sessionIdFromRoleWorktreePath` from here); any lookup failure
- * (e.g. no DB in a bare adapter test) fails closed to "not eligible".
+ * NOT-1738 (repair round 2), NOT-1882: whether `holderPath` is this Dealer's
+ * own *finished* developer checkout — a `<sessionId>-developer` directory
+ * whose owning session is a developer session (for `expectedIssueId`, of
+ * exactly that issue) and is no longer running. Foreign/operator checkouts,
+ * reviewer checkouts, other issues' sessions and live sessions never
+ * qualify: publication must never reset a checkout the merge-conflict-sync
+ * protections would refuse to release.
+ *
+ * NOT-1882: eligibility is the DB session's ownership, NOT the parent
+ * directory's name. The managed layout roots worktrees at
+ * `<executionRoot>/worktrees/github.com/<owner>/<repo>` (see
+ * managed-repo.ts), whose parent basename is the repo name — requiring
+ * `.agent-dealer-worktrees` there made EVERY managed holder ineligible, so
+ * publication fell back to plumbing, moved HEAD, and stranded the managed
+ * holder's index at the old tree (the recurrence this ticket fixes). A
+ * candidate qualifies only when the DB ties it to this exact path: its
+ * recorded `worktreePath` is this holder, or it is the basename session
+ * with no path recorded yet (rows created before the path is stamped).
+ * The liveness module is imported lazily to avoid a static adapter →
+ * coordinator cycle (it imports `sessionIdFromRoleWorktreePath` from
+ * here); any lookup failure (e.g. no DB in a bare adapter test) fails
+ * closed to "not eligible".
  */
 async function isFinishedDealerDeveloperHolder(
   holderPath: string,
   expectedIssueId: string
 ): Promise<boolean> {
   if (!path.basename(holderPath).endsWith("-developer")) return false;
-  if (path.basename(path.dirname(holderPath)) !== WORKTREES_DIR_NAME) return false;
   try {
     const { listWorkerSessionsOwningWorktree } =
       await import("../coordinator/worktree-owner-liveness.js");
     const candidates = listWorkerSessionsOwningWorktree(holderPath);
     if (candidates.length === 0) return false;
     if (candidates.some((s) => s.status === "running")) return false;
-    return candidates.some((s) => s.role === "developer" && s.issueId === expectedIssueId);
+    const fromPath = sessionIdFromRoleWorktreePath(holderPath);
+    const real = tryRealpath(holderPath);
+    return candidates.some(
+      (s) =>
+        s.role === "developer" &&
+        s.issueId === expectedIssueId &&
+        ((s.worktreePath != null && tryRealpath(s.worktreePath) === real) ||
+          (s.id === fromPath && !s.worktreePath))
+    );
   } catch {
     return false;
   }
@@ -319,6 +342,843 @@ async function isFinishedDealerDeveloperHolder(
 async function indexTreeOf(holderPath: string): Promise<string | null> {
   return git(holderPath, ["write-tree"])
     .then((r) => r.stdout.trim(), () => null);
+}
+
+/**
+ * Index tree read from a COPY of the index file. `git write-tree` takes
+ * `index.lock` (it writes the cache-tree extension), so it cannot run
+ * against the real index while the recorded-leftover reset holds that lock
+ * itself — measured: it fails "Unable to create index.lock" even with
+ * `--no-optional-locks`. Under the held lock the real index file is stable
+ * (no git writer can replace it), so copying it and running write-tree
+ * against the copy (`GIT_INDEX_FILE`) proves the same tree.
+ */
+async function indexTreeFromCopy(opts: {
+  holderPath: string;
+  indexPath: string;
+  copyPath: string;
+}): Promise<string | null> {
+  try {
+    fs.copyFileSync(opts.indexPath, opts.copyPath);
+  } catch {
+    return null;
+  }
+  return git(opts.holderPath, ["write-tree"], { env: { GIT_INDEX_FILE: opts.copyPath } })
+    .then((r) => r.stdout.trim(), () => null);
+}
+
+// ---------------------------------------------------------------------------
+// NOT-1882: Dealer-recorded stale-index leftovers.
+//
+// Prevention (NOT-1738) advances a provably finished, clean holder in place
+// with the branch ref, so no torn state arises. But a plumbing advance
+// (`update-ref`) still moves a branch ref whose holder could not be
+// advanced in place (snapshot ineligible for any reason) — and if that
+// holder was clean at the previous tip, its HEAD now reads the new tip
+// while its index and files still equal the OLD tree: staged inverses of
+// the published commit, indistinguishable by tree shape alone from a
+// deliberately staged revert. NOT-1738 round 3 removed the tree-equality
+// recovery heuristic for exactly that reason, and this ticket forbids
+// bringing it back.
+//
+// Instead, Dealer records the leftover ITSELF, before the ref moves: the
+// holder path, the branch, the issue, the old tree left behind, the
+// previous sha and the new sha — one JSON file per holder in the shared
+// git dir (`dealer-stale-index-leftovers/<sha256(holder path)>.json`).
+// Release (merge-conflict-sync's holder release; resolveDeveloperWorktree's
+// resume path) is allowed only when the holder's live state EXACTLY
+// matches that record — HEAD == recorded new sha, index tree == recorded
+// old tree, working tree == index (no unstaged changes, no untracked
+// files) — on top of each caller's own eligibility checks (this issue's
+// finished developer checkout, owner not live). The identical tree shape
+// with no record, or a record whose state has since diverged, is never
+// released: it keeps today's hold/salvage behaviour.
+
+export type StaleIndexLeftoverRecord = {
+  holderPath: string;
+  branch: string;
+  issueId: string;
+  previousSha: string;
+  newSha: string;
+  /** Tree the holder's index (and files) still equal after the ref moved. */
+  oldTree: string;
+};
+
+const STALE_INDEX_LEFTOVER_DIR = "dealer-stale-index-leftovers";
+
+async function gitCommonDirOf(anyPath: string): Promise<string | null> {
+  try {
+    const { stdout } = await git(anyPath, ["rev-parse", "--git-common-dir"]);
+    const resolved = stdout.trim();
+    if (!resolved) return null;
+    return path.isAbsolute(resolved) ? resolved : path.resolve(anyPath, resolved);
+  } catch {
+    return null;
+  }
+}
+
+function staleIndexLeftoverRecordPath(commonDir: string, holderPath: string): string {
+  const key = createHash("sha256").update(tryRealpath(holderPath)).digest("hex");
+  return path.join(commonDir, STALE_INDEX_LEFTOVER_DIR, `${key}.json`);
+}
+
+/** The Dealer-recorded leftover for `holderPath`, or null when Dealer holds none. */
+export async function readStaleIndexLeftoverRecord(opts: {
+  repo: string;
+  holderPath: string;
+}): Promise<StaleIndexLeftoverRecord | null> {
+  const commonDir = await gitCommonDirOf(opts.repo);
+  if (!commonDir) return null;
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(staleIndexLeftoverRecordPath(commonDir, opts.holderPath), "utf8")
+    ) as Partial<StaleIndexLeftoverRecord>;
+    if (
+      typeof parsed.holderPath !== "string" ||
+      typeof parsed.branch !== "string" ||
+      typeof parsed.issueId !== "string" ||
+      typeof parsed.previousSha !== "string" ||
+      typeof parsed.newSha !== "string" ||
+      typeof parsed.oldTree !== "string"
+    ) {
+      return null;
+    }
+    return parsed as StaleIndexLeftoverRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** Forget a holder's recorded leftover (after it was reset/released). Best-effort. */
+export async function clearStaleIndexLeftoverRecord(opts: {
+  repo: string;
+  holderPath: string;
+}): Promise<void> {
+  const commonDir = await gitCommonDirOf(opts.repo);
+  if (!commonDir) return;
+  try {
+    fs.rmSync(staleIndexLeftoverRecordPath(commonDir, opts.holderPath), { force: true });
+  } catch {
+    // A leftover record for a checkout that no longer matches is inert.
+  }
+}
+
+/**
+ * NOT-1882: record the leftover Dealer is about to create by moving
+ * `branch` from `previousSha` to `newSha` with plumbing — but only when the
+ * attached holder is provably in the exact pre-move shape that produces
+ * the stale-index state: HEAD at `previousSha`, index tree == HEAD tree,
+ * working tree clean (== index). Eligibility (finished/this-issue/not
+ * live) is deliberately NOT required here: the record alone never
+ * authorises release — every release path re-verifies it — and a holder
+ * whose snapshot failed for a transient reason (live at publication,
+ * DB lookup failure) is exactly the one that needs the record once it is
+ * finished. A dirty holder records nothing: its index is genuine work
+ * Dealer must preserve, and its post-move state can never match a record.
+ *
+ * Written BEFORE the ref moves, so a crash between the two still leaves
+ * the record (inert while HEAD != newSha). A failed write after the
+ * candidate shape was proven throws, so the caller aborts the plumbing
+ * advance rather than tearing the holder without a record.
+ */
+async function recordStaleIndexLeftoverIfCandidate(opts: {
+  repo: string;
+  branch: string;
+  previousSha: string;
+  newSha: string;
+  expectedIssueId: string;
+}): Promise<void> {
+  const holder = await findWorktreeForBranch(opts.repo, opts.branch).catch(() => null);
+  if (!holder || !fs.existsSync(holder)) return;
+  const head = await revParseHead(holder).catch(() => null);
+  if (head !== opts.previousSha) return;
+  const indexTree = await indexTreeOf(holder);
+  const headTree = await git(holder, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (!indexTree || !headTree || indexTree !== headTree) return;
+  if (!(await isWorktreeClean(holder).catch(() => false))) return;
+  const commonDir = await gitCommonDirOf(opts.repo);
+  if (!commonDir) {
+    throw new Error(
+      `could not locate the shared git directory to record the stale-index leftover for ${opts.branch} at ${holder}`
+    );
+  }
+  const record: StaleIndexLeftoverRecord = {
+    holderPath: tryRealpath(holder),
+    branch: opts.branch,
+    issueId: opts.expectedIssueId,
+    previousSha: opts.previousSha,
+    newSha: opts.newSha,
+    oldTree: indexTree,
+  };
+  const file = staleIndexLeftoverRecordPath(commonDir, holder);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, `${JSON.stringify(record, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // best-effort cleanup of the temp file
+    }
+    throw new Error(
+      `recording the stale-index leftover for ${opts.branch} at ${holder} failed (${(err as Error).message}); refusing to move the branch ref out from under the checkout without a record`
+    );
+  }
+}
+
+/**
+ * NOT-1882: advance `refs/heads/<branch>` with plumbing, recording a
+ * stale-index leftover first when the attached holder is in the exact
+ * clean-at-previous-tip shape (see {@link recordStaleIndexLeftoverIfCandidate}).
+ * With no previous sha there is no holder state to strand.
+ */
+async function advanceBranchRefWithLeftoverRecord(opts: {
+  repo: string;
+  branch: string;
+  previousSha: string | null;
+  newSha: string;
+  expectedIssueId: string;
+}): Promise<void> {
+  if (opts.previousSha !== null) {
+    await recordStaleIndexLeftoverIfCandidate({
+      repo: opts.repo,
+      branch: opts.branch,
+      previousSha: opts.previousSha,
+      newSha: opts.newSha,
+      expectedIssueId: opts.expectedIssueId,
+    });
+    await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.newSha, opts.previousSha]);
+  } else {
+    await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.newSha]);
+  }
+}
+
+/** Working tree == index: no unstaged changes and no untracked (non-ignored) files. */
+async function workingTreeMatchesIndex(holderPath: string): Promise<boolean> {
+  try {
+    await git(holderPath, ["--no-optional-locks", "diff", "--quiet"]);
+  } catch {
+    return false;
+  }
+  try {
+    const { stdout } = await git(holderPath, [
+      "--no-optional-locks",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    return stdout.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+export type StaleIndexLeftoverMatch =
+  | { matched: true; record: StaleIndexLeftoverRecord }
+  | { matched: false; reason: string };
+
+/**
+ * NOT-1882: whether `holderPath`'s CURRENT state exactly matches the
+ * leftover Dealer recorded for it — record exists for this branch (and
+ * issue, when given), HEAD == recorded new sha, index tree == recorded
+ * old tree, working tree == index. Read-only; eligibility beyond the
+ * record (finished checkout of this issue, owner not live) is each
+ * caller's own check.
+ */
+export async function matchRecordedStaleIndexLeftover(opts: {
+  repo: string;
+  holderPath: string;
+  branch: string;
+  issueId?: string;
+}): Promise<StaleIndexLeftoverMatch> {
+  const record = await readStaleIndexLeftoverRecord({ repo: opts.repo, holderPath: opts.holderPath });
+  if (!record) {
+    return { matched: false, reason: "Dealer holds no stale-index leftover record for this checkout" };
+  }
+  if (record.branch !== opts.branch) {
+    return { matched: false, reason: `the recorded leftover is for branch ${record.branch}, not ${opts.branch}` };
+  }
+  if (opts.issueId !== undefined && record.issueId !== opts.issueId) {
+    return { matched: false, reason: "the recorded leftover belongs to a different issue" };
+  }
+  if (record.holderPath !== tryRealpath(opts.holderPath)) {
+    return { matched: false, reason: "the recorded leftover is for a different checkout path" };
+  }
+  const head = await revParseHead(opts.holderPath).catch(() => null);
+  if (head !== record.newSha) {
+    return {
+      matched: false,
+      reason: `HEAD ${head ? shortSha(head) : "(unreadable)"} is not the recorded new sha ${shortSha(record.newSha)}`,
+    };
+  }
+  const indexTree = await indexTreeOf(opts.holderPath);
+  if (indexTree !== record.oldTree) {
+    return { matched: false, reason: "the index tree is no longer the recorded old tree" };
+  }
+  if (!(await workingTreeMatchesIndex(opts.holderPath))) {
+    return { matched: false, reason: "the working tree no longer equals the recorded index" };
+  }
+  return { matched: true, record };
+}
+
+/**
+ * NOT-1882: bring a holder whose state exactly matches its Dealer-recorded
+ * leftover to the recorded tip and forget the record. Caller MUST hold
+ * `withRepoLock(repo)` — this runs under the same lock as the callers'
+ * eligibility checks (merge-conflict-sync's release; resolveDeveloper-
+ * worktree's whole resolution). The exact-match re-verification inside the
+ * lock is what makes the reset safe: the only content it discards is the
+ * recorded old tree itself, byte-for-byte, with nothing staged, unstaged
+ * or untracked on top of it. Ignored files colliding with the new tree
+ * still refuse (fail closed, as in {@link advanceCleanBranchHolder}).
+ *
+ * Repair round 2 (TOCTOU): the repo lock serializes Dealer's own git
+ * operations, but an operator can still edit the checkout between the
+ * exact-match check and a `git reset --hard HEAD` — and reset never
+ * refuses, so work staged or written in that interval was silently
+ * discarded (post-reset verification cannot recover it). The mutation
+ * therefore runs under git's own per-worktree `index.lock`, held from the
+ * FINAL re-verification through the install:
+ *
+ * 1. Acquire `index.lock` (`wx`, fail closed when already held). Any
+ *    concurrent git-mediated change — `add`, `reset`, `checkout`,
+ *    `commit` — now refuses with git's own lock error instead of landing
+ *    between check and reset. (The lock is the one git itself uses; a
+ *    pre-existing lock fails closed rather than being stolen.)
+ * 2. Re-verify the exact recorded shape (record, HEAD, index tree,
+ *    working-tree==index, untracked/ignored collisions) UNDER the lock,
+ *    build the tip's index in a TEMPORARY index (`read-tree HEAD`), and
+ *    re-verify the recorded shape once more. This is the last
+ *    re-verification that runs before any file moves, and nothing has
+ *    been mutated yet — in particular paths the tip DELETES are still
+ *    present and matching the old index, as they must be for the check
+ *    to pass (repair round 3: removing them first made this very check
+ *    fail on a valid leftover).
+ * 3. Capture, then write — never overwrite in place. Every path the tip
+ *    changes that exists in the old tree is atomically renamed aside
+ *    into a staging directory inside the holder, and the staged copies
+ *    must still hash (through the repo's own filters) to their recorded
+ *    old blobs. Tip content is then produced by `checkout-index
+ *    --prefix` into staging (filters applied exactly as a real checkout
+ *    would) and installed per path with a no-overwrite link/symlink —
+ *    an edit that lands after step 2 therefore either (a) is captured
+ *    in a staged copy and caught by its hash, (b) blocks the link with
+ *    EEXIST and is left standing at its path, or (c) touches an
+ *    unchanged path and is caught by the post-write verification
+ *    against the temp index. There is no unconditional-overwrite step
+ *    left for a late edit to fall into: the round-2 `checkout-index -f
+ *    -a` ran after the final check and silently erased exactly those
+ *    edits. On any refusal after capture, staged copies are renamed
+ *    back (rollback); work occupying a path is never overwritten by a
+ *    rollback either — it stays at its path and the superseded staged
+ *    copy is retained under the staging directory, named in the reason.
+ * 4. Only when every staged copy still hashes to its old blob, every
+ *    written path hashes to its tip blob, the temp index verifies
+ *    `write-tree` == HEAD tree and the worktree is clean against it:
+ *    discard staging and install the temp index with one atomic
+ *    `rename` over the real index — all while `index.lock` is held, so
+ *    no git operation can interleave, and the real index is never
+ *    half-reset.
+ * 5. Release the lock and post-verify as before.
+ *
+ * A submodule (gitlink) path the tip actually changes refuses rather
+ * than guess — the capture/link path cannot update a submodule working
+ * tree — so release falls back to today's hold/salvage behaviour there;
+ * unchanged gitlinks pass through untouched, as `reset --hard` would
+ * leave them.
+ */
+export async function resetRecordedStaleIndexLeftoverToTip(opts: {
+  repo: string;
+  holderPath: string;
+  branch: string;
+  issueId?: string;
+}): Promise<{ ok: true; record: StaleIndexLeftoverRecord } | { ok: false; reason: string }> {
+  const pre = await matchRecordedStaleIndexLeftover(opts);
+  if (!pre.matched) return { ok: false, reason: pre.reason };
+  const { record } = pre;
+  if (await untrackedConflictsWithTree(opts.holderPath, record.newSha)) {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} has untracked or ignored files the recorded tip ${shortSha(record.newSha)} would overwrite`,
+    };
+  }
+  let gitDir: string;
+  try {
+    gitDir = (await git(opts.holderPath, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+  } catch {
+    return {
+      ok: false,
+      reason: `could not locate the git directory of the checkout at ${opts.holderPath}; refusing to reset it to its recorded tip`,
+    };
+  }
+  const indexPath = path.join(gitDir, "index");
+  const lockPath = path.join(gitDir, "index.lock");
+  let lockFd: number;
+  try {
+    lockFd = fs.openSync(lockPath, "wx");
+    fs.writeFileSync(lockFd, `${process.pid}\n`);
+  } catch {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} is busy (its index.lock is held by a concurrent git operation); refusing to reset it to its recorded tip`,
+    };
+  }
+  const tmpIndex = path.join(
+    gitDir,
+    `index.dealer-stale-${process.pid}-${Math.floor(Math.random() * 1e9)}`
+  );
+  const indexCopy = `${tmpIndex}.copy`;
+  // Capture staging lives INSIDE the holder (same filesystem, so capture
+  // is a rename) under a random root name: invisible to git except as one
+  // untracked directory, which every check below excludes by that name.
+  const stagingName = `.dealer-stale-leftover-${process.pid}-${Math.floor(Math.random() * 1e9)}`;
+  const stagingDir = path.join(opts.holderPath, stagingName);
+  const stagedOldRoot = path.join(stagingDir, "old");
+  const stagedNewRoot = path.join(stagingDir, "new");
+  // Captured copies are MOVED here (inside the per-worktree git dir, so
+  // invisible to checkout status) before the tip index is installed, and
+  // re-hashed from this preserved location afterwards. An editor that
+  // opened a tracked file before capture can still write through that
+  // descriptor into the captured inode after the last pre-install hash;
+  // unlinking the staging copy at that point would erase the edit
+  // unseen. Preserving the inode at a path through the install lets the
+  // post-install re-hash detect exactly that write (and roll back with
+  // the edit intact) instead of discarding it.
+  const preservedDir = path.join(
+    gitDir,
+    `dealer-stale-leftover-preserved-${process.pid}-${Math.floor(Math.random() * 1e9)}`
+  );
+  let preservedMoved = false;
+  let stagingRetained = false;
+  type ChangedPath = {
+    status: string;
+    rel: string;
+    oldSha: string | null;
+    newSha: string | null;
+    newMode: string | null;
+  };
+  const changed: ChangedPath[] = [];
+  const stagedOld = new Map<string, string>();
+  const lexists = (p: string): boolean => {
+    try {
+      fs.lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const absOf = (rel: string): string => path.join(opts.holderPath, rel);
+  /** Blob sha of a worktree file through the repo's clean filters (`--path`
+   * pins attribute lookup to the tracked path, so a staged copy hashes as
+   * its original path would); symlinks hash their target text directly. */
+  const blobShaOf = async (abs: string, rel: string): Promise<string | null> => {
+    try {
+      const st = fs.lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        const buf = Buffer.from(fs.readlinkSync(abs), "utf8");
+        return createHash("sha1").update(`blob ${buf.length}\0`).update(buf).digest("hex");
+      }
+      if (!st.isFile()) return null;
+      const { stdout } = await git(opts.holderPath, ["hash-object", `--path=${rel}`, "--", abs]);
+      return stdout.trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  const pruneEmptyDirs = (rel: string): void => {
+    let dir = path.dirname(absOf(rel));
+    while (dir.startsWith(opts.holderPath + path.sep)) {
+      try {
+        fs.rmdirSync(dir);
+      } catch {
+        break;
+      }
+      dir = path.dirname(dir);
+    }
+  };
+  /**
+   * Undo the capture: staged old copies go back to their paths so the
+   * checkout is exactly as found — EXCEPT a path now occupied by work
+   * that is not the tip content we wrote. That work is never overwritten:
+   * it stays at its path and the staged copy is retained in staging
+   * (named in the refusal reason) for the operator to reconcile.
+   */
+  const rollback = async (parts: string[]): Promise<void> => {
+    for (const ch of changed) {
+      const target = absOf(ch.rel);
+      const stagedAbs = stagedOld.get(ch.rel);
+      try {
+        if (stagedAbs && lexists(stagedAbs)) {
+          if (!lexists(target)) {
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.renameSync(stagedAbs, target);
+          } else if (ch.newSha && (await blobShaOf(target, ch.rel)) === ch.newSha) {
+            fs.rmSync(target, { force: true });
+            fs.renameSync(stagedAbs, target);
+          } else {
+            stagingRetained = true;
+            parts.push(`preserved staged copy of ${ch.rel} at ${stagedAbs}`);
+          }
+          continue;
+        }
+        if (!stagedAbs && ch.status === "A" && ch.newSha && lexists(target)) {
+          if ((await blobShaOf(target, ch.rel)) === ch.newSha) {
+            fs.rmSync(target, { force: true });
+            pruneEmptyDirs(ch.rel);
+          }
+          // Otherwise the occupant is work created after the final check:
+          // leave it exactly where it appeared.
+        }
+      } catch {
+        // Best effort per path; the original refusal is already recorded.
+      }
+    }
+  };
+  const failAfterCapture = async (reason: string): Promise<{ ok: false; reason: string }> => {
+    const parts = [reason];
+    await rollback(parts);
+    if (stagingRetained) parts.push(`staged copies retained under ${preservedMoved ? preservedDir : stagingDir}`);
+    return { ok: false, reason: parts.join("; ") };
+  };
+  try {
+    // Final exact-match + collision proof, under the index lock. The index
+    // tree is read from a copy (see indexTreeFromCopy): write-tree against
+    // the real index would deadlock on the lock we now hold. The record's
+    // branch/issue/path fields were proven by the pre-lock match and
+    // cannot change under the caller's repo lock; HEAD, index tree and
+    // working-tree equality are re-proven here against live state.
+    const headNow = await revParseHead(opts.holderPath).catch(() => null);
+    if (headNow !== record.newSha) {
+      return {
+        ok: false,
+        reason: `HEAD ${headNow ? shortSha(headNow) : "(unreadable)"} is not the recorded new sha ${shortSha(record.newSha)}`,
+      };
+    }
+    if ((await indexTreeFromCopy({ holderPath: opts.holderPath, indexPath, copyPath: indexCopy })) !== record.oldTree) {
+      return { ok: false, reason: "the index tree is no longer the recorded old tree" };
+    }
+    if (!(await workingTreeMatchesIndex(opts.holderPath))) {
+      return { ok: false, reason: "the working tree no longer equals the recorded index" };
+    }
+    if (await untrackedConflictsWithTree(opts.holderPath, record.newSha)) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} has untracked or ignored files the recorded tip ${shortSha(record.newSha)} would overwrite`,
+      };
+    }
+    const env = { GIT_INDEX_FILE: tmpIndex };
+    await git(opts.holderPath, ["read-tree", "HEAD"], { env });
+    const { stdout: diffOut } = await git(opts.holderPath, [
+      "diff",
+      "--name-status",
+      "-z",
+      "--no-renames",
+      record.oldTree,
+      record.newSha,
+    ]);
+    const fields = diffOut.split("\0");
+    const diffEntries: { status: string; rel: string }[] = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      if (fields[i]) diffEntries.push({ status: fields[i], rel: fields[i + 1] });
+    }
+    const parseLsTree = (out: string): Map<string, { mode: string; sha: string }> => {
+      const m = new Map<string, { mode: string; sha: string }>();
+      for (const entry of out.split("\0").filter(Boolean)) {
+        const tab = entry.indexOf("\t");
+        if (tab < 0) continue;
+        const meta = entry.slice(0, tab).split(" ");
+        if (meta.length >= 3) m.set(entry.slice(tab + 1), { mode: meta[0], sha: meta[2] });
+      }
+      return m;
+    };
+    const oldTreeMap = parseLsTree(
+      (await git(opts.holderPath, ["ls-tree", "-r", "-z", record.oldTree])).stdout
+    );
+    const newTreeMap = parseLsTree(
+      (await git(opts.holderPath, ["ls-tree", "-r", "-z", record.newSha])).stdout
+    );
+    // A gitlink the tip actually changes cannot be updated by the
+    // capture/link path below (nothing here populates submodules), so
+    // refuse rather than guess. An UNCHANGED gitlink — including an
+    // embedded checkout some other commit recorded — is not a changed
+    // path and passes through untouched, exactly as `reset --hard`
+    // would leave it.
+    for (const { rel } of diffEntries) {
+      if (oldTreeMap.get(rel)?.mode === "160000" || newTreeMap.get(rel)?.mode === "160000") {
+        return {
+          ok: false,
+          reason: `checkout at ${opts.holderPath} involves a submodule at ${rel} that the recorded tip changes; refusing to release it automatically (it keeps today's hold/salvage behaviour)`,
+        };
+      }
+      if (!rel || path.isAbsolute(rel) || rel.split("/").includes("..")) {
+        return {
+          ok: false,
+          reason: `checkout at ${opts.holderPath} has an unsafe path in the recorded diff (${JSON.stringify(rel)}); refusing to reset it`,
+        };
+      }
+    }
+    // Last re-verification before anything moves. Deletion/type-change
+    // paths are still present and equal to the old index here, so this
+    // check passes on a valid leftover; the capture below — not a
+    // re-check after removal — is what protects late-arriving work.
+    if ((await indexTreeFromCopy({ holderPath: opts.holderPath, indexPath, copyPath: indexCopy })) !== record.oldTree) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} changed while its recorded-leftover release was being prepared; refusing to reset it`,
+      };
+    }
+    if (!(await workingTreeMatchesIndex(opts.holderPath))) {
+      return {
+        ok: false,
+        reason: `checkout at ${opts.holderPath} gained staged, unstaged or untracked changes while its recorded-leftover release was being prepared; refusing to reset it`,
+      };
+    }
+    for (const { status, rel } of diffEntries) {
+      changed.push({
+        status,
+        rel,
+        oldSha: oldTreeMap.get(rel)?.sha ?? null,
+        newSha: newTreeMap.get(rel)?.sha ?? null,
+        newMode: newTreeMap.get(rel)?.mode ?? null,
+      });
+    }
+    // Capture: rename every changed path that exists in the old tree
+    // aside (same filesystem — staging is inside the holder). From here
+    // on, a refusal rolls these copies back; no file is ever overwritten
+    // in place, so a late edit cannot be erased by the write phase.
+    fs.mkdirSync(stagedOldRoot, { recursive: true });
+    fs.mkdirSync(stagedNewRoot, { recursive: true });
+    for (const ch of changed) {
+      if (ch.status === "A") continue;
+      const src = absOf(ch.rel);
+      const stagedAbs = path.join(stagedOldRoot, ch.rel);
+      if (!lexists(src)) {
+        return await failAfterCapture(
+          `checkout at ${opts.holderPath} changed while its recorded-leftover release was being prepared (${ch.rel} vanished); refusing to reset it`
+        );
+      }
+      fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
+      fs.renameSync(src, stagedAbs);
+      stagedOld.set(ch.rel, stagedAbs);
+    }
+    // Directories emptied by the capture (a deleted/type-changed path, or
+    // a directory the tip replaces with a file) go away so the write
+    // phase can create files/directories at those paths.
+    for (const ch of changed) {
+      if (ch.status !== "A") pruneEmptyDirs(ch.rel);
+    }
+    // The staged copies are the last exact image of the old tree the
+    // checkout held: any edit that landed after the final check but
+    // before its path was captured (or an fd write into a captured
+    // inode since) shows up as a hash mismatch here.
+    for (const [rel, stagedAbs] of stagedOld) {
+      const ch = changed.find((c) => c.rel === rel);
+      if (ch?.oldSha && (await blobShaOf(stagedAbs, rel)) !== ch.oldSha) {
+        return await failAfterCapture(
+          `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${rel} no longer matches the recorded index); refusing to reset it`
+        );
+      }
+    }
+    // Produce the tip's content for written paths under staging, with
+    // smudge filters applied exactly as a real checkout would.
+    const writePaths = changed.filter((c) => c.status !== "D");
+    if (writePaths.length > 0) {
+      await git(
+        opts.holderPath,
+        ["checkout-index", "-f", `--prefix=${stagedNewRoot}${path.sep}`, "--", ...writePaths.map((c) => c.rel)],
+        { env }
+      );
+    }
+    // Install each written path WITHOUT overwriting: hardlink (regular
+    // files, mode preserved through the shared inode) or symlink creation
+    // both fail atomically with EEXIST when work appeared at the path
+    // after capture — that work is then preserved by the rollback path.
+    try {
+      for (const ch of writePaths) {
+        const srcNew = path.join(stagedNewRoot, ch.rel);
+        const target = absOf(ch.rel);
+        if (!lexists(srcNew)) {
+          throw new Error(`tip content for ${ch.rel} was not produced`);
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        if (ch.newMode === "120000") {
+          fs.symlinkSync(fs.readlinkSync(srcNew), target);
+        } else {
+          fs.linkSync(srcNew, target);
+        }
+      }
+    } catch (err) {
+      return await failAfterCapture(
+        `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${(err as Error).message}); refusing to reset it`
+      );
+    }
+    // Post-write verification against the temp index, still under the
+    // lock and before the real index is touched. Unchanged paths are
+    // verified here too: an edit to one survives capture untouched
+    // (preserved at its path by the rollback) and refuses the install.
+    for (const ch of writePaths) {
+      if (ch.newSha && (await blobShaOf(absOf(ch.rel), ch.rel)) !== ch.newSha) {
+        return await failAfterCapture(
+          `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${ch.rel} does not verify at its recorded tip content); refusing to reset it`
+        );
+      }
+    }
+    for (const ch of changed) {
+      if (ch.status === "D" && lexists(absOf(ch.rel))) {
+        return await failAfterCapture(
+          `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${ch.rel} reappeared); refusing to reset it`
+        );
+      }
+    }
+    try {
+      await git(opts.holderPath, ["update-index", "--refresh"], { env });
+    } catch {
+      // Stat-cache refresh is best-effort; the temp index is fully verified
+      // (write-tree + clean diff + hashes) before it is installed below.
+    }
+    const tmpTree = await git(opts.holderPath, ["write-tree"], { env })
+      .then((r) => r.stdout.trim(), () => null);
+    const headTree = await git(opts.holderPath, ["rev-parse", "HEAD^{tree}"])
+      .then((r) => r.stdout.trim(), () => null);
+    if (!tmpTree || !headTree || tmpTree !== headTree) {
+      return await failAfterCapture(
+        `checkout at ${opts.holderPath} does not verify at its recorded tip ${shortSha(record.newSha)} before the reset is installed; refusing`
+      );
+    }
+    const tmpDiff = await git(opts.holderPath, ["--no-optional-locks", "diff", "--quiet"], { env })
+      .then(() => "", (err: Error) => err.message);
+    if (tmpDiff !== "") {
+      return await failAfterCapture(
+        `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (worktree does not verify clean against the recorded tip); refusing to reset it`
+      );
+    }
+    const { stdout: untrackedOut } = await git(
+      opts.holderPath,
+      ["--no-optional-locks", "ls-files", "-z", "--others", "--exclude-standard"],
+      { env }
+    );
+    const lateUntracked = untrackedOut
+      .split("\0")
+      .filter(Boolean)
+      .filter((rel) => rel !== stagingName && !rel.startsWith(`${stagingName}/`));
+    if (lateUntracked.length > 0) {
+      return await failAfterCapture(
+        `checkout at ${opts.holderPath} gained untracked changes while its recorded-leftover release was being prepared (${lateUntracked.join(", ")}); refusing to reset it`
+      );
+    }
+    // Final staged-copy hash, immediately before the copies are preserved:
+    // an fd write into a captured inode at any point up to here refuses.
+    for (const [rel, stagedAbs] of stagedOld) {
+      const ch = changed.find((c) => c.rel === rel);
+      if (ch?.oldSha && (await blobShaOf(stagedAbs, rel)) !== ch.oldSha) {
+        return await failAfterCapture(
+          `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${rel} no longer matches the recorded index); refusing to reset it`
+        );
+      }
+    }
+    // Preserve — never unlink — the captured copies across the install:
+    // move staging out of the checkout into the git dir (one rename;
+    // same filesystem for any real worktree) and remap the captured
+    // paths, refresh the original-index copy used for rollback, then
+    // atomically install the verified tip index, still under index.lock.
+    fs.copyFileSync(indexPath, indexCopy);
+    fs.renameSync(stagingDir, preservedDir);
+    preservedMoved = true;
+    for (const [rel, stagedAbs] of stagedOld) {
+      stagedOld.set(rel, path.join(preservedDir, "old", rel));
+    }
+    fs.renameSync(tmpIndex, indexPath);
+    // Post-install re-hash of the PRESERVED copies: an editor holding a
+    // descriptor opened before capture writes into these inodes, so a
+    // write landing after the pre-install hash above (the interval the
+    // old unlink-on-discard erased unseen) shows up here. On mismatch,
+    // restore the recorded index and roll the preserved copies back —
+    // the late edit returns to its path byte-for-byte instead of being
+    // unlinked with staging.
+    let lateFdRel: string | null = null;
+    for (const [rel, stagedAbs] of stagedOld) {
+      const ch = changed.find((c) => c.rel === rel);
+      if (ch?.oldSha && (await blobShaOf(stagedAbs, rel)) !== ch.oldSha) {
+        lateFdRel = rel;
+        break;
+      }
+    }
+    if (lateFdRel) {
+      try {
+        fs.copyFileSync(indexCopy, indexPath);
+      } catch {
+        // Best effort: the refusal below still preserves the files.
+      }
+      return await failAfterCapture(
+        `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${lateFdRel} was written through an open descriptor after capture); refusing to reset it`
+      );
+    }
+    // Every preserved copy still hashes at the recorded old content
+    // after the install spanned it; only now are they discarded.
+    fs.rmSync(preservedDir, { recursive: true, force: true });
+  } catch (err) {
+    const parts = [
+      `resetting the checkout at ${opts.holderPath} to its recorded tip ${shortSha(record.newSha)} failed: ${(err as Error).message}`,
+    ];
+    if (preservedMoved) {
+      // The tip index may already be installed; put the recorded index
+      // back before rolling the preserved files so a failed release
+      // leaves the checkout exactly as found, not half-reset.
+      try {
+        fs.copyFileSync(indexCopy, indexPath);
+      } catch {
+        // Best effort; the file rollback below still runs.
+      }
+    }
+    await rollback(parts).catch(() => undefined);
+    if (stagingRetained) parts.push(`staged copies retained under ${preservedMoved ? preservedDir : stagingDir}`);
+    return { ok: false, reason: parts.join("; ") };
+  } finally {
+    try {
+      fs.closeSync(lockFd);
+    } catch {
+      // lock already released
+    }
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // our lock file; a failure here leaves git's own lock error to surface
+    }
+    try {
+      if (!stagingRetained) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+        if (preservedMoved) fs.rmSync(preservedDir, { recursive: true, force: true });
+      }
+      fs.rmSync(tmpIndex, { force: true });
+      fs.rmSync(`${tmpIndex}.lock`, { force: true });
+      fs.rmSync(indexCopy, { force: true });
+      fs.rmSync(`${indexCopy}.lock`, { force: true });
+    } catch {
+      // temp index already renamed into place, or best-effort cleanup
+    }
+  }
+  const headAfter = await revParseHead(opts.holderPath).catch(() => null);
+  const indexTree = await indexTreeOf(opts.holderPath);
+  const headTree = await git(opts.holderPath, ["rev-parse", "HEAD^{tree}"])
+    .then((r) => r.stdout.trim(), () => null);
+  if (headAfter !== record.newSha || !indexTree || indexTree !== headTree) {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} does not verify at its recorded tip ${shortSha(record.newSha)} after the reset`,
+    };
+  }
+  if (!(await isWorktreeClean(opts.holderPath).catch(() => false))) {
+    return {
+      ok: false,
+      reason: `checkout at ${opts.holderPath} is not clean after resetting it to its recorded tip`,
+    };
+  }
+  await clearStaleIndexLeftoverRecord({ repo: opts.repo, holderPath: opts.holderPath });
+  return { ok: true, record };
 }
 
 /**
@@ -348,7 +1208,7 @@ async function untrackedConflictsWithTree(holderPath: string, treeSha: string): 
   let stdout: string;
   let treeStdout: string;
   try {
-    stdout = (await git(holderPath, ["ls-files", "-z", "--others"])).stdout;
+    stdout = (await git(holderPath, ["--no-optional-locks", "ls-files", "-z", "--others"])).stdout;
     treeStdout = (await git(holderPath, ["ls-tree", "-r", "-z", treeSha])).stdout;
   } catch {
     return true;
@@ -394,6 +1254,12 @@ type CleanBranchHolder = { path: string; oldTree: string; expectedIssueId: strin
  * branch ref away from the holder's index in the first place. Anything that
  * is not provably the clean shape snapshots null and is never touched:
  * genuine staged/unstaged edits survive the advance exactly as found.
+ *
+ * NOT-1882: when a null-snapshot holder was nevertheless clean at the
+ * previous tip (ineligible only for the finished-holder proof), the
+ * plumbing advance records its exact leftover before moving the ref
+ * ({@link recordStaleIndexLeftoverIfCandidate}) — release later keys on
+ * that Dealer-written record, never on tree shape alone.
  */
 async function snapshotCleanBranchHolder(opts: {
   repo: string;
@@ -690,7 +1556,15 @@ export async function fastForwardLocalBranchToSha(opts: {
         // working files move together or not at all.
         await advanceCleanBranchHolder(holder, opts.sha);
       } else {
-        await git(opts.repo, ["update-ref", `refs/heads/${opts.branch}`, opts.sha, localSha]);
+        // Plumbing moves the ref alone; record a clean holder's exact
+        // leftover first so a later release can recognise it (NOT-1882).
+        await advanceBranchRefWithLeftoverRecord({
+          repo: opts.repo,
+          branch: opts.branch,
+          previousSha: localSha,
+          newSha: opts.sha,
+          expectedIssueId: opts.expectedIssueId,
+        });
       }
       return true;
     } catch {
@@ -2263,10 +3137,16 @@ export async function importRunnerAttemptRef(opts: {
               });
         if (cleanHolder) {
           await advanceCleanBranchHolder(cleanHolder, observedSha);
-        } else if (previousRealBranchSha !== null) {
-          await git(opts.repo, ["update-ref", realRef, observedSha, previousRealBranchSha]);
         } else {
-          await git(opts.repo, ["update-ref", realRef, observedSha]);
+          // Plumbing moves the ref alone; record a clean holder's exact
+          // leftover first so a later release can recognise it (NOT-1882).
+          await advanceBranchRefWithLeftoverRecord({
+            repo: opts.repo,
+            branch: opts.realBranch,
+            previousSha: previousRealBranchSha,
+            newSha: observedSha,
+            expectedIssueId: opts.expectedIssueId,
+          });
         }
       } catch (err) {
         return reject(
@@ -2480,7 +3360,15 @@ export async function adoptRunnerAttemptRef(opts: {
         if (cleanHolder) {
           await advanceCleanBranchHolder(cleanHolder, mergeSha);
         } else {
-          await git(opts.repo, ["update-ref", realRef, mergeSha, realTip]);
+          // Plumbing moves the ref alone; record a clean holder's exact
+          // leftover first so a later release can recognise it (NOT-1882).
+          await advanceBranchRefWithLeftoverRecord({
+            repo: opts.repo,
+            branch: opts.realBranch,
+            previousSha: realTip,
+            newSha: mergeSha,
+            expectedIssueId: opts.expectedIssueId,
+          });
         }
       } catch (err) {
         return {
@@ -2917,6 +3805,31 @@ export async function resolveDeveloperWorktree(opts: {
       let state = await inspectLeftoverWorktree(existing);
       let salvage: PredecessorSalvage | undefined;
       let salvageFailure: string | null = null;
+      // NOT-1882: a dirty leftover whose state EXACTLY matches a leftover
+      // Dealer itself recorded (its own branch advance moved HEAD to the
+      // new tip and left index/files at the old tree) is reset to the tip
+      // instead of being salvaged — a `wip: resume salvage` commit here
+      // would revert the published commits. Eligibility beyond the record
+      // is already proven above: under the managed root, owner proven
+      // dead (`deadPredecessor`). A reset that refuses (state diverged
+      // since the match) falls through to today's salvage untouched.
+      // This whole resolution already holds the repo lock the reset
+      // requires.
+      if (state === "dirty_or_unpushed" && deadPredecessor) {
+        const leftover = await matchRecordedStaleIndexLeftover({
+          repo: opts.repo,
+          holderPath: existing,
+          branch: opts.branchName,
+        });
+        if (leftover.matched) {
+          const reset = await resetRecordedStaleIndexLeftoverToTip({
+            repo: opts.repo,
+            holderPath: existing,
+            branch: opts.branchName,
+          });
+          if (reset.ok) state = await inspectLeftoverWorktree(existing);
+        }
+      }
       if (state === "dirty_or_unpushed" && deadPredecessor) {
         const salvaged = await salvagePredecessorWorktree(existing, opts.branchName);
         if (salvaged.ok) {

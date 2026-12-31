@@ -111,6 +111,7 @@ import {
 } from "../repository/workflow-events.js";
 import {
   addWorktree,
+  clearStaleIndexLeftoverRecord,
   DEFAULT_BASE_FETCH_TIMEOUT_MS,
   fastForwardLocalBranchToSha,
   fetchFreshBase,
@@ -118,8 +119,10 @@ import {
   findWorktreeForBranch,
   isAncestor,
   isWorktreeClean,
+  matchRecordedStaleIndexLeftover,
   pruneWorktrees,
   removeWorktree,
+  resetRecordedStaleIndexLeftoverToTip,
   revParseHead,
   safeRemoveWorktree,
   sessionIdFromRoleWorktreePath,
@@ -1202,12 +1205,19 @@ function isIssueDeveloperWorktree(holder: string, issueId: string, worktreesRoot
  * equal the fetched origin tip (nothing unpushed is lost) and re-checks owner
  * liveness and cleanliness under the repo lock; the plain `git worktree
  * remove` (never `--force`) refuses any dirt that appeared in between.
+ *
+ * NOT-1882: a holder that is "dirty" only because Dealer's own branch
+ * advance moved HEAD to the tip and left index/files at the old tree is
+ * recognised by its Dealer-written leftover record (exact match, this
+ * issue) and reset to the tip under the same lock before removal. The
+ * identical shape without a record still refuses as dirty, untouched.
  */
 async function releaseFinishedDeveloperWorktree(opts: {
   repoPath: string;
   holder: string;
   branch: string;
   remoteSha: string;
+  issueId: string;
 }): Promise<{ ok: true; sessionId: string | null } | { ok: false; reason: string }> {
   const head = await revParseHead(opts.holder).catch(() => null);
   if (head !== opts.remoteSha) {
@@ -1220,10 +1230,19 @@ async function releaseFinishedDeveloperWorktree(opts: {
         return { ok: false as const, reason: `owner session ${liveness.sessionId} is live` };
       }
       if (!(await isWorktreeClean(opts.holder).catch(() => false))) {
-        return { ok: false as const, reason: "the checkout is dirty" };
+        const reset = await resetRecordedStaleIndexLeftoverToTip({
+          repo: opts.repoPath,
+          holderPath: opts.holder,
+          branch: opts.branch,
+          issueId: opts.issueId,
+        });
+        if (!reset.ok) {
+          return { ok: false as const, reason: "the checkout is dirty" };
+        }
       }
       await removeWorktree({ repo: opts.repoPath, path: opts.holder });
       await pruneWorktrees(opts.repoPath);
+      await clearStaleIndexLeftoverRecord({ repo: opts.repoPath, holderPath: opts.holder });
       return { ok: true as const, sessionId: liveness.sessionId ?? null };
     });
   } catch (err) {
@@ -2141,7 +2160,20 @@ export async function runMergeConflictSync(opts: {
       return skip(`${held} (owner session ${liveness.sessionId} is live)`);
     }
     const clean = await isWorktreeClean(existing).catch(() => false);
-    if (!clean) return skip(`${held} (the checkout is dirty)`);
+    if (!clean) {
+      // NOT-1882: a holder whose state exactly matches a leftover Dealer
+      // itself recorded (own branch advance stranded its index at the old
+      // tree) is released below — reset to the tip under the repo lock —
+      // instead of holding dirty. No record, no release: genuine staged
+      // or unstaged work keeps the hold exactly as before.
+      const leftover = await matchRecordedStaleIndexLeftover({
+        repo: repoPath,
+        holderPath: existing,
+        branch: opts.branch,
+        issueId: opts.issueId,
+      });
+      if (!leftover.matched) return skip(`${held} (the checkout is dirty)`);
+    }
     releaseHolder = existing;
   } else if (existing) {
     const liveness = checkDeveloperWorktreeOwnerLiveness(existing);
@@ -2190,6 +2222,7 @@ export async function runMergeConflictSync(opts: {
       holder: releaseHolder,
       branch: opts.branch,
       remoteSha: reused.remoteSha,
+      issueId: opts.issueId,
     });
     if (!released.ok) return skip(`branch already checked out at ${releaseHolder} (${released.reason})`);
     auditSync(auditInput, "holder_released", { path: releaseHolder, sessionId: released.sessionId });
