@@ -1862,6 +1862,89 @@ test("developer worktree resync: unpushed commits on a local branch ref with no 
   }
 });
 
+test("developer worktree resync: a local-ahead leftover is pushed, not reported as rewritten", async () => {
+  // Local simply ahead of origin: origin/<branch> is a strict ancestor of the
+  // leftover HEAD, so there was no remote rewrite. Resolution must push the
+  // local commits (fast-forwarding origin) and reuse the worktree at local
+  // HEAD instead of holding with developer_worktree_unpushed_commits.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncLocalAhead");
+  const branch = "issue-resync-local-ahead";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-ahead-left", ref: branch });
+    // Round-1 work Dealer pushed (origin tip), then one more local commit.
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "developer work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "developer work");
+    const pushedHead = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+    fs.writeFileSync(path.join(leftover.path, "ahead.txt"), "ahead work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "ahead work");
+    const localTip = git(leftover.path, "rev-parse", "HEAD");
+    assert.notEqual(localTip, pushedHead, "setup: local is strictly ahead of origin");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-ahead-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      lastKnownHeadSha: pushedHead,
+    });
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.path, leftover.path);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), localTip, "the round continues from local HEAD");
+    assert.equal(git(leftover.path, "ls-remote", "origin", branch).split(/\s+/)[0], localTip, "the local commits are pushed to origin");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "ahead.txt"), "utf8"), "ahead work\n");
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: a local-ahead branch ref with no leftover is pushed, not reported as rewritten", async () => {
+  // No-checkout path: origin/<branch> is a strict ancestor of the local branch
+  // ref, so resolution must push the local ref (fast-forwarding origin) and
+  // create the worktree at local HEAD instead of holding with
+  // developer_worktree_unpushed_commits.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncLocalAheadRef");
+  const branch = "issue-resync-local-ahead-ref";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const localTip = commitLocally(isoRepo, branch, "local-ahead.txt");
+    assert.equal(await findWorktreeForBranch(isoRepo, branch), null, "setup: no leftover worktree holds the branch");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-ahead-ref-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "created");
+    if (resolved.kind !== "created") return;
+    assert.equal(git(resolved.path, "rev-parse", "HEAD"), localTip, "the round continues from local HEAD");
+    assert.equal(git(isoRepo, "ls-remote", "origin", branch).split(/\s+/)[0], localTip, "the local commits are pushed to origin");
+    assert.equal(fs.readFileSync(path.join(resolved.path, "local-ahead.txt"), "utf8"), "local work\n");
+    assert.equal(await isWorktreeClean(resolved.path), true);
+    await removeIsoWorktree(isoRepo, resolved.path, branch);
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
 test("developer worktree resync: an ignored file under a directory the rewritten tree tracks as a file refuses the reset, untouched", async () => {
   // Ancestor collision (repair round 3 finding): the leftover holds an IGNORED
   // file at `foo/bar`, and the operator's rewritten tree tracks `foo` as a
