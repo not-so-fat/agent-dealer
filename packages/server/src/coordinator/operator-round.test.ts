@@ -1465,6 +1465,46 @@ test("NOT-1802: a report whose only unavailable command is the browser probe hol
       headSha: HEAD,
     });
   }
+  // Same output path, real-app targets in other shapes (relative file path,
+  // space-separated screenshot output, bare hostname): still NOT probes —
+  // the probe is distinguished by its about:blank target alone, so each
+  // keeps the ordinary hold naming the exact command.
+  for (const realCapture of [
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 dist/index.html",
+    "chromium --headless --screenshot /tmp/dealer-visual-probe.png --window-size=1440,900 ./dist/index.html",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 example.com/board",
+  ]) {
+    const decision = evaluate(unavailableReport([{ command: realCapture, summary: realSummary }]), {
+      acceptanceCriteria: criterion,
+    });
+    assert.equal(decision.kind, "hold", realCapture);
+    if (decision.kind === "hold") {
+      assert.ok(
+        decision.question.includes(realCapture),
+        `ordinary hold names the exact real-capture command: ${realCapture}`
+      );
+      assert.deepEqual(decision.unavailable, {
+        commands: [{ command: realCapture, summary: realSummary }],
+        headSha: HEAD,
+      });
+    }
+  }
+  // The space-separated probe form (screenshot output as its own token,
+  // about:blank target) is still the capability probe, never a hold command.
+  const spacedProbe =
+    "chromium --headless --screenshot /tmp/dealer-visual-probe.png --window-size=800,600 about:blank";
+  const spaced = evaluate(
+    unavailableReport([{ command: spacedProbe, summary: "chromium binary is not installed" }]),
+    {
+      acceptanceCriteria: criterion,
+    }
+  );
+  assert.equal(spaced.kind, "hold");
+  if (spaced.kind === "hold") {
+    assert.match(spaced.question, /1440x900/);
+    assert.doesNotMatch(spaced.question, /chromium --headless/);
+    assert.doesNotMatch(spaced.question, /dealer-visual-probe/);
+  }
 });
 
 test("one CI-owned and one other unavailable command holds naming only the other command", () => {

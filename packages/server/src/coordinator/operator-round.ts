@@ -315,20 +315,88 @@ function shaMatches(reported: string | undefined, verified: string): boolean {
  * NOT-1802: the Visual QA capability probe (a screenshot of `about:blank`,
  * optionally at the probe's temp path) is a capability check, not a
  * validation command — a real capture against the app URL is not a probe.
- * Distinguished by TARGET, never by output path alone: a builder may reuse
- * the suggested `/tmp/dealer-visual-probe.png` path for a real app capture,
- * and that capture keeps the ordinary unavailable-command hold.
+ * Distinguished by TARGET alone, fail-closed: the command must name
+ * `about:blank` and carry no other capture target. The probe output path
+ * (`dealer-visual-probe`) never classifies a command by itself — a builder
+ * may reuse `/tmp/dealer-visual-probe.png` for a real app capture (an
+ * http(s)/file URL, a bare host, or a local page path), and that capture
+ * keeps the ordinary unavailable-command hold naming the exact command.
+ * Any doubt (an unrecognized positional after the flags) resolves to
+ * "real capture", never to the probe branch.
  */
 function isBrowserProbeCommand(command: string): boolean {
   const c = command.toLowerCase();
-  if (!c.includes("--screenshot")) return false;
-  // A real capture target (an app URL or local file) is never the probe,
-  // even when it reuses the probe's output path or mentions about:blank.
-  const hasRealTarget =
-    /(?:https?:\/\/|file:\/\/)/.test(c) ||
-    /(?:^|[\s'"])(?:localhost|127\.0\.0\.1)(?::|\/|\s|$)/.test(c);
-  if (hasRealTarget) return false;
-  return c.includes("about:blank") || c.includes("dealer-visual-probe");
+  if (!c.includes("--screenshot") || !c.includes("about:blank")) return false;
+  // Any scheme URL (http/https/file/...) or a bare local host is a real
+  // target wherever it appears (positional, quoted, or as a flag value).
+  if (/(?:[a-z][a-z0-9+.-]*):\/\//.test(c) || /\b(?:file|data):/.test(c)) return false;
+  if (/(?:^|[\s'"`=])(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::|\/|\s|$)/.test(c)) return false;
+  // Positional tokens after the executable (everything from the first flag
+  // on) are capture targets in a Chromium screenshot command: each must be
+  // `about:blank`. Flag tokens (`--flag=value` / `--flag`) and the separate
+  // value token after `--screenshot` (the output path) are not targets.
+  const tokens = shellTokens(c);
+  const firstFlag = tokens.findIndex((t) => t.startsWith("-"));
+  const rest = firstFlag >= 0 ? tokens.slice(firstFlag) : tokens;
+  let screenshotValueNext = false;
+  for (const raw of rest) {
+    const t = raw.replace(/^['"]+|['"]+$/g, "").replace(/[;]+$/g, "");
+    if (screenshotValueNext) {
+      screenshotValueNext = false;
+      continue;
+    }
+    if (t === "--screenshot") {
+      screenshotValueNext = true;
+      continue;
+    }
+    if (t.startsWith("-") || t === "about:blank" || t === "&&" || t === "|" || t === ";") continue;
+    // A leftover positional that looks like a page/host/path target (a
+    // `.html` file, a `host[:port][/path]`, any token carrying `/` or `:`)
+    // is a real capture target. Innocent leftovers (a space-separated flag
+    // value like `800,600`) carry none of those marks.
+    if (
+      t.includes("/") ||
+      t.includes(":") ||
+      /\.html?$/.test(t) ||
+      /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(t)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whitespace tokenization that keeps quoted spans (which may contain spaces) in one token. */
+function shellTokens(command: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  let has = false;
+  for (const ch of command) {
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) {
+        tokens.push(cur);
+        cur = "";
+        has = false;
+      }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has) tokens.push(cur);
+  return tokens;
 }
 
 const VISUAL_CRITERION_RE = /screenshot|visual|viewport|browser|render/i;
