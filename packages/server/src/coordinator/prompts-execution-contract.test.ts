@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import type { ExecutionContractV1, RedFirstProofArtifact } from "@agent-dealer/shared";
 import { buildDeveloperPrompt, buildReviewerPrompt } from "./prompts.js";
 import { parseReviewerResult } from "./reviewer-result.js";
+import { coordinatorLocalPaths } from "./coordinator-local-paths.js";
 
 const CONTRACT: ExecutionContractV1 = {
   version: "v1",
@@ -177,6 +178,46 @@ for (const [mode, snapshot] of [
     assert.ok(prompt.includes("red-first-proof-weak"));
   });
 }
+
+test("red-first proof entry fields redact coordinator-local paths in the reviewer prompt", () => {
+  const { homeDir, dataDir } = coordinatorLocalPaths();
+  assert.ok(homeDir.length > 1 && dataDir.length > 1, "coordinator roots resolve");
+  const localPath = `${homeDir}/work/agent-dealer-checkout`;
+  const proof: RedFirstProofArtifact = {
+    state: "present",
+    headSha: RECORDED_HEAD,
+    proof: {
+      entries: [
+        {
+          criterion: `Retry succeeds when run from ${localPath}`,
+          test: `${localPath}/${TEST_FILE}::retry succeeds on second attempt`,
+          command: `node ${localPath}/scripts/run-test-suite.mjs ${TEST_FILE}`,
+          preFix: {
+            result: "fail",
+            excerpt: `AssertionError: retry count 1 !== 2 at ${localPath}/packages/shared/src/retry.ts`,
+          },
+          head: { result: "pass" },
+        },
+      ],
+      exempt: [
+        {
+          criterion: `No warnings when run from ${localPath}`,
+          reason: `CI log review from ${localPath} covers this`,
+        },
+      ],
+    },
+  };
+  const prompt = reviewerPrompt(CONTRACT_SNAPSHOT, proof);
+  assert.match(prompt, /## Red-first proof/);
+  assert.equal(prompt.includes(homeDir), false, "reviewer prompt must name no coordinator home root");
+  assert.equal(prompt.includes(dataDir), false, "reviewer prompt must name no Dealer data root");
+  assert.equal(prompt.includes(localPath), false, "the home-directory path from the proof must be gone");
+  assert.ok(prompt.includes("~/work/agent-dealer-checkout"), "the redacted form must appear instead");
+  assert.ok(
+    prompt.includes("AssertionError: retry count 1 !== 2 at ~/work/agent-dealer-checkout/packages/shared/src/retry.ts"),
+    "the pre-fix excerpt survives with its home path redacted"
+  );
+});
 
 test("NOT-1251: a missing red-first proof renders its state for a feature contract", () => {
   // Canonical NOT-1250 `missing` artifact: headSha bound, no proof, no error.
