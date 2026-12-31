@@ -3738,8 +3738,12 @@ export async function resolveDeveloperWorktree(opts: {
    * The last head Dealer itself pushed/verified for this branch (the issue's
    * recorded `headSha`). Its presence scopes the operator-rewrite resync to
    * branches with a previously published head (an existing PR branch): when
-   * the remote tip is not a descendant of the developer worktree HEAD, the
-   * worktree is reset to the new remote head only when that loses no unpushed
+   * the remote tip is not a descendant of the developer worktree HEAD but IS
+   * an ancestor of it (local simply ahead — no rewrite happened), the local
+   * tip is pushed to fast-forward the remote and the round continues from
+   * local HEAD. Only when the remote tip is NOT an ancestor of local HEAD was
+   * the branch really rewritten: then the worktree is reset to the new remote
+   * head only when that loses no unpushed
    * work — either HEAD is exactly this SHA (everything it holds is work Dealer
    * already published, so the operator's rewrite supersedes it wholesale), or
    * every local-only commit has a patch-equivalent counterpart on the remote —
@@ -3868,7 +3872,8 @@ export async function resolveDeveloperWorktree(opts: {
         // lose — the local tip is already an ancestor of the remote one).
         //
         // Operator-rewrite resync (NOT-1754 shape): when the remote tip is NOT a
-        // descendant of the worktree HEAD, the branch was rewritten on the remote
+        // descendant of the worktree HEAD AND NOT an ancestor of it either, the
+        // branch was rewritten on the remote
         // while the issue was held (rebase, cherry-pick, force-push). The worktree
         // is reset to the new remote head ONLY when that loses no unpushed work:
         // either HEAD is exactly the last head Dealer pushed/verified
@@ -3897,6 +3902,40 @@ export async function resolveDeveloperWorktree(opts: {
                   reason: refreshStopReason(opts.branchName, `fast-forward to origin/${opts.branchName}`, (err as Error).message),
                 };
               }
+            } else if (
+              opts.lastKnownHeadSha &&
+              (await isAncestor(opts.repo, reuseRemoteSha, localSha))
+            ) {
+              // Local simply ahead: origin/<branch> is a strict ancestor of the
+              // worktree HEAD (localSha !== reuseRemoteSha here), so the remote
+              // was NOT rewritten. Push the evaluated local tip — a plain
+              // (non-force) push, so the remote only fast-forwards — and reuse
+              // the worktree at local HEAD. A rejected push (the remote moved
+              // after the fetch, a network failure, ...) defers as
+              // `base_unavailable` so the next retry re-fetches and
+              // re-classifies instead of reporting a spurious rewrite.
+              try {
+                await git(existing, ["push", "-u", "origin", `${localSha}:refs/heads/${opts.branchName}`], {
+                  timeout: clampFetchTimeoutMs(opts.fetchTimeoutMs),
+                });
+              } catch (err) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `push to origin/${opts.branchName}`, (err as Error).message),
+                };
+              }
+              const afterPush = await revParseHead(existing).catch(() => null);
+              if (afterPush !== localSha) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(
+                    opts.branchName,
+                    `push to origin/${opts.branchName}`,
+                    `the checkout at ${existing} moved from ${shortSha(localSha)} while its local-ahead commits were being pushed, so the round was not launched from it`
+                  ),
+                };
+              }
+              reuseRemoteSha = localSha;
             } else if (opts.lastKnownHeadSha) {
               const localOnly = await listCommitsOnlyIn(opts.repo, reuseRemoteSha, localSha).catch(() => null);
               const provenByKnownHead =
@@ -4200,6 +4239,13 @@ export async function resolveDeveloperWorktree(opts: {
       // untouched when no previously pushed head is known: it is checked out
       // as-is, exactly like the pre-NOT-219 behavior.
       //
+      // Local-ahead (no leftover worktree to reset): when origin/<branch> is a
+      // strict ancestor of the local ref, the remote was NOT rewritten — local
+      // is simply ahead. Push the evaluated local tip (a plain, non-force push,
+      // so origin only fast-forwards) and check the ref out as-is below; a
+      // rejected push defers as `base_unavailable` for a re-fetch/re-classify
+      // on the next retry instead of reporting a spurious rewrite.
+      //
       // Operator-rewrite resync (no leftover worktree to reset): when the remote
       // was rewritten and the same proofs as the reused path show the local ref
       // holds nothing absent from the remote (HEAD is the last pushed head, or
@@ -4214,6 +4260,33 @@ export async function resolveDeveloperWorktree(opts: {
         const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`);
         if (localSha !== reuseRemoteSha && (await isAncestor(opts.repo, localSha, reuseRemoteSha))) {
           await git(opts.repo, ["update-ref", `refs/heads/${opts.branchName}`, reuseRemoteSha, localSha]);
+        } else if (
+          localSha !== reuseRemoteSha &&
+          opts.lastKnownHeadSha &&
+          (await isAncestor(opts.repo, reuseRemoteSha, localSha))
+        ) {
+          try {
+            await git(opts.repo, ["push", "-u", "origin", `${localSha}:refs/heads/${opts.branchName}`], {
+              timeout: clampFetchTimeoutMs(opts.fetchTimeoutMs),
+            });
+          } catch (err) {
+            return {
+              kind: "base_unavailable",
+              reason: refreshStopReason(opts.branchName, `push to origin/${opts.branchName}`, (err as Error).message),
+            };
+          }
+          const afterPush = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`).catch(() => null);
+          if (afterPush !== localSha) {
+            return {
+              kind: "base_unavailable",
+              reason: refreshStopReason(
+                opts.branchName,
+                `push to origin/${opts.branchName}`,
+                `the local branch ${opts.branchName} moved from ${shortSha(localSha)} while its local-ahead commits were being pushed, so no worktree was created from it`
+              ),
+            };
+          }
+          reuseRemoteSha = localSha;
         } else if (localSha !== reuseRemoteSha && opts.lastKnownHeadSha) {
           const localOnly = await listCommitsOnlyIn(opts.repo, reuseRemoteSha, localSha).catch(() => null);
           const provenByKnownHead =
