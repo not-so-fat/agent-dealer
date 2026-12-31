@@ -206,9 +206,10 @@ test("R4: runner TERM waits for the whole tree before scratch teardown", async (
       "const sleeper = spawn('sleep', ['60'], { stdio: 'ignore', detached: true });",
       "sleeper.unref();",
       "fs.writeFileSync(path.join(parent, 'sleeper.pid'), String(sleeper.pid));",
-      "fs.writeFileSync(path.join(parent, 'ready'), '1');",
       "// Deliberately do NOT kill the sleeper here — the runner must.",
       "process.on('SIGTERM', () => { process.exit(143); });",
+      // Publish readiness only once SIGTERM can produce exit code 143.
+      "fs.writeFileSync(path.join(parent, 'ready'), '1');",
       "setInterval(() => {}, 1000);",
     ].join("\n");
     const scriptPath = path.join(parent, "runner-child.cjs");
@@ -239,25 +240,19 @@ test("R4: runner TERM waits for the whole tree before scratch teardown", async (
     const sleeperPid = Number(fs.readFileSync(path.join(parent, "sleeper.pid"), "utf8").trim());
     assert.ok(Number.isInteger(sleeperPid) && sleeperPid > 0);
     sleeperIdentity = captureProcessIdentity(sleeperPid);
-    let sleeperAliveBefore = true;
-    try {
-      process.kill(sleeperPid, 0);
-    } catch {
-      sleeperAliveBefore = false;
-    }
-    assert.equal(sleeperAliveBefore, true, "daemonized sleeper runs before the abort");
+    assert.ok(sleeperIdentity, "daemonized sleeper runs before the abort");
     // Abort the runner: it must stop the tree, then resolve.
     controller.abort();
     const result = await runPromise;
     assert.equal(result.status, 143, "test child exits 143 after SIGTERM");
     // The tree is gone AT resolve time — before caller teardown removes the dir.
-    let sleeperAliveAtResolve = true;
-    try {
-      process.kill(sleeperPid, 0);
-    } catch {
-      sleeperAliveAtResolve = false;
-    }
-    assert.equal(sleeperAliveAtResolve, false, "daemonized descendant stops before the runner resolves");
+    // kill(pid, 0) also succeeds for an exited sleeper awaiting reaping.
+    // Check the original process immediately so a late stop still fails.
+    assert.equal(
+      isSameProcess(sleeperIdentity.pid, sleeperIdentity.startTime, sleeperIdentity.via),
+      false,
+      "daemonized descendant stops before the runner resolves",
+    );
     // Caller teardown now removes the fixture dir (scratch cleanup after stop).
     fs.rmSync(fixtureDir, { recursive: true, force: true });
     assert.equal(fs.existsSync(fixtureDir), false, "fixture dir cleaned after the tree stopped");
