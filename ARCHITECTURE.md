@@ -2,6 +2,9 @@
 
 Reviewed: 2026-12-30 at 62a3fea
 
+Changes to **Owns** or **Does not own** require Yusuke’s approval.
+The leader decides changes to every other section.
+
 ## Purpose
 
 Agent-dealer lets maintainers queue coding issues, follow development and review,
@@ -32,6 +35,9 @@ and intervene when a workflow needs a decision.
 - No worker authority to rewrite the workflow's stages or transitions.
 
 ## Contracts
+
+A module names another module only in its **Uses** table.
+Only `agent-box` knows the internals of two modules.
 
 **Provides**
 
