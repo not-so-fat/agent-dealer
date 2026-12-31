@@ -1796,6 +1796,63 @@ test("NOT-1548: a follow-up that also has no verdict ends session_failed with re
   );
 });
 
+test("Runner below-minimum version rejection defers the reviewer without needs_human or an infra attempt, then reviews once a node is compatible", async () => {
+  const prevBase = process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+  const prevMax = process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+  process.env.DECK_OUTAGE_BACKOFF_BASE_MS = "10";
+  process.env.DECK_OUTAGE_BACKOFF_MAX_MS = "10";
+  try {
+    const issueId = await makeIssue({ maxInfraAttempts: 3 });
+    const github = fakeGithub();
+    await advanceToReviewing(issueId, github);
+    let compatible = false;
+    let spawns = 0;
+    const spawn: ReviewerSpawnFn = async (input) => {
+      spawns += 1;
+      if (!compatible) throw new Error("unschedulable: runnerVersion 0.14.0 below minimum 0.15.0");
+      return verdictSpawn({ verdict: "approved" })(input);
+    };
+    registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
+    await pump(1);
+
+    const waiting = getIssue(issueId)!;
+    assert.equal(waiting.status, "reviewing", "a below-minimum fleet must not park the review on needs_human");
+    assert.equal(waiting.infraAttempts, 0, "the transient rejection burns no infra attempt");
+    assert.match(waiting.currentIntent ?? "", /Waiting for a Runner node at >= 0\.15\.0/, "the waiting reason names the minimum version");
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.actionType === "policy_escalation").length,
+      0,
+      "no needs_human hold is opened"
+    );
+    assert.ok(
+      listWorkItemsForIssue(issueId).some((i) => i.kind === "reviewer" && i.status === "pending"),
+      "the same reviewer item is requeued for a backoff retry"
+    );
+
+    compatible = true;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && getIssue(issueId)!.status !== "final_review") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await pump(1);
+    }
+
+    const reviewed = getIssue(issueId)!;
+    assert.ok(spawns >= 2, "the reviewer submit is retried after the deferral");
+    assert.equal(reviewed.status, "final_review", "the reviewer session starts once the fleet is compatible");
+    assert.equal(reviewed.infraAttempts, 0, "still no infra attempt spent after the successful review");
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.actionType === "policy_escalation").length,
+      0,
+      "the issue never reached needs_human"
+    );
+  } finally {
+    if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;
+    if (prevMax === undefined) delete process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_MAX_MS = prevMax;
+  }
+});
+
 test("session_failed: the reviewer process exits non-zero", async () => {
   const issueId = await makeIssue({ maxInfraAttempts: 0 });
   const github = fakeGithub();
