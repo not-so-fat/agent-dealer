@@ -113,6 +113,8 @@ import {
   reviewerInfraReportReason,
   routeDeveloperOutcome,
   routeReviewerOutcome,
+  runnerVersionBelowMinimum,
+  runnerVersionBelowMinimumWaitReason,
   type DeveloperOutcome,
   type ReviewerFailoverContext,
   type ReviewerOutcome,
@@ -191,6 +193,7 @@ import {
   checksWaitDeferralStartedAt,
   deferLeasedWorkItemForBaseFetch,
   deferLeasedWorkItemForChecksPending,
+  deferLeasedWorkItemForRunnerVersionBelowMinimum,
   formatCapEscalationReason,
   formatChecksWaitEscalationReason,
   usageCapDeferralStartedAt,
@@ -198,6 +201,7 @@ import {
   type ChecksPendingOutcome,
   type DeferralOutcome,
   type DeferWorkItemResult,
+  type RunnerVersionBelowMinimumOutcome,
   type UsageCappedOutcome,
 } from "./usage-cap-defer.js";
 import {
@@ -965,6 +969,25 @@ export async function applyCompletion(
   // spending an infra attempt. Past the wait ceiling this escalates to a human.
   if (outcome.kind === "checks_pending") {
     return applyChecksPendingCompletion(workItemId, leaseToken, outcome);
+  }
+  // Runner rollout transient: the submit was rejected as unschedulable only
+  // because every live node is below the minimum Runner version. Keep the
+  // issue queued and retry the same submit on backoff — no needs_human, no
+  // infra attempt — instead of the NOT-1414 unschedulable hold, which still
+  // applies to every other unschedulable reason. Checked before auth /
+  // reviewer-failover probing: no session ran, and no other profile changes
+  // which nodes exist.
+  if (outcome.kind === "session_failed" && outcome.reason) {
+    const belowMinimum = runnerVersionBelowMinimum(outcome.reason);
+    const waitReason = belowMinimum ? runnerVersionBelowMinimumWaitReason(outcome.reason) : null;
+    if (belowMinimum && waitReason) {
+      return applyRunnerVersionBelowMinimumCompletion(workItemId, leaseToken, {
+        kind: "runner_version_below_minimum",
+        reason: waitReason,
+        minimumVersion: belowMinimum.minimumVersion,
+        evidence: outcome.reason,
+      });
+    }
   }
   // NOT-354: the PR conflicts with its base, so CI will never start. The effect
   // already ran the base sync; this re-polls the synced head, queues the one
@@ -2058,6 +2081,17 @@ function applyBaseFetchDeferralCompletion(
 ): ApplyResult {
   return applyDeferralCompletion(workItemId, leaseToken, failure, (item, issue, instance) =>
     deferLeasedWorkItemForBaseFetch(item, leaseToken, failure, issue, instance)
+  );
+}
+
+/** No escalation arm — the item waits for a compatible Runner node for as long as the rollout takes. */
+function applyRunnerVersionBelowMinimumCompletion(
+  workItemId: string,
+  leaseToken: string,
+  wait: RunnerVersionBelowMinimumOutcome
+): ApplyResult {
+  return applyDeferralCompletion(workItemId, leaseToken, wait, (item, issue, instance) =>
+    deferLeasedWorkItemForRunnerVersionBelowMinimum(item, leaseToken, wait, issue, instance)
   );
 }
 

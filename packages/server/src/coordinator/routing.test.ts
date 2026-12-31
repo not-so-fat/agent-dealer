@@ -585,6 +585,46 @@ test("review publish_failed escalates once the infra-attempt limit is reached", 
   assert.equal((result as { actionType: string }).actionType, "policy_escalation");
 });
 
+test("an unschedulable runnerVersion-below-minimum rejection defers for both roles; other unschedulable reasons still hold", () => {
+  const versionDev = routeDeveloperOutcome(
+    {
+      kind: "session_failed",
+      reason: "run setup failed: unschedulable: runnerVersion 0.14.0 below minimum 0.15.0",
+    },
+    INFRA_AT_LIMIT
+  );
+  assert.equal(versionDev.next, "defer_work", "a below-minimum fleet during a rollout waits instead of holding");
+  assert.match((versionDev as { reason: string }).reason, /Waiting for a Runner node at >= 0\.15\.0/);
+
+  const versionRev = routeReviewerOutcome(
+    {
+      kind: "session_failed",
+      reason: "unschedulable: runnerVersion 0.14.0 below minimum 0.15.0",
+    },
+    INFRA_AT_LIMIT,
+    PINNED_HEAD
+  );
+  assert.equal(versionRev.next, "defer_work", "the reviewer submit path waits the same way");
+  assert.match((versionRev as { reason: string }).reason, /Waiting for a Runner node at >= 0\.15\.0/);
+
+  // Regression: a non-version unschedulable reason keeps the NOT-1414 hold.
+  for (const route of [
+    routeDeveloperOutcome(
+      { kind: "session_failed", reason: "run setup failed: unschedulable: no node can run claude_code with model fixture-x" },
+      REVIEW_ROUNDS_LEFT
+    ),
+    routeReviewerOutcome(
+      { kind: "session_failed", reason: "unschedulable: no node can run claude_code with model fixture-x" },
+      REVIEW_ROUNDS_LEFT,
+      PINNED_HEAD
+    ),
+  ]) {
+    assert.equal(route.next, "human_action");
+    assert.equal((route as { actionType: string }).actionType, "policy_escalation");
+    assert.match((route as { reason: string }).reason, /unschedulable/);
+  }
+});
+
 test("a reviewer infra-class failure never spends the review-round budget, even at the review-round limit", () => {
   const outcome: ReviewerOutcome = { kind: "session_failed" };
   assert.deepStrictEqual(routeReviewerOutcome(outcome, REVIEW_AT_LIMIT, PINNED_HEAD), {

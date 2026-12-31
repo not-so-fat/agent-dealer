@@ -40,11 +40,24 @@ export interface AgentUnhealthyOutcome {
   evidence?: unknown;
 }
 
+/**
+ * Runner rejected the submit as unschedulable only because every live node
+ * is below Runner's minimum version during a rollout. `reason` is the
+ * operator-visible wait text naming the minimum version awaited.
+ */
+export interface RunnerVersionBelowMinimumOutcome {
+  kind: "runner_version_below_minimum";
+  reason: string;
+  minimumVersion: string;
+  evidence?: unknown;
+}
+
 export type DeferralOutcome =
   | UsageCappedOutcome
   | AgentUnhealthyOutcome
   | BaseFetchFailedOutcome
-  | ChecksPendingOutcome;
+  | ChecksPendingOutcome
+  | RunnerVersionBelowMinimumOutcome;
 
 /**
  * NOT-311: CI was still queued/running (or not yet registered) when the checks poll
@@ -402,6 +415,64 @@ export function deferLeasedWorkItemForChecksPending(
       recordIssuePublication(issue.id, { branch: pending.branch, prNumber: pending.prNumber });
     }
     return result;
+  })();
+}
+
+export function runnerVersionBelowMinimumDeferralStartedAt(payload: Record<string, unknown>): string | null {
+  const v = payload.runnerVersionBelowMinimumSince;
+  return typeof v === "string" && v ? v : null;
+}
+
+/** How many times this item has already waited on a compatible Runner node — drives the backoff curve. */
+export function runnerVersionBelowMinimumDeferralCount(payload: Record<string, unknown>): number {
+  const v = payload.runnerVersionBelowMinimumDeferrals;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+/**
+ * Every live Runner node is briefly below the minimum version (a rollout in
+ * flight). Retry the same submit on exponential backoff without spending an
+ * infra attempt or parking the issue: the rollout makes a node compatible
+ * on its own. Like the base-fetch wait there is no escalation ceiling — the
+ * wait reason naming the minimum version stays visible on the issue, and an
+ * operator can still cancel or intervene.
+ */
+export function deferLeasedWorkItemForRunnerVersionBelowMinimum(
+  item: WorkItem,
+  leaseToken: string,
+  wait: RunnerVersionBelowMinimumOutcome,
+  issue: Issue,
+  instance: WorkflowInstance,
+  nowMs = Date.now()
+): DeferWorkItemResult {
+  return getDb().transaction(() => {
+    const live = liveLeasedItem(item.id, leaseToken);
+    if (!live) return { deferred: false, escalated: false, reason: "lease_lost" as const };
+
+    const payload = parsePayload(live.payloadJson);
+    const firstDeferredAt =
+      runnerVersionBelowMinimumDeferralStartedAt(payload) ?? new Date(nowMs).toISOString();
+    const priorDeferrals = runnerVersionBelowMinimumDeferralCount(payload);
+    const until = new Date(nowMs + deckOutageBackoffMs(priorDeferrals)).toISOString();
+
+    return applyDeferral(live, leaseToken, issue, instance, {
+      until,
+      reason: wait.reason,
+      outcome: "runner_version_below_minimum",
+      error: {
+        kind: "runner_version_below_minimum",
+        until,
+        reason: wait.reason,
+        minimumVersion: wait.minimumVersion,
+        evidence: wait.evidence,
+      },
+      payloadJson: JSON.stringify({
+        ...payload,
+        runnerVersionBelowMinimumSince: firstDeferredAt,
+        runnerVersionBelowMinimumDeferrals: priorDeferrals + 1,
+      }),
+      intent: (_role, untilLabel) => `${wait.reason} (retrying ${untilLabel})`,
+    });
   })();
 }
 

@@ -204,6 +204,14 @@ holds the issue for a human (`policy_escalation`, no infra attempt spent)
 with Runner's reason shown on the issue. Resuming after a capability
 change (a node that can now run the job) re-queues the attempt normally.
 
+One `unschedulable` reason is transient instead: `runnerVersion <current>
+below minimum <minimum>` during a Runner rollout, when every live node is
+briefly on the old Runner (e.g. one node draining a running job before it
+restarts). That rejection defers the same work item on backoff — no
+`needs_human`, no infra attempt spent — with the issue showing
+`Waiting for a Runner node at >= <minimum>`, and the submit retries until a
+compatible node reports in.
+
 ## Runner-reported usage caps
 
 Runner owns execution capacity. When a node's client is inside its usage
