@@ -739,6 +739,20 @@ export async function resetRecordedStaleIndexLeftoverToTip(opts: {
   const stagingDir = path.join(opts.holderPath, stagingName);
   const stagedOldRoot = path.join(stagingDir, "old");
   const stagedNewRoot = path.join(stagingDir, "new");
+  // Captured copies are MOVED here (inside the per-worktree git dir, so
+  // invisible to checkout status) before the tip index is installed, and
+  // re-hashed from this preserved location afterwards. An editor that
+  // opened a tracked file before capture can still write through that
+  // descriptor into the captured inode after the last pre-install hash;
+  // unlinking the staging copy at that point would erase the edit
+  // unseen. Preserving the inode at a path through the install lets the
+  // post-install re-hash detect exactly that write (and roll back with
+  // the edit intact) instead of discarding it.
+  const preservedDir = path.join(
+    gitDir,
+    `dealer-stale-leftover-preserved-${process.pid}-${Math.floor(Math.random() * 1e9)}`
+  );
+  let preservedMoved = false;
   let stagingRetained = false;
   type ChangedPath = {
     status: string;
@@ -827,7 +841,7 @@ export async function resetRecordedStaleIndexLeftoverToTip(opts: {
   const failAfterCapture = async (reason: string): Promise<{ ok: false; reason: string }> => {
     const parts = [reason];
     await rollback(parts);
-    if (stagingRetained) parts.push(`staged copies retained under ${stagingDir}`);
+    if (stagingRetained) parts.push(`staged copies retained under ${preservedMoved ? preservedDir : stagingDir}`);
     return { ok: false, reason: parts.join("; ") };
   };
   try {
@@ -1056,7 +1070,7 @@ export async function resetRecordedStaleIndexLeftoverToTip(opts: {
         `checkout at ${opts.holderPath} gained untracked changes while its recorded-leftover release was being prepared (${lateUntracked.join(", ")}); refusing to reset it`
       );
     }
-    // Final staged-copy hash, immediately before the copies are discarded:
+    // Final staged-copy hash, immediately before the copies are preserved:
     // an fd write into a captured inode at any point up to here refuses.
     for (const [rel, stagedAbs] of stagedOld) {
       const ch = changed.find((c) => c.rel === rel);
@@ -1066,16 +1080,62 @@ export async function resetRecordedStaleIndexLeftoverToTip(opts: {
         );
       }
     }
-    // Discard the captured old copies and atomically install the verified
-    // tip index, still under index.lock.
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    // Preserve — never unlink — the captured copies across the install:
+    // move staging out of the checkout into the git dir (one rename;
+    // same filesystem for any real worktree) and remap the captured
+    // paths, refresh the original-index copy used for rollback, then
+    // atomically install the verified tip index, still under index.lock.
+    fs.copyFileSync(indexPath, indexCopy);
+    fs.renameSync(stagingDir, preservedDir);
+    preservedMoved = true;
+    for (const [rel, stagedAbs] of stagedOld) {
+      stagedOld.set(rel, path.join(preservedDir, "old", rel));
+    }
     fs.renameSync(tmpIndex, indexPath);
+    // Post-install re-hash of the PRESERVED copies: an editor holding a
+    // descriptor opened before capture writes into these inodes, so a
+    // write landing after the pre-install hash above (the interval the
+    // old unlink-on-discard erased unseen) shows up here. On mismatch,
+    // restore the recorded index and roll the preserved copies back —
+    // the late edit returns to its path byte-for-byte instead of being
+    // unlinked with staging.
+    let lateFdRel: string | null = null;
+    for (const [rel, stagedAbs] of stagedOld) {
+      const ch = changed.find((c) => c.rel === rel);
+      if (ch?.oldSha && (await blobShaOf(stagedAbs, rel)) !== ch.oldSha) {
+        lateFdRel = rel;
+        break;
+      }
+    }
+    if (lateFdRel) {
+      try {
+        fs.copyFileSync(indexCopy, indexPath);
+      } catch {
+        // Best effort: the refusal below still preserves the files.
+      }
+      return await failAfterCapture(
+        `checkout at ${opts.holderPath} gained changes while its recorded-leftover release was being prepared (${lateFdRel} was written through an open descriptor after capture); refusing to reset it`
+      );
+    }
+    // Every preserved copy still hashes at the recorded old content
+    // after the install spanned it; only now are they discarded.
+    fs.rmSync(preservedDir, { recursive: true, force: true });
   } catch (err) {
     const parts = [
       `resetting the checkout at ${opts.holderPath} to its recorded tip ${shortSha(record.newSha)} failed: ${(err as Error).message}`,
     ];
+    if (preservedMoved) {
+      // The tip index may already be installed; put the recorded index
+      // back before rolling the preserved files so a failed release
+      // leaves the checkout exactly as found, not half-reset.
+      try {
+        fs.copyFileSync(indexCopy, indexPath);
+      } catch {
+        // Best effort; the file rollback below still runs.
+      }
+    }
     await rollback(parts).catch(() => undefined);
-    if (stagingRetained) parts.push(`staged copies retained under ${stagingDir}`);
+    if (stagingRetained) parts.push(`staged copies retained under ${preservedMoved ? preservedDir : stagingDir}`);
     return { ok: false, reason: parts.join("; ") };
   } finally {
     try {
@@ -1089,7 +1149,10 @@ export async function resetRecordedStaleIndexLeftoverToTip(opts: {
       // our lock file; a failure here leaves git's own lock error to surface
     }
     try {
-      if (!stagingRetained) fs.rmSync(stagingDir, { recursive: true, force: true });
+      if (!stagingRetained) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+        if (preservedMoved) fs.rmSync(preservedDir, { recursive: true, force: true });
+      }
       fs.rmSync(tmpIndex, { force: true });
       fs.rmSync(`${tmpIndex}.lock`, { force: true });
       fs.rmSync(indexCopy, { force: true });

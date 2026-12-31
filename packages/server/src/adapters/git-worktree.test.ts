@@ -3032,3 +3032,71 @@ test("NOT-1882: recorded-leftover reset refuses (and preserves) work landing at 
   assert.ok(record, "the leftover record is kept for a later retry");
   await dropWorktree(leftover.path);
 });
+
+// NOT-1882 (repair round 4): the checkout-index test above writes by PATH,
+// so its edit lands at a fresh path/inode the capture never touched. An
+// editor that opened a tracked file BEFORE capture instead holds a
+// descriptor to the captured inode itself: it can write through that fd
+// after the final pre-install staged-copy hash, and unlinking the staging
+// copy then erases the edit unseen. The reset must preserve the captured
+// copy through the install and re-hash it afterwards — a post-capture fd
+// write refuses the reset, restores the recorded index, and the edit
+// survives at its path byte-for-byte.
+test("NOT-1882: recorded-leftover reset preserves a late write through a pre-capture open descriptor", async () => {
+  const {
+    resetRecordedStaleIndexLeftoverToTip,
+    readStaleIndexLeftoverRecord,
+    observeGitCommands,
+  } = await import("./git-worktree.js");
+  const branch = "issue-1882-late-fd";
+  const { leftover, oldSha } = await recordedLeftoverShape1882({
+    branch,
+    sessionId: "s-1882-late-fd",
+    mutateTip: (other) => {
+      fs.writeFileSync(path.join(other, "README.md"), "hello\ntip change\n");
+    },
+  });
+
+  // Open README before the reset: capture renames this inode aside, and
+  // this descriptor keeps writing to it wherever it was captured to.
+  const fd = fs.openSync(path.join(leftover.path, "README.md"), "r+");
+  let landed = false;
+  const stop = observeGitCommands((args, cwd) => {
+    if (landed || cwd !== leftover.path) return;
+    if (!args.includes("hash-object")) return;
+    // Fire only at the post-install re-hash of the PRESERVED copies:
+    // observer callbacks run before the command spawns, so this write
+    // lands after capture + install and before those copies are
+    // discarded — the exact interval a staging unlink used to erase.
+    if (!args.some((a) => a.includes("dealer-stale-leftover-preserved"))) return;
+    landed = true;
+    fs.writeSync(fd, "operator fd late edit\n");
+  });
+  let result: Awaited<ReturnType<typeof resetRecordedStaleIndexLeftoverToTip>>;
+  try {
+    result = await resetRecordedStaleIndexLeftoverToTip({
+      repo,
+      holderPath: leftover.path,
+      branch,
+      issueId: "issue-1882",
+    });
+  } finally {
+    stop();
+    fs.closeSync(fd);
+  }
+  assert.equal(landed, true, "the fd write landed at the preserved-copy re-hash, after capture");
+  assert.equal(result.ok, false, `a late fd write must refuse the reset (${JSON.stringify(result)})`);
+  assert.equal(
+    fs.readFileSync(path.join(leftover.path, "README.md"), "utf8"),
+    "operator fd late edit\n",
+    "the fd edit survives at its path byte-for-byte"
+  );
+  assert.equal(
+    git(leftover.path, "write-tree"),
+    git(leftover.path, "rev-parse", `${oldSha}^{tree}`),
+    "the recorded index was restored: it still equals the old tree"
+  );
+  const record = await readStaleIndexLeftoverRecord({ repo, holderPath: leftover.path });
+  assert.ok(record, "the leftover record is kept for a later retry");
+  await dropWorktree(leftover.path);
+});
