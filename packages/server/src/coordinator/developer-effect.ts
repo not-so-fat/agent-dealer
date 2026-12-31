@@ -106,6 +106,7 @@ import {
   pollPrChecksDetailed,
   type GithubAdapter,
   type ChecksFailureEvidence,
+  type ChecksSnapshot,
   type PollChecksDetail,
   type PrMergeableState,
   type PrView,
@@ -711,6 +712,21 @@ async function checksFailedOutcome(opts: {
   sessionId: string;
   /** NOT-1845: anchors the CI wait a requested rerun defers into. */
   pollStartedAt?: string;
+  /**
+   * NOT-1845 repair: the poll's last snapshot. `"interrupted"` is a verdict
+   * the poll already reached — if the enrichment re-read below is unavailable
+   * (null or thrown), that verdict is preserved (wait, or hold past the wait
+   * ceiling) instead of degrading to a generic `checks_failed`, which would
+   * spend `ci_attempts` and queue a developer repair round.
+   */
+  lastSnapshot?: ChecksSnapshot | null;
+  /**
+   * NOT-1845 repair: the anchored CI-wait start (the prior deferral's
+   * `checksWaitStartedAt`, else the poll start) so a preserved-interrupted
+   * wait shares the NOT-311 ceiling across re-polls instead of resetting it
+   * every round.
+   */
+  waitStartedAt?: string;
 }): Promise<DeveloperOutcome> {
   const baseContent = { snapshot: "failure", prNumber: opts.prNumber, headSha: opts.headSha };
   let details: string | undefined;
@@ -786,7 +802,7 @@ async function checksFailedOutcome(opts: {
           branch: opts.branch,
           prNumber: opts.prNumber,
           headSha: opts.headSha,
-          waitStartedAt: opts.pollStartedAt ?? new Date().toISOString(),
+          waitStartedAt: opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString(),
         };
       } catch (err) {
         interruptedOutcome = hold({ rerunError: err instanceof Error ? err.message : String(err) });
@@ -795,6 +811,44 @@ async function checksFailedOutcome(opts: {
     if (interruptedOutcome?.kind === "checks_interrupted") {
       extra = { ...extra, ciInterrupted: { conclusions, runIds } };
     }
+  } else if (!evidence && opts.lastSnapshot === "interrupted") {
+    // NOT-1845 repair: the poll observed an interrupted-only rollup, but the
+    // enrichment re-read is unavailable (null, thrown, or no adapter method),
+    // so there are no run ids to rerun and no log to thread into a prompt.
+    // The poll's interrupted verdict still stands — CI never judged this
+    // head — so preserve it instead of falling through to `checks_failed`
+    // below: wait on CI (anchored to the shared wait ceiling, so repeated
+    // unavailable reads eventually hold), and once the ceiling is spent hold
+    // as CI infrastructure. Fresher genuine evidence, when the re-read does
+    // succeed, still wins via the branches above/below.
+    const waitStartedAt = opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString();
+    extra = {
+      ...extra,
+      snapshot: "interrupted",
+      ciInterrupted: { conclusions: [] as string[], runIds: [] as string[] },
+      interruptedEvidenceUnavailable: true,
+    };
+    interruptedOutcome =
+      checksWaitCeilingExceeded(waitStartedAt)
+        ? {
+            kind: "checks_interrupted",
+            reason:
+              `CI infrastructure: the interrupted check on PR #${opts.prNumber} @ ${opts.headSha} ` +
+              `could not be rerun because its failure evidence stayed unavailable past the CI wait ceiling, ` +
+              `so it holds here instead of spending a repair round on code CI never judged.`,
+            headSha: opts.headSha,
+            prNumber: opts.prNumber,
+          }
+        : {
+            kind: "checks_pending",
+            reason:
+              `CI interrupted on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+              `rerun evidence unavailable — waiting for CI, no attempt spent`,
+            branch: opts.branch,
+            prNumber: opts.prNumber,
+            headSha: opts.headSha,
+            waitStartedAt,
+          };
   }
   createIssueArtifact({
     issueId: opts.issueId,
@@ -1590,6 +1644,8 @@ async function runPublishOnlyHandoff(
         issueId: issue.id,
         sessionId,
         pollStartedAt,
+        lastSnapshot: poll.lastSnapshot,
+        waitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson) ?? pollStartedAt,
       });
       // NOT-976: a deferred base advance syncs before this becomes a CI
       // repair attempt (a publish-only re-poll is where a still-red head
@@ -3268,6 +3324,8 @@ export async function runDeveloperEffect(
         issueId: issue.id,
         sessionId,
         pollStartedAt,
+        lastSnapshot: poll.lastSnapshot,
+        waitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson) ?? pollStartedAt,
       });
       await bestEffortRemove(repoPath, worktreePath);
       // NOT-976: the session has ended and its worktree is gone — run any

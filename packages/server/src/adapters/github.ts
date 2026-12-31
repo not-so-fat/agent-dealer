@@ -1212,7 +1212,7 @@ export async function fetchChecksFailureEvidence(
   const failed = rollup.filter((c) => isFailedCheckState(rawCheckState(c)));
   if (failed.length === 0) return null;
 
-  const failedChecks: FailedCheckInfo[] = failed.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS).map((c) => {
+  const allFailedChecks: FailedCheckInfo[] = failed.map((c) => {
     const rawUrl = checkDetailsUrl(c);
     const detailsUrl = rawUrl ? sanitizeUrl(rawUrl) : undefined;
     const workflowName =
@@ -1225,6 +1225,21 @@ export async function fetchChecksFailureEvidence(
       runId: extractActionsRunId(rawUrl),
     };
   });
+  // NOT-1845 repair: classify the FULL failed rollup before capping the
+  // diagnostic details. Classifying only the capped slice let ten cancelled
+  // checks hide a genuine failure behind them — the poll reported failure
+  // while the evidence said "interrupted", so Dealer reran/held instead of
+  // repairing with the genuine failure's log. The cap still bounds what's
+  // carried, but a genuine failure is kept inside it (stable partition:
+  // genuine first) so its run log is fetched below.
+  const failureKind = classifyChecksFailure(allFailedChecks) ?? "genuine";
+  const failedChecks =
+    failureKind === "genuine"
+      ? [
+          ...allFailedChecks.filter((c) => !isInterruptedCheckConclusion(c.conclusion)),
+          ...allFailedChecks.filter((c) => isInterruptedCheckConclusion(c.conclusion)),
+        ].slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS)
+      : allFailedChecks.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS);
 
   // One log fetch per distinct Actions run — multiple failed checks in one run share it.
   const runIds = [...new Set(failedChecks.map((c) => c.runId).filter((id): id is string => id != null))].slice(
@@ -1275,7 +1290,9 @@ export async function fetchChecksFailureEvidence(
     failedChecks,
     // NOT-1845: interrupted-only failures carry no code verdict — callers
     // rerun them once instead of threading this evidence into a repair prompt.
-    failureKind: classifyChecksFailure(failedChecks) ?? "genuine",
+    // Computed from the full failed rollup above (`failureKind`), never from
+    // the capped diagnostic slice.
+    failureKind,
     excerpt,
     excerptTruncated: truncated,
     logsUnavailable,

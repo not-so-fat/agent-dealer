@@ -130,7 +130,7 @@ import {
 } from "../adapters/managed-repo.js";
 import {
   ChecksUnreadableError,
-  pollPrChecks,
+  pollPrChecksDetailed,
   realGithubAdapter,
   type GithubAdapter,
   type PollChecksResult,
@@ -1616,8 +1616,12 @@ async function awaitSyncedHeadChecksIn(input: {
   const timeoutMs = mergeSyncConfig.syncGitTimeoutMs;
   const unproven = (detail: string): SyncedHeadChecksVerdict => ({ kind: "unproven", outcome: input.failed(detail) });
   let checks: PollChecksResult;
+  // NOT-1845 repair: keep the poll detail — the collapsed result alone loses
+  // an interrupted-only verdict (`lastSnapshot: "interrupted"`), which the
+  // failure routing below must preserve when enrichment is unavailable.
+  let pollDetail: Awaited<ReturnType<typeof pollPrChecksDetailed>> | null = null;
   try {
-    checks = await pollPrChecks(githubImpl, {
+    pollDetail = await pollPrChecksDetailed(githubImpl, {
       cwd,
       number: input.prNumber,
       // NOT-1373: pin to the head just pushed; the PR can still report the
@@ -1628,6 +1632,7 @@ async function awaitSyncedHeadChecksIn(input: {
       timeoutMs: mergeSyncConfig.checksPollTimeoutMsForRepo(input.repo),
       intervalMs: mergeSyncConfig.checksPollIntervalMs,
     });
+    checks = pollDetail.result;
   } catch (err) {
     // NOT-670: surface the missing-permission message as-is so the operator
     // sees what to grant, not a generic poll error.
@@ -1714,6 +1719,33 @@ async function awaitSyncedHeadChecksIn(input: {
         }
       }
       return interruptedHold({ alreadyRerun });
+    }
+    if (!evidence && pollDetail?.lastSnapshot === "interrupted") {
+      // NOT-1845 repair: the poll observed an interrupted-only rollup on the
+      // synced head, but the enrichment re-read is unavailable (null or
+      // thrown), so there are no run ids to rerun. Preserve the poll's
+      // interrupted verdict — CI never judged the merged code — and hold as
+      // CI infrastructure instead of falling through to the repair routing
+      // below, which would spend the CI budget on a repair round. Fresher
+      // genuine evidence, when the re-read succeeds, still repairs below.
+      auditSync(auditInput, "post_sync_ci_interrupted_hold", {
+        failedHeadSha: headAfterMerge,
+        baseSha: input.baseSha,
+        runIds: [],
+        evidenceUnavailable: true,
+      });
+      return {
+        kind: "checks_failed" as const,
+        outcome: {
+          outcome: "escalate" as const,
+          reason:
+            `${lead} synced ${input.baseBranch} ${input.baseSha} but PR checks were interrupted on the merged head ` +
+            `${headAfterMerge}: CI infrastructure: the interrupted check (cancelled/timed_out) could not be rerun ` +
+            `because its failure evidence was unavailable, so it holds here instead of spending a repair round on ` +
+            `code CI never judged. No repair round was queued. The PR stays unmerged.`,
+          evidence: escalationEvidence,
+        },
+      };
     }
     // The repair round is pinned to the synced head: if the branch tip moved
     // since the push, that head is no longer what's being repaired.
