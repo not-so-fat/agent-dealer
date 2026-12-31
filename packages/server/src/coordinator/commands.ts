@@ -179,7 +179,7 @@ import {
   snapshotAcceptanceCriteria,
   snapshotExecutionContract,
 } from "./operator-criteria.js";
-import { externalMergeStateForIssue, type ExternalMergeState } from "./external-merge.js";
+import { checkExternalMerge, matchingDiscovery, type ExternalMergeCheck } from "./external-merge.js";
 import {
   detectNonConvergence,
   formatNonConvergenceReason,
@@ -3841,10 +3841,8 @@ export function resolveHumanActionAndAdvance(
   actionId: string,
   resolvedBy: string,
   choice: string,
-  opts?: {
+  opts?: ExternalMergeCheck & {
     resumeLiveHeadSha?: string | null;
-    externalMergeState?: ExternalMergeState;
-    externalMergePrNumber?: number | null;
     note?: unknown;
   }
 ): ResolveResult {
@@ -4402,37 +4400,39 @@ export function resolveHumanActionAndAdvance(
   // NOT-734 round 2: the confirmation is bound to the exact PR number the async
   // wrapper checked before awaiting GitHub (same race as the abort path — the PR
   // number can be replaced while the read is pending). A mismatch fails closed.
+  const discovery = matchingDiscovery(issue, opts);
+  const prNumber = issue.prNumber ?? discovery?.prNumber;
   const prMerged =
     outcome.workflowOutcome === "closed" &&
     opts?.externalMergeState === "merged" &&
-    issue.prNumber != null &&
+    prNumber != null &&
     opts?.externalMergePrNumber != null &&
-    opts.externalMergePrNumber === issue.prNumber;
+    opts.externalMergePrNumber === prNumber;
   const prNumberChanged =
     outcome.workflowOutcome === "closed" &&
     opts?.externalMergeState === "merged" &&
     opts?.externalMergePrNumber != null &&
-    issue.prNumber != null &&
-    opts.externalMergePrNumber !== issue.prNumber;
+    prNumber != null &&
+    opts.externalMergePrNumber !== prNumber;
   const externallyMerged = prMerged && canTransitionIssue(issue.status, "done");
-  const closeHasPr = outcome.workflowOutcome === "closed" && issue.prNumber != null;
+  const closeHasPr = outcome.workflowOutcome === "closed" && prNumber != null;
   // Extra audit keys on the close resolution only — every other outcome keeps today's
   // exact payload.
   const closeResolutionExtra: Record<string, unknown> = !closeHasPr
     ? {}
     : externallyMerged
-      ? { prNumber: issue.prNumber, prState: "MERGED", externalMerge: true }
+      ? { prNumber, prState: "MERGED", externalMerge: true }
       : opts?.externalMergeState === "unknown"
-        ? { prNumber: issue.prNumber, prMergeStateUnknown: true }
+        ? { prNumber, prMergeStateUnknown: true }
         : prMerged
           ? {
-              prNumber: issue.prNumber,
+              prNumber,
               prState: "MERGED",
               doneTransitionBlocked: `no ${issue.status} → done edge`,
             }
           : prNumberChanged
             ? {
-                prNumber: issue.prNumber,
+                prNumber,
                 checkedPrNumber: opts?.externalMergePrNumber,
                 prState: "MERGED",
                 prNumberChanged: true,
@@ -4460,6 +4460,7 @@ export function resolveHumanActionAndAdvance(
     });
 
     transitionIssue(issue.id, finalStatus, {
+      ...(externallyMerged ? discovery : undefined),
       currentOwner:
         finalStatus === "done" || finalStatus === "closed" ? "system" : resumeAsReviewer ? "reviewer" : "developer",
       currentIntent:
@@ -4490,7 +4491,7 @@ export function resolveHumanActionAndAdvance(
       });
       if (externallyMerged) {
         ev.emit("issue.completed", {
-          payload: { externalMerge: true, prNumber: issue.prNumber, prState: "MERGED" },
+          payload: { externalMerge: true, prNumber, prState: "MERGED" },
         });
       } else if (finalOutcome === "done") {
         ev.emit("issue.completed");
@@ -4958,8 +4959,7 @@ export async function resolveHumanActionAndAdvanceAsync(
   const externalMergePreRead = await preReadExternalMergeState(actionId, choice);
   const result = resolveHumanActionAndAdvance(actionId, resolvedBy, choice, {
     resumeLiveHeadSha,
-    externalMergeState: externalMergePreRead?.state,
-    externalMergePrNumber: externalMergePreRead?.prNumber,
+    ...externalMergePreRead,
     note: opts?.note,
   });
   if (!result.ok || !result.pendingMerge) {
@@ -5246,9 +5246,7 @@ export function abortIssue(
   issueId: string,
   resolvedBy: string,
   deps: AbortIssueDeps = defaultAbortDeps,
-  opts?: {
-    externalMergeState?: ExternalMergeState;
-    externalMergePrNumber?: number | null;
+  opts?: ExternalMergeCheck & {
     /** NOT-779: startup recovery completes an externally merged PR through this same
      * path; it records a system actor and its own reason instead of "aborted_by_user". */
     systemReason?: string;
@@ -5306,16 +5304,18 @@ export function abortIssue(
     // done and emit the *replacement* number as MERGED even though GitHub
     // confirmed only the old PR. A mismatch (or a missing binding) fails closed
     // to `closed`, with the mismatch noted in the event.
+    const discovery = matchingDiscovery(issue, opts);
+    const prNumber = issue.prNumber ?? discovery?.prNumber;
     const prMerged =
       opts?.externalMergeState === "merged" &&
-      issue.prNumber != null &&
+      prNumber != null &&
       opts?.externalMergePrNumber != null &&
-      opts.externalMergePrNumber === issue.prNumber;
+      opts.externalMergePrNumber === prNumber;
     const prNumberChanged =
       opts?.externalMergeState === "merged" &&
       opts?.externalMergePrNumber != null &&
-      issue.prNumber != null &&
-      opts.externalMergePrNumber !== issue.prNumber;
+      prNumber != null &&
+      opts.externalMergePrNumber !== prNumber;
     const externallyMerged = prMerged && canTransitionIssue(issue.status, "done");
     const finalStatus = externallyMerged ? "done" : "closed";
     // Dismiss after finalStatus is known so the note names the transition.
@@ -5324,6 +5324,7 @@ export function abortIssue(
       extraResolution: { reason: closeReason },
     });
     transitionIssue(issueId, finalStatus, {
+      ...(externallyMerged ? discovery : undefined),
       currentOwner: "system",
       currentIntent: externallyMerged
         ? "Merged outside Dealer"
@@ -5340,24 +5341,24 @@ export function abortIssue(
       actorRef: resolvedBy,
       stage: finalStatus,
       payload: externallyMerged
-        ? { reason: closeReason, externalMerge: true, prNumber: issue.prNumber, prState: "MERGED" }
+        ? { reason: closeReason, externalMerge: true, prNumber, prState: "MERGED" }
         : prMerged
           ? {
               reason: closeReason,
-              prNumber: issue.prNumber,
+              prNumber,
               prState: "MERGED",
               doneTransitionBlocked: `no ${issue.status} → done edge`,
             }
           : prNumberChanged
             ? {
                 reason: closeReason,
-                prNumber: issue.prNumber,
+                prNumber,
                 checkedPrNumber: opts?.externalMergePrNumber,
                 prState: "MERGED",
                 prNumberChanged: true,
               }
-            : opts?.externalMergeState === "unknown" && issue.prNumber != null
-              ? { reason: closeReason, prNumber: issue.prNumber, prMergeStateUnknown: true }
+            : opts?.externalMergeState === "unknown" && prNumber != null
+              ? { reason: closeReason, prNumber, prMergeStateUnknown: true }
               : { reason: closeReason },
     });
 
@@ -5371,11 +5372,6 @@ export function abortIssue(
   return { ok: true, issueStatus: tx.issueStatus, alreadyClosed: tx.alreadyClosed };
 }
 
-/**
- * NOT-196 HTTP/CLI entry for abort: same as `abortIssue`, but pre-reads the PR merge
- * state outside the transaction first so an externally-merged PR lands the issue as
- * `done`. Issues without a PR number skip the `gh` call entirely.
- */
 export type CloseReadyIssueResult =
   | { ok: true; issueStatus: IssueStatus; alreadyClosed: boolean }
   | { ok: false; code: number; error: string };
@@ -5743,50 +5739,30 @@ export async function abortIssueAsync(
   resolvedBy: string,
   deps: AbortIssueDeps = defaultAbortDeps
 ): Promise<AbortResult> {
-  let externalMergeState: ExternalMergeState | undefined;
-  let externalMergePrNumber: number | null | undefined;
-  try {
-    const issue = getIssue(issueId);
-    if (issue && issue.prNumber != null) {
-      // NOT-734 round 2: bind the confirmation to the number checked — the sync
-      // core requires it to still match the fresh row before upgrading to done.
-      externalMergePrNumber = issue.prNumber;
-      externalMergeState = await externalMergeStateForIssue(issue);
-    }
-  } catch {
-    externalMergeState = undefined;
-    externalMergePrNumber = undefined;
-  }
-  const aborted = abortIssue(issueId, resolvedBy, deps, { externalMergeState, externalMergePrNumber });
+  const issue = getIssue(issueId);
+  const check = issue && issue.status !== "done" && issue.status !== "closed"
+    ? await checkExternalMerge(issue).catch(() => undefined)
+    : undefined;
+  const aborted = abortIssue(issueId, resolvedBy, deps, check);
   // NOT-362: an abort that landed as `done` means the PR was merged outside
   // Dealer — same post-check as every other terminal merged transition.
   if (aborted.ok && aborted.issueStatus === "done") triggerLinearPostMerge(issueId);
   return aborted;
 }
 
-/**
- * NOT-196 pre-read for the async close entry: returns a PR merge state only when this
- * resolution is a `close` choice on an issue that actually has a PR number — otherwise
- * undefined, which keeps the sync core on today's behavior with no `gh` call. Never
- * throws: lookup failures mean "nothing to check".
- *
- * NOT-734 round 2: the state travels with the exact PR number checked, so the sync
- * core can require it to still match before upgrading to done.
- */
+/** Only close resolutions need a GitHub read. Bind the result to the checked
+ * PR number or, for an unpublished issue, its repository and branch pair. */
 async function preReadExternalMergeState(
   actionId: string,
   choice: string
-): Promise<{ state: ExternalMergeState; prNumber: number } | undefined> {
+): Promise<ExternalMergeCheck | undefined> {
   try {
     const action = getHumanAction(actionId);
     if (!action || action.status !== "open" || !action.issueId) return undefined;
     const resolution = parseHumanResolution(action.actionType, choice);
     if (!resolution || resolution.choice !== "close") return undefined;
     const issue = getIssue(action.issueId);
-    if (!issue || issue.prNumber == null) return undefined;
-    const checkedPrNumber = issue.prNumber;
-    const state = await externalMergeStateForIssue(issue);
-    return { state, prNumber: checkedPrNumber };
+    return issue ? await checkExternalMerge(issue) : undefined;
   } catch {
     return undefined;
   }

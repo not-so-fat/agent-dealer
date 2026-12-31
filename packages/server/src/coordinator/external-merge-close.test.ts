@@ -45,7 +45,12 @@ const { blockerVerdict, unsatisfiedBlockerReason } = await import("./dependencie
 const { stubManagedCloneForTests } = await import("../adapters/managed-repo.js");
 
 before(() => migrate());
+const { setRecoveryRemoteForTests } = await import("./remote-pr.js");
 beforeEach(() => {
+  setRecoveryRemoteForTests({
+    async viewPr() { throw new Error("unexpected numbered lookup"); },
+    async listBranchPrs() { return []; },
+  });
   getDb().exec("DELETE FROM work_items");
   resetExternalMergeForTests();
   stubManagedCloneForTests("acme/app");
@@ -72,7 +77,7 @@ function newIssue(opts: { source?: "manual" | "linear"; externalId?: string } = 
  * mid-flight at needs_human (the only statuses close actions resolve from all carry
  * a →done edge) with an open attempts_exhausted action offering retry/close.
  */
-function parkedIssueWithPr(prNumber: number | null): { issueId: string; actionId: string } {
+function parkedIssueWithPr(prNumber: number | null, branch?: string): { issueId: string; actionId: string } {
   const issueId = newIssue();
   const started = startWorkflow(issueId);
   assert.equal(started.ok, true);
@@ -80,6 +85,7 @@ function parkedIssueWithPr(prNumber: number | null): { issueId: string; actionId
   transitionIssue(issueId, "needs_human", {
     currentOwner: "human",
     currentIntent: "Awaiting operator",
+    branch,
     ...(prNumber != null ? { prNumber } : {}),
   });
   const instance = getActiveWorkflowInstance(issueId)!;
@@ -175,7 +181,7 @@ test("close with a closed-unmerged PR stays closed", async () => {
   assert.equal(getIssue(issueId)!.status, "closed");
 });
 
-test("close with no PR stays closed and never calls gh", async () => {
+test("close with empty branch history stays closed and skips numbered PR lookup", async () => {
   let calls = 0;
   setPrStateReaderForTests(async () => (calls++, "MERGED"));
   const { issueId, actionId } = parkedIssueWithPr(null);
@@ -185,7 +191,8 @@ test("close with no PR stays closed and never calls gh", async () => {
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.issueStatus, "closed");
-  assert.equal(calls, 0, "without a PR number there is nothing to check");
+  assert.equal(getIssue(issueId)!.prNumber, null);
+  assert.equal(calls, 0, "no numbered PR lookup");
 });
 
 test("close when the PR state cannot be read stays closed and records merge state unknown — never done", async () => {
@@ -697,4 +704,32 @@ test("blockerVerdict still ignores Linear Done for a Dealer-tracked blocker with
   assert.equal(verdict.satisfied, false);
   assert.equal(verdict.state, getIssue(blockerId)!.status);
   assert.ok(unsatisfiedBlockerReason([blocker])?.includes("NOT-186"));
+});
+
+test("abort adopts an operator-merged PR from branch history when Dealer never published", async (t) => {
+  t.after(() => setRecoveryRemoteForTests(null));
+  const branch = "operator/takeover";
+  const { issueId } = parkedIssueWithPr(null, branch);
+  const seen: string[] = [];
+  setRecoveryRemoteForTests({
+    async viewPr() { throw new Error("no recorded number"); },
+    async listBranchPrs(issue, head) {
+      seen.push(issue.repo, head);
+      return [{
+        number: 783, state: "MERGED", headRefName: branch, headRefOid: "abc123",
+        url: "https://github.com/acme/app/pull/783",
+        baseRefName: "main", isCrossRepository: false, mergedAt: new Date().toISOString(),
+      }];
+    },
+  });
+
+  const result = await abortIssueAsync(issueId, "operator");
+  assert.deepEqual(result, { ok: true, issueStatus: "done", alreadyClosed: false });
+  assert.deepEqual(seen, ["github.com/acme/app", branch]);
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.currentIntent, "Merged outside Dealer");
+  assert.equal(issue.prNumber, 783);
+  assert.equal(issue.prUrl, "https://github.com/acme/app/pull/783");
+  assert.equal(payloadOf(issueId, "issue.completed")?.prNumber, 783);
+  assert.equal(getActiveWorkflowInstance(issueId), null);
 });
