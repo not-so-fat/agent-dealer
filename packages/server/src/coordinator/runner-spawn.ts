@@ -234,8 +234,12 @@ export interface RunnerJobV1 {
   /**
    * NOT-1822: capability requirements the job requests from the Runner
    * (e.g. `["tool:browser"]` for a UI developer job when a browser provider
-   * is offered). Only a non-empty list rides the wire job; every other job
-   * submits without a `requires` key.
+   * is offered). Only a non-empty list is carried; every other job submits
+   * with no requirement. On the wire it rides `audit.requires` — the pinned
+   * Runner contract is a closed schema (`additionalProperties: false`) with
+   * no top-level capability field, so a top-level `requires` would be
+   * rejected `invalid_job` at submit. Move it top-level when a Runner
+   * release ships that field in `contract/`.
    */
   requires?: string[];
 }
@@ -721,9 +725,6 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     // No `result`: Dealer judges its own reports. Permission narrowing
     // is implied by `mode`.
     ...(selfContained ? { placement: { remote: true } } : {}),
-    // NOT-1822: a pilot requirement (e.g. tool:browser) rides the wire only
-    // when the job carries one; all other jobs submit without the key.
-    ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     // NOT-1458: a developer job lists its frozen ticket files and a
     // reviewer job lists its staged visual evidence; Runner delivers the
     // staged bytes into the node's checkout at these paths. Operator and
@@ -741,6 +742,14 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
       role: job.role,
       issueId: job.issueId,
       attemptId: job.attemptId,
+      // NOT-1822: the pilot capability request (e.g. tool:browser) rides
+      // the audit record — the one open object in the pinned closed schema.
+      // Runner stores audit verbatim and never reads it today, so the
+      // request is advisory on the pinned fleet (a node without the browser
+      // tools yields the prompt's unavailable receipt, never a queued job);
+      // it becomes scheduling input when a Runner release ships a top-level
+      // capability field. Absent entirely when the job carries none.
+      ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     },
   };
 }

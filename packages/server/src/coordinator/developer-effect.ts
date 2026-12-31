@@ -3072,6 +3072,10 @@ export async function runDeveloperEffect(
     // storage and the transient worktree directory is removed; a rejection is
     // persisted loudly but never blocks the handoff — visual QA is evidence
     // for review, not a gate, so a bad receipt must not burn another round.
+    // NOT-1822: a Runner attempt (`spawned.runner` set) returns only its
+    // fenced temp git ref, so node-captured PNGs under the git-excluded
+    // `.agent-dealer-visual-qa/` cannot reach this worktree; collection
+    // degrades that receipt to explicit `unavailable` for the reviewer.
     try {
       const visual = collectDeveloperVisualQa({
         issueId: issue.id,
@@ -3079,6 +3083,7 @@ export async function runDeveloperEffect(
         worktreePath,
         conclusion: extractConclusion(evidenceTranscript),
         expectedHeadSha: localHead,
+        remoteAttempt: spawned.runner != null,
       });
       if (visual.kind === "rejected") {
         console.warn(`[dealer] visual QA receipt rejected for ${issue.id}: ${visual.reason}`);

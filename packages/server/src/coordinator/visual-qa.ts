@@ -42,6 +42,17 @@
 // below. With no provider offered the job submits without `requires` and the
 // prompt retains the `Visual QA: unavailable` receipt as the record.
 //
+// Remote-return caveat (NOT-1822 repair): a Runner attempt's only return
+// channel is the fenced temp git ref — committed work. Screenshots under
+// `.agent-dealer-visual-qa/` are git-excluded by design, so PNGs captured on
+// a remote node never reach Dealer's worktree (proven end-to-end through the
+// Runner client in visual-qa-collection.test.ts). `collectDeveloperVisualQa`
+// therefore degrades a remote attempt's verified-but-locally-absent receipt
+// to an explicit `unavailable` receipt naming that failed capability: the
+// reviewer routes rendered verification to CI/operator instead of judging a
+// phantom rejection, and the handoff completes without a stuck job. When the
+// files do reach Dealer (local attempt), the verified path is unchanged.
+//
 // Out of scope (see ticket non-goals): changing the gate, installing browsers,
 // weakening sandboxes, reviewer-side browsers, CI/operator verification
 // changes, pixel diffs, cross-browser testing, committing screenshots to the
@@ -106,6 +117,16 @@ export const BROWSER_TOOL_REQUIREMENT = "tool:browser";
  * Unset/off means no provider is offered to Dealer, so developer jobs submit
  * without `requires` and visual QA keeps the `unavailable` receipt path.
  * Mirrors the `AGENT_DEALER_RUNNER_ENABLED` opt-in shape in runner-spawn.ts.
+ *
+ * Queue safety (repair): the flag is a host assertion, not a per-node check —
+ * the pinned Runner cannot answer "which live nodes offer tool:browser", and
+ * its closed contract carries no capability-request field at all (the
+ * requirement rides `audit`, stored verbatim — see runner-spawn.ts), so the
+ * request cannot queue-block a job on the pinned Runner. A future Runner
+ * that honors capability requests still bounds the wait itself: a job every
+ * node answers `never` for expires to terminal `failed: unschedulable` after
+ * BLOCKED_EXPIRY_MS continuously blocked, which Dealer's existing policy
+ * turns into a bounded infra retry and visible park — never an endless queue.
  */
 export const BROWSER_PROVIDER_ENV = "AGENT_DEALER_BROWSER_PROVIDER";
 
@@ -511,8 +532,21 @@ export interface CollectVisualQaOpts {
   conclusion: string;
   /** The coordinator-verified handoff SHA (pushed local head). */
   expectedHeadSha: string;
+  /**
+   * NOT-1822: true when the attempt ran as a remote Runner job (its only
+   * return channel is the fenced temp git ref). A verified receipt whose
+   * screenshots are absent from Dealer's worktree then degrades to an
+   * explicit `unavailable` receipt instead of a rejection — the files were
+   * captured on the node and structurally cannot return. Absent files on a
+   * local attempt still reject loudly.
+   */
+  remoteAttempt?: boolean;
   now?: () => string;
 }
+
+/** Failed capability recorded when a remote attempt's PNGs cannot return. */
+export const REMOTE_VISUAL_QA_CAPABILITY =
+  "remote Runner attempt: screenshots captured on the node under .agent-dealer-visual-qa/ do not return to Dealer (only the fenced temp git ref returns); no browser PNGs delivered for coordinator staging";
 
 export type CollectVisualQaResult =
   | { kind: "none" }
@@ -595,6 +629,34 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
 
   const validation = validateVisualQaReceipt(receipt, opts);
   if (!validation.ok) {
+    // NOT-1822: a remote attempt's verified receipt failing ONLY because the
+    // screenshots are absent from Dealer's worktree degrades to an explicit
+    // unavailable receipt bound to this head — the node captured the PNGs but
+    // only the temp git ref returns (the visual dir is git-excluded), so the
+    // honest record is "unavailable to the coordinator", routing rendered
+    // verification to CI/operator. Every other failure (SHA mismatch, symlink,
+    // escape, empty file) still rejects loudly, remote or not.
+    if (opts.remoteAttempt && /screenshot is missing/.test(validation.reason)) {
+      const art = createIssueArtifact({
+        issueId: opts.issueId,
+        workerSessionId: opts.sessionId,
+        kind: VISUAL_QA_RECEIPT_KIND,
+        author: "agent",
+        content: {
+          status: "unavailable",
+          headSha: receipt.headSha,
+          realApp: receipt.realApp,
+          scenario: receipt.scenario,
+          viewports: receipt.viewports,
+          commands: receipt.commands,
+          screenshots: [],
+          capability: REMOTE_VISUAL_QA_CAPABILITY,
+          note: receipt.note,
+          recordedAt: now(),
+        } satisfies VisualQaReceiptContent,
+      });
+      return { kind: "receipt", artifactId: art.id, status: "unavailable" };
+    }
     // Rejected files stay in the worktree for inspection — the directory is
     // git-excluded, so they can neither dirty the tree nor leak into a commit.
     const art = createIssueArtifact({
