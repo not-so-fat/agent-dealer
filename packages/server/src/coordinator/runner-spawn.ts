@@ -234,8 +234,9 @@ export interface RunnerJobV1 {
   /**
    * NOT-1822: capability requirements the job requests from the Runner
    * (e.g. `["tool:browser"]` for a UI developer job when a browser provider
-   * is offered). Only a non-empty list rides the wire job; every other job
-   * submits without a `requires` key.
+   * is offered). Dealer-side only: the pinned v2 wire contract is closed and
+   * has no top-level `requires`, so `toRunnerWireJob` rides it as
+   * `audit.requires` on the wire. Only a non-empty list is carried.
    */
   requires?: string[];
 }
@@ -721,9 +722,13 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     // No `result`: Dealer judges its own reports. Permission narrowing
     // is implied by `mode`.
     ...(selfContained ? { placement: { remote: true } } : {}),
-    // NOT-1822: a pilot requirement (e.g. tool:browser) rides the wire only
-    // when the job carries one; all other jobs submit without the key.
-    ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
+    // NOT-1822: no top-level `requires` on the wire — the pinned Runner
+    // contract (contract/job.schema.json, a verbatim hash-pinned copy) is
+    // closed (`additionalProperties: false`) and has no such field, so a
+    // pinned Runner may reject a submit carrying one. The pilot requirement
+    // rides the schema-free `audit` object instead (below) until Runner
+    // publishes a top-level field; the Dealer-side job still carries it as
+    // `requires`.
     // NOT-1458: a developer job lists its frozen ticket files and a
     // reviewer job lists its staged visual evidence; Runner delivers the
     // staged bytes into the node's checkout at these paths. Operator and
@@ -741,6 +746,9 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
       role: job.role,
       issueId: job.issueId,
       attemptId: job.attemptId,
+      // NOT-1822: pilot capability requirement (e.g. ["tool:browser"]) for a
+      // gated UI developer job, only when the job carries one.
+      ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     },
   };
 }
@@ -2109,6 +2117,39 @@ export function createRemoteSpawn(
       getWorkerSession(input.sessionId)?.queuedAtRunner != null ||
       input.runnerSawQueued === true ||
       predecessorJobSawQueued(resumeJobId, input.sessionId);
+    // NOT-1822 repair: a job carrying a capability requirement (e.g.
+    // tool:browser) must not queue forever when no live node offers it —
+    // the provider signal is a static host flag, not a node check. Its
+    // queued wait is bounded by the attempt timeout: past it, the job is
+    // cancelled and surfaces as a failed spawn the existing retry policy
+    // owns, instead of a stuck attempt. Jobs without requirements keep the
+    // unbounded capacity wait below.
+    let requiresQueuedSinceMs: number | null = null;
+    const requiresQueueTimedOut = async (): Promise<DeveloperSpawnResult | null> => {
+      if (!input.requires || input.requires.length === 0 || !(input.timeoutMs > 0)) return null;
+      const nowMs = Date.now();
+      if (requiresQueuedSinceMs === null) requiresQueuedSinceMs = nowMs;
+      if (nowMs - requiresQueuedSinceMs <= input.timeoutMs) return null;
+      await client.cancel(jobId).catch(() => undefined);
+      persistRunnerState(input.sessionId, { state: "cancelled" });
+      return {
+        exitCode: 1,
+        transcript: transcript(),
+        logPath,
+        timedOut: false,
+        runner: {
+          jobId,
+          status: "cancelled",
+          ref: job?.ref ?? null,
+          headSha: null,
+          baseSha: job?.baseSha ?? null,
+          cancelled: true,
+          reason:
+            `queued beyond the attempt timeout awaiting a node offering ` +
+            `${input.requires.join(", ")}; cancelled instead of waiting forever`,
+        },
+      };
+    };
     const recordQueued = (atIso: string, queuedReason?: string | null): void => {
       sawQueued = true;
       recordRunnerQueuedAt(input.sessionId, atIso);
@@ -2387,12 +2428,19 @@ export function createRemoteSpawn(
       appendEvents(view.events);
       if (view.status === "queued") {
         silence = new RunnerSilence();
-        // Waiting for Runner capacity: no Dealer-side timeout, ever. Only an
-        // abort (lease loss upstream), a Runner lease loss, or Runner
+        // Waiting for Runner capacity: no Dealer-side timeout, ever — except
+        // requirement-carrying jobs (NOT-1822, bounded below so a missing
+        // capability node cannot park the attempt forever). Otherwise only
+        // an abort (lease loss upstream), a Runner lease loss, or Runner
         // reporting the job's client usage-capped ends this wait.
         recordQueued(view.queuedAtRunner ?? new Date().toISOString(), view.queuedReason ?? view.error);
         const held = await capHold(view);
         if (held) return held;
+        // NOT-1822 repair: requirement-carrying jobs get a bounded queue
+        // wait (the attempt timeout) so a missing browser node cannot park
+        // the attempt forever; see requiresQueueTimedOut.
+        const queueTimedOut = await requiresQueueTimedOut();
+        if (queueTimedOut) return queueTimedOut;
         persistRunnerState(input.sessionId, { jobId, state: "queued" });
         await pollSleep(pollIntervalMs);
         continue;

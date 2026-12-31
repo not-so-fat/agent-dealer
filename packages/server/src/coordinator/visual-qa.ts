@@ -33,14 +33,28 @@
 // NOT-1822: the capable-runtime path no longer prescribes a shell-launched
 // headless Chromium probe. A developer job that passes the existing visual
 // gate (capable runtime + rendered-UI evidence demanded) requests the node
-// browser — `requires: ["tool:browser"]` — when a browser provider is
-// offered, and its prompt drives the actual app with the six node browser
-// tools (`browser_navigate`, `browser_resize`, `browser_wait_for`,
+// browser — `requires: ["tool:browser"]` on the Dealer job (ridden on the
+// wire as `audit.requires`, because the pinned Runner contract is closed —
+// `additionalProperties: false`, no top-level `requires` — until Runner
+// publishes that field) — when a browser provider is offered, and its prompt
+// drives the actual app with the six node browser tools
+// (`browser_navigate`, `browser_resize`, `browser_wait_for`,
 // `browser_take_screenshot`, `browser_snapshot`, `browser_close`) instead.
-// Screenshots still land under `.agent-dealer-visual-qa/` in the worktree and
-// flow through the same SHA-bound receipt collection and reviewer staging
-// below. With no provider offered the job submits without `requires` and the
-// prompt retains the `Visual QA: unavailable` receipt as the record.
+// Screenshots land under `.agent-dealer-visual-qa/` in the worktree where the
+// browser ran and flow through the same SHA-bound receipt collection and
+// reviewer staging below. With no provider offered the job submits without
+// `requires` and the prompt retains the `Visual QA: unavailable` receipt as
+// the record.
+//
+// Remote return path (repair): a Runner job's only return channel is the
+// fenced temp git ref — the pinned contract carries no output-artifact
+// channel — and `.agent-dealer-visual-qa/` is git-excluded, so PNGs captured
+// on a remote builder node never reach Dealer's worktree. Rather than reject
+// that receipt as missing files, `collectDeveloperVisualQa` (called with
+// `runnerRemote` for Runner jobs) persists it as an explicit `unavailable`
+// receipt naming the unreturned screenshots, so the reviewer receives the
+// unavailable record instead of a stuck or silently verified claim. Local
+// (non-Runner) jobs keep the validated-PNG path unchanged.
 //
 // Out of scope (see ticket non-goals): changing the gate, installing browsers,
 // weakening sandboxes, reviewer-side browsers, CI/operator verification
@@ -146,7 +160,7 @@ export function capableDeveloperVisualQaPromptSection(): string[] {
     `This runtime is offered node browser tools — verify UI-visible work in-session with them instead of assuming visual QA is unavailable. The six tools are \`browser_navigate\`, \`browser_resize\`, \`browser_wait_for\`, \`browser_take_screenshot\`, \`browser_snapshot\`, and \`browser_close\`.`,
     `- When capable, run the REAL backend and frontend from this worktree at the current HEAD (served on loopback) and exercise the affected interaction, not just a static route: \`browser_navigate\` to the app URL, \`browser_resize\` per viewport, \`browser_wait_for\` the exercised interaction state, \`browser_snapshot\` to confirm the rendered structure, \`browser_take_screenshot\` to save the PNG, and \`browser_close\` when done. Use mocks only when an acceptance criterion explicitly permits them, and say so in the receipt.`,
     `- If the browser tools are not offered or not reachable in this session, stop PROBING only — that is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability (for example \`browser tool provider not offered\`), then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A missing provider is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
-    `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory — never commit it.`,
+    `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory when the session ran in this worktree; on a remote Runner job the directory stays on the builder node (only the git ref returns) and Dealer records an explicit \`unavailable\` receipt for the unreturned screenshots instead — never commit it.`,
     `- A new commit invalidates earlier rendered evidence: capture at the final HEAD and name it in the receipt (\`git rev-parse HEAD\`).`,
     `End your implementation conclusion with a structured \`Visual QA:\` receipt block: \`Visual QA: verified\` plus \`head:\`, \`app:\`, \`scenario:\`, \`viewports:\`, \`commands:\`, \`screenshots:\` lines (screenshot paths relative to the worktree root, inside \`.agent-dealer-visual-qa/\`); or \`Visual QA: unavailable\` plus \`capability:\` naming the one concrete failed capability (browser tool provider not offered, browser launch, loopback listen, or another concrete failure); or \`Visual QA: not_required\` when the change has no UI-visible surface.`,
     ``,
@@ -511,6 +525,14 @@ export interface CollectVisualQaOpts {
   conclusion: string;
   /** The coordinator-verified handoff SHA (pushed local head). */
   expectedHeadSha: string;
+  /**
+   * NOT-1822 repair: true when the developer session ran as a Runner job.
+   * The Runner return path carries only the fenced temp git ref, so PNGs
+   * captured on the builder node are not in this worktree; a verified
+   * receipt whose screenshots are missing here degrades to an explicit
+   * `unavailable` receipt (below) instead of a missing-file rejection.
+   */
+  runnerRemote?: boolean;
   now?: () => string;
 }
 
@@ -595,6 +617,37 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
 
   const validation = validateVisualQaReceipt(receipt, opts);
   if (!validation.ok) {
+    // NOT-1822 repair: a remote Runner builder's screenshots cannot return
+    // (only the temp git ref rides back; the visual dir is git-excluded), so
+    // a receipt that is otherwise bound to this head but whose PNGs are
+    // missing in Dealer's worktree degrades to an explicit unavailable
+    // receipt for the reviewer — never a verified claim, never a stuck job.
+    // Every other validation failure (wrong head, symlink, escape, …) stays
+    // a loud rejection.
+    if (opts.runnerRemote && validation.reason.includes("screenshot is missing")) {
+      const capability =
+        `remote Runner job: screenshots captured on the builder node were not returned to Dealer ` +
+        `(the Runner return path carries only the fenced temp git ref and ${VISUAL_QA_DIR_NAME}/ is git-excluded): ${validation.reason}`;
+      const art = createIssueArtifact({
+        issueId: opts.issueId,
+        workerSessionId: opts.sessionId,
+        kind: VISUAL_QA_RECEIPT_KIND,
+        author: "agent",
+        content: {
+          status: "unavailable",
+          headSha: receipt.headSha,
+          realApp: receipt.realApp,
+          scenario: receipt.scenario,
+          viewports: receipt.viewports,
+          commands: receipt.commands,
+          screenshots: [],
+          capability,
+          note: receipt.note,
+          recordedAt: now(),
+        } satisfies VisualQaReceiptContent,
+      });
+      return { kind: "receipt", artifactId: art.id, status: "unavailable" };
+    }
     // Rejected files stay in the worktree for inspection — the directory is
     // git-excluded, so they can neither dirty the tree nor leak into a commit.
     const art = createIssueArtifact({

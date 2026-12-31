@@ -3079,6 +3079,10 @@ export async function runDeveloperEffect(
         worktreePath,
         conclusion: extractConclusion(evidenceTranscript),
         expectedHeadSha: localHead,
+        // NOT-1822 repair: a Runner job returns only the temp git ref, so
+        // builder-node screenshots are absent here by construction — degrade
+        // that receipt to explicit unavailable instead of rejected/missing.
+        runnerRemote: Boolean(spawned.runner),
       });
       if (visual.kind === "rejected") {
         console.warn(`[dealer] visual QA receipt rejected for ${issue.id}: ${visual.reason}`);

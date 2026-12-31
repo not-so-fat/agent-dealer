@@ -391,11 +391,19 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   );
   assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 
-  // NOT-1822: a capability requirement rides the wire only when the job
-  // carries one (the B3 browser-provider contract); the attachment-free job
-  // above submits without a requires key. Not schema-validated here: the
-  // pinned contract copy predates the pilot field.
-  assert.equal("requires" in bare, false, "a job with no requirement carries no requires key");
+  // NOT-1822 repair: the pinned contract copy is closed
+  // (`additionalProperties: false`, no top-level `requires`), so the pilot
+  // requirement rides the schema-free `audit` object — a gated job must
+  // still validate against the pinned schema, and a job with no requirement
+  // carries no requires anywhere.
+  assert.equal("requires" in bare, false, "a job with no requirement carries no top-level requires key");
+  assert.equal("requires" in (bare.audit as Record<string, unknown>), false, "a job with no requirement carries no audit.requires key");
   const gated = toRunnerWireJob(baseDealerJob({ requires: ["tool:browser"] }));
-  assert.deepEqual(gated.requires, ["tool:browser"], "a gated UI developer job requests tool:browser");
+  assert.equal("requires" in gated, false, "the closed pinned schema has no top-level requires field to send");
+  assert.deepEqual(
+    (gated.audit as { requires?: string[] }).requires,
+    ["tool:browser"],
+    "a gated UI developer job requests tool:browser via audit"
+  );
+  assert.ok(validate(gated), "gated wire job validates against the pinned schema (audit.requires rides the free-form audit object)");
 });

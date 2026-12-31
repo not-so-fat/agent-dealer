@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { roleCeiling } from "@agent-dealer/shared";
 
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-home-"));
 process.env.MAX_COORDINATOR_CONCURRENCY = "2";
@@ -44,7 +45,9 @@ const {
   VISUAL_QA_REJECTED_KIND,
   collectDeveloperVisualQa,
   readLatestVisualQa,
+  visualQaReviewerSection,
 } = await import("./visual-qa.js");
+const { createRemoteSpawn, toRunnerWireJob } = await import("./runner-spawn.js");
 type SpawnFn = typeof realDeveloperSpawn;
 type ReviewerSpawnFn = typeof realReviewerSpawn;
 type GithubFn = typeof realGithubAdapter;
@@ -603,101 +606,316 @@ test("NOT-381: developer screenshots hand off a validated receipt bound to the P
   developerSpawnInputs.length = 0;
   const stagedPngContents: string[] = [];
   try {
-    const issueId = await makeIssue();
-  const reviewerPrompts: string[] = [];
-  const approvingSpawn: ReviewerSpawnFn = async (input) => {
-    reviewerPrompts.push(input.prompt);
-    // NOT-1822/1087: the receipt PNGs must already be staged read-only inside
-    // this reviewer worktree by the time the reviewer session starts.
-    const stagedDir = path.join(input.cwd, ".agent-dealer-visual", "developer-screenshots");
-    if (fs.existsSync(stagedDir)) {
-      for (const name of fs.readdirSync(stagedDir)) {
-        stagedPngContents.push(fs.readFileSync(path.join(stagedDir, name), "utf8"));
+      const issueId = await makeIssue();
+    const reviewerPrompts: string[] = [];
+    const approvingSpawn: ReviewerSpawnFn = async (input) => {
+      reviewerPrompts.push(input.prompt);
+      // NOT-1822/1087: the receipt PNGs must already be staged read-only inside
+      // this reviewer worktree by the time the reviewer session starts.
+      const stagedDir = path.join(input.cwd, ".agent-dealer-visual", "developer-screenshots");
+      if (fs.existsSync(stagedDir)) {
+        for (const name of fs.readdirSync(stagedDir)) {
+          stagedPngContents.push(fs.readFileSync(path.join(stagedDir, name), "utf8"));
+        }
       }
-    }
-    const { baseSha, headSha } = shasFromPrompt(input.prompt);
-    const body = {
-      verdict: "approved",
-      baseSha,
-      headSha,
-      acceptanceCriteriaAssessment: "Met.",
-      evidenceAssessment: "Visual receipt bound to this head; code reviewed.",
-      findings: [],
-      risks: [],
+      const { baseSha, headSha } = shasFromPrompt(input.prompt);
+      const body = {
+        verdict: "approved",
+        baseSha,
+        headSha,
+        acceptanceCriteriaAssessment: "Met.",
+        evidenceAssessment: "Visual receipt bound to this head; code reviewed.",
+        findings: [],
+        risks: [],
+      };
+      return { exitCode: 0, transcript: `Review done.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`, logPath: "/dev/null", timedOut: false };
     };
-    return { exitCode: 0, transcript: `Review done.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`, logPath: "/dev/null", timedOut: false };
-  };
-  // One shared in-memory PR store across both handlers — the reviewer looks
-  // the PR up by number, so a second store would miss.
-  const github = fakeGithub();
-  registerEffectHandler("developer", (ctx) =>
-    runDeveloperEffect(ctx, { spawn: visualSpawn, github })
-  );
-  registerEffectHandler("reviewer", (ctx) =>
-    runReviewerEffect(ctx, { spawn: approvingSpawn, github })
-  );
-  startWorkflow(issueId);
-  await pump(1);
+    // One shared in-memory PR store across both handlers — the reviewer looks
+    // the PR up by number, so a second store would miss.
+    const github = fakeGithub();
+    registerEffectHandler("developer", (ctx) =>
+      runDeveloperEffect(ctx, { spawn: visualSpawn, github })
+    );
+    registerEffectHandler("reviewer", (ctx) =>
+      runReviewerEffect(ctx, { spawn: approvingSpawn, github })
+    );
+    startWorkflow(issueId);
+    await pump(1);
 
-  // Developer handed off cleanly at the published PR head.
-  const afterDev = getIssue(issueId)!;
-  assert.equal(afterDev.status, "reviewing");
-  assert.ok(afterDev.headSha);
-  const prHead = afterDev.headSha!;
-  assert.ok(afterDev.prNumber);
+    // Developer handed off cleanly at the published PR head.
+    const afterDev = getIssue(issueId)!;
+    assert.equal(afterDev.status, "reviewing");
+    assert.ok(afterDev.headSha);
+    const prHead = afterDev.headSha!;
+    assert.ok(afterDev.prNumber);
 
-  // The receipt names the exact PR head and both screenshot blob references
-  // exist in Dealer storage.
-  const content = receiptContent(issueId);
-  assert.equal(content.status, "verified");
-  assert.equal(content.headSha, prHead);
-  assert.equal(content.screenshots.length, 2);
-  const blobBytes = content.screenshots.map((s) => {
-    assert.ok(fs.existsSync(s.blobPath), `blob must exist: ${s.blobPath}`);
-    return fs.readFileSync(s.blobPath, "utf8");
-  });
-  assert.deepEqual(blobBytes.sort(), ["desktop-bytes", "mobile-bytes"]);
-  assert.equal(latestIssueArtifact(issueId, VISUAL_QA_REJECTED_KIND), null);
+    // The receipt names the exact PR head and both screenshot blob references
+    // exist in Dealer storage.
+    const content = receiptContent(issueId);
+    assert.equal(content.status, "verified");
+    assert.equal(content.headSha, prHead);
+    assert.equal(content.screenshots.length, 2);
+    const blobBytes = content.screenshots.map((s) => {
+      assert.ok(fs.existsSync(s.blobPath), `blob must exist: ${s.blobPath}`);
+      return fs.readFileSync(s.blobPath, "utf8");
+    });
+    assert.deepEqual(blobBytes.sort(), ["desktop-bytes", "mobile-bytes"]);
+    assert.equal(latestIssueArtifact(issueId, VISUAL_QA_REJECTED_KIND), null);
 
-  // Clean worktree state: screenshots were never committed — the pushed branch
-  // tree carries no visual-artifact directory.
-  const branch = `issue-${issueId}`;
-  const tree = git(repo, "ls-tree", "-r", branch, "--name-only");
-  assert.doesNotMatch(tree, new RegExp(VISUAL_QA_DIR_NAME));
-  assert.match(tree, /feature\.txt/);
-  assert.equal(git(remote, "rev-parse", branch), prHead);
+    // Clean worktree state: screenshots were never committed — the pushed branch
+    // tree carries no visual-artifact directory.
+    const branch = `issue-${issueId}`;
+    const tree = git(repo, "ls-tree", "-r", branch, "--name-only");
+    assert.doesNotMatch(tree, new RegExp(VISUAL_QA_DIR_NAME));
+    assert.match(tree, /feature\.txt/);
+    assert.equal(git(remote, "rev-parse", branch), prHead);
 
-  await pump(1);
-  assert.equal(reviewerPrompts.length, 1, "reviewer ran exactly once");
-  const reviewerPrompt = reviewerPrompts[0]!;
-  assert.match(reviewerPrompt, /## Visual QA \(developer receipt — SHA-bound to this head\)/);
-  assert.ok(reviewerPrompt.includes(prHead), "reviewer input names the exact PR head");
-  assert.match(reviewerPrompt, /desktop-1440x900\.png/);
-  assert.match(reviewerPrompt, /mobile-390x800\.png/);
-  assert.match(reviewerPrompt, /real \(no mocks\)/);
-  assert.match(reviewerPrompt, /1440x900, 390x800/);
+    await pump(1);
+    assert.equal(reviewerPrompts.length, 1, "reviewer ran exactly once");
+    const reviewerPrompt = reviewerPrompts[0]!;
+    assert.match(reviewerPrompt, /## Visual QA \(developer receipt — SHA-bound to this head\)/);
+    assert.ok(reviewerPrompt.includes(prHead), "reviewer input names the exact PR head");
+    assert.match(reviewerPrompt, /desktop-1440x900\.png/);
+    assert.match(reviewerPrompt, /mobile-390x800\.png/);
+    assert.match(reviewerPrompt, /real \(no mocks\)/);
+    assert.match(reviewerPrompt, /1440x900, 390x800/);
 
-  // NOT-1822: the UI developer payload requested the node browser and its
-  // prompt prescribed the six browser tools (no shell-launch probe).
-  assert.equal(developerSpawnInputs.length, 1, "developer ran exactly once");
-  assert.deepEqual(developerSpawnInputs[0]!.requires, ["tool:browser"]);
-  for (const tool of [
-    "browser_navigate",
-    "browser_resize",
-    "browser_wait_for",
-    "browser_take_screenshot",
-    "browser_snapshot",
-    "browser_close",
-  ]) {
-    assert.ok(developerSpawnInputs[0]!.prompt.includes(tool), `developer prompt names ${tool}`);
-  }
-  assert.doesNotMatch(developerSpawnInputs[0]!.prompt, /chromium --headless/);
+    // NOT-1822: the UI developer payload requested the node browser and its
+    // prompt prescribed the six browser tools (no shell-launch probe).
+    assert.equal(developerSpawnInputs.length, 1, "developer ran exactly once");
+    assert.deepEqual(developerSpawnInputs[0]!.requires, ["tool:browser"]);
+    for (const tool of [
+      "browser_navigate",
+      "browser_resize",
+      "browser_wait_for",
+      "browser_take_screenshot",
+      "browser_snapshot",
+      "browser_close",
+    ]) {
+      assert.ok(developerSpawnInputs[0]!.prompt.includes(tool), `developer prompt names ${tool}`);
+    }
+    assert.doesNotMatch(developerSpawnInputs[0]!.prompt, /chromium --headless/);
 
-  // NOT-1822/1087: both receipt PNGs reached reviewer staging in the
-  // reviewer's own worktree before its session started.
-  assert.deepEqual([...stagedPngContents].sort(), ["desktop-bytes", "mobile-bytes"]);
+    // NOT-1822/1087: both receipt PNGs reached reviewer staging in the
+    // reviewer's own worktree before its session started.
+    assert.deepEqual([...stagedPngContents].sort(), ["desktop-bytes", "mobile-bytes"]);
   } finally {
     if (savedBrowserProvider === undefined) delete process.env.AGENT_DEALER_BROWSER_PROVIDER;
     else process.env.AGENT_DEALER_BROWSER_PROVIDER = savedBrowserProvider;
+  }
+});
+
+// NOT-1822 repair (AC3 through the Runner): drive the real remote-spawn core
+// (`createRemoteSpawn`) against a fake RunnerJobClient whose node works in a
+// separate remote worktree cloned from a bare remote. The node captures PNGs
+// there, commits only the code, and fenced-pushes HEAD to the temp ref — the
+// Runner return path carries ref/head/transcript only, and the visual dir is
+// git-excluded, so the PNGs cannot reach Dealer. Collection in Dealer's own
+// imported worktree (no PNGs) must therefore degrade the verified claim to
+// an explicit unavailable receipt that the reviewer section renders.
+test("NOT-1822: a remote Runner builder's unreturned PNGs degrade to an explicit unavailable receipt for the reviewer", async () => {
+  const { issueId, sessionId } = freshIds();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-runner-"));
+  try {
+    const bare = path.join(root, "remote.git");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", bare]);
+    const seed = path.join(root, "seed");
+    execFileSync("git", ["clone", "-q", bare, seed]);
+    git(seed, "config", "user.email", "agent@test");
+    git(seed, "config", "user.name", "Agent");
+    fs.writeFileSync(path.join(seed, "README.md"), "hello\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "init");
+    const baseSha = git(seed, "rev-parse", "HEAD");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+
+    const nodeDir = path.join(root, "node-worktree");
+    let submittedJob: unknown = null;
+    let nodeHead = "";
+    let transcript = "";
+    const fakeNodeClient = {
+      async submit(job: any) {
+        submittedJob = job;
+        // The node: clone the bare remote into its own worktree at the
+        // pinned base, implement, capture PNGs locally, commit code only,
+        // and fenced-push HEAD to the job's temp ref.
+        execFileSync("git", ["clone", "-q", bare, nodeDir]);
+        git(nodeDir, "config", "user.email", "agent@test");
+        git(nodeDir, "config", "user.name", "Agent");
+        git(nodeDir, "checkout", "-q", baseSha);
+        fs.writeFileSync(path.join(nodeDir, "feature.txt"), "implemented\n");
+        git(nodeDir, "add", ".");
+        git(nodeDir, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+        nodeHead = git(nodeDir, "rev-parse", "HEAD");
+        const visualDir = path.join(nodeDir, VISUAL_QA_DIR_NAME);
+        fs.mkdirSync(visualDir, { recursive: true });
+        fs.writeFileSync(path.join(visualDir, "desktop-1440x900.png"), "desktop-bytes");
+        fs.writeFileSync(path.join(visualDir, "mobile-390x800.png"), "mobile-bytes");
+        git(nodeDir, "push", "-q", "origin", `HEAD:${job.ref}`);
+        transcript = verifiedConclusion(nodeHead);
+        return {
+          jobId: job.jobId,
+          status: "queued",
+          cursor: 0,
+          events: [],
+          queuedAtRunner: new Date().toISOString(),
+          result: null,
+          error: null,
+        };
+      },
+      async get(jobId: string) {
+        return {
+          jobId,
+          status: "succeeded",
+          cursor: 1,
+          events: [{ seq: 1, chunk: transcript }],
+          queuedAtRunner: null,
+          result: { ref: `refs/heads/runner/${issueId}/${sessionId}`, headSha: nodeHead, baseSha, exitCode: 0 },
+          error: null,
+        };
+      },
+      async cancel() {},
+    };
+    const dealerWorktree = path.join(root, "dealer-worktree");
+    execFileSync("git", ["clone", "-q", bare, dealerWorktree]);
+    git(dealerWorktree, "config", "user.email", "agent@test");
+    git(dealerWorktree, "config", "user.name", "Agent");
+
+    const spawn = createRemoteSpawn(fakeNodeClient as any, { pollIntervalMs: 1 });
+    const result = await spawn({
+      sessionId,
+      runtime: "claude_code",
+      policy: roleCeiling("developer"),
+      model: null,
+      prompt: "Implement the widget.",
+      cwd: dealerWorktree,
+      timeoutMs: 5000,
+      deckId: TEST_DECK_ID,
+      jobProfile: "edit",
+      role: "developer",
+      issueId,
+      repo: "github.com/acme/app",
+      baseSha,
+      realBranch: "issue-widget",
+      requires: ["tool:browser"],
+      logPath: path.join(root, "worker.ndjson"),
+    } as any);
+
+    // Through the Runner client: the job carried the browser requirement and
+    // only the temp ref / head / transcript came back — no PNG channel.
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual((submittedJob as any).requires, ["tool:browser"]);
+    assert.deepEqual(
+      (toRunnerWireJob(submittedJob as any).audit as { requires?: string[] }).requires,
+      ["tool:browser"],
+      "the wire job requests tool:browser via audit under the pinned schema"
+    );
+    assert.equal(result.runner?.headSha, nodeHead);
+    assert.equal(result.runner?.ref, `refs/heads/runner/${issueId}/${sessionId}`);
+    assert.match(result.transcript, /Visual QA: verified/);
+    // The PNGs exist only on the builder node.
+    assert.equal(
+      fs.readFileSync(path.join(nodeDir, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "utf8"),
+      "desktop-bytes"
+    );
+
+    // Dealer-side: import the temp ref into its worktree (as the coordinator
+    // does) — code arrives, git-excluded PNGs do not.
+    git(dealerWorktree, "fetch", "-q", "origin", `refs/heads/runner/${issueId}/${sessionId}`);
+    git(dealerWorktree, "checkout", "-q", nodeHead);
+    assert.equal(fs.existsSync(path.join(dealerWorktree, VISUAL_QA_DIR_NAME)), false);
+
+    const collected = collectDeveloperVisualQa({
+      issueId,
+      sessionId,
+      worktreePath: dealerWorktree,
+      conclusion: result.transcript,
+      expectedHeadSha: nodeHead,
+      runnerRemote: Boolean(result.runner),
+    });
+    assert.equal(collected.kind, "receipt");
+    assert.equal((collected as { status: string }).status, "unavailable");
+
+    const content = receiptContent(issueId);
+    assert.equal(content.status, "unavailable");
+    assert.equal(content.headSha, nodeHead);
+    assert.deepEqual(content.screenshots, []);
+    assert.match(content.capability ?? "", /not returned to Dealer/);
+    assert.match(content.capability ?? "", /temp git ref/);
+    assert.equal(latestIssueArtifact(issueId, VISUAL_QA_REJECTED_KIND), null);
+
+    // The reviewer receives the explicit unavailable record, not a verified
+    // claim and not a stuck job.
+    const record = readLatestVisualQa(issueId);
+    assert.ok(record && record.kind === "receipt" && record.content.status === "unavailable");
+    const section = visualQaReviewerSection(record, nodeHead).join("\n");
+    assert.match(section, /## Visual QA \(UNAVAILABLE — not verified\)/);
+    assert.match(section, /not returned to Dealer/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// NOT-1822 repair: a requirement-carrying job whose capability no live node
+// offers must not queue forever — past the attempt timeout the remote spawn
+// cancels it and surfaces a failed (cancelled) spawn instead.
+test("NOT-1822: a tool:browser job queued past its attempt timeout is cancelled, not parked forever", async () => {
+  const { sessionId } = freshIds();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-queue-"));
+  const cancels: string[] = [];
+  try {
+    const seedSha = "a".repeat(40);
+    const alwaysQueuedClient = {
+      async submit(job: any) {
+        return {
+          jobId: job.jobId,
+          status: "queued",
+          cursor: 0,
+          events: [],
+          queuedAtRunner: new Date().toISOString(),
+          result: null,
+          error: null,
+        };
+      },
+      async get(jobId: string) {
+        return {
+          jobId,
+          status: "queued",
+          cursor: 0,
+          events: [],
+          queuedAtRunner: new Date().toISOString(),
+          result: null,
+          error: null,
+        };
+      },
+      async cancel(jobId: string) {
+        cancels.push(jobId);
+      },
+    };
+    const spawn = createRemoteSpawn(alwaysQueuedClient as any, { pollIntervalMs: 1 });
+    const result = await spawn({
+      sessionId,
+      runtime: "claude_code",
+      policy: roleCeiling("developer"),
+      model: null,
+      prompt: "Implement the widget.",
+      cwd: root,
+      timeoutMs: 30,
+      deckId: TEST_DECK_ID,
+      jobProfile: "edit",
+      role: "developer",
+      issueId: "issue-queue-fixture",
+      repo: "github.com/acme/app",
+      baseSha: seedSha,
+      realBranch: "issue-widget",
+      requires: ["tool:browser"],
+      logPath: path.join(root, "worker.ndjson"),
+    } as any);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.runner?.status, "cancelled");
+    assert.match(result.runner?.reason ?? "", /queued beyond the attempt timeout/);
+    assert.deepEqual(cancels, [`dealer:${sessionId}`]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
