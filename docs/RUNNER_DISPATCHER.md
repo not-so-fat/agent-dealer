@@ -287,6 +287,17 @@ coordinator's marked merge imports only once its resolution is marker-free.
 The absent-temp-ref idempotent re-import (real branch already at the expected
 head after a crash) runs the same marker verification before accepting, so a
 real branch pinned at the marked merge can never be accepted unverified.
+NOT-1847: a gated UI developer attempt's screenshots return on this same
+temp ref as one transport commit on top of its final code commit,
+containing only `.agent-dealer-visual-qa/` PNGs (the Runner temp-ref
+contract directs the worker to make it; the Visual QA receipt names the
+code HEAD beneath it). At import the coordinator strips that transport
+commit — the branch head is the code commit and its tree carries no
+visual path — and extracts the PNGs into the worktree's transient visual
+dir for receipt validation and reviewer staging. Visual paths committed
+inside code commits refuse the import rather than publish. A verified
+receipt naming a PNG the transport did not carry degrades to the
+explicit remote `unavailable` receipt.
 
 ## Runtime selection
 

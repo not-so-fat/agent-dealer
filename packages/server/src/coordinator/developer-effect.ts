@@ -2257,6 +2257,12 @@ export async function runDeveloperEffect(
     // leaves the branch untouched (the import fence fails closed).
     let salvagedRunnerSha: string | null = null;
     let salvagedRunnerNote = "";
+    // NOT-1847 (repair): the code commit beneath a stripped visual-QA
+    // transport commit on this attempt's SUCCEEDED import. An adoption
+    // merge pushes a new stripped commit, while the receipt names this
+    // code SHA; collection accepts it as a coordinator-verified alias and
+    // persists the receipt bound to the pushed head.
+    let runnerVisualQaCodeSha: string | null = null;
     const salvagePublishedRunnerHead = async (): Promise<void> => {
       if (!runner || runner.status === "succeeded" || runner.lost || runner.status === "lost") return;
       const unsuccessful =
@@ -2371,6 +2377,9 @@ export async function runDeveloperEffect(
       });
       if (!imported.ok) {
         return { kind: "session_failed", reason: imported.reason };
+      }
+      if (imported.visualQaCodeSha) {
+        runnerVisualQaCodeSha = imported.visualQaCodeSha;
       }
       if (imported.cleanupError) {
         console.warn(`[dealer] runner temp-ref cleanup pending for ${issue.id}: ${imported.cleanupError}`);
@@ -3080,15 +3089,15 @@ export async function runDeveloperEffect(
       });
     }
 
-    // NOT-381: collect the structured Visual QA receipt against the just-pushed
-    // head, before the checks wait. Accepted screenshots move to Dealer-owned
-    // storage and the transient worktree directory is removed; a rejection is
-    // persisted loudly but never blocks the handoff — visual QA is evidence
-    // for review, not a gate, so a bad receipt must not burn another round.
-    // NOT-1822: a Runner attempt (`spawned.runner` set) returns only its
-    // fenced temp git ref, so node-captured PNGs under the git-excluded
-    // `.agent-dealer-visual-qa/` cannot reach this worktree; collection
-    // degrades that receipt to explicit `unavailable` for the reviewer.
+    // NOT-381/NOT-1847: collect the structured Visual QA receipt against the
+    // just-pushed head, before the checks wait. Accepted screenshots move
+    // to Dealer-owned storage and the transient worktree directory is
+    // removed; a rejection is persisted loudly but never blocks the
+    // handoff — visual QA is evidence for review, not a gate, so a bad
+    // receipt must not burn another round. A Runner attempt's PNGs rode
+    // the temp-ref transport commit and were extracted into this
+    // worktree at import (the transport commit itself was stripped); a
+    // named PNG that did not return degrades to explicit `unavailable`.
     try {
       const visual = collectDeveloperVisualQa({
         issueId: issue.id,
@@ -3097,6 +3106,12 @@ export async function runDeveloperEffect(
         conclusion: extractConclusion(evidenceTranscript),
         expectedHeadSha: localHead,
         remoteAttempt: spawned.runner != null,
+        // Adoption-merge alias: the receipt names the code commit beneath
+        // the stripped transport commit, which the verified import proved
+        // is this pushed head's parent lineage; collection normalizes the
+        // persisted binding to `localHead`. Absent for local/fast-forward
+        // attempts (where receipt SHA already equals the pushed head).
+        ...(runnerVisualQaCodeSha ? { acceptedHeadShas: [runnerVisualQaCodeSha] } : {}),
       });
       if (visual.kind === "rejected") {
         console.warn(`[dealer] visual QA receipt rejected for ${issue.id}: ${visual.reason}`);

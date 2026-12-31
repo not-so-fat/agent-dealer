@@ -42,16 +42,21 @@
 // below. With no provider offered the job submits without `requires` and the
 // prompt retains the `Visual QA: unavailable` receipt as the record.
 //
-// Remote-return caveat (NOT-1822 repair): a Runner attempt's only return
-// channel is the fenced temp git ref — committed work. Screenshots under
-// `.agent-dealer-visual-qa/` are git-excluded by design, so PNGs captured on
-// a remote node never reach Dealer's worktree (proven end-to-end through the
-// Runner client in visual-qa-collection.test.ts). `collectDeveloperVisualQa`
-// therefore degrades a remote attempt's verified-but-locally-absent receipt
-// to an explicit `unavailable` receipt naming that failed capability: the
-// reviewer routes rendered verification to CI/operator instead of judging a
-// phantom rejection, and the handoff completes without a stuck job. When the
-// files do reach Dealer (local attempt), the verified path is unchanged.
+// Remote return (NOT-1847): a Runner attempt's screenshots ride the
+// fenced temp git ref — the one return channel Dealer already fetches
+// on both transports — as a single transport commit on top of the final
+// code commit, containing only `.agent-dealer-visual-qa/` PNGs (the
+// Runner temp-ref contract in runner-spawn.ts directs a gated UI job to
+// make it; the receipt names the code HEAD beneath it). At import the
+// coordinator strips that commit (the pushed head is the code HEAD, its
+// tree carries no visual path), extracts the PNGs into the worktree's
+// transient visual dir, and this collector validates them exactly as
+// local files. A verified remote receipt naming a PNG that did not come
+// back (no transport commit / no extracted file) still degrades to an
+// explicit `unavailable` receipt naming that failed capability — never
+// a phantom rejection, never a silent pass. Screenshots committed into
+// code commits (not a transport-shaped top commit) are refused at
+// import rather than published.
 //
 // Out of scope (see ticket non-goals): changing the gate, installing browsers,
 // weakening sandboxes, reviewer-side browsers, CI/operator verification
@@ -167,7 +172,7 @@ export function capableDeveloperVisualQaPromptSection(): string[] {
     `This runtime is offered node browser tools — verify UI-visible work in-session with them instead of assuming visual QA is unavailable. The six tools are \`browser_navigate\`, \`browser_resize\`, \`browser_wait_for\`, \`browser_take_screenshot\`, \`browser_snapshot\`, and \`browser_close\`.`,
     `- When capable, run the REAL backend and frontend from this worktree at the current HEAD (served on loopback) and exercise the affected interaction, not just a static route: \`browser_navigate\` to the app URL, \`browser_resize\` per viewport, \`browser_wait_for\` the exercised interaction state, \`browser_snapshot\` to confirm the rendered structure, \`browser_take_screenshot\` to save the PNG, and \`browser_close\` when done. Use mocks only when an acceptance criterion explicitly permits them, and say so in the receipt.`,
     `- If the browser tools are not offered or not reachable in this session, stop PROBING only — that is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability (for example \`browser tool provider not offered\`), then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A missing provider is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
-    `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory — never commit it.`,
+    `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory — never commit it as product code. (A Runner attempt's contract below may direct one separate transport commit carrying only these PNGs so they can return to the coordinator; the coordinator strips it before push, so it never lands in the PR branch.)`,
     `- A new commit invalidates earlier rendered evidence: capture at the final HEAD and name it in the receipt (\`git rev-parse HEAD\`).`,
     `End your implementation conclusion with a structured \`Visual QA:\` receipt block: \`Visual QA: verified\` plus \`head:\`, \`app:\`, \`scenario:\`, \`viewports:\`, \`commands:\`, \`screenshots:\` lines (screenshot paths relative to the worktree root, inside \`.agent-dealer-visual-qa/\`); or \`Visual QA: unavailable\` plus \`capability:\` naming the one concrete failed capability (browser tool provider not offered, browser launch, loopback listen, or another concrete failure); or \`Visual QA: not_required\` when the change has no UI-visible surface.`,
     ``,
@@ -319,6 +324,18 @@ export function parseVisualQaReceipt(conclusion: string): VisualQaParse {
 export interface ValidateVisualQaOpts {
   /** The coordinator-verified developer handoff SHA the receipt must name. */
   expectedHeadSha: string;
+  /**
+   * NOT-1847 (repair): additional coordinator-verified SHAs a verified
+   * receipt may name instead of `expectedHeadSha`. A Runner adoption that
+   * merges a transport head onto a diverged branch creates a NEW stripped
+   * merge commit as the pushed head, while the receipt necessarily names
+   * the code commit beneath the transport commit (the only SHA the worker
+   * could know at capture time). The import proves that code SHA is an
+   * ancestor parent of the stripped head and passes it here; persistence
+   * normalizes the binding to `expectedHeadSha` so the reviewer sees a
+   * receipt bound to the pinned pushed head. Never caller/worker supplied.
+   */
+  acceptedHeadShas?: readonly string[];
   /** Managed worktree root the screenshot paths resolve against. */
   worktreePath: string;
 }
@@ -354,7 +371,10 @@ export function validateVisualQaReceipt(
     return invalid(`verified Visual QA receipt names an invalid HEAD SHA ("${receipt.headRaw}")`);
   }
   const expected = opts.expectedHeadSha.trim().toLowerCase();
-  if (receipt.headSha !== expected) {
+  const accepted = new Set(
+    (opts.acceptedHeadShas ?? []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+  if (receipt.headSha !== expected && !accepted.has(receipt.headSha)) {
     return invalid(
       `verified Visual QA receipt is bound to ${receipt.headSha.slice(0, 8)} but the developer handoff is ${expected.slice(0, 8)}`
     );
@@ -533,20 +553,28 @@ export interface CollectVisualQaOpts {
   /** The coordinator-verified handoff SHA (pushed local head). */
   expectedHeadSha: string;
   /**
-   * NOT-1822: true when the attempt ran as a remote Runner job (its only
-   * return channel is the fenced temp git ref). A verified receipt whose
-   * screenshots are absent from Dealer's worktree then degrades to an
-   * explicit `unavailable` receipt instead of a rejection — the files were
-   * captured on the node and structurally cannot return. Absent files on a
-   * local attempt still reject loudly.
+   * NOT-1847: true when the attempt ran as a remote Runner job. Returned
+   * PNGs arrive via the temp-ref transport commit, extracted into the
+   * worktree at import, so present files validate exactly as local ones.
+   * Only a verified receipt whose named screenshots are absent (the
+   * transport did not carry them) degrades to an explicit `unavailable`
+   * receipt instead of a rejection.
    */
   remoteAttempt?: boolean;
+  /**
+   * Coordinator-verified alias SHAs for the receipt binding (see
+   * `ValidateVisualQaOpts.acceptedHeadShas`): the code commit beneath a
+   * Runner transport commit when adoption rewrote the pushed head into a
+   * new stripped merge commit. A verified receipt naming an alias is
+   * persisted bound to `expectedHeadSha` (the pushed head).
+   */
+  acceptedHeadShas?: readonly string[];
   now?: () => string;
 }
 
 /** Failed capability recorded when a remote attempt's PNGs cannot return. */
 export const REMOTE_VISUAL_QA_CAPABILITY =
-  "remote Runner attempt: screenshots captured on the node under .agent-dealer-visual-qa/ do not return to Dealer (only the fenced temp git ref returns); no browser PNGs delivered for coordinator staging";
+  "remote Runner attempt: a named screenshot did not return to Dealer on the temp-ref transport; no browser PNGs delivered for coordinator staging";
 
 export type CollectVisualQaResult =
   | { kind: "none" }
@@ -629,13 +657,11 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
 
   const validation = validateVisualQaReceipt(receipt, opts);
   if (!validation.ok) {
-    // NOT-1822: a remote attempt's verified receipt failing ONLY because the
-    // screenshots are absent from Dealer's worktree degrades to an explicit
-    // unavailable receipt bound to this head — the node captured the PNGs but
-    // only the temp git ref returns (the visual dir is git-excluded), so the
-    // honest record is "unavailable to the coordinator", routing rendered
-    // verification to CI/operator. Every other failure (SHA mismatch, symlink,
-    // escape, empty file) still rejects loudly, remote or not.
+    // NOT-1847: a remote attempt's verified receipt failing ONLY because a
+    // named screenshot did not return (absent after transport extraction)
+    // degrades to an explicit unavailable receipt bound to this head.
+    // Every other failure (SHA mismatch, symlink, escape, empty file)
+    // still rejects loudly, remote or not.
     if (opts.remoteAttempt && /screenshot is missing/.test(validation.reason)) {
       const art = createIssueArtifact({
         issueId: opts.issueId,
@@ -644,7 +670,10 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
         author: "agent",
         content: {
           status: "unavailable",
-          headSha: receipt.headSha,
+          // Bound to the pushed head this collection ran against: a receipt
+          // naming the verified transport code-parent alias normalizes to
+          // the effective head exactly like an accepted verified receipt.
+          headSha: opts.expectedHeadSha.trim().toLowerCase(),
           realApp: receipt.realApp,
           scenario: receipt.scenario,
           viewports: receipt.viewports,
@@ -722,7 +751,11 @@ export function collectDeveloperVisualQa(opts: CollectVisualQaOpts): CollectVisu
     author: "agent",
     content: {
       status: receipt.status,
-      headSha: receipt.headSha,
+      // Persist bound to the pushed/effective head: validation accepted
+      // either that SHA or a coordinator-verified alias (the transport
+      // code parent under an adoption merge), and the reviewer binds the
+      // receipt to the pinned pushed head.
+      headSha: opts.expectedHeadSha.trim().toLowerCase(),
       realApp: receipt.realApp,
       scenario: receipt.scenario,
       viewports: receipt.viewports,
