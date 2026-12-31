@@ -34,7 +34,7 @@
     "smol-toml": "^1.8.0",
     "uuid": "^11.1.0",
     "yaml": "^2.9.1",
-    "@not-so-fat/agent-runner": "git+https://github.com/not-so-fat/agent-runner#0d89c25eb8be04e49907595f20329a35d139c767"
+    "@not-so-fat/agent-runner": "git+https://github.com/not-so-fat/agent-runner#0ca8994dce378d776f8853516443685de74c8614"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

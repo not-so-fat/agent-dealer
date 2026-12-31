@@ -4,7 +4,7 @@
 // parameterized scenario drives Dealer's real v2 jobs through the REAL
 // agent-runner dispatcher and the REAL Runner node (both from the pinned
 // dependency `@not-so-fat/agent-runner` — contract/SOURCE.md's commit
-// 0d89c25eb8be04e49907595f20329a35d139c767, agent-runner v0.14.0, the
+// 0ca8994dce378d776f8853516443685de74c8614, agent-runner v0.15.0, the
 // commit agent-box pins; NOT-1838 moved the pin from v0.8.0 so Dealer's
 // in-process status poll speaks the deployed dispatcher's protocol),
 // with only the agent CLI (`claude`) stubbed on PATH.
@@ -127,8 +127,8 @@ async function pump(max = 1): Promise<void> {
   }
 }
 
-/** Pinned Runner commit (contract/SOURCE.md): v0.14.0, the agent-box pin. */
-const PINNED_RUNNER_COMMIT = "0d89c25eb8be04e49907595f20329a35d139c767";
+/** Pinned Runner commit (contract/SOURCE.md): v0.15.0, the agent-box pin. */
+const PINNED_RUNNER_COMMIT = "0ca8994dce378d776f8853516443685de74c8614";
 const DECK_UUID = "11111111-2222-4333-8444-555555555555";
 const LEADER = "fixture";
 const REPO = "acme/app";
