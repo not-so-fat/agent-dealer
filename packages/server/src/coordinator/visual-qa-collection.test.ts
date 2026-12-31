@@ -1113,12 +1113,47 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
     const workspaceSpec: string = "@not-so-fat/agent-runner/workspace";
     const workspaceMod: any = await import(/* @vite-ignore */ workspaceSpec);
     const baseGit = workspaceMod.createSpawnGitRunner();
+    // The gated developer job now sends top-level `requires:
+    // ["tool:browser"]`, which the real dispatcher honors at submit:
+    // a node that does not advertise the browser capability answers
+    // `never` and the job is unschedulable. This fixture node is a
+    // browser node (the stub CLI below plays the worker), so advertise
+    // through Runner's own discovery seam — the worker-MCP-servers
+    // file named by RUNNER_WORKER_MCP_SERVERS_FILE, filtered by
+    // RUNNER_WORKER_MCP_ALLOWED_NAMES — exactly as a provisioned node
+    // presents `browser` in its capability report. The command is a
+    // no-op stub: the stub CLI simulates the browser tools and says
+    // so in its receipt.
+    const browserMcpStub = path.join(stubBinDir, "browser-mcp-stub");
+    fs.writeFileSync(browserMcpStub, "#!/usr/bin/env node\nprocess.exit(0);\n", { mode: 0o755 });
+    const browserMcpFile = path.join(scratch, "worker-mcp-servers.json");
+    fs.writeFileSync(
+      browserMcpFile,
+      JSON.stringify({
+        browser: {
+          command: browserMcpStub,
+          tools: {
+            edit: [
+              "browser_navigate",
+              "browser_resize",
+              "browser_wait_for",
+              "browser_take_screenshot",
+              "browser_snapshot",
+              "browser_close",
+            ],
+            readonly: [],
+          },
+        },
+      })
+    );
     const parentEnv: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: [stubBinDir, path.dirname(process.execPath), "/usr/bin:/bin"].join(path.delimiter),
       HOME: scratch,
       ANTHROPIC_API_KEY: "fixture-anthropic-key",
       AGENT_DEALER_DECK_KEY: "adg_fixture-not1847-deck-key",
+      RUNNER_WORKER_MCP_SERVERS_FILE: browserMcpFile,
+      RUNNER_WORKER_MCP_ALLOWED_NAMES: "browser",
     };
     delete parentEnv.AGENT_DEALER_RUNNER_ENABLED;
     client = createLocalRunnerJobClient({
