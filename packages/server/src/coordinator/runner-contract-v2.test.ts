@@ -470,13 +470,13 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
     })()
   );
   const across = eligibilityAcrossNodes(gated, [...fixtureNodes, conformingNoBrowser]);
-  const verdictByNode = new Map(across.verdicts.map((v: any) => [v.nodeId, v]));
+  const verdictByNode = new Map<string, any>(across.verdicts.map((v: any) => [v.nodeId, v] as [string, any]));
   assert.equal(across.state, "eligible", "Runner eligibility finds the gated job schedulable somewhere in the fixture fleet");
   for (const nodeId of ["node-b", "node-mac-1"]) {
     assert.equal(verdictByNode.get(nodeId)?.ok, true, `Runner eligibility admits the gated job on browser node ${nodeId}`);
   }
   for (const nodeId of ["node-old", "node-conforming-no-browser"]) {
-    const verdict = verdictByNode.get(nodeId);
+    const verdict: any = verdictByNode.get(nodeId);
     assert.equal(verdict?.ok, false, `Runner eligibility excludes ${nodeId} from the gated job`);
     assert.equal(verdict?.kind, "never", `Runner eligibility never places the gated job on ${nodeId} (got ${JSON.stringify(verdict)})`);
     assert.match(String(verdict?.reason ?? ""), /missing tool:browser/, `exclusion of ${nodeId} names the missing browser requirement`);
