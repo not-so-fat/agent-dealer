@@ -2731,3 +2731,74 @@ test("NOT-1301: coordinator imports a fenced runner attempt ref from a local bar
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// NOT-1882: resume of a stale-index leftover Dealer itself recorded (its own
+// branch advance moved HEAD to the new tip while the index/files stayed at
+// the old tree) resets the checkout to the tip with NO `wip: resume salvage`
+// commit. The identical shape without a Dealer record keeps today's
+// behaviour: the dead predecessor's dirt is salvaged as before.
+
+test("NOT-1882: resume resets a Dealer-recorded stale-index leftover to the tip without salvage; the same shape without a record is still salvaged", async () => {
+  const { fastForwardLocalBranchToSha, SALVAGE_RESUME_MESSAGE } = await import("./git-worktree.js");
+
+  async function staleShape(branch: string, sessionId: string, viaDealerAdvance: boolean) {
+    const oldSha = git(repo, "rev-parse", "main");
+    git(repo, "branch", branch, "main");
+    git(repo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo, role: "developer", sessionId, ref: branch });
+    const other = freshOtherClone("dealer-wt-1882-worker-");
+    git(other, "fetch", "-q", "origin", branch);
+    git(other, "checkout", "-q", branch);
+    const tipSha = commitFileAs(other, `attempt-${branch}.txt`, "attempt work\n", "W attempt work");
+    git(other, "push", "-q", "origin", branch);
+    fs.rmSync(other, { recursive: true, force: true });
+    git(repo, "fetch", "-q", "origin", branch);
+    if (viaDealerAdvance) {
+      const advanced = await fastForwardLocalBranchToSha({ repo, branch, sha: tipSha, expectedIssueId: "issue-1882" });
+      assert.equal(advanced, true, "Dealer branch advance publishes the tip");
+    } else {
+      // No Dealer advance, hence no Dealer record: plumbing by hand only.
+      git(repo, "update-ref", `refs/heads/${branch}`, tipSha);
+    }
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), tipSha, "leftover HEAD is at the published tip");
+    assert.equal(
+      git(leftover.path, "write-tree"),
+      git(leftover.path, "rev-parse", `${oldSha}^{tree}`),
+      "leftover index still equals the old tree"
+    );
+    assert.notEqual(git(leftover.path, "status", "--porcelain"), "", "leftover reads dirty (staged inverses)");
+    return { leftover, tipSha, oldSha };
+  }
+
+  // Recorded: reset to the tip on resume, no salvage commit.
+  {
+    const { leftover, tipSha } = await staleShape("issue-1882-recorded", "s-1882-recorded", true);
+    const resolved = await resolveFor("issue-1882-recorded", "s-1882-next", { state: "dead", sessionId: "s-1882-recorded" });
+    assert.equal(resolved.kind, "reused", JSON.stringify(resolved));
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.salvage, undefined, "no resume salvage for a Dealer-recorded leftover");
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), tipSha, "leftover reset to the tip, not to a salvage commit");
+    assert.notEqual(git(leftover.path, "log", "-1", "--pretty=%s"), SALVAGE_RESUME_MESSAGE);
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    assert.equal(fs.readFileSync(path.join(leftover.path, "attempt-issue-1882-recorded.txt"), "utf8"), "attempt work\n", "files match the tip");
+    await dropWorktree(leftover.path);
+  }
+
+  // Unrecorded: today's behaviour stands — dead predecessor dirt is salvaged.
+  {
+    const { leftover, oldSha } = await staleShape("issue-1882-manual", "s-1882-manual", false);
+    const resolved = await resolveFor("issue-1882-manual", "s-1882-next-2", { state: "dead", sessionId: "s-1882-manual" });
+    assert.equal(resolved.kind, "reused", JSON.stringify(resolved));
+    if (resolved.kind !== "reused") return;
+    assert.ok(resolved.salvage, "unrecorded stale shape is salvaged as before");
+    assert.equal(resolved.salvage!.message, SALVAGE_RESUME_MESSAGE);
+    assert.equal(git(leftover.path, "log", "-1", "--pretty=%s"), SALVAGE_RESUME_MESSAGE);
+    assert.equal(
+      git(leftover.path, "rev-parse", "HEAD^{tree}"),
+      git(leftover.path, "rev-parse", `${oldSha}^{tree}`),
+      "salvage committed the old-tree state exactly as today"
+    );
+    await dropWorktree(leftover.path);
+  }
+});
