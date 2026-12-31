@@ -1260,7 +1260,9 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
 // attempt that commits a PNG and deletes it in a later code commit must
 // refuse the import (clean head tree, dirty history). (D) Transport
 // extraction must never write through a symlinked subdirectory/file that
-// pre-exists inside the git-ignored visual dir.
+// pre-exists inside the git-ignored visual dir. (E) A worktree convergence
+// failure after adoption advanced the branch must roll the branch back off
+// the transport head.
 test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual inspection fails closed", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-adopt-"));
   const gitIn = (cwd: string, args: string[], input?: string, env?: Record<string, string>): string =>
@@ -1356,7 +1358,15 @@ test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual in
     // collection must store the receipt `verified` bound to the pushed
     // head, and the reviewer section must present it as such (never
     // `Visual QA: unavailable`, never stale/rejected).
-    assert.equal(importedA.visualQaCodeSha, codeSha, "import returns the transport code-parent SHA as the receipt alias");
+    // Accessed through a structural cast so this test still COMPILES (and
+    // therefore executes its assertions) against the pre-fix base type,
+    // which has no `visualQaCodeSha`: the red-first failure is the missing
+    // behavior (undefined !== codeSha), not a TypeScript error.
+    assert.equal(
+      (importedA as unknown as { visualQaCodeSha?: string | null }).visualQaCodeSha,
+      codeSha,
+      "import returns the transport code-parent SHA as the receipt alias"
+    );
     assert.notEqual(effectiveA, codeSha, "adoption pushed a new stripped merge head, not the code SHA itself");
     const collectedA = collectDeveloperVisualQa({
       issueId,
@@ -1365,8 +1375,12 @@ test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual in
       conclusion: verifiedConclusion(codeSha),
       expectedHeadSha: effectiveA,
       remoteAttempt: true,
+      // Cast for the same red-first reason as `visualQaCodeSha` above: on
+      // the pre-fix base this option does not exist, so collection ignores
+      // the alias and REJECTS the receipt at runtime — a behavioral
+      // assertion failure, not a compile error.
       acceptedHeadShas: [codeSha],
-    });
+    } as unknown as Parameters<typeof collectDeveloperVisualQa>[0]);
     assert.deepEqual(
       { kind: collectedA.kind, status: collectedA.kind === "receipt" ? collectedA.status : null },
       { kind: "receipt", status: "verified" },
@@ -1538,6 +1552,62 @@ test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual in
     if (!importedB.ok) assert.match(importedB.reason, /visual/i);
     assert.equal(git(managedB, "rev-parse", `refs/heads/${realBranchB}`), hugeBase, "failed inspection rolls the branch back");
     assert.equal(git(bare, "rev-parse", refB), codeShaB, "failed inspection preserves the temp ref");
+
+    // Phase E: adoption advances the real branch to the transport head
+    // BEFORE worktree convergence runs. If convergence then throws (here:
+    // the worktree path does not exist, so the reset cannot run), the
+    // import must roll the branch back — leaving it on the transport head
+    // would let a later attempt inherit a branch whose history contains
+    // the screenshot transport commit.
+    const { issueId: issueIdE, sessionId: sessionIdE } = freshIds();
+    const realBranchE = `issue-converge-${sessionIdE.slice(0, 8)}`;
+    const refE = `refs/heads/runner/${issueIdE}/${sessionIdE}`;
+    const managedE = path.join(root, "managed-e");
+    // Own bare remote: Phase B pushed a huge visual tree onto `bare`'s
+    // main, which would overflow this phase's adoption scans.
+    const bareE = path.join(root, "remote-e.git");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", bareE]);
+    git(seed, "push", "-q", bareE, `${baseSha}:refs/heads/main`);
+    execFileSync("git", ["clone", "-q", bareE, managedE]);
+    git(managedE, "config", "user.email", "t@example.com");
+    git(managedE, "config", "user.name", "T");
+    git(managedE, "update-ref", `refs/heads/${realBranchE}`, baseSha);
+    const workerE = path.join(root, "worker-e");
+    execFileSync("git", ["clone", "-q", bareE, workerE]);
+    git(workerE, "config", "user.email", "t@example.com");
+    git(workerE, "config", "user.name", "T");
+    fs.writeFileSync(path.join(workerE, "feature.txt"), "implemented\n");
+    git(workerE, "add", ".");
+    git(workerE, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    fs.mkdirSync(path.join(workerE, VISUAL_QA_DIR_NAME), { recursive: true });
+    fs.writeFileSync(path.join(workerE, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "converge-bytes-e");
+    git(workerE, "add", "-f", `${VISUAL_QA_DIR_NAME}/desktop-1440x900.png`);
+    git(workerE, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "visual QA transport");
+    const transportE = git(workerE, "rev-parse", "HEAD");
+    git(workerE, "push", "-q", "origin", `HEAD:${refE}`);
+    const importedE = await importSpawnedRunnerRef({
+      checkout: { kind: "legacy_local", repoPath: managedE, identity: null } as never,
+      spawned: { runner: { jobId: `dealer:${sessionIdE}`, ref: refE, headSha: transportE, baseSha } } as never,
+      issueId: issueIdE,
+      sessionId: sessionIdE,
+      realBranch: realBranchE,
+      // Nonexistent worktree: adoption succeeds (branch advances to the
+      // transport head), then the convergence reset throws.
+      worktreePath: path.join(root, "missing-dealer-wt-e"),
+    });
+    assert.equal(importedE.ok, false, "a convergence failure must fail the import");
+    if (!importedE.ok) assert.match(importedE.reason, /did not converge/);
+    assert.equal(
+      git(managedE, "rev-parse", `refs/heads/${realBranchE}`),
+      baseSha,
+      "convergence failure rolls the real branch back off the transport head"
+    );
+    assert.notEqual(
+      git(managedE, "rev-parse", `refs/heads/${realBranchE}`),
+      transportE,
+      "the real branch must not point at the screenshot transport commit"
+    );
+    assert.equal(git(bareE, "rev-parse", refE), transportE, "convergence failure preserves the temp ref");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

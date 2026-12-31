@@ -2857,8 +2857,25 @@ export async function importSpawnedRunnerRef(opts: {
     const prev = imported.previousRealBranchSha;
     const baseSha: string = runner.baseSha as string;
     try {
-      if (prev) await runGit("git", ["update-ref", realRef, prev, imported.sha], { cwd: repoPath, encoding: "utf8" });
-      else await runGit("git", ["update-ref", "-d", realRef], { cwd: repoPath, encoding: "utf8" });
+      if (prev) {
+        // The branch may sit at the unstripped import (the usual case) or,
+        // when convergence already moved it, at the stripped effective head;
+        // try both expected olds before falling back to an unconditional
+        // restore so a rollback never leaves the branch on either one.
+        try {
+          await runGit("git", ["update-ref", realRef, prev, imported.sha], { cwd: repoPath, encoding: "utf8" });
+        } catch {
+          if (effectiveSha !== imported.sha) {
+            try {
+              await runGit("git", ["update-ref", realRef, prev, effectiveSha], { cwd: repoPath, encoding: "utf8" });
+            } catch {
+              await runGit("git", ["update-ref", realRef, prev], { cwd: repoPath, encoding: "utf8" });
+            }
+          } else {
+            await runGit("git", ["update-ref", realRef, prev], { cwd: repoPath, encoding: "utf8" });
+          }
+        }
+      } else await runGit("git", ["update-ref", "-d", realRef], { cwd: repoPath, encoding: "utf8" });
     } catch {
       // Best-effort: the rejection below still fails the attempt closed.
     }
@@ -2975,6 +2992,12 @@ export async function importSpawnedRunnerRef(opts: {
       await runGit("git", ["clean", "-fd"], { cwd: opts.worktreePath, encoding: "utf8" });
       if (transportBlobs.length > 0) writeVisualQaTransportBlobs(opts.worktreePath, transportBlobs);
     } catch (err) {
+      // Adoption already advanced the real branch to the (possibly
+      // transport-carrying) imported head before convergence ran, so a
+      // convergence failure must roll that import back exactly like the
+      // inspection failures above — otherwise a later attempt inherits a
+      // branch whose history contains the screenshot transport commit.
+      await rollbackImport().catch(() => undefined);
       return {
         ok: false,
         reason: `imported ${effectiveSha.slice(0, 7)} onto ${opts.realBranch} but the worktree did not converge: ${err instanceof Error ? err.message : String(err)}`,
