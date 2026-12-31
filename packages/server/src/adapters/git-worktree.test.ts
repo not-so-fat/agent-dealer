@@ -2885,3 +2885,150 @@ test("NOT-1882: recorded-leftover reset refuses work that lands after the exact-
   assert.ok(record, "the leftover record is kept for a later retry");
   await dropWorktree(leftover.path);
 });
+
+// NOT-1882 (repair round 3): a recorded tip that DELETES a tracked path (or
+// type-changes one) must release cleanly. The round-2 mutation removed the
+// D/T files before its final working-tree==index re-verification, so that
+// check failed against the still-old index — the release refused itself,
+// and on resume the already-removed file could then fall through to
+// salvage. Helpers build the recorded shape via Dealer's own advance, as
+// the tests above do.
+async function recordedLeftoverShape1882(opts: {
+  branch: string;
+  sessionId: string;
+  mutateTip: (other: string) => void;
+}) {
+  const { fastForwardLocalBranchToSha } = await import("./git-worktree.js");
+  const { branch, sessionId } = opts;
+  git(repo, "branch", branch, "main");
+  git(repo, "push", "-q", "origin", branch);
+  const other = freshOtherClone(`dealer-wt-1882-${branch}-`);
+  git(other, "fetch", "-q", "origin", branch);
+  git(other, "checkout", "-q", branch);
+  // The "old" tip the holder will sit clean on: a file the published tip
+  // deletes, plus a symlink it type-changes into a regular file.
+  fs.writeFileSync(path.join(other, "doomed.txt"), "deleted by the tip\n");
+  fs.symlinkSync("README.md", path.join(other, "typed"));
+  git(other, "add", "-A");
+  git(other, "commit", "-qm", "old tip files");
+  const oldSha = git(other, "rev-parse", "HEAD");
+  git(other, "push", "-q", "origin", branch);
+  git(repo, "fetch", "-q", "origin", branch);
+  git(repo, "update-ref", `refs/heads/${branch}`, oldSha);
+  const leftover = await createRoleWorktree({ repo, role: "developer", sessionId, ref: branch });
+  // The published tip.
+  opts.mutateTip(other);
+  git(other, "add", "-A");
+  git(other, "commit", "-qm", "W tip");
+  const tipSha = git(other, "rev-parse", "HEAD");
+  git(other, "push", "-q", "origin", branch);
+  fs.rmSync(other, { recursive: true, force: true });
+  git(repo, "fetch", "-q", "origin", branch);
+  const advanced = await fastForwardLocalBranchToSha({ repo, branch, sha: tipSha, expectedIssueId: "issue-1882" });
+  assert.equal(advanced, true, "Dealer branch advance publishes the tip and records the leftover");
+  assert.equal(git(leftover.path, "rev-parse", "HEAD"), tipSha, "leftover HEAD is at the published tip");
+  assert.equal(
+    git(leftover.path, "write-tree"),
+    git(leftover.path, "rev-parse", `${oldSha}^{tree}`),
+    "leftover index still equals the old tree"
+  );
+  return { leftover, tipSha, oldSha };
+}
+
+test("NOT-1882: recorded-leftover release handles a tip that deletes and type-changes tracked paths", async () => {
+  const { resetRecordedStaleIndexLeftoverToTip, readStaleIndexLeftoverRecord } = await import("./git-worktree.js");
+  const branch = "issue-1882-deletes";
+  const { leftover, tipSha } = await recordedLeftoverShape1882({
+    branch,
+    sessionId: "s-1882-deletes",
+    mutateTip: (other) => {
+      fs.rmSync(path.join(other, "doomed.txt"));
+      fs.rmSync(path.join(other, "typed"));
+      fs.writeFileSync(path.join(other, "typed"), "now a regular file\n");
+      fs.writeFileSync(path.join(other, "attempt-deletes.txt"), "attempt work\n");
+    },
+  });
+  const result = await resetRecordedStaleIndexLeftoverToTip({
+    repo,
+    holderPath: leftover.path,
+    branch,
+    issueId: "issue-1882",
+  });
+  assert.equal(result.ok, true, `a recorded leftover whose tip deletes/type-changes paths must release (${JSON.stringify(result)})`);
+  assert.equal(fs.existsSync(path.join(leftover.path, "doomed.txt")), false, "the tip-deleted file is gone");
+  assert.equal(fs.lstatSync(path.join(leftover.path, "typed")).isSymbolicLink(), false, "the type-changed path is no longer a symlink");
+  assert.equal(fs.readFileSync(path.join(leftover.path, "typed"), "utf8"), "now a regular file\n");
+  assert.equal(fs.readFileSync(path.join(leftover.path, "attempt-deletes.txt"), "utf8"), "attempt work\n");
+  assert.equal(git(leftover.path, "rev-parse", "HEAD"), tipSha);
+  assert.equal(await isWorktreeClean(leftover.path), true, "checkout is clean at the tip after release");
+  const record = await readStaleIndexLeftoverRecord({ repo, holderPath: leftover.path });
+  assert.equal(record, null, "the leftover record is forgotten after release");
+  await dropWorktree(leftover.path);
+});
+
+// NOT-1882 (repair round 3): an edit landing AFTER the final exact-match
+// re-verification but before the tip files are written must not be erased.
+// The round-2 test injected at `read-tree`, before that re-verification, so
+// it never exercised the interval between the last check and
+// `checkout-index -f -a` — which then overwrote the edit unconditionally.
+// This test injects exactly at `checkout-index` (the observer fires before
+// the command spawns): work written into a tip-modified path and into a
+// tip-added path must both survive, and the reset must refuse.
+test("NOT-1882: recorded-leftover reset refuses (and preserves) work landing at checkout-index, after the final check", async () => {
+  const {
+    resetRecordedStaleIndexLeftoverToTip,
+    readStaleIndexLeftoverRecord,
+    observeGitCommands,
+  } = await import("./git-worktree.js");
+  const branch = "issue-1882-late-edit";
+  const { leftover, oldSha } = await recordedLeftoverShape1882({
+    branch,
+    sessionId: "s-1882-late-edit",
+    mutateTip: (other) => {
+      fs.writeFileSync(path.join(other, "README.md"), "hello\ntip change\n");
+      fs.writeFileSync(path.join(other, "attempt-late-edit.txt"), "attempt work\n");
+    },
+  });
+
+  let landed = false;
+  const stop = observeGitCommands((args, cwd) => {
+    if (landed || cwd !== leftover.path) return;
+    if (!args.includes("checkout-index")) return;
+    landed = true;
+    // A direct filesystem edit to a path the tip modifies...
+    fs.writeFileSync(path.join(leftover.path, "README.md"), "hello\noperator late edit\n");
+    // ...and new work at a path the tip adds.
+    fs.writeFileSync(path.join(leftover.path, "attempt-late-edit.txt"), "operator attempt work\n");
+  });
+  let result: Awaited<ReturnType<typeof resetRecordedStaleIndexLeftoverToTip>>;
+  try {
+    result = await resetRecordedStaleIndexLeftoverToTip({
+      repo,
+      holderPath: leftover.path,
+      branch,
+      issueId: "issue-1882",
+    });
+  } finally {
+    stop();
+  }
+  assert.equal(landed, true, "the late edit landed at the checkout-index point, after the final check");
+  assert.equal(result.ok, false, `late-arriving work must refuse the reset (${JSON.stringify(result)})`);
+  assert.equal(
+    fs.readFileSync(path.join(leftover.path, "README.md"), "utf8"),
+    "hello\noperator late edit\n",
+    "the late edit to a tip-modified path survives byte-for-byte"
+  );
+  assert.equal(
+    fs.readFileSync(path.join(leftover.path, "attempt-late-edit.txt"), "utf8"),
+    "operator attempt work\n",
+    "late work at a tip-added path survives byte-for-byte"
+  );
+  assert.equal(
+    git(leftover.path, "write-tree"),
+    git(leftover.path, "rev-parse", `${oldSha}^{tree}`),
+    "the real index was never half-reset: it still equals the old tree"
+  );
+  const record = await readStaleIndexLeftoverRecord({ repo, holderPath: leftover.path });
+  assert.ok(record, "the leftover record is kept for a later retry");
+  await dropWorktree(leftover.path);
+});
