@@ -239,11 +239,10 @@ export interface RunnerJobV1 {
    * NOT-1822: capability requirements the job requests from the Runner
    * (e.g. `["tool:browser"]` for a UI developer job when a browser provider
    * is offered). Only a non-empty list is carried; every other job submits
-   * with no requirement. On the wire it rides `audit.requires` — the pinned
-   * Runner contract is a closed schema (`additionalProperties: false`) with
-   * no top-level capability field, so a top-level `requires` would be
-   * rejected `invalid_job` at submit. Move it top-level when a Runner
-   * release ships that field in `contract/`.
+   * with no requirement. On the wire it rides top-level `requires` — the
+   * field the pinned Runner 0.15.0 contract ships (`contract/job.schema.json`)
+   * and the one its node selection reads for placement and browser attach —
+   * plus an `audit.requires` copy kept for traceability.
    */
   requires?: string[];
 }
@@ -759,6 +758,11 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
     prompt: job.prompt + runnerTempRefContract(job),
     ...(wireModel ? { model: wireModel } : {}),
     ...(wireEffort ? { effort: wireEffort } : {}),
+    // NOT-1822: the capability request rides top-level `requires`, the
+    // field the pinned Runner 0.15.0 contract ships and its node selection
+    // reads (placement + browser attach). Only a non-empty list is sent;
+    // every other job carries no `requires` key at all.
+    ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     // Placement rides only a self-contained job (NOT-1452): Dealer
     // declares the job self-contained and Runner decides where it runs.
     // No `result`: Dealer judges its own reports. Permission narrowing
@@ -781,13 +785,11 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
       role: job.role,
       issueId: job.issueId,
       attemptId: job.attemptId,
-      // NOT-1822: the pilot capability request (e.g. tool:browser) rides
-      // the audit record — the one open object in the pinned closed schema.
-      // Runner stores audit verbatim and never reads it today, so the
-      // request is advisory on the pinned fleet (a node without the browser
-      // tools yields the prompt's unavailable receipt, never a queued job);
-      // it becomes scheduling input when a Runner release ships a top-level
-      // capability field. Absent entirely when the job carries none.
+      // NOT-1822: the pilot capability request (e.g. tool:browser) also
+      // rides the audit record for traceability; the scheduling copy is the
+      // top-level `requires` above, which Runner 0.15.0 reads for node
+      // selection and browser attach. Absent entirely when the job carries
+      // none.
       ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     },
   };

@@ -391,13 +391,13 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   );
   assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 
-  // NOT-1822: a capability requirement rides the wire only when the job
-  // carries one. The pinned Runner contract is a closed schema
-  // (`additionalProperties: false`, verified against the pinned package's
-  // validator): a top-level `requires` field is rejected at submit, so the
-  // requirement rides inside `audit` (stored verbatim, schema-valid) until a
-  // Runner release ships a top-level capability field. The gated wire job
-  // must therefore validate against the copied schema AND carry the request.
+  // NOT-1822/NOT-18xx: a capability requirement rides the wire only when the
+  // job carries one. The pinned Runner 0.15.0 contract (contract/SOURCE.md)
+  // ships a top-level `requires` field — the field Runner 0.15.0 reads for
+  // node selection and browser attach — so a gated UI developer job sends
+  // `tool:browser` top-level (the audit copy stays for traceability). The
+  // gated wire job must validate against the copied schema AND carry the
+  // request where Runner reads it.
   assert.equal("requires" in bare, false, "a job with no requirement carries no top-level requires key");
   assert.equal(
     (bare.audit as { requires?: string[] }).requires,
@@ -405,11 +405,45 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
     "a job with no requirement carries no audit requires"
   );
   const gated = toRunnerWireJob(baseDealerJob({ requires: ["tool:browser"] }));
-  assert.equal("requires" in gated, false, "the closed pinned schema admits no top-level requires field");
+  assert.deepEqual(
+    gated.requires,
+    ["tool:browser"],
+    "a gated UI developer job requests tool:browser top-level (the field Runner 0.15.0 reads for placement/browser attach)"
+  );
   assert.deepEqual(
     (gated.audit as { requires?: string[] }).requires,
     ["tool:browser"],
-    "a gated UI developer job requests tool:browser in its audit record"
+    "a gated UI developer job also keeps tool:browser in its audit record for traceability"
   );
   assert.ok(validate(gated), "the gated wire job validates against the pinned schema (no invalid_job rejection)");
+  // Same shape as Runner's own browser vector (contract fixture): top-level
+  // requires ["tool:browser"] on an edit job.
+  const browserVector = readVector("leader-browser-edit");
+  assert.deepEqual(
+    gated.requires,
+    browserVector.job.requires,
+    "the gated Dealer job's top-level requires matches the Runner leader-browser-edit contract vector"
+  );
+  assert.equal(gated.mode, "edit", "the gated job is an edit job (only requesting edit jobs receive the browser per the schema)");
+  // Placement against the Runner contract fixture inventory: per
+  // job.schema.json, a node satisfies `tool:browser` only by advertising
+  // the `browser` capability with a conforming v2 profile. Against
+  // contract/vectors/node-selection/enrolled-nodes.json the gated job is
+  // therefore eligible only on node-b and node-mac-1 — never node-old.
+  const enrolled = JSON.parse(
+    fs.readFileSync(path.join(contractDir, "vectors", "node-selection", "enrolled-nodes.json"), "utf8")
+  );
+  const eligibleForGated = enrolled.nodes
+    .filter((n: any) => n.report.profile.status === "conforms")
+    .filter((n: any) => (gated.requires as string[]).every((r: string) =>
+      r === "tool:browser"
+        ? n.report.capabilities.some((c: any) => c.name === "browser" || c.name === "tool:browser")
+        : n.report.capabilities.some((c: any) => c.name === r)
+    ))
+    .map((n: any) => n.nodeId);
+  assert.deepEqual(
+    eligibleForGated,
+    ["node-b", "node-mac-1"],
+    "against the Runner contract fixture, the gated job is placed only on nodes advertising the browser capability"
+  );
 });

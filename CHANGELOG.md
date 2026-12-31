@@ -4,6 +4,10 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+### Changes
+
+- Send `tool:browser` as the top-level Runner job `requires` for gated UI developer jobs (the field Runner 0.15.0 reads for node placement and browser attach), keeping the audit copy for traceability; non-UI jobs are unchanged.
+
 ## 1.13.1 — 2026-12-30
 
 Runner status polling matches the agent-runner v0.15.0 dispatcher
