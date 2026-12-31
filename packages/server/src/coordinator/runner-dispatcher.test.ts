@@ -473,7 +473,8 @@ before(() => {
       assert.ok(address && typeof address === "object");
       fakeDispatcherEndpoint = `127.0.0.1:${address.port}`;
       try {
-        const protocolMod = await import(/* @vite-ignore */ "@not-so-fat/agent-runner/protocol");
+        const protocolSpec = "@not-so-fat/agent-runner/protocol";
+        const protocolMod = (await import(/* @vite-ignore */ protocolSpec)) as any;
         if (typeof protocolMod?.PROTOCOL_VERSION === "string") fakeProtocolVersion = protocolMod.PROTOCOL_VERSION;
       } catch {
         // keep the pinned-version default

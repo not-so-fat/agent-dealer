@@ -32,7 +32,8 @@ const {
   runnerCliJobClient,
   setRunnerPollClientFactoryForTests,
 } = await import("./runner-spawn.js");
-const protocolMod = await import(/* @vite-ignore */ "@not-so-fat/agent-runner/protocol");
+const protocolSpec = "@not-so-fat/agent-runner/protocol";
+const protocolMod = (await import(/* @vite-ignore */ protocolSpec)) as any;
 
 const ENV_KEYS = [
   "AGENT_RUNNER_OWNER_ID",
