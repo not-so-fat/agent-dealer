@@ -1,5 +1,7 @@
 # agent-dealer data model — run artifacts
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries and interfaces.
+
 How plan, reasoning, results, and deliverables are stored per run.
 
 ## Storage pattern

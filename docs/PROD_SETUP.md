@@ -10,17 +10,7 @@ Issue workflows always shell out to **GitHub CLI** (draft PR create, checks, aut
 2. Prefer managed install at `~/.local/bin/agent-dealer` (`export PATH="$HOME/.local/bin:$PATH"`). Remove leftover `npm i -g agent-dealer` binaries under `/opt/homebrew/bin` (or similar) so an old global does not shadow 1.0.0+
 3. Confirm with `agent-dealer doctor` — GitHub must be green before kicking issues (Start refuses when `gh` is missing or auth is invalid)
 
-## Layout
-
-| | Development | Production |
-|---|-------------|------------|
-| Mode | `AGENT_DEALER_ENV=development` | `AGENT_DEALER_ENV=production` |
-| Env file | `~/.agent-dealer-dev/.env` | `~/.agent-dealer/.env` |
-| Data dir | `~/.agent-dealer-dev/` | `~/.agent-dealer/` |
-| API port | `3221` | `2221` |
-| Web port | `3222` | `2222` |
-
-`npm run dev` sets development mode. `npm run start` sets production mode.
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for port defaults, data directories and secrets.
 
 ## Bootstrap development
 

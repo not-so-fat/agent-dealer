@@ -60,7 +60,7 @@ An agent is not a growing fictional identity. An agent profile is reusable execu
 - exactly one required Agent Deck;
 - permissions and limits (model/effort/budget defaults).
 
-The GitHub repository lives on the **Issue**, not the Agent. Playbooks are chosen dynamically inside the pinned Deck; free-form external-memory refs are not an Agent field. Dealer owns managed clones and session worktrees under the execution root.
+See [ARCHITECTURE.md](../ARCHITECTURE.md#owns) for profile, repository and workspace responsibilities.
 
 Each worker session is temporary. Learning is promoted explicitly to Agent Deck playbooks, Lexicon, or another external memory system—not accumulated implicitly in the agent profile.
 
