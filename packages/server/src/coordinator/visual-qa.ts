@@ -126,14 +126,15 @@ export const BROWSER_TOOL_REQUIREMENT = "tool:browser";
  * Mirrors the `AGENT_DEALER_RUNNER_ENABLED` opt-in shape in runner-spawn.ts.
  *
  * Queue safety (repair): the flag is a host assertion, not a per-node check —
- * the pinned Runner cannot answer "which live nodes offer tool:browser", and
- * its closed contract carries no capability-request field at all (the
- * requirement rides `audit`, stored verbatim — see runner-spawn.ts), so the
- * request cannot queue-block a job on the pinned Runner. A future Runner
- * that honors capability requests still bounds the wait itself: a job every
- * node answers `never` for expires to terminal `failed: unschedulable` after
- * BLOCKED_EXPIRY_MS continuously blocked, which Dealer's existing policy
- * turns into a bounded infra retry and visible park — never an endless queue.
+ * the pinned Runner cannot answer "which live nodes offer tool:browser".
+ * The requirement now rides top-level `requires`, which Runner 0.15.0's node
+ * selection honors (see runner-spawn.ts), so a job sent when no browser node
+ * is enrolled queues rather than dispatching browser-less. The wait is still
+ * bounded: a job every node answers `never` for expires to terminal
+ * `failed: unschedulable` after BLOCKED_EXPIRY_MS continuously blocked, which
+ * Dealer's existing policy turns into a bounded infra retry and visible park
+ * — never an endless queue. The host sets the flag only when its Runner
+ * fleet includes a browser node.
  */
 export const BROWSER_PROVIDER_ENV = "AGENT_DEALER_BROWSER_PROVIDER";
 

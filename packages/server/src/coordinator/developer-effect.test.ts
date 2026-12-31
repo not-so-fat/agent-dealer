@@ -3792,6 +3792,63 @@ test("Runner unschedulable submit holds the issue for a human with Runner's reas
   assert.match(action!.reason, /no node can run claude_code with model fixture-x/, "Runner's reason is shown on the issue");
 });
 
+test("Runner below-minimum version rejection defers without needs_human or an infra attempt, then starts once a node is compatible", async () => {
+  const prevBase = process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+  const prevMax = process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+  process.env.DECK_OUTAGE_BACKOFF_BASE_MS = "10";
+  process.env.DECK_OUTAGE_BACKOFF_MAX_MS = "10";
+  try {
+    const issueId = await makeIssue({ maxInfraAttempts: 3 });
+    let compatible = false;
+    let spawns = 0;
+    const spawn: SpawnFn = async (input) => {
+      spawns += 1;
+      if (!compatible) throw new Error("unschedulable: runnerVersion 0.14.0 below minimum 0.15.0");
+      return commitingSpawn(input);
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub() }));
+    startWorkflow(issueId);
+    await pump(1);
+
+    const waiting = getIssue(issueId)!;
+    assert.notEqual(waiting.status, "needs_human", "a below-minimum fleet during a rollout must not park the issue");
+    assert.equal(waiting.status, "developing", "the issue keeps its queued/developing state");
+    assert.equal(waiting.infraAttempts, 0, "the transient rejection burns no infra attempt");
+    assert.match(waiting.currentIntent ?? "", /Waiting for a Runner node at >= 0\.15\.0/, "the waiting reason names the minimum version");
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.actionType === "policy_escalation").length,
+      0,
+      "no needs_human hold is opened"
+    );
+    assert.ok(
+      listWorkItemsForIssue(issueId).some((i) => i.kind === "developer" && i.status === "pending"),
+      "the same developer item is requeued for a backoff retry"
+    );
+
+    compatible = true;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && getIssue(issueId)!.status !== "reviewing") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await pump(1);
+    }
+
+    const started = getIssue(issueId)!;
+    assert.ok(spawns >= 2, "the submit is retried after the deferral");
+    assert.equal(started.status, "reviewing", "the developer session starts once the fleet is compatible");
+    assert.equal(started.infraAttempts, 0, "still no infra attempt spent after the successful start");
+    assert.equal(
+      listHumanActionsForIssue(issueId).filter((a) => a.actionType === "policy_escalation").length,
+      0,
+      "the issue never reached needs_human"
+    );
+  } finally {
+    if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;
+    if (prevMax === undefined) delete process.env.DECK_OUTAGE_BACKOFF_MAX_MS;
+    else process.env.DECK_OUTAGE_BACKOFF_MAX_MS = prevMax;
+  }
+});
+
 test("NOT-225: the worker.failed timeline event for a developer spawn throw carries the 'could not start' reason", async () => {
   const issueId = await makeIssue();
   const throwingSpawn: SpawnFn = async () => {

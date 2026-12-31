@@ -364,6 +364,55 @@ export function isRunnerUnschedulableReason(reason: string | null | undefined): 
   );
 }
 
+/**
+ * A rollout transient, distinct from the NOT-1414 hold above: every live
+ * node is briefly below Runner's minimum version (e.g. the VPS node draining
+ * a running job before it restarts onto the new Runner, while the Macs still
+ * report the old version). The fleet becomes compatible on its own when the
+ * rollout lands, so the issue waits and retries instead of parking on
+ * needs_human. Matches Runner's `runnerVersion <current> below minimum
+ * <minimum>` explanation on an otherwise-unschedulable rejection — but only
+ * when that condition is the complete scheduling explanation. A mixed reason
+ * (e.g. `no host match; runnerVersion … below minimum …`) is not resolved by
+ * upgrading Runner, so it keeps the NOT-1414 hold.
+ */
+const RUNNER_VERSION_BELOW_MINIMUM_RE =
+  /^runner\s*version\s*[:=]?\s*v?(\d+(?:\.\d+)+)?\s*below minimum\s+(?:required\s+(?:version\s+)?)?v?(\d+(?:\.\d+)+)\.?$/i;
+
+export interface RunnerVersionBelowMinimum {
+  currentVersion: string | null;
+  minimumVersion: string;
+}
+
+export function runnerVersionBelowMinimum(
+  reason: string | null | undefined
+): RunnerVersionBelowMinimum | null {
+  if (!isRunnerUnschedulableReason(reason)) return null;
+  // Classify the complete explanation after the `unschedulable:` code, not a
+  // substring: an extra clause (host mismatch, missing capability, …) means a
+  // Runner upgrade alone cannot schedule this attempt.
+  const explanation = reason!
+    .slice(
+      reason!.startsWith(RUNNER_UNSCHEDULABLE_REASON_PREFIX)
+        ? RUNNER_UNSCHEDULABLE_REASON_PREFIX.length
+        : "unschedulable:".length
+    )
+    .trim();
+  const match = RUNNER_VERSION_BELOW_MINIMUM_RE.exec(explanation);
+  if (!match) return null;
+  return { currentVersion: match[1] ?? null, minimumVersion: match[2]! };
+}
+
+/** Operator-visible wait text naming the minimum Runner version awaited, or null when not this transient. */
+export function runnerVersionBelowMinimumWaitReason(
+  reason: string | null | undefined
+): string | null {
+  if (typeof reason !== "string") return null;
+  const hit = runnerVersionBelowMinimum(reason);
+  if (!hit) return null;
+  return `Waiting for a Runner node at >= ${hit.minimumVersion} — ${reason.trim()}`;
+}
+
 function runnerUnschedulableHoldReason(reason: string): string {
   return `${reason} Runner cannot schedule this attempt on any node for its runtime; holding for a human instead of retrying it.`;
 }
@@ -559,6 +608,12 @@ export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLi
       // NOT-1414: an unschedulable Runner submit holds immediately — no
       // retry can change which nodes exist.
       const reason = infraFailureReason(outcome);
+      // A below-minimum Runner fleet is a rollout transient: wait and retry
+      // on backoff (commands.ts deferral) instead of the NOT-1414 hold.
+      const versionWait = runnerVersionBelowMinimumWaitReason(reason);
+      if (versionWait) {
+        return { next: "defer_work", reason: versionWait };
+      }
       if (isRunnerUnschedulableReason(reason)) {
         return {
           next: "human_action",
@@ -908,6 +963,13 @@ export function routeReviewerOutcome(
           ? (outcome.reason ??
             "Reviewer session failed, timed out, its worktree checkout failed, or its output was unparseable.")
           : (outcome.reason ?? "Review publication to GitHub failed.");
+      // A below-minimum Runner fleet is a rollout transient: wait and retry
+      // on backoff (commands.ts deferral) instead of the NOT-1414 hold.
+      const versionWait =
+        outcome.kind === "session_failed" ? runnerVersionBelowMinimumWaitReason(reason) : null;
+      if (versionWait) {
+        return { next: "defer_work", reason: versionWait };
+      }
       // NOT-1414: same unschedulable hold as the developer route.
       if (outcome.kind === "session_failed" && isRunnerUnschedulableReason(reason)) {
         return {
