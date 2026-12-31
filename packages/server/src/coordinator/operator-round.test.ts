@@ -1473,6 +1473,20 @@ test("NOT-1802: a report whose only unavailable command is the browser probe hol
     "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 dist/index.html",
     "chromium --headless --screenshot /tmp/dealer-visual-probe.png --window-size=1440,900 ./dist/index.html",
     "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 example.com/board",
+    // Real-app URL reusing the probe output path: never a probe, even when
+    // the command also runs the about:blank probe (chained or extra target).
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 http://localhost:5173/board",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 about:blank http://127.0.0.1:5173/board",
+    // Target shapes with no scheme/path marks that a target-like heuristic
+    // used to let through beside about:blank: a plain word, a shell
+    // variable, a --url= flag value, a target before the flags, and a real
+    // capture chained after the probe. Any positional other than
+    // about:blank is a real target — fail closed.
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 about:blank board",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 about:blank $APP_URL",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=1440,900 --url=example.com/board about:blank",
+    "chromium dist/index.html --headless --screenshot=/tmp/dealer-visual-probe.png about:blank",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png about:blank && chromium --headless --screenshot=/tmp/dealer-visual-probe.png board",
   ]) {
     const decision = evaluate(unavailableReport([{ command: realCapture, summary: realSummary }]), {
       acceptanceCriteria: criterion,
@@ -1504,6 +1518,26 @@ test("NOT-1802: a report whose only unavailable command is the browser probe hol
     assert.match(spaced.question, /1440x900/);
     assert.doesNotMatch(spaced.question, /chromium --headless/);
     assert.doesNotMatch(spaced.question, /dealer-visual-probe/);
+  }
+  // Probe variants builders plausibly run stay probes: space-separated
+  // numeric flag values, a redirect, an env prefix with a space-separated
+  // --user-data-dir, and the quoted resolved-shell binary path.
+  for (const probeVariant of [
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size 800,600 about:blank",
+    "chromium --headless --screenshot=/tmp/dealer-visual-probe.png --virtual-time-budget 5000 about:blank 2>/dev/null",
+    "FOO=bar chromium --headless --user-data-dir /tmp/profile --screenshot=/tmp/dealer-visual-probe.png about:blank",
+    "'/home/jane doe/.cache/ms-playwright/chromium_headless_shell-1260/chrome-headless-shell-linux64/chrome-headless-shell' --headless --no-sandbox --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank",
+  ]) {
+    const variant = evaluate(unavailableReport([{ command: probeVariant, summary: "chromium binary is not installed" }]), {
+      acceptanceCriteria: criterion,
+    });
+    assert.equal(variant.kind, "hold", probeVariant);
+    if (variant.kind === "hold") {
+      assert.match(variant.question, /1440x900/, `probe variant holds naming viewports: ${probeVariant}`);
+      assert.doesNotMatch(variant.question, /chromium --headless/);
+      assert.doesNotMatch(variant.question, /dealer-visual-probe/);
+      assert.ok(variant.question.includes(HEAD));
+    }
   }
 });
 
