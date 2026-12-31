@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.13.1 — 2026-12-30
+
+Runner status polling matches the agent-runner v0.15.0 dispatcher
+
+### Changes
+
+- Move the agent-runner pin to v0.15.0 so the status poll matches the dispatcher (#481)
+
 ## 1.13.0 — 2026-12-30
 
 Runner status is polled in-process, Runner screenshots reach the reviewer, and cancelled checks rerun instead of being repaired
