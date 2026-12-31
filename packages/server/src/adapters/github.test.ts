@@ -13,12 +13,15 @@ import {
   pollPrChecks,
   pollPrChecksDetailed,
   baseRefHasPullRequestWorkflow,
+  baseWorkflowScan,
   workflowHasPullRequestTrigger,
   createGithubAdapter,
   fetchChecksFailureEvidence,
   sanitizeCiText,
   sanitizeUrl,
   extractActionsRunId,
+  classifyChecksFailure,
+  isInterruptedCheckConclusion,
   buildFailureExcerpt,
   formatChecksFailureDetails,
   CHECKS_EVIDENCE_MAX_EXCERPT_CHARS,
@@ -59,7 +62,31 @@ test("summarizeChecks: empty rollup is none, any failure wins over pending, pend
   assert.equal(summarizeChecks([{ state: "success" }, { state: "success" }]), "success");
   assert.equal(summarizeChecks([{ state: "success" }, { status: "in_progress" }]), "pending");
   assert.equal(summarizeChecks([{ conclusion: "failure" }, { status: "in_progress" }]), "failure");
-  assert.equal(summarizeChecks([{ conclusion: "cancelled" }]), "failure");
+  assert.equal(summarizeChecks([{ conclusion: "cancelled" }]), "interrupted");
+});
+
+test("NOT-1845: cancelled/timed_out read as interrupted, never as a code failure", () => {
+  assert.equal(isInterruptedCheckConclusion("cancelled"), true);
+  assert.equal(isInterruptedCheckConclusion("TIMED_OUT"), true);
+  assert.equal(isInterruptedCheckConclusion("failure"), false);
+  // Both interrupted conclusions, alone or beside green checks, are interrupted.
+  assert.equal(summarizeChecks([{ conclusion: "timed_out" }]), "interrupted");
+  assert.equal(summarizeChecks([{ conclusion: "success" }, { conclusion: "cancelled" }]), "interrupted");
+  assert.equal(
+    summarizeChecks([{ conclusion: "cancelled" }, { conclusion: "timed_out" }]),
+    "interrupted"
+  );
+  // A genuine failure anywhere still wins; still-running checks still win over interrupted.
+  assert.equal(summarizeChecks([{ conclusion: "cancelled" }, { conclusion: "failure" }]), "failure");
+  assert.equal(summarizeChecks([{ conclusion: "cancelled" }, { status: "in_progress" }]), "pending");
+});
+
+test("NOT-1845: classifyChecksFailure splits interrupted-only failures from genuine ones", () => {
+  assert.equal(classifyChecksFailure([{ conclusion: "cancelled" }]), "interrupted");
+  assert.equal(classifyChecksFailure([{ conclusion: "cancelled" }, { conclusion: "timed_out" }]), "interrupted");
+  assert.equal(classifyChecksFailure([{ conclusion: "failure" }]), "genuine");
+  assert.equal(classifyChecksFailure([{ conclusion: "cancelled" }, { conclusion: "failure" }]), "genuine");
+  assert.equal(classifyChecksFailure([]), null);
 });
 
 test("NOT-1106: summarizeChecks never calls an all-skipped/neutral rollup success, and fails closed on an unrecognized conclusion", () => {
@@ -352,6 +379,31 @@ test("NOT-1106: pollPrChecksDetailed returns skipped terminally on the first all
   assert.equal(reads, 1);
 });
 
+test("NOT-1845: pollPrChecksDetailed stops terminally on an interrupted snapshot but still reports failure", async () => {
+  let reads = 0;
+  const adapter: GithubAdapter = {
+    viewPr: async () => null,
+    createDraftPr: async () => ({ ok: false, reason: "unused", noCommits: false }),
+    checksSnapshot: async () => {
+      reads++;
+      return "interrupted";
+    },
+    publishReview: async () => ({ ok: false, reason: "unused" }),
+  };
+  const detail = await pollPrChecksDetailed(adapter, { cwd: "/x", timeoutMs: 1000, intervalMs: 5000 });
+  // Existing poll callers keep their collapsed contract (`failure`); the detail
+  // carries the interrupted distinction for the rerun routing above the poll.
+  assert.deepEqual(detail, { result: "failure", lastSnapshot: "interrupted", aborted: false });
+  assert.equal(reads, 1);
+  assert.equal(await pollPrChecks(fakeAdapter(["interrupted"]), { cwd: "/x", timeoutMs: 1000, intervalMs: 5 }), "failure");
+});
+
+test("NOT-1845: rerunWorkflowRun shells out to `gh run rerun <id>`", async () => {
+  const rerun = queuedExec([{ stdout: "" }]);
+  await createGithubAdapter(rerun.exec).rerunWorkflowRun!({ cwd: "/repo", runId: "424242" });
+  assert.deepEqual(rerun.calls[0], ["run", "rerun", "424242"]);
+});
+
 test("pollPrChecks requires none to be read twice in a row before concluding no checks are configured", async () => {
   // A single "none" read (Actions hasn't created its check runs yet) must NOT resolve.
   const result = await pollPrChecks(fakeAdapter(["none", "pending", "none", "none"]), {
@@ -482,6 +534,12 @@ test("NOT-311: baseRefHasPullRequestWorkflow reads the base ref tree, false with
     assert.equal(await baseRefHasPullRequestWorkflow(pushOnly.repo, "main"), false);
     assert.equal(await baseRefHasPullRequestWorkflow(bare.repo, "main"), false);
     assert.equal(await baseRefHasPullRequestWorkflow(bare.repo, "no-such-branch"), null);
+    // NOT-1825: the scan distinguishes zero workflows from workflows that
+    // exist but never trigger on pull_request (both read false above).
+    assert.deepEqual(await baseWorkflowScan(withCi.repo, "main"), { workflowCount: 1, hasPullRequestWorkflow: true });
+    assert.deepEqual(await baseWorkflowScan(pushOnly.repo, "main"), { workflowCount: 1, hasPullRequestWorkflow: false });
+    assert.deepEqual(await baseWorkflowScan(bare.repo, "main"), { workflowCount: 0, hasPullRequestWorkflow: false });
+    assert.equal(await baseWorkflowScan(bare.repo, "no-such-branch"), null);
   } finally {
     for (const { repo, remote } of [withCi, pushOnly, bare]) {
       fs.rmSync(repo, { recursive: true, force: true });
@@ -579,6 +637,67 @@ test("NOT-252: multiple failed checks in one run share a single log fetch; disti
   );
   assert.match(evidence.excerpt, /boom/);
   assert.match(evidence.excerpt, /nit/);
+});
+
+test("NOT-1845: a genuine failure beyond the tenth failed check is genuine, not interrupted, and its log is fetched", async () => {
+  // Ten cancelled checks fill the diagnostic cap before a genuine failure:
+  // classifying only the capped list would call this "interrupted" and rerun
+  // or hold instead of repairing with the genuine failure's log.
+  const cancelled = Array.from({ length: 10 }, (_, i) => actionsCheck(`cancelled-${i}`, "CANCELLED", "777"));
+  const { exec, calls } = queuedExec([
+    { stdout: prViewWithRollup([...cancelled, actionsCheck("build", "FAILURE", "888")]) },
+    { stdout: "build failed\nError: genuine boom\n" },
+    { stdout: "" },
+  ]);
+  const evidence = await fetchChecksFailureEvidence(exec, {
+    cwd: "/repo",
+    number: 42,
+    expectedHeadSha: HEAD_SHA,
+    prNumber: 42,
+  });
+  assert.ok(evidence);
+  assert.equal(evidence.failureKind, "genuine", "the full failed rollup classifies before the ten-check diagnostic cap");
+  assert.equal(evidence.failedChecks.length, 10, "diagnostic details stay capped at ten");
+  assert.equal(evidence.failedChecks[0]?.name, "build", "the genuine failure survives the cap");
+  assert.equal(evidence.failedChecks[0]?.conclusion, "failure");
+  assert.deepEqual(calls.filter((c) => c[0] === "run")[0], ["run", "view", "888", "--log-failed"]);
+  assert.match(evidence.excerpt, /genuine boom/);
+  assert.match(evidence.details, /genuine boom/);
+});
+
+test("NOT-1845: interrupted runs beyond the ten-check diagnostic cap still surface as rerun targets with their attempt", async () => {
+  // Eleven cancelled checks across two Actions runs: the eleventh (run 888,
+  // attempt 3, completed at a known time) falls outside the ten-check
+  // diagnostic cap, but it is still a rerun target — capping the targets
+  // with the diagnostics left run 888 cancelled forever while the marker
+  // for run 777 held the observation as CI infrastructure.
+  const cancelled = Array.from({ length: 10 }, (_, i) =>
+    actionsCheck(`cancelled-${i}`, "CANCELLED", "777", { completedAt: "2026-11-15T18:01:00Z" })
+  );
+  const late = actionsCheck("late-jobs", "CANCELLED", "888", {
+    detailsUrl: "https://github.com/o/r/actions/runs/888/attempts/3/job/4242",
+    completedAt: "2026-11-15T18:05:00Z",
+  });
+  const { exec } = queuedExec([{ stdout: prViewWithRollup([...cancelled, late]) }, { stdout: "" }]);
+  const evidence = await fetchChecksFailureEvidence(exec, {
+    cwd: "/repo",
+    number: 42,
+    expectedHeadSha: HEAD_SHA,
+    prNumber: 42,
+  });
+  assert.ok(evidence);
+  assert.equal(evidence.failureKind, "interrupted");
+  assert.equal(evidence.failedChecks.length, 10, "diagnostic details stay capped at ten");
+  assert.deepEqual(
+    evidence.interruptedRuns,
+    [
+      { runId: "777", attempt: 1, completedAt: "2026-11-15T18:01:00Z" },
+      { runId: "888", attempt: 3, completedAt: "2026-11-15T18:05:00Z" },
+    ],
+    "rerun targets come from the full rollup: both runs, with the attempt each was cancelled on"
+  );
+  const lateCheck = evidence.failedChecks.find((c) => c.runId === "888");
+  assert.equal(lateCheck, undefined, "the eleventh check is diagnostic-capped out of failedChecks");
 });
 
 test("NOT-252: head mismatch yields no enrichment and fetches no logs", async () => {

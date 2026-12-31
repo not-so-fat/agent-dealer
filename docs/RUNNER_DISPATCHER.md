@@ -4,13 +4,21 @@ Dealer attempts are submitted **directly to the agent-runner dispatcher** —
 Agent Deck has no `/api/runner/jobs` route (loopback `:1110` answers 404), so
 the configured-Runner transport (`runnerCliJobClient` in
 `packages/server/src/coordinator/runner-spawn.ts`) drives the installed
-`agent-runner` CLI:
+`agent-runner` CLI for submit/cancel and polls status in-process over
+loopback HTTP (NOT-1838):
 
-| Dealer operation | CLI command |
+| Dealer operation | Transport |
 | --- | --- |
-| submit | `agent-runner submit --job <file>` |
-| cursor status / poll | `agent-runner status <runId> --cursor <v1 cursor>` |
-| cancel | `agent-runner cancel <runId>` |
+| submit | `agent-runner submit --job <file>` (CLI) |
+| cursor status / poll | in-process `job.resume` RPC (`createSubmitClient` + `createHttpTransport`) |
+| cancel | `agent-runner cancel <runId>` (CLI) |
+
+The in-process poll is sound only because Dealer's
+`@not-so-fat/agent-runner` dependency is pinned to the same commit
+agent-box deploys (v0.15.0, `0ca8994…`): the bundled client validates
+snapshots/events with its own protocol schemas. A dispatcher answering
+with a foreign protocol envelope version fails with the named
+`runner_protocol_mismatch` error, never a silent queue wait.
 
 The job JSON is written to a private (`0600`) temp file and passed by path in
 an argv array — never through a shell string — and removed after the call.
@@ -104,7 +112,7 @@ itself carries no owner/grant fields — see Job contract v2 above):
 | `AGENT_RUNNER_ACCOUNT_ID` | no | Forwarded to the CLI child environment when set; the v2 job carries no account field. |
 | `AGENT_RUNNER_DISPATCHER` | no | Dispatcher endpoint (`host:port`); CLI default `127.0.0.1:2210`. |
 | `AGENT_DEALER_RUNNER_BIN` | no | Path to the `agent-runner` executable (default: `agent-runner` on `PATH`, overridable same-named `AGENT_RUNNER_BIN`). |
-| `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS` | no | Runner CLI poll cadence in milliseconds, per active attempt (see Polling cadence). Default `2000`; invalid (non-numeric, non-finite, or non-positive) values fall back to the default. |
+| `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS` | no | Runner poll cadence in milliseconds, per active attempt (see Polling cadence). Default `2000`; invalid (non-numeric, non-finite, or non-positive) values fall back to the default. |
 | `AGENT_DEALER_RUNNER_REMOTE_URL` | no | Remote URL the coordinator resolves the pushed temp-ref head from (`git ls-remote`). Defaults to `https://github.com/<owner>/<repo>.git` for the job's canonical repo; set only for fixtures/non-GitHub remotes (operator configuration, never job data). |
 
 Missing owner/grant configuration **fails closed before any submission**
@@ -116,8 +124,9 @@ ambient coordinator secrets are never forwarded.
 ## Polling cadence
 
 While an attempt is active, Dealer polls the dispatcher by cursor
-(`agent-runner status <runId> --cursor <v1 cursor>` — a CLI process spawn per
-poll). The cadence defaults to **2000 ms** per active attempt
+in-process (`job.resume` over loopback HTTP from one long-lived submit
+client — no CLI process per poll since NOT-1838). The cadence defaults
+to **2000 ms** per active attempt
 (`DEFAULT_RUNNER_POLL_INTERVAL_MS`, NOT-1391; previously a hard-coded
 250 ms) and can be configured with `AGENT_DEALER_RUNNER_POLL_INTERVAL_MS`
 (milliseconds; unset, non-numeric, non-finite, or non-positive values fall
@@ -223,7 +232,8 @@ polling: the reason is read from the status polls Dealer already makes.
 ## Unavailable-dispatcher behavior
 
 With a Runner configured there is **no local spawn fallback**. With the dispatcher unreachable
-(binary missing, endpoint down, CLI transport failure), submit/poll surface
+(binary missing for submit/cancel, endpoint down or unreachable for the
+in-process poll), submit/poll surface
 as transient errors and the existing attempt state machine keeps retrying
 the *same* deterministic job id — identity, cursor, and the full
 deterministic job are persisted before dispatch, so a restart resumes by
@@ -287,6 +297,17 @@ coordinator's marked merge imports only once its resolution is marker-free.
 The absent-temp-ref idempotent re-import (real branch already at the expected
 head after a crash) runs the same marker verification before accepting, so a
 real branch pinned at the marked merge can never be accepted unverified.
+NOT-1847: a gated UI developer attempt's screenshots return on this same
+temp ref as one transport commit on top of its final code commit,
+containing only `.agent-dealer-visual-qa/` PNGs (the Runner temp-ref
+contract directs the worker to make it; the Visual QA receipt names the
+code HEAD beneath it). At import the coordinator strips that transport
+commit — the branch head is the code commit and its tree carries no
+visual path — and extracts the PNGs into the worktree's transient visual
+dir for receipt validation and reviewer staging. Visual paths committed
+inside code commits refuse the import rather than publish. A verified
+receipt naming a PNG the transport did not carry degrades to the
+explicit remote `unavailable` receipt.
 
 ## Runtime selection
 
@@ -354,13 +375,14 @@ never queue silently.
 `packages/server/src/coordinator/runner-real-outcomes.test.ts` drives
 Dealer's production developer/reviewer effects through the coordinator
 tick — each row's `deps.spawn` is the production remote transport
-(`createRemoteSpawn` over `runnerCliJobClient` + the `agent-runner` CLI)
+(`createRemoteSpawn` over `runnerCliJobClient`: CLI submit/cancel,
+in-process HTTP status poll — the fixture wraps the CLI bin and asserts
+zero `status` spawns across all rows)
 submitting Dealer's real v2 jobs into the **real** pinned
 agent-runner dispatcher and node — the `@not-so-fat/agent-runner`
-dependency pinned at `610a01a7083366544926a8fb27e85cf89783e8df`
-(agent-runner NOT-1451 #93; contains #74 contract v2, #78 eligibility,
-#79 failure codes and self-contained placement — the same commit as
-`contract/SOURCE.md`)
+dependency pinned at `0ca8994dce378d776f8853516443685de74c8614`
+(agent-runner v0.15.0, the commit agent-box pins; NOT-1838 moved the pin
+from v0.8.0 — the same commit as `contract/SOURCE.md`)
 — with only the agent CLI (`claude`) stubbed on `PATH`, emitting native
 stream-json records and doing real git work in the node's real
 checkout. Each row captures the `DeveloperOutcome`/`ReviewerOutcome`

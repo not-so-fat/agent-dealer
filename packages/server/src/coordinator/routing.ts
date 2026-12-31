@@ -65,6 +65,11 @@ export type DeveloperOutcome =
    * The worktree is left as it was (`path`) and `logPath` points at the normalized session log. */
   | { kind: "muse_cron_used"; reason: string; path?: string; logPath?: string }
   | { kind: "checks_failed"; details?: string; operatorReport?: OperatorReportEnvelope }
+  /** NOT-1845: CI was interrupted (cancelled/timed out) on this head and the
+   * one allowed rerun is spent (or impossible) — a CI-infrastructure hold for
+   * a human. Never spends ci_attempts or a developer round: there is no code
+   * verdict to repair. `reason` names the infrastructure cause and the run link. */
+  | { kind: "checks_interrupted"; reason: string; headSha: string; prNumber: number; runUrl?: string }
   /** NOT-311: CI still queued/running (or not yet registered) at the poll timeout.
    * The developer session ended cleanly, so this never spends an infra attempt — the
    * item waits on backoff and re-polls. `waitStartedAt` is the first poll's start,
@@ -539,6 +544,12 @@ export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLi
         reason: `CI checks still failing after ${spent} repair attempts (limit ${max}). ${base}`,
       };
     }
+    case "checks_interrupted":
+      // NOT-1845: interrupted CI (cancelled/timed out again on the same head,
+      // or a rerun that could not be requested) is infrastructure, not a code
+      // failure — hold for a human with the run link, spending neither
+      // ci_attempts nor a developer round.
+      return { next: "human_action", actionType: "policy_escalation", reason: outcome.reason };
     case "session_failed":
     case "timed_out": {
       // Same infra budget as above, plus NOT-147: empty tip after N timeout/crashes → human

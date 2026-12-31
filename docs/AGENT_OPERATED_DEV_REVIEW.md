@@ -1,5 +1,7 @@
 # Agent-operated Dev-review happy path (NOT-79)
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries and interfaces.
+
 The exact, minimal CLI/API sequence for a fresh operator or coding agent to drive one
 `dev_reviewer_v1` issue from creation through `done`, without opening the dashboard. This
 is the supported happy path — it is exercised end to end by

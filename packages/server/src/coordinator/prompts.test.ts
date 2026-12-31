@@ -543,12 +543,13 @@ test("NOT-303: museDeveloper prompt names the pre-installed headless shell when 
 });
 
 // NOT-381: non-Muse runtimes attempt in-session browser verification instead of
-// the old blanket no-browser assumption — the prompt carries the bounded probe,
-// the real-app requirement, the default viewports, and the receipt format.
+// the old blanket no-browser assumption — the prompt carries the node browser
+// tools, the real-app requirement, the default viewports, and the receipt format.
 test("NOT-381: a non-Muse developer prompt carries the capable-runtime visual-QA section", () => {
   const prompt = buildDeveloperPrompt({ taskSnapshot, round: 1, deckId: "deck-1", worktreePath: "/wt" });
   assert.match(prompt, /## Visual QA \(in-session browser verification\)/);
-  assert.match(prompt, /ONE bounded capability probe/);
+  assert.match(prompt, /browser_navigate/);
+  assert.match(prompt, /browser_take_screenshot/);
   assert.match(prompt, /REAL backend and frontend/);
   assert.match(prompt, /1440x900/);
   assert.match(prompt, /390x800/);
@@ -582,7 +583,7 @@ test("NOT-381: runtime policy keeps Muse behavior and gives capable runtimes the
         runtime,
       });
       assert.match(prompt, /## Visual QA \(in-session browser verification\)/, runtime);
-      assert.match(prompt, /ONE bounded capability probe/, runtime);
+      assert.match(prompt, /browser_navigate/, runtime);
       assert.doesNotMatch(prompt, /RegisterApplication/);
       // NOT-1256: Ember Dev is claude_code (on Meta's muse-ember-1.1), so it gets the full
       // capable-runtime section from visual-qa.ts verbatim — not the Muse preflight.

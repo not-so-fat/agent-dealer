@@ -1,8 +1,7 @@
-# AGENTS.md
+Read [ARCHITECTURE.md](ARCHITECTURE.md) first for boundaries, interfaces and deployment.
 
-Agent-dealer is the issue queue and execution control plane for coding
-agents. [`CONTEXT.md`](CONTEXT.md) describes the system; this file is
-the short list of rules agents must not break.
+See [CONTEXT.md](CONTEXT.md) for vocabulary and [Development](README.md#development)
+for local setup. Run `npm run build` to build all packages.
 
 ## Testing
 

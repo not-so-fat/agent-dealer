@@ -6,7 +6,7 @@
 // a Dealer-tracked blocker only on dealer `done`, deliberately ignoring Linear's Done).
 //
 // This module is the bounded read that closes that gap: when a close/abort resolution
-// lands on an issue that has a PR number, the caller asks GitHub for that PR's state
+// lands, the caller checks the recorded PR or looks up the issue branch on GitHub
 // first. MERGED upgrades the close to `done` (landed); anything else — open,
 // closed-unmerged, no PR, or unreadable — keeps today's `closed`. An unreadable state
 // (gh error, timeout, unresolvable checkout) NEVER guesses `done`: it fails closed to
@@ -15,6 +15,9 @@
 // The check runs outside any DB transaction (async, like finalizeAutoMerge's `gh`
 // merge) and is hard-bounded so a hung `gh` cannot stall the HTTP response behind it.
 
+import type { Issue } from "@agent-dealer/shared";
+import { developerBranchName } from "./branch-progress.js";
+import { readRemote } from "./remote-pr.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolveAutoMergeCwd, GH_MERGE_TIMEOUT_MS } from "./auto-merge.js";
@@ -82,4 +85,44 @@ export async function externalMergeStateForIssue(issue: {
   } catch {
     return "unknown";
   }
+}
+
+export interface ExternalMergeCheck {
+  externalMergeState?: ExternalMergeState;
+  externalMergePrNumber?: number | null;
+  discoveredPr?: { repo: string; branch: string; baseBranch: string; prNumber: number; prUrl: string };
+}
+
+/** An operator can publish and merge before Dealer records the number. Query PR
+ * history, which survives deletion of the head ref, just as startup recovery does. */
+export async function checkExternalMerge(issue: Issue): Promise<ExternalMergeCheck> {
+  if (issue.prNumber != null) {
+    return {
+      externalMergePrNumber: issue.prNumber,
+      externalMergeState: await externalMergeStateForIssue(issue),
+    };
+  }
+  const remote = await readRemote(issue);
+  if (remote.kind !== "pr") return {};
+  const { pr } = remote;
+  const branch = developerBranchName(issue);
+  if (
+    pr.state !== "MERGED" || pr.headRefName !== branch || pr.baseRefName !== issue.baseBranch ||
+    pr.isCrossRepository !== false || !Number.isSafeInteger(pr.number) || pr.number <= 0 ||
+    !pr.url || !pr.mergedAt || !(Date.parse(pr.mergedAt) >= Date.parse(issue.createdAt))
+  ) return {};
+  return {
+    externalMergeState: "merged",
+    externalMergePrNumber: pr.number,
+    discoveredPr: { repo: issue.repo, branch, baseBranch: issue.baseBranch, prNumber: pr.number, prUrl: pr.url },
+  };
+}
+
+/** Recheck identity after the async read. Persist only with the terminal transition. */
+export function matchingDiscovery(issue: Issue, check?: ExternalMergeCheck) {
+  const pr = check?.discoveredPr;
+  if (!pr || issue.prNumber != null || issue.repo !== pr.repo ||
+      developerBranchName(issue) !== pr.branch || issue.baseBranch !== pr.baseBranch ||
+      (issue.prUrl && issue.prUrl !== pr.prUrl)) return undefined;
+  return { branch: pr.branch, prNumber: pr.prNumber, prUrl: pr.prUrl };
 }

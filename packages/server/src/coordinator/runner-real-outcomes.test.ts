@@ -4,10 +4,10 @@
 // parameterized scenario drives Dealer's real v2 jobs through the REAL
 // agent-runner dispatcher and the REAL Runner node (both from the pinned
 // dependency `@not-so-fat/agent-runner` — contract/SOURCE.md's commit
-// 610a01a7083366544926a8fb27e85cf89783e8df, agent-runner NOT-1451 #93,
-// which contains #74 contract v2, #78 eligibility, #79 failure
-// codes/completion and self-contained placement), with only the agent
-// CLI (`claude`) stubbed on PATH.
+// 0ca8994dce378d776f8853516443685de74c8614, agent-runner v0.15.0, the
+// commit agent-box pins; NOT-1838 moved the pin from v0.8.0 so Dealer's
+// in-process status poll speaks the deployed dispatcher's protocol),
+// with only the agent CLI (`claude`) stubbed on PATH.
 // The stub emits the CLI's native stream-json records and performs real
 // git work in the node's REAL workspace checkout (the production
 // WorkspacePreparer clones the fixture bare remote and fenced-pushes
@@ -15,7 +15,10 @@
 //
 // Dealer side is production code throughout: `toRunnerWireJob` (inside
 // `runnerCliJobClient`), the real `agent-runner` CLI bin for
-// submit/status/cancel, `createRemoteSpawn`'s terminal reading, the
+// submit/cancel (the status poll is in-process HTTP since NOT-1838 —
+// the wrapper bin below logs every CLI argv so the fixture can assert
+// zero `status` spawns while events still arrive), `createRemoteSpawn`'s
+// terminal reading, the
 // base-pin publish, the effects' classification order (lost → setup
 // failure → usage cap → exit code → import → commitsAhead/no_pr), and
 // `importSpawnedRunnerRef`'s fence (descendant + conflict markers)
@@ -51,6 +54,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
+import { roleCeiling, BUILTIN_AGENT_CLAUDE_ID } from "@agent-dealer/shared";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-real-outcomes-"));
 process.env.AGENT_DEALER_HOME = path.join(scratch, "dealer-home");
@@ -75,10 +80,12 @@ process.env.AGENT_DEALER_SKIP_LIVE_PROBE = "1";
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
+const { createWorkerSession } = await import("../repository/worker-sessions.js");
 const {
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   publishRunnerBasePin,
+  readRunnerState,
   runnerCliJobClient,
 } = await import("./runner-spawn.js");
 const { runDeveloperEffect } = await import("./developer-effect.js");
@@ -120,8 +127,8 @@ async function pump(max = 1): Promise<void> {
   }
 }
 
-/** Pinned Runner commit (contract/SOURCE.md): #74 + #78 + #79 + NOT-1451 placement. */
-const PINNED_RUNNER_COMMIT = "610a01a7083366544926a8fb27e85cf89783e8df";
+/** Pinned Runner commit (contract/SOURCE.md): v0.15.0, the agent-box pin. */
+const PINNED_RUNNER_COMMIT = "0ca8994dce378d776f8853516443685de74c8614";
 const DECK_UUID = "11111111-2222-4333-8444-555555555555";
 const LEADER = "fixture";
 const REPO = "acme/app";
@@ -155,6 +162,15 @@ let stubBinDir = "";
 let scenarioFile = "";
 let recordFile = "";
 let nodeScriptPath = "";
+/** NOT-1838: every argv the production CLI client spawns, one per line. */
+let cliArgvLog = "";
+function cliStatusInvocations(): string[] {
+  if (!cliArgvLog || !fs.existsSync(cliArgvLog)) return [];
+  return fs
+    .readFileSync(cliArgvLog, "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("status "));
+}
 const savedEnv: Record<string, string | undefined> = {};
 const RUNNER_ENV_KEYS = [
   "AGENT_DEALER_RUNNER_BIN",
@@ -265,6 +281,17 @@ function writeStubClaude(): void {
     '      say({ type: "assistant", message: { content: [{ type: "text", text: "Working." }] }, session_id: "fixture-session" });',
     "      await new Promise((r) => setTimeout(r, 20000));",
     "      return 0; }",
+    '    case "hold": {',
+    "      init();",
+    "      const chunks = sc.chunks ?? 3;",
+    "      const iv = sc.intervalMs ?? 2000;",
+    "      for (let i = 0; i < chunks; i++) {",
+    '        say({ type: "assistant", message: { content: [{ type: "text", text: "chunk-" + i + "\\n" }] }, session_id: "fixture-session" });',
+    "        if (i < chunks - 1 || sc.tailSleep) await new Promise((r) => setTimeout(r, iv));",
+    "      }",
+    '      fs.writeFileSync("hold.txt", "held\\n");',
+    '      git(["add", "."]); commitAll("hold work");',
+    '      result("done"); return 0; }',
     '    case "verdict": {',
     '      const verdict = { verdict: "approved", baseSha: sc.baseSha, headSha: sc.headSha, acceptanceCriteriaAssessment: "All criteria met.", evidenceAssessment: "Diff reviewed.", findings: [], risks: [] };',
     '      const text = "Review complete.\\n\\n```json\\n" + JSON.stringify(verdict, null, 2) + "\\n```";',
@@ -360,7 +387,16 @@ function writeNodeScript(): void {
     "  runtimeCapabilities: capabilitiesView,",
     "});",
     "const snapshot = () => ({ runningJobIds: budget.runningJobIds(), runnerVersion: proto.PROTOCOL_VERSION, runtimeCapabilities: capabilitiesView });",
-    "const pull = createPullNode({ dispatcher: proxy, nodeId: cfg.nodeName, credential: enrolled.credential, snapshot });",
+    "// NOT-1838 (pin 0.14.0): the dispatcher's eligibility gate requires a",
+    "// runner.fleet.headroom.v1 sample from every node (an unmeasured node",
+    "// waits forever). Production nodes report the OS sampler (service.js:",
+    "// createOsHeadroomSampler); the fixture reports one deterministic",
+    "// healthy sample, like its other seams (launcher, credentials).",
+    "const headroomSampler = ({ runningJobIds = [] } = {}) => ({",
+    '  contract: "runner.fleet.headroom.v1", observedAt: Date.now(), load1: 0.1, cpuCount: 4,',
+    "  availableMemoryMiB: 1048576, swapUsedMiB: 0, runningJobIds,",
+    "});",
+    "const pull = createPullNode({ dispatcher: proxy, nodeId: cfg.nodeName, credential: enrolled.credential, snapshot, headroomSampler });",
     "// Transport redirect only: production git (clone/checkout/push through",
     "// the production WorkspacePreparer) with the fixture bare remote",
     "// substituted for the github.com URL via git's own insteadOf config.",
@@ -721,7 +757,17 @@ before(async () => {
   process.env.AGENT_RUNNER_OWNER_ID = `leader:${LEADER}`;
   process.env.AGENT_RUNNER_LEADERS = `${LEADER}:${DECK_UUID}`;
   delete process.env.AGENT_RUNNER_GRANT_ID;
-  process.env.AGENT_DEALER_RUNNER_BIN = runnerBin;
+  // NOT-1838: wrap the real CLI bin so every spawn's argv is logged.
+  // `submit`/`cancel` still spawn it (once per job); the status poll
+  // must never appear here — it rides the in-process HTTP client.
+  cliArgvLog = path.join(scratch, "agent-runner-cli-argv.log");
+  const wrapperBin = path.join(scratch, "agent-runner-wrapper");
+  fs.writeFileSync(
+    wrapperBin,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(cliArgvLog)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(runnerBin)} "$@"\n`,
+    { mode: 0o755 }
+  );
+  process.env.AGENT_DEALER_RUNNER_BIN = wrapperBin;
   process.env.AGENT_DEALER_RUNNER_REMOTE_URL = bareRemote;
 
   mainDispatcher = await startDispatcher("main");
@@ -731,6 +777,9 @@ before(async () => {
 });
 
 after(async () => {
+  // NOT-1838: across every row (the whole poll window), the production
+  // client never spawned `agent-runner status`.
+  assert.deepEqual(cliStatusInvocations(), [], "zero agent-runner status CLI processes across all rows");
   for (const n of nodes) {
     try { n.child.kill("SIGKILL"); } catch { /* already gone */ }
   }
@@ -753,6 +802,15 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     assert.equal(run.outcome?.kind, "clean_handoff", JSON.stringify(run.outcome));
     assert.equal(run.capture.submits, 1);
     assert.equal(run.capture.results[0]?.runner?.status, "succeeded");
+    // NOT-1838: the job's events/status arrived over the in-process HTTP
+    // poll while the CLI wrapper logged zero `status` spawns (submit did
+    // spawn the real CLI exactly once).
+    assert.deepEqual(cliStatusInvocations(), [], "zero agent-runner status CLI processes during the poll window");
+    assert.match(
+      fs.existsSync(cliArgvLog) ? fs.readFileSync(cliArgvLog, "utf8") : "",
+      /^submit /m,
+      "submit still rides the CLI"
+    );
     // Checkout proof: the stub CLI ran in a checkout at the pinned sha.
     const sessionId = run.capture.inputs[0]!.sessionId;
     const records = stubRecordsFor(`dealer:${sessionId}`);
@@ -986,6 +1044,223 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     // stayed at the base pin export.
     assert.equal(gitOut(managedClone, "rev-parse", branchName), absentSha, "real branch unmoved — no import");
     assert.equal(bareRefSha(run.capture.results[0]!.runner!.ref!), BASE_SHA, "temp ref never advanced");
+  });
+
+  // Direct production spawn input (no coordinator tick): the same
+  // `createRemoteSpawn` poll loop production attempts run, driven
+  // against the real dispatcher + real node above. Rows 12-13 use it so
+  // the poll window itself is the subject, not an effect row's outcome.
+  function directSpawnInput(sessionId: string, issueId: string, logPath: string): never {
+    return {
+      sessionId,
+      runtime: "claude_code",
+      policy: roleCeiling("developer"),
+      model: null,
+      prompt: "Implement the fixture change and commit it.",
+      cwd: cloneCwd,
+      timeoutMs: 240_000,
+      deckId: DECK_UUID,
+      jobProfile: "edit",
+      role: "developer",
+      issueId,
+      repo: `github.com/${REPO}`,
+      baseSha: BASE_SHA,
+      realBranch: REAL_BRANCH,
+      logPath,
+    } as never;
+  }
+
+  function countingClient(counter: { submits: number }) {
+    return {
+      submit: (job: Parameters<typeof runnerCliJobClient.submit>[0]) => {
+        counter.submits += 1;
+        return runnerCliJobClient.submit(job);
+      },
+      get: (id: string, cursor: number) => runnerCliJobClient.get(id, cursor),
+      cancel: (id: string) => runnerCliJobClient.cancel(id),
+    };
+  }
+
+  const publishPin = (job: { ref: string }) => publishRunnerBasePin(job as never, cloneCwd);
+
+  await t.test("12. NOT-1838: restart resumes from the persisted cursor against the real dispatcher — no duplicate, no gap, zero status spawns", async () => {
+    resetQueueState();
+    const issueId = makeEffectIssue();
+    // A real worker-session row: the persisted job id + cursor the
+    // restart resumes from live in its metadata (mergeSessionMetadata
+    // is a no-op for a session that does not exist).
+    const sessionId = createWorkerSession({
+      issueId,
+      role: "developer",
+      round: 1,
+      agentId: BUILTIN_AGENT_CLAUDE_ID,
+      runtime: null,
+    }).id;
+    const logPath = path.join(scratch, "restart-transcript.ndjson");
+    const counter = { submits: 0 };
+    const statusBefore = cliStatusInvocations().length;
+    writeScenario("hold", { chunks: 3, intervalMs: 1500 });
+    const input = directSpawnInput(sessionId, issueId, logPath);
+
+    // First incarnation: poll until chunk-0 is durably appended (the
+    // cursor is persisted beside it), then "crash" — the poll sleep
+    // throws out of the spawn exactly like a coordinator exit between
+    // polls, with no cancel forwarded and no in-memory state kept.
+    let polls = 0;
+    const crashing = createRemoteSpawn(countingClient(counter) as typeof runnerCliJobClient, {
+      pollIntervalMs: 20,
+      pollSleep: async () => {
+        polls += 1;
+        if (polls > 4000) throw new Error("poll budget exceeded (chunk-0 never persisted?)");
+        const seen = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+        if (seen.includes("chunk-0")) throw new Error("simulated dealer restart");
+      },
+      publishBasePin: publishPin as never,
+    });
+    await assert.rejects(crashing(input), /simulated dealer restart/);
+    const persisted = readRunnerState(sessionId);
+    assert.ok((persisted?.cursor ?? 0) >= 1, `cursor persisted before the crash (got ${persisted?.cursor})`);
+    assert.equal(counter.submits, 1, "exactly one submit before the crash");
+
+    // Restarted incarnation: same session input, fresh spawn closure —
+    // only the persisted job id + cursor survive, as after a real exit.
+    const resumed = createRemoteSpawn(countingClient(counter) as typeof runnerCliJobClient, {
+      pollIntervalMs: 20,
+      pollSleep: async () => {},
+      publishBasePin: publishPin as never,
+    });
+    const result = await resumed(input);
+    assert.equal(result.exitCode, 0, JSON.stringify(result.runner));
+    assert.equal(result.runner?.status, "succeeded");
+    assert.equal(counter.submits, 1, "restart adopted the persisted job instead of resubmitting");
+    const transcript = fs.readFileSync(logPath, "utf8");
+    for (const marker of ["chunk-0", "chunk-1", "chunk-2"]) {
+      assert.equal(transcript.split(marker).length - 1, 1, `${marker} delivered exactly once across the restart`);
+    }
+    assert.ok(
+      transcript.indexOf("chunk-0") < transcript.indexOf("chunk-1") &&
+        transcript.indexOf("chunk-1") < transcript.indexOf("chunk-2"),
+      "events arrive in order across the restart"
+    );
+    assert.equal(cliStatusInvocations().length, statusBefore, "zero agent-runner status CLI processes during the restart poll window");
+  });
+
+  await t.test("13. NOT-1838: five concurrent jobs poll the real dispatcher for a 60s window with zero status spawns and per-job events", async () => {
+    resetQueueState();
+    const counter = { submits: 0 };
+    const statusBefore = cliStatusInvocations().length;
+    // Stub emits one chunk every 2s, 40 times (plus a trailing 2s sleep):
+    // each job stays running for ~80s at the production 2s poll cadence.
+    // The extra ~20s over the required window is headroom so the common
+    // overlap assertion below can demand a full 60s of simultaneous
+    // running despite submit/claim stagger between the five jobs and
+    // 2s poll quantization at both edges.
+    writeScenario("hold", { chunks: 40, intervalMs: 2000, tailSleep: true });
+    const jobs = Array.from({ length: 5 }, (_, i) => {
+      const issueId = makeEffectIssue();
+      const sessionId = randomUUID();
+      const logPath = path.join(scratch, `concurrent-${i}.ndjson`);
+      return { logPath, input: directSpawnInput(sessionId, issueId, logPath) };
+    });
+    // Observe every poll the window makes: per-job running intervals
+    // (from the status each in-process poll returns) and the status
+    // CLI spawn count at that moment. Total elapsed time alone cannot
+    // prove simultaneity — node capacity queueing some jobs into
+    // successive 60s waves would still sum past 60s — so the
+    // assertions below require all five running intervals to overlap
+    // for the window, with zero status spawns throughout it.
+    const polls: Array<{ jobId: string; atMs: number; status: string; statusSpawns: number }> = [];
+    const trackingClient = {
+      submit: (job: Parameters<typeof runnerCliJobClient.submit>[0]) => {
+        counter.submits += 1;
+        return runnerCliJobClient.submit(job);
+      },
+      get: async (id: string, cursor: number) => {
+        const view = await runnerCliJobClient.get(id, cursor);
+        polls.push({ jobId: id, atMs: Date.now(), status: view.status, statusSpawns: cliStatusInvocations().length });
+        return view;
+      },
+      cancel: (id: string) => runnerCliJobClient.cancel(id),
+    };
+    const spawn = createRemoteSpawn(trackingClient as typeof runnerCliJobClient, {
+      pollIntervalMs: 2000,
+      publishBasePin: publishPin as never,
+    });
+    const startedMs = Date.now();
+    const results = await Promise.all(jobs.map((j) => spawn(j.input)));
+    // Simultaneous running state across the window: each job must be
+    // observed `running` by the poller, and the five running intervals
+    // must share a common overlap of at least the full 60s window the
+    // ticket requires. Total elapsed time is NOT asserted as proof:
+    // it can be consumed by submit/claim queueing before any job runs
+    // (successive queued waves would still sum past 60s), so only the
+    // common overlap of the observed running intervals proves all
+    // five jobs were running together for 60s — successive queued
+    // waves have no such common overlap.
+    const runningByJob = new Map<string, { firstMs: number; lastMs: number; count: number }>();
+    for (const poll of polls) {
+      if (poll.status !== "running") continue;
+      const entry = runningByJob.get(poll.jobId);
+      if (entry) {
+        entry.lastMs = poll.atMs;
+        entry.count += 1;
+      } else {
+        runningByJob.set(poll.jobId, { firstMs: poll.atMs, lastMs: poll.atMs, count: 1 });
+      }
+    }
+    assert.equal(
+      runningByJob.size,
+      5,
+      `all five jobs were observed running by the poller (got ${runningByJob.size}: ${[...runningByJob.keys()].join(", ")})`
+    );
+    const intervals = [...runningByJob.values()];
+    for (const [index, interval] of intervals.entries()) {
+      assert.ok(
+        interval.count >= 10,
+        `job interval ${index} was polled running ${interval.count} times over ${interval.lastMs - interval.firstMs}ms`
+      );
+    }
+    const commonStartMs = Math.max(...intervals.map((i) => i.firstMs));
+    const commonEndMs = Math.min(...intervals.map((i) => i.lastMs));
+    assert.ok(
+      commonEndMs - commonStartMs >= 60_000,
+      `all five jobs simultaneously running for ${commonEndMs - commonStartMs}ms (expected a shared 60s window; intervals: ${intervals
+        .map((i) => `${i.firstMs - startedMs}..${i.lastMs - startedMs}ms`)
+        .join(", ")})`
+    );
+    // Zero status CLI spawns throughout that shared window (every poll
+    // in it must observe the spawn count unchanged), not just overall.
+    const pollsInWindow = polls.filter((p) => p.atMs >= commonStartMs && p.atMs <= commonEndMs);
+    assert.ok(pollsInWindow.length > 0, "poller observed polls inside the shared 60s running window");
+    assert.ok(
+      pollsInWindow.every((p) => p.statusSpawns === statusBefore),
+      "zero agent-runner status CLI processes at every poll during the shared 60s window"
+    );
+    assert.ok(
+      polls.every((p) => p.statusSpawns === statusBefore),
+      "zero agent-runner status CLI processes at every poll during the concurrent window"
+    );
+    assert.equal(counter.submits, 5, "one CLI submit per job (submit stays on the CLI)");
+    for (let i = 0; i < jobs.length; i++) {
+      assert.equal(results[i]!.exitCode, 0, `job ${i} succeeded`);
+      assert.equal(results[i]!.runner?.status, "succeeded", `job ${i} terminal status arrived over the in-process poll`);
+      const transcript = fs.readFileSync(jobs[i]!.logPath, "utf8");
+      assert.ok(transcript.length > 0, `job ${i} delivered new events during the window`);
+      for (const marker of ["chunk-0", "chunk-15", "chunk-29", "chunk-39"]) {
+        assert.equal(transcript.split(marker).length - 1, 1, `job ${i}: ${marker} delivered exactly once`);
+      }
+      assert.ok(
+        transcript.indexOf("chunk-0") < transcript.indexOf("chunk-15") &&
+          transcript.indexOf("chunk-15") < transcript.indexOf("chunk-29") &&
+          transcript.indexOf("chunk-29") < transcript.indexOf("chunk-39"),
+        `job ${i}: events in order`
+      );
+    }
+    assert.equal(
+      cliStatusInvocations().length,
+      statusBefore,
+      "zero agent-runner status CLI processes across the 60s concurrent poll window"
+    );
   });
 });
 

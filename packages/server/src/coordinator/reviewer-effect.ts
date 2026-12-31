@@ -224,7 +224,7 @@ function readChecksSummary(issueId: string, pinnedHeadSha: string): string | nul
   const artifact = latestIssueArtifact(issueId, "checks_evidence");
   if (!artifact?.contentJson) return null;
   try {
-    const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string };
+    const data = JSON.parse(artifact.contentJson) as { snapshot?: string; headSha?: string; baseWorkflowCount?: unknown };
     if (!data.snapshot) return null;
     // NOT-1403 repair (round 4): the pin is REQUIRED, not optional — the
     // caller always passes the reviewed head, and evidence must match it
@@ -244,6 +244,12 @@ function readChecksSummary(issueId: string, pinnedHeadSha: string): string | nul
     // (Promotion before review normally replaces it with the ready-head run.)
     if (data.snapshot === "skipped")
       return `${label} — CI did not run on this head; a skipped check never satisfies [ci] criteria`;
+    // NOT-1825: a `none` snapshot produced by the zero-workflow completion
+    // (confirmed empty workflow list on the trusted base) is complete
+    // evidence that no checks can run — say exactly that, rather than a
+    // bare "none" the reviewer could read as missing evidence.
+    if (data.snapshot === "none" && data.baseWorkflowCount === 0)
+      return `${label} — checks complete with none: zero workflows on the trusted base, so no checks ran on this head`;
     return label;
   } catch {
     return null;
@@ -321,6 +327,11 @@ function checksWaitStartedAtFromPayload(payloadJson: string | null): string | nu
  * re-enters here with the PR already ready and re-polls. A completed poll
  * (success or failure) is persisted as fresh `checks_evidence` pinned to
  * the reviewed head, replacing the stale one, and only then proceeds.
+ * NOT-1825: a `none` poll (or timeout with last snapshot `none`) on a base
+ * whose trusted workflow scan confirms ZERO workflow files likewise
+ * completes — persisted as pinned `none` evidence — while workflows that
+ * exist without a `pull_request` trigger still wait, with that evidenced
+ * cause in the wait reason.
  *
  * Not engaged (proceeds exactly as before): no PR number, a PR whose head
  * already moved (the post-spawn stale check owns that outcome), an
@@ -345,6 +356,7 @@ async function awaitReadyHeadChecksForReview(opts: {
   cwd: string;
   prNumber: number | null;
   headSha: string;
+  baseBranch: string;
   issueId: string;
   sessionId: string;
   signal?: AbortSignal;
@@ -437,6 +449,46 @@ async function awaitReadyHeadChecksForReview(opts: {
   }
   if (poll?.aborted) {
     return wait(`Waiting for CI (ready-head checks wait interrupted for PR #${prNumber}) - no attempt spent`);
+  }
+  // NOT-1825: a `none` rollup (poll-confirmed, or a timeout whose last
+  // snapshot was `none`) on a base with a CONFIRMED EMPTY workflow list can
+  // never gain checks — complete with none evidence pinned to this head
+  // and start review on this first gate evaluation instead of deferring
+  // to the policy cap. Workflows that exist but none trigger on
+  // `pull_request` keep waiting (their cause is named in the wait reason,
+  // which the cap escalation carries verbatim); a PR-triggering workflow
+  // or an unknown/failed scan keeps today's generic last-snapshot wait.
+  // `hasPullRequestWorkflow === false` alone never suffices here: it
+  // covers both the empty list and the non-PR cases above.
+  const noChecks =
+    poll != null &&
+    !poll.aborted &&
+    (poll.result === "none" || (poll.result === "timeout" && poll.lastSnapshot === "none"));
+  if (noChecks) {
+    const baseRef = view?.baseRefName ?? opts.baseBranch;
+    let scan: Awaited<ReturnType<NonNullable<GithubAdapter["baseWorkflowScan"]>>> = null;
+    try {
+      scan = (await opts.github.baseWorkflowScan?.({ cwd: opts.cwd, baseRef })) ?? null;
+    } catch {
+      scan = null;
+    }
+    if (scan?.workflowCount === 0) {
+      createIssueArtifact({
+        issueId: opts.issueId,
+        workerSessionId: opts.sessionId,
+        kind: "checks_evidence",
+        author: "system",
+        content: { snapshot: "none", prNumber, headSha: opts.headSha, baseWorkflowCount: 0 },
+      });
+      return { action: "proceed", promoted };
+    }
+    if (scan && scan.workflowCount > 0 && !scan.hasPullRequestWorkflow) {
+      return wait(
+        `Waiting for CI (no checks can arrive for PR #${prNumber} at ${opts.headSha}: ` +
+          `${scan.workflowCount} workflow(s) on base ${baseRef} exist but none trigger on pull_request; ` +
+          `last snapshot: none) - no attempt spent`
+      );
+    }
   }
   const last = poll?.lastSnapshot ? ` (last snapshot: ${poll.lastSnapshot})` : "";
   return wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`);
@@ -727,6 +779,7 @@ export async function runReviewerEffect(
       cwd: worktreePath,
       prNumber: issue.prNumber,
       headSha,
+      baseBranch,
       issueId: issue.id,
       sessionId,
       signal: ctx.signal,

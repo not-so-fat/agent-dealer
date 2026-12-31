@@ -77,13 +77,13 @@ import { emitHostSuspended } from "./agent-boundaries.js";
 import { abortIssue, checkIssueReadiness, escalateForRecovery, queuedProfileSnapshot, routeAppliedOutcome } from "./commands.js";
 import { dismissOpenHumanActionsOnTerminalIssues } from "./terminal-human-actions.js";
 import {
-  GH_MERGE_TIMEOUT_MS,
   isAutoMergeInFlight,
   listStrandedAutoMerges,
   recoverStrandedAutoMerges,
-  resolveAutoMergeCwd,
 } from "./auto-merge.js";
 import { OPERATOR_FILING_INTENT, recoverStrandedOperatorRounds } from "./operator-round.js";
+import { readRemote, type RecoveryRemotePr } from "./remote-pr.js";
+export { setRecoveryRemoteForTests, type RecoveryRemote, type RecoveryRemotePr } from "./remote-pr.js";
 import { triggerLinearPostMerge } from "./linear-merge-verify.js";
 import { flushSessionActivity, workerSessionPayload } from "./session-progress.js";
 import { PRESUMED_DEAD_REASON, presumedDeadReclaimReason, succeededRunnerReclaimReason } from "./failure-reason.js";
@@ -1364,80 +1364,7 @@ export interface ReconcileEntry {
   humanActionId?: string;
 }
 
-export interface RecoveryRemotePr {
-  number: number;
-  /** Raw `gh` state: OPEN | MERGED | CLOSED. */
-  state: string;
-  headRefName: string | null;
-  headRefOid: string | null;
-  baseRefName?: string;
-  isCrossRepository?: boolean;
-}
-
-/** GitHub reads the reconciliation needs. Throwing means "unknown" — never a guess. */
-export interface RecoveryRemote {
-  viewPr(issue: Issue, number: number): Promise<RecoveryRemotePr>;
-  listBranchPrs(issue: Issue, branch: string): Promise<RecoveryRemotePr[]>;
-}
-
-const runGh = promisify(execFile);
-
-function ghCwd(issue: Issue): string {
-  const resolved = resolveAutoMergeCwd(issue.repo);
-  if (!resolved.ok) throw new Error(resolved.reason);
-  return resolved.cwd;
-}
-
-const PR_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository";
-
-const realRecoveryRemote: RecoveryRemote = {
-  async viewPr(issue, number) {
-    const { stdout } = await runGh("gh", ["pr", "view", String(number), "--json", PR_FIELDS], {
-      cwd: ghCwd(issue),
-      encoding: "utf8",
-      timeout: GH_MERGE_TIMEOUT_MS,
-    });
-    return JSON.parse(stdout) as RecoveryRemotePr;
-  },
-  async listBranchPrs(issue, branch) {
-    const { stdout } = await runGh(
-      "gh",
-      ["pr", "list", "--head", branch, "--state", "all", "--json", PR_FIELDS],
-      { cwd: ghCwd(issue), encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS }
-    );
-    return JSON.parse(stdout) as RecoveryRemotePr[];
-  },
-};
-
-let recoveryRemote: RecoveryRemote = realRecoveryRemote;
-
-/** Test hook — inject a fake GitHub so tests never shell out to `gh`. */
-export function setRecoveryRemoteForTests(fake: RecoveryRemote | null): void {
-  recoveryRemote = fake ?? realRecoveryRemote;
-}
-
 const RECOVERY_ACTOR = "system:startup-recovery";
-
-type RemoteRead = { kind: "pr"; pr: RecoveryRemotePr } | { kind: "none" } | { kind: "unknown"; reason: string };
-
-/**
- * What GitHub says about the issue's PR. With a persisted PR number it reads that PR;
- * without one (a branch pushed before the PR was persisted) it lists PRs for the issue's
- * own branch — more than one is ambiguous, surfaced by the caller.
- */
-async function readRemote(issue: Issue): Promise<RemoteRead | { kind: "ambiguous"; prs: RecoveryRemotePr[] }> {
-  try {
-    if (issue.prNumber != null) {
-      return { kind: "pr", pr: await recoveryRemote.viewPr(issue, issue.prNumber) };
-    }
-    const prs = await recoveryRemote.listBranchPrs(issue, developerBranchName(issue));
-    if (prs.length === 0) return { kind: "none" };
-    if (prs.length > 1) return { kind: "ambiguous", prs };
-    return { kind: "pr", pr: prs[0] };
-  } catch (err) {
-    return { kind: "unknown", reason: err instanceof Error ? err.message : String(err) };
-  }
-}
 
 function emitReconciled(issue: Issue, instanceId: string | null, startupId: string, entry: ReconcileEntry): void {
   try {

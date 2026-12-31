@@ -15,9 +15,11 @@ import { RunnerSilence } from "./session-timeouts.js";
 //
 // Dispatcher transport (direct Runner submission): Deck 3.0.0 has no
 // `/api/runner/jobs` route (loopback :1110 answers 404), so the production
-// transport submits straight to the agent-runner dispatcher through its
-// authenticated CLI (`submit`, `status --cursor`, `cancel` — see
-// `runnerCliJobClient` below and docs/RUNNER_DISPATCHER.md). The Dealer
+// transport submits straight to the agent-runner dispatcher: `submit` and
+// `cancel` through its authenticated CLI (once per job), and the
+// status/event poll in-process over loopback HTTP (NOT-1838 — one
+// long-lived `createSubmitClient`/`createHttpTransport`, no CLI process
+// per poll). See `runnerCliJobClient` below and docs/RUNNER_DISPATCHER.md. The Dealer
 // `RunnerJobClient` interface and the attempt state machine are unchanged;
 // only the wire mapping to the Runner v2 job contract (`contract/` in this
 // repo, copied from agent-runner) is new. Dealer marks a self-contained
@@ -53,6 +55,7 @@ import { RunnerSilence } from "./session-timeouts.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
@@ -80,6 +83,7 @@ import type {
   DeveloperSpawnResult,
   ReviewerSpawn,
 } from "./spawn.js";
+import { BROWSER_TOOL_REQUIREMENT, VISUAL_QA_DIR_NAME } from "./visual-qa.js";
 
 const runGit = promisify(execFile);
 
@@ -231,6 +235,17 @@ export interface RunnerJobV1 {
    * submit; only `{path, sha256, sizeBytes}` rides the wire job.
    */
   inputFiles?: Array<{ path: string; sha256: string; sizeBytes: number; storedPath?: string }>;
+  /**
+   * NOT-1822: capability requirements the job requests from the Runner
+   * (e.g. `["tool:browser"]` for a UI developer job when a browser provider
+   * is offered). Only a non-empty list is carried; every other job submits
+   * with no requirement. On the wire it rides `audit.requires` — the pinned
+   * Runner contract is a closed schema (`additionalProperties: false`) with
+   * no top-level capability field, so a top-level `requires` would be
+   * rejected `invalid_job` at submit. Move it top-level when a Runner
+   * release ships that field in `contract/`.
+   */
+  requires?: string[];
 }
 
 export interface RunnerJobResult {
@@ -362,6 +377,29 @@ export class RunnerUnknownStatusError extends Error {
     super(`runner_unknown_status: unknown Runner job status ${JSON.stringify(typeof status === "string" ? status : status ?? null)}`);
     this.name = "RunnerUnknownStatusError";
     this.status = typeof status === "string" ? status : String(status ?? "");
+  }
+}
+
+/**
+ * NOT-1838: the dispatcher answered with a protocol envelope (or a
+ * status/event payload) shaped for a different agent-runner protocol
+ * version than Dealer's in-process client speaks. Terminal and named —
+ * a version-skewed dispatcher must fail loudly here, never park the
+ * attempt in a silent queue wait. Carries the two version strings only.
+ */
+export class RunnerProtocolMismatchError extends Error {
+  readonly code = "runner_protocol_mismatch";
+  readonly serverVersion: string | null;
+  readonly expectedVersion: string | null;
+  constructor(serverVersion: unknown, expectedVersion: unknown, detail?: string) {
+    const server = typeof serverVersion === "string" ? serverVersion : null;
+    const expected = typeof expectedVersion === "string" ? expectedVersion : null;
+    super(
+      `runner_protocol_mismatch: dispatcher protocol version ${JSON.stringify(server)} does not match Dealer's agent-runner client version ${JSON.stringify(expected)}${detail ? ` (${detail})` : ""}`
+    );
+    this.name = "RunnerProtocolMismatchError";
+    this.serverVersion = server;
+    this.expectedVersion = expected;
   }
 }
 
@@ -620,7 +658,7 @@ function runnerTempRefContract(job: RunnerJobV1): string {
     throw new RunnerVerificationUnsupportedError();
   }
   if (job.jobProfile === "edit") {
-    return [
+    const lines = [
       "",
       "---",
       "Runner attempt contract:",
@@ -628,7 +666,19 @@ function runnerTempRefContract(job: RunnerJobV1): string {
       `- On successful completion the Runner node publishes your HEAD to exactly ${job.ref} through its fenced credential; do not push any ref yourself.`,
       "- Never push, merge or otherwise write the real branch, main, or any other ref; the coordinator imports and verifies the temp ref itself.",
       "- If you cannot complete the work on this branch, fail the attempt instead of writing any other ref.",
-    ].join("\n");
+    ];
+    // NOT-1847: a gated UI developer job's screenshots return on the temp
+    // ref as ONE transport commit on top of the final code commit,
+    // containing only the captured PNGs. The coordinator strips it at
+    // import (pushed head = code HEAD, tree carries no visual path) and
+    // extracts the PNGs for validation/reviewer staging. The receipt
+    // names the CODE commit beneath the transport commit.
+    if (job.requires?.includes(BROWSER_TOOL_REQUIREMENT)) {
+      lines.push(
+        `- Visual QA transport (only when you capture screenshots for a verified receipt): after your final code commit, capture the PNGs under ${VISUAL_QA_DIR_NAME}/ at that HEAD, then make ONE additional transport commit containing ONLY those PNG files (\`git add -f ${VISUAL_QA_DIR_NAME}/<name>.png ...\` and commit it) on top of the code commit. Name the CODE commit (the parent of the transport commit) as \`head:\` in your Visual QA receipt, not the transport commit. The coordinator strips the transport commit before push, so screenshots never land in the PR branch.`
+      );
+    }
+    return lines.join("\n");
   }
   return [
     "",
@@ -731,6 +781,14 @@ export function toRunnerWireJob(job: RunnerJobV1, _config?: RunnerDispatcherConf
       role: job.role,
       issueId: job.issueId,
       attemptId: job.attemptId,
+      // NOT-1822: the pilot capability request (e.g. tool:browser) rides
+      // the audit record — the one open object in the pinned closed schema.
+      // Runner stores audit verbatim and never reads it today, so the
+      // request is advisory on the pinned fleet (a node without the browser
+      // tools yields the prompt's unavailable receipt, never a queued job);
+      // it becomes scheduling input when a Runner release ships a top-level
+      // capability field. Absent entirely when the job carries none.
+      ...(job.requires && job.requires.length > 0 ? { requires: [...job.requires] } : {}),
     },
   };
 }
@@ -1181,14 +1239,319 @@ async function enrichRunnerView(
 }
 
 /**
- * Production transport over the authenticated agent-runner CLI, submitting
- * directly to the Runner dispatcher (`submit`, `status --cursor`,
- * `cancel`). The Dealer interface above is unchanged; error messages carry
- * codes only — never the job prompt or any credential material. An
- * unavailable dispatcher surfaces as `RunnerTransientError` so the existing
- * state machine keeps the attempt queued/recoverable on its persisted job
- * id. (Standalone Dealer never reaches this client: with no Runner
- * configured, `getRunnerJobClient` returns the in-process local client.)
+ * NOT-1838: the in-process status poll. `get` used to spawn one
+ * `agent-runner status` CLI process per active attempt per poll
+ * interval; the process start (loading the whole Runner to send one
+ * HTTP request) was the CPU cost. Dealer now keeps one long-lived
+ * `createSubmitClient({ transport: createHttpTransport(...) })` from
+ * the same endpoint/owner/grant settings it passes to the CLI, and
+ * calls `client.resume(jobId, { cursor })` — the exact RPC the CLI's
+ * `status --cursor` sends (`job.resume` on `POST /v1/rpc`). `submit`
+ * and `cancel` stay on the CLI (once per job).
+ *
+ * This is only sound because Dealer's `@not-so-fat/agent-runner`
+ * dependency is pinned to the same commit the box deploys (v0.15.0,
+ * `0ca8994…`): the in-process client validates snapshots/events with
+ * its own protocol schemas, so a stale pin would speak a dead
+ * protocol. A dispatcher whose envelope version still differs fails
+ * with `RunnerProtocolMismatchError`, never a silent queue wait.
+ */
+interface RunnerPollResumeResult {
+  events?: unknown[];
+  cursor?: unknown;
+  status?: Record<string, unknown>;
+}
+
+interface RunnerPollClientLike {
+  resume(jobId: string, opts: { cursor: string; timeoutMs?: number }): Promise<RunnerPollResumeResult>;
+  status?(jobId: string, opts?: { timeoutMs?: number }): Promise<Record<string, unknown>>;
+}
+
+interface RunnerPollClientHandle {
+  client: RunnerPollClientLike;
+  /** The protocol version the bundled client speaks (envelope check). */
+  expectedVersion: string | null;
+  /**
+   * The protocol mismatch belonging to the poll request currently
+   * executing in this async context, if any. For the real handle this
+   * reads the per-request scope `get` opens around each resume/status
+   * call, so concurrent polls never observe each other's mismatch.
+   * Test fakes return their own closure value instead.
+   */
+  protocolMismatch(): RunnerProtocolMismatchError | null;
+}
+
+/**
+ * NOT-1838 repair: one scope per poll request. The long-lived poll
+ * handle is shared by every active job, so a mismatch recorded in
+ * handle-wide mutable state let concurrent polls receive each other's
+ * outcome — a valid response clearing the record turned a skewed
+ * poll transient, and a skewed response poisoned a valid poll. The
+ * scope travels with the request's async context instead: the fetch
+ * seam records the mismatch (and the raw wire status, for the
+ * unknown-status mapping below) on the scope of the request that
+ * produced it, and `get` reads only its own scope.
+ */
+interface RunnerPollRequestScope {
+  mismatch: RunnerProtocolMismatchError | null;
+  rawStatus: string | null;
+}
+
+const runnerPollRequestScope = new AsyncLocalStorage<RunnerPollRequestScope>();
+
+type RunnerPollClientFactory = (
+  config: RunnerDispatcherConfig,
+  env: NodeJS.ProcessEnv
+) => Promise<RunnerPollClientHandle>;
+
+let runnerPollClientFactoryForTests: RunnerPollClientFactory | null = null;
+let runnerPollClientCache: { key: string; handle: Promise<RunnerPollClientHandle> } | null = null;
+
+/** Test seam: inject a fake poll client (or restore the real one with null). */
+export function setRunnerPollClientFactoryForTests(factory: RunnerPollClientFactory | null): void {
+  runnerPollClientFactoryForTests = factory;
+  runnerPollClientCache = null;
+}
+
+let runnerPollModulesPromise: Promise<{
+  createSubmitClient: (opts: Record<string, unknown>) => RunnerPollClientLike;
+  createHttpTransport: (opts: Record<string, unknown>) => unknown;
+  PROTOCOL_NAME: string;
+  PROTOCOL_VERSION: string;
+  createLeaderGrant: (name: string, opts: { reference: string; deckIds: string[] }) => { id: string };
+}> | null = null;
+
+function loadRunnerPollModules(): Promise<{
+  createSubmitClient: (opts: Record<string, unknown>) => RunnerPollClientLike;
+  createHttpTransport: (opts: Record<string, unknown>) => unknown;
+  PROTOCOL_NAME: string;
+  PROTOCOL_VERSION: string;
+  createLeaderGrant: (name: string, opts: { reference: string; deckIds: string[] }) => { id: string };
+}> {
+  runnerPollModulesPromise ??= (async () => {
+    const [clientMod, httpMod, protocolMod] = await Promise.all([
+      importRunnerModule("@not-so-fat/agent-runner/client"),
+      importRunnerModule("@not-so-fat/agent-runner/http"),
+      importRunnerModule("@not-so-fat/agent-runner/protocol"),
+    ]);
+    return {
+      createSubmitClient: clientMod.createSubmitClient,
+      createHttpTransport: httpMod.createHttpTransport,
+      PROTOCOL_NAME: protocolMod.PROTOCOL_NAME,
+      PROTOCOL_VERSION: protocolMod.PROTOCOL_VERSION,
+      createLeaderGrant: protocolMod.createLeaderGrant,
+    };
+  })();
+  return runnerPollModulesPromise;
+}
+
+/**
+ * The configured leader's provisioned deck ids from
+ * `AGENT_RUNNER_LEADERS` (`<name>:<deck>[|<deck>...]` entries separated
+ * by commas) — the same parsing the Runner CLI's `httpClient` does, so
+ * a configured `leader:<name>` owner authenticates in-process with its
+ * full deck-bound grant exactly as the CLI would. Null when the owner
+ * is not a configured leader. A malformed entry fails closed naming
+ * the variable (values are never echoed).
+ */
+function runnerConfiguredLeaderDeckIds(env: NodeJS.ProcessEnv, ownerId: string): string[] | null {
+  if (!ownerId.startsWith("leader:")) return null;
+  const name = ownerId.slice("leader:".length);
+  const raw = env.AGENT_RUNNER_LEADERS?.trim();
+  if (!raw) return null;
+  const seen = new Set<string>();
+  let found: string[] | null = null;
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    const separator = entry.indexOf(":");
+    const entryName = separator > 0 ? entry.slice(0, separator).trim() : "";
+    const decksPart = separator > 0 ? entry.slice(separator + 1) : "";
+    const deckIds = decksPart ? decksPart.split("|").map((deck) => deck.trim()) : [];
+    if (!entryName || deckIds.length === 0 || deckIds.some((deckId) => !deckId)) {
+      throw new RunnerConfigError(
+        "runner dispatcher authentication is not configured: AGENT_RUNNER_LEADERS entries must be <name>:<deck>[|<deck>...] with no empty deck entries"
+      );
+    }
+    if (seen.has(entryName)) {
+      throw new RunnerConfigError(
+        "runner dispatcher authentication is not configured: AGENT_RUNNER_LEADERS lists a duplicate leader"
+      );
+    }
+    seen.add(entryName);
+    if (entryName === name) found = deckIds;
+  }
+  return found;
+}
+
+async function createRealRunnerPollClient(
+  config: RunnerDispatcherConfig,
+  env: NodeJS.ProcessEnv
+): Promise<RunnerPollClientHandle> {
+  const mods = await loadRunnerPollModules();
+  const endpoint = env.AGENT_RUNNER_DISPATCHER?.trim() || "127.0.0.1:2210";
+  const reference = env[RUNNER_GRANT_REFERENCE_ENV]?.trim() ?? "";
+  // The HTTP transport discards the dispatcher's response envelope
+  // (protocol/version) and synthesizes its own, so the version check
+  // rides the fetch seam: a mismatched envelope is recorded on the
+  // requesting poll's own scope (and the fetch rejected, which the
+  // submit client surfaces as a transport error) and `get` rethrows
+  // that scope's mismatch as the named error. The record is strictly
+  // per-request — never handle-wide mutable state — because one
+  // long-lived handle serves every active job concurrently: a valid
+  // response must not clear another poll's mismatch, and a skewed
+  // response must not poison a valid poll.
+  const checkingFetch: typeof fetch = async (input, init) => {
+    const response = await fetch(input as Parameters<typeof fetch>[0], init);
+    let thisMismatch: RunnerProtocolMismatchError | null = null;
+    try {
+      const body = JSON.parse(await response.clone().text()) as Record<string, unknown>;
+      if (body && typeof body === "object" && ("version" in body || "protocol" in body)) {
+        const scope = runnerPollRequestScope.getStore();
+        // Capture the raw wire status for this request before any
+        // validation: the submit client rejects an unknown status
+        // snapshot (`invalid_status`) before Dealer's wire mapping can
+        // name it, so `get` recovers the offending string from here
+        // and keeps the `RunnerUnknownStatusError` handling.
+        const payload = body.payload as Record<string, unknown> | undefined;
+        const wireStatus = (payload?.status as Record<string, unknown> | undefined)?.status;
+        if (scope && typeof wireStatus === "string") scope.rawStatus = wireStatus;
+        if (body.protocol !== mods.PROTOCOL_NAME || body.version !== mods.PROTOCOL_VERSION) {
+          thisMismatch = new RunnerProtocolMismatchError(body.version ?? null, mods.PROTOCOL_VERSION);
+          if (scope) scope.mismatch = thisMismatch;
+          throw new Error("runner protocol mismatch");
+        }
+      }
+    } catch (err) {
+      if (thisMismatch) throw err;
+      // Non-JSON bodies fall through: the transport reports them.
+    }
+    return response;
+  };
+  const transport = mods.createHttpTransport({ endpoint, fetchFn: checkingFetch });
+  let client: RunnerPollClientLike;
+  const leaderDeckIds = runnerConfiguredLeaderDeckIds(env, config.ownerId);
+  if (leaderDeckIds) {
+    const name = config.ownerId.slice("leader:".length);
+    const grant = mods.createLeaderGrant(name, { reference, deckIds: leaderDeckIds });
+    const envGrantId = env[RUNNER_GRANT_ID_ENV]?.trim();
+    if (envGrantId && envGrantId !== grant.id) {
+      throw new RunnerConfigError(
+        `runner dispatcher authentication is not configured: ${RUNNER_GRANT_ID_ENV} does not match the leader grant for owner ${config.ownerId}`
+      );
+    }
+    client = mods.createSubmitClient({ transport, grant, ownerId: config.ownerId });
+  } else {
+    client = mods.createSubmitClient({
+      transport,
+      ownerId: config.ownerId,
+      grantId: config.grantId,
+      authReference: reference,
+    });
+  }
+  return {
+    client,
+    expectedVersion: mods.PROTOCOL_VERSION,
+    protocolMismatch: () => runnerPollRequestScope.getStore()?.mismatch ?? null,
+  };
+}
+
+/**
+ * The one long-lived poll client for the current dispatcher
+ * configuration (endpoint + owner + grant), rebuilt when the
+ * configuration changes. The cache key never leaves the process and
+ * the grant reference is never logged.
+ */
+function runnerPollClientFor(
+  config: RunnerDispatcherConfig,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<RunnerPollClientHandle> {
+  const key = JSON.stringify([
+    env.AGENT_RUNNER_DISPATCHER?.trim() || "",
+    config.ownerId,
+    config.grantId,
+    env[RUNNER_GRANT_REFERENCE_ENV]?.trim() || "",
+    env.AGENT_RUNNER_LEADERS?.trim() || "",
+  ]);
+  if (runnerPollClientFactoryForTests) {
+    runnerPollClientCache ??= {
+      key,
+      handle: runnerPollClientFactoryForTests(config, env),
+    };
+    if (runnerPollClientCache.key !== key) {
+      runnerPollClientCache = { key, handle: runnerPollClientFactoryForTests(config, env) };
+    }
+    return runnerPollClientCache.handle;
+  }
+  if (!runnerPollClientCache || runnerPollClientCache.key !== key) {
+    runnerPollClientCache = { key, handle: createRealRunnerPollClient(config, env) };
+    // A failed creation (e.g. an unbuilt package) must not poison the
+    // cache forever: drop it so the next poll retries the import.
+    runnerPollClientCache.handle.catch(() => {
+      if (runnerPollClientCache?.key === key) runnerPollClientCache = null;
+    });
+  }
+  return runnerPollClientCache.handle;
+}
+
+/**
+ * Map an in-process poll failure onto the handling the CLI status poll
+ * produced: an unreachable dispatcher is transient (the attempt keeps
+ * retrying on its persisted job id), `job_not_found` keeps its typed
+ * recovery error, an unknown job status keeps
+ * `RunnerUnknownStatusError` (the pinned client validates snapshots
+ * before Dealer's wire mapping can see the status, so an
+ * `invalid_status` rejection caused by an unrecognized status string
+ * is recovered here from the request scope's raw wire status), any
+ * other invalid snapshot/event is the named protocol mismatch, and
+ * recognized service codes surface by code only. The mismatch (when
+ * present) is the one recorded on this poll's own request scope —
+ * never another concurrent poll's.
+ */
+function mapRunnerPollError(
+  err: unknown,
+  jobId: string,
+  handle: RunnerPollClientHandle | null,
+  scope?: RunnerPollRequestScope | null
+): Error {
+  const mismatch = scope?.mismatch ?? handle?.protocolMismatch() ?? null;
+  if (mismatch) return mismatch;
+  if (err instanceof RunnerProtocolMismatchError || err instanceof RunnerConfigError) return err;
+  const code = (err as { code?: unknown } | null)?.code;
+  const codeText = typeof code === "string" ? code : null;
+  if (codeText === "transport_error") {
+    return new RunnerTransientError("runner dispatcher unreachable while running agent-runner status");
+  }
+  if (codeText === "job_not_found") {
+    return new RunnerJobNotFoundError("runner status failed: job_not_found", jobId);
+  }
+  if (codeText === "unschedulable") {
+    return new RunnerUnschedulableError(err instanceof Error ? err.message : "Runner cannot schedule this job on any node");
+  }
+  if (codeText === "invalid_status") {
+    const rawStatus = scope?.rawStatus ?? null;
+    const message = err instanceof Error ? err.message : "";
+    const dealerKnown = ["queued", "running", "completed", "failed", "canceled", "lost"];
+    if ((rawStatus !== null && !dealerKnown.includes(rawStatus)) || /status must be one of/.test(message)) {
+      return new RunnerUnknownStatusError(rawStatus);
+    }
+    return new RunnerProtocolMismatchError(null, handle?.expectedVersion ?? null, codeText);
+  }
+  if (codeText === "invalid_event") {
+    return new RunnerProtocolMismatchError(null, handle?.expectedVersion ?? null, codeText);
+  }
+  return new Error(`runner status failed: ${codeText ?? "service_error"}`);
+}
+
+/**
+ * Production transport over the authenticated agent-runner CLI for
+ * `submit`/`cancel` (once per job) and the in-process HTTP client for
+ * the status/event poll (`get`, every poll interval). Error messages
+ * carry codes only — never the job prompt or any credential material.
+ * An unavailable dispatcher surfaces as `RunnerTransientError` so the
+ * existing state machine keeps the attempt queued/recoverable on its
+ * persisted job id. (Standalone Dealer never reaches this client:
+ * with no Runner configured, `getRunnerJobClient` returns the
+ * in-process local client.)
  */
 export const runnerCliJobClient: RunnerJobClient = {
   async submit(job) {
@@ -1223,13 +1586,70 @@ export const runnerCliJobClient: RunnerJobClient = {
   async get(jobId, cursor) {
     const config = resolveRunnerDispatcherConfig();
     const context = submittedContextFor(jobId);
-    const { stdout } = await runRunnerCli(config, [
-      "status",
-      jobId,
-      "--cursor",
-      encodeRunnerCursor(jobId, cursor),
-    ]);
-    const payload = parseCliJson(stdout, "status");
+    let handle: RunnerPollClientHandle | null = null;
+    // This poll's own scope: the fetch seam records this request's
+    // protocol mismatch and raw wire status here, never on handle-wide
+    // state shared with concurrent polls (see RunnerPollRequestScope).
+    const scope: RunnerPollRequestScope = { mismatch: null, rawStatus: null };
+    let resumed: RunnerPollResumeResult;
+    try {
+      const pollHandle = await runnerPollClientFor(config);
+      handle = pollHandle;
+      resumed = await runnerPollRequestScope.run(scope, async () => {
+        try {
+          return await pollHandle.client.resume(jobId, {
+            cursor: encodeRunnerCursor(jobId, cursor),
+            timeoutMs: 15_000,
+          });
+        } catch (err) {
+          // Test fakes surface their mismatch through the handle rather
+          // than the scope; capture it onto this request's scope while
+          // still inside it (the real handle reads the scope itself).
+          scope.mismatch ??= pollHandle.protocolMismatch();
+          throw err;
+        }
+      });
+    } catch (err) {
+      if (err instanceof RunnerConfigError || err instanceof RunnerProtocolMismatchError) throw err;
+      const mismatch = scope.mismatch ?? handle?.protocolMismatch() ?? null;
+      if (mismatch) throw mismatch;
+      // Client construction failures (package import, fetch seam) are
+      // transport failures to the poll loop: transient, exactly like an
+      // unreachable dispatcher on the CLI path. Coded resume failures
+      // (job_not_found, invalid_status, …) map by code instead.
+      const code = (err as { code?: unknown } | null)?.code;
+      if (typeof code !== "string") {
+        throw new RunnerTransientError("runner dispatcher unreachable while running agent-runner status");
+      }
+      throw mapRunnerPollError(err, jobId, handle, scope);
+    }
+    const ownMismatch = scope.mismatch ?? handle.protocolMismatch();
+    if (ownMismatch) throw ownMismatch;
+    // Mirror the CLI's `status --cursor`: resume first, and only fall
+    // back to a plain status fetch when the resume reply carried no
+    // snapshot (the post-resume snapshot is the current one).
+    let snapshot = resumed.status;
+    if (!snapshot && handle.client.status) {
+      const pollHandle = handle;
+      try {
+        snapshot = await runnerPollRequestScope.run(scope, async () => {
+          try {
+            return await pollHandle.client.status!(jobId, { timeoutMs: 15_000 });
+          } catch (err) {
+            scope.mismatch ??= pollHandle.protocolMismatch();
+            throw err;
+          }
+        });
+      } catch (err) {
+        throw mapRunnerPollError(err, jobId, handle, scope);
+      }
+      if (scope.mismatch) throw scope.mismatch;
+    }
+    const payload = {
+      ...(snapshot ?? {}),
+      events: Array.isArray(resumed.events) ? resumed.events : [],
+      cursor: resumed.cursor,
+    } as Record<string, unknown>;
     return enrichRunnerView(viewFromWire(jobId, payload, cursor, context), context);
   },
   async cancel(jobId) {
@@ -1850,14 +2270,14 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export const RUNNER_POLL_INTERVAL_ENV = "AGENT_DEALER_RUNNER_POLL_INTERVAL_MS";
 
 /**
- * NOT-1391: default cadence for the Runner CLI poll loop in
- * `createRemoteSpawn`. Each interval is one `agent-runner status` CLI
- * invocation per active attempt, so the previous hard-coded 250 ms loop
- * spawned several CLI processes per second per attempt. Two seconds keeps
- * terminal delivery (a queued job's result is delivered on the poll after
- * it terminates) prompt while cutting that CLI churn by an order of
- * magnitude. Event cursors are unchanged: every poll still requests only
- * events after the persisted cursor.
+ * NOT-1391: default cadence for the Runner poll loop in
+ * `createRemoteSpawn` (NOT-1838: each interval is one in-process
+ * `job.resume` RPC per active attempt — no CLI process). The previous
+ * hard-coded 250 ms loop spawned several CLI processes per second per
+ * attempt; two seconds keeps terminal delivery (a queued job's result
+ * is delivered on the poll after it terminates) prompt. Event cursors
+ * are unchanged: every poll still requests only events after the
+ * persisted cursor.
  */
 export const DEFAULT_RUNNER_POLL_INTERVAL_MS = 2000;
 
@@ -1978,6 +2398,9 @@ function buildJob(input: DeveloperSpawnInput, role: RunnerJobRole): RunnerJobV1 
     ...((role === "developer" || role === "reviewer") && input.inputFiles && input.inputFiles.length > 0
       ? { inputFiles: input.inputFiles }
       : {}),
+    // NOT-1822: pass through the spawn input's capability requirement
+    // (tool:browser for a gated UI developer job) when one was decided.
+    ...(input.requires && input.requires.length > 0 ? { requires: [...input.requires] } : {}),
   };
   // NOT-1452: the self-contained prompt guard runs at build time, before
   // any client contact, for every transport (configured Runner or
@@ -2490,8 +2913,275 @@ export const reviewerSpawnDispatcher: ReviewerSpawn = async (input) => {
 };
 
 export type RunnerRefImportOutcome =
-  | { ok: true; sha: string; ref: string; cleanupError: string | null }
+  | {
+      ok: true;
+      sha: string;
+      ref: string;
+      cleanupError: string | null;
+      /**
+       * NOT-1847 (repair): the code commit beneath a stripped visual-QA
+       * transport commit, when one was present. The worker's receipt names
+       * this SHA (the only HEAD it could know at capture); adoption may
+       * push a DIFFERENT stripped merge commit as `sha`, so the developer
+       * effect passes this coordinator-verified alias to visual-QA
+       * collection, which persists the receipt bound to `sha`.
+       */
+      visualQaCodeSha?: string | null;
+    }
   | { ok: false; reason: string };
+
+// ---------------------------------------------------------------------------
+// NOT-1847: visual-QA transport commit on the fenced temp ref. A gated UI
+// developer attempt captures PNGs under `.agent-dealer-visual-qa/` at its
+// final code commit, then adds ONE transport commit containing only those
+// PNGs (see runnerTempRefContract). The temp ref is the return channel
+// Dealer already fetches on both transports. At import the coordinator
+// strips that commit — the branch head becomes the code commit (or, in
+// adoption-merge cases, a rewrite of the adopted commit with the visual
+// tree entries removed) — and extracts the PNG blobs into the worktree's
+// transient visual dir so collection validates them exactly as local
+// files. Screenshots committed into code commits (visual paths in the
+// code tree) refuse the import instead of publishing.
+// ---------------------------------------------------------------------------
+
+const VISUAL_TRANSPORT_MAX_BLOB_BYTES = 64 * 1024 * 1024;
+
+interface VisualQaTreeEntry {
+  mode: string;
+  oid: string;
+  path: string;
+}
+
+interface VisualQaTransportBlob {
+  path: string;
+  mode: string;
+  bytes: Buffer | null;
+}
+
+async function visualQaTreeEntries(repoPath: string, commit: string): Promise<VisualQaTreeEntry[]> {
+  const { stdout } = await runGit("git", ["ls-tree", "-r", "-z", commit, "--", VISUAL_QA_DIR_NAME], {
+    cwd: repoPath,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const entries: VisualQaTreeEntry[] = [];
+  for (const record of String(stdout).split("\0")) {
+    if (!record) continue;
+    const tab = record.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, , oid] = record.slice(0, tab).split(" ");
+    if (mode && oid) entries.push({ mode, oid, path: record.slice(tab + 1) });
+  }
+  return entries;
+}
+
+/** The code-commit parent when `headSha` is a transport-shaped commit:
+ * single parent, and its diff adds only files under the visual dir. */
+async function visualQaTransportParent(repoPath: string, headSha: string): Promise<string | null> {
+  const { stdout } = await runGit("git", ["rev-list", "--parents", "-n", "1", headSha], {
+    cwd: repoPath,
+    encoding: "utf8",
+  });
+  const parts = String(stdout).trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const parent = parts[1]!;
+  const { stdout: diff } = await runGit(
+    "git",
+    ["diff", "--name-status", "-z", "--no-renames", parent, headSha],
+    { cwd: repoPath, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }
+  );
+  const tokens = String(diff).split("\0").filter(Boolean);
+  if (tokens.length < 2 || tokens.length % 2 !== 0) return null;
+  for (let i = 0; i < tokens.length; i += 2) {
+    if (tokens[i] !== "A" || !tokens[i + 1]!.startsWith(`${VISUAL_QA_DIR_NAME}/`)) return null;
+  }
+  return parent;
+}
+
+async function readVisualQaTransportBlobs(
+  repoPath: string,
+  entries: VisualQaTreeEntry[]
+): Promise<VisualQaTransportBlob[]> {
+  const blobs: VisualQaTransportBlob[] = [];
+  for (const entry of entries) {
+    let bytes: Buffer | null = null;
+    try {
+      const { stdout: sizeOut } = await runGit("git", ["cat-file", "-s", entry.oid], {
+        cwd: repoPath,
+        encoding: "utf8",
+      });
+      const size = Number(String(sizeOut).trim());
+      if (Number.isFinite(size) && size <= VISUAL_TRANSPORT_MAX_BLOB_BYTES) {
+        bytes = await new Promise<Buffer>((resolve, reject) => {
+          execFile(
+            "git",
+            ["cat-file", "blob", entry.oid],
+            { cwd: repoPath, encoding: "buffer", maxBuffer: VISUAL_TRANSPORT_MAX_BLOB_BYTES + 1024 * 1024 },
+            (err, stdout) => (err ? reject(err) : resolve(Buffer.from(stdout as unknown as Buffer)))
+          );
+        });
+      }
+    } catch {
+      bytes = null;
+    }
+    blobs.push({ path: entry.path, mode: entry.mode, bytes });
+  }
+  return blobs;
+}
+
+/** Rewrite `commitSha` with the visual dir removed from its tree.
+ * `parentReplacements` maps a parent to the commit that must stand in for
+ * it — the visual transport commit is replaced by its code-commit parent,
+ * so the rewritten head does not merely hide the PNGs from its tree but
+ * removes the transport commit from its ancestry entirely (a clean
+ * `ls-tree` at the head would still publish the PNG commit if it stayed
+ * reachable through a preserved merge parent). Duplicate parents created
+ * by a replacement collapse to one. */
+async function stripVisualDirFromCommit(
+  repoPath: string,
+  commitSha: string,
+  parentReplacements: ReadonlyMap<string, string> = new Map()
+): Promise<string | null> {
+  const { stdout } = await runGit("git", ["rev-list", "--parents", "-n", "1", commitSha], {
+    cwd: repoPath,
+    encoding: "utf8",
+  });
+  const parts = String(stdout).trim().split(/\s+/).filter(Boolean);
+  if (parts.length < 2) return null;
+  const parents: string[] = [];
+  for (const parent of parts.slice(1)) {
+    const mapped = parentReplacements.get(parent.toLowerCase()) ?? parentReplacements.get(parent) ?? parent;
+    if (!parents.includes(mapped)) parents.push(mapped);
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visual-strip-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, "index") };
+    await runGit("git", ["read-tree", commitSha], { cwd: repoPath, encoding: "utf8", env });
+    await runGit("git", ["rm", "-r", "--cached", "--ignore-unmatch", "--quiet", "--", VISUAL_QA_DIR_NAME], {
+      cwd: repoPath,
+      encoding: "utf8",
+      env,
+    });
+    const { stdout: treeOut } = await runGit("git", ["write-tree"], { cwd: repoPath, encoding: "utf8", env });
+    const tree = String(treeOut).trim();
+    if (!/^[0-9a-f]{40}$/.test(tree)) return null;
+    const args = ["-c", "user.name=Agent Dealer", "-c", "user.email=agent-dealer@localhost", "commit-tree", tree];
+    for (const parent of parents) args.push("-p", parent);
+    args.push("-m", "Agent Dealer: strip visual QA transport");
+    const { stdout: shaOut } = await runGit("git", args, { cwd: repoPath, encoding: "utf8", env });
+    const sha = String(shaOut).trim().toLowerCase();
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/** `git merge-base --is-ancestor` as a boolean; any failure other than the
+ * exit-1 "not an ancestor" verdict propagates so callers fail closed. */
+async function isAncestorSha(repoPath: string, ancestor: string, descendant: string): Promise<boolean> {
+  try {
+    await runGit("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+      cwd: repoPath,
+      encoding: "utf8",
+    });
+    return true;
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 1) return false;
+    throw err;
+  }
+}
+
+/** Whether any commit in `base..head` touches the visual dir. Throws on
+ * any git failure — callers treat an unanswerable inspection as a failed
+ * import, never as "clean". */
+async function visualDirTouchedSince(repoPath: string, baseSha: string, headSha: string): Promise<boolean> {
+  const { stdout } = await runGit("git", ["rev-list", `${baseSha}..${headSha}`, "--", VISUAL_QA_DIR_NAME], {
+    cwd: repoPath,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return String(stdout).trim().length > 0;
+}
+
+/** Remove `p` without ever following a symlink: a symlink (to a file or a
+ * directory) is unlinked itself, a real directory is emptied entry by entry
+ * (each entry judged by its own `lstat`), a file is unlinked. */
+function removePathWithoutFollowingSymlinks(p: string): void {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    fs.unlinkSync(p);
+    return;
+  }
+  for (const entry of fs.readdirSync(p)) {
+    removePathWithoutFollowingSymlinks(path.join(p, entry));
+  }
+  fs.rmdirSync(p);
+}
+
+/** Ensure `dir` is a REAL directory (never a symlink): an existing symlink
+ * or non-directory at that path is unlinked/replaced first, so a later
+ * mkdir/write can never traverse through it to somewhere else. */
+function ensureRealDirectory(dir: string): void {
+  let st: fs.Stats | null = null;
+  try {
+    st = fs.lstatSync(dir);
+  } catch {
+    st = null;
+  }
+  if (!st) {
+    fs.mkdirSync(dir);
+    return;
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    removePathWithoutFollowingSymlinks(dir);
+    fs.mkdirSync(dir);
+  }
+}
+
+function writeVisualQaTransportBlobs(worktreePath: string, blobs: VisualQaTransportBlob[]): void {
+  const visualDir = path.join(worktreePath, VISUAL_QA_DIR_NAME);
+  for (const blob of blobs) {
+    if (!blob.bytes) continue;
+    if (!blob.path.startsWith(`${VISUAL_QA_DIR_NAME}/`)) continue;
+    const segments = blob.path.slice(VISUAL_QA_DIR_NAME.length + 1).split("/");
+    // Reject empty/dot/dot-dot segments outright: extraction must never
+    // address anything outside (or equal to) the visual directory.
+    if (segments.length === 0 || segments.some((s) => !s || s === "." || s === "..")) continue;
+    if (blob.mode !== "100644" && blob.mode !== "100755" && blob.mode !== "120000") continue;
+    // A symlinked subdirectory already inside the (git-ignored, so
+    // `git clean -fd`-surviving) visual dir must never be traversed:
+    // build every parent segment-by-segment as a real directory,
+    // unlinking any symlink/file in the way, BEFORE any write. The
+    // collector's later realpath checks cannot undo a write that
+    // already escaped through such a symlink.
+    ensureRealDirectory(visualDir);
+    let parent = visualDir;
+    for (const segment of segments.slice(0, -1)) {
+      parent = path.join(parent, segment);
+      ensureRealDirectory(parent);
+    }
+    const dest = path.join(visualDir, ...segments);
+    // Lexical containment defense-in-depth (segments are already vetted).
+    const visualResolved = path.resolve(visualDir);
+    if (path.resolve(dest) !== visualResolved && !path.resolve(dest).startsWith(visualResolved + path.sep)) {
+      continue;
+    }
+    removePathWithoutFollowingSymlinks(dest);
+    // A symlinked transport entry is recreated as a symlink so the
+    // collector rejects it exactly as a local symlink. Creating the link
+    // itself writes nothing through it; any later blob needing it as a
+    // parent segment replaces it via `ensureRealDirectory` above.
+    if (blob.mode === "120000") fs.symlinkSync(blob.bytes.toString("utf8"), dest);
+    // Exclusive create: never write through a path that appeared (or was
+    // swapped) between the removal above and this write.
+    else fs.writeFileSync(dest, blob.bytes, { flag: "wx" });
+  }
+}
 
 /**
  * NOT-1302 coordinator side of a successful remote attempt: import the
@@ -2542,20 +3232,176 @@ export async function importSpawnedRunnerRef(opts: {
   if (!imported.ok) {
     return { ok: false, reason: `runner attempt import rejected (${imported.code}): ${imported.reason}` };
   }
-  if (opts.worktreePath) {
+  // NOT-1847: strip a visual-QA transport commit and extract its PNGs (see
+  // the transport helpers above). The branch returns to the code head —
+  // screenshots never enter the PR branch's commits — and the extracted
+  // files land in the worktree's transient visual dir for collection.
+  const repoPath = opts.checkout.repoPath;
+  const realRef = `refs/heads/${opts.realBranch}`;
+  let effectiveSha = imported.sha;
+  let transportBlobs: VisualQaTransportBlob[] = [];
+  let visualQaCodeSha: string | null = null;
+  const rollbackImport = async (): Promise<void> => {
+    const prev = imported.previousRealBranchSha;
+    const baseSha: string = runner.baseSha as string;
     try {
-      await runGit("git", ["reset", "--hard", imported.sha], { cwd: opts.worktreePath, encoding: "utf8" });
-      await runGit("git", ["clean", "-fd"], { cwd: opts.worktreePath, encoding: "utf8" });
-    } catch (err) {
+      if (prev) {
+        // The branch may sit at the unstripped import (the usual case) or,
+        // when convergence already moved it, at the stripped effective head;
+        // try both expected olds before falling back to an unconditional
+        // restore so a rollback never leaves the branch on either one.
+        try {
+          await runGit("git", ["update-ref", realRef, prev, imported.sha], { cwd: repoPath, encoding: "utf8" });
+        } catch {
+          if (effectiveSha !== imported.sha) {
+            try {
+              await runGit("git", ["update-ref", realRef, prev, effectiveSha], { cwd: repoPath, encoding: "utf8" });
+            } catch {
+              await runGit("git", ["update-ref", realRef, prev], { cwd: repoPath, encoding: "utf8" });
+            }
+          } else {
+            await runGit("git", ["update-ref", realRef, prev], { cwd: repoPath, encoding: "utf8" });
+          }
+        }
+      } else await runGit("git", ["update-ref", "-d", realRef], { cwd: repoPath, encoding: "utf8" });
+    } catch {
+      // Best-effort: the rejection below still fails the attempt closed.
+    }
+    if (opts.worktreePath) {
+      try {
+        await runGit("git", ["reset", "--hard", prev ?? baseSha], { cwd: opts.worktreePath, encoding: "utf8" });
+        await runGit("git", ["clean", "-fd"], { cwd: opts.worktreePath, encoding: "utf8" });
+      } catch {
+        // The worktree is left for the retry/successor to converge.
+      }
+    }
+  };
+  try {
+    const headSha = runner.headSha.toLowerCase();
+    const baseSha = runner.baseSha.toLowerCase();
+    // Fail closed: every inspection in this block must complete. A git
+    // read failure here (output over the buffer limit, a corrupt or
+    // missing object, ...) previously degraded to "no visual paths" via
+    // `.catch(() => [])` and could publish the unstripped head; the catch
+    // below rolls the import back instead.
+    const transportParent = await visualQaTransportParent(repoPath, headSha);
+    const codeVisual = await visualQaTreeEntries(repoPath, transportParent ?? headSha);
+    if (codeVisual.length > 0) {
+      await rollbackImport();
       return {
         ok: false,
-        reason: `imported ${imported.sha.slice(0, 7)} onto ${opts.realBranch} but the worktree did not converge: ${err instanceof Error ? err.message : String(err)}`,
+        reason: `runner attempt import rejected (visual_qa_in_head): imported head contains ${VISUAL_QA_DIR_NAME}/ paths in code commits; refusing to publish screenshots`,
       };
+    }
+    if (transportParent) {
+      visualQaCodeSha = transportParent;
+      const entries = await visualQaTreeEntries(repoPath, headSha);
+      transportBlobs = await readVisualQaTransportBlobs(repoPath, entries);
+      if (imported.integrated === "fast_forward" && imported.sha === headSha) {
+        effectiveSha = transportParent;
+      } else {
+        // Adoption may have made the transport commit a merge parent (or
+        // kept it as an ancestor): replace it with its code-commit parent
+        // so no reachable commit carries the screenshots. Preserving both
+        // parents (the old strip) left the transport commit publishable.
+        const stripped = await stripVisualDirFromCommit(
+          repoPath,
+          imported.sha,
+          new Map([[headSha, transportParent]])
+        );
+        if (!stripped) {
+          await rollbackImport();
+          return {
+            ok: false,
+            reason: `runner attempt import rejected (visual_qa_in_head): could not strip the visual QA transport from the adopted head; refusing to publish screenshots`,
+          };
+        }
+        effectiveSha = stripped;
+      }
+      // A clean tree at the effective head is not enough: the transport
+      // commit (or any commit since base touching the visual dir) must be
+      // unreachable from it, or pushing the head would publish the PNGs in
+      // PR history. If the transport commit survives deeper in the
+      // ancestry than a direct parent this rewrite cannot excise it —
+      // fail closed rather than publish it.
+      if (await isAncestorSha(repoPath, headSha, effectiveSha)) {
+        await rollbackImport();
+        return {
+          ok: false,
+          reason: `runner attempt import rejected (visual_qa_in_head): visual QA transport commit remains in the ancestry of the adopted head; refusing to publish screenshots`,
+        };
+      }
+      const effectiveVisual = await visualQaTreeEntries(repoPath, effectiveSha);
+      if (effectiveVisual.length > 0) {
+        await rollbackImport();
+        return {
+          ok: false,
+          reason: `runner attempt import rejected (visual_qa_in_head): stripped head still contains ${VISUAL_QA_DIR_NAME}/ paths; refusing to publish screenshots`,
+        };
+      }
+    }
+    // Unconditional (transport or not): a clean head TREE is not enough.
+    // A no-transport attempt that committed a PNG under the visual dir and
+    // deleted it in a later code commit leaves a clean tree yet publishes
+    // the PNG commit when the head is pushed — so EVERY import, not only
+    // transport-shaped ones, must prove no commit since the attempt base
+    // (reachable from the effective head) touches the visual dir.
+    if (await visualDirTouchedSince(repoPath, baseSha, effectiveSha)) {
+      await rollbackImport();
+      return {
+        ok: false,
+        reason: `runner attempt import rejected (visual_qa_in_head): a commit since the attempt base touches ${VISUAL_QA_DIR_NAME}/; refusing to publish screenshots`,
+      };
+    }
+  } catch (err) {
+    await rollbackImport().catch(() => undefined);
+    return {
+      ok: false,
+      reason: `runner attempt import rejected (visual_qa_inspection_failed): could not inspect the imported head for ${VISUAL_QA_DIR_NAME}/ paths; refusing to publish screenshots: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (opts.worktreePath) {
+    try {
+      await runGit("git", ["reset", "--hard", effectiveSha], { cwd: opts.worktreePath, encoding: "utf8" });
+      // The worktree may not hold the real branch (detached holder): move
+      // the branch ref itself to the stripped head when it still points
+      // at the unstripped import.
+      if (effectiveSha !== imported.sha) {
+        const branchNow = await runGit("git", ["rev-parse", realRef], { cwd: repoPath, encoding: "utf8" })
+          .then((r) => String(r.stdout).trim().toLowerCase())
+          .catch(() => null);
+        if (branchNow === imported.sha) {
+          await runGit("git", ["update-ref", realRef, effectiveSha, imported.sha], {
+            cwd: repoPath,
+            encoding: "utf8",
+          });
+        }
+      }
+      await runGit("git", ["clean", "-fd"], { cwd: opts.worktreePath, encoding: "utf8" });
+      if (transportBlobs.length > 0) writeVisualQaTransportBlobs(opts.worktreePath, transportBlobs);
+    } catch (err) {
+      // Adoption already advanced the real branch to the (possibly
+      // transport-carrying) imported head before convergence ran, so a
+      // convergence failure must roll that import back exactly like the
+      // inspection failures above — otherwise a later attempt inherits a
+      // branch whose history contains the screenshot transport commit.
+      await rollbackImport().catch(() => undefined);
+      return {
+        ok: false,
+        reason: `imported ${effectiveSha.slice(0, 7)} onto ${opts.realBranch} but the worktree did not converge: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  } else if (effectiveSha !== imported.sha) {
+    try {
+      await runGit("git", ["update-ref", realRef, effectiveSha, imported.sha], { cwd: repoPath, encoding: "utf8" });
+    } catch {
+      // No worktree to converge; the branch move is best-effort here and
+      // the returned sha still names the stripped head.
     }
   }
   // Record the verified branch advance before deleting the only remote
   // evidence of this job. A successor can now publish without the temp ref.
-  mergeSessionMetadata(opts.sessionId, { runnerJobId: runner.jobId, runnerImportedSha: imported.sha });
+  mergeSessionMetadata(opts.sessionId, { runnerJobId: runner.jobId, runnerImportedSha: effectiveSha });
   const cleanup = await cleanupRunnerAttemptForCheckout({
     checkout: opts.checkout,
     remote: opts.remote,
@@ -2563,8 +3409,9 @@ export async function importSpawnedRunnerRef(opts: {
   });
   return {
     ok: true,
-    sha: imported.sha,
+    sha: effectiveSha,
     ref: runner.ref,
+    visualQaCodeSha,
     // Cleanup is idempotent housekeeping after a durable import; a failure
     // leaves the temp ref for inspection/recovery, never un-imports work.
     cleanupError: cleanup.ok ? null : cleanup.reason,

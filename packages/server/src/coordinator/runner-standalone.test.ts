@@ -187,6 +187,7 @@ type StubRecord = {
   head: string | null;
   argv: string[];
   inputFileSha256?: string | null;
+  mcpConfig?: string | null;
   deckIdEnv?: string | null;
   deckWorkspaceEnv?: string | null;
   runnerJobIdEnv?: string | null;
@@ -226,7 +227,13 @@ function writeStubClaude(): void {
     '  let inputFileSha256 = null;',
     '  const delivered = ".agent-dealer-inputs/linear/ticket-note.txt";',
     '  if (fs.existsSync(delivered)) inputFileSha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(delivered)).digest("hex");',
-    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ argv, cwd: process.cwd(), head: head(), inputFileSha256, deckIdEnv: process.env.AGENT_DECK_ID ?? null, deckWorkspaceEnv: process.env.AGENT_DECK_WORKSPACE_ROOT ?? null, runnerJobIdEnv: process.env.AGENT_RUNNER_JOB_ID ?? null }) + "\\n");',
+    // Runner 0.14.0 passes --mcp-config as a scratch file path (cleaned up
+    // after launch): capture its contents now so tests can inspect the
+    // launch entry. Inline-JSON values pass through unchanged.
+    '  let mcpConfig = null;',
+    '  const mcpArg = argv.find((a) => a.startsWith("--mcp-config="));',
+    '  if (mcpArg) { const v = mcpArg.slice("--mcp-config=".length); try { mcpConfig = v.startsWith("{") ? v : fs.readFileSync(v, "utf8"); } catch {} }',
+    '  fs.appendFileSync(RECORD_FILE, JSON.stringify({ argv, cwd: process.cwd(), head: head(), inputFileSha256, mcpConfig, deckIdEnv: process.env.AGENT_DECK_ID ?? null, deckWorkspaceEnv: process.env.AGENT_DECK_WORKSPACE_ROOT ?? null, runnerJobIdEnv: process.env.AGENT_RUNNER_JOB_ID ?? null }) + "\\n");',
     "  await new Promise((res) => { process.stdin.on(\"data\", () => {}); process.stdin.on(\"end\", res); process.stdin.resume(); });",
     "  const sc = JSON.parse(fs.readFileSync(SCENARIO_FILE, \"utf8\"));",
     '  const say = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
@@ -786,9 +793,16 @@ async function pollLocalJobToTerminal(client: any, jobId: string): Promise<{ vie
 }
 
 function deckLaunchEntry(record: StubRecord): any {
+  // The stub captures the launch-time MCP config contents (Runner
+  // 0.14.0 passes a scratch file path and cleans it up after launch).
+  if (typeof record.mcpConfig === "string" && record.mcpConfig) {
+    const cfg = JSON.parse(record.mcpConfig);
+    return cfg.mcpServers?.["agent-deck"] ?? Object.values(cfg.mcpServers ?? {})[0] ?? null;
+  }
   const arg = record.argv.find((a) => a.startsWith("--mcp-config="));
   assert.ok(arg, "stub CLI argv carries --mcp-config for the local worker launch");
-  const cfg = JSON.parse(arg.slice("--mcp-config=".length));
+  const value = arg.slice("--mcp-config=".length);
+  const cfg = JSON.parse(value.startsWith("{") ? value : fs.readFileSync(value, "utf8"));
   return cfg.mcpServers?.["agent-deck"] ?? Object.values(cfg.mcpServers ?? {})[0] ?? null;
 }
 

@@ -907,11 +907,11 @@ function redFirstProofSection(
       const changedListed = listedTestFiles.filter((file) => changedSet.has(file));
       if (changedListed.length === 0) {
         lines.push(
-          `Coordinator-verified: every listed test file is unchanged since the recorded head (${listedTestFiles.map((f) => `\`${f}\``).join(", ")}).`
+          `Coordinator-verified: every listed test file is unchanged since the recorded head (${listedTestFiles.map((f) => `\`${redactCoordinatorLocalPaths(f)}\``).join(", ")}).`
         );
       } else {
         lines.push(
-          `Coordinator-verified: listed test file(s) CHANGED since the recorded head (${changedListed.map((f) => `\`${f}\``).join(", ")}) — the proof is stale for those entries.`
+          `Coordinator-verified: listed test file(s) CHANGED since the recorded head (${changedListed.map((f) => `\`${redactCoordinatorLocalPaths(f)}\``).join(", ")}) — the proof is stale for those entries.`
         );
       }
     }
@@ -927,12 +927,12 @@ function redFirstProofSection(
     lines.push(`Entries (each test failed on the pre-fix code and passes at head, as recorded):`);
     for (const entry of proof.entries) {
       lines.push(
-        `- Criterion: ${entry.criterion}`,
-        `  Test: ${entry.test}`,
-        `  Command: \`${entry.command}\``,
+        `- Criterion: ${redactCoordinatorLocalPaths(entry.criterion)}`,
+        `  Test: ${redactCoordinatorLocalPaths(entry.test)}`,
+        `  Command: \`${redactCoordinatorLocalPaths(entry.command)}\``,
         `  Pre-fix failure excerpt:`,
         "```",
-        entry.preFix.excerpt,
+        redactCoordinatorLocalPaths(entry.preFix.excerpt),
         "```",
         `  Head result: ${entry.head.result}`
       );
@@ -944,7 +944,7 @@ function redFirstProofSection(
   } else {
     lines.push(`Exemptions:`);
     for (const exemption of proof.exempt) {
-      lines.push(`- Criterion: ${exemption.criterion} — reason: ${exemption.reason}`);
+      lines.push(`- Criterion: ${redactCoordinatorLocalPaths(exemption.criterion)} — reason: ${redactCoordinatorLocalPaths(exemption.reason)}`);
     }
   }
   lines.push(``);

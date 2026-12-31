@@ -4,6 +4,45 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.13.1 — 2026-12-30
+
+Runner status polling matches the agent-runner v0.15.0 dispatcher
+
+### Changes
+
+- Move the agent-runner pin to v0.15.0 so the status poll matches the dispatcher (#481)
+
+## 1.13.0 — 2026-12-30
+
+Runner status is polled in-process, Runner screenshots reach the reviewer, and cancelled checks rerun instead of being repaired
+
+### Changes
+
+- NOT-1838: agent-dealer: Poll Runner status in-process instead of starting a CLI per job every 2 s (#474)
+- NOT-1845: agent-dealer: Rerun a cancelled or timed-out check instead of repairing it. (#479)
+- NOT-1847: agent-dealer: Return screenshots from Runner developer attempts to the reviewer (#477)
+- Redact red-first proof entry fields in the reviewer prompt (#478)
+- Resync the developer worktree safely on resume after an outside branch rewrite (#472)
+- docs: clarify module coupling and ownership approval (#476)
+- Document agent-dealer architecture and link the operator guides (#475)
+
+## 1.12.0 — 2026-12-30
+
+Visual QA gets the node browser and delivers screenshots to review
+
+The node browser is requested only when `AGENT_DEALER_BROWSER_PROVIDER` is set. Screenshots reach review from local attempts; a Runner (remote) attempt cannot return them and records `Visual QA: unavailable`.
+
+### Changes
+
+- NOT-1822: agent-dealer: Request the node browser for visual QA and deliver screenshots to review (#469)
+- Synchronize R4 abort with TERM readiness and check sleeper identity at resolve (#471)
+- Detect operator merges by issue branch when Dealer has no PR number (#470)
+- NOT-1825: agent-dealer: Start review when the PR base has zero CI workflows (#468)
+- NOT-1800: agent-dealer: Keep the vouch on Dealer's own base-sync head across restart, retry_merge and sync_base (#466)
+- NOT-1780: agent-dealer: Park any idle issue with a reason until explicitly resumed (#462)
+
+- NOT-1800: agent-dealer: Keep the vouch on Dealer's own base-sync head across restart, retry_merge and sync_base — a head carrying only Dealer's `base_update_pushed` audit resumes the post-push checks wait pinned to it and merges on green instead of holding as a foreign push
+
 ## 1.11.1 — 2026-12-30
 
 Reviewers complete large reviews by reading changed hunks; coverage ledger gate removed

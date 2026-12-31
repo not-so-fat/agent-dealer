@@ -4,32 +4,10 @@ Run queued coding work through governed agent workflows and step in only for rea
 
 [![Agent Dealer + Agent Deck overview](https://img.youtube.com/vi/ZbB7nTjdyUU/maxresdefault.jpg)](https://www.youtube.com/watch?v=ZbB7nTjdyUU)
 
-[Watch the 90-second overview](https://www.youtube.com/watch?v=ZbB7nTjdyUU) — Agent Dealer runs the queue; Agent Deck supplies portable context.
+[Watch the 90-second overview](https://www.youtube.com/watch?v=ZbB7nTjdyUU)
 
-agent-dealer is an issue queue and execution control plane for coding agents: bind an **Agent profile**, run an **issue** through one **workflow template** on the **Task coordinator**, and monitor or approve via the **GUI / API** (or CLI). Today the shipping coding path is Dev-review — a developer agent implements in its own git worktree and opens a pull request, a reviewer agent reviews the diff, and the loop repeats until the work merges or something genuinely needs a human. Every session, finding, cost, and decision lands on one durable issue record in SQLite. Worker sessions use their configured [Agent Deck](https://github.com/not-so-fat/agent-deck) for tools, keys, and playbooks.
-
-## Architecture (three modules)
-
-| Module | Role |
-|--------|------|
-| **Agent profile** | Runtime (Claude / Codex / Cursor), model, workspace, required Agent Deck for worker execution — reusable config, not a durable persona |
-| **Task coordinator** | One issue → one workflow template → worker sessions, human gates, audit trail. Same HTTP API for GUI, CLI, and agents |
-| **GUI / API** | Create, start, monitor, resolve — thin clients over the Task coordinator |
-
-Workflow templates are **independent** (no in-product Clarify → Dev → Message pipeline). Compose outside agent-dealer. Vocabulary: [`CONTEXT.md`](CONTEXT.md). Design / plan: [independent workflows](docs/superpowers/specs/2026-09-12-independent-workflows-architecture-design.md) · [implementation plan](docs/superpowers/plans/2026-09-12-independent-workflows.md).
-
-```text
-Agent profiles
-      │
-      ▼
-Task coordinator
-  ├── clarify_v1      (planned)
-  ├── dev_reviewer_v1 (shipping)
-  └── message_v1     (planned)
-      │
-      ▼
-GUI / CLI / HTTP API
-```
+Start with the [quick start](#quick-start) or follow the [CLI walkthrough](docs/AGENT_OPERATED_DEV_REVIEW.md).
+See [ARCHITECTURE.md](ARCHITECTURE.md) for system boundaries and [CONTEXT.md](CONTEXT.md) for terminology.
 
 ## Why
 
@@ -37,20 +15,11 @@ Your calendar is full; your backlog does not care. Small, well-specified issues 
 
 **File it, do not babysit it.** An issue carries what the work needs: repository and base branch, problem statement, acceptance criteria, a developer agent and a reviewer agent. New issues join the admission queue and start when a slot frees, one at a time, so five issues filed between meetings do not fight over your machine.
 
-**Agents hand off through artifacts, not chat.** The developer works in an isolated worktree, commits, pushes a branch, and opens a PR. Dealer opens it ready for review when the base workflow skips draft PRs on `opened`, so the reviewer sees CI results for the published commit. A PR that still starts as a draft (opened before that detection, or missed by it) is marked ready by the coordinator at publish time — before review — and Dealer waits for the ready-head checks on that exact commit; a skipped-on-draft snapshot is discarded as stale evidence and never reaches the reviewer, and no human is asked to click ready or to verify skipped CI. Other PRs may start as drafts during development. The reviewer gets read-only tools and the diff, and returns a verdict with concrete findings. Repair rounds go back to the developer automatically. Nothing about that loop needs you.
+**Follow the pull request.** Review the diff, check CI results and see which findings went back to the developer for repair.
 
 **You are asked only for real decisions.** Missing acceptance criteria, a policy escalation, an exhausted retry budget, a final review when auto-merge is off — these become human actions, surfaced at the top of the Issues home with the exact choices the server will accept.
 
-**The record outlives the agents.** Worker sessions are temporary; the issue is not. Status, live progress, timeline, evidence, findings, usage, and every human decision stay queryable in SQLite you can grep next week.
-
-## What makes it different
-
-- **One durable issue, many temporary workers** — agent sessions are implementation details of the issue, not identities to babysit.
-- **Independent workflow templates** — Dev-review ships today; Clarify and Message add shapes on the same Task coordinator without a second product path or a generic workflow editor.
-- **A real developer→reviewer loop** — the reviewer is spawned read-only and its verdict drives repair rounds; approval either auto-merges or parks for your final review.
-- **Sequential admission** — a queue with visible position and wait reason, not N agents racing on one laptop.
-- **Human attention as a queue item** — every open blocker appears on the Issues home with the server's own response options; resolving one resumes the workflow.
-- **Audit treasure** — issue → sessions → PR → reviews → findings → your decisions, queryable in SQLite. "Who approved this and why" has a literal answer.
+**Look back at a decision.** Open the issue timeline to see the review findings, evidence and approval history.
 
 ## How it works
 
@@ -90,7 +59,7 @@ Run `agent-dealer doctor` to verify Node, Claude CLI, GitHub CLI auth, Cursor au
 
 ### Running standalone (no Runner)
 
-With no Runner configured (`AGENT_DEALER_RUNNER_ENABLED` and every `AGENT_RUNNER_*` variable unset), Dealer runs attempts on its own host through its in-process local worker — no Runner to install or deploy. The one thing standalone Dealer does need is an **Agent Deck key**, so each worker binds its agent's own deck instead of Agent Deck's default deck:
+For standalone use, leave `AGENT_DEALER_RUNNER_ENABLED` and all `AGENT_RUNNER_*` variables unset and configure a deck key.
 
 1. Ask an Agent Deck admin to issue you a Deck key whose **deck list covers every deck your agent profiles use** (each developer and reviewer profile's `deckId`). One key covering all of those decks is enough.
 2. Put it in Dealer's environment file, alongside Dealer's other secrets:
@@ -102,7 +71,7 @@ With no Runner configured (`AGENT_DEALER_RUNNER_ENABLED` and every `AGENT_RUNNER
 
 3. Restart Dealer (`agent-dealer stop && agent-dealer start --daemon`).
 
-Without `AGENT_DEALER_DECK_KEY`, a standalone attempt is refused before any CLI launches with a coded `deck_key_missing` error naming the deck and this fix — Dealer never silently launches a worker bound to the wrong deck. The key itself never appears in a job, a prompt, or job events; it is stored only in Dealer's local dispatcher state and presented to Agent Deck when the worker binds.
+If you see `deck_key_missing`, check the key in the environment file and restart.
 
 ## Troubleshooting
 
@@ -114,7 +83,8 @@ Host and runtime recovery (Cursor macOS keychain, etc.): [docs/TROUBLESHOOTING.m
 
 ## Trust & execution scope
 
-When an issue is admitted, agent-dealer spawns the agent profile's coding CLI (`claude -p`, `cursor-agent`, or `codex exec`) in a **git worktree created off the issue's base branch** — never directly in your checkout. Role decides what the session may do:
+See [agent profiles](docs/AGENT_PROFILES.md) for session configuration and
+[ARCHITECTURE.md](ARCHITECTURE.md#data-and-secrets) for logs and credentials.
 
 | Role | Tools (hard availability list) | Scope |
 |------|-------------------------------|-------|
@@ -123,8 +93,6 @@ When an issue is admitted, agent-dealer spawns the agent profile's coding CLI (`
 | **Reflect** (post-run playbook learning) | Read, Glob, Grep, Skill + Agent Deck MCP (read-only) | Proposes a playbook patch to Agent Deck; never applies one |
 
 `mcp__agent-deck__call_service_tool` — the outbound write tool — is denied unless the profile's permission policy grants outbound mutation, and can never be granted to a reviewer. An agent profile may only *tighten* its role's ceiling, never loosen it.
-
-Per-attempt Agent Deck MCP configuration is minted per session and scrubbed afterwards, so a spawned worker's only route to your deck is that short-lived, scoped server. Session logs go to `~/.agent-dealer/.temporal/logs/`; the issue record, evidence, and usage stay in SQLite.
 
 **You gate what matters:** acceptance criteria before a workflow starts, a final review before done on issues created with auto-merge off (an explicit opt-out — omitting the choice means auto-merge), and every human action the workflow raises.
 
@@ -146,9 +114,7 @@ npm run dev
 
 Open **http://localhost:3222** (dev dashboard). API: **http://127.0.0.1:3221**
 
-Production (git): see [docs/PROD_SETUP.md](docs/PROD_SETUP.md) — API **2221**, dashboard **2222** when running split; npm CLI bundles both on **2222**.
-
-**Spec:** [docs/PRD_ISSUE_COORDINATION.md](docs/PRD_ISSUE_COORDINATION.md) (current) · [docs/PRD_V0.md](docs/PRD_V0.md) (historical — the plan/execute product removed in NOT-71) · [independent workflows design](docs/superpowers/specs/2026-09-12-independent-workflows-architecture-design.md) · vocabulary [`CONTEXT.md`](CONTEXT.md) · **Direction (cross-product):** [agent_deck/docs/DIRECTION.md](https://github.com/not-so-fat/agent_deck/blob/main/docs/DIRECTION.md)
+See [production setup](docs/PROD_SETUP.md) for source installs and [ARCHITECTURE.md](ARCHITECTURE.md#owns) for ports.
 
 **Execution analysis contract:** [docs/EXECUTION_ANALYSIS.md](docs/EXECUTION_ANALYSIS.md) defines phase boundaries, failure vocabulary, and evidence-quality rules for execution-time metrics.
 
@@ -167,23 +133,7 @@ npm run p0 -- scripts/fixtures/issue-ids.example.txt
 
 Logs: `.temporal/logs/<issue>-<timestamp>.ndjson` (gitignored runtime output)
 
-### Ports
-
-| Service | Dev | Prod |
-|---------|-----|------|
-| agent-dealer API | 3221 | 2221 |
-| agent-dealer dashboard | 3222 | 2222 |
-| Agent Deck MCP | 1110 | 1110 |
-| Agent Deck UI | 1111 | 1111 |
-
-### Data
-
-| Mode | SQLite path |
-|------|-------------|
-| Development | `~/.agent-dealer-dev/dealer.db` |
-| Production | `~/.agent-dealer/dealer.db` |
-
-Override with `AGENT_DEALER_HOME` in the env file for that mode.
+See [Data and secrets](ARCHITECTURE.md#data-and-secrets) for storage locations.
 
 ### Scripts
 
