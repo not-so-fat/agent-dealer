@@ -54,6 +54,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
+import { roleCeiling, BUILTIN_AGENT_CLAUDE_ID } from "@agent-dealer/shared";
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-real-outcomes-"));
 process.env.AGENT_DEALER_HOME = path.join(scratch, "dealer-home");
@@ -78,10 +80,12 @@ process.env.AGENT_DEALER_SKIP_LIVE_PROBE = "1";
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
 const { createIssue, getIssue } = await import("../repository/issues.js");
+const { createWorkerSession } = await import("../repository/worker-sessions.js");
 const {
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
   publishRunnerBasePin,
+  readRunnerState,
   runnerCliJobClient,
 } = await import("./runner-spawn.js");
 const { runDeveloperEffect } = await import("./developer-effect.js");
@@ -277,6 +281,17 @@ function writeStubClaude(): void {
     '      say({ type: "assistant", message: { content: [{ type: "text", text: "Working." }] }, session_id: "fixture-session" });',
     "      await new Promise((r) => setTimeout(r, 20000));",
     "      return 0; }",
+    '    case "hold": {',
+    "      init();",
+    "      const chunks = sc.chunks ?? 3;",
+    "      const iv = sc.intervalMs ?? 2000;",
+    "      for (let i = 0; i < chunks; i++) {",
+    '        say({ type: "assistant", message: { content: [{ type: "text", text: "chunk-" + i + "\\n" }] }, session_id: "fixture-session" });',
+    "        if (i < chunks - 1 || sc.tailSleep) await new Promise((r) => setTimeout(r, iv));",
+    "      }",
+    '      fs.writeFileSync("hold.txt", "held\\n");',
+    '      git(["add", "."]); commitAll("hold work");',
+    '      result("done"); return 0; }',
     '    case "verdict": {',
     '      const verdict = { verdict: "approved", baseSha: sc.baseSha, headSha: sc.headSha, acceptanceCriteriaAssessment: "All criteria met.", evidenceAssessment: "Diff reviewed.", findings: [], risks: [] };',
     '      const text = "Review complete.\\n\\n```json\\n" + JSON.stringify(verdict, null, 2) + "\\n```";',
@@ -1029,6 +1044,149 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     // stayed at the base pin export.
     assert.equal(gitOut(managedClone, "rev-parse", branchName), absentSha, "real branch unmoved — no import");
     assert.equal(bareRefSha(run.capture.results[0]!.runner!.ref!), BASE_SHA, "temp ref never advanced");
+  });
+
+  // Direct production spawn input (no coordinator tick): the same
+  // `createRemoteSpawn` poll loop production attempts run, driven
+  // against the real dispatcher + real node above. Rows 12-13 use it so
+  // the poll window itself is the subject, not an effect row's outcome.
+  function directSpawnInput(sessionId: string, issueId: string, logPath: string): never {
+    return {
+      sessionId,
+      runtime: "claude_code",
+      policy: roleCeiling("developer"),
+      model: null,
+      prompt: "Implement the fixture change and commit it.",
+      cwd: cloneCwd,
+      timeoutMs: 240_000,
+      deckId: DECK_UUID,
+      jobProfile: "edit",
+      role: "developer",
+      issueId,
+      repo: `github.com/${REPO}`,
+      baseSha: BASE_SHA,
+      realBranch: REAL_BRANCH,
+      logPath,
+    } as never;
+  }
+
+  function countingClient(counter: { submits: number }) {
+    return {
+      submit: (job: Parameters<typeof runnerCliJobClient.submit>[0]) => {
+        counter.submits += 1;
+        return runnerCliJobClient.submit(job);
+      },
+      get: (id: string, cursor: number) => runnerCliJobClient.get(id, cursor),
+      cancel: (id: string) => runnerCliJobClient.cancel(id),
+    };
+  }
+
+  const publishPin = (job: { ref: string }) => publishRunnerBasePin(job as never, cloneCwd);
+
+  await t.test("12. NOT-1838: restart resumes from the persisted cursor against the real dispatcher — no duplicate, no gap, zero status spawns", async () => {
+    resetQueueState();
+    const issueId = makeEffectIssue();
+    // A real worker-session row: the persisted job id + cursor the
+    // restart resumes from live in its metadata (mergeSessionMetadata
+    // is a no-op for a session that does not exist).
+    const sessionId = createWorkerSession({
+      issueId,
+      role: "developer",
+      round: 1,
+      agentId: BUILTIN_AGENT_CLAUDE_ID,
+      runtime: null,
+    }).id;
+    const logPath = path.join(scratch, "restart-transcript.ndjson");
+    const counter = { submits: 0 };
+    const statusBefore = cliStatusInvocations().length;
+    writeScenario("hold", { chunks: 3, intervalMs: 1500 });
+    const input = directSpawnInput(sessionId, issueId, logPath);
+
+    // First incarnation: poll until chunk-0 is durably appended (the
+    // cursor is persisted beside it), then "crash" — the poll sleep
+    // throws out of the spawn exactly like a coordinator exit between
+    // polls, with no cancel forwarded and no in-memory state kept.
+    let polls = 0;
+    const crashing = createRemoteSpawn(countingClient(counter) as typeof runnerCliJobClient, {
+      pollIntervalMs: 20,
+      pollSleep: async () => {
+        polls += 1;
+        if (polls > 4000) throw new Error("poll budget exceeded (chunk-0 never persisted?)");
+        const seen = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+        if (seen.includes("chunk-0")) throw new Error("simulated dealer restart");
+      },
+      publishBasePin: publishPin as never,
+    });
+    await assert.rejects(crashing(input), /simulated dealer restart/);
+    const persisted = readRunnerState(sessionId);
+    assert.ok((persisted?.cursor ?? 0) >= 1, `cursor persisted before the crash (got ${persisted?.cursor})`);
+    assert.equal(counter.submits, 1, "exactly one submit before the crash");
+
+    // Restarted incarnation: same session input, fresh spawn closure —
+    // only the persisted job id + cursor survive, as after a real exit.
+    const resumed = createRemoteSpawn(countingClient(counter) as typeof runnerCliJobClient, {
+      pollIntervalMs: 20,
+      pollSleep: async () => {},
+      publishBasePin: publishPin as never,
+    });
+    const result = await resumed(input);
+    assert.equal(result.exitCode, 0, JSON.stringify(result.runner));
+    assert.equal(result.runner?.status, "succeeded");
+    assert.equal(counter.submits, 1, "restart adopted the persisted job instead of resubmitting");
+    const transcript = fs.readFileSync(logPath, "utf8");
+    for (const marker of ["chunk-0", "chunk-1", "chunk-2"]) {
+      assert.equal(transcript.split(marker).length - 1, 1, `${marker} delivered exactly once across the restart`);
+    }
+    assert.ok(
+      transcript.indexOf("chunk-0") < transcript.indexOf("chunk-1") &&
+        transcript.indexOf("chunk-1") < transcript.indexOf("chunk-2"),
+      "events arrive in order across the restart"
+    );
+    assert.equal(cliStatusInvocations().length, statusBefore, "zero agent-runner status CLI processes during the restart poll window");
+  });
+
+  await t.test("13. NOT-1838: five concurrent jobs poll the real dispatcher for a 60s window with zero status spawns and per-job events", async () => {
+    resetQueueState();
+    const counter = { submits: 0 };
+    const statusBefore = cliStatusInvocations().length;
+    // Stub emits one chunk every 2s, 30 times (plus a trailing 2s sleep):
+    // each job stays running for the full 60s window at the production
+    // 2s poll cadence, so the window is 30 real poll intervals per job.
+    writeScenario("hold", { chunks: 30, intervalMs: 2000, tailSleep: true });
+    const jobs = Array.from({ length: 5 }, (_, i) => {
+      const issueId = makeEffectIssue();
+      const sessionId = randomUUID();
+      const logPath = path.join(scratch, `concurrent-${i}.ndjson`);
+      return { logPath, input: directSpawnInput(sessionId, issueId, logPath) };
+    });
+    const spawn = createRemoteSpawn(countingClient(counter) as typeof runnerCliJobClient, {
+      pollIntervalMs: 2000,
+      publishBasePin: publishPin as never,
+    });
+    const startedMs = Date.now();
+    const results = await Promise.all(jobs.map((j) => spawn(j.input)));
+    const elapsedMs = Date.now() - startedMs;
+    assert.ok(elapsedMs >= 60_000, `poll window lasted ${elapsedMs}ms (expected a full 60s with five jobs running)`);
+    assert.equal(counter.submits, 5, "one CLI submit per job (submit stays on the CLI)");
+    for (let i = 0; i < jobs.length; i++) {
+      assert.equal(results[i]!.exitCode, 0, `job ${i} succeeded`);
+      assert.equal(results[i]!.runner?.status, "succeeded", `job ${i} terminal status arrived over the in-process poll`);
+      const transcript = fs.readFileSync(jobs[i]!.logPath, "utf8");
+      assert.ok(transcript.length > 0, `job ${i} delivered new events during the window`);
+      for (const marker of ["chunk-0", "chunk-15", "chunk-29"]) {
+        assert.equal(transcript.split(marker).length - 1, 1, `job ${i}: ${marker} delivered exactly once`);
+      }
+      assert.ok(
+        transcript.indexOf("chunk-0") < transcript.indexOf("chunk-15") &&
+          transcript.indexOf("chunk-15") < transcript.indexOf("chunk-29"),
+        `job ${i}: events in order`
+      );
+    }
+    assert.equal(
+      cliStatusInvocations().length,
+      statusBefore,
+      "zero agent-runner status CLI processes across the 60s concurrent poll window"
+    );
   });
 });
 
