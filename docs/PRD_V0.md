@@ -9,14 +9,13 @@ related:
 
 # agent-dealer v0 — Product Requirements Document
 
-> **Supersession (NOT-149 / issue-centric product):** Agent profiles no longer carry workspace roots, selected playbooks, or free-form external-memory refs. Every execution Agent requires exactly one Deck (no degraded no-Deck mode). Issues store a portable GitHub repository identity (`github.com/owner/repo`); Dealer owns managed clones and worktrees under the execution root. Authoritative current docs: [PRD_ISSUE_COORDINATION.md](./PRD_ISSUE_COORDINATION.md), [AGENT_PROFILES.md](./AGENT_PROFILES.md), [DATA_MODEL.md](./DATA_MODEL.md). Labeled historical YAML / planner-era diagrams below are not implementable contracts.
+> Historical proposal. See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries.
 
 **One-liner:** agent-dealer is the **human control plane for agent execution** — feed tasks from ticket systems, approve plans, queue agent runs, gate risky actions, and store the full audit trail; agents execute, humans set goals and approve outcomes.
 
 **Status:** v0 draft · **Doc role:** Product / scope spec (PRD) · **Last aligned:** 2026-07-04  
 **Codegen load path:** `docs/PRD_V0.md`  
-**Architecture reference:** [Task Planner — Architecture.md](file:///Users/not_so_fat/workspace/Obsidian/lexicon-personal/Ideas/personal/Task%20Planner%20%E2%80%94%20Architecture.md)  
-**Sibling product:** Agent Deck MVP (`agent_deck/docs/MVP.md` — separate repo)
+**Architecture reference** [ARCHITECTURE.md](../ARCHITECTURE.md)
 
 > **Doc authoring note:** This file was structured using Agent Deck playbooks `pb_ai_codegen_prd` + `pb_product_principle` — that pairing applies to **writing this PRD**, not to agent-dealer runtime. Runtime Agents pin exactly one Deck on the profile (NOT-149); playbooks are chosen dynamically inside that Deck, not selected on the Agent or at kick.
 

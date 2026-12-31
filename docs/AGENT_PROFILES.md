@@ -1,5 +1,7 @@
 # Agent profiles — operating configuration and temporal scratch
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries and interfaces.
+
 How agent-dealer binds execution context to saved agents and separates durable artifacts from disposable filesystem scratch.
 
 ## Session progress
