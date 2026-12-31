@@ -1705,6 +1705,10 @@ export async function runDeveloperEffect(
       // preserved branch instead: a NOT-355 conflict-repair round, or a repair round
       // on a published PR (base drift there is NOT-354/310 base sync's).
       divergentBase: payload.conflictRepair || issue.prNumber != null ? "integrate" : "stop",
+      // Operator-rewrite resync: the last head Dealer pushed/verified proves a
+      // reused worktree at exactly that tip holds no unpushed work, so a branch
+      // rewritten on the remote while held may be reset to the new remote head.
+      lastKnownHeadSha: issue.headSha ?? undefined,
     });
     if (resolved.kind === "base_unavailable") {
       // NOT-197: the pre-branch fetch failed or timed out — defer the start (no branch
@@ -1731,6 +1735,15 @@ export async function runDeveloperEffect(
     }
     worktreePath = resolved.path;
     worktreeReused = resolved.kind === "reused";
+    if (resolved.kind === "reused" && resolved.remoteResync) {
+      // Operator-rewrite resync landed before launch: the round starts from the
+      // rewritten remote head, so its next push descends from the operator's head.
+      milestone("worktree.resynced", `Developer · worktree resynced to rewritten origin/${branchName} (round ${round})`, {
+        fromSha: resolved.remoteResync.fromSha,
+        toSha: resolved.remoteResync.toSha,
+        branch: branchName,
+      });
+    }
     if (resolved.kind === "reused" && resolved.salvage) {
       // NOT-280: a dead predecessor's dirt was committed on the issue branch (or found
       // already committed after a restart) — one durable checkpoint per salvage commit,

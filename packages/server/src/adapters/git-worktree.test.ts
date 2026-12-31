@@ -1707,6 +1707,114 @@ test("NOT-219: a clean leftover holding the stale local branch is reused at the 
   }
 });
 
+test("developer worktree resync: a rewritten remote branch resets a clean leftover with no unpushed commits", async () => {
+  // The NOT-1754 incident shape: the developer worktree sits at the head Dealer
+  // pushed, the operator rebases (cherry-picks) that work onto the remote with
+  // new SHAs and force-pushes while the issue is held, then Resume reuses the
+  // leftover. The round must start at the rewritten remote head so the next
+  // push descends from the operator's head instead of diverging again.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncRewrite");
+  const branch = "issue-resync-rewrite";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-left", ref: branch });
+    // The developer's round-1 work, committed in the leftover and pushed by Dealer.
+    fs.writeFileSync(path.join(leftover.path, "work.txt"), "developer work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "developer work");
+    const oldHead = git(leftover.path, "rev-parse", "HEAD");
+    git(leftover.path, "push", "-q", "origin", branch);
+
+    // The operator rewrites the branch: same patch, new committer date => new SHA.
+    const other = freshIsoOther(isoRemote, "dealer-wt-resync-other-");
+    let rewritten: string;
+    try {
+      git(other, "fetch", "-q", "origin", branch);
+      git(other, "checkout", "-q", branch);
+      git(other, "reset", "-q", "--hard", base);
+      gitEnv(other, { GIT_COMMITTER_DATE: "2021-01-01T00:00:00Z" }, "cherry-pick", oldHead);
+      rewritten = git(other, "rev-parse", "HEAD");
+      assert.notEqual(rewritten, oldHead, "the rewrite must mint a new SHA for the same patch");
+      git(other, "push", "-q", "--force", "origin", branch);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), oldHead, "the held worktree still sits at the pre-rewrite head");
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      // The previously pushed PR head Dealer knows about; the worktree HEAD is
+      // one rebased commit past it, so the reset must be proven by patch
+      // equivalence, not by known-head equality.
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "reused");
+    if (resolved.kind !== "reused") return;
+    assert.equal(resolved.path, leftover.path);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), rewritten, "the reused worktree is reset to the rewritten remote head");
+    assert.equal(fs.readFileSync(path.join(leftover.path, "work.txt"), "utf8"), "developer work\n");
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
+test("developer worktree resync: unpushed local commits refuse the reset and stay held, untouched", async () => {
+  // Same rewrite setting, but the leftover carries a commit that was never
+  // pushed: resetting to the rewritten remote head would silently destroy it,
+  // so resolution must refuse with the named reason, leave HEAD and tree
+  // exactly as found, and surface as a conflict (held/needs-human upstream).
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncUnpushed");
+  const branch = "issue-resync-unpushed";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const leftover = await createRoleWorktree({ repo: isoRepo, role: "developer", sessionId: "s-resync-unpushed-left", ref: branch });
+    fs.writeFileSync(path.join(leftover.path, "unpushed.txt"), "unpushed work\n");
+    git(leftover.path, "add", ".");
+    git(leftover.path, "commit", "-q", "-m", "unpushed work");
+    const localTip = git(leftover.path, "rev-parse", "HEAD");
+
+    // The remote moves on from the shared base (never containing localTip).
+    const remoteTip = advanceOriginBranch(isoRemote, branch, ["remote-only.txt"]);
+    assert.notEqual(remoteTip, localTip);
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-unpushed-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /developer_worktree_unpushed_commits/);
+    assert.match(resolved.reason, new RegExp(localTip.slice(0, 12)));
+    assert.match(resolved.reason, /unpushed work/);
+    assert.equal(git(leftover.path, "rev-parse", "HEAD"), localTip, "the refused resync leaves the worktree HEAD untouched");
+    assert.equal(fs.existsSync(path.join(leftover.path, "unpushed.txt")), true);
+    assert.equal(await isWorktreeClean(leftover.path), true);
+    fs.rmSync(leftover.path, { recursive: true, force: true });
+    await withRepoLock(isoRepo, async () => execFileSync("git", ["worktree", "prune"], { cwd: isoRepo }));
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
 test("NOT-219: fastForwardLocalBranchToSha advances a stale ref, creates a missing one, and never discards local-only commits", async () => {
   const { fastForwardLocalBranchToSha } = await import("./git-worktree.js");
   const { isoRepo, isoRemote } = makeIsoRepoPair("219ff");

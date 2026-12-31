@@ -232,6 +232,59 @@ export async function isAncestor(repo: string, ancestor: string, descendant: str
   }
 }
 
+/** Named reason a developer-worktree resync was refused: the remote branch was
+ * rewritten while the worktree holds commits the remote branch does not have,
+ * so resetting to the remote head would destroy unpushed work. Surfaced
+ * verbatim in the worktree_conflict escalation (held / needs-human). */
+export const DEVELOPER_WORKTREE_UNPUSHED_COMMITS_REASON = "developer_worktree_unpushed_commits";
+
+/** Evidence of a reused developer worktree reset to a rewritten remote head. */
+export type DeveloperWorktreeRemoteResync = { fromSha: string; toSha: string };
+
+type LocalOnlyCommit = { sha: string; subject: string };
+
+/** Commits reachable from `inSha` but not `notInSha` (`notInSha..inSha`), newest first. */
+async function listCommitsOnlyIn(repo: string, notInSha: string, inSha: string): Promise<LocalOnlyCommit[]> {
+  const { stdout } = await git(repo, ["log", "--format=%H%x00%s", `${notInSha}..${inSha}`]);
+  return stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => {
+      const sep = line.indexOf("\0");
+      return sep >= 0
+        ? { sha: line.slice(0, sep), subject: line.slice(sep + 1) }
+        : { sha: line, subject: "" };
+    });
+}
+
+/**
+ * Whether every local-only commit (already listed) has a patch-equivalent
+ * counterpart on the remote — the operator-rewrote-this-branch shape, where a
+ * rebase/cherry-pick minted new SHAs for the same patches. `git cherry
+ * <remote> <local>` lists the local-only non-merge commits, `-` when an
+ * equivalent patch exists on the remote. Merge commits are invisible to
+ * `git cherry`, so any merge in the local-only range fails the proof — a
+ * reset must never silently drop one. Throws on git failure; callers treat
+ * that as "not proven" (fail closed).
+ */
+async function localCommitsAllPresentInRemote(
+  repo: string,
+  remoteSha: string,
+  localSha: string,
+  localOnly: LocalOnlyCommit[]
+): Promise<boolean> {
+  if (localOnly.length === 0) return true;
+  const { stdout: merges } = await git(repo, ["rev-list", "--merges", `${remoteSha}..${localSha}`]);
+  if (merges.trim().length > 0) return false;
+  const { stdout } = await git(repo, ["cherry", remoteSha, localSha]);
+  const lines = stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  return lines.length > 0 && lines.every((l) => l.startsWith("-"));
+}
+
 /**
  * NOT-1738 (repair round 2): whether `holderPath` is this Dealer's own
  * *finished* developer checkout — a `<sessionId>-developer` directory directly
@@ -2458,7 +2511,16 @@ export type DeveloperWorktreeResolution =
    * a proven-dead predecessor's dirt — either landed just now, or (`recovered`) found
    * already landed by an earlier resolution that died before the attempt continued.
    */
-  | { kind: "reused"; path: string; salvage?: PredecessorSalvage; baseRefresh?: RetryBaseRefresh }
+  | {
+      kind: "reused";
+      path: string;
+      salvage?: PredecessorSalvage;
+      baseRefresh?: RetryBaseRefresh;
+      /** The remote branch had been rewritten (not a fast-forward) and the clean
+       * worktree — proven to hold no commits absent from the remote — was reset
+       * to the new remote head before reuse. */
+      remoteResync?: DeveloperWorktreeRemoteResync;
+    }
   /**
    * `fingerprint` (NOT-280) identifies the blocker's exact state (path, failing step/stderr,
    * HEAD, status) so an unchanged blocker on a repeated Resume can land on the same human
@@ -2641,6 +2703,22 @@ export async function resolveDeveloperWorktree(opts: {
   fetchTimeoutMs?: number;
   /** NOT-917: see {@link DivergentBasePolicy}. Defaults to `stop`. */
   divergentBase?: DivergentBasePolicy;
+  /**
+   * The last head Dealer itself pushed/verified for this branch (the issue's
+   * recorded `headSha`). Its presence scopes the operator-rewrite resync to
+   * branches with a previously published head (an existing PR branch): when
+   * the remote tip is not a descendant of the developer worktree HEAD, the
+   * worktree is reset to the new remote head only when that loses no unpushed
+   * work — either HEAD is exactly this SHA (everything it holds is work Dealer
+   * already published, so the operator's rewrite supersedes it wholesale), or
+   * every local-only commit has a patch-equivalent counterpart on the remote —
+   * and otherwise the resync is refused with
+   * `developer_worktree_unpushed_commits`, leaving the worktree untouched. When
+   * absent/null, the legacy behavior stands (fast-forward when possible, reuse
+   * a diverged leftover as-is): no published head exists for a rewrite to have
+   * superseded, and diverged local commits are the ordinary retry shape.
+   */
+  lastKnownHeadSha?: string | null;
 }): Promise<DeveloperWorktreeResolution> {
   return withRepoLock(opts.repo, async () => {
     // NOT-280: no up-front `git worktree prune` — it deletes `.git/worktrees/*` admin
@@ -2727,26 +2805,129 @@ export async function resolveDeveloperWorktree(opts: {
           return { kind: "base_unavailable", reason: reused.reason };
         }
         reuseRemoteSha = reused.remoteSha;
+        let remoteResync: DeveloperWorktreeRemoteResync | undefined;
         // NOT-219: a clean leftover holding a stale local branch advances to the
         // fetched remote tip when that is a strict fast-forward (nothing unique to
-        // lose — the local tip is already an ancestor of the remote one). Any other
-        // relationship (ahead, diverged) keeps the leftover exactly as-is.
+        // lose — the local tip is already an ancestor of the remote one).
+        //
+        // Operator-rewrite resync (NOT-1754 shape): when the remote tip is NOT a
+        // descendant of the worktree HEAD, the branch was rewritten on the remote
+        // while the issue was held (rebase, cherry-pick, force-push). The worktree
+        // is reset to the new remote head ONLY when that loses no unpushed work:
+        // either HEAD is exactly the last head Dealer pushed/verified
+        // (`lastKnownHeadSha`), or every local-only commit has a patch-equivalent
+        // counterpart on the remote. Anything else refuses with
+        // `developer_worktree_unpushed_commits`, names the local commits, and
+        // leaves the worktree exactly as found — held for a human instead of
+        // silently discarding them (or, as before, launching stale and re-diverging).
+        //
+        // Scoped to issues with a previously pushed head (`lastKnownHeadSha`
+        // provided — an existing PR branch): without one there is no published
+        // head the rewrite could have superseded, and a diverged leftover is the
+        // ordinary retry/crash shape (local commits awaiting their first push),
+        // which keeps the legacy reuse-as-is behavior below.
         if (reuseRemoteSha !== null) {
-          const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`).catch(() => null);
-          if (
-            localSha !== null &&
-            localSha !== reuseRemoteSha &&
-            (await isAncestor(opts.repo, localSha, reuseRemoteSha))
-          ) {
-            // NOT-917: surfaced, never swallowed — a silently failed catch-up launched
-            // the developer on the stale checkout it then could not update itself.
-            try {
-              await git(existing, ["merge", "--ff-only", "-q", `origin/${opts.branchName}`]);
-            } catch (err) {
-              return {
-                kind: "base_unavailable",
-                reason: refreshStopReason(opts.branchName, `fast-forward to origin/${opts.branchName}`, (err as Error).message),
-              };
+          const localSha = await revParseHead(existing).catch(() => null);
+          if (localSha !== null && localSha !== reuseRemoteSha) {
+            if (await isAncestor(opts.repo, localSha, reuseRemoteSha)) {
+              // NOT-917: surfaced, never swallowed — a silently failed catch-up launched
+              // the developer on the stale checkout it then could not update itself.
+              try {
+                await git(existing, ["merge", "--ff-only", "-q", `origin/${opts.branchName}`]);
+              } catch (err) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `fast-forward to origin/${opts.branchName}`, (err as Error).message),
+                };
+              }
+            } else if (opts.lastKnownHeadSha) {
+              const localOnly = await listCommitsOnlyIn(opts.repo, reuseRemoteSha, localSha).catch(() => null);
+              const provenByKnownHead =
+                !!opts.lastKnownHeadSha && localSha === opts.lastKnownHeadSha.trim().toLowerCase();
+              const provenByPatches =
+                localOnly !== null &&
+                (await localCommitsAllPresentInRemote(opts.repo, reuseRemoteSha, localSha, localOnly).catch(() => false));
+              if (!provenByKnownHead && !provenByPatches) {
+                const named = localOnly
+                  ? localOnly.slice(0, 20).map((c) => `${c.sha} ${c.subject}`.trim()).join(", ")
+                  : "(the local commits could not be listed)";
+                const extra = localOnly && localOnly.length > 20 ? ` (and ${localOnly.length - 20} more)` : "";
+                const reason =
+                  `${DEVELOPER_WORKTREE_UNPUSHED_COMMITS_REASON}: branch ${opts.branchName} was rewritten on the remote ` +
+                  `(origin/${opts.branchName} is at ${shortSha(reuseRemoteSha)}, not a descendant of the developer worktree at ${existing} ` +
+                  `holding ${shortSha(localSha)}), and the worktree holds ${localOnly?.length ?? "unknown"} commit(s) not present on the remote branch: ${named}${extra}. ` +
+                  `The resync was refused and the worktree was left untouched, so no local work is lost.`;
+                return {
+                  kind: "conflict",
+                  path: existing,
+                  reason,
+                  recoveryCommands: [
+                    `cd ${existing}`,
+                    "git log --oneline -5",
+                    `git fetch origin ${opts.branchName}`,
+                    "# push the local commits above (or intentionally discard them), then Resume",
+                  ],
+                  fingerprint: await leftoverFingerprint(existing, reason),
+                };
+              }
+              // Proven safe to resync: re-verify cleanliness right before the
+              // reset, and refuse if an untracked/ignored file sits where the
+              // rewritten tree tracks a path (the reset would clobber it).
+              if (!(await isWorktreeClean(existing).catch(() => false))) {
+                const reason = refreshStopReason(
+                  opts.branchName,
+                  "unsafe update",
+                  `the checkout at ${existing} has uncommitted or untracked changes, so it was not reset to the rewritten origin/${opts.branchName} ${shortSha(reuseRemoteSha)}`
+                );
+                return {
+                  kind: "conflict",
+                  path: existing,
+                  reason,
+                  recoveryCommands: [`cd ${existing}`, "git status", `# commit or remove the changes, then Resume`],
+                  fingerprint: await leftoverFingerprint(existing, reason),
+                };
+              }
+              if (await untrackedConflictsWithTree(existing, reuseRemoteSha)) {
+                const reason = refreshStopReason(
+                  opts.branchName,
+                  "unsafe update",
+                  `the checkout at ${existing} has untracked or ignored files the rewritten origin/${opts.branchName} ${shortSha(reuseRemoteSha)} tree would overwrite, so it was not reset to that head`
+                );
+                return {
+                  kind: "conflict",
+                  path: existing,
+                  reason,
+                  recoveryCommands: [`cd ${existing}`, "git status", `# commit or remove the conflicting files, then Resume`],
+                  fingerprint: await leftoverFingerprint(existing, reason),
+                };
+              }
+              const materialized = await materializeTreeBlobs(opts.repo, reuseRemoteSha, opts.fetchTimeoutMs);
+              if (!materialized.ok) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `resync to origin/${opts.branchName}`, materialized.reason),
+                };
+              }
+              try {
+                await git(existing, ["reset", "--hard", "-q", reuseRemoteSha]);
+              } catch (err) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `reset to origin/${opts.branchName}`, (err as Error).message),
+                };
+              }
+              const after = await revParseHead(existing).catch(() => null);
+              if (after !== reuseRemoteSha) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(
+                    opts.branchName,
+                    `reset to origin/${opts.branchName}`,
+                    `HEAD is ${after ? shortSha(after) : "(unreadable)"} after the reset, expected ${shortSha(reuseRemoteSha)}`
+                  ),
+                };
+              }
+              remoteResync = { fromSha: localSha, toSha: reuseRemoteSha };
             }
           }
         }
@@ -2853,6 +3034,7 @@ export async function resolveDeveloperWorktree(opts: {
           path: tryRealpath(existing),
           ...(salvage ? { salvage } : {}),
           ...(baseRefresh ? { baseRefresh } : {}),
+          ...(remoteResync ? { remoteResync } : {}),
         };
       }
       if (state === "dirty_or_unpushed") {
@@ -2949,10 +3131,34 @@ export async function resolveDeveloperWorktree(opts: {
       // checking it out — the repair worktree then starts at HEAD == origin/<branch>.
       // A local ref with commits the remote lacks (ahead or diverged) is preserved
       // untouched: it is checked out as-is, exactly like the pre-NOT-219 behavior.
+      //
+      // Operator-rewrite resync (no leftover worktree to reset): when the remote
+      // was rewritten and the same proofs as the reused path show the local ref
+      // holds nothing absent from the remote (HEAD is the last pushed head, or
+      // every local-only patch is present remotely), move the local ref to the
+      // rewritten tip instead of checking out the stale diverged history. Without
+      // a proof the local ref is still preserved exactly as before.
       if (reuseRemoteSha !== null && (await branchExists(opts.repo, opts.branchName))) {
         const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`);
         if (localSha !== reuseRemoteSha && (await isAncestor(opts.repo, localSha, reuseRemoteSha))) {
           await git(opts.repo, ["update-ref", `refs/heads/${opts.branchName}`, reuseRemoteSha, localSha]);
+        } else if (localSha !== reuseRemoteSha && opts.lastKnownHeadSha) {
+          const localOnly = await listCommitsOnlyIn(opts.repo, reuseRemoteSha, localSha).catch(() => null);
+          const provenByKnownHead =
+            !!opts.lastKnownHeadSha && localSha === opts.lastKnownHeadSha.trim().toLowerCase();
+          const provenByPatches =
+            localOnly !== null &&
+            (await localCommitsAllPresentInRemote(opts.repo, reuseRemoteSha, localSha, localOnly).catch(() => false));
+          if (provenByKnownHead || provenByPatches) {
+            try {
+              await git(opts.repo, ["update-ref", `refs/heads/${opts.branchName}`, reuseRemoteSha, localSha]);
+            } catch (err) {
+              return {
+                kind: "base_unavailable",
+                reason: refreshStopReason(opts.branchName, `resync to origin/${opts.branchName}`, (err as Error).message),
+              };
+            }
+          }
         }
       }
       ref = opts.branchName;
