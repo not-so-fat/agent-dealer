@@ -614,7 +614,10 @@ export function buildDeveloperPrompt(input: DeveloperPromptInput): string {
     if (visualQaPolicy === "muse") {
       parts.push(...museVisualQaPromptSection(input.museVisualQa ?? checkMuseVisualQa()));
     } else {
-      parts.push(...capableDeveloperVisualQaPromptSection());
+      // Reuse the installed headless-shell resolver: when node browser tools
+      // are absent, the prompt names the binary as a worker-usable fallback.
+      const shell = input.museVisualQa ?? checkMuseVisualQa();
+      parts.push(...capableDeveloperVisualQaPromptSection(shell.usable ? shell : undefined));
     }
   }
 

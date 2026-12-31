@@ -53,7 +53,9 @@ import {
   operatorVerificationRequestId,
   snapshotAcceptanceCriteria,
   snapshotExecutionContract,
+  type OperatorCriterion,
 } from "./operator-criteria.js";
+import { DEFAULT_VISUAL_QA_VIEWPORTS } from "./visual-qa.js";
 
 /** Work-item payload marker for the operator developer item (and its infra retries). */
 export const OPERATOR_ROUND_PAYLOAD_KEY = "operatorRound";
@@ -310,6 +312,214 @@ function shaMatches(reported: string | undefined, verified: string): boolean {
 }
 
 /**
+ * NOT-1802: the Visual QA capability probe (a screenshot of `about:blank`,
+ * optionally at the probe's temp path) is a capability check, not a
+ * validation command — a real capture against the app URL is not a probe.
+ * Distinguished by TARGET alone, fail-closed: the probe output path
+ * (`dealer-visual-probe`) never classifies a command by itself — a builder
+ * may reuse `/tmp/dealer-visual-probe.png` for a real app capture, and that
+ * capture keeps the ordinary unavailable-command hold naming the exact
+ * command. So a command is a probe only when EVERY capture target it names
+ * is `about:blank`: every positional token other than `about:blank` (a
+ * scheme URL, a bare host, a relative page path, a plain word, a `$VAR`,
+ * a target before the flags, a target in a chained second command) and
+ * every target-like `--flag=<value>` makes it a real capture. The only
+ * tolerated non-target tokens are the executable (and any env/wrapper
+ * prefix), flags, the separate value token of a flag that takes one
+ * (`--screenshot <png>`, `--window-size 800,600`, …), purely numeric
+ * flag values, and shell redirects. Any doubt resolves to "real
+ * capture", never to the probe branch.
+ */
+const PROBE_VALUE_FLAGS = new Set([
+  "--screenshot",
+  "--window-size",
+  "--virtual-time-budget",
+  "--timeout",
+  "--user-data-dir",
+  "--profile-directory",
+  "--force-device-scale-factor",
+  "--default-background-color",
+]);
+/** `--flag=<value>` forms whose value is a file, size, or number — never a capture target. */
+const PROBE_EQUALS_VALUE_FLAGS = new Set([
+  ...PROBE_VALUE_FLAGS,
+  "--print-to-pdf",
+  "--log-file",
+  "--crash-dumps-dir",
+  "--disk-cache-dir",
+  "--download-default-directory",
+]);
+
+/** A `--flag=<value>` value that names a page/host target rather than a file or number. */
+function isTargetLikeFlagValue(value: string): boolean {
+  if (!value || value === "about:blank") return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(value)) return true;
+  if (/^(?:file|data|blob|chrome|chrome-extension|devtools|view-source):/.test(value)) return true;
+  if (/(?:^|[\s'"`=])(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::|\/|\s|$)/.test(value)) return true;
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/:].*)?$/.test(value)) return true;
+  if (/\.html?$/.test(value)) return true;
+  return false;
+}
+
+function isBrowserProbeCommand(command: string): boolean {
+  const c = command.toLowerCase();
+  if (!c.includes("--screenshot")) return false;
+  const clean = (raw: string): string =>
+    raw.replace(/^['"]+|['"]+$/g, "").replace(/;+$/, "");
+  let sawScreenshot = false;
+  let sawAboutBlank = false;
+  let expectExecutable = true;
+  let skipNext = false;
+  for (const raw of shellTokens(c)) {
+    const t = clean(raw);
+    if (!t) continue;
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (t === "&&" || t === "||" || t === "|" || t === ";") {
+      expectExecutable = true;
+      continue;
+    }
+    if (expectExecutable && !t.startsWith("-")) {
+      // Env assignments and launch wrappers precede the real executable.
+      if (/^[a-z_][a-z0-9_]*=/.test(t)) continue;
+      if (t === "env" || t === "sudo" || t === "nice" || t === "time" || t === "command") continue;
+      expectExecutable = false;
+      continue;
+    }
+    expectExecutable = false;
+    // Shell redirects and their targets are not capture targets.
+    if (/^\d*>>?$/.test(t) || t === "<") {
+      skipNext = true;
+      continue;
+    }
+    if (/^\d*>\S/.test(t) || /^\d*>&\d+$/.test(t) || /^<\S/.test(t)) continue;
+    if (t.startsWith("-")) {
+      const eq = t.indexOf("=");
+      const name = eq >= 0 ? t.slice(0, eq) : t;
+      if (name === "--screenshot") sawScreenshot = true;
+      if (eq >= 0) {
+        if (PROBE_EQUALS_VALUE_FLAGS.has(name)) continue;
+        const value = clean(t.slice(eq + 1));
+        if (value === "about:blank") {
+          sawAboutBlank = true;
+          continue;
+        }
+        if (isTargetLikeFlagValue(value)) return false;
+        continue;
+      }
+      if (PROBE_VALUE_FLAGS.has(name)) skipNext = true;
+      continue;
+    }
+    // A positional token: in a screenshot command this is a capture
+    // target. Only `about:blank` (and purely numeric flag values that
+    // ride along without their flag, e.g. a spaced `--window-size`) may
+    // appear; anything else is a real capture target.
+    if (t === "about:blank") {
+      sawAboutBlank = true;
+      continue;
+    }
+    if (/^[\d.,]+$/.test(t)) continue;
+    return false;
+  }
+  return sawScreenshot && sawAboutBlank;
+}
+
+/** Whitespace tokenization that keeps quoted spans (which may contain spaces) in one token. */
+function shellTokens(command: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  let has = false;
+  for (const ch of command) {
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) {
+        tokens.push(cur);
+        cur = "";
+        has = false;
+      }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has) tokens.push(cur);
+  return tokens;
+}
+
+const VISUAL_CRITERION_RE = /screenshot|visual|viewport|browser|render/i;
+const VIEWPORT_RE = /(\d{3,4})\s*[x×]\s*(\d{3,4})/g;
+
+/**
+ * NOT-1802: what a probe-only hold asks the operator to capture — the
+ * viewports named by the ticket's visual `[ci]` criterion (then any `[ci]`
+ * criterion, then the frozen criteria/contract text), normalized to `WxH`,
+ * falling back to the default Visual QA viewports.
+ */
+function visualViewportsForHold(input: {
+  acceptanceCriteria?: string;
+  executionContract?: ExecutionContractV1 | null;
+}, ciCriteria: OperatorCriterion[]): string[] {
+  const visual = ciCriteria.filter((c) =>
+    VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`)
+  );
+  // Collect across every criterion in a tier before falling back to the next:
+  // two visual [ci] criteria may each name one viewport (1440×900 in one,
+  // 390×844 in another) and the hold must ask for both, not just the first.
+  const tiers: string[][] = [
+    visual.map((c) => `${c.text} ${c.commands.join(" ")}`),
+    ciCriteria.map((c) => `${c.text} ${c.commands.join(" ")}`),
+  ];
+  if (input.acceptanceCriteria) tiers.push([input.acceptanceCriteria]);
+  tiers.push(
+    (input.executionContract?.acceptanceCriteria ?? []).map(
+      (c) => `${c.text} ${c.evidence ?? ""}`
+    )
+  );
+  const found: string[] = [];
+  for (const tier of tiers) {
+    for (const source of tier) {
+      for (const m of source.matchAll(VIEWPORT_RE)) {
+        const vp = `${m[1]}x${m[2]}`;
+        if (!found.includes(vp)) found.push(vp);
+      }
+    }
+    if (found.length > 0) break;
+  }
+  return found.length > 0 ? found : [...DEFAULT_VISUAL_QA_VIEWPORTS];
+}
+
+/**
+ * The `[ci]` visual criteria a probe-only hold names, when the ticket has any.
+ * Every matching criterion contributes its text — two criteria may each name
+ * one capture target (the board at 1440×900, the tack panel at 390×844) and
+ * the hold must say what to capture for each, not just the first.
+ */
+function visualCriteriaForHold(ciCriteria: OperatorCriterion[]): string[] {
+  const texts: string[] = [];
+  for (const c of ciCriteria) {
+    if (!VISUAL_CRITERION_RE.test(`${c.text} ${c.commands.join(" ")}`)) continue;
+    // The hold never names a probe command line, even if a criterion quoted one.
+    if (/chromium --headless|--screenshot/i.test(c.text)) continue;
+    const text = c.text.trim();
+    if (text && !texts.includes(text)) texts.push(text);
+  }
+  return texts;
+}
+
+/**
  * Decides what the coordinator may do with an operator handoff. Only a report that
  * classifies every carried finding, leaves no blocker unresolved, passed local
  * validation and names the exact verified head may proceed toward a merge.
@@ -560,6 +770,38 @@ export function evaluateOperatorHandoff(input: {
     .filter((c) => isCiOwnedCommand(c.command, ciCriteria))
     .map((c) => ({ ...c, headSha: input.verifiedHeadSha }));
   const heldCommands = unavailableCommands.filter((c) => !isCiOwnedCommand(c.command, ciCriteria));
+  // NOT-1802: when the only held command(s) are the browser capability probe,
+  // the probe verifies nothing — the hold names the visual criterion (what to
+  // capture, at which viewports) and the exact head, never the probe line.
+  if (heldCommands.length > 0 && heldCommands.every((c) => isBrowserProbeCommand(c.command))) {
+    const headSha = input.verifiedHeadSha;
+    const viewports = visualViewportsForHold(input, ciCriteria);
+    const list = viewports.join(", ");
+    const criterionTexts = visualCriteriaForHold(ciCriteria);
+    const criterionPhrase =
+      criterionTexts.length === 1
+        ? `the visual criterion "${criterionTexts[0]}"`
+        : criterionTexts.length > 1
+          ? `the visual criteria ${criterionTexts.map((t) => `"${t}"`).join(", ")}`
+          : "the visual criterion";
+    const reason =
+      `Operator round held: browser capture is unavailable in the sandbox, so ${criterionPhrase} ` +
+      `still needs screenshots at ${list} at head ${headSha}.`;
+    return {
+      kind: "hold",
+      reason,
+      question:
+        `${reason} Capture screenshots at ${list} at head ${headSha} outside the sandbox ` +
+        `and attach them to verify, waive it with a reason, or request another repair round.`,
+      unavailable: {
+        commands: [
+          { command: `Capture screenshots at ${list}`, summary: "browser capture unavailable in the sandbox" },
+        ],
+        headSha,
+      },
+      ...(deferredToCi.length > 0 ? { deferredToCi } : {}),
+    };
+  }
   if (heldCommands.length > 0) {
     const headSha = input.verifiedHeadSha;
     const list = heldCommands.map((c) => `${c.command} (${c.summary})`).join("; ");
