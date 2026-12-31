@@ -2152,14 +2152,14 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export const RUNNER_POLL_INTERVAL_ENV = "AGENT_DEALER_RUNNER_POLL_INTERVAL_MS";
 
 /**
- * NOT-1391: default cadence for the Runner CLI poll loop in
- * `createRemoteSpawn`. Each interval is one `agent-runner status` CLI
- * invocation per active attempt, so the previous hard-coded 250 ms loop
- * spawned several CLI processes per second per attempt. Two seconds keeps
- * terminal delivery (a queued job's result is delivered on the poll after
- * it terminates) prompt while cutting that CLI churn by an order of
- * magnitude. Event cursors are unchanged: every poll still requests only
- * events after the persisted cursor.
+ * NOT-1391: default cadence for the Runner poll loop in
+ * `createRemoteSpawn` (NOT-1838: each interval is one in-process
+ * `job.resume` RPC per active attempt — no CLI process). The previous
+ * hard-coded 250 ms loop spawned several CLI processes per second per
+ * attempt; two seconds keeps terminal delivery (a queued job's result
+ * is delivered on the poll after it terminates) prompt. Event cursors
+ * are unchanged: every poll still requests only events after the
+ * persisted cursor.
  */
 export const DEFAULT_RUNNER_POLL_INTERVAL_MS = 2000;
 
