@@ -2603,10 +2603,10 @@ export const CONFLICT_MARKER_GREP_PATTERN =
  * NOT-1384: the files still carrying unresolved conflict markers in `headSha`,
  * over the change `baseSha..headSha` — `git diff --check` findings plus a
  * content scan of every changed file at the head. When `baseSha` is itself a
- * merge commit (the coordinator's pinned marked merge), the change that
- * merge introduced is scanned too, so a worker head that simply never touched
- * a still-marked file still rejects. Throws on a git failure — callers fail
- * closed (reject the publish) rather than publishing unverified.
+ * merge commit, the change that merge introduced is scanned too, so a worker
+ * head that simply never touched a still-marked file still rejects. Throws on
+ * a git failure — callers fail closed (reject the publish) rather than
+ * publishing unverified.
  */
 export async function findUnresolvedConflictMarkers(opts: {
   repo: string;
@@ -2987,11 +2987,11 @@ export async function importRunnerAttemptRef(opts: {
         currentRealSha.toLowerCase() === expectedHeadSha &&
         (await isAncestor(opts.repo, opts.expectedBaseSha.toLowerCase(), expectedHeadSha))
       ) {
-        // NOT-1384: idempotency is not a bypass. The coordinator may have
-        // pinned the real branch to its marked merge before the worker ran,
-        // so equality with expectedHeadSha alone can describe that unverified
-        // marked merge — run the same conflict-marker verification as the
-        // present-ref path before accepting, failing closed on any error.
+        // NOT-1384: idempotency is not a bypass. The real branch may already
+        // sit at expectedHeadSha (e.g. a crash after a partial import), so
+        // equality alone can describe that unverified head — run the same
+        // conflict-marker verification as the present-ref path before
+        // accepting, failing closed on any error.
         let markerFiles: string[];
         try {
           markerFiles = await findUnresolvedConflictMarkers({
@@ -3074,11 +3074,11 @@ export async function importRunnerAttemptRef(opts: {
         );
       }
       // NOT-1384: reject before publishing when the imported head still
-      // carries unresolved conflict markers (a repair round that never
-      // resolved the coordinator's pinned marked merge). The scan covers the
-      // expected-base..head change (plus the change a merge-commit base
-      // itself introduced) via `git diff --check` and a file-content scan;
-      // an unverifiable scan fails closed — nothing is published unverified.
+      // carries unresolved conflict markers (e.g. a session that committed a
+      // conflicted merge tree as-is). The scan covers the expected-base..head
+      // change (plus the change a merge-commit base itself introduced) via
+      // `git diff --check` and a file-content scan; an unverifiable scan
+      // fails closed — nothing is published unverified.
       let markerFiles: string[];
       try {
         markerFiles = await findUnresolvedConflictMarkers({
