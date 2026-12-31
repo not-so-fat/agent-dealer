@@ -28,6 +28,7 @@ const LABELS: Record<string, (e: WorkflowEvent) => string> = {
   "worker.deferred": (e) => `${roleNoun(e.actorType)} deferred${e.round ? ` (round ${e.round})` : ""}`,
   "worktree.ready": () => "Worktree ready",
   "worktree.deps_ready": () => "Dependencies ready",
+  "worktree.resynced": () => "Worktree resynced to rewritten remote head",
   "deck.connected": () => "Deck connected",
   "brief.resolved": () => "Brief resolved",
   "base.probe": (e) => {
