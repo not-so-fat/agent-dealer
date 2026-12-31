@@ -421,6 +421,48 @@ test("operator merge choice: a head move Dealer did not make still opens a fresh
   assert.equal(open[0]!.actionType, "final_review");
 });
 
+test("operator merge choice: a previously Dealer-synced SHA restored after a repair push still opens a fresh final_review", async () => {
+  const { appendWorkflowEvent } = await import("../repository/workflow-events.js");
+  const { issueId, instanceId, mergeCalls } = await operatorMergeChoiceHeadMoved({
+    dealerSync: true,
+    movedHead: "synced456",
+  });
+
+  // The Dealer-synced re-review requests changes: the normal repair path runs
+  // and the merge choice stops authorizing the synced head.
+  await complete(issueId, { kind: "verdict", result: okReview("changes_requested") });
+  assert.equal(getIssue(issueId)!.status, "repairing");
+  assert.deepEqual(mergeCalls, []);
+
+  // The developer repair pushes a new head (the developer-effect branch.pushed
+  // milestone), and that head hands off to a reviewer pinned to it.
+  appendWorkflowEvent({
+    issueId,
+    workflowInstanceId: instanceId,
+    workerSessionId: null,
+    type: "branch.pushed",
+    actorType: "developer",
+    stage: "developing",
+    payload: { branch: "issue-1", commitsAhead: 1 },
+  });
+  await complete(issueId, { ...cleanHandoff, headSha: "repair789" });
+  assertOneReviewerPinnedTo(issueId, "repair789");
+
+  // An external push restores the previously Dealer-synced SHA; the reviewer
+  // pinned to the repair head goes stale and a re-review at the restored head
+  // queues. That current move was NOT Dealer's base sync.
+  await complete(issueId, { kind: "stale", currentHeadSha: "synced456" });
+  assertOneReviewerPinnedTo(issueId, "synced456");
+
+  await complete(issueId, { kind: "verdict", result: okReview("approved") });
+
+  assert.equal(getIssue(issueId)!.status, "final_review");
+  assert.deepEqual(mergeCalls, [], "the restored synced SHA never merges on the stale choice");
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1);
+  assert.equal(open[0]!.actionType, "final_review");
+});
+
 test("autoMerge on: reviewer approve merges PR, marks done, skips final_review human action", async () => {
   const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
   setMergePrForTests(async (opts) => {
