@@ -6,8 +6,10 @@
 // executable that speaks the real Runner wire contract — the v2 job shape
 // (NOT-1414: the closed contract/ schema), the `v1.<base64url>` cursor
 // encoding, sequenced events with log/status/artifact/terminal kinds, and the
-// SubmitClient result shapes the CLI prints for submit / status --cursor /
-// cancel. Terminal events carry ONLY status/reason/exitCode (the protocol's
+// SubmitClient result shapes the CLI prints for submit /
+// cancel. Since NOT-1838 the status poll is in-process HTTP, so the fake
+// also serves `job.resume`/`job.status` over POST /v1/rpc from the same
+// state file (the `status --cursor` RPC the CLI used to send). Terminal events carry ONLY status/reason/exitCode (the protocol's
 // validateEventPayload contract); artifact events carry only artifactRef —
 // never a head SHA or ref. The fake node therefore simulates the real
 // workspace contract against a real local bare remote: it clones the
@@ -50,9 +52,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, before, beforeEach, test } from "node:test";
+import { after, afterEach, before, beforeEach, test } from "node:test";
 import { roleCeiling, BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } from "@agent-dealer/shared";
 
 process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-dispatcher-"));
@@ -70,10 +73,12 @@ const {
   RunnerUnschedulableError,
   clearSubmittedRunnerJobsForTests,
   createRemoteSpawn,
+  encodeRunnerCursor,
   getRunnerJobClient,
   publishRunnerBasePin,
   readRunnerState,
   resolveRunnerPollIntervalMs,
+  setRunnerPollClientFactoryForTests,
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands, getVerificationRunnerClient } = await import("./verification-runner.js");
@@ -101,6 +106,13 @@ let savedEnv: Record<string, string | undefined> = {};
 let stateDir: string;
 let fakeBin: string;
 let scratch: string;
+/** Loopback endpoint of the fake dispatcher's HTTP RPC surface (NOT-1838:
+ * the status poll is in-process HTTP, so the fake serves `job.resume` /
+ * `job.status` over /v1/rpc from the same state.json the fake CLI writes
+ * for submit/cancel). */
+let fakeDispatcherEndpoint = "127.0.0.1:2210";
+let fakeDispatcherServer: ReturnType<typeof createServer> | null = null;
+let fakeProtocolVersion = "0.14.0";
 /** Local bare remote standing in for github.com/<repo> in the fixture. */
 let remoteGit: string;
 /** Clone of the fixture remote used as the attempt cwd (pin pushes). */
@@ -363,6 +375,112 @@ if (command === "submit") {
 
 before(() => {
   migrate();
+  // The fake dispatcher's HTTP surface (NOT-1838): job.resume/job.status
+  // over POST /v1/rpc, answered from the same state.json the fake CLI
+  // maintains for submit/cancel, with the pinned protocol envelope the
+  // in-process client validates.
+  fakeDispatcherServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c as Buffer));
+    req.on("end", () => {
+      const reply = (payload: Record<string, unknown>) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            protocol: "agent-runner",
+            version: fakeProtocolVersion,
+            type: payload.error ? "job.error" : "job.result",
+            id: "fake-http-resp",
+            ts: Date.now(),
+            payload,
+          })
+        );
+      };
+      if (fs.existsSync(path.join(stateDir, "DOWN"))) {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("transport down");
+        return;
+      }
+      let message: any = {};
+      try {
+        message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        reply({ error: { code: "service_error", message: "bad request" } });
+        return;
+      }
+      const payload = message.payload ?? {};
+      const jobId: string = payload.jobId ?? "";
+      if (!process.env.AGENT_RUNNER_GRANT_REFERENCE) {
+        reply({ error: { code: "owner_unauthorized", message: "owner authentication failed" }, jobId });
+        return;
+      }
+      const state = readState();
+      const run = state.runs?.[jobId];
+      if (!run) {
+        reply({ error: { code: "job_not_found", message: "job not found" }, jobId });
+        return;
+      }
+      // "staged" scripts reveal events progressively across polls, so
+      // restart/cancel interleavings stay deterministic (mirrors the
+      // fake CLI's status branch).
+      let visible = run.events;
+      if (message.type === "job.resume" && run.script === "staged") {
+        run.polls = (run.polls ?? 0) + 1;
+        const cap = [2, 4, 5][Math.min(run.polls - 1, 2)];
+        visible = run.events.filter((e: any) => e.seq <= cap);
+        state.runs[jobId] = run;
+        fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify(state, null, 2));
+      }
+      const last = visible[visible.length - 1];
+      let status: string | undefined = run.cancelled ? "canceled" : undefined;
+      let reason: string | null = null;
+      if (!status) {
+        for (const e of visible) {
+          if (e.kind === "status" || e.kind === "terminal") {
+            status = e.payload.status;
+            reason = e.payload.reason ?? null;
+          }
+        }
+      }
+      const snapshot = {
+        contractVersion: "1.0.0",
+        jobId,
+        status: status ?? "queued",
+        reason: (status ?? "queued") === "queued" ? (reason ?? "awaiting-capacity") : reason,
+        currentNodeId: null,
+        seq: last ? last.seq : 1,
+        ts: last ? last.ts : 1700000000000,
+      };
+      if (message.type === "job.resume") {
+        const afterSeq = Number.isInteger(payload.cursor?.afterSeq) ? payload.cursor.afterSeq : 0;
+        const events = visible.filter((e: any) => e.seq > afterSeq);
+        reply({
+          jobId,
+          events,
+          afterSeq: events.length ? events[events.length - 1].seq : afterSeq,
+          status: snapshot,
+        });
+      } else if (message.type === "job.status") {
+        reply({ jobId, status: snapshot });
+      } else {
+        reply({ error: { code: "unsupported_type", message: `unsupported message type: ${message.type}` }, jobId });
+      }
+    });
+  });
+  return new Promise<void>((resolve) => {
+    fakeDispatcherServer!.listen(0, "127.0.0.1", async () => {
+      const address = fakeDispatcherServer!.address();
+      assert.ok(address && typeof address === "object");
+      fakeDispatcherEndpoint = `127.0.0.1:${address.port}`;
+      try {
+        const protocolMod = await import(/* @vite-ignore */ "@not-so-fat/agent-runner/protocol");
+        if (typeof protocolMod?.PROTOCOL_VERSION === "string") fakeProtocolVersion = protocolMod.PROTOCOL_VERSION;
+      } catch {
+        // keep the pinned-version default
+      }
+      resolve();
+    });
+  }).then(() => {
   scratch = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-runner-dispatcher-case-"));
   stateDir = path.join(scratch, "fake-dispatcher");
   fs.mkdirSync(stateDir, { recursive: true });
@@ -384,6 +502,14 @@ before(() => {
   cloneCwd = path.join(scratch, "attempt-clone");
   execFileSync("git", ["clone", "-q", remoteGit, cloneCwd]);
   writeFakeCli();
+  });
+});
+
+after(async () => {
+  setRunnerPollClientFactoryForTests(null);
+  if (fakeDispatcherServer) {
+    await new Promise<void>((resolve) => fakeDispatcherServer!.close(() => resolve()));
+  }
 });
 
 beforeEach(() => {
@@ -398,13 +524,14 @@ beforeEach(() => {
   process.env.AGENT_RUNNER_OWNER_ID = OWNER_ID;
   process.env.AGENT_RUNNER_GRANT_ID = GRANT_ID;
   process.env.AGENT_RUNNER_GRANT_REFERENCE = GRANT_REFERENCE;
-  process.env.AGENT_RUNNER_DISPATCHER = "127.0.0.1:2210";
+  process.env.AGENT_RUNNER_DISPATCHER = fakeDispatcherEndpoint;
   delete process.env.AGENT_RUNNER_ACCOUNT_ID;
   delete process.env.AGENT_RUNNER_LEADERS;
   process.env.META_API_KEY = SENTINEL_SECRET;
 });
 
 afterEach(() => {
+  setRunnerPollClientFactoryForTests(null);
   for (const key of RUNNER_ENV_KEYS) {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
@@ -1199,15 +1326,36 @@ if (argv[0] === "submit") {
   });
 
   await t.test("unknown status throws a named error instead of mapping to queued", async () => {
-    await assert.rejects(
-      wireClient().get(baseJob.jobId, 0),
-      (err: any) =>
-        err instanceof RunnerUnknownStatusError &&
-        err.name === "RunnerUnknownStatusError" &&
-        /runner_unknown_status/.test(err.message) &&
-        /mystery-status/.test(err.message),
-      "unknown status throws a named error instead of mapping to queued"
-    );
+    // NOT-1838: the poll is in-process now, so the unknown status arrives
+    // through the poll client's resume result (the wire fake above only
+    // scripts the CLI submit). Dealer's wire mapping still throws the
+    // named error with the offending status.
+    setRunnerPollClientFactoryForTests(async () => ({
+      expectedVersion: null,
+      protocolMismatch: () => null,
+      client: {
+        async resume(jobId: string) {
+          return {
+            events: [],
+            cursor: encodeRunnerCursor(jobId, 0),
+            status: { jobId, status: "mystery-status", reason: null, currentNodeId: null, seq: 1 },
+          };
+        },
+      },
+    }));
+    try {
+      await assert.rejects(
+        wireClient().get(baseJob.jobId, 0),
+        (err: any) =>
+          err instanceof RunnerUnknownStatusError &&
+          err.name === "RunnerUnknownStatusError" &&
+          /runner_unknown_status/.test(err.message) &&
+          /mystery-status/.test(err.message),
+        "unknown status throws a named error instead of mapping to queued"
+      );
+    } finally {
+      setRunnerPollClientFactoryForTests(null);
+    }
   });
 
   await t.test("wire effort is top-level and deck is required", async () => {
