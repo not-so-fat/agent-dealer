@@ -1159,7 +1159,27 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
       const logPath = path.join(scratch, `concurrent-${i}.ndjson`);
       return { logPath, input: directSpawnInput(sessionId, issueId, logPath) };
     });
-    const spawn = createRemoteSpawn(countingClient(counter) as typeof runnerCliJobClient, {
+    // Observe every poll the window makes: per-job running intervals
+    // (from the status each in-process poll returns) and the status
+    // CLI spawn count at that moment. Total elapsed time alone cannot
+    // prove simultaneity — node capacity queueing some jobs into
+    // successive 60s waves would still sum past 60s — so the
+    // assertions below require all five running intervals to overlap
+    // for the window, with zero status spawns throughout it.
+    const polls: Array<{ jobId: string; atMs: number; status: string; statusSpawns: number }> = [];
+    const trackingClient = {
+      submit: (job: Parameters<typeof runnerCliJobClient.submit>[0]) => {
+        counter.submits += 1;
+        return runnerCliJobClient.submit(job);
+      },
+      get: async (id: string, cursor: number) => {
+        const view = await runnerCliJobClient.get(id, cursor);
+        polls.push({ jobId: id, atMs: Date.now(), status: view.status, statusSpawns: cliStatusInvocations().length });
+        return view;
+      },
+      cancel: (id: string) => runnerCliJobClient.cancel(id),
+    };
+    const spawn = createRemoteSpawn(trackingClient as typeof runnerCliJobClient, {
       pollIntervalMs: 2000,
       publishBasePin: publishPin as never,
     });
@@ -1167,6 +1187,46 @@ test("real Runner outcomes (contract v2 fixture, NOT-1416)", async (t) => {
     const results = await Promise.all(jobs.map((j) => spawn(j.input)));
     const elapsedMs = Date.now() - startedMs;
     assert.ok(elapsedMs >= 60_000, `poll window lasted ${elapsedMs}ms (expected a full 60s with five jobs running)`);
+    // Simultaneous running state across the window: each job must be
+    // observed `running` by the poller, and the five running intervals
+    // must share a common overlap covering the window (allowing a few
+    // seconds of submit/claim stagger at the edges) — successive
+    // queued waves have no such common overlap.
+    const runningByJob = new Map<string, { firstMs: number; lastMs: number; count: number }>();
+    for (const poll of polls) {
+      if (poll.status !== "running") continue;
+      const entry = runningByJob.get(poll.jobId);
+      if (entry) {
+        entry.lastMs = poll.atMs;
+        entry.count += 1;
+      } else {
+        runningByJob.set(poll.jobId, { firstMs: poll.atMs, lastMs: poll.atMs, count: 1 });
+      }
+    }
+    assert.equal(
+      runningByJob.size,
+      5,
+      `all five jobs were observed running by the poller (got ${runningByJob.size}: ${[...runningByJob.keys()].join(", ")})`
+    );
+    const intervals = [...runningByJob.values()];
+    for (const [index, interval] of intervals.entries()) {
+      assert.ok(
+        interval.count >= 10,
+        `job interval ${index} was polled running ${interval.count} times over ${interval.lastMs - interval.firstMs}ms`
+      );
+    }
+    const commonStartMs = Math.max(...intervals.map((i) => i.firstMs));
+    const commonEndMs = Math.min(...intervals.map((i) => i.lastMs));
+    assert.ok(
+      commonEndMs - commonStartMs >= 40_000,
+      `all five jobs simultaneously running for ${commonEndMs - commonStartMs}ms (expected the shared 60s window; intervals: ${intervals
+        .map((i) => `${i.firstMs - startedMs}..${i.lastMs - startedMs}ms`)
+        .join(", ")})`
+    );
+    assert.ok(
+      polls.every((p) => p.statusSpawns === statusBefore),
+      "zero agent-runner status CLI processes at every poll during the concurrent window"
+    );
     assert.equal(counter.submits, 5, "one CLI submit per job (submit stays on the CLI)");
     for (let i = 0; i < jobs.length; i++) {
       assert.equal(results[i]!.exitCode, 0, `job ${i} succeeded`);

@@ -55,6 +55,7 @@ import { RunnerSilence } from "./session-timeouts.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
@@ -1238,8 +1239,33 @@ interface RunnerPollClientHandle {
   client: RunnerPollClientLike;
   /** The protocol version the bundled client speaks (envelope check). */
   expectedVersion: string | null;
+  /**
+   * The protocol mismatch belonging to the poll request currently
+   * executing in this async context, if any. For the real handle this
+   * reads the per-request scope `get` opens around each resume/status
+   * call, so concurrent polls never observe each other's mismatch.
+   * Test fakes return their own closure value instead.
+   */
   protocolMismatch(): RunnerProtocolMismatchError | null;
 }
+
+/**
+ * NOT-1838 repair: one scope per poll request. The long-lived poll
+ * handle is shared by every active job, so a mismatch recorded in
+ * handle-wide mutable state let concurrent polls receive each other's
+ * outcome — a valid response clearing the record turned a skewed
+ * poll transient, and a skewed response poisoned a valid poll. The
+ * scope travels with the request's async context instead: the fetch
+ * seam records the mismatch (and the raw wire status, for the
+ * unknown-status mapping below) on the scope of the request that
+ * produced it, and `get` reads only its own scope.
+ */
+interface RunnerPollRequestScope {
+  mismatch: RunnerProtocolMismatchError | null;
+  rawStatus: string | null;
+}
+
+const runnerPollRequestScope = new AsyncLocalStorage<RunnerPollRequestScope>();
 
 type RunnerPollClientFactory = (
   config: RunnerDispatcherConfig,
@@ -1334,28 +1360,34 @@ async function createRealRunnerPollClient(
   const reference = env[RUNNER_GRANT_REFERENCE_ENV]?.trim() ?? "";
   // The HTTP transport discards the dispatcher's response envelope
   // (protocol/version) and synthesizes its own, so the version check
-  // rides the fetch seam: a mismatched envelope is recorded (and the
-  // fetch rejected, which the submit client surfaces as a transport
-  // error) and `get` rethrows it as the named mismatch error. The
-  // record is per-response, never sticky: a later response carrying
-  // the expected envelope clears it, so one foreign response cannot
-  // poison this long-lived handle (shared by every active job) into
-  // throwing that stale mismatch until Dealer restarts.
-  let mismatch: RunnerProtocolMismatchError | null = null;
+  // rides the fetch seam: a mismatched envelope is recorded on the
+  // requesting poll's own scope (and the fetch rejected, which the
+  // submit client surfaces as a transport error) and `get` rethrows
+  // that scope's mismatch as the named error. The record is strictly
+  // per-request — never handle-wide mutable state — because one
+  // long-lived handle serves every active job concurrently: a valid
+  // response must not clear another poll's mismatch, and a skewed
+  // response must not poison a valid poll.
   const checkingFetch: typeof fetch = async (input, init) => {
     const response = await fetch(input as Parameters<typeof fetch>[0], init);
     let thisMismatch: RunnerProtocolMismatchError | null = null;
     try {
       const body = JSON.parse(await response.clone().text()) as Record<string, unknown>;
       if (body && typeof body === "object" && ("version" in body || "protocol" in body)) {
+        const scope = runnerPollRequestScope.getStore();
+        // Capture the raw wire status for this request before any
+        // validation: the submit client rejects an unknown status
+        // snapshot (`invalid_status`) before Dealer's wire mapping can
+        // name it, so `get` recovers the offending string from here
+        // and keeps the `RunnerUnknownStatusError` handling.
+        const payload = body.payload as Record<string, unknown> | undefined;
+        const wireStatus = (payload?.status as Record<string, unknown> | undefined)?.status;
+        if (scope && typeof wireStatus === "string") scope.rawStatus = wireStatus;
         if (body.protocol !== mods.PROTOCOL_NAME || body.version !== mods.PROTOCOL_VERSION) {
           thisMismatch = new RunnerProtocolMismatchError(body.version ?? null, mods.PROTOCOL_VERSION);
-          mismatch = thisMismatch;
+          if (scope) scope.mismatch = thisMismatch;
           throw new Error("runner protocol mismatch");
         }
-        // Expected envelope: any earlier mismatch no longer describes
-        // the dispatcher this poll just talked to.
-        mismatch = null;
       }
     } catch (err) {
       if (thisMismatch) throw err;
@@ -1387,7 +1419,7 @@ async function createRealRunnerPollClient(
   return {
     client,
     expectedVersion: mods.PROTOCOL_VERSION,
-    protocolMismatch: () => mismatch,
+    protocolMismatch: () => runnerPollRequestScope.getStore()?.mismatch ?? null,
   };
 }
 
@@ -1433,11 +1465,23 @@ function runnerPollClientFor(
  * Map an in-process poll failure onto the handling the CLI status poll
  * produced: an unreachable dispatcher is transient (the attempt keeps
  * retrying on its persisted job id), `job_not_found` keeps its typed
- * recovery error, an invalid snapshot/event is the named protocol
- * mismatch, and recognized service codes surface by code only.
+ * recovery error, an unknown job status keeps
+ * `RunnerUnknownStatusError` (the pinned client validates snapshots
+ * before Dealer's wire mapping can see the status, so an
+ * `invalid_status` rejection caused by an unrecognized status string
+ * is recovered here from the request scope's raw wire status), any
+ * other invalid snapshot/event is the named protocol mismatch, and
+ * recognized service codes surface by code only. The mismatch (when
+ * present) is the one recorded on this poll's own request scope —
+ * never another concurrent poll's.
  */
-function mapRunnerPollError(err: unknown, jobId: string, handle: RunnerPollClientHandle | null): Error {
-  const mismatch = handle?.protocolMismatch() ?? null;
+function mapRunnerPollError(
+  err: unknown,
+  jobId: string,
+  handle: RunnerPollClientHandle | null,
+  scope?: RunnerPollRequestScope | null
+): Error {
+  const mismatch = scope?.mismatch ?? handle?.protocolMismatch() ?? null;
   if (mismatch) return mismatch;
   if (err instanceof RunnerProtocolMismatchError || err instanceof RunnerConfigError) return err;
   const code = (err as { code?: unknown } | null)?.code;
@@ -1451,7 +1495,16 @@ function mapRunnerPollError(err: unknown, jobId: string, handle: RunnerPollClien
   if (codeText === "unschedulable") {
     return new RunnerUnschedulableError(err instanceof Error ? err.message : "Runner cannot schedule this job on any node");
   }
-  if (codeText === "invalid_status" || codeText === "invalid_event") {
+  if (codeText === "invalid_status") {
+    const rawStatus = scope?.rawStatus ?? null;
+    const message = err instanceof Error ? err.message : "";
+    const dealerKnown = ["queued", "running", "completed", "failed", "canceled", "lost"];
+    if ((rawStatus !== null && !dealerKnown.includes(rawStatus)) || /status must be one of/.test(message)) {
+      return new RunnerUnknownStatusError(rawStatus);
+    }
+    return new RunnerProtocolMismatchError(null, handle?.expectedVersion ?? null, codeText);
+  }
+  if (codeText === "invalid_event") {
     return new RunnerProtocolMismatchError(null, handle?.expectedVersion ?? null, codeText);
   }
   return new Error(`runner status failed: ${codeText ?? "service_error"}`);
@@ -1502,16 +1555,31 @@ export const runnerCliJobClient: RunnerJobClient = {
     const config = resolveRunnerDispatcherConfig();
     const context = submittedContextFor(jobId);
     let handle: RunnerPollClientHandle | null = null;
+    // This poll's own scope: the fetch seam records this request's
+    // protocol mismatch and raw wire status here, never on handle-wide
+    // state shared with concurrent polls (see RunnerPollRequestScope).
+    const scope: RunnerPollRequestScope = { mismatch: null, rawStatus: null };
     let resumed: RunnerPollResumeResult;
     try {
-      handle = await runnerPollClientFor(config);
-      resumed = await handle.client.resume(jobId, {
-        cursor: encodeRunnerCursor(jobId, cursor),
-        timeoutMs: 15_000,
+      const pollHandle = await runnerPollClientFor(config);
+      handle = pollHandle;
+      resumed = await runnerPollRequestScope.run(scope, async () => {
+        try {
+          return await pollHandle.client.resume(jobId, {
+            cursor: encodeRunnerCursor(jobId, cursor),
+            timeoutMs: 15_000,
+          });
+        } catch (err) {
+          // Test fakes surface their mismatch through the handle rather
+          // than the scope; capture it onto this request's scope while
+          // still inside it (the real handle reads the scope itself).
+          scope.mismatch ??= pollHandle.protocolMismatch();
+          throw err;
+        }
       });
     } catch (err) {
       if (err instanceof RunnerConfigError || err instanceof RunnerProtocolMismatchError) throw err;
-      const mismatch = handle?.protocolMismatch() ?? null;
+      const mismatch = scope.mismatch ?? handle?.protocolMismatch() ?? null;
       if (mismatch) throw mismatch;
       // Client construction failures (package import, fetch seam) are
       // transport failures to the poll loop: transient, exactly like an
@@ -1521,20 +1589,29 @@ export const runnerCliJobClient: RunnerJobClient = {
       if (typeof code !== "string") {
         throw new RunnerTransientError("runner dispatcher unreachable while running agent-runner status");
       }
-      throw mapRunnerPollError(err, jobId, handle);
+      throw mapRunnerPollError(err, jobId, handle, scope);
     }
-    const mismatch = handle.protocolMismatch();
-    if (mismatch) throw mismatch;
+    const ownMismatch = scope.mismatch ?? handle.protocolMismatch();
+    if (ownMismatch) throw ownMismatch;
     // Mirror the CLI's `status --cursor`: resume first, and only fall
     // back to a plain status fetch when the resume reply carried no
     // snapshot (the post-resume snapshot is the current one).
     let snapshot = resumed.status;
     if (!snapshot && handle.client.status) {
+      const pollHandle = handle;
       try {
-        snapshot = await handle.client.status(jobId, { timeoutMs: 15_000 });
+        snapshot = await runnerPollRequestScope.run(scope, async () => {
+          try {
+            return await pollHandle.client.status!(jobId, { timeoutMs: 15_000 });
+          } catch (err) {
+            scope.mismatch ??= pollHandle.protocolMismatch();
+            throw err;
+          }
+        });
       } catch (err) {
-        throw mapRunnerPollError(err, jobId, handle);
+        throw mapRunnerPollError(err, jobId, handle, scope);
       }
+      if (scope.mismatch) throw scope.mismatch;
     }
     const payload = {
       ...(snapshot ?? {}),
