@@ -514,6 +514,128 @@ async function advanceCleanBranchHolder(
   }
 }
 
+export type RemoteResyncOutcome =
+  | { kind: "resynced" }
+  | { kind: "refused"; detail: string };
+
+/**
+ * Operator-rewrite resync (NOT-1754, race repair): land a clean leftover
+ * worktree on `remoteSha` — a rewritten head that is NOT a descendant of
+ * `expectedSha` — without a check-then-`reset --hard` window.
+ *
+ * `reset --hard` never refuses: any edit, ignored file, or commit landing
+ * between the caller's safety proofs and the reset was silently erased by
+ * it. This mutation instead puts the rejection INSIDE git's own operations
+ * (the same principle as {@link advanceCleanBranchHolder}'s merge):
+ *
+ * 1. Revalidate at mutation time: HEAD and the branch ref must still be
+ *    exactly `expectedSha`, the checkout clean, and no untracked/ignored
+ *    file colliding with the remote tree. A commit that landed since the
+ *    proofs moved HEAD/the ref — refuse before touching anything.
+ * 2. `git checkout --no-overwrite-ignore <remoteSha>` (detached) is the
+ *    single worktree-mutating operation: git itself refuses — leaving
+ *    HEAD, the branch ref, and files exactly as found — when a local edit
+ *    on a file the rewrite changes, or an untracked/ignored file at a newly
+ *    tracked path, would be overwritten. An edit on a file identical in
+ *    both trees is carried over, not lost; step 3 catches that.
+ * 3. Verify the detached state is exactly the expected clean resync
+ *    (HEAD == remote, branch ref still == expected, clean). Anything else
+ *    (carried edit, a commit made on the detached HEAD) switches back to
+ *    the branch — which preserves the carried edit and any late commit,
+ *    since neither was ever moved off the branch ref.
+ * 4. Move the branch with a compare-and-swap
+ *    `git update-ref refs/heads/<branch> <remote> <expected>`, which git
+ *    atomically refuses if the branch moved after step 1, then reattach
+ *    HEAD to the branch with `symbolic-ref` (no file/index writes, so no
+ *    destructive operation remains after the CAS). There is no
+ *    `reset --hard` anywhere: after the CAS the only writes left cannot
+ *    erase worktree files.
+ *
+ * Every refusal leaves the worktree and its commits exactly as found and
+ * reports `refused` with a detail naming what raced in.
+ */
+export async function resyncCleanWorktreeToRemoteHead(opts: {
+  worktreePath: string;
+  branch: string;
+  expectedSha: string;
+  remoteSha: string;
+}): Promise<RemoteResyncOutcome> {
+  const { worktreePath, branch, expectedSha, remoteSha } = opts;
+  const branchRef = `refs/heads/${branch}`;
+  const switchBackToBranch = async (): Promise<void> => {
+    await git(worktreePath, ["checkout", "-q", branch]).catch(() => undefined);
+  };
+  const headNow = await revParseHead(worktreePath).catch(() => null);
+  const branchNow = await revParseRef(worktreePath, branchRef).catch(() => null);
+  if (headNow !== expectedSha || branchNow !== expectedSha) {
+    return {
+      kind: "refused",
+      detail:
+        `the checkout at ${worktreePath} is at ${headNow ? shortSha(headNow) : "(unreadable)"} ` +
+        `(branch ${branchNow ? shortSha(branchNow) : "(unreadable)"}), expected ${shortSha(expectedSha)} — ` +
+        `work landed while the resync was being prepared, so the worktree was left untouched`,
+    };
+  }
+  if (!(await isWorktreeClean(worktreePath).catch(() => false))) {
+    return {
+      kind: "refused",
+      detail: `the checkout at ${worktreePath} has uncommitted or untracked changes, so the worktree was left untouched`,
+    };
+  }
+  if (await untrackedConflictsWithTree(worktreePath, remoteSha)) {
+    return {
+      kind: "refused",
+      detail:
+        `the checkout at ${worktreePath} has untracked or ignored files the rewritten tree at ${shortSha(remoteSha)} would overwrite, ` +
+        `so the worktree was left untouched`,
+    };
+  }
+  try {
+    await git(worktreePath, ["checkout", "-q", "--no-overwrite-ignore", remoteSha]);
+  } catch (err) {
+    return {
+      kind: "refused",
+      detail:
+        `git refused to check out the rewritten head ${shortSha(remoteSha)} (${(err as Error).message}) — ` +
+        `changes that landed while the resync was being prepared would be overwritten, so the checkout was left at ${shortSha(expectedSha)}`,
+    };
+  }
+  const refusedAfterCheckout = async (detail: string): Promise<RemoteResyncOutcome> => {
+    await switchBackToBranch();
+    return { kind: "refused", detail: `${detail}; switching back to ${branch} preserved the late work` };
+  };
+  const detachedHead = await revParseHead(worktreePath).catch(() => null);
+  const branchAfterCheckout = await revParseRef(worktreePath, branchRef).catch(() => null);
+  const cleanAfterCheckout = await isWorktreeClean(worktreePath).catch(() => false);
+  if (detachedHead !== remoteSha || branchAfterCheckout !== expectedSha || !cleanAfterCheckout) {
+    return refusedAfterCheckout(
+      `the checkout at ${worktreePath} changed while resyncing to ${shortSha(remoteSha)} ` +
+        `(HEAD ${detachedHead ? shortSha(detachedHead) : "(unreadable)"}, branch ${branchAfterCheckout ? shortSha(branchAfterCheckout) : "(unreadable)"}, clean ${cleanAfterCheckout})`
+    );
+  }
+  try {
+    await git(worktreePath, ["update-ref", branchRef, remoteSha, expectedSha]);
+  } catch (err) {
+    return refusedAfterCheckout(
+      `moving ${branch} from ${shortSha(expectedSha)} to ${shortSha(remoteSha)} was refused (${(err as Error).message}) — the branch moved while the resync was being prepared`
+    );
+  }
+  await git(worktreePath, ["symbolic-ref", "HEAD", branchRef]).catch(async () => {
+    await switchBackToBranch();
+  });
+  const headAfter = await revParseHead(worktreePath).catch(() => null);
+  const branchAfter = await revParseRef(worktreePath, branchRef).catch(() => null);
+  if (headAfter !== remoteSha || branchAfter !== remoteSha) {
+    return {
+      kind: "refused",
+      detail:
+        `the branch was moved to ${shortSha(remoteSha)} but the checkout at ${worktreePath} could not be verified attached at that head ` +
+        `(HEAD ${headAfter ? shortSha(headAfter) : "(unreadable)"}, branch ${branchAfter ? shortSha(branchAfter) : "(unreadable)"}); no files were reset`,
+    };
+  }
+  return { kind: "resynced" };
+}
+
 /**
  * NOT-219: fast-forward the managed clone's local `branch` ref to `sha` (the SHA a
  * developer push just published). Strictly a fast-forward — when the local ref has
@@ -2892,9 +3014,20 @@ export async function resolveDeveloperWorktree(opts: {
                   fingerprint: await leftoverFingerprint(existing, reason),
                 };
               }
-              // Proven safe to resync: re-verify cleanliness right before the
-              // reset, and refuse if an untracked/ignored file sits where the
-              // rewritten tree tracks a path (the reset would clobber it).
+              // Proven safe to resync — but the proofs are only a snapshot.
+              // Materialize the rewritten tree's blobs FIRST (the long await
+              // that used to sit between these checks and a `reset --hard`,
+              // silently erasing any edit/commit that landed meanwhile), then
+              // re-run the cleanliness and collision checks, and let
+              // `resyncCleanWorktreeToRemoteHead` perform the mutation with
+              // git's own refusing checkout + CAS branch update (see its doc).
+              const materialized = await materializeTreeBlobs(opts.repo, reuseRemoteSha, opts.fetchTimeoutMs);
+              if (!materialized.ok) {
+                return {
+                  kind: "base_unavailable",
+                  reason: refreshStopReason(opts.branchName, `resync to origin/${opts.branchName}`, materialized.reason),
+                };
+              }
               if (!(await isWorktreeClean(existing).catch(() => false))) {
                 const reason = refreshStopReason(
                   opts.branchName,
@@ -2923,30 +3056,29 @@ export async function resolveDeveloperWorktree(opts: {
                   fingerprint: await leftoverFingerprint(existing, reason),
                 };
               }
-              const materialized = await materializeTreeBlobs(opts.repo, reuseRemoteSha, opts.fetchTimeoutMs);
-              if (!materialized.ok) {
+              const resync = await resyncCleanWorktreeToRemoteHead({
+                worktreePath: existing,
+                branch: opts.branchName,
+                expectedSha: localSha,
+                remoteSha: reuseRemoteSha,
+              });
+              if (resync.kind === "refused") {
+                const reason = refreshStopReason(
+                  opts.branchName,
+                  "unsafe update",
+                  `${resync.detail}, so it was not reset to the rewritten origin/${opts.branchName} ${shortSha(reuseRemoteSha)}`
+                );
                 return {
-                  kind: "base_unavailable",
-                  reason: refreshStopReason(opts.branchName, `resync to origin/${opts.branchName}`, materialized.reason),
-                };
-              }
-              try {
-                await git(existing, ["reset", "--hard", "-q", reuseRemoteSha]);
-              } catch (err) {
-                return {
-                  kind: "base_unavailable",
-                  reason: refreshStopReason(opts.branchName, `reset to origin/${opts.branchName}`, (err as Error).message),
-                };
-              }
-              const after = await revParseHead(existing).catch(() => null);
-              if (after !== reuseRemoteSha) {
-                return {
-                  kind: "base_unavailable",
-                  reason: refreshStopReason(
-                    opts.branchName,
-                    `reset to origin/${opts.branchName}`,
-                    `HEAD is ${after ? shortSha(after) : "(unreadable)"} after the reset, expected ${shortSha(reuseRemoteSha)}`
-                  ),
+                  kind: "conflict",
+                  path: existing,
+                  reason,
+                  recoveryCommands: [
+                    `cd ${existing}`,
+                    "git status",
+                    "git log --oneline -5",
+                    "# preserve the changes above (push or intentionally discard them), then Resume",
+                  ],
+                  fingerprint: await leftoverFingerprint(existing, reason),
                 };
               }
               remoteResync = { fromSha: localSha, toSha: reuseRemoteSha };
