@@ -45,6 +45,7 @@ const {
   createLocalRunnerJobClient,
   createRemoteSpawn,
   developerSpawnDispatcher,
+  importSpawnedRunnerRef,
   setRunnerJobClientForTests,
   clearSubmittedRunnerJobsForTests,
 } = await import("./runner-spawn.js");
@@ -1242,5 +1243,161 @@ test("NOT-1847: real agent-runner standalone attempt returns screenshots to revi
       else process.env[k] = v;
     }
     fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+// NOT-1847 (repair): two import-boundary guarantees the fast-forward path
+// cannot prove. (A) When adoption MERGES a transport head onto a diverged
+// real branch, the rewritten head must not keep the transport commit as a
+// parent — otherwise pushing it publishes the PNG commit in PR history even
+// though the head tree is clean. (B) When the required visual-path tree
+// inspection cannot complete (ls-tree output over the buffer limit), the
+// import must fail closed and roll the branch back instead of treating the
+// tree as clean and publishing the unstripped head.
+test("NOT-1847: adopted Runner merge strips transport ancestry; failed visual inspection fails closed", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visqa-adopt-"));
+  const gitIn = (cwd: string, args: string[], input?: string, env?: Record<string, string>): string =>
+    execFileSync("git", args, { cwd, encoding: "utf8", input, env: { ...process.env, ...env } }).trim();
+  const isAncestor = (cwd: string, anc: string, desc: string): boolean => {
+    try {
+      git(cwd, "merge-base", "--is-ancestor", anc, desc);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const bare = path.join(root, "remote.git");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", bare]);
+    const seed = path.join(root, "seed");
+    execFileSync("git", ["clone", "-q", bare, seed]);
+    git(seed, "config", "user.email", "t@example.com");
+    git(seed, "config", "user.name", "T");
+    fs.writeFileSync(path.join(seed, "a.txt"), "base\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "base");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    const baseSha = git(seed, "rev-parse", "HEAD");
+
+    // Phase A: the real branch re-cut to a divergent descendant of base, so
+    // adoption merges the transport head onto it (wrong_base -> merged).
+    const { issueId, sessionId } = freshIds();
+    const realBranch = `issue-adopt-${sessionId.slice(0, 8)}`;
+    const ref = `refs/heads/runner/${issueId}/${sessionId}`;
+    const managed = path.join(root, "managed-a");
+    execFileSync("git", ["clone", "-q", bare, managed]);
+    git(managed, "config", "user.email", "t@example.com");
+    git(managed, "config", "user.name", "T");
+    fs.writeFileSync(path.join(managed, "upstream.txt"), "upstream\n");
+    git(managed, "add", ".");
+    git(managed, "commit", "-q", "-m", "upstream");
+    const upstreamSha = git(managed, "rev-parse", "HEAD");
+    git(managed, "update-ref", `refs/heads/${realBranch}`, upstreamSha);
+
+    const worker = path.join(root, "worker-a");
+    execFileSync("git", ["clone", "-q", bare, worker]);
+    git(worker, "config", "user.email", "t@example.com");
+    git(worker, "config", "user.name", "T");
+    fs.writeFileSync(path.join(worker, "feature.txt"), "implemented\n");
+    git(worker, "add", ".");
+    git(worker, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "implement");
+    const codeSha = git(worker, "rev-parse", "HEAD");
+    const visualDir = path.join(worker, VISUAL_QA_DIR_NAME);
+    fs.mkdirSync(visualDir, { recursive: true });
+    fs.writeFileSync(path.join(visualDir, "desktop-1440x900.png"), "desktop-bytes-adopt");
+    fs.writeFileSync(path.join(visualDir, "mobile-390x800.png"), "mobile-bytes-adopt");
+    git(worker, "add", "-f", `${VISUAL_QA_DIR_NAME}/desktop-1440x900.png`, `${VISUAL_QA_DIR_NAME}/mobile-390x800.png`);
+    git(worker, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "visual QA transport");
+    const transportSha = git(worker, "rev-parse", "HEAD");
+    git(worker, "push", "-q", "origin", `HEAD:${ref}`);
+
+    const dealerWorktree = path.join(root, "dealer-wt-a");
+    // A linked worktree of the managed checkout (production shape): shares
+    // the object store, so commits the coordinator creates plumbing-side
+    // are visible to the convergence reset.
+    git(managed, "worktree", "add", "--detach", "-q", dealerWorktree, baseSha);
+    const importedA = await importSpawnedRunnerRef({
+      checkout: { kind: "legacy_local", repoPath: managed, identity: null } as never,
+      spawned: { runner: { jobId: `dealer:${sessionId}`, ref, headSha: transportSha, baseSha } } as never,
+      issueId,
+      sessionId,
+      realBranch,
+      worktreePath: dealerWorktree,
+    });
+    assert.equal(importedA.ok, true, importedA.ok ? "" : importedA.reason);
+    if (!importedA.ok) throw new Error("phase A import failed");
+    const effectiveA = importedA.sha;
+    assert.equal(git(managed, "rev-parse", `refs/heads/${realBranch}`), effectiveA);
+    // The transport commit must not be reachable from the published head:
+    // not an ancestor, not a parent, and no reachable commit touches the
+    // visual dir since base.
+    assert.equal(isAncestor(managed, transportSha, effectiveA), false, "transport commit must not be an ancestor of the adopted head");
+    const parentsA = git(managed, "rev-list", "--parents", "-n", "1", effectiveA).split(/\s+/).slice(1);
+    assert.deepEqual([...parentsA].sort(), [codeSha, upstreamSha].sort(), "adopted merge parents are upstream tip + code head, never the transport commit");
+    assert.equal(git(managed, "rev-list", `${baseSha}..${effectiveA}`, "--", VISUAL_QA_DIR_NAME), "", "no commit since base touches the visual dir");
+    const treeA = git(managed, "ls-tree", "-r", "--name-only", effectiveA);
+    assert.doesNotMatch(treeA, new RegExp(VISUAL_QA_DIR_NAME));
+    assert.match(treeA, /feature\.txt/);
+    assert.match(treeA, /upstream\.txt/);
+    assert.equal(
+      fs.readFileSync(path.join(dealerWorktree, VISUAL_QA_DIR_NAME, "desktop-1440x900.png"), "utf8"),
+      "desktop-bytes-adopt"
+    );
+
+    // Phase B: the base tree already carries a visual listing too large for
+    // the inspection buffer (built plumbing-only, one reused blob). The
+    // conflict-scan range (base..head) stays tiny, so adoption succeeds and
+    // only the required visual inspection overflows — it must fail closed.
+    const { issueId: issueIdB, sessionId: sessionIdB } = freshIds();
+    const realBranchB = `issue-inspect-${sessionIdB.slice(0, 8)}`;
+    const refB = `refs/heads/runner/${issueIdB}/${sessionIdB}`;
+    const seedB = path.join(root, "seed-b");
+    execFileSync("git", ["clone", "-q", bare, seedB]);
+    git(seedB, "config", "user.email", "t@example.com");
+    git(seedB, "config", "user.name", "T");
+    const pngBlob = gitIn(seedB, ["hash-object", "-w", "--stdin"], "png-bytes");
+    const deep = Array.from({ length: 5 }, () => "d" + "x".repeat(199)).join("/");
+    const indexLines =
+      Array.from({ length: 6000 }, (_, i) =>
+        `100644 ${pngBlob}\t${VISUAL_QA_DIR_NAME}/${deep}/f${String(i).padStart(6, "0")}.png`
+      ).join("\n") + "\n";
+    const indexB = path.join(root, "index-b");
+    gitIn(seedB, ["read-tree", baseSha], undefined, { GIT_INDEX_FILE: indexB });
+    gitIn(seedB, ["update-index", "--index-info"], indexLines, { GIT_INDEX_FILE: indexB });
+    const hugeTree = gitIn(seedB, ["write-tree"], undefined, { GIT_INDEX_FILE: indexB });
+    const hugeBase = gitIn(seedB, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit-tree", hugeTree, "-p", baseSha, "-m", "huge visual base"]);
+    git(seedB, "push", "-q", "origin", `${hugeBase}:refs/heads/main`);
+
+    const workerB = path.join(root, "worker-b");
+    execFileSync("git", ["clone", "-q", "--no-checkout", bare, workerB]);
+    git(workerB, "config", "user.email", "t@example.com");
+    git(workerB, "config", "user.name", "T");
+    const featureBlob = gitIn(workerB, ["hash-object", "-w", "--stdin"], "implemented\n");
+    const indexB2 = path.join(root, "index-b2");
+    gitIn(workerB, ["read-tree", hugeBase], undefined, { GIT_INDEX_FILE: indexB2 });
+    gitIn(workerB, ["update-index", "--index-info"], `100644 ${featureBlob}\tfeature.txt\n`, { GIT_INDEX_FILE: indexB2 });
+    const featureTree = gitIn(workerB, ["write-tree"], undefined, { GIT_INDEX_FILE: indexB2 });
+    const codeShaB = gitIn(workerB, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit-tree", featureTree, "-p", hugeBase, "-m", "implement"]);
+    git(workerB, "push", "-q", "origin", `${codeShaB}:${refB}`);
+
+    const managedB = path.join(root, "managed-b");
+    execFileSync("git", ["clone", "-q", "--no-checkout", bare, managedB]);
+    git(managedB, "config", "user.email", "t@example.com");
+    git(managedB, "config", "user.name", "T");
+    git(managedB, "update-ref", `refs/heads/${realBranchB}`, hugeBase);
+
+    const importedB = await importSpawnedRunnerRef({
+      checkout: { kind: "legacy_local", repoPath: managedB, identity: null } as never,
+      spawned: { runner: { jobId: `dealer:${sessionIdB}`, ref: refB, headSha: codeShaB, baseSha: hugeBase } } as never,
+      issueId: issueIdB,
+      sessionId: sessionIdB,
+      realBranch: realBranchB,
+    });
+    assert.equal(importedB.ok, false, "an uninspectable visual tree must fail the import, never publish unstripped");
+    if (!importedB.ok) assert.match(importedB.reason, /visual/i);
+    assert.equal(git(managedB, "rev-parse", `refs/heads/${realBranchB}`), hugeBase, "failed inspection rolls the branch back");
+    assert.equal(git(bare, "rev-parse", refB), codeShaB, "failed inspection preserves the temp ref");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

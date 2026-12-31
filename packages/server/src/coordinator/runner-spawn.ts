@@ -2627,16 +2627,30 @@ async function readVisualQaTransportBlobs(
   return blobs;
 }
 
-/** Rewrite `commitSha` with the visual dir removed from its tree
- * (parents preserved). Used only when adoption merged the transport
- * head, so the imported sha is not itself the transport commit. */
-async function stripVisualDirFromCommit(repoPath: string, commitSha: string): Promise<string | null> {
+/** Rewrite `commitSha` with the visual dir removed from its tree.
+ * `parentReplacements` maps a parent to the commit that must stand in for
+ * it — the visual transport commit is replaced by its code-commit parent,
+ * so the rewritten head does not merely hide the PNGs from its tree but
+ * removes the transport commit from its ancestry entirely (a clean
+ * `ls-tree` at the head would still publish the PNG commit if it stayed
+ * reachable through a preserved merge parent). Duplicate parents created
+ * by a replacement collapse to one. */
+async function stripVisualDirFromCommit(
+  repoPath: string,
+  commitSha: string,
+  parentReplacements: ReadonlyMap<string, string> = new Map()
+): Promise<string | null> {
   const { stdout } = await runGit("git", ["rev-list", "--parents", "-n", "1", commitSha], {
     cwd: repoPath,
     encoding: "utf8",
   });
   const parts = String(stdout).trim().split(/\s+/).filter(Boolean);
   if (parts.length < 2) return null;
+  const parents: string[] = [];
+  for (const parent of parts.slice(1)) {
+    const mapped = parentReplacements.get(parent.toLowerCase()) ?? parentReplacements.get(parent) ?? parent;
+    if (!parents.includes(mapped)) parents.push(mapped);
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visual-strip-"));
   try {
     const env = { ...process.env, GIT_INDEX_FILE: path.join(tmpDir, "index") };
@@ -2650,7 +2664,7 @@ async function stripVisualDirFromCommit(repoPath: string, commitSha: string): Pr
     const tree = String(treeOut).trim();
     if (!/^[0-9a-f]{40}$/.test(tree)) return null;
     const args = ["-c", "user.name=Agent Dealer", "-c", "user.email=agent-dealer@localhost", "commit-tree", tree];
-    for (const parent of parts.slice(1)) args.push("-p", parent);
+    for (const parent of parents) args.push("-p", parent);
     args.push("-m", "Agent Dealer: strip visual QA transport");
     const { stdout: shaOut } = await runGit("git", args, { cwd: repoPath, encoding: "utf8", env });
     const sha = String(shaOut).trim().toLowerCase();
@@ -2658,6 +2672,33 @@ async function stripVisualDirFromCommit(repoPath: string, commitSha: string): Pr
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+/** `git merge-base --is-ancestor` as a boolean; any failure other than the
+ * exit-1 "not an ancestor" verdict propagates so callers fail closed. */
+async function isAncestorSha(repoPath: string, ancestor: string, descendant: string): Promise<boolean> {
+  try {
+    await runGit("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+      cwd: repoPath,
+      encoding: "utf8",
+    });
+    return true;
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 1) return false;
+    throw err;
+  }
+}
+
+/** Whether any commit in `base..head` touches the visual dir. Throws on
+ * any git failure — callers treat an unanswerable inspection as a failed
+ * import, never as "clean". */
+async function visualDirTouchedSince(repoPath: string, baseSha: string, headSha: string): Promise<boolean> {
+  const { stdout } = await runGit("git", ["rev-list", `${baseSha}..${headSha}`, "--", VISUAL_QA_DIR_NAME], {
+    cwd: repoPath,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return String(stdout).trim().length > 0;
 }
 
 function writeVisualQaTransportBlobs(worktreePath: string, blobs: VisualQaTransportBlob[]): void {
@@ -2752,8 +2793,14 @@ export async function importSpawnedRunnerRef(opts: {
   };
   try {
     const headSha = runner.headSha.toLowerCase();
-    const transportParent = await visualQaTransportParent(repoPath, headSha).catch(() => null);
-    const codeVisual = await visualQaTreeEntries(repoPath, transportParent ?? headSha).catch(() => []);
+    const baseSha = runner.baseSha.toLowerCase();
+    // Fail closed: every inspection in this block must complete. A git
+    // read failure here (output over the buffer limit, a corrupt or
+    // missing object, ...) previously degraded to "no visual paths" via
+    // `.catch(() => [])` and could publish the unstripped head; the catch
+    // below rolls the import back instead.
+    const transportParent = await visualQaTransportParent(repoPath, headSha);
+    const codeVisual = await visualQaTreeEntries(repoPath, transportParent ?? headSha);
     if (codeVisual.length > 0) {
       await rollbackImport();
       return {
@@ -2762,12 +2809,20 @@ export async function importSpawnedRunnerRef(opts: {
       };
     }
     if (transportParent) {
-      const entries = await visualQaTreeEntries(repoPath, headSha).catch(() => []);
+      const entries = await visualQaTreeEntries(repoPath, headSha);
       transportBlobs = await readVisualQaTransportBlobs(repoPath, entries);
       if (imported.integrated === "fast_forward" && imported.sha === headSha) {
         effectiveSha = transportParent;
       } else {
-        const stripped = await stripVisualDirFromCommit(repoPath, imported.sha).catch(() => null);
+        // Adoption may have made the transport commit a merge parent (or
+        // kept it as an ancestor): replace it with its code-commit parent
+        // so no reachable commit carries the screenshots. Preserving both
+        // parents (the old strip) left the transport commit publishable.
+        const stripped = await stripVisualDirFromCommit(
+          repoPath,
+          imported.sha,
+          new Map([[headSha, transportParent]])
+        );
         if (!stripped) {
           await rollbackImport();
           return {
@@ -2777,13 +2832,41 @@ export async function importSpawnedRunnerRef(opts: {
         }
         effectiveSha = stripped;
       }
+      // A clean tree at the effective head is not enough: the transport
+      // commit (or any commit since base touching the visual dir) must be
+      // unreachable from it, or pushing the head would publish the PNGs in
+      // PR history. If the transport commit survives deeper in the
+      // ancestry than a direct parent this rewrite cannot excise it —
+      // fail closed rather than publish it.
+      if (await isAncestorSha(repoPath, headSha, effectiveSha)) {
+        await rollbackImport();
+        return {
+          ok: false,
+          reason: `runner attempt import rejected (visual_qa_in_head): visual QA transport commit remains in the ancestry of the adopted head; refusing to publish screenshots`,
+        };
+      }
+      const effectiveVisual = await visualQaTreeEntries(repoPath, effectiveSha);
+      if (effectiveVisual.length > 0) {
+        await rollbackImport();
+        return {
+          ok: false,
+          reason: `runner attempt import rejected (visual_qa_in_head): stripped head still contains ${VISUAL_QA_DIR_NAME}/ paths; refusing to publish screenshots`,
+        };
+      }
+      if (await visualDirTouchedSince(repoPath, baseSha, effectiveSha)) {
+        await rollbackImport();
+        return {
+          ok: false,
+          reason: `runner attempt import rejected (visual_qa_in_head): a commit since the attempt base touches ${VISUAL_QA_DIR_NAME}/; refusing to publish screenshots`,
+        };
+      }
     }
   } catch (err) {
-    console.warn(
-      `[dealer] visual QA transport analysis failed for ${opts.issueId}: ${err instanceof Error ? err.message : String(err)}`
-    );
-    effectiveSha = imported.sha;
-    transportBlobs = [];
+    await rollbackImport().catch(() => undefined);
+    return {
+      ok: false,
+      reason: `runner attempt import rejected (visual_qa_inspection_failed): could not inspect the imported head for ${VISUAL_QA_DIR_NAME}/ paths; refusing to publish screenshots: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
   if (opts.worktreePath) {
     try {
