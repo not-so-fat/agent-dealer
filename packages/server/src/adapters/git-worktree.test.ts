@@ -1815,6 +1815,52 @@ test("developer worktree resync: unpushed local commits refuse the reset and sta
   }
 });
 
+test("developer worktree resync: unpushed commits on a local branch ref with no leftover worktree hold as a conflict, no worktree created", async () => {
+  // Same operator-rewrite shape as the leftover test above, but the previous
+  // round's worktree is gone: only the local `refs/heads/<branch>` ref still
+  // carries a commit the (rewritten) remote lacks. Resolution must refuse
+  // with the named reason BEFORE creating a worktree from that ref — creating
+  // one would silently launch the next round on the unpushed divergent
+  // commits. The local ref is preserved untouched for a human.
+  const { isoRepo, isoRemote } = makeIsoRepoPair("resyncNoLeftover");
+  const branch = "issue-resync-no-leftover";
+  try {
+    const base = git(isoRepo, "rev-parse", "main");
+    git(isoRepo, "branch", branch, base);
+    git(isoRepo, "push", "-q", "origin", branch);
+    const localTip = commitLocally(isoRepo, branch, "local-only.txt");
+    assert.equal(await findWorktreeForBranch(isoRepo, branch), null, "setup: no leftover worktree holds the branch");
+
+    // The remote moves on from the shared base (never containing localTip).
+    const remoteTip = advanceOriginBranch(isoRemote, branch, ["remote-only.txt"]);
+    assert.notEqual(remoteTip, localTip);
+
+    const resolved = await resolveDeveloperWorktree({
+      repo: isoRepo,
+      sessionId: "s-resync-no-leftover-new",
+      branchName: branch,
+      baseBranch: "main",
+      reuseBranch: true,
+      lastKnownHeadSha: base,
+    });
+    assert.equal(resolved.kind, "conflict");
+    if (resolved.kind !== "conflict") return;
+    assert.match(resolved.reason, /developer_worktree_unpushed_commits/);
+    assert.match(resolved.reason, new RegExp(localTip.slice(0, 12)));
+    assert.match(resolved.reason, /local work/);
+    assert.equal(git(isoRepo, "rev-parse", branch), localTip, "the refused resync leaves the local branch ref untouched");
+    assert.equal(
+      fs.existsSync(path.join(worktreesRoot(isoRepo), "s-resync-no-leftover-new-developer")),
+      false,
+      "no developer worktree is created from the unpushed divergent ref"
+    );
+    execFileSync("git", ["branch", "-D", branch], { cwd: isoRepo });
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    fs.rmSync(isoRemote, { recursive: true, force: true });
+  }
+});
+
 test("NOT-219: fastForwardLocalBranchToSha advances a stale ref, creates a missing one, and never discards local-only commits", async () => {
   const { fastForwardLocalBranchToSha } = await import("./git-worktree.js");
   const { isoRepo, isoRemote } = makeIsoRepoPair("219ff");

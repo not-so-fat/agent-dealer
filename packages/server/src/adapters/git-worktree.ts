@@ -2713,7 +2713,8 @@ export async function resolveDeveloperWorktree(opts: {
    * already published, so the operator's rewrite supersedes it wholesale), or
    * every local-only commit has a patch-equivalent counterpart on the remote —
    * and otherwise the resync is refused with
-   * `developer_worktree_unpushed_commits`, leaving the worktree untouched. When
+   * `developer_worktree_unpushed_commits`, leaving the worktree (or, when none
+   * exists, the local branch ref, with no worktree created) untouched. When
    * absent/null, the legacy behavior stands (fast-forward when possible, reuse
    * a diverged leftover as-is): no published head exists for a rewrite to have
    * superseded, and diverged local commits are the ordinary retry shape.
@@ -3130,14 +3131,19 @@ export async function resolveDeveloperWorktree(opts: {
       // it (an ancestor of it), advance the local ref to the pushed tip before
       // checking it out — the repair worktree then starts at HEAD == origin/<branch>.
       // A local ref with commits the remote lacks (ahead or diverged) is preserved
-      // untouched: it is checked out as-is, exactly like the pre-NOT-219 behavior.
+      // untouched when no previously pushed head is known: it is checked out
+      // as-is, exactly like the pre-NOT-219 behavior.
       //
       // Operator-rewrite resync (no leftover worktree to reset): when the remote
       // was rewritten and the same proofs as the reused path show the local ref
       // holds nothing absent from the remote (HEAD is the last pushed head, or
       // every local-only patch is present remotely), move the local ref to the
-      // rewritten tip instead of checking out the stale diverged history. Without
-      // a proof the local ref is still preserved exactly as before.
+      // rewritten tip instead of checking out the stale diverged history.
+      // Without a proof, the local ref is still preserved exactly as before —
+      // but the round must NOT launch from it: creation is refused as a
+      // `conflict` naming `developer_worktree_unpushed_commits` and the local
+      // commits (held/needs-human upstream, mirroring the leftover-worktree
+      // refusal), so no worktree is created on unpushed divergent commits.
       if (reuseRemoteSha !== null && (await branchExists(opts.repo, opts.branchName))) {
         const localSha = await revParseRef(opts.repo, `refs/heads/${opts.branchName}`);
         if (localSha !== reuseRemoteSha && (await isAncestor(opts.repo, localSha, reuseRemoteSha))) {
@@ -3158,6 +3164,32 @@ export async function resolveDeveloperWorktree(opts: {
                 reason: refreshStopReason(opts.branchName, `resync to origin/${opts.branchName}`, (err as Error).message),
               };
             }
+          } else {
+            // No reset proof: the local ref holds commits absent from the
+            // rewritten remote. Preserve the ref untouched and refuse before
+            // creating a worktree — checking it out as-is would launch the
+            // next round on those unpushed divergent commits (the NOT-1754
+            // re-divergence, via a fresh checkout instead of a leftover).
+            // `path` is the shared clone, as in the no-checkout divergent-base
+            // conflict: there is no developer checkout to point at.
+            const named = localOnly
+              ? localOnly.slice(0, 20).map((c) => `${c.sha} ${c.subject}`.trim()).join(", ")
+              : "(the local commits could not be listed)";
+            const extra = localOnly && localOnly.length > 20 ? ` (and ${localOnly.length - 20} more)` : "";
+            const reason =
+              `${DEVELOPER_WORKTREE_UNPUSHED_COMMITS_REASON}: branch ${opts.branchName} was rewritten on the remote ` +
+              `(origin/${opts.branchName} is at ${shortSha(reuseRemoteSha)}, not a descendant of the local branch at ${shortSha(localSha)}), and the local branch ref holds ${localOnly?.length ?? "unknown"} commit(s) not present on the remote branch: ${named}${extra}. ` +
+              `The resync was refused, no developer worktree was created, and the local branch ref was left untouched, so no local work is lost.`;
+            return {
+              kind: "conflict",
+              path: opts.repo,
+              reason,
+              recoveryCommands: [
+                `git -C ${opts.repo} log --oneline origin/${opts.branchName}..${opts.branchName}`,
+                `# push the local commits above (or intentionally discard them), then Resume`,
+              ],
+              fingerprint: sha256Hex([tryRealpath(opts.repo), reason, localSha, reuseRemoteSha, opts.branchName]),
+            };
           }
         }
       }
