@@ -205,12 +205,15 @@ with Runner's reason shown on the issue. Resuming after a capability
 change (a node that can now run the job) re-queues the attempt normally.
 
 One `unschedulable` reason is transient instead: `runnerVersion <current>
-below minimum <minimum>` during a Runner rollout, when every live node is
-briefly on the old Runner (e.g. one node draining a running job before it
-restarts). That rejection defers the same work item on backoff — no
-`needs_human`, no infra attempt spent — with the issue showing
-`Waiting for a Runner node at >= <minimum>`, and the submit retries until a
-compatible node reports in.
+below minimum <minimum>` — as the complete explanation — during a Runner
+rollout, when every live node is briefly on the old Runner (e.g. one node
+draining a running job before it restarts). That rejection defers the same
+work item on backoff — no `needs_human`, no infra attempt spent — with the
+issue showing `Waiting for a Runner node at >= <minimum>`, and the submit
+retries until a compatible node reports in. A mixed explanation that also
+names another scheduling failure (e.g. `no host match; runnerVersion …
+below minimum …`) is not resolved by upgrading Runner, so it keeps the
+NOT-1414 hold above.
 
 ## Runner-reported usage caps
 

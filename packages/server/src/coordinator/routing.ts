@@ -371,10 +371,13 @@ export function isRunnerUnschedulableReason(reason: string | null | undefined): 
  * report the old version). The fleet becomes compatible on its own when the
  * rollout lands, so the issue waits and retries instead of parking on
  * needs_human. Matches Runner's `runnerVersion <current> below minimum
- * <minimum>` explanation on an otherwise-unschedulable rejection.
+ * <minimum>` explanation on an otherwise-unschedulable rejection — but only
+ * when that condition is the complete scheduling explanation. A mixed reason
+ * (e.g. `no host match; runnerVersion … below minimum …`) is not resolved by
+ * upgrading Runner, so it keeps the NOT-1414 hold.
  */
 const RUNNER_VERSION_BELOW_MINIMUM_RE =
-  /runner\s*version\s*[:=]?\s*v?(\d+(?:\.\d+)+)?\s*below minimum\s+(?:required\s+(?:version\s+)?)?v?(\d+(?:\.\d+)+)/i;
+  /^runner\s*version\s*[:=]?\s*v?(\d+(?:\.\d+)+)?\s*below minimum\s+(?:required\s+(?:version\s+)?)?v?(\d+(?:\.\d+)+)\.?$/i;
 
 export interface RunnerVersionBelowMinimum {
   currentVersion: string | null;
@@ -385,7 +388,17 @@ export function runnerVersionBelowMinimum(
   reason: string | null | undefined
 ): RunnerVersionBelowMinimum | null {
   if (!isRunnerUnschedulableReason(reason)) return null;
-  const match = RUNNER_VERSION_BELOW_MINIMUM_RE.exec(reason!);
+  // Classify the complete explanation after the `unschedulable:` code, not a
+  // substring: an extra clause (host mismatch, missing capability, …) means a
+  // Runner upgrade alone cannot schedule this attempt.
+  const explanation = reason!
+    .slice(
+      reason!.startsWith(RUNNER_UNSCHEDULABLE_REASON_PREFIX)
+        ? RUNNER_UNSCHEDULABLE_REASON_PREFIX.length
+        : "unschedulable:".length
+    )
+    .trim();
+  const match = RUNNER_VERSION_BELOW_MINIMUM_RE.exec(explanation);
   if (!match) return null;
   return { currentVersion: match[1] ?? null, minimumVersion: match[2]! };
 }

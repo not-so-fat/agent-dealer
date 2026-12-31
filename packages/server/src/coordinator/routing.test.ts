@@ -585,7 +585,7 @@ test("review publish_failed escalates once the infra-attempt limit is reached", 
   assert.equal((result as { actionType: string }).actionType, "policy_escalation");
 });
 
-test("an unschedulable runnerVersion-below-minimum rejection defers for both roles; other unschedulable reasons still hold", () => {
+test("an unschedulable runnerVersion-below-minimum rejection defers for both roles", () => {
   const versionDev = routeDeveloperOutcome(
     {
       kind: "session_failed",
@@ -606,8 +606,12 @@ test("an unschedulable runnerVersion-below-minimum rejection defers for both rol
   );
   assert.equal(versionRev.next, "defer_work", "the reviewer submit path waits the same way");
   assert.match((versionRev as { reason: string }).reason, /Waiting for a Runner node at >= 0\.15\.0/);
+});
 
-  // Regression: a non-version unschedulable reason keeps the NOT-1414 hold.
+// Regression (baseline-preserving): a non-version unschedulable reason keeps
+// the NOT-1414 hold. Standalone so this criterion is proved independently of
+// the below-minimum defer above — on the issue base it already holds.
+test("a non-version unschedulable rejection still holds on needs_human for both roles", () => {
   for (const route of [
     routeDeveloperOutcome(
       { kind: "session_failed", reason: "run setup failed: unschedulable: no node can run claude_code with model fixture-x" },
@@ -622,6 +626,27 @@ test("an unschedulable runnerVersion-below-minimum rejection defers for both rol
     assert.equal(route.next, "human_action");
     assert.equal((route as { actionType: string }).actionType, "policy_escalation");
     assert.match((route as { reason: string }).reason, /unschedulable/);
+  }
+});
+
+// A mixed explanation is not a pure version transient: upgrading Runner cannot
+// fix the host mismatch, so it keeps the NOT-1414 hold instead of retrying
+// indefinitely. Both clause orders must hold.
+test("a mixed unschedulable rejection naming a host mismatch and a below-minimum version still holds", () => {
+  const mixedReasons = [
+    "unschedulable: no host match; runnerVersion 0.14.0 below minimum 0.15.0",
+    "unschedulable: runnerVersion 0.14.0 below minimum 0.15.0; no host match",
+  ];
+  for (const reason of mixedReasons) {
+    const dev = routeDeveloperOutcome({ kind: "session_failed", reason }, REVIEW_ROUNDS_LEFT);
+    assert.equal(dev.next, "human_action", `developer: ${reason}`);
+    assert.equal((dev as { actionType: string }).actionType, "policy_escalation", `developer: ${reason}`);
+    assert.match((dev as { reason: string }).reason, /unschedulable/, `developer: ${reason}`);
+
+    const rev = routeReviewerOutcome({ kind: "session_failed", reason }, REVIEW_ROUNDS_LEFT, PINNED_HEAD);
+    assert.equal(rev.next, "human_action", `reviewer: ${reason}`);
+    assert.equal((rev as { actionType: string }).actionType, "policy_escalation", `reviewer: ${reason}`);
+    assert.match((rev as { reason: string }).reason, /unschedulable/, `reviewer: ${reason}`);
   }
 });
 
