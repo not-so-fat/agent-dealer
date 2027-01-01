@@ -1891,6 +1891,13 @@ async function compareFailureRollupWithBaseTip(
     expectedBaseSha?: string;
   }
 ): Promise<ChecksBaseComparison> {
+  // Interrupted-only rollups need no base read at all (NOT-1845 reruns them
+  // directly) — skip the extra GitHub calls when there is nothing genuine
+  // to compare.
+  if (!opts.prChecks.some((c) => !isInterruptedCheckConclusion(c.conclusion))) {
+    const comparison = compareChecksWithBase({ headSha: opts.headSha, prChecks: opts.prChecks, baseChecks: [] });
+    return { ...comparison, baseRef: opts.baseRef };
+  }
   const resolvedSha = opts.baseSha ?? (await resolveOriginRefSha(opts.cwd, opts.baseRef));
   if (!resolvedSha) {
     const comparison = compareChecksWithBase({ headSha: opts.headSha, prChecks: opts.prChecks, baseChecks: [] });

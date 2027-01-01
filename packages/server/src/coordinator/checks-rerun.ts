@@ -412,7 +412,9 @@ export function recordCiRerunMarker(opts: {
     kind: CHECKS_EVIDENCE_ARTIFACT_KIND,
     author: "system",
     content: {
-      snapshot: "interrupted",
+      // NOT-1902: a base-matched genuine failure is a failure snapshot, not
+      // an interrupted one — only cancelled/timed_out conclusions read so.
+      snapshot: opts.failedChecks.every((c) => isInterruptedCheckConclusion(c.conclusion)) ? "interrupted" : "failure",
       headSha: opts.headSha,
       ...(opts.prNumber != null ? { prNumber: opts.prNumber } : {}),
       failedChecks: opts.failedChecks,
