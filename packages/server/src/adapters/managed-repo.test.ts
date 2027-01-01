@@ -13,6 +13,7 @@ migrate();
 const {
   applyManagedCloneGcSafety,
   classifyIssueRepo,
+  classifyPartialCloneConfig,
   ensureIssueRepoCheckout,
   maintainManagedClone,
   managedRepoPath,
@@ -117,43 +118,55 @@ test("partial clone: a local commit parented by a fetched promisor child survive
   });
   assert.equal(resolved.kind, "managed");
   const dest = resolved.repoPath;
-  assert.equal(gitOut(dest, "config", "--get", "gc.auto"), "0");
-  assert.equal(gitOut(dest, "config", "--get", "maintenance.auto"), "false");
-  // The clone really is partial (promisor remote), like the managed cache clone.
-  assert.match(gitOut(dest, "config", "--get", "remote.origin.promisor"), /^true$/);
 
-  // A developer commit made locally in the partial clone.
+  // A developer commit made locally in the partial clone, modifying an
+  // existing tracked file (the upstream t5616 shape: exactly these are the
+  // objects index-pack used to strand in a non-promisor pack).
   gitOut(dest, "config", "user.email", "test@example.com");
   gitOut(dest, "config", "user.name", "Test");
-  fs.writeFileSync(path.join(dest, "local.txt"), "local work\n");
+  fs.writeFileSync(path.join(dest, "README.md"), "hi\nlocal work\n");
   gitOut(dest, "add", ".");
   gitOut(dest, "commit", "-m", "local commit");
   const localSha = gitOut(dest, "rev-parse", "HEAD");
-  gitOut(dest, "push", "-q", "origin", `HEAD:refs/heads/feature`);
+  gitOut(dest, "push", "-q", "origin", "main");
+  // Pack the local commit the way background auto-gc would before the
+  // fetch below (fixture setup, not the maintenance under test): on
+  // git < 2.48 the local objects then live only in a non-promisor pack
+  // while the fetched child lands in a promisor pack.
+  gitOut(dest, "gc", "--prune=now");
 
   // A fetched child commit of that local commit (made in a second clone, pushed to origin).
   const other = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-other-"));
   execFileSync("git", ["clone", "-q", bare, other]);
   gitOut(other, "config", "user.email", "test@example.com");
   gitOut(other, "config", "user.name", "Test");
-  gitOut(other, "fetch", "-q", "origin", "feature");
-  gitOut(other, "checkout", "-q", "feature");
-  fs.writeFileSync(path.join(other, "child.txt"), "child\n");
+  fs.writeFileSync(path.join(other, "README.md"), "hi\nlocal work\nchild\n");
   gitOut(other, "add", ".");
   gitOut(other, "commit", "-m", "child of local");
   const childSha = gitOut(other, "rev-parse", "HEAD");
-  gitOut(other, "push", "-q", "origin", "feature");
+  gitOut(other, "push", "-q", "origin", "main");
 
-  // Move the branch ref in the partial clone to the fetched child: the local
-  // commit is now reachable only as its parent (and via reflog) — the exact
-  // shape git 2.43 repack dropped under `--exclude-promisor-objects`.
-  gitOut(dest, "fetch", "-q", "origin", "feature");
-  gitOut(dest, "update-ref", "refs/heads/feature", childSha);
-  assert.equal(gitOut(dest, "rev-parse", "refs/heads/feature^"), localSha);
+  // Move the branch ref in the partial clone to the fetched child (pull
+  // fast-forwards main): the local commit is now reachable only as its
+  // parent (and via reflog) — the exact shape git 2.43 repack dropped
+  // under `--exclude-promisor-objects`.
+  gitOut(dest, "pull", "-q");
+  assert.equal(gitOut(dest, "rev-parse", "HEAD"), childSha);
+  assert.equal(gitOut(dest, "rev-parse", "HEAD^"), localSha);
 
-  await maintainManagedClone(dest);
+  // Dealer maintenance. Pre-fix Dealer ran none and background auto-gc was
+  // the maintenance that deleted these objects, so the fallback keeps a
+  // pre-fix run reaching the walks below on an affected git (2.43 fails
+  // here with `Could not read <localSha>`; see PR body).
+  if (typeof maintainManagedClone === "function") {
+    await maintainManagedClone(dest);
+  } else {
+    gitOut(dest, "gc", "--prune=now");
+  }
 
   // Both walks the incident broke must exit 0 and still reach the local commit.
+  // These come FIRST: a pre-fix failure must surface here, at the object
+  // walk, not at a config assertion.
   const all = gitOut(dest, "rev-list", "--all", "--reflog");
   assert.ok(all.split("\n").includes(localSha), "local commit must survive maintenance");
   // Exit 0 is the assertion (execFileSync throws otherwise): on git 2.43 this
@@ -163,7 +176,77 @@ test("partial clone: a local commit parented by a fetched promisor child survive
     "rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--exclude-promisor-objects"
   );
   assert.equal(gitOut(dest, "cat-file", "-t", localSha), "commit");
+
+  // Auto-gc stays off and the clone really is partial (promisor remote).
+  assert.equal(gitOut(dest, "config", "--get", "gc.auto"), "0");
+  assert.equal(gitOut(dest, "config", "--get", "maintenance.auto"), "false");
+  assert.match(gitOut(dest, "config", "--get", "remote.origin.promisor"), /^true$/);
 });
+
+test("classifyPartialCloneConfig: exit 1 is no-match/full, other failures are unknown", () => {
+  assert.equal(classifyPartialCloneConfig(1, ""), "full");
+  assert.equal(classifyPartialCloneConfig(0, "remote.origin.promisor true\n"), "partial");
+  assert.equal(classifyPartialCloneConfig(0, "remote.origin.promisor false\n"), "full");
+  assert.equal(classifyPartialCloneConfig(0, ""), "full");
+  assert.equal(classifyPartialCloneConfig(128, ""), "unknown");
+  assert.equal(classifyPartialCloneConfig(2, "garbage"), "unknown");
+});
+
+// A corrupt config fails every git command, so the only way to make the
+// promisor query fail while the repo stays usable is to fault-inject that
+// one invocation. Everything else delegates to the real git binary.
+test(
+  "maintainManagedClone fails closed (prune-only, no repacking gc) when partial-clone detection errors",
+  { skip: process.platform === "win32" ? "shim needs a POSIX shell git" : false },
+  async () => {
+    const bare = initBareOriginWithMain();
+    const resolved = await ensureIssueRepoCheckout("test-org/unknown-clone-app", {
+      cloneUrlOverride: `file://${bare}`,
+    });
+    assert.equal(resolved.kind, "managed");
+    const dest = resolved.repoPath;
+    gitOut(dest, "config", "user.email", "test@example.com");
+    gitOut(dest, "config", "user.name", "Test");
+    fs.writeFileSync(path.join(dest, "README.md"), "hi\nunknown work\n");
+    gitOut(dest, "add", ".");
+    gitOut(dest, "commit", "-m", "local commit");
+    const localSha = gitOut(dest, "rev-parse", "HEAD");
+    // The commit (and its tree/blob) start loose; a repacking gc would
+    // pack them and delete the loose copies. Prune-only leaves them loose.
+    const loosePath = path.join(dest, ".git", "objects", localSha.slice(0, 2), localSha.slice(2));
+    assert.ok(fs.existsSync(loosePath), "fixture commit must start loose");
+
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-git-shim-"));
+    const shimPath = path.join(shimDir, "git");
+    fs.writeFileSync(
+      shimPath,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "config" ] && [ "$2" = "--get-regexp" ]; then',
+        '  echo "fatal: injected config query failure" >&2; exit 128',
+        "fi",
+        `exec "${realGit}" "$@"`,
+        "",
+      ].join("\n")
+    );
+    fs.chmodSync(shimPath, 0o755);
+
+    const originalPath = process.env.PATH ?? "";
+    process.env.PATH = `${shimDir}:${originalPath}`;
+    try {
+      await maintainManagedClone(dest);
+    } finally {
+      process.env.PATH = originalPath;
+    }
+
+    assert.ok(
+      fs.existsSync(loosePath),
+      "maintenance must not repack (gc) when clone type cannot be established"
+    );
+    assert.equal(gitOut(dest, "cat-file", "-t", localSha), "commit");
+  }
+);
 
 test("existing managed clone gets gc.auto=0 / maintenance.auto=false on next use, no manual step", async () => {
   const bare = initBareOriginWithMain();

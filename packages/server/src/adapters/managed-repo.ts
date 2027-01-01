@@ -108,16 +108,54 @@ export async function applyManagedCloneGcSafety(dest: string): Promise<void> {
   await git(dest, ["config", "maintenance.auto", "false"]);
 }
 
-/** True when the clone carries a promisor remote (`--filter=blob:none` clone). */
-async function isPartialClone(dest: string): Promise<boolean> {
+export type PartialCloneState = "partial" | "full" | "unknown";
+
+/**
+ * Classify a `git config --get-regexp ^remote\..*\.promisor$` result.
+ * Exit 1 is git's "no match" (a full clone); exit 0 with no `true` line is
+ * an explicit non-promisor remote. Any other exit means the clone type
+ * cannot be established — callers must fail closed (no repacking gc),
+ * because running gc on an undetected partial clone on git older than
+ * the 2.48 repack fix deletes local commits (see above).
+ */
+export function classifyPartialCloneConfig(exitCode: number, stdout: string): PartialCloneState {
+  if (exitCode === 1) return "full";
+  if (exitCode !== 0) return "unknown";
+  return stdout
+    .split("\n")
+    .some((line) => line.trim().endsWith("true"))
+    ? "partial"
+    : "full";
+}
+
+/** Raw git run that reports the exit code instead of throwing on non-zero. */
+async function gitRaw(
+  cwd: string | undefined,
+  args: string[]
+): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
-    const { stdout } = await git(dest, ["config", "--get-regexp", String.raw`^remote\..*\.promisor$`]);
-    return stdout
-      .split("\n")
-      .some((line) => line.trim().endsWith("true"));
-  } catch {
-    return false;
+    const env = withGithubCredentialEnv(undefined);
+    const result = await run("git", args, {
+      ...(cwd ? { cwd } : {}),
+      ...(env ? { env } : {}),
+      encoding: "utf8",
+    });
+    return { code: 0, stdout: String(result.stdout), stderr: String(result.stderr) };
+  } catch (err) {
+    if (err instanceof GithubCredentialError) throw err;
+    const e = err as { stdout?: string; stderr?: string; code?: unknown };
+    const code = typeof e.code === "number" ? e.code : 128;
+    return { code, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? "") };
   }
+}
+
+async function detectPartialClone(dest: string): Promise<PartialCloneState> {
+  const { code, stdout } = await gitRaw(dest, [
+    "config",
+    "--get-regexp",
+    String.raw`^remote\..*\.promisor$`,
+  ]);
+  return classifyPartialCloneConfig(code, stdout);
 }
 
 /**
@@ -129,7 +167,16 @@ async function isPartialClone(dest: string): Promise<boolean> {
  */
 export async function maintainManagedClone(dest: string): Promise<void> {
   if (!(await isGitRepository(dest))) return;
-  if (await isPartialClone(dest)) {
+  const cloneState = await detectPartialClone(dest);
+  if (cloneState === "unknown") {
+    // Fail closed: the clone type could not be established (config query
+    // failed for a reason other than "no match"), so a repacking gc might
+    // run over an undetected partial clone on an affected git. Prune-only
+    // maintenance cannot drop reachable-looking objects.
+    await git(dest, ["prune", "--expire", "2.weeks.ago"]);
+    return;
+  }
+  if (cloneState === "partial") {
     const version = await gitVersion();
     if (!version || compareVersion(version, PARTIAL_CLONE_REPACK_FIX_VERSION) < 0) {
       await git(dest, ["prune", "--expire", "2.weeks.ago"]);
