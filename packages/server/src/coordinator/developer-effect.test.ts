@@ -2058,6 +2058,60 @@ test("NOT-1890: a check queued past the queued bound escalates with a never-star
   }
 });
 
+test("NOT-1890 repair: a queued developer wait first seen running late in a poll anchors running time at the detail observation, not the poll start", async () => {
+  // Same queued→running transition as the reviewer repair, on the developer
+  // path: the wait was deferred while queued (anchors 2 h 10 min ago — past
+  // the 2 h running ceiling). This poll runs long (800 ms here for the
+  // production 10 min poll bound) and the job leaves the queue near its end,
+  // so the running detail is only observed after the delay and reports no
+  // started time. Anchoring running time at the poll start would charge the
+  // in-poll queue interval to the running ceiling and escalate up to a poll
+  // early; the anchor must be the detail observation.
+  const prevCeiling = process.env.CHECKS_WAIT_CEILING_MS;
+  const prevQueued = process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = String(2 * 60 * 60_000);
+  process.env.CHECKS_QUEUED_WAIT_CEILING_MS = String(6 * 60 * 60_000);
+  try {
+    let runningDetail = false;
+    let detailObservedMs = 0;
+    const issueId = await makeIssue();
+    const github = fakeGithub({ checks: "pending", pendingDetail: { phase: "queued_for_runner", startedAt: null } });
+    github.checksPendingDetail = async () => {
+      if (!runningDetail) return { phase: "queued_for_runner" as const, startedAt: null };
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      detailObservedMs = Date.now();
+      return { phase: "running" as const, startedAt: null };
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "developing", "the first poll defers the queued wait");
+
+    backdateChecksWait(issueId, { waitAgoMs: 130 * 60_000, queuedAgoMs: 130 * 60_000 });
+    runningDetail = true;
+    await pump(1);
+
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.status, "developing", "a just-started check keeps waiting, no human action");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, "no human action on the queued→running transition");
+    assert.notEqual(latestChecksCompletedReason(issueId), "pending_ceiling");
+    const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending")!;
+    const runningSince = (JSON.parse(pending.payloadJson ?? "{}") as Record<string, unknown>).checksRunningSince;
+    const runningSinceMs = Date.parse(String(runningSince ?? ""));
+    assert.ok(Number.isFinite(runningSinceMs), "the running anchor persists across the deferral");
+    assert.ok(
+      detailObservedMs > 0 && runningSinceMs >= detailObservedMs - 50,
+      `checksRunningSince ${String(runningSince)} must be at/after the running-detail observation ` +
+        `(${new Date(detailObservedMs).toISOString()}), not the poll start`
+    );
+  } finally {
+    if (prevCeiling === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prevCeiling;
+    if (prevQueued === undefined) delete process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+    else process.env.CHECKS_QUEUED_WAIT_CEILING_MS = prevQueued;
+  }
+});
+
 test("NOT-255: a non-draft PR with otherwise-verified identity hands off cleanly (just-failed retry_merge)", async () => {
   // A merge-failure escalation is reachable from `retry_merge`, which undrafts the PR
   // before attempting the squash-merge. When that merge fails the PR is left non-draft
