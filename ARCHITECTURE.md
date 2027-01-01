@@ -68,6 +68,10 @@ These references describe the current entry points.
 - Supply secrets through the environment or the home directory's `.env`.
   Non-loopback API access requires `AGENT_DEALER_API_TOKEN`. Optional integrations
   use `LINEAR_API_KEY` and `AGENT_DEALER_REVIEWER_GH_TOKEN` (review only).
+  Per-repository-owner GitHub credentials are selected by
+  `AGENT_DEALER_GITHUB_REPO_CREDENTIALS` (a JSON map of `owner/repo` or
+  `owner/*` patterns to the name of the secret env var holding one
+  fine-grained PAT per owner); unmatched repositories keep the ambient login.
 - The standalone dispatcher uses `AGENT_DEALER_DECK_KEY` for local binding.
   Jobs, prompts and job events never carry that key.
 
