@@ -170,10 +170,25 @@ function scrubCredentialText(text: string, ctx: GithubCredentialContext): string
  * issue once naming the owner. Permission denials are not refusals and
  * keep their existing handling.
  */
+/**
+ * Scrub this call's selected token out of a child error in place — message
+ * plus the execFile stderr/stdout holders callers copy into reasons. A
+ * permission or transport failure that echoes the token must never carry
+ * it into an issue reason, event, or log.
+ */
+function scrubCredentialError(err: unknown, ctx: GithubCredentialContext): unknown {
+  if (!ctx.token || !(err instanceof Error)) return err;
+  err.message = scrubCredentialText(err.message, ctx);
+  const holder = err as { stderr?: unknown; stdout?: unknown };
+  if (typeof holder.stderr === "string") holder.stderr = scrubCredentialText(holder.stderr, ctx);
+  if (typeof holder.stdout === "string") holder.stdout = scrubCredentialText(holder.stdout, ctx);
+  return err;
+}
+
 function credentialRefusalError(err: unknown, ctx: GithubCredentialContext): unknown {
   if (!ctx.token || !ctx.owner || err instanceof GithubCredentialError) return err;
   const text = ghErrorText(err);
-  if (!isGithubCredentialRefusal(text)) return err;
+  if (!isGithubCredentialRefusal(text)) return scrubCredentialError(err, ctx);
   const detail = scrubCredentialText(text.trim().split("\n")[0] ?? "", ctx).slice(0, 200);
   return new GithubCredentialError(
     "refused",
@@ -195,7 +210,7 @@ function throwIfCredentialError(err: unknown): void {
  */
 function throwAsChecksPermissionError(err: unknown, source: ChecksReadSource): never {
   const text = ghErrorText(err);
-  if (isChecksPermissionMessage(text)) throw new ChecksPermissionError(source, text);
+  if (isChecksPermissionMessage(text)) throw new ChecksPermissionError(source, redactGithubSecrets(text, []));
   throw err;
 }
 
@@ -1265,7 +1280,12 @@ async function ghPrView(exec: GhExec, cwd: string, fields: string, selector?: st
     return JSON.parse(stdout) as Record<string, unknown>;
   } catch (err) {
     throwIfCredentialError(err);
-    const message = (err as { stderr?: string; message: string }).stderr ?? (err as Error).message;
+    // Defense in depth: token-shaped material never rides child stderr into
+    // the new error, even when this exec was not credential-bound.
+    const message = redactGithubSecrets(
+      (err as { stderr?: string; message: string }).stderr ?? (err as Error).message,
+      []
+    );
     if (/no pull requests found|no default remote|could not find/i.test(message)) return null;
     throw new Error(`gh pr view failed: ${message}`);
   }

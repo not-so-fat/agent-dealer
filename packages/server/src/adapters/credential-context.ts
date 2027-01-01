@@ -8,6 +8,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   GithubCredentialError,
+  githubCredentialChildEnv,
   isGithubCredentialRefusal,
   redactGithubSecrets,
 } from "@agent-dealer/shared";
@@ -26,6 +27,25 @@ const githubCredentialStore = new AsyncLocalStorage<BoundGithubCredential>();
 export function runWithGithubCredential<T>(credential: BoundGithubCredential | undefined, fn: () => T): T {
   if (!credential) return fn();
   return githubCredentialStore.run(credential, fn);
+}
+
+/**
+ * Resolve `repo`'s configured credential into a bindable credential, or
+ * undefined for ambient repositories. A configured-but-unusable credential
+ * (missing secret, classic token, malformed setting) throws
+ * {@link GithubCredentialError} before any child spawns.
+ */
+export function boundGithubCredentialForRepo(repo: string | null | undefined): BoundGithubCredential | undefined {
+  if (!repo) return undefined;
+  const { env, tokenResolution } = githubCredentialChildEnv(repo);
+  if (!tokenResolution || !env) return undefined;
+  return {
+    env,
+    token: tokenResolution.token,
+    owner: tokenResolution.owner,
+    pattern: tokenResolution.pattern,
+    repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+  };
 }
 
 /** The credential bound to this async flow, if any. */
@@ -64,6 +84,12 @@ export function credentialErrorFromGitFailure(err: unknown, text: string): unkno
   if (err instanceof Error) {
     err.message = redactGithubSecrets(err.message, [bound.token]);
   }
+  // execFile errors also carry the child's stderr/stdout, which callers
+  // commonly copy into reasons — scrub those too, or the raw token rides
+  // along on an otherwise-handled failure.
+  const holder = err as { stderr?: unknown; stdout?: unknown };
+  if (typeof holder.stderr === "string") holder.stderr = redactGithubSecrets(holder.stderr, [bound.token]);
+  if (typeof holder.stdout === "string") holder.stdout = redactGithubSecrets(holder.stdout, [bound.token]);
   return err;
 }
 

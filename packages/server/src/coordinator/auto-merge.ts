@@ -36,6 +36,10 @@ import {
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
 import { pollPrChecksDetailed, realGithubAdapter } from "../adapters/github.js";
 import { fetchRemoteBase, listChangedFiles } from "../adapters/git-worktree.js";
+import {
+  boundGithubCredentialForRepo,
+  runWithGithubCredential,
+} from "../adapters/credential-context.js";
 import { getDb } from "../db/index.js";
 import { latestIssueArtifact } from "../repository/artifacts.js";
 import { getIssue, isOperatorPaused, listIssues, transitionIssue } from "../repository/issues.js";
@@ -229,7 +233,36 @@ export function ghErrorReason(err: unknown, fallback: string, cwd?: string): str
     const spawnReason = ghSpawnEnoentReason(err, cwd);
     if (spawnReason) return spawnReason;
   }
-  return (e.stderr || e.stdout || e.message || fallback).trim() || fallback;
+  return redactGithubSecrets((e.stderr || e.stdout || e.message || fallback).trim() || fallback, []);
+}
+
+/**
+ * NOT-1933 repair: `fetchRemoteBase` spawns through the worktree adapter,
+ * which only sees a credential bound to the async flow — bind this repo's
+ * credential around the fetch so the child carries only its owner's token.
+ * Any failure (including an unusable configured credential) reads as null,
+ * matching the callers' existing `.catch(() => null)` contract; the gate /
+ * merge attempt that precedes these reads parks naming the owner.
+ */
+async function fetchRemoteBaseForRepo(
+  repo: string,
+  cwd: string,
+  baseBranch: string,
+  timeoutMs: number
+): Promise<Awaited<ReturnType<typeof fetchRemoteBase>> | null> {
+  try {
+    return await runWithGithubCredential(boundGithubCredentialForRepo(repo), () =>
+      fetchRemoteBase(cwd, baseBranch, timeoutMs)
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** NOT-1933 repair: env carrying only `repo`'s selected credential (undefined = ambient). */
+function repoGitEnv(repo: string): Record<string, string> | undefined {
+  const { env } = githubCredentialChildEnv(repo);
+  return env ? ({ ...process.env, ...env } as Record<string, string>) : undefined;
 }
 
 /**
@@ -1253,7 +1286,7 @@ async function resumeOperatorCleanSync(
     // latest tip and test ancestry locally — this is the same proof the
     // ready gate applies, and it holds whether the retry reached the gate
     // (production) or a faked merge adapter reported the failure (tests).
-    const fresh = await fetchRemoteBase(cwd.cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+    const fresh = await fetchRemoteBaseForRepo(issue.repo, cwd.cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS);
     const ancestor = fresh?.ok ? await isAncestorSha(cwd.cwd, fresh.sha, currentHeadSha) : null;
     if (!fresh?.ok || ancestor !== false) {
       return {
@@ -1700,7 +1733,7 @@ async function mergeSiteStaleBase(
       result: routeHeadMovedToReview(issue.id, workflowInstanceId, approvalHeadSha, head.headRefOid),
     };
   }
-  const fresh = await fetchRemoteBase(cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+  const fresh = await fetchRemoteBaseForRepo(issue.repo, cwd, issue.baseBranch, GH_MERGE_TIMEOUT_MS);
   if (!fresh?.ok) {
     return {
       action: "result",
@@ -1717,6 +1750,7 @@ async function mergeSiteStaleBase(
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
+      env: repoGitEnv(issue.repo),
     });
   } catch {
     return {
@@ -1736,6 +1770,7 @@ async function mergeSiteStaleBase(
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
+      env: repoGitEnv(issue.repo),
     });
     ancestorExit = 0;
   } catch (err) {
@@ -1765,6 +1800,7 @@ async function mergeSiteStaleBase(
     // conflict, undeterminable — keeps the NOT-1050 stale-base sync.
     const matches = await mergeTreeMatchesHeadTree({
       cwd,
+      repo: issue.repo,
       baseSha: fresh.sha,
       headSha: approvalHeadSha,
       timeoutMs: GH_MERGE_TIMEOUT_MS,
@@ -1778,6 +1814,7 @@ async function mergeSiteStaleBase(
     if (expectedTree) {
       const equals = await mergeTreeEqualsTree({
         cwd,
+        repo: issue.repo,
         baseSha: fresh.sha,
         headSha: approvalHeadSha,
         expectedTreeSha: expectedTree,
@@ -2285,11 +2322,11 @@ async function runEligibleSpeculativeBatch(
   // Fresh tips: the batch evaluates against the exact heads that were
   // approved. Any moved branch disqualifies the batch (the serial path
   // routes the move to re-review as today).
-  const baseTipResult = await fetchRemoteBase(cwd, baseBranch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+  const baseTipResult = await fetchRemoteBaseForRepo(members[0]!.repo, cwd, baseBranch, GH_MERGE_TIMEOUT_MS);
   if (!baseTipResult?.ok) return null;
   const baseTip = baseTipResult.sha;
   for (const m of members) {
-    const tip = await fetchRemoteBase(cwd, m.branch, GH_MERGE_TIMEOUT_MS).catch(() => null);
+    const tip = await fetchRemoteBaseForRepo(members[0]!.repo, cwd, m.branch, GH_MERGE_TIMEOUT_MS);
     if (!tip?.ok || tip.sha !== m.headSha) return null;
   }
 
@@ -2480,6 +2517,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
           if (!expectedTree) return ready;
           const equals = await mergeTreeEqualsTree({
             cwd: opts.cwd,
+            repo: opts.repo ?? issue.repo,
             baseSha: ready.baseSha,
             headSha: opts.expectedHeadSha ?? ready.headSha,
             expectedTreeSha: expectedTree,

@@ -16,7 +16,7 @@ import { promisify } from "node:util";
 import type { WorkerSessionRole } from "@agent-dealer/shared";
 import { GithubCredentialError } from "@agent-dealer/shared";
 import { withRepoLock } from "../runners/process-registry.js";
-import { credentialErrorFromGitFailure, withGithubCredentialEnv } from "./credential-context.js";
+import { credentialErrorFromGitFailure, scrubBoundGithubCredential, withGithubCredentialEnv } from "./credential-context.js";
 
 /** Directory name under the issue repo for coordinator-managed role worktrees.
  * Kept inside the repo (not `$AGENT_DEALER_HOME`) so `agent-deck use` grants cover the
@@ -153,11 +153,14 @@ export async function fetchRemoteBase(
     // NOT-1933: a refused configured credential parks (thrown), never a deferral.
     const wrapped = credentialErrorFromGitFailure(err, detail ?? "");
     if (wrapped instanceof GithubCredentialError) throw wrapped;
+    // NOT-1933 repair: the reason below carries the raw child detail — scrub
+    // the bound token out of it before it can reach an issue reason or log.
+    const safeDetail = detail ? scrubBoundGithubCredential(detail) : detail;
     return {
       ok: false,
       reason: timedOut
         ? `git fetch origin ${baseBranch} timed out after ${boundMs}ms — network or VPN may be down`
-        : `git fetch origin ${baseBranch} failed: ${detail}`,
+        : `git fetch origin ${baseBranch} failed: ${safeDetail}`,
     };
   }
   try {
@@ -230,7 +233,7 @@ export async function fetchReusedBranch(
       ok: false,
       reason: timedOut
         ? `git fetch ${remote} ${branch} timed out after ${boundMs}ms — network or VPN may be down`
-        : `git fetch ${remote} ${branch} failed: ${detail}`,
+        : `git fetch ${remote} ${branch} failed: ${scrubBoundGithubCredential(detail)}`,
     };
   }
   try {
