@@ -4,6 +4,18 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.14.0 — 2027-01-01
+
+Repeat reviews converge on the first blocking findings, external-tracker issues, per-owner GitHub credentials, and CI base-failure and closed-blocker fixes
+
+### Changes
+
+- NOT-1933: Pick the GitHub credential per repository owner (#498)
+- NOT-1934: Issues from a tracker Dealer does not call link themselves (source external) (#497)
+- NOT-1816: agent-dealer: Recheck closed blockers at admission and clear stale warnings after dependency changes (#496)
+- NOT-1902: agent-dealer: Rerun CI failures reproduced on the base branch and preserve cancelled-run retries (#495)
+- NOT-1901: agent-dealer: Converge repeat reviews on the first blocking findings (#494)
+
 ## 1.13.4 — 2026-12-31
 
 Developer prompts no longer name the coordinator headless-shell path, so claude_code developers start
