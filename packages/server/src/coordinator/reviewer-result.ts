@@ -198,13 +198,20 @@ export function recognizedDealerGate(
   return null;
 }
 
-const EVIDENCE_NOUN_RE = /screenshot|rendered|visual|capture|evidence|recording|proof|video/i;
+// Rendered-visual nouns only, mirroring rendered-ui-routing's
+// EVIDENCE_BLOCKER_NOUN_RE: bare "evidence"/"proof" with no visual noun is
+// a code blocker (a missing regression test, missing CLI output), never a
+// demotable evidence request — those keep blocking unless they cite a
+// bogus/gate-owned criterion or a mandatory_gate naming no gate, which
+// shouldDemoteBlockingFinding handles on the cite branches above.
+const EVIDENCE_NOUN_RE = /screenshot|rendered|visual|capture|viewport/i;
 const EVIDENCE_REQUEST_RE =
   /\b(missing|unavailable|pending|needed|needs|need|provide|supply|request|please|without|lack|absent|absence|synthetic|must show|not provided|no usable|no real)\b/i;
 
 /**
- * NOT-1939: a finding that asks for evidence (a screenshot, a capture, a
- * recording, proof) rather than demonstrating a defect in the diff itself.
+ * NOT-1939: a finding that asks for rendered evidence (a screenshot, a
+ * capture, a rendered view) rather than demonstrating a defect in the
+ * diff itself.
  */
 export function isEvidenceRequestFinding(f: ReviewerFinding): boolean {
   const text = `${f.fingerprint} ${f.title} ${f.rationale}`;
