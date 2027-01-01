@@ -73,7 +73,7 @@ import {
 import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
-import { normalizeReviewerResult } from "./reviewer-result.js";
+import { demoteUnsupportedBlockingFindings, normalizeReviewerResult, type BlockingBasisContext } from "./reviewer-result.js";
 import {
   coordinatorLocalPathOffenseInTaskText,
   formatCoordinatorLocalPathError,
@@ -178,11 +178,13 @@ import {
 import {
   OPERATOR_VERIFICATION_ARTIFACT_KIND,
   OPERATOR_VERIFICATION_RESPONSE_OPTIONS,
+  classifySnapshotCriteria,
   criteriaTextsFromActionEvidence,
   getOperatorCriteriaForIssue,
   snapshotAcceptanceCriteria,
   snapshotExecutionContract,
 } from "./operator-criteria.js";
+import { acceptanceCriteriaMentionScreenshots, redFirstGateApplies } from "./prompts.js";
 import { checkExternalMerge, matchingDiscovery, type ExternalMergeCheck } from "./external-merge.js";
 import {
   detectNonConvergence,
@@ -3146,8 +3148,37 @@ function applyReviewer(
     });
     failoverCtx = { ...failoverCtx, candidates };
   }
+  // NOT-1939: the blocking-basis context from the frozen snapshot demotes
+  // untraced evidence requests before routing AND before the findings are
+  // recorded / the review is persisted (so the freeze derivation later reads
+  // the same non_blocking advice). The effective visual requirement is
+  // computed authoritatively in reviewer-effect; here a screenshot mention
+  // in the frozen criteria reads as required and anything else stays
+  // unknown (undefined) rather than guessed not-required.
+  const snapshotForReview = getTaskSnapshot(issue);
+  const classifiedForReview = classifySnapshotCriteria(snapshotForReview);
+  const blockingBasis: BlockingBasisContext = {
+    ...classifiedForReview,
+    visualReviewRequired: acceptanceCriteriaMentionScreenshots(snapshotForReview.acceptanceCriteria)
+      ? true
+      : undefined,
+    redFirstGate: redFirstGateApplies(snapshotForReview.executionContract),
+    ciGateRequired: classifiedForReview.ciCriteria.length > 0,
+  };
+  const frozenForReview = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, blockingBasis);
+  const effectiveOutcome: ReviewerOutcome =
+    outcome.kind === "verdict"
+      ? {
+          ...outcome,
+          result: demoteUnsupportedBlockingFindings(
+            outcome.result,
+            blockingBasis,
+            new Set(frozenForReview.blockers.map((b) => b.fingerprint))
+          ),
+        }
+      : outcome;
   let route: ReturnType<typeof routeReviewerOutcome> = routeReviewerOutcome(
-    outcome,
+    effectiveOutcome,
     {
       currentRound: issue.currentRound,
       maxReviewRounds: issue.maxReviewRounds,
@@ -3177,15 +3208,12 @@ function applyReviewer(
       // persisted reviews (survives restart/reviewer change; an invalid
       // response never persisted as review.submitted cannot reset it), and
       // whether this attempt already spent the one corrected-verdict request.
-      ...(() => {
-        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
-        return {
-          frozenBlockers: frozen.blockers,
-          lastReviewedSha: frozen.lastReviewedSha,
-          correctedVerdictSpent:
-            parseWorkItemPayload(item.payloadJson)[REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY] === true,
-        };
-      })(),
+      frozenBlockers: frozenForReview.blockers,
+      lastReviewedSha: frozenForReview.lastReviewedSha,
+      correctedVerdictSpent:
+        parseWorkItemPayload(item.payloadJson)[REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY] === true,
+      // NOT-1939: untraced evidence requests demote to advice before routing.
+      blockingBasis,
       ...(authFailure ? { authFailure } : {}),
       // NOT-1714: health-refreshed next-reviewer context (prepared pre-txn).
       ...(failoverCtx ? { reviewerFailover: failoverCtx } : {}),
@@ -3195,8 +3223,8 @@ function applyReviewer(
   // NOT-184: a repair loop that keeps finding new blocking issues on the same file is not
   // converging — hand it to a human instead of queuing another developer round.
   let nonConvergence: NonConvergence | null = null;
-  if (outcome.kind === "verdict" && route.next === "retry_developer_with_findings") {
-    nonConvergence = findNonConvergence(issue, instance, outcome.result);
+  if (effectiveOutcome.kind === "verdict" && route.next === "retry_developer_with_findings") {
+    nonConvergence = findNonConvergence(issue, instance, effectiveOutcome.result);
     if (nonConvergence) {
       route = {
         next: "human_action",
@@ -3206,8 +3234,8 @@ function applyReviewer(
     }
   }
   // Infrastructure reports in verdict envelopes must never resolve open findings.
-  const hasVerdict = outcome.kind === "verdict" && !isReviewerNotReviewedRoute(route);
-  const verdictResult = hasVerdict ? normalizeReviewerResult(outcome.result) : null;
+  const hasVerdict = effectiveOutcome.kind === "verdict" && !isReviewerNotReviewedRoute(route);
+  const verdictResult = hasVerdict && effectiveOutcome.kind === "verdict" ? normalizeReviewerResult(effectiveOutcome.result) : null;
   const { projection, effect, advance } = projectReviewerRoute(route, issue.currentRound, hasVerdict);
 
   const ev = eventEmitter(issue, instance, item.workerSessionId, projection.issueStatus, issue.currentRound);
@@ -3306,7 +3334,7 @@ function applyReviewer(
         // Assess the reviewer's own result, not the normalized one: a bare
         // escalate acquires a synthetic coordinator finding during
         // normalization that is not a reviewer code blocker.
-        verdictResult: outcome.kind === "verdict" ? outcome.result : verdictResult,
+        verdictResult: effectiveOutcome.kind === "verdict" ? effectiveOutcome.result : verdictResult,
         stage: projection.issueStatus,
       })
     : issue;
@@ -3335,7 +3363,7 @@ function applyReviewer(
     issueForEffect = { ...effectiveIssue, reviewerAgentId: route.nextReviewerAgentId };
   }
 
-  return applyEffect(issueForEffect, instance, effect, route, issueNow, ev, item.id, outcome, nonConvergence);
+  return applyEffect(issueForEffect, instance, effect, route, issueNow, ev, item.id, effectiveOutcome, nonConvergence);
 }
 
 /** Rounds at or before the latest non-convergence escalation are spent — a human already saw them. */

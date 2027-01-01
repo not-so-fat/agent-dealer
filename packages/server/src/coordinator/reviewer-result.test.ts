@@ -1,7 +1,13 @@
 // packages/server/src/coordinator/reviewer-result.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReviewerResult } from "./reviewer-result.js";
+import {
+  deriveFrozenBlockersFromReviews,
+  demoteUnsupportedBlockingFindings,
+  parseReviewerResult,
+  validateFrozenReview,
+  type BlockingBasisContext,
+} from "./reviewer-result.js";
 
 const valid = {
   verdict: "approved",
@@ -112,4 +118,108 @@ test("Runner uses the last object in the assistant response and ignores tools an
   ];
   assert.deepEqual(parseReviewerResult(records.map(r => JSON.stringify(r)).join("\n")), valid);
   assert.equal(parseReviewerResult(JSON.stringify(records[2])), null);
+});
+
+// --- NOT-1939: evidence the frozen criteria do not require is advice ---
+
+const AGENT_CRITERION = "Fixture tests replay the NOT-1921 shape and pass";
+const OPERATOR_CRITERION = "Operator records the live Sessions result";
+const NOT1939_CONTEXT: BlockingBasisContext = {
+  agentCriteria: [AGENT_CRITERION],
+  operatorCriteria: [OPERATOR_CRITERION],
+  ciCriteria: [],
+  visualReviewRequired: false,
+  redFirstGate: true,
+};
+
+const screenshotFinding = {
+  fingerprint: "real-orca-sessions-visual-evidence-pending",
+  severity: "blocking" as const,
+  title: "Real rendered Orca Sessions screenshots required",
+  rationale: "Provide real rendered screenshots of the Sessions screen; synthetic pages do not count.",
+};
+
+function not1939Result(findings: unknown[], verdict = "changes_requested") {
+  return {
+    verdict,
+    baseSha: "b",
+    headSha: "h",
+    acceptanceCriteriaAssessment: "fixture criterion assessed",
+    evidenceAssessment: "visual QA: not run",
+    findings,
+    risks: [],
+  } as Parameters<typeof deriveFrozenBlockersFromReviews>[0][number]["result"];
+}
+
+test("NOT-1939: a first-pass screenshot-evidence blocker is not frozen when visual review is not required", () => {
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: not1939Result([screenshotFinding]) }],
+    NOT1939_CONTEXT
+  );
+  assert.deepEqual(frozen.blockers, []);
+  const demoted = demoteUnsupportedBlockingFindings(not1939Result([screenshotFinding]) as never, NOT1939_CONTEXT);
+  assert.equal(demoted.findings[0]?.severity, "non_blocking");
+  assert.equal(demoted.verdict, "approved");
+});
+
+test("NOT-1939: a bogus mandatory_gate screenshot request is advisory in validateFrozenReview", () => {
+  const frozen = [{
+    fingerprint: "a-blocker", severity: "blocking" as const, title: "A", rationale: "broken",
+    firstHeadSha: "h", firstRound: 1,
+  }];
+  const result = {
+    ...not1939Result([{
+      ...screenshotFinding,
+      basis: "mandatory_gate",
+      contractGate: "real rendered Orca screenshots",
+    }]),
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "fixed" }],
+  } as Parameters<typeof validateFrozenReview>[0];
+  const validation = validateFrozenReview(result, frozen, {}, NOT1939_CONTEXT);
+  assert.equal(validation.valid, true);
+  assert.deepEqual(validation.unsupportedBlockingFingerprints, []);
+  assert.ok(validation.advisoryFingerprints.includes(screenshotFinding.fingerprint));
+});
+
+test("NOT-1939: an evidence request behind an [operator] criterion is advisory", () => {
+  const frozen = [{
+    fingerprint: "a-blocker", severity: "blocking" as const, title: "A", rationale: "broken",
+    firstHeadSha: "h", firstRound: 1,
+  }];
+  const result = {
+    ...not1939Result([{
+      fingerprint: "operator-evidence-missing",
+      severity: "blocking",
+      title: "Missing screenshots for operator verification",
+      rationale: "Provide the screenshots so the operator result can be recorded.",
+      basis: "criterion",
+      criterionRef: OPERATOR_CRITERION,
+    }]),
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "fixed" }],
+  } as unknown as Parameters<typeof validateFrozenReview>[0];
+  const validation = validateFrozenReview(result, frozen, {}, NOT1939_CONTEXT);
+  assert.equal(validation.valid, true);
+  assert.ok(validation.advisoryFingerprints.includes("operator-evidence-missing"));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
+});
+
+test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still blocks", () => {
+  const frozen = [{
+    fingerprint: "a-blocker", severity: "blocking" as const, title: "A", rationale: "broken",
+    firstHeadSha: "h", firstRound: 1,
+  }];
+  const result = {
+    ...not1939Result([{
+      fingerprint: "fixture-replay-missing",
+      severity: "blocking",
+      title: "Fixture replay test absent",
+      rationale: "The named fixture test is not in the diff, so the criterion fails.",
+      basis: "criterion",
+      criterionRef: AGENT_CRITERION,
+    }]),
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "fixed" }],
+  } as unknown as Parameters<typeof validateFrozenReview>[0];
+  const validation = validateFrozenReview(result, frozen, {}, NOT1939_CONTEXT);
+  assert.equal(validation.valid, true);
+  assert.deepEqual(validation.legitimateBlockingFingerprints, ["fixture-replay-missing"]);
 });

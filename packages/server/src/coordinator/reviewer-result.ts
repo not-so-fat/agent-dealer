@@ -14,13 +14,20 @@ export const ReviewerFinding = z.object({
   /**
    * NOT-1901: why a NEW blocking finding (one not in the frozen first-blocking
    * set) may still block. `regression` requires `diffEvidence` + `failedBehavior`;
-   * `mandatory_gate` requires `contractGate`. Absent on pre-freeze and legacy
-   * findings — a repeated slug alone never supplies a basis.
+   * `mandatory_gate` requires `contractGate` naming a Dealer-computed gate or a
+   * frozen `[agent]` criterion. Absent on pre-freeze and legacy findings — a
+   * repeated slug alone never supplies a basis.
+   *
+   * NOT-1939: `criterion` ties the finding to one frozen criterion the Builder
+   * can satisfy, named verbatim in `criterionRef` and checked against the task
+   * snapshot by the coordinator — free text alone never blocks.
    */
-  basis: z.enum(["regression", "mandatory_gate"]).optional(),
+  basis: z.enum(["regression", "mandatory_gate", "criterion"]).optional(),
   diffEvidence: z.string().optional(),
   failedBehavior: z.string().optional(),
   contractGate: z.string().optional(),
+  /** NOT-1939: exact frozen criterion text this blocking finding traces to. */
+  criterionRef: z.string().optional(),
 });
 export type ReviewerFinding = z.infer<typeof ReviewerFinding>;
 
@@ -71,6 +78,177 @@ export interface FrozenValidation {
 }
 
 /**
+ * NOT-1939: what a blocking finding must trace to, computed by the
+ * coordinator from the frozen task snapshot (never by the reviewer).
+ * `agentCriteria` are the frozen criteria the Builder can satisfy (`[agent]`
+ * or untagged); `operatorCriteria` / `ciCriteria` are owned by the
+ * operator_verification / CI gates, so an evidence request behind one is
+ * advice, never a developer round. `visualReviewRequired` is Dealer's
+ * effective requirement (UI files plus a Visual workflow); `redFirstGate`
+ * is the feature/bug-fix red-first gate. Absent fields mean "not computed
+ * by this caller" — callers that cannot compute a fact must say so rather
+ * than guess, and demotion stays conservative on unknown facts.
+ */
+export interface BlockingBasisContext {
+  agentCriteria?: readonly string[];
+  operatorCriteria?: readonly string[];
+  ciCriteria?: readonly string[];
+  visualReviewRequired?: boolean;
+  redFirstGate?: boolean;
+  ciGateRequired?: boolean;
+}
+
+/** Dealer-computed gates a `mandatory_gate` finding may name (normalized: lowercase, spaces/hyphens → `_`). */
+const DEALER_GATE_KEYS = new Map<string, "red_first" | "visual" | "ci">([
+  ["red_first", "red_first"],
+  ["red_first_proof", "red_first"],
+  ["required_visual_review", "visual"],
+  ["visual_review", "visual"],
+  ["ci_checks", "ci"],
+  ["required_ci_checks", "ci"],
+  ["ci_gate", "ci"],
+]);
+
+function dealerGateKey(contractGate: string | undefined): "red_first" | "visual" | "ci" | null {
+  if (!contractGate?.trim()) return null;
+  const key = contractGate.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return DEALER_GATE_KEYS.get(key) ?? null;
+}
+
+/** Normalize a criterion reference and a frozen criterion the same way for matching. */
+export function normalizeCriterionText(text: string): string {
+  return text
+    .trim()
+    .replace(/^[-*]\s*\[[ xX]?\]\s*/, "")
+    .replace(/\\?\[(?:agent|ci|operator)\\?\]\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function criterionListMatches(ref: string | undefined, criteria: readonly string[] | undefined): boolean {
+  if (!ref?.trim() || !criteria?.length) return false;
+  const needle = normalizeCriterionText(ref);
+  if (!needle) return false;
+  return criteria.some((criterion) => {
+    const haystack = normalizeCriterionText(criterion);
+    return haystack === needle || (needle.length >= 12 && (haystack.includes(needle) || needle.includes(haystack)));
+  });
+}
+
+/**
+ * True when the finding traces to a Dealer-computed gate that is actually
+ * in force. A gate whose context flag is `false` does not count; red-first
+ * with no computed flag keeps its legacy acceptance (existing gate findings
+ * predate the context), while visual/CI gates need the computed `true`
+ * because their applicability is exactly what NOT-1939 must not guess.
+ */
+function tracesToAvailableDealerGate(finding: ReviewerFinding, context: BlockingBasisContext): boolean {
+  if (finding.basis !== "mandatory_gate") return false;
+  const gate = dealerGateKey(finding.contractGate);
+  if (gate === "red_first") return context.redFirstGate !== false;
+  if (gate === "visual") return context.visualReviewRequired === true;
+  if (gate === "ci") return context.ciGateRequired === true;
+  return false;
+}
+
+function tracesToAgentCriterion(finding: ReviewerFinding, context: BlockingBasisContext): boolean {
+  return (
+    criterionListMatches(finding.criterionRef, context.agentCriteria) ||
+    criterionListMatches(finding.contractGate, context.agentCriteria)
+  );
+}
+
+function tracesToOwnedCriterion(finding: ReviewerFinding, context: BlockingBasisContext): boolean {
+  const ref = finding.criterionRef ?? finding.contractGate;
+  return (
+    criterionListMatches(ref, context.operatorCriteria) ||
+    criterionListMatches(ref, context.ciCriteria)
+  );
+}
+
+/** Rendered/code *defect* phrasing — a defect is never a mere evidence request. */
+const EVIDENCE_REQUEST_DEFECT_RE =
+  /\b(overlap\w*|overflow\w*|clip(ped|ping)?|truncat\w*|misalign\w*|broken|distort\w*|obscur\w*|unstyled|misplaced|cramped|squeezed|blank\s+(page|screen)|fails?\s+to\s+render|failing\s+to\s+render|does\s+not\s+render|not\s+rendering|hidden\s+behind|not\s+visible|meta\s+tag|polyfill)\b|\bwrong\s+(color|colour|layout|text|font|sizing)\b|\bincorrect\s+(color|colour|layout|text|font)\b/;
+
+/** A rendered-visual evidence noun reported as missing, or demanded. */
+const VISUAL_EVIDENCE_NOUN_RE =
+  /\b(screenshots?|visual\s+qa|visual\s+evidence|rendered\s+(evidence|screenshots?)|browser\s+evidence|viewport\s+evidence|screenshot\s+evidence|visual\s+verification)\b/;
+const EVIDENCE_ABSENCE_OR_DEMAND_RE =
+  /\b(missing|absent|unavailable|invalid|stale|outdated|incomplete|pending|required|needed|not\s+(run|provided|attached|submitted|captured|available|included)|never\s+(captured|provided|run|taken)|failed\s+to\s+(capture|provide|run|take)|no\s+(current\s+|valid\s+|usable\s+)?(screenshots?|visual|captures?)|without\s+(screenshots?|visual|browser|captures?))\b|\b(provide|supply|attach|capture|submit|include|produce|show)\w*\b[^.\n]{0,60}\b(screenshots?|visual\s+qa|visual\s+evidence|rendered\s+evidence|evidence|screenshots?)\b|\b(real|actual)\b[^.\n]{0,40}\bscreenshots?\b/;
+
+/**
+ * NOT-1939: true when a finding asks for rendered evidence (its absence, or
+ * production of it) rather than reporting a defect in the reviewed code.
+ * Defect phrasing always wins (fail closed, like the rendered-UI routing
+ * classifier): "screenshots show the nav overflowing" is a code blocker,
+ * "screenshots of the Sessions screen are missing" is an evidence request.
+ */
+export function findingIsEvidenceRequest(finding: ReviewerFinding): boolean {
+  const text = `${finding.fingerprint ?? ""} ${finding.title ?? ""} ${finding.rationale ?? ""}`
+    .toLowerCase()
+    .replace(/[-_]/g, " ");
+  if (EVIDENCE_REQUEST_DEFECT_RE.test(text)) return false;
+  return VISUAL_EVIDENCE_NOUN_RE.test(text) && EVIDENCE_ABSENCE_OR_DEMAND_RE.test(text);
+}
+
+function agentCriteriaMentionVisualEvidence(context: BlockingBasisContext): boolean {
+  return (context.agentCriteria ?? []).some((criterion) =>
+    /\b(screenshots?|visual\s+qa|visual\s+evidence|rendered|browser|viewport)\b/i.test(criterion)
+  );
+}
+
+/**
+ * NOT-1939: demote blocking findings that ask for evidence no frozen
+ * criterion or Dealer gate requires to `non_blocking` advice — before the
+ * freeze and before routing, so they are never frozen and never start a
+ * developer round. A finding is demoted only when it is an evidence request
+ * that traces to nothing the Builder must satisfy:
+ * - it cites an `[operator]`/`[ci]` criterion (those gates own the evidence), or
+ * - it cites a criterion/gate that matches no `[agent]` criterion and no
+ *   in-force Dealer gate (a bogus `mandatory_gate` included), provided no
+ *   `[agent]` criterion itself demands visual evidence, or
+ * - Dealer's visual review is computed not required, the request is for
+ *   rendered evidence, and no `[agent]` criterion demands visual evidence.
+ * Findings tied to a failing `[agent]` criterion, an in-force Dealer gate
+ * (red-first, required visual review, required CI checks), or a frozen
+ * blocker (whose disposition decides) keep blocking. With no context the
+ * result is returned unchanged (legacy callers keep legacy behavior); the
+ * verdict becomes `approved` only when demotion leaves no blocking finding
+ * on a `changes_requested` verdict.
+ */
+export function demoteUnsupportedBlockingFindings(
+  result: ReviewerResult,
+  context: BlockingBasisContext | undefined,
+  frozenFingerprints?: ReadonlySet<string>
+): ReviewerResult {
+  if (!context) return result;
+  let demotedAny = false;
+  const findings = result.findings.map((finding) => {
+    if (finding.severity !== "blocking") return finding;
+    if (frozenFingerprints?.has(finding.fingerprint)) return finding;
+    if (!findingIsEvidenceRequest(finding)) return finding;
+    if (tracesToAgentCriterion(finding, context)) return finding;
+    if (tracesToAvailableDealerGate(finding, context)) return finding;
+    const citedSomething = Boolean(finding.criterionRef?.trim() || finding.contractGate?.trim()) ||
+      finding.basis === "mandatory_gate" || finding.basis === "criterion";
+    const visualNotRequired =
+      context.visualReviewRequired === false && !agentCriteriaMentionVisualEvidence(context);
+    if (tracesToOwnedCriterion(finding, context) || (citedSomething && !agentCriteriaMentionVisualEvidence(context)) || visualNotRequired) {
+      demotedAny = true;
+      return { ...finding, severity: "non_blocking" as const };
+    }
+    return finding;
+  });
+  if (!demotedAny) return result;
+  const verdict =
+    result.verdict === "changes_requested" && !findings.some((f) => f.severity === "blocking")
+      ? "approved"
+      : result.verdict;
+  return { ...result, verdict, findings };
+}
+
+/**
  * NOT-1901: derive the frozen set by scanning persisted reviews in order.
  * The first valid substantive `changes_requested` (blocking findings, not an
  * incomplete/bootstrap report) freezes its blocking set; later reviews —
@@ -79,14 +257,17 @@ export interface FrozenValidation {
  * afresh. Pure: reviewer identity is deliberately not an input.
  */
 export function deriveFrozenBlockersFromReviews(
-  reviews: ReadonlyArray<{ round?: number | null; result: ReviewerResult }>
+  reviews: ReadonlyArray<{ round?: number | null; result: ReviewerResult }>,
+  context?: BlockingBasisContext
 ): FrozenReviewState {
   let blockers: FrozenBlocker[] = [];
   let lastReviewedSha: string | null = null;
   let lastBaseSha: string | null = null;
   for (const { round, result } of reviews) {
     if (incompleteReviewReason(result)) continue;
-    const normalized = normalizeReviewerResult(result);
+    // NOT-1939: demote before freezing — an evidence request no frozen
+    // criterion or Dealer gate requires is advice and is never frozen.
+    const normalized = normalizeReviewerResult(demoteUnsupportedBlockingFindings(result, context));
     lastReviewedSha = normalized.headSha;
     lastBaseSha = normalized.baseSha;
     const blocking = normalized.findings.filter((f) => f.severity === "blocking");
@@ -123,10 +304,18 @@ export function deriveFrozenBlockersFromReviews(
  * no blocking finding, and the exact expected SHAs.
  */
 export function validateFrozenReview(
-  result: ReviewerResult,
+  rawResult: ReviewerResult,
   frozen: readonly FrozenBlocker[],
-  expected: { baseSha?: string | null; headSha?: string | null } = {}
+  expected: { baseSha?: string | null; headSha?: string | null } = {},
+  context?: BlockingBasisContext
 ): FrozenValidation {
+  // NOT-1939: demote evidence requests no frozen criterion or Dealer gate
+  // requires before judging legitimacy — a bogus `mandatory_gate` free-text
+  // claim or an `[operator]`/`[ci]` evidence request is advisory here, not
+  // an unsupported blocker that spends a corrected verdict. Frozen
+  // fingerprints are exempt: their disposition decides, never this rule.
+  const frozenFingerprints = new Set(frozen.map((b) => b.fingerprint));
+  const result = demoteUnsupportedBlockingFindings(rawResult, context, frozenFingerprints);
   const reasons: string[] = [];
   if (expected.headSha && result.headSha !== expected.headSha) {
     reasons.push(`stale headSha "${result.headSha}" does not match the reviewed head "${expected.headSha}"`);
@@ -203,7 +392,17 @@ export function validateFrozenReview(
     }
     if (f.basis === "regression" && f.diffEvidence?.trim() && f.failedBehavior?.trim()) {
       legitimate.push(f.fingerprint);
-    } else if (f.basis === "mandatory_gate" && f.contractGate?.trim()) {
+    } else if (
+      // NOT-1939: a criterion-tied blocker must name a frozen `[agent]`
+      // criterion verbatim; a mandatory_gate must name an in-force Dealer
+      // gate (or such a criterion) — free text no longer suffices. Without
+      // a computed context the legacy gate-name check stands (callers that
+      // know the snapshot always pass one).
+      (f.basis === "criterion" && context && tracesToAgentCriterion(f, context)) ||
+      (f.basis === "mandatory_gate" &&
+        f.contractGate?.trim() &&
+        (!context || tracesToAvailableDealerGate(f, context) || tracesToAgentCriterion(f, context)))
+    ) {
       legitimate.push(f.fingerprint);
     } else {
       unsupported.push(f.fingerprint);

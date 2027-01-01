@@ -24,7 +24,7 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
-import { parseReviewerResult } from "./reviewer-result.js";
+import { demoteUnsupportedBlockingFindings, parseReviewerResult, type BlockingBasisContext } from "./reviewer-result.js";
 import { projectReviewerRoute } from "./projection.js";
 
 const FIXTURE_DIR = join(
@@ -2111,4 +2111,89 @@ test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approva
   const falseRoute = routeReviewerOutcome(falseApproval, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
   assert.equal(falseRoute.next, "retry_reviewer");
   assert.equal(falseRoute.correctedVerdict, true);
+});
+
+// --- NOT-1939: evidence the frozen criteria do not require is advice, not a blocker ---
+
+const NOT1939_BASIS: BlockingBasisContext = {
+  agentCriteria: ["Fixture tests replay the NOT-1921 shape and pass"],
+  operatorCriteria: ["Operator records the live Sessions result"],
+  ciCriteria: [],
+  visualReviewRequired: false,
+  redFirstGate: true,
+};
+
+const NOT1921_SCREENSHOT_FINDING = {
+  fingerprint: "real-orca-sessions-visual-evidence-pending",
+  severity: "blocking",
+  title: "Real rendered Orca Sessions screenshots required",
+  rationale: "Provide real rendered screenshots of the Sessions screen; synthetic pages do not count.",
+};
+
+test("NOT-1939: NOT-1921 replay ends approved with zero developer rounds", () => {
+  const outcome = frozenVerdict({ findings: [NOT1921_SCREENSHOT_FINDING] });
+  const demoted = demoteUnsupportedBlockingFindings(
+    (outcome as unknown as { result: never }).result,
+    NOT1939_BASIS
+  );
+  assert.equal(demoted.findings[0]?.severity, "non_blocking", "finding recorded as advice");
+  assert.equal(demoted.verdict, "approved");
+  assert.deepEqual(
+    routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, blockingBasis: NOT1939_BASIS }, PINNED_HEAD),
+    { next: "final_review" },
+    "no developer round starts and the review ends approved"
+  );
+
+  // Later review too: frozen A resolved, only the screenshot request is new.
+  const later = frozenVerdict({
+    frozenDispositions: A_RESOLVED,
+    findings: [NOT1921_SCREENSHOT_FINDING],
+  });
+  assert.deepEqual(
+    routeReviewerOutcome(later, frozenLimits({ blockingBasis: NOT1939_BASIS }), PINNED_HEAD),
+    { next: "final_review" }
+  );
+});
+
+test("NOT-1939: an [operator]-criterion evidence request is advisory and the operator gate still owns the merge", () => {
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "operator-evidence-missing",
+      severity: "blocking",
+      title: "Missing screenshots for operator verification",
+      rationale: "Provide the screenshots so the operator result can be recorded.",
+      basis: "criterion",
+      criterionRef: "Operator records the live Sessions result",
+    }],
+  });
+  const demoted = demoteUnsupportedBlockingFindings(
+    (outcome as unknown as { result: never }).result,
+    NOT1939_BASIS
+  );
+  assert.equal(demoted.findings[0]?.severity, "non_blocking");
+  // Approved at routing: the merge itself stays behind the existing
+  // operator_verification gate (auto-merge finalize), which routing does
+  // not release — approval here never merges past that hold.
+  assert.deepEqual(
+    routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, blockingBasis: NOT1939_BASIS }, PINNED_HEAD),
+    { next: "final_review" }
+  );
+  assert.ok(NOT1939_BASIS.operatorCriteria?.length, "operator criterion remains gated downstream");
+});
+
+test("NOT-1939: a finding tied to a failing frozen [agent] criterion still blocks", () => {
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "fixture-replay-missing",
+      severity: "blocking",
+      title: "Fixture replay test absent",
+      rationale: "The named fixture test is not in the diff, so the criterion fails.",
+      basis: "criterion",
+      criterionRef: "Fixture tests replay the NOT-1921 shape and pass",
+    }],
+  });
+  assert.deepEqual(
+    routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, blockingBasis: NOT1939_BASIS }, PINNED_HEAD),
+    { next: "retry_developer_with_findings" }
+  );
 });

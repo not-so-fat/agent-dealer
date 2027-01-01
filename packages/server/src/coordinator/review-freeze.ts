@@ -10,6 +10,7 @@
 import type { WorkflowEvent } from "@agent-dealer/shared";
 import {
   deriveFrozenBlockersFromReviews,
+  type BlockingBasisContext,
   type FrozenReviewState,
   type ReviewerResult,
 } from "./reviewer-result.js";
@@ -38,7 +39,8 @@ export function persistedReviewsFromEvents(
 /** The frozen set + last reviewed SHA recovered from an instance's persisted reviews. */
 export function frozenStateFromEvents(
   events: readonly WorkflowEvent[],
-  workflowInstanceId: string
+  workflowInstanceId: string,
+  context?: BlockingBasisContext
 ): FrozenReviewState {
-  return deriveFrozenBlockersFromReviews(persistedReviewsFromEvents(events, workflowInstanceId));
+  return deriveFrozenBlockersFromReviews(persistedReviewsFromEvents(events, workflowInstanceId), context);
 }

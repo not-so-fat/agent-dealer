@@ -255,6 +255,49 @@ export function extractCiCriteriaFromContract(
   return found;
 }
 
+/**
+ * NOT-1939: every frozen criterion classified by who can satisfy it — the
+ * citable `[agent]`/untagged texts a blocking finding must name, and the
+ * `[operator]`/`[ci]` texts whose evidence the Dealer gates already own.
+ * AC-text checkboxes and structured-contract criteria are unioned (deduped
+ * by exact text), matching {@link operatorCriteriaForSnapshot}. Pure.
+ */
+export function classifySnapshotCriteria(snapshot: {
+  acceptanceCriteria: string;
+  executionContract?: ExecutionContractV1 | null;
+}): { agentCriteria: string[]; operatorCriteria: string[]; ciCriteria: string[] } {
+  const classify = (text: string) =>
+    hasTrailingOperatorTag(text)
+      ? "operator"
+      : hasCiTag(text)
+        ? "ci"
+        : "agent";
+  const buckets: Record<"agent" | "operator" | "ci", string[]> = {
+    agent: [],
+    operator: [],
+    ci: [],
+  };
+  const seen = new Set<string>();
+  const add = (rawText: string) => {
+    const text = rawText.trim();
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    buckets[classify(text)].push(text);
+  };
+  for (const line of snapshot.acceptanceCriteria.split("\n")) {
+    const top = line.match(TOP_CHECKBOX);
+    if (top) add(top[1] ?? "");
+  }
+  for (const criterion of snapshot.executionContract?.acceptanceCriteria ?? []) {
+    add(criterion.text);
+  }
+  return {
+    agentCriteria: buckets.agent,
+    operatorCriteria: buckets.operator,
+    ciCriteria: buckets.ci,
+  };
+}
+
 /** Union of AC-text and structured-contract `[ci]` criteria, deduped by text. */
 export function ciCriteriaForSnapshot(snapshot: {
   acceptanceCriteria: string;

@@ -1916,16 +1916,58 @@ test("NOT-1901: reviewer retry prompt shows frozen blocker A, last reviewed SHA,
   // A repeated slug alone proves nothing; new blockers need regression or
   // mandatory-gate evidence, everything else is advisory.
   assert.match(prompt, /repeated slug alone proves nothing/i);
-  assert.match(prompt, /"basis":"regression"\|"mandatory_gate"/);
+  assert.match(prompt, /"basis":"regression"\|"mandatory_gate"\|"criterion"/);
   assert.match(prompt, /"diffEvidence"/);
   assert.match(prompt, /"failedBehavior"/);
   assert.match(prompt, /"contractGate"/);
+  assert.match(prompt, /"criterionRef"/);
   assert.match(prompt, /advisory/);
 });
 
 test("NOT-1901: reviewer initial prompt carries the same verdict schema; round 1 without a freeze shows no frozen section", () => {
   const prompt = buildReviewerPrompt(reviewerBase);
   assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
-  assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\."/);
+  assert.match(prompt, /"basis":"regression"\|"mandatory_gate"\|"criterion","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\.","criterionRef":"\.\.\."/);
   assert.doesNotMatch(prompt, /## Frozen blocking findings/);
+});
+
+// NOT-1939: every reviewer turn (initial, retry/corrected, verdict follow-up)
+// shows the frozen [agent] criteria a blocking finding must cite, names the
+// Dealer gates a mandatory_gate may cite, and says missing rendered evidence
+// is advice (visual QA: not run, no blocking finding) when Dealer's visual
+// review is not required.
+test("NOT-1939: reviewer prompts show citable criteria and the visual-not-required advice rule on all three turns", async () => {
+  const acceptanceCriteria = [
+    "- [ ] Fixture tests replay the NOT-1921 shape and pass [agent]",
+    "- [ ] Operator records the live Sessions result [operator]",
+  ].join("\n");
+  const snapshot = { ...taskSnapshot, acceptanceCriteria };
+  const visualNotRequired = { required: false, visualChangedPaths: [], screenshotMention: false };
+  const frozen = [{
+    fingerprint: "a-blocker", severity: "blocking" as const, title: "Widget drops input",
+    rationale: "Empty input throws.", firstHeadSha: "c".repeat(40), firstRound: 1,
+  }];
+  const initial = buildReviewerPrompt({
+    ...reviewerBase, taskSnapshot: snapshot, visualReviewRequirement: visualNotRequired,
+  });
+  const retry = buildReviewerPrompt({
+    ...reviewerBase, taskSnapshot: snapshot, round: 2, correctedVerdict: true,
+    frozenBlockers: frozen, visualReviewRequirement: visualNotRequired,
+  });
+  const { buildReviewerVerdictFollowUpPrompt } = await import("./reviewer-effect.js");
+  const followUp = buildReviewerVerdictFollowUpPrompt({
+    baseSha: reviewerBase.baseSha,
+    headSha: reviewerBase.headSha,
+    priorTranscript: "prior turn output",
+    agentCriteria: ["Fixture tests replay the NOT-1921 shape and pass [agent]"],
+    visualReviewRequired: false,
+  } as Parameters<typeof buildReviewerVerdictFollowUpPrompt>[0]);
+  for (const [label, prompt] of [["initial", initial], ["retry", retry], ["follow-up", followUp]] as const) {
+    assert.match(prompt, /Fixture tests replay the NOT-1921 shape and pass/, `${label} prompt shows the citable [agent] criterion`);
+    assert.match(prompt, /"criterionRef"/, `${label} prompt carries the structured criterion reference`);
+    assert.match(prompt, /red-first/, `${label} prompt names the Dealer gates`);
+    assert.match(prompt, /visual QA: not run/, `${label} prompt routes missing rendered evidence to visual QA: not run`);
+    assert.match(prompt, /no blocking finding/i, `${label} prompt forbids a blocking finding for missing rendered evidence`);
+    assert.match(prompt, /non_blocking/, `${label} prompt keeps untraced evidence requests as non_blocking advice`);
+  }
 });
