@@ -195,7 +195,18 @@ test("changes_requested drives an automatic repair round with no human involveme
             evidenceAssessment: "ok",
             findings: [{ fingerprint: "f1", severity: "blocking", title: "T", rationale: "R" }],
             risks: []})}
-      : approvedVerdict
+      // NOT-1901: round 2 approves the repaired head2 and dispositions the
+      // frozen round-1 blocker f1 with evidence (stale-SHA / disposition-less
+      // approvals are contradictory and fail closed).
+      : { kind: "verdict" as const, result: ReviewerResult.parse({
+          verdict: "approved",
+          baseSha: "base1",
+          headSha: "head2",
+          acceptanceCriteriaAssessment: "ok",
+          evidenceAssessment: "ok",
+          findings: [],
+          frozenDispositions: [{ fingerprint: "f1", disposition: "resolved", evidence: "head2 repair fixes T" }],
+          risks: []})}
   );
   startWorkflow(issueId);
   await pump();

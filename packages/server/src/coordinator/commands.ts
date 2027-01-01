@@ -106,6 +106,7 @@ import { workerSessionPayload } from "./session-progress.js";
 import { reasonForWorkerFailedEvent, readSpawnLogFailureText } from "./failure-reason.js";
 import { classifyAttemptFailure, recordCausesForWorkerFailedEvent } from "./failure-cause.js";
 import {
+  REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY,
   REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY,
   REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY,
   infraAttemptsRemain,
@@ -189,6 +190,7 @@ import {
   reviewHistoryFromEvents,
   type NonConvergence,
 } from "./non-convergence.js";
+import { frozenStateFromEvents } from "./review-freeze.js";
 import {
   capEscalationEvents,
   checksQueuedDeferralStartedAt,
@@ -3171,6 +3173,19 @@ function applyReviewer(
       // as infrastructure instead of retrying a second time in this round.
       reviewerDeckBootstrapRetrySpent:
         parseWorkItemPayload(item.payloadJson)[REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY] === true,
+      // NOT-1901: recover the frozen first-blocking set from this instance's
+      // persisted reviews (survives restart/reviewer change; an invalid
+      // response never persisted as review.submitted cannot reset it), and
+      // whether this attempt already spent the one corrected-verdict request.
+      ...(() => {
+        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+        return {
+          frozenBlockers: frozen.blockers,
+          lastReviewedSha: frozen.lastReviewedSha,
+          correctedVerdictSpent:
+            parseWorkItemPayload(item.payloadJson)[REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY] === true,
+        };
+      })(),
       ...(authFailure ? { authFailure } : {}),
       // NOT-1714: health-refreshed next-reviewer context (prepared pre-txn).
       ...(failoverCtx ? { reviewerFailover: failoverCtx } : {}),
@@ -3477,6 +3492,8 @@ function applyEffect(
         ...(effect.reviewerDeckBootstrapRetry
           ? { [REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY]: true }
           : {}),
+        // NOT-1901: persist that this reviewer retry spent the one corrected-verdict request.
+        ...(effect.correctedVerdict ? { [REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY]: true } : {}),
         // NOT-1714: persist the failover chain so the next failure (including
         // after a reload) skips every profile already failed this round.
         ...(effect.failedReviewerAgentIds?.length

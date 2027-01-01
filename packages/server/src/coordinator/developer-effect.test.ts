@@ -2545,6 +2545,10 @@ test("NOT-220: a repair round whose rebuild is patch-equivalent to the last push
         verdict === "changes_requested"
           ? [{ fingerprint: "missing-test", severity: "blocking", title: "No test", rationale: "Add a test." }]
           : [],
+      // NOT-1901: round 2 dispositions the frozen round-1 blocker with evidence.
+      ...(verdict === "approved"
+        ? { frozenDispositions: [{ fingerprint: "missing-test", disposition: "resolved", evidence: "round-2 rebuild plus follow-up work addresses the finding" }] }
+        : {}),
       risks: [],
     };
     return { exitCode: 0, transcript: "```json\n" + JSON.stringify(body) + "\n```\n", logPath: "/dev/null", timedOut: false };
