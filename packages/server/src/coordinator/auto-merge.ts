@@ -31,6 +31,7 @@ import {
   GithubCredentialError,
   githubCredentialChildEnv,
   isGithubCredentialRefusal,
+  mergeGithubCredentialChildEnv,
   redactGithubSecrets,
 } from "@agent-dealer/shared";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
@@ -259,10 +260,10 @@ async function fetchRemoteBaseForRepo(
   }
 }
 
-/** NOT-1933 repair: env carrying only `repo`'s selected credential (undefined = ambient). */
+/** NOT-1933 repair: env carrying only `repo`'s selected credential (undefined = ambient), scrubbed of every PAT var. */
 function repoGitEnv(repo: string): Record<string, string> | undefined {
   const { env } = githubCredentialChildEnv(repo);
-  return env ? ({ ...process.env, ...env } as Record<string, string>) : undefined;
+  return env ? mergeGithubCredentialChildEnv(process.env, env) : undefined;
 }
 
 /**
@@ -283,7 +284,7 @@ async function readPrHead(
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
-      ...(env ? { env: { ...process.env, ...env } } : {}),
+      ...(env ? { env: mergeGithubCredentialChildEnv(process.env, env) } : {}),
     });
     const parsed = JSON.parse(stdout) as { headRefOid?: unknown; state?: unknown; baseRefName?: unknown };
     if (typeof parsed.headRefOid !== "string" || !parsed.headRefOid || typeof parsed.state !== "string") {
@@ -334,7 +335,7 @@ export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha, repo 
     if (err instanceof GithubCredentialError) return { ok: false, reason: err.message };
     throw err;
   }
-  const childEnv = credentialEnv ? { env: { ...process.env, ...credentialEnv } } : {};
+  const childEnv = credentialEnv ? { env: mergeGithubCredentialChildEnv(process.env, credentialEnv) } : {};
   try {
     await run("gh", ["pr", "merge", String(number), "--squash", "--match-head-commit", expectedHeadSha], {
       cwd,
@@ -1686,7 +1687,10 @@ async function mergeSiteStaleBase(
   validatedBaseSha: string | null
 ): Promise<ReadyGateHandling | null> {
   const short = (sha: string) => sha.slice(0, 12);
-  const head = await readPrHead(cwd, issue.prNumber!);
+  // NOT-1933: the repository rides along so this last-look read selects the
+  // issue's own credential instead of spawning under the ambient login
+  // immediately before the pinned merge.
+  const head = await readPrHead(cwd, issue.prNumber!, issue.repo);
   if (!head.ok) {
     return {
       action: "result",
@@ -2096,7 +2100,7 @@ async function runSpeculativeStackCiProduction(
     }
     throw err;
   }
-  const childEnv = credentialEnv ? { env: { ...process.env, ...credentialEnv } } : {};
+  const childEnv = credentialEnv ? { env: mergeGithubCredentialChildEnv(process.env, credentialEnv) } : {};
   try {
     await run("git", ["push", "-q", "origin", `${opts.scratchSha}:refs/heads/${branch}`], {
       cwd: opts.cwd,

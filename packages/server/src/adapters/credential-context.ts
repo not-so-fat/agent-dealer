@@ -10,6 +10,7 @@ import {
   GithubCredentialError,
   githubCredentialChildEnv,
   isGithubCredentialRefusal,
+  mergeGithubCredentialChildEnv,
   redactGithubSecrets,
 } from "@agent-dealer/shared";
 
@@ -19,6 +20,8 @@ export interface BoundGithubCredential {
   owner: string;
   pattern: string;
   repoSlug: string;
+  /** Every PAT-bearing env var name in the setting, captured at resolution. */
+  secretEnvNames: string[];
 }
 
 const githubCredentialStore = new AsyncLocalStorage<BoundGithubCredential>();
@@ -37,7 +40,7 @@ export function runWithGithubCredential<T>(credential: BoundGithubCredential | u
  */
 export function boundGithubCredentialForRepo(repo: string | null | undefined): BoundGithubCredential | undefined {
   if (!repo) return undefined;
-  const { env, tokenResolution } = githubCredentialChildEnv(repo);
+  const { env, tokenResolution, secretEnvNames } = githubCredentialChildEnv(repo);
   if (!tokenResolution || !env) return undefined;
   return {
     env,
@@ -45,6 +48,7 @@ export function boundGithubCredentialForRepo(repo: string | null | undefined): B
     owner: tokenResolution.owner,
     pattern: tokenResolution.pattern,
     repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+    secretEnvNames: secretEnvNames ?? [],
   };
 }
 
@@ -53,13 +57,23 @@ export function boundGithubCredential(): BoundGithubCredential | undefined {
   return githubCredentialStore.getStore();
 }
 
-/** Merge the bound credential into a child env (full process env plus credential). */
+/**
+ * Merge the bound credential into a child env. The merged env is scrubbed of
+ * every configured PAT-bearing variable name: spreading the host env raw
+ * would leak each owner's PAT to every other owner's child under its
+ * original name, even with the correct `GH_TOKEN` present.
+ */
 export function withGithubCredentialEnv(
   env: Record<string, string> | undefined
 ): Record<string, string> | undefined {
   const bound = githubCredentialStore.getStore();
   if (!bound) return env;
-  return { ...process.env, ...env, ...bound.env } as Record<string, string>;
+  return mergeGithubCredentialChildEnv(
+    { ...process.env, ...env },
+    bound.env,
+    process.env,
+    bound.secretEnvNames.length > 0 ? bound.secretEnvNames : undefined
+  );
 }
 
 /**

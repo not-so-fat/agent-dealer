@@ -17,6 +17,7 @@ import {
   GithubCredentialError,
   githubCredentialChildEnv,
   isGithubCredentialRefusal,
+  mergeGithubCredentialChildEnv,
   redactGithubSecrets,
   resolveGithubRepoCredential,
 } from "@agent-dealer/shared";
@@ -144,10 +145,12 @@ export interface GithubCredentialContext {
   owner: string | null;
   pattern: string | null;
   repoSlug: string | null;
+  /** Every PAT-bearing env var name in the setting, to scrub from children. */
+  secretEnvNames?: string[];
 }
 
 export function githubCredentialContext(repo?: string | null): GithubCredentialContext {
-  const { env, tokenResolution } = githubCredentialChildEnv(repo ?? null);
+  const { env, tokenResolution, secretEnvNames } = githubCredentialChildEnv(repo ?? null);
   if (!tokenResolution) return { owner: null, pattern: null, repoSlug: null };
   return {
     env,
@@ -155,6 +158,7 @@ export function githubCredentialContext(repo?: string | null): GithubCredentialC
     owner: tokenResolution.owner,
     pattern: tokenResolution.pattern,
     repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+    secretEnvNames,
   };
 }
 
@@ -1244,7 +1248,10 @@ const defaultExec: GhExec = (args, opts) =>
   run("gh", args, {
     cwd: opts.cwd,
     maxBuffer: opts.maxBuffer,
-    ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
+    // Scrubbed merge: an explicit child env (a selected credential's
+    // GH_TOKEN) must not re-admit every configured owner's PAT var from
+    // the host env it spreads.
+    ...(opts.env ? { env: mergeGithubCredentialChildEnv(process.env, opts.env) } : {}),
   });
 
 /**
@@ -2009,9 +2016,11 @@ export async function fetchChecksFailureEvidence(
  * fetch resolves null (fail-closed: no match, repair as today) rather than
  * falling back to the possibly stale local ref.
  */
-/** NOT-1933: env for a `git` child under a resolved credential (full process env plus the token). */
+/** NOT-1933: env for a `git` child under a resolved credential (host env scrubbed of every PAT var, plus the token). */
 function gitChildOpts(cwd: string, ctx?: GithubCredentialContext): { cwd: string; env?: Record<string, string> } {
-  return ctx?.env ? { cwd, env: { ...process.env, ...ctx.env } as Record<string, string> } : { cwd };
+  return ctx?.env
+    ? { cwd, env: mergeGithubCredentialChildEnv(process.env, ctx.env, process.env, ctx.secretEnvNames) }
+    : { cwd };
 }
 
 async function resolveOriginRefSha(

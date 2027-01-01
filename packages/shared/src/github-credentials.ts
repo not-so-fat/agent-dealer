@@ -216,13 +216,17 @@ export function githubCredentialFailureMessage(
 export function githubCredentialChildEnv(
   repoInput: string | null | undefined,
   env: Record<string, string | undefined> = process.env
-): { env?: Record<string, string>; tokenResolution?: Extract<GithubRepoCredentialResolution, { kind: "token" }> } {
+): { env?: Record<string, string>; tokenResolution?: Extract<GithubRepoCredentialResolution, { kind: "token" }>; secretEnvNames?: string[] } {
   const resolution = resolveGithubRepoCredential(repoInput, env);
   switch (resolution.kind) {
     case "ambient":
       return {};
     case "token":
-      return { env: { GH_TOKEN: resolution.token }, tokenResolution: resolution };
+      return {
+        env: { GH_TOKEN: resolution.token },
+        tokenResolution: resolution,
+        secretEnvNames: githubCredentialSecretEnvNames(env),
+      };
     default:
       throw new GithubCredentialError(
         resolution.kind,
@@ -231,6 +235,43 @@ export function githubCredentialChildEnv(
         githubCredentialFailureMessage(resolution)
       );
   }
+}
+
+/**
+ * Every env var name the setting treats as PAT-bearing, in setting order.
+ * A child selected for one owner must never see any of these names — not
+ * other owners' secrets, and not even its own owner's under the original
+ * name (the token rides `GH_TOKEN` only).
+ */
+export function githubCredentialSecretEnvNames(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  return [...new Set(parseRawSetting(env[GITHUB_REPO_CREDENTIALS_ENV]).entries.map((e) => e.secretEnv))];
+}
+
+/**
+ * Build one selected credential's child environment: `baseEnv` overlaid with
+ * `credentialEnv`, with every configured PAT-bearing name removed. Spreading
+ * the host env unscrubbed would hand a child for one owner every other
+ * owner's PAT under its original variable name, even with the correct
+ * `GH_TOKEN` set — this merge is the isolation seam every child-env site
+ * must use (the explicit `secretEnvNames`, when given, are the names captured
+ * when the credential was resolved).
+ */
+export function mergeGithubCredentialChildEnv(
+  baseEnv: Record<string, string | undefined>,
+  credentialEnv: Record<string, string>,
+  sourceEnv: Record<string, string | undefined> = process.env,
+  secretEnvNames?: string[]
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const [key, value] of Object.entries({ ...baseEnv, ...credentialEnv })) {
+    if (value !== undefined) merged[key] = value;
+  }
+  for (const name of secretEnvNames ?? githubCredentialSecretEnvNames(sourceEnv)) {
+    delete merged[name];
+  }
+  return merged;
 }
 
 /**

@@ -1930,7 +1930,7 @@ export async function runDeveloperEffect(
   // `gh`, async context for `git`); ambient owners behave exactly as today.
   let bound: BoundGithubCredential | undefined;
   try {
-    const { env, tokenResolution } = githubCredentialChildEnv(issue.repo);
+    const { env, tokenResolution, secretEnvNames } = githubCredentialChildEnv(issue.repo);
     if (tokenResolution && env) {
       bound = {
         env,
@@ -1938,6 +1938,7 @@ export async function runDeveloperEffect(
         owner: tokenResolution.owner,
         pattern: tokenResolution.pattern,
         repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+        secretEnvNames: secretEnvNames ?? [],
       };
     }
   } catch (err) {

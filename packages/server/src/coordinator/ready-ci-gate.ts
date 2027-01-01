@@ -117,6 +117,7 @@ import {
   GithubCredentialError,
   githubCredentialChildEnv,
   isGithubCredentialRefusal,
+  mergeGithubCredentialChildEnv,
   redactGithubSecrets,
   resolveGithubRepoCredential,
 } from "@agent-dealer/shared";
@@ -422,7 +423,7 @@ export function workflowPullRequestPathFiltered(content: string): boolean {
 function gateGitEnv(repo?: string): Record<string, string> | undefined {
   if (repo) {
     const { env } = githubCredentialChildEnv(repo);
-    return env ? ({ ...process.env, ...env } as Record<string, string>) : undefined;
+    return env ? mergeGithubCredentialChildEnv(process.env, env) : undefined;
   }
   return withGithubCredentialEnv(undefined);
 }
@@ -647,7 +648,7 @@ async function runGateGh(
       cwd: opts.cwd,
       encoding: "utf8",
       timeout: opts.timeout ?? READY_CI_GH_TIMEOUT_MS,
-      ...(env ? { env: { ...process.env, ...env } } : {}),
+      ...(env ? { env: mergeGithubCredentialChildEnv(process.env, env) } : {}),
     });
     return { stdout: String(result.stdout) };
   } catch (err) {

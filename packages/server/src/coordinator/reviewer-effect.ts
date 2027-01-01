@@ -702,7 +702,7 @@ export async function runReviewerEffect(
   // naming the owner; a matched token binds every git/gh child below.
   let bound: BoundGithubCredential | undefined;
   try {
-    const { env, tokenResolution } = githubCredentialChildEnv(issue.repo);
+    const { env, tokenResolution, secretEnvNames } = githubCredentialChildEnv(issue.repo);
     if (tokenResolution && env) {
       bound = {
         env,
@@ -710,6 +710,7 @@ export async function runReviewerEffect(
         owner: tokenResolution.owner,
         pattern: tokenResolution.pattern,
         repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+        secretEnvNames: secretEnvNames ?? [],
       };
     }
   } catch (err) {
