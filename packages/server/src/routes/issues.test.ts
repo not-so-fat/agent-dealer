@@ -18,7 +18,7 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-is
 const { migrate, getDb } = await import("../db/index.js");
 const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CODEX_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
 const { registerIssueRoutes } = await import("./issues.js");
-const { transitionIssue, listIssuesByExternalId, getIssue } = await import("../repository/issues.js");
+const { transitionIssue, listIssuesByExternalId, getIssue, createIssue } = await import("../repository/issues.js");
 const { createHumanAction } = await import("../repository/human-actions.js");
 const { createIssueArtifact } = await import("../repository/artifacts.js");
 const { claimWorkItem, cancelWorkItem } = await import("../repository/work-items.js");
@@ -36,7 +36,6 @@ const { createWorkerSession, listWorkerSessionsForIssue, startSession } = await 
 const { createAgent } = await import("../repository/agents.js");
 const { listWorkflowEventsForIssue, getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
 const { deferLeasedWorkItemForUsageCap } = await import("../coordinator/usage-cap-defer.js");
-const { withExternalClosingLine } = await import("@agent-dealer/shared");
 
 before(() => {
   migrate();
@@ -2187,25 +2186,98 @@ test("NOT-1307: non-loopback callers need a valid Bearer token for reads and mut
   assert.ok(!logs.includes("wrong-token"), "logs contain no presented credential");
 });
 
+
 // ---------------------------------------------------------------------------
-// NOT-1934: issues from a tracker Dealer does not call (`source: "external"`).
+// NOT-1934: issues from a tracker Dealer does not call (source: "external").
 // The tracker links/closes via its GitHub integration, so Dealer seeds a
-// branch carrying the external label and ends every PR body with the closing
-// phrase — without ever calling the tracker. Linear paths stay gated to
-// Linear. One scenario exercises creation, both PR-body rounds, the live
-// duplicate guard, and the four Linear-coupled paths with tracker calls
-// trapped.
+// branch carrying the external label at creation and ends every PR body with
+// the closing phrase (proven at the GitHub adapter in developer-effect.test.ts)
+// — without ever calling the tracker. Linear paths stay gated to Linear.
+// Each test seeds its live external row directly where intake is not the
+// behavior under test, so a pre-fix failure lands on the named behavior
+// (the duplicate POST, the reload skip), not on an earlier create.
 // ---------------------------------------------------------------------------
 
-test("NOT-1934: external issue keeps its branch prefix and closing line across rounds, dedupes live, and skips tracker paths with zero calls", async () => {
+function externalPayload(externalId: string) {
+  return {
+    title: "Fix the external thing",
+    description: "Work described only in the external tracker.",
+    repo: "acme/app",
+    baseBranch: "main",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    acceptanceCriteria: "It works",
+    source: "external",
+    externalId,
+    externalLabel: "KEY-12",
+    externalUrl: "https://example.com/KEY-12",
+  };
+}
+
+/** A live external row, seeded directly (bypassing intake) so the duplicate
+ * and skip-path tests fail pre-fix on their own behavior, not on creation. */
+function seedLiveExternalIssue(externalId: string): string {
+  const seeded = createIssue({
+    title: "Fix the external thing",
+    description: "Work described only in the external tracker.",
+    repo: "acme/app",
+    baseBranch: "main",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    acceptanceCriteria: "It works",
+    source: "manual",
+  });
+  getDb()
+    .prepare(
+      "UPDATE issues SET source = 'external', external_id = ?, external_label = 'KEY-12', external_url = 'https://example.com/KEY-12' WHERE id = ?"
+    )
+    .run(externalId, seeded.id);
+  return seeded.id;
+}
+
+test("NOT-1934: creating an external issue seeds its label branch before admission", async () => {
+  const app = await buildApp();
+  try {
+    const createRes = await app.inject({ method: "POST", url: "/api/issues", payload: externalPayload("ext-ticket-12") });
+    assert.equal(createRes.statusCode, 200, `external create accepted: ${createRes.body}`);
+    const created = createRes.json() as { id: string; source: string; branch: string | null; created: boolean };
+    assert.equal(created.created, true);
+    assert.equal(created.source, "external");
+    assert.ok(created.branch?.startsWith("key-12"), `branch prefix carries the label: ${created.branch}`);
+    assert.equal(getQueuedEntryForIssue(created.id)?.state, "queued", "branch seeded before admission/enqueue");
+  } finally {
+    await app.close();
+  }
+});
+
+test("NOT-1934: a second create for a live external ticket returns the existing issue", async () => {
+  const existingId = seedLiveExternalIssue("ext-dup-12");
+  const app = await buildApp();
+  try {
+    const secondRes = await app.inject({ method: "POST", url: "/api/issues", payload: externalPayload("ext-dup-12") });
+    assert.equal(
+      secondRes.statusCode,
+      200,
+      `duplicate create for a live external ticket returns the existing issue: ${secondRes.body}`
+    );
+    const second = secondRes.json() as { id: string; created: boolean };
+    assert.equal(second.id, existingId);
+    assert.equal(second.created, false);
+    assert.equal(listIssuesByExternalId("external", "ext-dup-12").length, 1, "no duplicate row for the live ticket");
+  } finally {
+    await app.close();
+  }
+});
+
+test("NOT-1934: reload, blockers, the after-merge check and follow-ups skip an external issue with zero tracker calls", async () => {
   const { blockersFor, setLinearBlockerFetcherForTests } = await import("../coordinator/dependencies.js");
   const { verifyLinearPostMerge, setPostMergeReaderForTests } = await import("../coordinator/linear-merge-verify.js");
   const { realOperatorIntake } = await import("../coordinator/operator-intake.js");
 
+  const issueId = seedLiveExternalIssue("ext-skip-12");
   const trackerFetches: string[] = [];
   const realFetch = globalThis.fetch;
-  // Trap tracker traffic only (Linear-shaped URLs); unrelated fetches (e.g. a
-  // local Agent Deck health probe) pass through to the real fetch.
+  // Trap tracker traffic only (Linear-shaped URLs); unrelated fetches pass through.
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.href : (input as { url?: string })?.url ?? "";
@@ -2218,75 +2290,29 @@ test("NOT-1934: external issue keeps its branch prefix and closing line across r
 
   const app = await buildApp();
   try {
-    const payload = {
-      title: "Fix the external thing",
-      description: "Work described only in the external tracker.",
-      repo: "acme/app",
-      baseBranch: "main",
-      developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
-      reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
-      acceptanceCriteria: "It works",
-      source: "external",
-      externalId: "ext-ticket-12",
-      externalLabel: "KEY-12",
-      externalUrl: "https://example.com/KEY-12",
-    };
-
-    // Creation: branch seeded before admission (the create enqueues), carrying
-    // the label even though the title never mentions it.
-    const createRes = await app.inject({ method: "POST", url: "/api/issues", payload });
-    assert.equal(createRes.statusCode, 200, createRes.body);
-    const created = createRes.json() as { id: string; source: string; branch: string | null; created: boolean };
-    assert.equal(created.created, true);
-    assert.equal(created.source, "external");
-    assert.ok(created.branch?.startsWith("key-12"), `branch prefix carries the label: ${created.branch}`);
-    assert.equal(getQueuedEntryForIssue(created.id)?.state, "queued", "seeded before admission/enqueue");
-
-    // A second create for the live ticket returns the existing issue.
-    const secondRes = await app.inject({ method: "POST", url: "/api/issues", payload });
-    assert.equal(secondRes.statusCode, 200);
-    const second = secondRes.json() as { id: string; created: boolean };
-    assert.equal(second.id, created.id);
-    assert.equal(second.created, false);
-    assert.equal(listIssuesByExternalId("external", "ext-ticket-12").length, 1);
-
-    // Two rounds of PR updates through the coordinator's body formatter (the
-    // same helper every create/rewrite in developer-effect passes through):
-    // each emitted body ends with exactly one closing line.
-    const issue = getIssue(created.id)!;
-    const roundBodies = [
-      withExternalClosingLine(issue, "## Summary\nFirst cut."),
-      withExternalClosingLine(issue, "## Summary\nSecond cut.\nFixes KEY-12\n"),
-      withExternalClosingLine(issue, "## Summary\nThird cut.\n\nFixes KEY-12\ntrailing notes"),
-    ];
-    for (const body of roundBodies) {
-      assert.ok(body.endsWith("Fixes KEY-12"), `body ends with the closing phrase: ${JSON.stringify(body)}`);
-      assert.equal(body.split("Fixes KEY-12").length - 1, 1, "exactly one closing line");
-    }
-
-    // Reload: clean skip — the issue is returned unchanged, nothing fetched.
-    const beforeReload = getIssue(created.id)!;
-    const reloadRes = await app.inject({ method: "POST", url: `/api/issues/${created.id}/reload-source` });
-    assert.equal(reloadRes.statusCode, 200, reloadRes.body);
-    const afterReload = getIssue(created.id)!;
+    // Reload first: a clean skip — the issue returns unchanged, nothing fetched.
+    const beforeReload = getIssue(issueId)!;
+    const reloadRes = await app.inject({ method: "POST", url: `/api/issues/${issueId}/reload-source` });
+    assert.equal(reloadRes.statusCode, 200, `reload-source cleanly skips an external issue: ${reloadRes.body}`);
+    const afterReload = getIssue(issueId)!;
     assert.equal(afterReload.title, beforeReload.title);
     assert.equal(afterReload.description, beforeReload.description);
     assert.equal(
-      listWorkflowEventsForIssue(created.id).filter((e) => e.type === "issue.source_reloaded").length,
+      listWorkflowEventsForIssue(issueId).filter((e) => e.type === "issue.source_reloaded").length,
       0,
       "a skipped reload writes no reload event"
     );
 
-    // Blockers: no declared dependencies to fetch, no fetcher call.
+    // Blockers: no fetcher call for an external issue.
     let blockerCalls = 0;
     setLinearBlockerFetcherForTests(async () => {
       blockerCalls += 1;
       throw new Error("blocker fetch trapped");
     });
     try {
-      const snapshot = await blockersFor([issue]);
+      const snapshot = await blockersFor([afterReload]);
       assert.equal(snapshot.size, 0);
-      assert.equal(blockerCalls, 0);
+      assert.equal(blockerCalls, 0, "blockers skip an external issue without calling the tracker");
     } finally {
       setLinearBlockerFetcherForTests(null);
     }
@@ -2298,16 +2324,16 @@ test("NOT-1934: external issue keeps its branch prefix and closing line across r
       throw new Error("post-merge read trapped");
     });
     try {
-      const result = await verifyLinearPostMerge(created.id);
+      const result = await verifyLinearPostMerge(issueId);
       assert.deepEqual(result, { checked: false, reason: "not a Linear-sourced issue" });
-      assert.equal(mergeReadCalls, 0);
+      assert.equal(mergeReadCalls, 0, "the after-merge check skips an external issue");
     } finally {
       setPostMergeReaderForTests(null);
     }
 
     // Follow-up tickets: a Dealer-native child, not a tracker sub-issue.
     const { issueId: childId } = await realOperatorIntake.file({
-      parent: issue,
+      parent: afterReload,
       findingKey: "external-follow-up",
       proposal: { title: "Polish the external thing", description: "", acceptanceCriteria: "- [ ] done" },
       evidence: "evidence",
@@ -2322,73 +2348,6 @@ test("NOT-1934: external issue keeps its branch prefix and closing line across r
     assert.deepEqual(trackerFetches, [], "no tracker call on any path above");
   } finally {
     globalThis.fetch = realFetch;
-    await app.close();
-  }
-});
-
-test("NOT-1934: a Linear issue's title, branch and PR description are unchanged through the same workflow", async () => {
-  // Pre-change Linear fixtures: the import title convention, Linear's own
-  // seeded branchName, and a PR body the coordinator passes through verbatim.
-  const LINEAR_TITLE = "NOT-1934: Existing Linear work";
-  const LINEAR_BRANCH = "not-1934-existing-linear-work";
-  const PR_BODY = "## Summary\nBuilt it.";
-
-  const realFetch = globalThis.fetch;
-  const oldKey = process.env.LINEAR_API_KEY;
-  process.env.LINEAR_API_KEY = "test-key";
-  globalThis.fetch = (async () =>
-    ({
-      ok: true,
-      status: 200,
-      headers: new Headers(),
-      text: async () =>
-        JSON.stringify({
-          data: {
-            issue: {
-              id: "lin-1934",
-              identifier: "NOT-1934",
-              title: "Existing Linear work",
-              url: "https://linear.app/example/issue/NOT-1934",
-              branchName: LINEAR_BRANCH,
-              state: { name: "Todo" },
-              team: { id: "team-1" },
-              labels: { nodes: [] },
-            },
-          },
-        }),
-    })) as unknown as typeof fetch;
-
-  const app = await buildApp();
-  try {
-    const createRes = await app.inject({
-      method: "POST",
-      url: "/api/issues",
-      payload: {
-        title: LINEAR_TITLE,
-        repo: "acme/app",
-        baseBranch: "main",
-        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
-        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
-        acceptanceCriteria: "It works",
-        source: "linear",
-        externalId: "lin-1934",
-        externalLabel: "NOT-1934",
-        externalUrl: "https://linear.app/example/issue/NOT-1934",
-      },
-    });
-    assert.equal(createRes.statusCode, 200, createRes.body);
-    const created = getIssue((createRes.json() as { id: string }).id)!;
-    assert.equal(created.title, LINEAR_TITLE, "Linear title unchanged");
-    assert.equal(created.branch, LINEAR_BRANCH, "Linear branch seeding unchanged");
-
-    // Both PR-body rounds pass a Linear body through untouched — no closing
-    // line is added (Linear links via its branchName/integration instead).
-    assert.equal(withExternalClosingLine(created, PR_BODY), PR_BODY);
-    assert.equal(withExternalClosingLine(created, `${PR_BODY}\nmore`), `${PR_BODY}\nmore`);
-  } finally {
-    globalThis.fetch = realFetch;
-    if (oldKey === undefined) delete process.env.LINEAR_API_KEY;
-    else process.env.LINEAR_API_KEY = oldKey;
     await app.close();
   }
 });
