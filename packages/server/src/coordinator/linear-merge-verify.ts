@@ -36,15 +36,8 @@ import {
   resolveHumanAction,
 } from "../repository/human-actions.js";
 import { getIssue } from "../repository/issues.js";
-import { getLinearIntakeConfig } from "../repository/intake-settings.js";
-import { linearGraphqlRequest } from "../adapters/linear-graphql.js";
-import {
-  buildDoneComment,
-  dealerIssueUrl,
-  postLinearIssueComment,
-  resolveCompletedStateId,
-  setLinearIssueState,
-} from "../adapters/linear-sync.js";
+import { buildDoneComment, dealerIssueUrl } from "../adapters/linear-sync.js";
+import { ticketSourceFor } from "../ticket-sources/registry.js";
 
 /** Issue-artifact kind for every post-merge verification outcome. */
 export const LINEAR_MERGE_VERIFY_ARTIFACT_KIND = "linear_merge_verify";
@@ -70,50 +63,26 @@ export interface LinearPostMergeObservation {
 
 export type LinearPostMergeReader = (externalId: string) => Promise<LinearPostMergeObservation>;
 
-interface RawPostMergeIssue {
-  identifier?: string | null;
-  url?: string | null;
-  state?: { name?: string | null; type?: string | null } | null;
-  team?: { id?: string | null } | null;
-  attachments?: { nodes?: Array<{ url?: string | null } | null> | null } | null;
+/**
+ * The check's internal view of one source read. The production read is the
+ * issue's source `readState` (NOT-1951); the test seam below can still
+ * inject a reader returning the richer observation, whose team id is
+ * carried to `markDone` in the same opaque context shape.
+ */
+interface PostMergeCheckObservation {
+  label: string | null;
+  url: string | null;
+  stateName: string | null;
+  stateType: string | null;
+  linkedUrls: string[];
+  context?: unknown;
 }
 
-async function defaultPostMergeReader(externalId: string): Promise<LinearPostMergeObservation> {
-  const data = (await linearGraphqlRequest({
-    operation: "readLinearPostMergeState",
-    query: `query PostMergeState($id: String!) {
-      issue(id: $id) {
-        identifier
-        url
-        state { name type }
-        team { id }
-        attachments(first: 50) { nodes { url } }
-      }
-    }`,
-    variables: { id: externalId },
-    timeoutMs: 15_000,
-  })) as { issue: RawPostMergeIssue | null };
-  if (!data.issue) throw new Error(`Linear issue not found: ${externalId}`);
-  const urls = (data.issue.attachments?.nodes ?? [])
-    .map((n) => n?.url)
-    .filter((u): u is string => typeof u === "string" && u.length > 0);
-  return {
-    identifier: data.issue.identifier ?? null,
-    linearUrl: data.issue.url ?? null,
-    stateName: data.issue.state?.name ?? null,
-    stateType: data.issue.state?.type ?? null,
-    teamId: data.issue.team?.id ?? null,
-    attachmentUrls: urls,
-    prAttached: false,
-    advancedViaState: false,
-  };
-}
-
-let postMergeReader: LinearPostMergeReader = defaultPostMergeReader;
+let postMergeReader: LinearPostMergeReader | null = null;
 
 /** Test hook — inject a fake Linear reader so tests never hit the network. */
 export function setPostMergeReaderForTests(fn: LinearPostMergeReader | null): void {
-  postMergeReader = fn ?? defaultPostMergeReader;
+  postMergeReader = fn;
 }
 
 let readDelaysMs: number[] = LINEAR_POST_MERGE_READ_DELAYS_MS;
@@ -215,20 +184,50 @@ export async function verifyLinearPostMerge(issueId: string): Promise<LinearPost
 
 async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMergeResult> {
   const issue = getIssue(issueId);
-  if (!issue || issue.source !== "linear" || !issue.externalId) {
+  // NOT-1951: the issue's source decides whether this check applies at all.
+  // A source with no readState answers exactly as a non-Linear issue did
+  // before the contract — including the stored reason string.
+  const source = issue ? ticketSourceFor(issue.source) : undefined;
+  if (!issue || !issue.externalId || !source?.readState) {
     return { checked: false, reason: "not a Linear-sourced issue" };
   }
   const linearId = issue.externalId;
   const prUrl = issue.prUrl;
 
-  let observation: LinearPostMergeObservation | null = null;
+  let observation: (PostMergeCheckObservation & { prAttached: boolean; advancedViaState: boolean }) | null =
+    null;
   let readError: string | null = null;
   for (let attempt = 0; attempt < readDelaysMs.length; attempt += 1) {
     if (readDelaysMs[attempt]! > 0) await sleep(readDelaysMs[attempt]!);
     try {
-      const read = await postMergeReader(linearId);
+      let read: PostMergeCheckObservation;
+      if (postMergeReader) {
+        const seam = await postMergeReader(linearId);
+        read = {
+          label: seam.identifier,
+          url: seam.linearUrl,
+          stateName: seam.stateName,
+          stateType: seam.stateType,
+          linkedUrls: seam.attachmentUrls,
+          context: { teamId: seam.teamId },
+        };
+      } else {
+        const state = await source.readState(linearId);
+        if (!state) throw new Error(`ticket not found: ${linearId}`);
+        read = {
+          label: state.label,
+          url: state.url,
+          // Verbatim: the raw observed name/type are stored in the artifact
+          // reads, the stale-action evidence and the notice text exactly as
+          // the source returned them (null stays null, "" stays "").
+          stateName: state.state.name,
+          stateType: state.state.category,
+          linkedUrls: state.linkedUrls,
+          context: state.context,
+        };
+      }
       const advancedViaState = !isStaleStateType(read.stateType);
-      const prAttached = prUrl != null && read.attachmentUrls.includes(prUrl);
+      const prAttached = prUrl != null && read.linkedUrls.includes(prUrl);
       observation = { ...read, prAttached, advancedViaState };
       if (advancedViaState || prAttached) break;
     } catch (err) {
@@ -236,7 +235,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
     }
   }
 
-  const identifier = observation?.identifier ?? issue.externalLabel ?? linearId;
+  const identifier = observation?.label ?? issue.externalLabel ?? linearId;
   const reads = observation
     ? {
         stateName: observation.stateName,
@@ -266,36 +265,31 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
   }
 
   // Stale (or unreadable): the fallback fires only after the integration has
-  // demonstrably not acted — an unreadable issue never reaches the writer.
-  const syncEnabled = getLinearIntakeConfig().syncEnabled && Boolean(process.env.LINEAR_API_KEY);
-  const teamId = observation?.teamId ?? null;
+  // demonstrably not acted — an unreadable issue never reaches the writer
+  // (its context carries no team, so the source refuses as no-team).
+  // NOT-1951: the write itself is the source's markDone; the already-written
+  // guard stays here so a re-run makes no tracker request at all. The
+  // source's refusal reason is recorded verbatim as the fallback outcome.
   let fallback = "skipped" as string;
-  if (syncEnabled && teamId && !fallbackAlreadyWritten(issueId)) {
+  if (fallbackAlreadyWritten(issueId)) {
+    fallback = "already_recorded";
+  } else if (source.markDone) {
     try {
-      const stateId = await resolveCompletedStateId(teamId);
-      if (!stateId) {
-        fallback = "unavailable:no-completed-state";
-      } else {
-        // State first, comment second: a rejected state write then posts no
-        // comment, so re-runs do not stack "marked done" comments that were
-        // never true. (A comment failure after a successful state write still
-        // records `failed:…` and the re-run rewrites the same state —
-        // idempotent — before retrying the comment.)
-        const label = issue.externalLabel ?? identifier;
-        await setLinearIssueState(linearId, stateId);
-        await postLinearIssueComment(linearId, buildDoneComment(label, dealerIssueUrl(issueId), "View issue"));
+      const label = issue.externalLabel ?? identifier;
+      const result = await source.markDone(linearId, {
+        label,
+        comment: buildDoneComment(label, dealerIssueUrl(issueId), "View issue"),
+        context: observation?.context,
+      });
+      if (result.written) {
         fallback = "written";
         dismissOpenStaleAction(issueId, `Dealer fallback advanced Linear ${identifier}; notice cleared.`);
+      } else {
+        fallback = result.reason;
       }
     } catch (err) {
       fallback = `failed:${err instanceof Error ? err.message : String(err)}`;
     }
-  } else if (fallbackAlreadyWritten(issueId)) {
-    fallback = "already_recorded";
-  } else if (!syncEnabled) {
-    fallback = "unavailable:sync-disabled";
-  } else if (!teamId) {
-    fallback = "unavailable:no-team";
   }
 
   let actionId: string | null = null;
@@ -322,7 +316,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
           linearMergeStale: true,
           linearId,
           identifier,
-          linearUrl: observation?.linearUrl ?? null,
+          linearUrl: observation?.url ?? null,
           prUrl,
           observedStateName: observation?.stateName ?? null,
           observedStateType: observation?.stateType ?? null,
