@@ -186,7 +186,7 @@ test("NOT-1939 repair: an untraced request for live run logs (no visual words) i
     fingerprint: "live-orca-run-logs-missing",
     severity: "blocking" as const,
     title: "Provide live Orca run logs",
-    rationale: "Provide live Orca run logs from a live Sessions run; the frozen fixture criteria require none.",
+    rationale: "Provide live Orca run logs from a live Sessions run; the frozen fixture tests require none.",
   };
   const frozen = deriveFrozenBlockersFromReviews(
     [{ round: 1, result: resultWith({ findings: [logsFinding] }) }],
@@ -195,6 +195,23 @@ test("NOT-1939 repair: an untraced request for live run logs (no visual words) i
   assert.deepEqual(frozen.blockers, []);
   const validation = validateFrozenReview(resultWith({ findings: [logsFinding] }), [], {}, TRACE);
   assert.ok(validation.advisoryFingerprints.includes("live-orca-run-logs-missing"));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
+});
+
+test("NOT-1939 repair round 3: a live run-output request stays advisory even when the rationale names the frozen fixture tests", () => {
+  const outputFinding = {
+    fingerprint: "live-orca-run-output-missing",
+    severity: "blocking" as const,
+    title: "Provide live Orca run output",
+    rationale: "The frozen criteria are [agent] fixture tests only; provide the live Orca run output from a real Sessions run.",
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [outputFinding] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers, []);
+  const validation = validateFrozenReview(resultWith({ findings: [outputFinding] }), [], {}, TRACE);
+  assert.ok(validation.advisoryFingerprints.includes("live-orca-run-output-missing"));
   assert.deepEqual(validation.legitimateBlockingFingerprints, []);
 });
 

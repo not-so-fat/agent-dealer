@@ -211,15 +211,17 @@ export function recognizedDealerGate(
 //    videos, transcripts, live-session output — phrased as a supply
 //    request or an absence ("Provide live Orca run logs"). Frozen
 //    criteria that require no such artifact cannot be blocked on it.
-//    Repo-producible artifacts stay code blockers (a missing regression
-//    test, missing CLI/command output — see rendered-ui-routing repair
-//    round 3), as do demonstrated defects in the diff; those block
-//    uncited exactly as before.
+//    Repo-producible artifacts stay code blockers when they are the
+//    artifact asked for (a missing regression test, missing CLI/command
+//    output — see rendered-ui-routing repair round 3), as do demonstrated
+//    defects in the diff; those block uncited exactly as before. The
+//    exemption is scoped to the artifact asked for: merely mentioning
+//    tests elsewhere in the rationale does not rescue a run-log request.
 const EVIDENCE_NOUN_RE = /screenshot|rendered|visual|capture|viewport/i;
 const EVIDENCE_REQUEST_RE =
   /\b(missing|unavailable|pending|needed|needs|need|provide|supply|request|please|without|lack|absent|absence|synthetic|must show|not provided|no usable|no real)\b/i;
 const RUN_ARTIFACT_RE =
-  /\b(logs?|recordings?|videos?|transcripts?|live\s+(run|session|output|demo|demonstration|evidence|logs?)|run\s+logs?|session\s+logs?|terminal\s+(output|transcript|logs?)|console\s+output|screen\s+recordings?)\b/i;
+  /\b(logs?|recordings?|videos?|transcripts?|live\s+(?:\w+\s+){0,3}?(run|session|output|demo|demonstration|evidence|logs?)|run\s+(?:logs?|output|session)|session\s+(?:logs?|output|recordings?)|terminal\s+(output|transcript|logs?)|console\s+output|screen\s+recordings?)\b/i;
 const EVIDENCE_ARTIFACT_RE = /\b(evidence|proof|demonstration|logs?|recordings?|videos?|transcripts?)\b/i;
 const SUPPLY_REQUEST_RE =
   /\b(provide|supply|attach|include|produce|paste|share|upload|record|capture)\w*/i;
@@ -238,17 +240,23 @@ const DEMONSTRATED_DEFECT_RE =
 export function isEvidenceRequestFinding(f: ReviewerFinding): boolean {
   const text = `${f.fingerprint} ${f.title} ${f.rationale}`;
   if (EVIDENCE_NOUN_RE.test(text) && EVIDENCE_REQUEST_RE.test(text)) return true;
-  if (REPO_ARTIFACT_RE.test(text)) return false;
-  const asksForArtifact =
-    (RUN_ARTIFACT_RE.test(text) || EVIDENCE_ARTIFACT_RE.test(text)) &&
-    (SUPPLY_REQUEST_RE.test(text) || ABSENCE_REQUEST_RE.test(text) || EVIDENCE_REQUEST_RE.test(text));
-  if (!asksForArtifact) return false;
+  const requested =
+    SUPPLY_REQUEST_RE.test(text) || ABSENCE_REQUEST_RE.test(text) || EVIDENCE_REQUEST_RE.test(text);
+  if (!requested) return false;
   // A demonstrated defect that merely mentions the artifact ("logs show
   // the handler crashes") keeps blocking; an imperative supply request
   // for the artifact ("provide live run logs") is advice even when it
   // names the failure it wants evidenced.
   if (DEMONSTRATED_DEFECT_RE.test(text) && !SUPPLY_REQUEST_RE.test(text)) return false;
-  return true;
+  // A run-produced artifact (live run logs/output, a recording, a
+  // transcript) is advice regardless of any repo artifact the rationale
+  // also mentions — "the frozen criteria are fixture tests only; provide
+  // live Orca run logs" still asks only for the unproducible artifact.
+  // The repo-artifact exemption below applies when the artifact asked
+  // for IS the repo-producible one (a regression test, CLI output).
+  if (RUN_ARTIFACT_RE.test(text)) return true;
+  if (REPO_ARTIFACT_RE.test(text)) return false;
+  return EVIDENCE_ARTIFACT_RE.test(text);
 }
 
 /**

@@ -2164,7 +2164,7 @@ test("NOT-1939 repair: only blocking finding asks for live Orca run logs (no vis
     fingerprint: "live-orca-run-logs-missing",
     severity: "blocking",
     title: "Provide live Orca run logs",
-    rationale: "Provide live Orca run logs from a live Sessions run.",
+    rationale: "Provide live Orca run logs from a live Sessions run; the frozen criteria are [agent] fixture tests only.",
   }]);
   const frozen = deriveFrozenBlockersFromReviews(
     [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
@@ -2192,7 +2192,7 @@ test("NOT-1939 repair: a criterionRef appending a screenshot demand to a frozen 
     "approved outcome with zero further developer rounds");
 });
 
-test("NOT-1939: an evidence request behind an [operator] criterion is advisory and starts no developer round; the operator gate still holds", () => {
+test("NOT-1939: an evidence request behind an [operator] criterion is advisory and starts no developer round; the operator gate still holds", async () => {
   const outcome = not1939Verdict([{
     fingerprint: "operator-evidence-missing",
     severity: "blocking",
@@ -2207,10 +2207,75 @@ test("NOT-1939: an evidence request behind an [operator] criterion is advisory a
   assert.deepEqual(frozen.blockers, [], "gate-owned evidence is recorded non_blocking (never frozen)");
   assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
     "no developer round starts for gate-owned evidence");
-  // The operator_verification gate source is untouched: the [operator]
-  // criterion still extracts as a gate criterion, so finalize still holds.
+  // The operator_verification gate still holds after approval: advance the
+  // approved head through the real gate entry point finalize calls
+  // (gateOperatorVerification) and assert the hold itself — an open
+  // operator_verification action, the issue parked needs_human — not just
+  // that the criterion extracts.
   const ac = `- [ ] ${NOT1939_AGENT_CRITERION}\n- [ ] ${NOT1939_OPERATOR_CRITERION}\n  Evidence: operator runs the live check`;
   assert.deepEqual(extractOperatorCriteria(ac).map((c) => c.text), [NOT1939_OPERATOR_CRITERION]);
+  process.env.AGENT_DEALER_HOME ??= mkdtempSync(path.join(os.tmpdir(), "dealer-not1939-"));
+  const db = (await import("../db/index.js")) as any;
+  db.migrate();
+  const { BUILTIN_AGENT_CLAUDE_ID, BUILTIN_AGENT_CURSOR_ID } = await import("@agent-dealer/shared");
+  const issues = (await import("../repository/issues.js")) as any;
+  const humanActions = (await import("../repository/human-actions.js")) as any;
+  const commands = (await import("./commands.js")) as any;
+  const autoMerge = (await import("./auto-merge.js")) as any;
+  const issueId = issues.createIssue({
+    title: "NOT-1939 operator hold fixture",
+    description: "d",
+    acceptanceCriteria: ac,
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    baseBranch: "main",
+    maxReviewRounds: 3,
+    maxInfraAttempts: 3,
+    autoMerge: true,
+    source: "manual",
+  }).id;
+  try {
+    assert.equal(commands.startWorkflow(issueId).ok, true);
+    issues.transitionIssue(issueId, "reviewing", { currentOwner: "system", currentIntent: "test" });
+    issues.transitionIssue(issueId, "final_review", {
+      currentOwner: "system",
+      currentIntent: "test",
+      headSha: PINNED_HEAD,
+      baseSha: "b",
+    });
+    const held = autoMerge.gateOperatorVerification(issueId);
+    assert.ok(held, "the operator gate must hold the approved head");
+    assert.equal(held.issueStatus, "needs_human");
+    assert.ok(held.humanActionId, "the hold carries its operator_verification action");
+    assert.equal(issues.getIssue(issueId)!.status, "needs_human");
+    const open = humanActions
+      .listHumanActionsForIssue(issueId)
+      .filter((a: any) => a.actionType === "operator_verification" && a.status === "open");
+    assert.equal(open.length, 1, "exactly one open operator_verification hold");
+    const evidence = JSON.parse(open[0]!.evidenceJson!) as {
+      operatorVerification: { headSha: string; criteria: Array<{ text: string }> };
+    };
+    assert.equal(evidence.operatorVerification.headSha, PINNED_HEAD);
+    assert.deepEqual(
+      evidence.operatorVerification.criteria.map((c) => c.text),
+      [NOT1939_OPERATOR_CRITERION],
+      "the hold names the [operator] criterion the advisory finding pointed at"
+    );
+  } finally {
+    // FK enforcement would need every referencing table enumerated; this
+    // fixture issue is unique to this test, so clean it up with FKs paused.
+    db.getDb().exec(`
+      PRAGMA foreign_keys = OFF;
+      DELETE FROM human_actions WHERE issue_id = '${issueId}';
+      DELETE FROM workflow_events WHERE issue_id = '${issueId}';
+      DELETE FROM work_items WHERE issue_id = '${issueId}';
+      DELETE FROM queue_entries WHERE issue_id = '${issueId}';
+      DELETE FROM workflow_instances WHERE issue_id = '${issueId}';
+      DELETE FROM issues WHERE id = '${issueId}';
+      PRAGMA foreign_keys = ON;
+    `);
+  }
 });
 
 test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still blocks", () => {
