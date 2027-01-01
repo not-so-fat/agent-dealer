@@ -55,9 +55,11 @@ const {
   admissionLimitOptions,
   workerSpawnCeiling,
 } = await import("../repository/admission-settings.js");
-const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
-  "./dependencies.js"
-);
+const {
+  setBlockersProviderForTests,
+  setLinearBlockerFetcherForTests,
+  resetDependenciesForTests,
+} = await import("./dependencies.js");
 const { setPrStateReaderForTests, resetExternalMergeForTests } = await import(
   "./external-merge.js"
 );
@@ -2135,4 +2137,74 @@ test("NOT-1816: a stale warning past the slot-filling entry is still reconciled 
     "A's obsolete warning is resolved even though the walk stopped at X"
   );
   assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings for A after the tick");
+});
+
+// NOT-1816 (cache-seam regression): the provider-injected tests above cannot
+// see the production 60s TTL cache in `blockersFor`. Through the
+// cache-preserving fetcher seam, a Linear change made just after a fetch —
+// replacing canceled B with active C, then marking C Done — must still be
+// seen on the next admission tick, while an ordinary tick with no dead
+// blocker and no open warning keeps serving the cache.
+test("NOT-1816: through the TTL cache, replacing B with C then marking C Done releases A on the next tick", async () => {
+  const bExternalId = "lin-1816-cache-b";
+  const cExternalId = "lin-1816-cache-c";
+  const aExternalId = "lin-1816-cache-a";
+  const b = linearIssue("1816cache-b", bExternalId);
+  setIssueStatusRaw(b.id, "closed");
+  const c = linearIssue("1816cache-c", cExternalId);
+  const a = linearIssue("1816cache-a", aExternalId);
+  enqueueIssue(a.id);
+
+  let declared: Array<{ id: string; identifier: string; stateName: string; stateType: string }> = [
+    { id: bExternalId, identifier: "NOT-1816B", stateName: "Canceled", stateType: "canceled" },
+  ];
+  const fetches: string[][] = [];
+  setLinearBlockerFetcherForTests(async (ids) => {
+    fetches.push([...ids]);
+    return new Map(ids.map((id) => [id, id === aExternalId ? declared : []]));
+  });
+
+  // First tick fetches and caches B; A parks with one warning naming B.
+  assert.equal(await admitNext(), null);
+  assert.deepEqual(fetches, [[aExternalId]], "first tick fetches A's blockers once");
+  const opened = openDeadBlockerActions(a.id);
+  assert.equal(opened.length, 1);
+  assert.match(opened[0]!.reason, /NOT-1816B/);
+
+  // Linear replaces canceled B with active C just after that fetch. The very
+  // next tick — well inside the 60s TTL — must re-fetch A, resolve B's
+  // warning, and keep A waiting on C instead of serving cached B.
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "In Progress", stateType: "started" },
+  ];
+  assert.equal(await admitNext(), null, "A still waits on C");
+  assert.deepEqual(
+    fetches,
+    [[aExternalId], [aExternalId]],
+    "the tick after B was replaced re-fetches despite the unexpired TTL cache"
+  );
+  assert.equal(
+    listHumanActionsForIssue(a.id).find((x) => x.id === opened[0]!.id)?.status,
+    "resolved",
+    "B's original action is resolved through the cache seam"
+  );
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings while waiting on C");
+  assert.match(getQueuedEntryForIssue(a.id)?.waitReason ?? "", /Blocked by NOT-1816C/);
+
+  // A repeat tick with C simply active serves the cache again: no re-fetch,
+  // and B's warning never reopens.
+  assert.equal(await admitNext(), null, "A stays queued on active C");
+  assert.equal(fetches.length, 2, "no re-fetch while C is ordinary active work");
+  assert.equal(openDeadBlockerActions(a.id).length, 0);
+  assert.equal(listHumanActionsForIssue(a.id).length, 1, "no new action for the replaced blocker");
+
+  // C ends closed in Dealer and Linear marks it Done just after the last
+  // fetch: the next tick re-fetches and admits A (closed-blocker Done rule).
+  setIssueStatusRaw(c.id, "closed");
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "Done", stateType: "completed" },
+  ];
+  assert.equal((await admitNext())?.issueId, a.id, "A is admitted when C is Done");
+  assert.equal(getIssue(a.id)!.status, "developing");
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings after admission");
 });

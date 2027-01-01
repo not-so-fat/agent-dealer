@@ -50,6 +50,7 @@ import {
 import {
   blockerSnapshotFor,
   blockerUnavailableReason,
+  cachedBlockersFor,
   closedBlockerPassesNeedingMergeRecheck,
   deadBlockers,
   DEPENDENCY_STATE_UNAVAILABLE,
@@ -858,6 +859,41 @@ export function ensureDeadBlockerAction(
   }
 }
 
+/**
+ * NOT-1816: Linear ids whose blocker facts this tick must re-fetch instead of
+ * serving from the 60s TTL cache. The cache otherwise defeats the closed-
+ * blocker recheck on the production path: a relation replaced (B → C) or a
+ * closed blocker marked Done just after a fetch would stay invisible until
+ * the entry aged out, and the warning reconciliation below would keep
+ * rendering the old facts. The refresh population is exactly the dependents
+ * whose outcome can turn on current facts:
+ *
+ * - an open `blocked_by_closed_blocker` warning — it may now be obsolete
+ *   (blocker replaced, Done, or externally merged) and must be resolvable on
+ *   this tick, not up to a minute from now; or
+ * - a cached snapshot still naming a dead closed blocker — the same facts
+ *   `deadBlockers` would render this tick, including a blocker whose dealer
+ *   pass closed locally since the fetch.
+ *
+ * Every other queued issue keeps the TTL cache (and the failure backoff
+ * still bounds forced fetches), so ordinary ticks cost no extra Linear
+ * traffic. The fresh result re-caches, so a dependent leaves this population
+ * the tick its blocker stops being dead.
+ */
+function blockerRefreshIdsForAdmission(issues: Issue[]): ReadonlySet<string> {
+  const refresh = new Set<string>();
+  for (const issue of issues) {
+    if (!isDependencyTracked(issue)) continue;
+    if (findOpenHumanAction(issue.id, "blocked_by_closed_blocker")) {
+      refresh.add(issue.externalId);
+      continue;
+    }
+    const cached = cachedBlockersFor(issue.externalId);
+    if (cached && deadBlockers(cached).length > 0) refresh.add(issue.externalId);
+  }
+  return refresh;
+}
+
 function blockedByDependency(issue: Issue, ctx: EligibilityContext): EligibilityResult {
   if (!isDependencyTracked(issue)) return { ok: true };
   const blockers = ctx.blockers.get(issue.externalId);
@@ -966,7 +1002,11 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
     const fullIssues = fullEntries
       .map((entry) => getIssue(entry.issueId))
       .filter((issue): issue is Issue => issue !== null);
-    const fullBlockers = await blockerSnapshotFor(fullIssues);
+    const fullBlockers = await blockerSnapshotFor(fullIssues, {
+      // NOT-1816: dead-blocker dependents re-fetch current Linear facts this
+      // tick instead of rendering the TTL cache (see the helper above).
+      forceRefreshExternalIds: blockerRefreshIdsForAdmission(fullIssues),
+    });
     // NOT-1816: the full tick recomputes closed-blocker satisfaction too, so a
     // stale warning clears (and the composed reason drops the satisfied
     // blocker) even while the system is full.
@@ -1010,7 +1050,13 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
     .filter((issue): issue is Issue => issue !== null);
   const [deckOnline, blockers] = await Promise.all([
     checkAgentDeckHealth(),
-    blockerSnapshotFor(queuedIssues),
+    // NOT-1816: force-refresh the dead-blocker population (open warning or a
+    // cached dead closed blocker) so this tick's verdict and reconciliation
+    // read current Linear relations/states, not the 60s TTL cache; all other
+    // queued issues keep the cache. See `blockerRefreshIdsForAdmission`.
+    blockerSnapshotFor(queuedIssues, {
+      forceRefreshExternalIds: blockerRefreshIdsForAdmission(queuedIssues),
+    }),
   ]);
   // NOT-1816: recheck closed blockers' linked PRs against current GitHub state
   // once per tick, so the verdict and the warning reconciliation below read

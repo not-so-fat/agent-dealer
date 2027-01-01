@@ -38,6 +38,20 @@ export type BlockersProvider = (issues: Issue[]) => Promise<BlockerSnapshot>;
 /** Fetch the whole batch, not one call per queued entry. */
 export type LinearBlockerFetcher = (issueIds: string[]) => Promise<Map<string, BlockerState[]>>;
 
+/**
+ * NOT-1816: per-call cache bypass for named Linear issue ids. Admission asks
+ * for a re-fetch of exactly the dependents whose closed-blocker verdict or
+ * warning reconciliation depends on *current* Linear facts (an open
+ * `blocked_by_closed_blocker` warning, or a cached snapshot still naming a
+ * dead closed blocker) — everyone else keeps the TTL cache, so the rate-limit
+ * posture above is unchanged. Forced ids still respect the failure backoff
+ * and in-flight guard in `blockersFor`; an injected test provider is always
+ * current and ignores the option.
+ */
+export interface BlockerSnapshotOptions {
+  forceRefreshExternalIds?: ReadonlySet<string>;
+}
+
 const EMPTY_SNAPSHOT: BlockerSnapshot = new Map();
 
 const DEFAULT_CACHE_TTL_MS = 60_000;
@@ -124,6 +138,23 @@ export function resetDependenciesForTests(): void {
   clearBlockerCacheForTests();
 }
 
+/**
+ * NOT-1816: TTL-respecting peek at the cached blockers for one Linear issue
+ * id — `null` when absent or expired. Never fetches and never serves as a
+ * snapshot: admission uses it only to decide which ids must be force-refreshed
+ * this tick (a cached snapshot still naming a dead closed blocker), so the
+ * decision rests on the same facts a cached tick would have rendered.
+ */
+export function cachedBlockersFor(externalId: string): BlockerState[] | null {
+  const hit = cache.get(externalId);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= cacheTtlMs) {
+    cache.delete(externalId);
+    return null;
+  }
+  return hit.blockers;
+}
+
 /** Only a Linear-sourced issue carries declared dependencies; manual issues are a no-op. */
 export function isDependencyTracked(issue: Issue): issue is Issue & { externalId: string } {
   return issue.source === "linear" && Boolean(issue.externalId);
@@ -137,7 +168,10 @@ export function isDependencyTracked(issue: Issue): issue is Issue & { externalId
  * refresh fails — a dependency declared *during* a Linear outage would otherwise be
  * invisible for as long as the outage lasts, which is exactly the doomed run this prevents.
  */
-export async function blockersFor(issues: Issue[]): Promise<BlockerSnapshot> {
+export async function blockersFor(
+  issues: Issue[],
+  opts?: BlockerSnapshotOptions
+): Promise<BlockerSnapshot> {
   const ids = [...new Set(issues.filter(isDependencyTracked).map((i) => i.externalId))];
   const snapshot = new Map<string, BlockerState[]>();
   const now = Date.now();
@@ -149,7 +183,10 @@ export async function blockersFor(issues: Issue[]): Promise<BlockerSnapshot> {
 
   for (const id of ids) {
     const hit = cache.get(id);
-    if (hit) snapshot.set(id, hit.blockers);
+    // NOT-1816: a forced id is re-fetched even inside its TTL; the fresh
+    // result below re-caches it, so the bypass costs one query per tick for
+    // that id only, never a permanently uncached entry.
+    if (hit && !opts?.forceRefreshExternalIds?.has(id)) snapshot.set(id, hit.blockers);
     else stale.push(id);
   }
   if (stale.length === 0) return snapshot;
@@ -241,13 +278,19 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
  * NOT-921: full-capacity ticks fetch too, so a blocked issue queued while full still names
  * its unresolved identifiers alongside the slot part.
  */
-export async function blockerSnapshotFor(issues: Issue[]): Promise<BlockerSnapshot> {
+export async function blockerSnapshotFor(
+  issues: Issue[],
+  opts?: BlockerSnapshotOptions
+): Promise<BlockerSnapshot> {
   const tracked = issues.filter(isDependencyTracked);
   if (tracked.length === 0) return EMPTY_SNAPSHOT;
   try {
     // Backstop over the batch's own bound, so an injected provider cannot stall the tick either.
+    // NOT-1816: the force-refresh option applies to the default (caching)
+    // provider only; an injected provider reads current facts by construction.
+    const provider = blockersProvider ?? ((trackedIssues: Issue[]) => blockersFor(trackedIssues, opts));
     const snapshot = await withTimeout(
-      (blockersProvider ?? blockersFor)(tracked),
+      provider(tracked),
       fetchTimeoutMs + 2 * TIMEOUT_GRACE_MS
     );
     lastUnavailableReason = null;
