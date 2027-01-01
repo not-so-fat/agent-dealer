@@ -45,11 +45,38 @@ export interface TicketReadResult {
   description: string | null;
 }
 
+/**
+ * One declared blocker of a ticket, as served by the ticket's own source.
+ * `sourceKind` is the serving source's `kind` (the stored `issue.source`
+ * value), so Dealer-pass lookups resolve the blocker against its own source
+ * instead of naming a tracker at the call site.
+ */
+export interface Blocker {
+  /** Tracker-side ticket id — joins to `issues.external_id` within `sourceKind`. Empty when unreadable. */
+  id: string;
+  /** Human label the operator sees in a wait reason, e.g. `NOT-123`. */
+  identifier: string;
+  /** Workflow state name, e.g. `In Progress`. */
+  stateName: string;
+  /** Workflow state type: triage | backlog | unstarted | started | completed | canceled. */
+  stateType: string;
+  /** The `kind` of the source that served this blocker. */
+  sourceKind: string;
+}
+
 export interface TicketSource {
   /** The value stored in `issue.source`. */
   kind: string;
   /** Operator-facing tracker name ("Linear"); later tickets build messages from it. */
   displayName: string;
+  /**
+   * Declared blockers per ticket id, in one batched call. Ids the source
+   * does not return are "unknown", never "none" — callers fail closed on a
+   * missing key. Absent entirely when the source carries no declared
+   * dependencies (its issues are then never dependency-tracked). Failures
+   * are thrown as {@link TicketSourceError}.
+   */
+  blockers?(ids: string[]): Promise<Map<string, Blocker[]>>;
   /**
    * Pure linking decision — no network, same answer on every machine that
    * reads the same row. The branch a tracker-linked issue is published on
@@ -104,6 +131,7 @@ export type TicketSourceErrorCode =
   | "unauthorized"
   | "not_found"
   | "rate_limited"
+  | "timeout"
   | "unavailable";
 
 /**
@@ -111,8 +139,9 @@ export type TicketSourceErrorCode =
  * `kind`/`displayName` plus these fields instead of each tracker's error
  * types. The three optional fields carry what today's Linear wording uses
  * (`coordinator/dependencies.ts` — HTTP status, retry delay, remaining
- * request budget), so a code alone is not enough. Nothing throws this yet
- * in NOT-1950; later tickets' tracker calls will.
+ * request budget), so a code alone is not enough. Tracker calls (the
+ * Linear `blockers` read, NOT-1952) throw this instead of their tracker's
+ * own error types.
  */
 export class TicketSourceError extends Error {
   readonly kind: string;

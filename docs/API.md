@@ -1,6 +1,6 @@
 # Dealer API reference: guidance and human-action resolution (NOT-575)
 
-See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries and interfaces.
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for current boundaries and interfaces, and [CONTEXT.md](../CONTEXT.md) for what each issue status and human-action type means and who acts first ([issue statuses](../CONTEXT.md#issue-statuses), [human-action types](../CONTEXT.md#human-action-types), [hold](../CONTEXT.md#hold), [parked](../CONTEXT.md#parked), [closed unmerged](../CONTEXT.md#closed-unmerged), [queued](../CONTEXT.md#queued)). This file documents choices and effects; it does not redefine those terms.
 
 The two operator-facing writes the dashboard, the CLI, and coding agents use
 to steer a running issue. Payload shapes are validated at runtime: a wrong
@@ -64,6 +64,8 @@ validates against the same per-type lists, so an unknown option is a `400`
 with the action type named, never a silent mis-resolve.)
 
 ### Valid choices per action type
+
+What each action type means and who acts first is defined in [CONTEXT.md](../CONTEXT.md#human-action-types); the table below stays the source for valid choices, note rules, and effects only.
 
 | Action type | Valid `choice` values | `note` | Outcome |
 |-------------|----------------------|--------|---------|
@@ -166,7 +168,7 @@ Notes on the table:
   failure recorded on it — so the operator retries the sync or the merge —
   not a repair round.
 - A `close` on an issue whose PR is merged on GitHub lands as `done` (the
-  code is on the base branch), not `closed`.
+  code is on the base branch), not `closed` — see [issue statuses](../CONTEXT.md#issue-statuses) and [closed unmerged](../CONTEXT.md#closed-unmerged) in CONTEXT.md.
 
 ## POST /api/landings — hand a PR to the one merge lane (NOT-1739)
 
@@ -195,7 +197,7 @@ required checks on the synced head, and merges pinned to that head.
 Refusals create no issue and push nothing: a closed or merged PR answers
 `409`; a live head different from `expectedHeadSha` answers `409` naming
 both SHAs; an unresolvable repository answers `422`. A conflicting sync on
-a landing holds on `needs_human` naming the conflicting files and pushes
+a landing holds on `needs_human` (a [hold](../CONTEXT.md#hold) in CONTEXT.md) naming the conflicting files and pushes
 nothing (no repair round is queued for a landing); failed checks on a
 synced landing head likewise hold instead of queueing a repair round.
 
@@ -297,7 +299,7 @@ env vars, never values).
 
 ```json
 [
-  { "kind": "linear", "displayName": "Linear", "configured": true, "capabilities": ["link", "readState", "markDone"] },
+  { "kind": "linear", "displayName": "Linear", "configured": true, "capabilities": ["link", "blockers", "readState", "markDone"] },
   { "kind": "external", "displayName": "External", "configured": true, "capabilities": ["link"] },
   { "kind": "itsaplan", "displayName": "It's a Plan", "configured": false, "capabilities": ["link", "read", "readState", "markDone"], "reason": "not_configured" }
 ]

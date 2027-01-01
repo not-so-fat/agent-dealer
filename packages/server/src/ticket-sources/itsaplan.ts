@@ -369,6 +369,7 @@ export function createItsaplanTicketSource(
           // markDone refuses without `stateResolved: true` regardless.
           completedColumnId: stateResolved ? completedColumnIdOf(project) : null,
           stateResolved,
+          stateCategory: stateResolved ? rawStateType : null,
         },
       };
     },
@@ -390,15 +391,26 @@ export function createItsaplanTicketSource(
         throw err;
       }
       const context = input.context as
-        | { completedColumnId?: unknown; projectKey?: unknown; stateResolved?: unknown }
+        | { completedColumnId?: unknown; projectKey?: unknown; stateResolved?: unknown; stateCategory?: unknown }
         | undefined;
       let completedColumnId: string | number | null;
-      if (context && "completedColumnId" in context) {
+      if (context && ("completedColumnId" in context || "stateResolved" in context || "stateCategory" in context)) {
         // Defense in depth: a context from an unresolved readState (the
         // ticket's column matched no project column, or carried no known
         // category) must never permit the write, even if it happens to
-        // carry a completed column id.
+        // carry a completed column id. The same applies when the resolved
+        // category is already advanced (started/completed/canceled): the
+        // tracker's integration has demonstrably acted, so Done is never
+        // written over it.
         if (context.stateResolved !== true) {
+          return { written: false, reason: "unavailable:state-unresolved" };
+        }
+        if (typeof context.stateCategory === "string") {
+          const category = context.stateCategory.toLowerCase();
+          if (category !== "backlog" && category !== "unstarted") {
+            return { written: false, reason: "unavailable:state-not-stale" };
+          }
+        } else if (context.stateCategory === null) {
           return { written: false, reason: "unavailable:state-unresolved" };
         }
         completedColumnId =
