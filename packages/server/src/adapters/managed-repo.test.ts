@@ -110,6 +110,21 @@ function gitOut(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
+/**
+ * Run the maintenance path Dealer uses on a managed clone. On the pre-fix
+ * code there was no Dealer maintenance entry point — automatic gc could
+ * repack the clone at any time — so fall back to the raw `git gc` that
+ * auto-gc ran. `--prune=now` forces gc's repack/prune walks to run during
+ * the test instead of deferring them behind the 2-week grace period.
+ */
+async function runDealerMaintenance(dest: string): Promise<void> {
+  if (typeof maintainManagedClone === "function") {
+    await maintainManagedClone(dest);
+    return;
+  }
+  execFileSync("git", ["gc", "--prune=now"], { cwd: dest });
+}
+
 test("partial clone: a local commit parented by a fetched promisor child survives Dealer maintenance, and auto-gc is off", async () => {
   const bare = initBareOriginWithMain();
   const resolved = await ensureIssueRepoCheckout("test-org/partial-app", {
@@ -117,8 +132,6 @@ test("partial clone: a local commit parented by a fetched promisor child survive
   });
   assert.equal(resolved.kind, "managed");
   const dest = resolved.repoPath;
-  assert.equal(gitOut(dest, "config", "--get", "gc.auto"), "0");
-  assert.equal(gitOut(dest, "config", "--get", "maintenance.auto"), "false");
   // The clone really is partial (promisor remote), like the managed cache clone.
   assert.match(gitOut(dest, "config", "--get", "remote.origin.promisor"), /^true$/);
 
@@ -130,6 +143,9 @@ test("partial clone: a local commit parented by a fetched promisor child survive
   gitOut(dest, "commit", "-m", "local commit");
   const localSha = gitOut(dest, "rev-parse", "HEAD");
   gitOut(dest, "push", "-q", "origin", `HEAD:refs/heads/feature`);
+  // Pack the local commit (the incident cache clone held thousands of packs;
+  // a merely loose commit is not put at risk by repack the same way).
+  gitOut(dest, "repack", "-a", "-d", "-q");
 
   // A fetched child commit of that local commit (made in a second clone, pushed to origin).
   const other = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-other-"));
@@ -150,8 +166,25 @@ test("partial clone: a local commit parented by a fetched promisor child survive
   gitOut(dest, "fetch", "-q", "origin", "feature");
   gitOut(dest, "update-ref", "refs/heads/feature", childSha);
   assert.equal(gitOut(dest, "rev-parse", "refs/heads/feature^"), localSha);
+  // Isolate the incident shape: no other ref, reflog, or FETCH_HEAD may keep
+  // the local commit reachable, and origin no longer has it anywhere.
+  gitOut(dest, "update-ref", "refs/heads/main", "origin/main");
+  gitOut(dest, "update-ref", "-d", "refs/remotes/origin/feature");
+  execFileSync("git", ["-C", bare, "update-ref", "-d", "refs/heads/feature"]);
+  fs.rmSync(path.join(dest, ".git", "FETCH_HEAD"), { force: true });
+  gitOut(dest, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all");
 
-  await maintainManagedClone(dest);
+  // Run Dealer maintenance, capturing (not hiding) a failure: on git 2.43
+  // without the fix, raw gc dies here with `Could not read <localSha>` /
+  // `fatal: unable to parse commit <localSha>` — the incident's steady-state
+  // symptom — instead of completing.
+  let maintenanceError: string | null = null;
+  try {
+    await runDealerMaintenance(dest);
+  } catch (err) {
+    const e = err as { stderr?: Buffer | string; message?: string };
+    maintenanceError = (e.stderr?.toString() ?? e.message ?? String(err)).trim();
+  }
 
   // Both walks the incident broke must exit 0 and still reach the local commit.
   const all = gitOut(dest, "rev-list", "--all", "--reflog");
@@ -163,6 +196,16 @@ test("partial clone: a local commit parented by a fetched promisor child survive
     "rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--exclude-promisor-objects"
   );
   assert.equal(gitOut(dest, "cat-file", "-t", localSha), "commit");
+  assert.equal(
+    maintenanceError,
+    null,
+    `Dealer maintenance must succeed on the parent-of-promisor shape, got: ${maintenanceError}`
+  );
+
+  // Auto-gc is off in the managed clone (asserted last so a pre-fix failure
+  // above reaches the fixture and the walks first).
+  assert.equal(gitOut(dest, "config", "--get", "gc.auto"), "0");
+  assert.equal(gitOut(dest, "config", "--get", "maintenance.auto"), "false");
 });
 
 test("existing managed clone gets gc.auto=0 / maintenance.auto=false on next use, no manual step", async () => {
@@ -183,4 +226,58 @@ test("existing managed clone gets gc.auto=0 / maintenance.auto=false on next use
   // The standalone applicator is idempotent on the same clone.
   await applyManagedCloneGcSafety(classified.repoPath);
   assert.equal(gitOut(classified.repoPath, "config", "--get", "gc.auto"), "0");
+});
+
+test("partial-clone detection failure: maintenance runs no gc when clone kind cannot be established", async () => {
+  const bare = initBareOriginWithMain();
+  const resolved = await ensureIssueRepoCheckout("test-org/unknown-kind-app", {
+    cloneUrlOverride: `file://${bare}`,
+  });
+  assert.equal(resolved.kind, "managed");
+  const dest = resolved.repoPath;
+
+  // A fresh loose object: a repacking gc would pack it away (loose file
+  // gone); prune-only maintenance leaves fresh loose objects alone.
+  gitOut(dest, "config", "user.email", "test@example.com");
+  gitOut(dest, "config", "user.name", "Test");
+  const tree = gitOut(dest, "rev-parse", "HEAD^{tree}");
+  const probe = gitOut(dest, "commit-tree", tree, "-m", "probe");
+  const probeFile = path.join(dest, ".git", "objects", probe.slice(0, 2), probe.slice(2));
+  assert.ok(fs.existsSync(probeFile), "probe object starts loose");
+
+  // A git shim that delegates everything to the real git except the
+  // promisor config query, which fails with a non-(exit 1) error — so clone
+  // kind cannot be established (distinct from "no promisor key", exit 1).
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-git-shim-"));
+  const shimPath = path.join(shimDir, "git");
+  fs.writeFileSync(
+    shimPath,
+    [
+      "#!/bin/sh",
+      'for a in "$@"; do',
+      '  if [ "$a" = "--get-regexp" ]; then',
+      '    echo "fatal: simulated config query failure" >&2',
+      "    exit 128",
+      "  fi",
+      "done",
+      `exec "${realGit}" "$@"`,
+      "",
+    ].join("\n")
+  );
+  fs.chmodSync(shimPath, 0o755);
+
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${savedPath ?? ""}`;
+  try {
+    await runDealerMaintenance(dest);
+  } finally {
+    process.env.PATH = savedPath;
+  }
+
+  assert.ok(
+    fs.existsSync(probeFile),
+    "no gc may run when clone kind is unknown — the loose probe would have been packed away"
+  );
+  assert.equal(gitOut(dest, "cat-file", "-t", probe), "commit");
 });
