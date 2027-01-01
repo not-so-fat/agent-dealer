@@ -14,7 +14,7 @@ process.env.AGENT_DEALER_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-ad
 
 const { migrate, getDb } = await import("../db/index.js");
 const { createAgent } = await import("../repository/agents.js");
-const { createIssue, getIssue, updateIssue } = await import("../repository/issues.js");
+const { createIssue, getIssue, recordIssuePublication, updateIssue } = await import("../repository/issues.js");
 const { listHumanActionsForIssue } = await import("../repository/human-actions.js");
 const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
 const { recordRuntimeAvailability, clearAllRuntimeAvailability } = await import(
@@ -55,8 +55,13 @@ const {
   admissionLimitOptions,
   workerSpawnCeiling,
 } = await import("../repository/admission-settings.js");
-const { setBlockersProviderForTests, resetDependenciesForTests } = await import(
-  "./dependencies.js"
+const {
+  setBlockersProviderForTests,
+  setLinearBlockerFetcherForTests,
+  resetDependenciesForTests,
+} = await import("./dependencies.js");
+const { setPrStateReaderForTests, resetExternalMergeForTests } = await import(
+  "./external-merge.js"
 );
 const {
   setLiveProbeForTests,
@@ -112,6 +117,7 @@ afterEach(() => {
   resetCapacityPolicyForTests();
   resetEligibilityRulesForTests();
   resetDependenciesForTests();
+  resetExternalMergeForTests();
   setLiveProbeForTests(null);
   resetLiveProbeStateForTests();
   getDb().prepare("DELETE FROM intake_settings WHERE key = 'admission.maxActiveIssues'").run();
@@ -1865,4 +1871,394 @@ test("no Runner capacity gate: owner WIP and stored caps alone bound admission",
     if (priorRunnerEnv === undefined) delete process.env.AGENT_DEALER_RUNNER_ENABLED;
     else process.env.AGENT_DEALER_RUNNER_ENABLED = priorRunnerEnv;
   }
+});
+
+// ---------------------------------------------------------------------------
+// NOT-1816: recheck closed blockers at admission and clear stale warnings.
+// A blocker Dealer recorded `closed` while its PR merged outside Dealer (or
+// Linear moved it to Done) must release its dependent on the next tick; a
+// warning naming a blocker Linear no longer declares must be resolved; a
+// genuinely dead blocker keeps exactly one warning.
+// ---------------------------------------------------------------------------
+
+function setIssueStatusRaw(issueId: string, status: string): void {
+  getDb().prepare("UPDATE issues SET status = ? WHERE id = ?").run(status, issueId);
+}
+
+function openDeadBlockerActions(issueId: string) {
+  return listHumanActionsForIssue(issueId).filter(
+    (a) => a.actionType === "blocked_by_closed_blocker" && a.status === "open"
+  );
+}
+
+/**
+ * One closed-blocker fixture: B is a dealer issue ending `closed`, A is its
+ * queued Linear dependent. `world` is what the next tick observes — the
+ * Linear blocker state and the recorded PR's GitHub state — flipped between
+ * ticks to prove admission re-reads current facts, not a historical pass.
+ */
+function closedBlockerFixture(suffix: string) {
+  const blockerExternalId = `lin-1816-b-${suffix}`;
+  const dependentExternalId = `lin-1816-a-${suffix}`;
+  const blockerIssue = linearIssue(`1816b-${suffix}`, blockerExternalId);
+  recordIssuePublication(blockerIssue.id, { branch: "not-1816-blocker", prNumber: 42 });
+  setIssueStatusRaw(blockerIssue.id, "closed");
+  const dependent = linearIssue(`1816a-${suffix}`, dependentExternalId);
+  enqueueIssue(dependent.id);
+
+  const world = {
+    stateName: "In Progress",
+    stateType: "started",
+    prState: "OPEN",
+  };
+  setPrStateReaderForTests(async () => world.prState);
+  setBlockersProviderForTests(
+    async (issues) =>
+      new Map(
+        issues.map((i) => [
+          i.externalId!,
+          i.externalId === dependentExternalId
+            ? [
+                {
+                  id: blockerExternalId,
+                  identifier: "NOT-1816B",
+                  stateName: world.stateName,
+                  stateType: world.stateType,
+                },
+              ]
+            : [],
+        ])
+      )
+  );
+  return { blockerIssue, dependent, world };
+}
+
+test("NOT-1816: a closed blocker whose linked PR merged outside Dealer admits the dependent and resolves the warning", async () => {
+  const { dependent, world } = closedBlockerFixture("merged");
+
+  // First tick: B is closed, its PR is still open — genuinely dead for now.
+  assert.equal(await admitNext(), null);
+  const opened = openDeadBlockerActions(dependent.id);
+  assert.equal(opened.length, 1, "the dead blocker raises one warning");
+  assert.match(opened[0]!.reason, /NOT-1816B/);
+
+  // The PR lands outside Dealer (Linear still says In Progress); next tick
+  // rechecks the recorded PR and admits A, resolving the stale warning.
+  world.prState = "MERGED";
+  assert.equal((await admitNext())?.issueId, dependent.id);
+  assert.equal(getIssue(dependent.id)!.status, "developing");
+  assert.equal(openDeadBlockerActions(dependent.id).length, 0, "zero open warnings after admission");
+  assert.equal(
+    listHumanActionsForIssue(dependent.id).find((a) => a.id === opened[0]!.id)?.status,
+    "resolved",
+    "the original warning is resolved, not just hidden"
+  );
+});
+
+test("NOT-1816: a closed blocker marked Done in Linear admits the dependent and resolves the warning", async () => {
+  const { dependent, world } = closedBlockerFixture("done");
+
+  assert.equal(await admitNext(), null);
+  const opened = openDeadBlockerActions(dependent.id);
+  assert.equal(opened.length, 1, "the dead blocker raises one warning");
+
+  // Linear moves B to Done while its PR is still recorded OPEN (unmerged per
+  // GitHub); for an already-closed blocker that Done alone releases A.
+  world.stateName = "Done";
+  world.stateType = "completed";
+  assert.equal((await admitNext())?.issueId, dependent.id);
+  assert.equal(getIssue(dependent.id)!.status, "developing");
+  assert.equal(openDeadBlockerActions(dependent.id).length, 0, "zero open warnings after admission");
+  assert.equal(
+    listHumanActionsForIssue(dependent.id).find((a) => a.id === opened[0]!.id)?.status,
+    "resolved",
+    "the original warning is resolved, not just hidden"
+  );
+});
+
+test("NOT-1816: a closed blocker with both an external merge and Linear Done admits the dependent and resolves the warning", async () => {
+  const { dependent, world } = closedBlockerFixture("both");
+
+  assert.equal(await admitNext(), null);
+  const opened = openDeadBlockerActions(dependent.id);
+  assert.equal(opened.length, 1, "the dead blocker raises one warning");
+
+  world.prState = "MERGED";
+  world.stateName = "Done";
+  world.stateType = "completed";
+  assert.equal((await admitNext())?.issueId, dependent.id);
+  assert.equal(getIssue(dependent.id)!.status, "developing");
+  assert.equal(openDeadBlockerActions(dependent.id).length, 0, "zero open warnings after admission");
+  assert.equal(
+    listHumanActionsForIssue(dependent.id).find((a) => a.id === opened[0]!.id)?.status,
+    "resolved",
+    "the original warning is resolved, not just hidden"
+  );
+});
+
+test("NOT-1816: replacing canceled B with active C resolves B's warning, keeps A queued on C, and never reopens B's warning", async () => {
+  const bExternalId = "lin-1816-repl-b";
+  const cExternalId = "lin-1816-repl-c";
+  const aExternalId = "lin-1816-repl-a";
+  const b = linearIssue("1816repl-b", bExternalId);
+  setIssueStatusRaw(b.id, "closed");
+  const c = linearIssue("1816repl-c", cExternalId);
+  const a = linearIssue("1816repl-a", aExternalId);
+  enqueueIssue(a.id);
+
+  let declared: Array<{ id: string; identifier: string; stateName: string; stateType: string }> = [
+    { id: bExternalId, identifier: "NOT-1816B", stateName: "Canceled", stateType: "canceled" },
+  ];
+  setBlockersProviderForTests(
+    async (issues) =>
+      new Map(issues.map((i) => [i.externalId!, i.externalId === aExternalId ? declared : []]))
+  );
+
+  // B closed without merging: A parks with exactly one warning naming B.
+  assert.equal(await admitNext(), null);
+  const opened = openDeadBlockerActions(a.id);
+  assert.equal(opened.length, 1);
+  assert.match(opened[0]!.reason, /NOT-1816B/);
+
+  // Linear now declares active C in place of canceled B. The next tick
+  // resolves B's action, keeps A waiting on C, and opens nothing for C
+  // (C is live work, not a dead blocker).
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "In Progress", stateType: "started" },
+  ];
+  assert.equal(await admitNext(), null, "A still waits on C");
+  assert.equal(getIssue(a.id)!.status, "ready");
+  assert.equal(
+    listHumanActionsForIssue(a.id).find((x) => x.id === opened[0]!.id)?.status,
+    "resolved",
+    "B's original action is resolved"
+  );
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings while waiting on C");
+  assert.match(getQueuedEntryForIssue(a.id)?.waitReason ?? "", /Blocked by NOT-1816C/);
+
+  // A repeat tick never reopens B's warning.
+  assert.equal(await admitNext(), null, "A stays queued for a second tick on C");
+  assert.equal(openDeadBlockerActions(a.id).length, 0);
+  assert.equal(listHumanActionsForIssue(a.id).length, 1, "no new action for the replaced blocker");
+
+  // C finishes (dealer done): A is admitted on the next tick.
+  setIssueStatusRaw(c.id, "done");
+  assert.equal((await admitNext())?.issueId, a.id);
+  assert.equal(getIssue(a.id)!.status, "developing");
+  assert.equal(openDeadBlockerActions(a.id).length, 0);
+});
+
+test("NOT-1816: an unchanged closed blocker with no merge and no Linear Done still blocks with exactly one warning across repeat ticks", async () => {
+  const bExternalId = "lin-1816-dead-b";
+  const aExternalId = "lin-1816-dead-a";
+  const b = linearIssue("1816dead-b", bExternalId);
+  setIssueStatusRaw(b.id, "closed");
+  const a = linearIssue("1816dead-a", aExternalId);
+  enqueueIssue(a.id);
+  setBlockersProviderForTests(
+    async (issues) =>
+      new Map(
+        issues.map((i) => [
+          i.externalId!,
+          i.externalId === aExternalId
+            ? [
+                {
+                  id: bExternalId,
+                  identifier: "NOT-1816B",
+                  stateName: "In Progress",
+                  stateType: "started",
+                },
+              ]
+            : [],
+        ])
+      )
+  );
+
+  assert.equal(await admitNext(), null, "first tick: still blocked");
+  assert.equal(await admitNext(), null, "second tick: still blocked");
+  assert.equal(getIssue(a.id)!.status, "ready");
+  assert.equal(getActiveWorkflowInstance(a.id), null);
+  const open = openDeadBlockerActions(a.id);
+  assert.equal(open.length, 1, "exactly one open warning across repeated ticks");
+  assert.match(`${open[0]!.reason} ${open[0]!.question}`, /NOT-1816B/, "the warning names the current blocker");
+  assert.equal(listHumanActionsForIssue(a.id).length, 1, "no duplicate warnings pile up");
+  assert.match(getQueuedEntryForIssue(a.id)?.waitReason ?? "", /Blocked by NOT-1816B/);
+});
+
+test("NOT-1816: a stale warning past the slot-filling entry is still reconciled on the same tick", async () => {
+  const bExternalId = "lin-1816-slot-b";
+  const cExternalId = "lin-1816-slot-c";
+  const aExternalId = "lin-1816-slot-a";
+  const xExternalId = "lin-1816-slot-x";
+  const b = linearIssue("1816slot-b", bExternalId);
+  setIssueStatusRaw(b.id, "closed");
+  const c = linearIssue("1816slot-c", cExternalId);
+  const a = linearIssue("1816slot-a", aExternalId);
+  enqueueIssue(a.id);
+
+  let declared: Array<{ id: string; identifier: string; stateName: string; stateType: string }> = [
+    { id: bExternalId, identifier: "NOT-1816B", stateName: "Canceled", stateType: "canceled" },
+  ];
+  setBlockersProviderForTests(
+    async (issues) =>
+      new Map(issues.map((i) => [i.externalId!, i.externalId === aExternalId ? declared : []]))
+  );
+
+  // A alone parks on dead B with exactly one warning naming it.
+  assert.equal(await admitNext(), null);
+  const opened = openDeadBlockerActions(a.id);
+  assert.equal(opened.length, 1);
+  assert.match(opened[0]!.reason, /NOT-1816B/);
+
+  // Put an eligible X (no blockers) ahead of A in the queue: with the default
+  // single free slot, X's admission fills the tick before the walk reaches A.
+  const x = linearIssue("1816slot-x", xExternalId);
+  enqueueIssue(x.id);
+  dequeueIssue(a.id);
+  enqueueIssue(a.id);
+  assert.deepEqual(
+    listQueuedEntries().map((e) => e.issueId),
+    [x.id, a.id],
+    "X walks before A"
+  );
+
+  // Linear replaces canceled B with active C. One tick admits X into the only
+  // slot, and must still resolve A's obsolete B warning on that same tick —
+  // the exit predicate allows no tick where only the slot-filling prefix was
+  // reconciled.
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "In Progress", stateType: "started" },
+  ];
+  assert.equal((await admitNext())?.issueId, x.id, "X takes the only slot");
+  assert.equal(getIssue(a.id)!.status, "ready", "A stays queued behind C");
+  assert.equal(
+    listHumanActionsForIssue(a.id).find((act) => act.id === opened[0]!.id)?.status,
+    "resolved",
+    "A's obsolete warning is resolved even though the walk stopped at X"
+  );
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings for A after the tick");
+});
+
+// NOT-1816 (cache-seam regression): the provider-injected tests above cannot
+// see the production 60s TTL cache in `blockersFor`. Through the
+// cache-preserving fetcher seam, a Linear change made just after a fetch —
+// replacing canceled B with active C, then marking C Done — must still be
+// seen on the next admission tick, while an ordinary tick with no dead
+// blocker and no open warning keeps serving the cache.
+test("NOT-1816: through the TTL cache, replacing B with C then marking C Done releases A on the next tick", async () => {
+  const bExternalId = "lin-1816-cache-b";
+  const cExternalId = "lin-1816-cache-c";
+  const aExternalId = "lin-1816-cache-a";
+  const b = linearIssue("1816cache-b", bExternalId);
+  setIssueStatusRaw(b.id, "closed");
+  const c = linearIssue("1816cache-c", cExternalId);
+  const a = linearIssue("1816cache-a", aExternalId);
+  enqueueIssue(a.id);
+
+  let declared: Array<{ id: string; identifier: string; stateName: string; stateType: string }> = [
+    { id: bExternalId, identifier: "NOT-1816B", stateName: "Canceled", stateType: "canceled" },
+  ];
+  const fetches: string[][] = [];
+  setLinearBlockerFetcherForTests(async (ids) => {
+    fetches.push([...ids]);
+    return new Map(ids.map((id) => [id, id === aExternalId ? declared : []]));
+  });
+
+  // First tick fetches and caches B; A parks with one warning naming B.
+  assert.equal(await admitNext(), null);
+  assert.deepEqual(fetches, [[aExternalId]], "first tick fetches A's blockers once");
+  const opened = openDeadBlockerActions(a.id);
+  assert.equal(opened.length, 1);
+  assert.match(opened[0]!.reason, /NOT-1816B/);
+
+  // Linear replaces canceled B with active C just after that fetch. The very
+  // next tick — well inside the 60s TTL — must re-fetch A, resolve B's
+  // warning, and keep A waiting on C instead of serving cached B.
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "In Progress", stateType: "started" },
+  ];
+  assert.equal(await admitNext(), null, "A still waits on C");
+  assert.deepEqual(
+    fetches,
+    [[aExternalId], [aExternalId]],
+    "the tick after B was replaced re-fetches despite the unexpired TTL cache"
+  );
+  assert.equal(
+    listHumanActionsForIssue(a.id).find((x) => x.id === opened[0]!.id)?.status,
+    "resolved",
+    "B's original action is resolved through the cache seam"
+  );
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings while waiting on C");
+  assert.match(getQueuedEntryForIssue(a.id)?.waitReason ?? "", /Blocked by NOT-1816C/);
+
+  // A repeat tick with C simply active serves the cache again: no re-fetch,
+  // and B's warning never reopens.
+  assert.equal(await admitNext(), null, "A stays queued on active C");
+  assert.equal(fetches.length, 2, "no re-fetch while C is ordinary active work");
+  assert.equal(openDeadBlockerActions(a.id).length, 0);
+  assert.equal(listHumanActionsForIssue(a.id).length, 1, "no new action for the replaced blocker");
+
+  // C ends closed in Dealer and Linear marks it Done just after the last
+  // fetch: the next tick re-fetches and admits A (closed-blocker Done rule).
+  setIssueStatusRaw(c.id, "closed");
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "Done", stateType: "completed" },
+  ];
+  assert.equal((await admitNext())?.issueId, a.id, "A is admitted when C is Done");
+  assert.equal(getIssue(a.id)!.status, "developing");
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings after admission");
+});
+
+// NOT-1816 (repair): two failure paths the queued-only reconciliation missed.
+// (1) An unreadable external-merge recheck (gh/checkout failure) must fail
+// closed but log its cause — silently reading as "unmerged" every tick hides
+// a GitHub outage behind a genuine-looking dead blocker. (2) A warning whose
+// dependent leaves the queue (dequeued here) must still reconcile on the
+// next tick when the blocker fact changes — the exit predicate covers every
+// open warning, not only queued dependents.
+test("NOT-1816: a failed external-merge recheck logs its cause, and a dequeued dependent's warning still reconciles next tick", async () => {
+  const { dependent, world } = closedBlockerFixture("orphan");
+
+  // The recorded-PR read fails (gh error). Fail closed: A stays blocked with
+  // one warning — but the cause reaches the log naming blocker, pass and PR.
+  setPrStateReaderForTests(async () => {
+    throw new Error("gh auth exploded (fixture)");
+  });
+  const logged: string[] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  try {
+    assert.equal(await admitNext(), null, "unreadable PR state fails closed: A is not admitted");
+  } finally {
+    console.error = originalConsoleError;
+  }
+  assert.ok(
+    logged.some(
+      (line) =>
+        line.includes("external merge recheck") &&
+        line.includes("lin-1816-b-orphan") &&
+        line.includes("PR #42") &&
+        line.includes("gh auth exploded (fixture)")
+    ),
+    "the recheck failure is logged with its cause, blocker, pass and PR"
+  );
+  const opened = openDeadBlockerActions(dependent.id);
+  assert.equal(opened.length, 1, "the still-dead blocker keeps exactly one warning");
+
+  // A leaves the queue (operator dequeue). The PR then merges outside Dealer;
+  // the next tick must resolve A's warning even though A is no longer queued
+  // and this tick admits nothing.
+  dequeueIssue(dependent.id);
+  assert.equal(getQueuedEntryForIssue(dependent.id), null, "A is outside the queue");
+  setPrStateReaderForTests(async () => world.prState);
+  world.prState = "MERGED";
+  assert.equal(await admitNext(), null, "no queued issue on this tick");
+  assert.equal(
+    listHumanActionsForIssue(dependent.id).find((a) => a.id === opened[0]!.id)?.status,
+    "resolved",
+    "the dequeued dependent's obsolete warning is resolved on the next tick"
+  );
+  assert.equal(openDeadBlockerActions(dependent.id).length, 0, "zero open warnings for A");
 });
