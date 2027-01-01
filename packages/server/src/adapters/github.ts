@@ -331,7 +331,7 @@ export const CHECKS_FAILURE_GENERIC_REASON = "Developer's PR checks failed.";
 
 /** Max failed checks carried in persisted evidence (metadata only, not logs). */
 export const CHECKS_EVIDENCE_MAX_FAILED_CHECKS = 10;
-/** Max distinct Actions runs whose logs are fetched (one `gh run view` per run). */
+/** Max distinct Actions runs whose logs feed the diagnostic excerpt sample. NOT-1902: this caps only the excerpt sample — never the run logs fetched for the full-rollup base comparison. */
 export const CHECKS_EVIDENCE_MAX_RUNS = 5;
 /**
  * NOT-276: raw per-run ceiling (2MB) on fetched log text actually held in
@@ -736,6 +736,12 @@ export function normalizeCiFailureEvidence(text: string): string {
 export function extractFailureDiagnosticEvidence(log: string, checkName?: string): string {
   const lines = sanitizeCiText(log).split("\n");
   const forJob = checkName ? lines.filter((l) => l.split("\t")[0]?.trim() === checkName) : [];
+  // A structured multi-job log (job\tstep\t… lines) with no line for the
+  // named job carries no evidence for that job: falling back to every line
+  // would let another job's diagnostic substantiate a match. Only an
+  // unstructured log (no job-prefixed lines at all) falls back to all lines.
+  const hasJobPrefixedLines = lines.some((l) => l.split("\t").length >= 3);
+  if (checkName && forJob.length === 0 && hasJobPrefixedLines) return "";
   const pool = forJob.length > 0 ? forJob : lines;
   const seen = new Set<string>();
   const out: string[] = [];
@@ -855,7 +861,10 @@ export function compareChecksWithBase(opts: {
           if (base.name !== pr.name) return false;
           const prWorkflow = pr.workflowName?.trim() ?? "";
           const baseWorkflow = base.workflowName?.trim() ?? "";
-          if ((prWorkflow || baseWorkflow) && prWorkflow !== baseWorkflow) return false;
+          // Both sides must positively identify the same workflow: a missing
+          // workflow name on either side (including both) is incomplete
+          // identity and can never establish a match.
+          if (!prWorkflow || !baseWorkflow || prWorkflow !== baseWorkflow) return false;
           if (base.logUnavailable || !base.failureEvidence) return false;
           return normalizeCiFailureEvidence(base.failureEvidence) === prEvidence;
         })
@@ -1642,10 +1651,17 @@ export async function fetchChecksFailureEvidence(
       : allFailedChecks.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS);
 
   // One log fetch per distinct Actions run — multiple failed checks in one run share it.
-  const runIds = [...new Set(failedChecks.map((c) => c.runId).filter((id): id is string => id != null))].slice(
-    0,
-    CHECKS_EVIDENCE_MAX_RUNS
-  );
+  // NOT-1902: the excerpt run cap bounds only the diagnostic sample above,
+  // never the base comparison — every distinct run carrying a genuine
+  // failure anywhere in the FULL rollup is fetched, so a failure in a sixth
+  // (or later) distinct run still gets its fingerprint and can match the
+  // base instead of being misclassified as PR-only and sent to repair.
+  const runIds = [
+    ...new Set([
+      ...failedChecks.map((c) => c.runId),
+      ...allFailedChecks.filter((c) => !isInterruptedCheckConclusion(c.conclusion)).map((c) => c.runId),
+    ].filter((id): id is string => id != null)),
+  ];
   const logsByRun = new Map<string, string>();
   let logsUnavailable = false;
   for (const runId of runIds) {
@@ -1666,19 +1682,21 @@ export async function fetchChecksFailureEvidence(
       logsByRun.set(runId, full);
     } catch {
       logsUnavailable = true;
-      for (const c of failedChecks) {
+      for (const c of allFailedChecks) {
         if (c.runId === runId) c.logUnavailable = true;
       }
     }
   }
   if (runIds.length === 0) logsUnavailable = false;
-  const unfetched = failedChecks.some((c) => c.runId != null && !logsByRun.has(c.runId) && !c.logUnavailable);
+  const unfetched = allFailedChecks.some(
+    (c) => c.runId != null && runIds.includes(c.runId) && !logsByRun.has(c.runId) && !c.logUnavailable
+  );
   if (unfetched) logsUnavailable = true;
 
   // NOT-1902: per-check normalized diagnostic fingerprints from the fetched
   // run logs — the evidence a base-tip comparison matches on. Checks whose
-  // run log was not fetched (past the run cap, or fetch failed) keep no
-  // fingerprint and therefore can never match the base.
+  // run log fetch failed keep no fingerprint and therefore can never match
+  // the base.
   for (const check of allFailedChecks) {
     if (!check.runId) continue;
     const log = logsByRun.get(check.runId);
@@ -1687,7 +1705,13 @@ export async function fetchChecksFailureEvidence(
     if (fingerprint) check.failureEvidence = fingerprint;
   }
 
-  const combined = runIds.map((id) => logsByRun.get(id) ?? "").filter((l) => l.trim()).join("\n");
+  // The excerpt sample stays capped at the first few fetched runs; the
+  // base comparison above/below always sees every fetched run log.
+  const combined = runIds
+    .slice(0, CHECKS_EVIDENCE_MAX_RUNS)
+    .map((id) => logsByRun.get(id) ?? "")
+    .filter((l) => l.trim())
+    .join("\n");
   const { excerpt, truncated } = combined.trim() ? buildFailureExcerpt(combined) : { excerpt: "", truncated: false };
   if (!excerpt.trim()) logsUnavailable = logsUnavailable || runIds.length > 0;
   let excerptOut = excerpt;
@@ -1813,13 +1837,15 @@ async function fetchBaseFailedChecks(
   const parsed = JSON.parse(stdout) as { workflow_runs?: unknown };
   const runs = Array.isArray(parsed?.workflow_runs) ? (parsed.workflow_runs as Array<Record<string, unknown>>) : [];
   if (runs.length === 0) return { checks: [], complete: false };
-  // Defensive exact-tip filter: a run that reports a different head SHA can
-  // never stand in for this tip's checks.
-  const exactRuns = runs.filter((r) => typeof r.head_sha !== "string" || r.head_sha === baseSha);
+  // Exact-tip filter: only a run that positively reports this tip's SHA can
+  // stand in for it — a run with a missing (or different) head_sha proves
+  // nothing about the resolved base tip and is dropped, never retained.
+  const exactRuns = runs.filter((r) => r.head_sha === baseSha);
   if (exactRuns.length === 0) return { checks: [], complete: false };
-  const failedRuns = exactRuns
-    .filter((r) => isGenuineFailureConclusion(r.conclusion))
-    .slice(0, CHECKS_EVIDENCE_MAX_RUNS * 2);
+  // No arbitrary run cap here either: the runs query above is bounded by
+  // per_page=100, and capping the base side would reintroduce the same
+  // sixth-run miss the PR side just removed.
+  const failedRuns = exactRuns.filter((r) => isGenuineFailureConclusion(r.conclusion));
   const checks: BaseCheckSummary[] = [];
   let complete = true;
   const logByRun = new Map<string, string>();
