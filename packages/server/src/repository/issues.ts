@@ -3,6 +3,7 @@ import {
   compileExecutionContract,
   CreateIssueInput,
   DEFAULT_MAX_CI_ATTEMPTS,
+  externalIssueBranchName,
   looksLikeLocalRepoPath,
   parseGitHubRepoInput,
   resolveIssueContractFields,
@@ -160,6 +161,20 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
   const db = getDb();
   const now = new Date().toISOString();
   const id = opts?.id ?? uuid();
+  // NOT-1934: seed an external issue's branch at creation (before admission
+  // ever reads it) from its label, so the tracker's GitHub integration links
+  // the branch. A later pass on the same ticket gets a distinct branch (the
+  // short issue id suffix) rather than reusing the first pass's branch — the
+  // same hazard NOT-362 guards for Linear branchNames. No tracker call: the
+  // name derives purely from the create payload.
+  let seededBranch: string | null = null;
+  if (input.source === "external") {
+    seededBranch = externalIssueBranchName(input);
+    if (seededBranch && input.externalId) {
+      const priorPasses = listIssuesByExternalId(input.source, input.externalId).length;
+      if (priorPasses > 0) seededBranch = `${seededBranch}-${id.slice(0, 8)}`;
+    }
+  }
   const row: IssueRow = {
     id,
     source: input.source,
@@ -186,7 +201,7 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
     // issue opens with the full default CI-repair budget, unspent.
     max_ci_attempts: DEFAULT_MAX_CI_ATTEMPTS,
     ci_attempts: 0,
-    branch: null,
+    branch: seededBranch,
     base_sha: null,
     head_sha: null,
     pr_number: null,
