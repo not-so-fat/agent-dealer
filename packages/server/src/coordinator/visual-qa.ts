@@ -38,8 +38,9 @@
 // Screenshots still land under `.agent-dealer-visual-qa/` in the worktree and
 // flow through the same SHA-bound receipt collection and reviewer staging
 // below. With no provider offered the job submits without `requires`; the
-// prompt then falls back to the coordinator-resolved installed headless
-// shell (NOT-1802, round 7) when one resolves, and retains the
+// prompt then falls back to the installed headless shell (NOT-1802, round 7)
+// when the coordinator resolves one — the node looks up its own binary, and no
+// coordinator path is named — and retains the
 // `Visual QA: unavailable` receipt only when neither path launches. The
 // shell probe remains a capability check, never a validation command.
 //
@@ -164,19 +165,25 @@ export function developerVisualQaRequires(opts: {
 }
 
 /**
+ * Run on the node to print its own headless shell (empty when none): the
+ * same sources as `checkMuseVisualQa`, expanded by the node's shell. The
+ * coordinator's resolved path never enters a developer prompt — it sits under
+ * the coordinator home, which `assertSelfContainedPrompt` refuses, and another
+ * node could not launch it anyway.
+ */
+export const NODE_HEADLESS_SHELL_LOOKUP =
+  `printf '%s\\n' "\${MUSE_HEADLESS_SHELL_BIN:-$(ls -d "\${PLAYWRIGHT_BROWSERS_PATH:-\${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell 2>/dev/null | sort -V | tail -n 1)}"`;
+
+/**
  * Worker-prompt section for browser-capable runtimes (Claude Code, Codex Local,
  * Cursor Local). The node browser tools drive the real application when
  * offered. When they are absent but the coordinator resolved an installed
- * headless shell, that shell is a worker-usable fallback: the prompt names
- * the binary and its flags so the builder can probe and capture with it
- * instead of reporting unavailable for a missing browser provider. Never
- * install/retry/sandbox-weaken; a failed shell launch is reported once.
+ * headless shell, that shell is a worker-usable fallback: the prompt tells the
+ * builder how to find the node's own binary and which flags to probe and
+ * capture with, instead of reporting unavailable for a missing browser
+ * provider. Never install/retry/sandbox-weaken; a failed shell launch is
+ * reported once.
  */
-/** POSIX single-quote a path for a shell command (embedded `'` → `'\''`). */
-function shellQuote(value: string): string {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
-}
-
 export function capableDeveloperVisualQaPromptSection(
   headlessShell?: MuseVisualQaStatus | null
 ): string[] {
@@ -184,38 +191,31 @@ export function capableDeveloperVisualQaPromptSection(
   const shellArgs = (headlessShell?.args?.length
     ? headlessShell.args
     : ["--screenshot=<png>", "--window-size=800,600"]);
-  const probeExample =
-    shellUsable && headlessShell?.binary
-      ? (() => {
-          const flags = shellArgs
-            .map((a) => a.replace("<png>", "/tmp/dealer-visual-probe.png"))
-            .join(" ");
-          // The resolver accepts absolute override/cache paths that may contain
-          // spaces or quotes; quote the binary so the suggested probe launches.
-          return `\`${shellQuote(headlessShell.binary)} ${flags} about:blank\``;
-        })()
-      : `\`chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank\``;
-  const captureExample =
-    shellUsable && headlessShell?.binary
-      ? `\`${shellQuote(headlessShell.binary)} ${shellArgs
-          .map((a) =>
-            a
-              .replace("<png>", ".agent-dealer-visual-qa/<name>.png")
-              .replace(/--window-size=\d+,\d+/, "--window-size=<W>,<H>")
-          )
-          .join(" ")} <app-url>\``
-      : null;
+  const probeExample = shellUsable
+    ? `\`"<shell>" ${shellArgs
+        .map((a) => a.replace("<png>", "/tmp/dealer-visual-probe.png"))
+        .join(" ")} about:blank\``
+    : `\`chromium --headless --screenshot=/tmp/dealer-visual-probe.png --window-size=800,600 about:blank\``;
+  const captureExample = shellUsable
+    ? `\`"<shell>" ${shellArgs
+        .map((a) =>
+          a
+            .replace("<png>", ".agent-dealer-visual-qa/<name>.png")
+            .replace(/--window-size=\d+,\d+/, "--window-size=<W>,<H>")
+        )
+        .join(" ")} <app-url>\``
+    : null;
   return [
     `## Visual QA (in-session browser verification)`,
     `This runtime is offered node browser tools — verify UI-visible work in-session with them instead of assuming visual QA is unavailable. The six tools are \`browser_navigate\`, \`browser_resize\`, \`browser_wait_for\`, \`browser_take_screenshot\`, \`browser_snapshot\`, and \`browser_close\`.`,
     `- When capable, run the REAL backend and frontend from this worktree at the current HEAD (served on loopback) and exercise the affected interaction, not just a static route: \`browser_navigate\` to the app URL, \`browser_resize\` per viewport, \`browser_wait_for\` the exercised interaction state, \`browser_snapshot\` to confirm the rendered structure, \`browser_take_screenshot\` to save the PNG, and \`browser_close\` when done. Use mocks only when an acceptance criterion explicitly permits them, and say so in the receipt.`,
     shellUsable
-      ? `- If the browser tools are not offered or not reachable in this session, fall back to the coordinator-resolved headless shell named below instead of reporting \`unavailable\` solely for a missing browser provider: run ONE bounded capability probe with it, and if it launches, capture the real app with that same binary and flags at each viewport (served on loopback, or a real static \`file://\` build). Only if the shell launch itself fails, record \`unavailable\` once with that concrete launch failure. Do not install browsers or packages (no network), do not retry-loop the failed capability, and do not weaken any sandbox flag to force a launch. A missing browser provider alone is never a reason to end the session without implementing; browser proof is routed to CI or an operator only when neither path launches.`
+      ? `- If the browser tools are not offered or not reachable in this session, fall back to the installed headless shell described below instead of reporting \`unavailable\` solely for a missing browser provider: run ONE bounded capability probe with it, and if it launches, capture the real app with that same binary and flags at each viewport (served on loopback, or a real static \`file://\` build). Only if the shell launch itself fails, record \`unavailable\` once with that concrete launch failure. Do not install browsers or packages (no network), do not retry-loop the failed capability, and do not weaken any sandbox flag to force a launch. A missing browser provider alone is never a reason to end the session without implementing; browser proof is routed to CI or an operator only when neither path launches.`
       : `- If the browser tools are not offered or not reachable in this session, stop PROBING only — that is never a gate on the ticket: do not install browsers or packages (no network), do not retry the failed capability, and do not weaken any sandbox flag to force a launch. Record \`unavailable\` with the concrete failed capability (for example \`browser tool provider not offered\`), then continue the implementation as normal: inspect the repository, change code, run tests and open the PR. A missing provider is never a reason to end the session without implementing; browser proof is routed to CI or an operator.`,
     `- Capture the ticket's stated viewports, or desktop \`1440x900\` and mobile \`390x800\` by default. Save PNGs under \`.agent-dealer-visual-qa/\` (for example \`.agent-dealer-visual-qa/desktop-1440x900.png\`). The coordinator collects and deletes this directory — never commit it as product code. (A Runner attempt's contract below may direct one separate transport commit carrying only these PNGs so they can return to the coordinator; the coordinator strips it before push, so it never lands in the PR branch.)`,
     ...(shellUsable && captureExample
       ? [
-          `- Resolved headless-shell fallback (run this in the worker when the node browser tools are absent): run ONE bounded capability probe ${probeExample}. If it launches, use the same binary and flags to capture screenshots of the real app at each viewport (adjust \`--window-size=<W>,<H>\` per viewport), for example ${captureExample}. Save nonempty PNGs under \`.agent-dealer-visual-qa/\` and name them in the receipt exactly like browser-tool captures.`,
+          `- Installed headless-shell fallback (run this in the worker when the node browser tools are absent): first print this node's binary with \`${NODE_HEADLESS_SHELL_LOOKUP}\`; \`<shell>\` below is that printed path, and empty output is the concrete failed capability \`no headless shell installed\`. Then run ONE bounded capability probe ${probeExample}. If it launches, use the same binary and flags to capture screenshots of the real app at each viewport (adjust \`--window-size=<W>,<H>\` per viewport), for example ${captureExample}. Save nonempty PNGs under \`.agent-dealer-visual-qa/\` and name them in the receipt exactly like browser-tool captures.`,
         ]
       : headlessShell
         ? [`- Coordinator diagnostic only (do not run in the worker): ONE bounded capability probe on the host would use ${probeExample}. This describes the host, not the node browser. Never fall back to a shell launch.`]
