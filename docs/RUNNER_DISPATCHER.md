@@ -15,7 +15,7 @@ loopback HTTP (NOT-1838):
 
 The in-process poll is sound only because Dealer's
 `@not-so-fat/agent-runner` dependency is pinned to the same commit
-agent-box deploys (v0.15.0, `0ca8994…`): the bundled client validates
+agent-box deploys (v0.16.0, `105b41a…`): the bundled client validates
 snapshots/events with its own protocol schemas. A dispatcher answering
 with a foreign protocol envelope version fails with the named
 `runner_protocol_mismatch` error, never a silent queue wait.
@@ -393,8 +393,8 @@ in-process HTTP status poll — the fixture wraps the CLI bin and asserts
 zero `status` spawns across all rows)
 submitting Dealer's real v2 jobs into the **real** pinned
 agent-runner dispatcher and node — the `@not-so-fat/agent-runner`
-dependency pinned at `0ca8994dce378d776f8853516443685de74c8614`
-(agent-runner v0.15.0, the commit agent-box pins; NOT-1838 moved the pin
+dependency pinned at `105b41ae4b917b742742f37d29365b366bca0dd6`
+(agent-runner v0.16.0, the commit agent-box pins; NOT-1838 moved the pin
 from v0.8.0 — the same commit as `contract/SOURCE.md`)
 — with only the agent CLI (`claude`) stubbed on `PATH`, emitting native
 stream-json records and doing real git work in the node's real
