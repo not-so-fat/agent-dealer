@@ -2065,6 +2065,28 @@ test("NOT-1901: a demonstrated regression introduced by the repair and a missing
   assert.equal(bareRoute.correctedVerdict, true);
 });
 
+test("NOT-1901 repair: a raw approved verdict carrying unresolved A as blocking is contradictory at routing — corrected verdict, never a repair round", () => {
+  const rawContradiction = frozenVerdict({
+    verdict: "approved",
+    frozenDispositions: [
+      { fingerprint: "a-blocker", disposition: "unresolved", evidence: "widget.ts still throws on empty input", failedBehavior: "empty input throws TypeError at render" },
+    ],
+    findings: [{ fingerprint: "a-blocker", severity: "blocking", title: "Widget drops input", rationale: "still throws" }],
+  });
+  const route = routeReviewerOutcome(rawContradiction, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(route.next, "retry_reviewer", "normalization must not launder the raw approval into a legitimate changes_requested");
+  assert.equal(route.correctedVerdict, true);
+  assert.match(String(route.reason), /approved verdict contradicts/);
+
+  const repeated = routeReviewerOutcome(
+    rawContradiction,
+    frozenLimits({ correctedVerdictSpent: true }),
+    PINNED_HEAD
+  ) as unknown as Record<string, unknown>;
+  assert.equal(repeated.next, "human_action");
+  assert.equal(repeated.actionType, "policy_escalation");
+});
+
 test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approval requires explicit approval on current base/head", () => {
   // Missing disposition for A (approval-shaped) is contradictory.
   const missing = frozenVerdict({ verdict: "approved", findings: [] });

@@ -145,6 +145,21 @@ export function validateFrozenReview(
     };
   }
 
+  // NOT-1901 repair: judge the RAW verdict, not its normalization. An
+  // `approved` verdict carrying a blocking finding is contradictory on its
+  // face — normalizeReviewerResult would rewrite it to `changes_requested`
+  // and an unresolved frozen blocker would then read as a legitimate repair
+  // request, spending a developer round on a verdict that never validly
+  // requested changes. It must take the corrected-verdict path instead.
+  if (result.verdict === "approved" && result.findings.some((f) => f.severity === "blocking")) {
+    reasons.push(
+      `approved verdict contradicts its blocking finding(s) ${result.findings
+        .filter((f) => f.severity === "blocking")
+        .map((f) => `"${f.fingerprint}"`)
+        .join(", ")}: an approval cannot carry blocking findings — return one corrected verdict`
+    );
+  }
+
   const frozenByFp = new Map(frozen.map((b) => [b.fingerprint, b]));
   const dispositions = new Map<string, FrozenBlockerDisposition>();
   for (const d of result.frozenDispositions ?? []) {

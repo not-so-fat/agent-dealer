@@ -2892,6 +2892,125 @@ test("NOT-1901: a corrected verdict that stays contradictory fails closed as ses
   );
 });
 
+test("NOT-1901 repair: a raw approved verdict carrying unresolved A as blocking gets one corrected verdict — normalization must not turn it into a legitimate repair round", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await seedFrozenRound(issueId, github);
+
+  const prompts: string[] = [];
+  let turn = 0;
+  const spawn: ReviewerSpawnFn = async (input) => {
+    prompts.push(input.prompt);
+    turn += 1;
+    const { baseSha, headSha } = shasFromPrompt(input.prompt);
+    if (turn === 1) {
+      // The reviewer's RAW verdict approves while A is unresolved and still
+      // listed blocking. Normalizing first would rewrite this to a
+      // legitimate-looking changes_requested (A unresolved + failedBehavior)
+      // and spend a developer round without any corrected-verdict request.
+      return {
+        exitCode: 0,
+        timedOut: false,
+        logPath: "/dev/null",
+        transcript: reviewerTranscript({
+          baseSha,
+          headSha,
+          verdict: "approved",
+          frozenDispositions: [
+            {
+              fingerprint: "a-blocker",
+              disposition: "unresolved",
+              evidence: "widget.ts still throws on empty input",
+              failedBehavior: "empty input throws TypeError at render",
+            },
+          ],
+          findings: [FROZEN_A_FINDING],
+        }),
+      };
+    }
+    return {
+      exitCode: 0,
+      timedOut: false,
+      logPath: "/dev/null",
+      transcript: reviewerTranscript({
+        baseSha,
+        headSha,
+        verdict: "approved",
+        frozenDispositions: [A_RESOLVED_DISPOSITION],
+        findings: [],
+      }),
+    };
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
+  await pump(1);
+
+  assert.equal(prompts.length, 2, "the contradictory raw approval receives exactly one corrected-verdict request on the same head");
+  assert.match(prompts[1]!, /corrected/i, "second turn is the corrected-verdict request");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "final_review", "the corrected valid approval reaches final review on round two");
+  assert.equal(issue.currentRound, 2, "no developer round was spent on the contradictory verdict");
+  assert.equal(
+    listWorkItemsForIssue(issueId).filter((i) => i.kind === "developer" && i.round > 2).length,
+    0,
+    "zero developer rounds beyond the A repair"
+  );
+  assert.equal(github.publishCallCount(), 2, "round-1 changes and the corrected approval published; the contradictory verdict never published");
+  assert.equal(listFindingsForIssue(issueId).find((f) => f.fingerprint === "a-blocker")!.status, "resolved");
+});
+
+test("NOT-1901 repair: a stale-SHA verdict against the frozen set gets one corrected-verdict request on the same head before invalid-review handling", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await seedFrozenRound(issueId, github);
+
+  const prompts: string[] = [];
+  let turn = 0;
+  const spawn: ReviewerSpawnFn = async (input) => {
+    prompts.push(input.prompt);
+    turn += 1;
+    const { baseSha, headSha } = shasFromPrompt(input.prompt);
+    if (turn === 1) {
+      // Stale head echo: the verdict was not produced for the pinned head.
+      // It must reach the corrected-verdict request on the same head, not
+      // short-circuit to session_failed before that handler.
+      return {
+        exitCode: 0,
+        timedOut: false,
+        logPath: "/dev/null",
+        transcript: reviewerTranscript({
+          baseSha,
+          headSha: "f".repeat(40),
+          verdict: "approved",
+          frozenDispositions: [A_RESOLVED_DISPOSITION],
+          findings: [],
+        }),
+      };
+    }
+    return {
+      exitCode: 0,
+      timedOut: false,
+      logPath: "/dev/null",
+      transcript: reviewerTranscript({
+        baseSha,
+        headSha,
+        verdict: "approved",
+        frozenDispositions: [A_RESOLVED_DISPOSITION],
+        findings: [],
+      }),
+    };
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
+  await pump(1);
+
+  assert.equal(prompts.length, 2, "the stale verdict receives exactly one corrected-verdict request on the same head");
+  assert.match(prompts[1]!, /corrected/i, "second turn is the corrected-verdict request");
+  assert.match(prompts[1]!, /stale headSha/, "the correction names the stale SHA");
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "final_review", "the corrected verdict on the pinned head reaches final review");
+  assert.equal(issue.currentRound, 2, "no developer round was spent");
+  assert.equal(github.publishCallCount(), 2, "only the round-1 verdict and the corrected approval were published");
+});
+
 test("NOT-1901: the verdict follow-up prompt reuses the JSON verdict schema and shows the frozen set", () => {
   const prompt = buildReviewerVerdictFollowUpPrompt({
     baseSha: "a".repeat(40),

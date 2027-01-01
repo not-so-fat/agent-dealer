@@ -1357,7 +1357,14 @@ export async function runReviewerEffect(
       }
     };
 
-    let parsed = parseReviewerResult(spawned.transcript);
+    // NOT-1901 repair: parse WITHOUT normalization so the frozen-set check
+    // below judges the reviewer's raw verdict. Normalizing first would
+    // rewrite a contradictory `approved` verdict carrying a blocking
+    // finding into `changes_requested`, and an unresolved frozen blocker
+    // would then validate as legitimate — spending a developer round
+    // without the required corrected-verdict request. Normalization is
+    // applied once, after validation, when `result` is assigned.
+    let parsed = parseReviewerResult(spawned.transcript, { normalize: false });
     if (!parsed) {
       // NOT-1548: the turn exited cleanly (non-zero/timeout returned above)
       // with no parseable verdict — e.g. a Cursor ask-mode reviewer that
@@ -1422,7 +1429,7 @@ export async function runReviewerEffect(
         author: "system",
         blobPath: followUpSpawned.logPath,
       });
-      parsed = parseReviewerResult(followUpSpawned.transcript);
+      parsed = parseReviewerResult(followUpSpawned.transcript, { normalize: false });
       if (!parsed) {
         // Both turns ended without a verdict: exactly one infra attempt
         // with reason reviewer_no_verdict, never a second attempt and
@@ -1438,24 +1445,28 @@ export async function runReviewerEffect(
     // revision — reject it rather than let a wrong-SHA verdict approve or advance the
     // issue (design's exact-SHA protocol applies to the reviewer's output too, not just
     // the developer's handoff).
-    if (parsed.baseSha !== baseSha || parsed.headSha !== headSha) {
+    const staleSha = parsed.baseSha !== baseSha || parsed.headSha !== headSha;
+    if (staleSha && frozenState.blockers.length === 0) {
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "session_failed" };
     }
 
     // NOT-1901: a verdict against a frozen set must disposition every
     // original blocker with evidence on this exact base/head. A
-    // contradictory verdict gets exactly one corrected-verdict request on
-    // the same head (same schema, same frozen set); if it stays
-    // contradictory the attempt fails closed through the existing
-    // invalid-review handling (session_failed, bounded infra retry) —
-    // approval is never synthesized and no developer round is spent on
-    // unsupported findings. Incomplete/bootstrap reports and genuine
-    // escalations keep their existing routes.
+    // contradictory verdict — including a stale baseSha/headSha echo,
+    // which validateFrozenReview reports as a reason — gets exactly one
+    // corrected-verdict request on the same head (same schema, same frozen
+    // set) before the existing invalid-review handling; if it stays
+    // contradictory the attempt fails closed through that handling
+    // (session_failed, bounded infra retry) — approval is never synthesized
+    // and no developer round is spent on unsupported findings. Incomplete
+    // bootstrap reports and genuine escalations on the correct SHAs keep
+    // their existing routes. With no frozen set a stale SHA keeps the
+    // legacy immediate rejection above (NOT-1548).
     if (
       frozenState.blockers.length > 0 &&
-      !incompleteReviewReason(parsed) &&
-      normalizeReviewerResult(parsed).verdict !== "escalated"
+      (staleSha ||
+        (!incompleteReviewReason(parsed) && normalizeReviewerResult(parsed).verdict !== "escalated"))
     ) {
       const validation = validateFrozenReview(parsed, frozenState.blockers, { baseSha, headSha });
       if (!validation.valid) {
@@ -1494,7 +1505,7 @@ export async function runReviewerEffect(
         }
         const corrected =
           correctedSpawned && !correctedSpawned.timedOut && correctedSpawned.exitCode === 0
-            ? parseReviewerResult(correctedSpawned.transcript)
+            ? parseReviewerResult(correctedSpawned.transcript, { normalize: false })
             : null;
         if (correctedSpawned) {
           recordUsageEvent({
@@ -1531,7 +1542,10 @@ export async function runReviewerEffect(
         parsed = corrected;
       }
     }
-    result = parsed;
+    // Normalization happens only now, after the raw verdict has passed the
+    // frozen-set check: a valid approval carries no blocking finding and a
+    // valid changes_requested already names its legitimate blockers.
+    result = normalizeReviewerResult(parsed);
 
     // NOT-1087 operator round: the post-verdict hold/judged record used to
     // persist here, BEFORE publication ownership was resolved — a losing
