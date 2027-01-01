@@ -47,6 +47,15 @@ export type DeveloperOutcome =
       pushFacts?: PushRejectionFacts;
       worktreePath?: string;
     }
+  /** A pre-push hook deterministically refused the push (its redacted line is
+   * in `reason`): never divergence, never a lease/rebase recovery, and never
+   * an infra attempt — retrying cannot change the hook's verdict. */
+  | {
+      kind: "push_hook_refused";
+      reason: string;
+      branch?: string;
+      worktreePath?: string;
+    }
   /** A prior round's worktree still holds the issue branch and can't be safely reused/removed
    * (dirty/unpushed, or not coordinator-managed) — see git-worktree.ts's resolveDeveloperWorktree. */
   | {
@@ -557,6 +566,16 @@ export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLi
         actionType: "policy_escalation",
         reason: `${prefix}${recovery}`,
         ...(pushDivergence ? { pushDivergence } : {}),
+      };
+    }
+    case "push_hook_refused": {
+      // Deterministic hook verdict: park once naming the redacted hook line.
+      // No infra attempt, no retry, and no divergence/lease recovery — the
+      // push never reached the transport, so there is nothing to rebase onto.
+      return {
+        next: "human_action",
+        actionType: "policy_escalation",
+        reason: outcome.reason,
       };
     }
     case "worktree_conflict":

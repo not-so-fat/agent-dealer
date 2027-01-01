@@ -254,6 +254,13 @@ function detectOutcomeSignal(
         evidenceSource: "outcome_kind",
         rawReason: rawReason || "Developer's commits could not be pushed.",
       };
+    case "push_hook_refused":
+      return {
+        code: "push_hook_refused",
+        confidence: "high",
+        evidenceSource: "outcome_kind",
+        rawReason: rawReason || "Pre-push hook refused the push.",
+      };
     case "base_fetch_failed":
       return {
         code: "publish_git_failure",
