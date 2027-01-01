@@ -19,12 +19,11 @@ import os from "node:os";
 import path from "node:path";
 import {
   capacityAccountKey,
-  externalIssueBranchName,
   githubCredentialChildEnv,
   isMetaClaudeCodeSession,
   parseProfileSnapshot,
   roleCeiling,
-  withExternalClosingLine,
+  type Issue,
 } from "@agent-dealer/shared";
 import {
   runWithGithubCredential,
@@ -185,10 +184,43 @@ import {
   type VerificationRunnerClient,
 } from "./verification-runner.js";
 import { persistRedFirstProof, rebindRedFirstProofToPublishedHead } from "./red-first.js";
+import { ticketSourceFor, withClosingLine } from "../ticket-sources/registry.js";
 
 export { readRedFirstProof } from "./red-first.js";
 
 const num = (name: string, dflt: number): number => Number(process.env[name] ?? dflt);
+
+/**
+ * NOT-1950: the issue's ticket-source linking decision, asked of the source
+ * registered for `issue.source` — never of a named tracker. A source with no
+ * registry entry (manual, agent, unknown) links nothing and the caller
+ * keeps its conventional fallback, exactly as before. `prior: 0` at these
+ * publish-time sites: the stored branch is ground truth when present, and
+ * the derivation here is only a fallback for a missing one (the create-time
+ * seed in `repository/issues.ts` is where a later pass gets its suffix).
+ */
+function ticketSourceLinkFor(issue: Issue) {
+  return (
+    ticketSourceFor(issue.source)?.link(
+      {
+        issueId: issue.id,
+        externalId: issue.externalId,
+        label: issue.externalLabel,
+        title: issue.title,
+        branchName: issue.branch,
+      },
+      { prior: 0 }
+    ) ?? null
+  );
+}
+
+function ticketSourceBranchFor(issue: Issue): string | null {
+  return ticketSourceLinkFor(issue)?.branchName ?? null;
+}
+
+function withTicketSourceClosingLine(issue: Issue, body: string | null | undefined): string {
+  return withClosingLine(body, ticketSourceLinkFor(issue)?.closingLine ?? null);
+}
 
 /**
  * NOT-147: attach commits-ahead + worktree/log pointers on timeout/crash so routing can
@@ -1685,9 +1717,9 @@ async function runPublishOnlyHandoff(
       }
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));
       const bodyFilePath = path.join(bodyDir, "body.md");
-      // NOT-1934: an external issue's PR body ends with its closing line on
-      // every emission (creation here, live creation and rewrites below).
-      fs.writeFileSync(bodyFilePath, withExternalClosingLine(issue, body));
+      // NOT-1950: the issue's source closing line (if any) ends its PR body
+      // on every emission (creation here, live creation and rewrites below).
+      fs.writeFileSync(bodyFilePath, withTicketSourceClosingLine(issue, body));
       const created = await deps.github.createDraftPr({
         cwd,
         base: baseBranch,
@@ -1995,12 +2027,12 @@ async function runDeveloperEffectInner(
   // No-agent infra retry: the branch already carries the work, so publish it — push only if
   // origin is behind (NOT-129's reclaim), then gh/PR/checks.
   if (payload.publishOnly) {
-    // NOT-1934: an external row whose seeded branch is somehow absent still
-    // derives its label-prefixed name here rather than the conventional one.
+    // NOT-1950: a row whose seeded branch is somehow absent still derives
+    // its source name here rather than the conventional one.
     const branchName =
       payload.branch?.trim() ||
       issue.branch ||
-      (issue.source === "external" ? externalIssueBranchName(issue) : null) ||
+      ticketSourceBranchFor(issue) ||
       `issue-${issue.id}`;
     return runPublishOnlyHandoff(ctx, deps, branchName);
   }
@@ -2045,7 +2077,7 @@ async function runDeveloperEffectInner(
   // (resolveDeveloperWorktree cuts a nonexistent reuse-path branch fresh from base).
   const branchName =
     issue.branch ??
-    (issue.source === "external" ? externalIssueBranchName(issue) : null) ??
+    ticketSourceBranchFor(issue) ??
     `issue-${issue.id}`;
   let repoPath: string;
   let desiredWorktreePath: string;
@@ -3415,7 +3447,7 @@ async function runDeveloperEffectInner(
       const bodyFilePath = path.join(bodyDir, "body.md");
       fs.writeFileSync(
         bodyFilePath,
-        withExternalClosingLine(
+        withTicketSourceClosingLine(
           issue,
           (prDescription ?? extractConclusion(evidenceTranscript)) || taskSnapshot.description
         )
@@ -3488,9 +3520,9 @@ async function runDeveloperEffectInner(
         github: deps.github,
         cwd: worktreePath,
         number: prView.number,
-        // NOT-1934: every rewrite re-ends an external body with its one
+        // NOT-1950: every rewrite re-ends the body with the source's one
         // closing line, so a later round can never drop or duplicate it.
-        body: withExternalClosingLine(issue, prDescription),
+        body: withTicketSourceClosingLine(issue, prDescription),
         issueId: issue.id,
       });
     }
