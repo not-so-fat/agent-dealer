@@ -1033,11 +1033,10 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
     "../ticket-sources/registry.js"
   );
   const { TicketSourceError } = await import("../ticket-sources/types.js");
-  const { blockerSnapshotFor, blockerUnavailableReasonForSource } = await import(
-    "./dependencies.js"
-  );
+  const { blockerSnapshotFor, blockerUnavailableReasonForSource, blockersForIssue, cachedBlockersFor } =
+    await import("./dependencies.js");
 
-  let fakeMode: "reject" | "hang" = "reject";
+  let fakeMode: "reject" | "hang" | "blocked" = "reject";
   let fakeCalls = 0;
   registerTicketSource({
     kind: "fake-tracker",
@@ -1046,6 +1045,21 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
     blockers: async (ids) => {
       fakeCalls++;
       if (fakeMode === "hang") return new Promise<never>(() => {});
+      if (fakeMode === "blocked")
+        return new Map(
+          ids.map((id) => [
+            id,
+            [
+              {
+                id: "fake-blocker-1952",
+                identifier: "FAKE-1952",
+                stateName: "In Progress",
+                stateType: "started",
+                sourceKind: "fake-tracker",
+              },
+            ],
+          ])
+        );
       throw new TicketSourceError({
         kind: "fake-tracker",
         code: "unavailable",
@@ -1055,11 +1069,12 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
   });
 
   let linearHang = false;
+  let linearOmitId: string | null = null;
   let linearCalls = 0;
   setLinearBlockerFetcherForTests(async (ids) => {
     linearCalls++;
     if (linearHang) return new Promise<never>(() => {});
-    return new Map(ids.map((id) => [id, []]));
+    return new Map(ids.filter((id) => id !== linearOmitId).map((id) => [id, []]));
   });
 
   try {
@@ -1099,6 +1114,79 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
     const after = await blockerSnapshotFor([linear]);
     assert.equal(linearCalls, before + 1, "Linear is fetched again, not skipped by its own backoff");
     assert.deepEqual(after.get("lin-1952"), []);
+
+    // Same external ID under both sources: one source's verdict must never
+    // be read as the other's. With the fake source rejecting, its shared-ID
+    // issue parks fail-closed while Linear's [] admits.
+    setBlockerCacheTtlForTests(60_000);
+    const seedFakeShared = (externalId: string, title: string) => {
+      const seed = seedIssue({ source: "linear", externalId, title });
+      getDb().prepare("UPDATE issues SET source = 'fake-tracker' WHERE id = ?").run(seed.id);
+      return getIssue(seed.id)!;
+    };
+    const linearShared = seedIssue({
+      source: "linear",
+      externalId: "shared-1952",
+      title: "Linear shared",
+    });
+    const fakeShared = seedFakeShared("shared-1952", "Fake shared");
+    clearBlockerCacheForTests();
+    fakeMode = "reject";
+    const collision = await blockerSnapshotFor([fakeShared, linearShared]);
+    enqueueIssue(fakeShared.id);
+    enqueueIssue(linearShared.id);
+    assert.equal(
+      (await admitNext())?.issueId,
+      linearShared.id,
+      "only the Linear shared-ID issue admits while the fake source is down"
+    );
+    assert.equal(getQueuedEntryForIssue(fakeShared.id)?.state, "queued");
+    assert.match(waitReason(fakeShared.id) ?? "", /^FakeTracker fetch failed — dependency state unavailable/);
+    assert.deepEqual(blockersForIssue(collision, linearShared), [], "Linear's verdict for the shared ID");
+    assert.equal(
+      blockersForIssue(collision, fakeShared),
+      undefined,
+      "the failing source's shared ID is unknown, not Linear's []"
+    );
+
+    // Both succeed with different verdicts for the shared ID: neither
+    // overwrites the other in the snapshot or the per-source cache.
+    const linearSharedB = seedIssue({
+      source: "linear",
+      externalId: "shared-1952",
+      title: "Linear shared B",
+    });
+    const fakeSharedB = seedFakeShared("shared-1952", "Fake shared B");
+    clearBlockerCacheForTests();
+    fakeMode = "blocked";
+    enqueueIssue(fakeSharedB.id);
+    enqueueIssue(linearSharedB.id);
+    assert.equal(
+      (await admitNext())?.issueId,
+      linearSharedB.id,
+      "the fake source's blocked verdict is not overwritten by Linear's []"
+    );
+    assert.equal(waitReason(fakeSharedB.id), "Blocked by FAKE-1952");
+    assert.deepEqual(cachedBlockersFor("shared-1952", "linear"), []);
+    assert.deepEqual(
+      cachedBlockersFor("shared-1952", "fake-tracker")?.map((b) => b.identifier),
+      ["FAKE-1952"]
+    );
+
+    // Unknown Linear ID while FakeTracker is down: the Linear issue parks
+    // with the bare constant, never FakeTracker's reason.
+    const linearUnknown = seedIssue({
+      source: "linear",
+      externalId: "lin-unknown-1952",
+      title: "Linear unknown",
+    });
+    clearBlockerCacheForTests();
+    fakeMode = "reject";
+    linearOmitId = "lin-unknown-1952";
+    enqueueIssue(linearUnknown.id);
+    assert.equal(await admitNext(), null, "fake issues park and the unknown Linear ID parks");
+    assert.equal(waitReason(linearUnknown.id), "dependency state unavailable");
+    linearOmitId = null;
 
     // Parallel budget: both sources hang until the fetch timeout; one
     // snapshot for both resolves within a single timeout window (250ms

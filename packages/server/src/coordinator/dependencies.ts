@@ -44,8 +44,65 @@ export type BlockerState = Omit<Blocker, "sourceKind"> & { sourceKind?: string }
  * fetch failure, a hung API, a cold cache or an issue the source would not return all leave
  * the id out, and the rule parks the entry with `dependency state unavailable` rather than
  * running work that a silent dependency dooms.
+ *
+ * Keys are the bare external id, except where the same external id is asked
+ * of more than one source in the same batch: colliding ids are keyed by
+ * `blockerSnapshotKey(sourceKind, externalId)` so one source's verdict can
+ * never be read (or overwritten) as another source's. Consumers that know
+ * the issue must look up via {@link blockersForIssue}, never by bare id.
  */
 export type BlockerSnapshot = ReadonlyMap<string, BlockerState[]>;
+
+/** Separator that cannot appear in a stored source kind or external id. */
+const SNAPSHOT_KEY_SEPARATOR = "\0";
+
+/** The key under which one source's verdict for a colliding id is stored. */
+export function blockerSnapshotKey(sourceKind: string, externalId: string): string {
+  return `${sourceKind}${SNAPSHOT_KEY_SEPARATOR}${externalId}`;
+}
+
+/**
+ * External ids asked of more than one distinct source in this batch — the
+ * only ids whose bare key would be ambiguous between sources.
+ */
+function collidingExternalIds(tracked: Issue[]): Set<string> {
+  const kindsById = new Map<string, Set<string>>();
+  for (const issue of tracked) {
+    if (!issue.externalId) continue;
+    const kinds = kindsById.get(issue.externalId) ?? new Set<string>();
+    kinds.add(issue.source);
+    kindsById.set(issue.externalId, kinds);
+  }
+  const colliding = new Set<string>();
+  for (const [id, kinds] of kindsById) if (kinds.size > 1) colliding.add(id);
+  return colliding;
+}
+
+/** The snapshot key for one source's verdict on one id within a batch. */
+function snapshotKeyFor(
+  sourceKind: string,
+  externalId: string,
+  colliding: ReadonlySet<string>
+): string {
+  return colliding.has(externalId) ? blockerSnapshotKey(sourceKind, externalId) : externalId;
+}
+
+/**
+ * One issue's blockers from a snapshot, resolved under the issue's own
+ * source. The bare-id fallback serves hand-built snapshots (injected test
+ * providers and fixtures construct bare-keyed maps); snapshots this module
+ * produces key a colliding id only under its source, so the fallback can
+ * never return another source's verdict for a colliding id.
+ */
+export function blockersForIssue(
+  snapshot: BlockerSnapshot,
+  issue: Pick<Issue, "source" | "externalId">
+): BlockerState[] | undefined {
+  if (!issue.externalId) return undefined;
+  return (
+    snapshot.get(blockerSnapshotKey(issue.source, issue.externalId)) ?? snapshot.get(issue.externalId)
+  );
+}
 
 /** Injectable for tests, mirroring `setAdmissionHealthCheckerForTests`. May throw / hang. */
 export type BlockersProvider = (issues: Issue[]) => Promise<BlockerSnapshot>;
@@ -184,23 +241,39 @@ export function resetDependenciesForTests(): void {
 }
 
 /**
- * NOT-1816: TTL-respecting peek at the cached blockers for one Linear issue
- * id — `null` when absent or expired. Never fetches and never serves as a
+ * NOT-1816: TTL-respecting peek at the cached blockers for one issue id —
+ * `null` when absent or expired. Never fetches and never serves as a
  * snapshot: admission uses it only to decide which ids must be force-refreshed
  * this tick (a cached snapshot still naming a dead closed blocker), so the
  * decision rests on the same facts a cached tick would have rendered.
+ *
+ * Scoped to `sourceKind`'s own cache when given — external ids are only
+ * unique within a source, so another source's cached verdict for the same
+ * id must never answer for this issue. Without a source, the hit is
+ * returned only when exactly one source's cache holds the id (unambiguous);
+ * a colliding id with no source named reads as a miss rather than guessing
+ * a source.
  */
-export function cachedBlockersFor(externalId: string): BlockerState[] | null {
-  for (const state of sourceStates.values()) {
+export function cachedBlockersFor(externalId: string, sourceKind?: string): BlockerState[] | null {
+  const freshHit = (state: SourceBlockerState): BlockerState[] | null => {
     const hit = state.cache.get(externalId);
-    if (!hit) continue;
+    if (!hit) return null;
     if (Date.now() - hit.at >= cacheTtlMs) {
       state.cache.delete(externalId);
-      continue;
+      return null;
     }
     return hit.blockers;
+  };
+  if (sourceKind !== undefined) {
+    const state = sourceStates.get(sourceKind);
+    return state ? freshHit(state) : null;
   }
-  return null;
+  const hits: BlockerState[][] = [];
+  for (const state of sourceStates.values()) {
+    const hit = freshHit(state);
+    if (hit) hits.push(hit);
+  }
+  return hits.length === 1 ? hits[0]! : null;
 }
 
 /**
@@ -264,10 +337,16 @@ async function collectBlockers(
       async ([kind, ids]) => [kind, await fetchBlockersForSource(kind, ids, opts)] as const
     )
   );
+  const colliding = collidingExternalIds(tracked);
   const snapshot = new Map<string, BlockerState[]>();
   const failures = new Map<string, unknown>();
   for (const [kind, result] of results) {
-    for (const [id, blockers] of result.entries) snapshot.set(id, blockers);
+    // Key per source where ids collide: a bare-keyed merge would let one
+    // source's verdict overwrite (or stand in for) another's for the same
+    // external id — admitting a failed source's issue on a successful
+    // source's [] instead of parking it fail-closed.
+    for (const [id, blockers] of result.entries)
+      snapshot.set(snapshotKeyFor(kind, id, colliding), blockers);
     if (result.error !== undefined) failures.set(kind, result.error);
   }
   return { snapshot, failures };
@@ -432,16 +511,35 @@ function stampProviderSnapshot(
   snapshot: BlockerSnapshot,
   tracked: Issue[]
 ): Map<string, BlockerState[]> {
-  const kindById = new Map(tracked.map((issue) => [issue.externalId!, issue.source]));
-  return new Map(
-    [...snapshot].map(([id, blockers]) => [
-      id,
-      blockers.map((blocker) => ({
-        ...blocker,
-        sourceKind: blocker.sourceKind ?? kindById.get(id),
-      })),
-    ])
-  );
+  const kindsById = new Map<string, Set<string>>();
+  for (const issue of tracked) {
+    if (!issue.externalId) continue;
+    const kinds = kindsById.get(issue.externalId) ?? new Set<string>();
+    kinds.add(issue.source);
+    kindsById.set(issue.externalId, kinds);
+  }
+  const colliding = collidingExternalIds(tracked);
+  const stamped = new Map<string, BlockerState[]>();
+  for (const [id, blockers] of snapshot) {
+    if (!colliding.has(id)) {
+      const kind = kindsById.get(id)?.values().next().value as string | undefined;
+      stamped.set(
+        id,
+        blockers.map((blocker) => ({ ...blocker, sourceKind: blocker.sourceKind ?? kind }))
+      );
+      continue;
+    }
+    // A bare-keyed provider map holds one list per colliding id; re-key it
+    // under each asking source so this snapshot's consumers resolve it
+    // per source instead of through one shared bare entry.
+    for (const kind of kindsById.get(id) ?? []) {
+      stamped.set(
+        blockerSnapshotKey(kind, id),
+        blockers.map((blocker) => ({ ...blocker, sourceKind: blocker.sourceKind ?? kind }))
+      );
+    }
+  }
+  return stamped;
 }
 
 function displayNameFor(kind: string): string {

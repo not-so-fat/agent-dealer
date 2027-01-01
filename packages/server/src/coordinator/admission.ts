@@ -49,6 +49,7 @@ import {
 } from "./commands.js";
 import {
   blockerSnapshotFor,
+  blockersForIssue,
   blockerUnavailableReason,
   blockerUnavailableReasonForSource,
   cachedBlockersFor,
@@ -868,7 +869,7 @@ export function ensureDeadBlockerAction(
   externallyMergedBlockerIds: ReadonlySet<string> = NO_EXTERNALLY_MERGED_BLOCKERS
 ): void {
   if (!isDependencyTracked(issue)) return;
-  const snapshot = blockers.get(issue.externalId);
+  const snapshot = blockersForIssue(blockers, issue);
   if (!snapshot) return;
   const dead = deadBlockers(snapshot, { externallyMergedBlockerIds });
   const open = findOpenHumanAction(issue.id, "blocked_by_closed_blocker");
@@ -937,7 +938,7 @@ function blockerRefreshIdsForAdmission(issues: Issue[]): ReadonlySet<string> {
       refresh.add(issue.externalId);
       continue;
     }
-    const cached = cachedBlockersFor(issue.externalId);
+    const cached = cachedBlockersFor(issue.externalId, issue.source);
     if (cached && deadBlockers(cached).length > 0) refresh.add(issue.externalId);
   }
   return refresh;
@@ -984,15 +985,16 @@ async function reconcileOpenDeadBlockerWarningsOutsideQueue(): Promise<void> {
 
 function blockedByDependency(issue: Issue, ctx: EligibilityContext): EligibilityResult {
   if (!isDependencyTracked(issue)) return { ok: true };
-  const blockers = ctx.blockers.get(issue.externalId);
+  const blockers = blockersForIssue(ctx.blockers, issue);
   // Absent means unknown, not unblocked (see BlockerSnapshot) — park until the next fetch.
+  // The reason is scoped to this issue's source: another source's recorded
+  // failure (or a shared context reason built from it) must never be shown
+  // for this issue, so there is no cross-source fallback here.
   if (!blockers)
     return {
       ok: false,
       reason:
-        blockerUnavailableReasonForSource(issue.source) ??
-        ctx.blockersUnavailableReason ??
-        DEPENDENCY_STATE_UNAVAILABLE,
+        blockerUnavailableReasonForSource(issue.source) ?? DEPENDENCY_STATE_UNAVAILABLE,
     };
   const reason = unsatisfiedBlockerReason(blockers, {
     externallyMergedBlockerIds: ctx.externallyMergedBlockerIds ?? NO_EXTERNALLY_MERGED_BLOCKERS,
@@ -1119,7 +1121,7 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       if (issue) ensureDeadBlockerAction(issue, fullBlockers, fullExternallyMerged);
       let blockedByIds: string[] = [];
       if (issue && isDependencyTracked(issue)) {
-        const snapshot = fullBlockers.get(issue.externalId);
+        const snapshot = blockersForIssue(fullBlockers, issue);
         // Missing snapshot means unknown, not unblocked — but when full the slot part
         // is the durable evidence; the unavailable diagnostic surfaces once a slot frees.
         if (snapshot) {
@@ -1166,7 +1168,8 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
   const ctx: EligibilityContext = {
     deckOnline,
     blockers,
-    blockersUnavailableReason: blockerUnavailableReason(),
+    // No shared blockersUnavailableReason: the queue can span sources, and
+    // blockedByDependency reads the reason scoped to each issue's source.
     externallyMergedBlockerIds,
   };
 
@@ -1473,7 +1476,7 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
     const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     let blockedByIds: string[] = [];
     if (isDependencyTracked(issue)) {
-      const snapshot = fullBlockers.get(issue.externalId);
+      const snapshot = blockersForIssue(fullBlockers, issue);
       if (snapshot) {
         blockedByIds = unsatisfiedBlockerIds(snapshot, {
           externallyMergedBlockerIds: fullExternallyMerged,
@@ -1561,7 +1564,7 @@ export async function refreshQueueWaitReasonForIssue(
     const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     let blockedByIds: string[] = [];
     if (isDependencyTracked(issue)) {
-      const snapshot = fullBlockers.get(issue.externalId);
+      const snapshot = blockersForIssue(fullBlockers, issue);
       if (snapshot) {
         blockedByIds = unsatisfiedBlockerIds(snapshot, {
           externallyMergedBlockerIds: fullExternallyMerged,
