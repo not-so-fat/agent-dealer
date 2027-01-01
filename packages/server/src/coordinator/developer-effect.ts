@@ -19,10 +19,12 @@ import os from "node:os";
 import path from "node:path";
 import {
   capacityAccountKey,
+  externalIssueBranchName,
   githubCredentialChildEnv,
   isMetaClaudeCodeSession,
   parseProfileSnapshot,
   roleCeiling,
+  withExternalClosingLine,
 } from "@agent-dealer/shared";
 import {
   runWithGithubCredential,
@@ -1669,7 +1671,9 @@ async function runPublishOnlyHandoff(
       }
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));
       const bodyFilePath = path.join(bodyDir, "body.md");
-      fs.writeFileSync(bodyFilePath, body);
+      // NOT-1934: an external issue's PR body ends with its closing line on
+      // every emission (creation here, live creation and rewrites below).
+      fs.writeFileSync(bodyFilePath, withExternalClosingLine(issue, body));
       const created = await deps.github.createDraftPr({
         cwd,
         base: baseBranch,
@@ -1976,7 +1980,13 @@ async function runDeveloperEffectInner(
   // No-agent infra retry: the branch already carries the work, so publish it — push only if
   // origin is behind (NOT-129's reclaim), then gh/PR/checks.
   if (payload.publishOnly) {
-    const branchName = payload.branch?.trim() || issue.branch || `issue-${issue.id}`;
+    // NOT-1934: an external row whose seeded branch is somehow absent still
+    // derives its label-prefixed name here rather than the conventional one.
+    const branchName =
+      payload.branch?.trim() ||
+      issue.branch ||
+      (issue.source === "external" ? externalIssueBranchName(issue) : null) ||
+      `issue-${issue.id}`;
     return runPublishOnlyHandoff(ctx, deps, branchName);
   }
 
@@ -2008,7 +2018,8 @@ async function runDeveloperEffectInner(
     });
 
   // issue.branch is ground truth for the branch NAME (written on a verified
-  // clean_handoff, or seeded from Linear's branchName at intake — NOT-362), but
+  // clean_handoff, seeded from Linear's branchName at intake — NOT-362 — or
+  // from the external label at creation — NOT-1934), but
   // not for the branch's EXISTENCE: a seeded branch has no local ref and the
   // remote never saw it. A first-round attempt after an earlier retryable
   // failure in the SAME round (no_pr/session_failed/timed_out/checks_failed all remove
@@ -2017,7 +2028,10 @@ async function runDeveloperEffectInner(
   // round reproduced this directly. Check the branch itself, not just issue.branch, and
   // reuse it (preserving whatever local commits it already carries) when it's there
   // (resolveDeveloperWorktree cuts a nonexistent reuse-path branch fresh from base).
-  const branchName = issue.branch ?? `issue-${issue.id}`;
+  const branchName =
+    issue.branch ??
+    (issue.source === "external" ? externalIssueBranchName(issue) : null) ??
+    `issue-${issue.id}`;
   let repoPath: string;
   let desiredWorktreePath: string;
   let baseBranch: string;
@@ -3373,7 +3387,13 @@ async function runDeveloperEffectInner(
       setLiveIntent(issue.id, `Developer · opening draft PR (round ${round})`);
       const bodyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-pr-body-"));
       const bodyFilePath = path.join(bodyDir, "body.md");
-      fs.writeFileSync(bodyFilePath, (prDescription ?? extractConclusion(evidenceTranscript)) || taskSnapshot.description);
+      fs.writeFileSync(
+        bodyFilePath,
+        withExternalClosingLine(
+          issue,
+          (prDescription ?? extractConclusion(evidenceTranscript)) || taskSnapshot.description
+        )
+      );
       const created = await deps.github.createDraftPr({
         cwd: worktreePath,
         base: baseBranch,
@@ -3442,7 +3462,9 @@ async function runDeveloperEffectInner(
         github: deps.github,
         cwd: worktreePath,
         number: prView.number,
-        body: prDescription,
+        // NOT-1934: every rewrite re-ends an external body with its one
+        // closing line, so a later round can never drop or duplicate it.
+        body: withExternalClosingLine(issue, prDescription),
         issueId: issue.id,
       });
     }
