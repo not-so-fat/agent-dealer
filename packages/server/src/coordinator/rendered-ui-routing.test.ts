@@ -109,6 +109,9 @@ const CLEAN_HANDOFF = {
 function changesRequested(opts: {
   findings: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
   evidenceAssessment?: string;
+  // NOT-1901: a repeat review dispositions each frozen blocker; unresolved
+  // requires failedBehavior (a repeated slug alone is unsupported).
+  frozenDispositions?: Array<{ fingerprint: string; disposition: "resolved" | "unresolved"; evidence: string; failedBehavior?: string }>;
 }) {
   return ReviewerResult.parse({
     verdict: "changes_requested",
@@ -117,6 +120,7 @@ function changesRequested(opts: {
     acceptanceCriteriaAssessment: "criteria judged",
     evidenceAssessment: opts.evidenceAssessment ?? "evidence ok",
     findings: opts.findings,
+    ...(opts.frozenDispositions ? { frozenDispositions: opts.frozenDispositions } : {}),
     risks: [],
   });
 }
@@ -743,6 +747,14 @@ test("the evidence-only switch happens at most once per issue, even after a manu
     result: changesRequested({
       findings: [visualFinding],
       evidenceAssessment: "visual QA: not run (375px screenshots missing)",
+      // NOT-1901: the frozen round-1 visual blocker is still unresolved on
+      // the repaired head, dispositioned with the failed behavior.
+      frozenDispositions: [{
+        fingerprint: visualFinding.fingerprint,
+        disposition: "unresolved",
+        evidence: "repaired head still carries no 375px screenshot",
+        failedBehavior: "visual QA evidence at 375px is still missing",
+      }],
     }),
   });
 

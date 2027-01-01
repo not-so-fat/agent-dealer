@@ -102,6 +102,7 @@ import {
 import { baseRefCandidates, inspectBranchProgress } from "./branch-progress.js";
 import {
   ChecksUnreadableError,
+  formatChecksFailureDetails,
   realGithubAdapter,
   pollPrChecksDetailed,
   type GithubAdapter,
@@ -118,11 +119,13 @@ import {
   checksWaitCeilingMs,
 } from "./checks-wait-config.js";
 import {
+  baseComparisonOf,
   ciInfrastructureHoldReason,
   ciRerunMarkerPayload,
-  classifyInterruptedRerun,
-  interruptedRunIds,
+  classifyCiRerun,
   isInterruptedOnlyEvidence,
+  isRerunnableOnlyEvidence,
+  rerunnableRunIds,
 } from "./checks-rerun.js";
 import type { ChecksCompletedWaitReason, ChecksPendingOutcome } from "./usage-cap-defer.js";
 import { museCapabilitySafetyNetAfterSession } from "../adapters/muse-capability.js";
@@ -737,6 +740,12 @@ async function checksFailedOutcome(opts: {
    * every round.
    */
   waitStartedAt?: string;
+  /**
+   * NOT-1902: the PR's base ref, forwarded to the evidence fetch so the
+   * adapter compares the failed rollup with the exact current tip of
+   * `origin/<baseRef>`. Absent (legacy callers/fakes) means no comparison.
+   */
+  baseRef?: string;
 }): Promise<DeveloperOutcome> {
   const baseContent = { snapshot: "failure", prNumber: opts.prNumber, headSha: opts.headSha };
   let details: string | undefined;
@@ -750,6 +759,7 @@ async function checksFailedOutcome(opts: {
         branch: opts.branch,
         expectedHeadSha: opts.headSha,
         prNumber: opts.prNumber,
+        ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
       })) ?? null;
     if (evidence) {
       details = evidence.details;
@@ -758,11 +768,40 @@ async function checksFailedOutcome(opts: {
         excerpt: evidence.excerpt,
         excerptTruncated: evidence.excerptTruncated,
         logsUnavailable: evidence.logsUnavailable,
+        // NOT-1902: the base evidence (both SHAs, run IDs, match reasons)
+        // is recorded in checks_evidence for every compared observation.
+        ...(evidence.baseComparison ? { baseComparison: evidence.baseComparison } : {}),
       };
     }
   } catch {
     // best-effort — fall through to the generic outcome below
     evidence = null;
+  }
+  // NOT-1902: a mixed rollup (some failures reproduced on the base tip,
+  // some PR-only) keeps the repair path — but only for the PR-only
+  // failures. The inherited diagnostics are stripped from the details and
+  // excerpt threaded into the repair prompt, so the developer never chases
+  // a failure the base already has. Real-adapter evidence arrives already
+  // filtered; this makes hand-built evidence behave the same.
+  const mixedComparison =
+    evidence?.baseComparison?.status === "mixed" ? evidence.baseComparison : undefined;
+  if (mixedComparison && mixedComparison.prOnlyChecks.length > 0 && !isRerunnableOnlyEvidence(evidence)) {
+    const prOnlyChecks = mixedComparison.prOnlyChecks;
+    // NOT-1902 repair round 3: no fallback to the whole-rollup excerpt —
+    // matched and PR-only checks can share a run, so that excerpt carries
+    // the inherited diagnostic. A PR-only check with no fingerprint
+    // contributes no excerpt lines; the details still name it.
+    const prOnlyExcerpt = prOnlyChecks
+      .map((c) => c.failureEvidence)
+      .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      .join("\n");
+    details = formatChecksFailureDetails({
+      headSha: opts.headSha,
+      prNumber: opts.prNumber,
+      failedChecks: prOnlyChecks.slice(0, 10),
+      excerpt: prOnlyExcerpt,
+    });
+    extra = { ...extra, failedChecks: prOnlyChecks, excerpt: prOnlyExcerpt };
   }
   // NOT-1845: an interrupted-only failure (every failed check cancelled/timed
   // out) never judged this code, so it must not become a repair round. Rerun
@@ -772,17 +811,23 @@ async function checksFailedOutcome(opts: {
   // link. A genuine failure anywhere keeps today's checks_failed path below,
   // log excerpt and all.
   let interruptedOutcome: DeveloperOutcome | undefined;
-  if (isInterruptedOnlyEvidence(evidence)) {
-    const runIds = interruptedRunIds(evidence);
+  // NOT-1902: base-matched-only failures take this same rerun path as
+  // interrupted-only ones (shared marker + newer-attempt evidence below).
+  if (isRerunnableOnlyEvidence(evidence)) {
+    const runIds = rerunnableRunIds(evidence);
     // NOT-1845 repair: the decision is per run against the durable markers.
     // A run never rerun on this head is rerun (even beside an already-rerun
     // run); a rerun already requested whose observation still shows the
     // pre-rerun attempt is GitHub lag, not a second cancellation — wait for
     // the rerun to register (bounded by the wait ceiling below); only a
     // newer attempt's own cancellation holds.
-    const decision = classifyInterruptedRerun(opts.issueId, opts.headSha, evidence);
+    const decision = classifyCiRerun(opts.issueId, opts.headSha, evidence);
     const waitStartedAt = opts.waitStartedAt ?? opts.pollStartedAt ?? new Date().toISOString();
     const conclusions = [...new Set(evidence.failedChecks.map((c) => c.conclusion))];
+    const inheritedComparison = baseComparisonOf(evidence);
+    const kindLabel = isInterruptedOnlyEvidence(evidence)
+      ? `CI interrupted (${conclusions.join(", ")})`
+      : `CI failure reproduced on base ${inheritedComparison?.baseSha ?? "(unknown base)"} (${inheritedComparison?.matchedChecks.map((m) => m.name).join(", ") ?? ""})`;
     const firstLink = evidence.failedChecks.find((c) => c.detailsUrl)?.detailsUrl;
     const hold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }): DeveloperOutcome => ({
       kind: "checks_interrupted",
@@ -790,6 +835,7 @@ async function checksFailedOutcome(opts: {
         headSha: opts.headSha,
         prNumber: opts.prNumber,
         failedChecks: evidence!.failedChecks,
+        baseComparison: baseComparisonOf(evidence),
         ...holdOpts,
       }),
       headSha: opts.headSha,
@@ -804,7 +850,7 @@ async function checksFailedOutcome(opts: {
         : {
             kind: "checks_pending",
             reason:
-              `CI interrupted (${conclusions.join(", ")}) on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+              `${kindLabel} on PR #${opts.prNumber} @ ${opts.headSha}; ` +
               `a rerun was already requested on this head and GitHub still reports the pre-rerun attempt — ` +
               `waiting for the rerun to register, no attempt spent`,
             branch: opts.branch,
@@ -848,7 +894,7 @@ async function checksFailedOutcome(opts: {
         interruptedOutcome = {
           kind: "checks_pending",
           reason:
-            `CI interrupted (${conclusions.join(", ")}) on PR #${opts.prNumber} @ ${opts.headSha}; ` +
+            `${kindLabel} on PR #${opts.prNumber} @ ${opts.headSha}; ` +
             `reran the interrupted run(s) once on the same head — waiting for CI, no attempt spent`,
           branch: opts.branch,
           prNumber: opts.prNumber,
@@ -1789,6 +1835,7 @@ async function runPublishOnlyHandoff(
         pollStartedAt,
         lastSnapshot: poll.lastSnapshot,
         waitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson) ?? pollStartedAt,
+        baseRef: prView.baseRefName,
       });
       // NOT-976: a deferred base advance syncs before this becomes a CI
       // repair attempt (a publish-only re-poll is where a still-red head
@@ -3492,6 +3539,7 @@ export async function runDeveloperEffect(
         pollStartedAt,
         lastSnapshot: poll.lastSnapshot,
         waitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson) ?? pollStartedAt,
+        baseRef: prView.baseRefName,
       });
       await bestEffortRemove(repoPath, worktreePath);
       // NOT-976: the session has ended and its worktree is gone — run any

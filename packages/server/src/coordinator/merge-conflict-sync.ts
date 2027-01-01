@@ -133,6 +133,7 @@ import {
 } from "../adapters/managed-repo.js";
 import {
   ChecksUnreadableError,
+  formatChecksFailureDetails,
   pollPrChecksDetailed,
   realGithubAdapter,
   type GithubAdapter,
@@ -140,11 +141,12 @@ import {
 } from "../adapters/github.js";
 import { withRepoLock } from "../runners/process-registry.js";
 import {
+  baseComparisonOf,
   ciInfrastructureHoldReason,
-  classifyInterruptedRerun,
-  interruptedRunIds,
-  isInterruptedOnlyEvidence,
+  classifyCiRerun,
+  isRerunnableOnlyEvidence,
   recordCiRerunMarker,
+  rerunnableRunIds,
 } from "./checks-rerun.js";
 import { checkDeveloperWorktreeOwnerLiveness } from "./worktree-owner-liveness.js";
 import { buildProfileSnapshot, serializeProfileSnapshot } from "./profile-snapshot.js";
@@ -1671,6 +1673,8 @@ async function awaitSyncedHeadChecksIn(input: {
           branch: input.branch,
           expectedHeadSha: headAfterMerge,
           prNumber: input.prNumber,
+          // NOT-1902: compare against the exact current tip of the base branch.
+          baseRef: input.baseBranch,
         })) ?? null;
       if (evidence?.details?.trim()) details = evidence.details.trim();
       else if (evidence && evidence.failedChecks.length > 0) {
@@ -1678,6 +1682,27 @@ async function awaitSyncedHeadChecksIn(input: {
       }
     } catch {
       // Best-effort enrichment — the generic detail above still names the SHA.
+    }
+    // NOT-1902: a mixed rollup keeps the repair path for the PR-only
+    // failures only — strip the inherited diagnostics from the repair
+    // details the same way the ordinary checks path does.
+    const mixedComparison =
+      evidence?.baseComparison?.status === "mixed" ? evidence.baseComparison : undefined;
+    if (mixedComparison && mixedComparison.prOnlyChecks.length > 0 && !isRerunnableOnlyEvidence(evidence)) {
+      const prOnlyChecks = mixedComparison.prOnlyChecks;
+      // NOT-1902 repair round 3: no fallback to the whole-rollup excerpt —
+      // matched and PR-only checks can share a run, so that excerpt carries
+      // the inherited diagnostic into the repair prompt.
+      const prOnlyExcerpt = prOnlyChecks
+        .map((c) => c.failureEvidence)
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .join("\n");
+      details = formatChecksFailureDetails({
+        headSha: headAfterMerge,
+        prNumber: input.prNumber,
+        failedChecks: prOnlyChecks.slice(0, 10),
+        excerpt: prOnlyExcerpt,
+      });
     }
     // NOT-1845: interrupted-only failures on the synced head (cancelled/
     // timed out) never judged the merged code, so they must not queue a
@@ -1691,9 +1716,11 @@ async function awaitSyncedHeadChecksIn(input: {
     // recursive re-poll below otherwise reads GitHub's stale pre-rerun
     // report (still showing the original cancelled attempt) as a second
     // cancellation and holds a rerun that has not even started.
-    if (isInterruptedOnlyEvidence(evidence)) {
-      const runIds = interruptedRunIds(evidence);
-      const decision = classifyInterruptedRerun(input.issueId, headAfterMerge, evidence);
+    // NOT-1902: base-matched-only failures on the synced head take this same
+    // rerun-and-reassess path (shared marker, recursive wait below).
+    if (isRerunnableOnlyEvidence(evidence)) {
+      const runIds = rerunnableRunIds(evidence);
+      const decision = classifyCiRerun(input.issueId, headAfterMerge, evidence);
       const interruptedHold = (holdOpts: { alreadyRerun?: boolean; rerunError?: string }) => {
         auditSync(auditInput, "post_sync_ci_interrupted_hold", {
           failedHeadSha: headAfterMerge,
@@ -1710,6 +1737,7 @@ async function awaitSyncedHeadChecksIn(input: {
                 headSha: headAfterMerge,
                 prNumber: input.prNumber,
                 failedChecks: evidence!.failedChecks,
+                baseComparison: baseComparisonOf(evidence),
                 ...holdOpts,
               })} No repair round was queued. The PR stays unmerged.`,
             evidence: escalationEvidence,

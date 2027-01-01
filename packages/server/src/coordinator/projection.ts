@@ -35,6 +35,8 @@ export type NextEffect =
       authTransientRetry?: true;
       /** NOT-1145: this enqueue spent the one same-round reviewer deck-bootstrap retry. */
       reviewerDeckBootstrapRetry?: true;
+      /** NOT-1901: this enqueue is the one corrected-verdict request on the same head. */
+      correctedVerdict?: true;
       /** NOT-1714: this enqueue dispatches to the next healthy reviewer; the
        * issue's reviewer assignment is persisted before enqueue. */
       nextReviewerAgentId?: string;
@@ -273,6 +275,8 @@ export function projectReviewerRoute(
           // NOT-1145: mark the work item so a second consecutive deck bootstrap
           // failure in this round escalates as infrastructure instead of retrying.
           ...(route.reviewerDeckBootstrapRetry ? { reviewerDeckBootstrapRetry: true as const } : {}),
+          // NOT-1901: mark the work item so a repeat contradiction fails closed.
+          ...(route.correctedVerdict ? { correctedVerdict: true as const } : {}),
           // NOT-1714: carry the failover target and chain so commands.ts
           // persists the reassignment before enqueue and the next failure
           // can skip every profile already failed in this round.

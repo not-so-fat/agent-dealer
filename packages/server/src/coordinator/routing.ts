@@ -1,6 +1,6 @@
 // packages/server/src/coordinator/routing.ts
 import { DEFAULT_MAX_CI_ATTEMPTS, type OperatorRoundReport } from "@agent-dealer/shared";
-import { incompleteReviewReason, normalizeReviewerResult, type ReviewerResult } from "./reviewer-result.js";
+import { incompleteReviewReason, normalizeReviewerResult, validateFrozenReview, type FrozenBlocker, type ReviewerResult } from "./reviewer-result.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { PushRejectionFacts } from "../adapters/git-worktree.js";
 import {
@@ -271,6 +271,23 @@ export interface RouteLimits {
    * sync never sets it.
    */
   humanMergeChoiceOnDealerSyncHead?: boolean;
+  /**
+   * NOT-1901: the frozen first-blocking set of this pass, recovered by
+   * commands.ts from persisted reviews. Absent/empty keeps every legacy
+   * route byte-identical (no freeze established yet). When present, a
+   * verdict that contradicts the freeze (missing dispositions, stale SHA,
+   * unsupported new/reversal blockers) asks for one corrected verdict on
+   * the same head instead of spending a developer round.
+   */
+  frozenBlockers?: readonly FrozenBlocker[] | null;
+  lastReviewedSha?: string | null;
+  /**
+   * NOT-1901: this reviewer attempt was itself the one corrected-verdict
+   * request for a contradictory verdict (its work-item payload carries
+   * {@link REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY}). A repeat contradiction
+   * then fails closed as a policy escalation — approval is never synthesized.
+   */
+  correctedVerdictSpent?: boolean;
 }
 
 /** NOT-1714: one health-refreshed reviewer candidate offered to routing. */
@@ -339,6 +356,9 @@ export const REVIEWER_FAILOVER_FAILED_IDS_PAYLOAD_KEY = "reviewerFailoverFailedA
 
 /** NOT-1145: work-item payload key marking a reviewer retry that spent the one deck-bootstrap retry. */
 export const REVIEWER_DECK_BOOTSTRAP_RETRY_PAYLOAD_KEY = "reviewerDeckBootstrapRetry";
+
+/** NOT-1901: work-item payload key marking a reviewer retry that spent the one corrected-verdict request. */
+export const REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY = "reviewerCorrectedVerdict";
 
 function roundsRemain(limits: RouteLimits): boolean {
   return limits.currentRound < limits.maxReviewRounds;
@@ -839,6 +859,8 @@ export type ReviewerRouteResult =
       authTransientRetry?: true;
       reviewerDeckBootstrapRetry?: true;
       reviewIncomplete?: true;
+      /** NOT-1901: this retry is the one corrected-verdict request on the same head. */
+      correctedVerdict?: true;
       /** NOT-1714: dispatch the retry to this next healthy independent
        * reviewer (persisted as the issue's reviewer by commands.ts before
        * enqueue, with an `issue.reassigned` audit event). */
@@ -862,6 +884,8 @@ export type ReviewerRouteResult =
       reviewerFailoverExhausted?: true;
       reviewerFailoverReason?: ReviewerFailoverReason;
       failedReviewerAgentIds?: string[];
+      /** NOT-1901: a corrected verdict was already requested and the verdict stayed contradictory. */
+      correctedVerdictFailed?: true;
     }
   /** See DeveloperRouteResult's defer_work — `until` is absent for pending checks. */
   | { next: "defer_work"; reason: string; until?: string };
@@ -889,7 +913,15 @@ export function isReviewerDeckBootstrapFailureRoute(route: ReviewerRouteResult):
 }
 
 export function isReviewerNotReviewedRoute(route: ReviewerRouteResult): boolean {
-  return isReviewerDeckBootstrapFailureRoute(route) || ("reviewIncomplete" in route && route.reviewIncomplete === true);
+  return (
+    isReviewerDeckBootstrapFailureRoute(route) ||
+    ("reviewIncomplete" in route && route.reviewIncomplete === true) ||
+    // NOT-1901: a contradictory verdict (and its one corrected-verdict
+    // request) never reviewed the frozen set validly — it must not submit
+    // a review, reconcile findings, or resolve frozen blockers.
+    ("correctedVerdict" in route && route.correctedVerdict === true) ||
+    ("correctedVerdictFailed" in route && route.correctedVerdictFailed === true)
+  );
 }
 
 /**
@@ -1266,6 +1298,44 @@ function routeVerdict(
         headSha: pinnedHeadSha,
         reason: `Agent Deck bootstrap failed: ${bootstrapFailure}`,
         reviewerDeckBootstrapRetry: true,
+      };
+    }
+  }
+  // NOT-1901: with a frozen first-blocking set, a later verdict must
+  // disposition every original blocker with evidence on the current head.
+  // Unsupported new blockers (late nits, undo requests without regression
+  // evidence, repeated slugs without failed behavior) and contradictory
+  // verdicts (approval over unresolved originals, stale SHA, missing
+  // dispositions) spend zero developer rounds: one corrected verdict on
+  // the same head, then fail closed. A genuine escalated product question
+  // keeps its route below.
+  if (limits.frozenBlockers?.length && normalized.verdict !== "escalated") {
+    const validation = validateFrozenReview(result, limits.frozenBlockers, { headSha: pinnedHeadSha });
+    if (!validation.valid) {
+      const detail = validation.reasons.join("; ");
+      if (limits.correctedVerdictSpent) {
+        return {
+          next: "human_action",
+          actionType: "policy_escalation",
+          correctedVerdictFailed: true,
+          reason:
+            `Reviewer verdict stayed contradictory after the one corrected verdict request on the same head: ${detail}. ` +
+            `Failing closed — approval is never synthesized and no developer round is spent on unsupported findings.`,
+        };
+      }
+      if (!infraAttemptsRemain(limits)) {
+        return {
+          next: "human_action",
+          actionType: "policy_escalation",
+          correctedVerdictFailed: true,
+          reason: `Contradictory reviewer verdict and no infra attempt remains for a corrected verdict: ${detail}.`,
+        };
+      }
+      return {
+        next: "retry_reviewer",
+        headSha: pinnedHeadSha,
+        correctedVerdict: true,
+        reason: `Contradictory reviewer verdict: ${detail}. Requesting one corrected verdict on the same head.`,
       };
     }
   }
