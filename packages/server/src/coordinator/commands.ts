@@ -191,6 +191,7 @@ import {
 } from "./non-convergence.js";
 import {
   capEscalationEvents,
+  checksQueuedDeferralStartedAt,
   checksWaitDeferralStartedAt,
   deferLeasedWorkItemForBaseFetch,
   deferLeasedWorkItemForChecksPending,
@@ -2381,7 +2382,11 @@ export function routeChecksWaitEscalation(
 ): ApplyResult {
   const payload = parseWorkItemPayload(item.payloadJson);
   const firstDeferredAt = checksWaitDeferralStartedAt(payload) ?? pending.waitStartedAt;
-  const reason = formatChecksWaitEscalationReason(pending, firstDeferredAt);
+  const reason = formatChecksWaitEscalationReason(
+    pending,
+    firstDeferredAt,
+    checksQueuedDeferralStartedAt(payload)
+  );
   const role = item.kind === "developer" ? "developer" : "reviewer";
 
   const ev = eventEmitter(issue, instance, item.workerSessionId, "needs_human", issue.currentRound);

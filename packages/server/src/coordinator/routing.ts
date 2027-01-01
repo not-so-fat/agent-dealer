@@ -81,6 +81,10 @@ export type DeveloperOutcome =
       prNumber: number;
       headSha: string;
       waitStartedAt: string;
+      /** NOT-1890: queued-for-a-runner vs running checks; absent = unknown (NOT-311 wall clock). */
+      pendingPhase?: "queued_for_runner" | "running";
+      /** NOT-1890: the current phase's anchor (queued-since / started-running). */
+      pendingSince?: string;
     }
   /** NOT-354: the PR conflicts with its base, so CI never starts (GitHub creates no
    * merge ref). The effect already ran the NOT-310 base sync (`checks_wait` entry);
@@ -191,6 +195,10 @@ export type ReviewerOutcome =
       prNumber: number;
       headSha: string;
       waitStartedAt: string;
+      /** NOT-1890: queued-for-a-runner vs running checks; absent = unknown (NOT-311 wall clock). */
+      pendingPhase?: "queued_for_runner" | "running";
+      /** NOT-1890: the current phase's anchor (queued-since / started-running). */
+      pendingSince?: string;
     }
   | { kind: "usage_capped"; until: string; reason: string; evidence?: unknown };
 
