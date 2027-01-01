@@ -73,7 +73,7 @@ import {
 import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
-import { normalizeReviewerResult } from "./reviewer-result.js";
+import { demoteUntracedEvidenceFindings, normalizeReviewerResult, type ReviewerTraceContext } from "./reviewer-result.js";
 import {
   coordinatorLocalPathOffenseInTaskText,
   formatCoordinatorLocalPathError,
@@ -3126,6 +3126,21 @@ function applyReviewer(
   authFailure?: AuthFailureRouting,
   reviewerFailover?: ReviewerFailoverContext
 ): ApplyResult {
+  // NOT-1939: demote untraced evidence requests to advisory before routing,
+  // recording, and freeze — checked against the frozen task snapshot. The
+  // effective visual-review requirement was already applied by the reviewer
+  // effect before publication; here it stays unknown (undefined) so a
+  // legitimate required-visual-review gate claim is never demoted twice over.
+  const traceContext: ReviewerTraceContext = (() => {
+    const snapshot = getTaskSnapshot(issue);
+    return {
+      acceptanceCriteria: snapshot.acceptanceCriteria,
+      executionContract: snapshot.executionContract,
+    };
+  })();
+  if (outcome.kind === "verdict") {
+    outcome = { ...outcome, result: demoteUntracedEvidenceFindings(outcome.result, traceContext) };
+  }
   // NOT-1714: revalidate the pre-transaction health-refresh pick against the
   // live candidate list inside the routing transaction (the cap path's
   // fence): a candidate that stopped being structurally eligible, or gained
@@ -3178,8 +3193,9 @@ function applyReviewer(
       // response never persisted as review.submitted cannot reset it), and
       // whether this attempt already spent the one corrected-verdict request.
       ...(() => {
-        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, traceContext);
         return {
+          traceContext,
           frozenBlockers: frozen.blockers,
           lastReviewedSha: frozen.lastReviewedSha,
           correctedVerdictSpent:
@@ -3207,7 +3223,7 @@ function applyReviewer(
   }
   // Infrastructure reports in verdict envelopes must never resolve open findings.
   const hasVerdict = outcome.kind === "verdict" && !isReviewerNotReviewedRoute(route);
-  const verdictResult = hasVerdict ? normalizeReviewerResult(outcome.result) : null;
+  const verdictResult = hasVerdict && outcome.kind === "verdict" ? normalizeReviewerResult(outcome.result) : null;
   const { projection, effect, advance } = projectReviewerRoute(route, issue.currentRound, hasVerdict);
 
   const ev = eventEmitter(issue, instance, item.workerSessionId, projection.issueStatus, issue.currentRound);

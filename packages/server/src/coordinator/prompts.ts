@@ -36,7 +36,7 @@ import {
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput, TackVisualPromptInput } from "./reviewer-visual-evidence.js";
 import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
-import type { FrozenBlocker } from "./reviewer-result.js";
+import { parseFrozenCriteria, type FrozenBlocker } from "./reviewer-result.js";
 import { REVIEW_READ_CHUNK_LINES } from "./review-scope.js";
 
 export interface TaskSnapshot {
@@ -961,9 +961,47 @@ function redFirstProofSection(
  * requests — every turn asks for exactly the same shape.
  */
 export const REVIEWER_VERDICT_SCHEMA =
-  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0,"basis":"regression"|"mandatory_gate","diffEvidence":"...","failedBehavior":"...","contractGate":"..."}],"frozenDispositions":[{"fingerprint":"...","disposition":"resolved"|"unresolved","evidence":"...","failedBehavior":"..."}],"risks":["..."],"productScopeQuestion":"..."}';
+  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0,"basis":"regression"|"mandatory_gate","diffEvidence":"...","failedBehavior":"...","contractGate":"...","criterionRef":"criterion-1"}],"frozenDispositions":[{"fingerprint":"...","disposition":"resolved"|"unresolved","evidence":"...","failedBehavior":"..."}],"risks":["..."],"productScopeQuestion":"..."}';
 
 const REVIEWER_RESULT_SHAPE = REVIEWER_VERDICT_SCHEMA;
+
+/**
+ * NOT-1939: the traceability rules every reviewer turn carries (initial,
+ * retry, and verdict follow-up alike). Shows the frozen criteria a blocking
+ * finding must cite by `criterionRef`, the canonical Dealer gates a
+ * `mandatory_gate` finding may name, and — when Dealer's visual review is
+ * not required for this head — that missing rendered evidence is advice
+ * (`visual QA: not run`), never a blocking finding.
+ */
+export function blockingTraceSection(
+  snapshot: { acceptanceCriteria?: string | null; executionContract?: ExecutionContractV1 | null },
+  opts: { visualReviewRequired?: boolean } = {}
+): string[] {
+  const criteria = parseFrozenCriteria(snapshot);
+  const lines = [
+    `## Blocking-finding traceability (NOT-1939)`,
+    `A "blocking" finding may block only when it traces to one of: a frozen acceptance criterion the Builder can satisfy (cite it with "criterionRef"), a demonstrated regression ("basis":"regression" with "diffEvidence" + "failedBehavior"), or a Dealer-computed gate ("basis":"mandatory_gate" with "contractGate" naming exactly one of "red-first", "visual-review", "ci-checks").`,
+  ];
+  if (criteria.length) {
+    lines.push(`Frozen criteria a blocking finding may cite by "criterionRef":`);
+    for (const criterion of criteria) {
+      const tag = criterion.tag === "untagged" ? "agent" : criterion.tag;
+      lines.push(`- ${criterion.ref} [${tag}] ${redactCoordinatorLocalPaths(criterion.text)}`);
+    }
+  } else {
+    lines.push(`This snapshot carries no parsed frozen criteria; cite the exact criterion text in "criterionRef" for any blocking finding.`);
+  }
+  lines.push(
+    `Evidence requests tied to no frozen criterion or gate — and evidence behind an [operator] or [ci] criterion, whose operator_verification / CI gates already own it — are advice only: keep them visible as "non_blocking" findings, never "blocking", and never let them start a repair round.`
+  );
+  if (opts.visualReviewRequired === false) {
+    lines.push(
+      `Dealer visual review is not required for this head: missing rendered evidence (screenshots, captures, visual QA) is reported as \`visual QA: not run\` in "evidenceAssessment" with no blocking finding — it is advice only, never a coding defect.`
+    );
+  }
+  lines.push(``);
+  return lines;
+}
 
 /**
  * NOT-1901: the frozen first-blocking set, rendered identically in initial,
@@ -991,7 +1029,7 @@ export function frozenBlockersSection(
   lines.push(
     ``,
     `For EVERY frozen blocker above, set exactly one entry in "frozenDispositions" with a non-empty "evidence": "resolved" only when this head demonstrably fixes it (cite the behavior/test you checked), or "unresolved" with "failedBehavior" naming the behavior that still fails at this head. A repeated slug alone proves nothing — re-listing a frozen fingerprint without that evidence is not a blocker.`,
-    `A new blocking finding may block only when it is a demonstrated regression introduced by the repair ("basis":"regression" with "diffEvidence" citing the repair diff and "failedBehavior" naming what now fails) or an unmet mandatory contract gate ("basis":"mandatory_gate" with "contractGate"). Any other late suggestion — including a request to undo a frozen fix without that regression evidence — is advisory: keep it visible as a "non_blocking" finding, never "blocking".`,
+    `A new blocking finding may block only when it is a demonstrated regression introduced by the repair ("basis":"regression" with "diffEvidence" citing the repair diff and "failedBehavior" naming what now fails), tied to a failing frozen [agent] criterion ("criterionRef" citing that criterion), or an unmet mandatory contract gate ("basis":"mandatory_gate" with "contractGate" naming exactly one of "red-first", "visual-review", "ci-checks"). Any other late suggestion — including a request to undo a frozen fix without that regression evidence, or an evidence request tied to no frozen criterion or gate — is advisory: keep it visible as a "non_blocking" finding, never "blocking".`,
     `Approve only with explicit valid approval on the current base/head: every frozen blocker dispositioned "resolved" with evidence and no blocking finding.`,
     ``
   );
@@ -1019,7 +1057,7 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     ...(frozen?.length
       ? [
           `- Frozen blockers (see "## Frozen blocking findings" above): disposition EVERY frozen fingerprint exactly once in "frozenDispositions" with evidence; "unresolved" requires "failedBehavior". A repeated slug alone proves nothing.`,
-          `- New blockers block only as "basis":"regression" (with "diffEvidence" + "failedBehavior") or "basis":"mandatory_gate" (with "contractGate"); every other late suggestion stays visible as advisory "non_blocking".`,
+          `- New blockers block only as "basis":"regression" (with "diffEvidence" + "failedBehavior"), tied to a failing frozen [agent] criterion via "criterionRef", or as "basis":"mandatory_gate" (with "contractGate" naming "red-first", "visual-review", or "ci-checks"); every other late suggestion — including untraced evidence requests — stays visible as advisory "non_blocking".`,
         ]
       : []),
     `- "changes_requested": any "blocking" finding a coding pass can address.`,
@@ -1032,7 +1070,10 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
           `- Visual-review gate: "approved" additionally requires the visual review above — the actual current-head screenshots for each changed screen opened and judged at BOTH desktop width (1440px or wider) and exactly 375px, recorded in "evidenceAssessment" (image, width, observations per screen/width), with no visual blocking finding — or, when a required image is unavailable, the exact gap recorded as \`visual QA: not run (<screen>, <width needed>, <what was available or stale>)\` with no visual pass claimed. Passing functional criteria alone never records a visual pass for a UI-affecting change.`,
           `- Visual defects and missing evidence: a fixable defect at either width is a "blocking" finding (use "changes_requested" even when every functional requirement passes); a defect the ticket/acceptance criteria literally mandate is a blocking conflict — "escalated" with a specific "productScopeQuestion" naming the mandated defect. Missing evidence is operator evidence, not product scope and not a defect: never escalate it or set "productScopeQuestion" for it, add NO blocking finding solely for unavailable evidence, and judge the code alone — Dealer's operator_verification gate holds the merge until a human operator supplies, verifies, or waives the missing screenshots, so no coding round starts solely for unavailable evidence.`,
         ]
-      : []),
+      : [
+          // NOT-1939: visual review not required — missing rendered evidence is advice, never a blocker (the NOT-1921 loop).
+          `- Dealer visual review is not required for this head: missing rendered evidence (screenshots, captures, visual QA) is reported as \`visual QA: not run\` in "evidenceAssessment" with no blocking finding — keep any such request as advisory "non_blocking" advice only.`,
+        ]),
     // NOT-1251: the red-first gate rides with the verdict rules, only for
     // feature / bug-fix contracts (see `redFirstGateApplies`) — every other
     // review keeps exactly the rules above.
@@ -1670,6 +1711,9 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
       `End your turn with the JSON verdict described below — prose alone is not a verdict and the coordinator will ask once for the missing verdict.`
     );
   }
+  // NOT-1939: citable frozen criteria + traceability rules on every reviewer
+  // turn (initial and retry alike — both build through this prompt).
+  parts.push(...blockingTraceSection(input.taskSnapshot, { visualReviewRequired: visualReview.required }));
   parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract), input.frozenBlockers));
 
   return parts.join("\n");

@@ -2112,3 +2112,73 @@ test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approva
   assert.equal(falseRoute.next, "retry_reviewer");
   assert.equal(falseRoute.correctedVerdict, true);
 });
+
+// --- NOT-1939: NOT-1921 replay — off-criteria screenshot requests are advice ---
+
+const NOT1939_TRACE = {
+  acceptanceCriteria: "- [ ] Fixture tests pass [agent]\n",
+  visualReviewRequired: false,
+};
+
+test("NOT-1939: NOT-1921 replay — the only blocker asks for rendered screenshots the frozen [agent] criteria do not require; review approves with zero developer rounds", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const demote = mod.demoteUntracedEvidenceFindings as ((result: unknown, ctx?: unknown) => { verdict: string; findings: Array<{ severity: string }> }) | undefined;
+  assert.equal(typeof demote, "function", "a demotion step exists in the verdict path");
+  const screenshotAsk = frozenVerdict({
+    findings: [{
+      fingerprint: "orca-sessions-visual-evidence-missing",
+      severity: "blocking",
+      title: "Real rendered Orca Sessions screenshots missing",
+      rationale: "Provide real rendered screenshots of the Sessions screen at desktop and mobile widths.",
+    }],
+  });
+  const demoted = demote!((screenshotAsk as { result: unknown }).result, NOT1939_TRACE);
+  assert.equal(demoted.findings[0]!.severity, "non_blocking", "the screenshot request is recorded as advice");
+  assert.equal(demoted.verdict, "approved");
+  const limits = { ...REVIEW_ROUNDS_LEFT, traceContext: NOT1939_TRACE } as unknown as RouteLimits;
+  assert.deepEqual(
+    routeReviewerOutcome(screenshotAsk, limits, PINNED_HEAD),
+    { next: "final_review" },
+    "no developer round starts and the review ends approved"
+  );
+});
+
+test("NOT-1939: evidence behind an [operator] criterion is advisory, starts no developer round, and the operator hold still stands", async () => {
+  const operatorTrace = {
+    acceptanceCriteria: "- [ ] Operator verifies the real device flow [operator]\n",
+    visualReviewRequired: false,
+  };
+  const operatorAsk = frozenVerdict({
+    findings: [{
+      fingerprint: "operator-device-evidence-missing",
+      severity: "blocking",
+      title: "Real-device evidence missing",
+      rationale: "Provide the operator's real-device run output.",
+      criterionRef: "criterion-1",
+    }],
+  });
+  const limits = { ...REVIEW_ROUNDS_LEFT, traceContext: operatorTrace } as unknown as RouteLimits;
+  assert.deepEqual(
+    routeReviewerOutcome(operatorAsk, limits, PINNED_HEAD),
+    { next: "final_review" },
+    "the [operator] evidence request starts no developer round"
+  );
+  const oc = (await import("./operator-criteria.js")) as unknown as Record<string, unknown>;
+  const forSnapshot = oc.operatorCriteriaForSnapshot as ((s: { acceptanceCriteria: string }) => Array<{ text: string }>) | undefined;
+  assert.equal(typeof forSnapshot, "function");
+  assert.equal(forSnapshot!(operatorTrace).length, 1, "the operator_verification gate still holds the merge on the [operator] criterion");
+});
+
+test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still blocks", () => {
+  const tied = frozenVerdict({
+    findings: [{
+      fingerprint: "fixture-test-fails",
+      severity: "blocking",
+      title: "Fixture test fails",
+      rationale: "The named fixture test still fails at this head.",
+      criterionRef: "criterion-1",
+    }],
+  });
+  const limits = { ...REVIEW_ROUNDS_LEFT, traceContext: NOT1939_TRACE } as unknown as RouteLimits;
+  assert.deepEqual(routeReviewerOutcome(tied, limits, PINNED_HEAD), { next: "retry_developer_with_findings" });
+});

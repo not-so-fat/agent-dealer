@@ -3025,3 +3025,23 @@ test("NOT-1901: the verdict follow-up prompt reuses the JSON verdict schema and 
   assert.match(prompt, /`a-blocker`/);
   assert.ok(prompt.includes("c".repeat(40)), "last reviewed SHA shown");
 });
+
+test("NOT-1939: the verdict follow-up prompt shows citable frozen criteria, the criterionRef schema field, and the not-required visual advice rule", () => {
+  const prompt = buildReviewerVerdictFollowUpPrompt({
+    baseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    priorTranscript: "prose without a verdict",
+    taskSnapshot: {
+      acceptanceCriteria: "- [ ] Fixture tests pass [agent]\n- [ ] Operator verifies the real device flow [operator]\n",
+      executionContract: null,
+    },
+    visualReviewRequired: false,
+  });
+  assert.match(prompt, /criterion-1/);
+  assert.match(prompt, /Fixture tests pass \[agent\]/);
+  assert.match(prompt, /criterion-2/);
+  assert.match(prompt, /"criterionRef"/);
+  assert.match(prompt, /Dealer visual review is not required/);
+  assert.match(prompt, /visual QA: not run/);
+  assert.match(prompt, /no blocking finding/i);
+});

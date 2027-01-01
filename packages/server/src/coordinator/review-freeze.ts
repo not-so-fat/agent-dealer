@@ -12,6 +12,7 @@ import {
   deriveFrozenBlockersFromReviews,
   type FrozenReviewState,
   type ReviewerResult,
+  type ReviewerTraceContext,
 } from "./reviewer-result.js";
 
 /** Persisted reviews of one workflow instance, oldest first, parsed leniently. */
@@ -38,7 +39,9 @@ export function persistedReviewsFromEvents(
 /** The frozen set + last reviewed SHA recovered from an instance's persisted reviews. */
 export function frozenStateFromEvents(
   events: readonly WorkflowEvent[],
-  workflowInstanceId: string
+  workflowInstanceId: string,
+  /** NOT-1939: trace context so untraced evidence requests never freeze. */
+  ctx?: ReviewerTraceContext
 ): FrozenReviewState {
-  return deriveFrozenBlockersFromReviews(persistedReviewsFromEvents(events, workflowInstanceId));
+  return deriveFrozenBlockersFromReviews(persistedReviewsFromEvents(events, workflowInstanceId), ctx);
 }

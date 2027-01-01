@@ -1929,3 +1929,50 @@ test("NOT-1901: reviewer initial prompt carries the same verdict schema; round 1
   assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\."/);
   assert.doesNotMatch(prompt, /## Frozen blocking findings/);
 });
+
+// NOT-1939: every reviewer turn (initial, retry, follow-up) shows the frozen
+// criteria a blocking finding must cite, and says missing rendered evidence
+// is advice when Dealer visual review is not required.
+const NOT1939_SNAPSHOT = {
+  ...taskSnapshot,
+  acceptanceCriteria: "- [ ] Fixture tests pass [agent]\n- [ ] Operator verifies the real device flow [operator]\n",
+};
+
+function assertNot1939Traceability(prompt: string): void {
+  assert.match(prompt, /criterion-1/);
+  assert.match(prompt, /Fixture tests pass \[agent\]/);
+  assert.match(prompt, /criterion-2/);
+  assert.match(prompt, /Operator verifies the real device flow \[operator\]/);
+  assert.match(prompt, /"criterionRef"/);
+  assert.match(prompt, /Dealer visual review is not required/);
+  assert.match(prompt, /visual QA: not run/);
+  assert.match(prompt, /no blocking finding/i);
+}
+
+test("NOT-1939: initial reviewer prompt shows citable frozen criteria and the not-required visual advice rule", () => {
+  const prompt = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: NOT1939_SNAPSHOT,
+    changedFiles: ["src/backend.ts"],
+  });
+  assertNot1939Traceability(prompt);
+});
+
+test("NOT-1939: retry reviewer prompt shows citable frozen criteria and the not-required visual advice rule", () => {
+  const prompt = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: NOT1939_SNAPSHOT,
+    changedFiles: ["src/backend.ts"],
+    round: 2,
+    frozenBlockers: [{
+      fingerprint: "a-blocker",
+      severity: "blocking" as const,
+      title: "Widget drops input",
+      rationale: "Empty input throws.",
+      firstHeadSha: "c".repeat(40),
+      firstRound: 1,
+    }],
+    lastReviewedSha: "c".repeat(40),
+  });
+  assertNot1939Traceability(prompt);
+});

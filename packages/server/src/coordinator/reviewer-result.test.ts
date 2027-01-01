@@ -101,6 +101,109 @@ test("non_blocking findings on approved pass through without remapping", () => {
   assert.deepEqual(result, withNits);
 });
 
+// --- NOT-1939: off-criteria evidence requests are advice, never blockers ---
+const NOT1939_CTX = {
+  acceptanceCriteria: "- [ ] Fixture tests pass [agent]\n",
+  visualReviewRequired: false,
+};
+const NOT1939_SCREENSHOT_FINDING = {
+  fingerprint: "orca-sessions-visual-evidence-missing",
+  severity: "blocking" as const,
+  title: "Real rendered Orca Sessions screenshots missing",
+  rationale: "Provide real rendered screenshots of the Sessions screen at desktop and mobile widths.",
+};
+
+test("NOT-1939: a first-pass visual-evidence blocker the frozen [agent] criteria do not require is not frozen", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const derive = mod.deriveFrozenBlockersFromReviews as ((reviews: unknown[], ctx?: unknown) => { blockers: unknown[] }) | undefined;
+  assert.equal(typeof derive, "function");
+  const frozen = derive!([
+    {
+      round: 1,
+      result: {
+        verdict: "changes_requested", baseSha: "b", headSha: "h",
+        acceptanceCriteriaAssessment: "x", evidenceAssessment: "y",
+        findings: [NOT1939_SCREENSHOT_FINDING], risks: [],
+      },
+    },
+  ], NOT1939_CTX);
+  assert.deepEqual(frozen.blockers, [], "an untraced rendered-evidence request must never freeze as a blocker");
+});
+
+test("NOT-1939: a bogus mandatory_gate contractGate demotes to advisory in validateFrozenReview (no frozen set and frozen set alike)", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const validate = mod.validateFrozenReview as ((result: unknown, frozen: unknown[], expected?: unknown, ctx?: unknown) => { valid: boolean; advisoryFingerprints: string[]; unsupportedBlockingFingerprints: string[] }) | undefined;
+  assert.equal(typeof validate, "function");
+  const bogusGateFinding = {
+    ...NOT1939_SCREENSHOT_FINDING,
+    basis: "mandatory_gate" as const,
+    contractGate: "real rendered Orca screenshots",
+  };
+  const noFrozen = validate!({
+    verdict: "changes_requested", baseSha: "b", headSha: "h",
+    acceptanceCriteriaAssessment: "x", evidenceAssessment: "y",
+    findings: [bogusGateFinding], risks: [],
+  }, [], {}, NOT1939_CTX);
+  assert.equal(noFrozen.valid, true);
+  assert.deepEqual(noFrozen.advisoryFingerprints, ["orca-sessions-visual-evidence-missing"]);
+  assert.deepEqual(noFrozen.unsupportedBlockingFingerprints, []);
+
+  const withFrozen = validate!({
+    verdict: "changes_requested", baseSha: "b", headSha: "h",
+    acceptanceCriteriaAssessment: "x", evidenceAssessment: "y",
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "fixed (widget.test.ts)" }],
+    findings: [bogusGateFinding], risks: [],
+  }, [{ fingerprint: "a-blocker", severity: "blocking", title: "A", rationale: "broken", firstHeadSha: "b", firstRound: 1 }], {}, NOT1939_CTX);
+  assert.equal(withFrozen.valid, true, "the bogus-gate evidence request is advisory beside a resolved frozen set");
+  assert.deepEqual(withFrozen.advisoryFingerprints, ["orca-sessions-visual-evidence-missing"]);
+});
+
+test("NOT-1939: an [operator] criterionRef demotes to advisory; a failing [agent] criterionRef still blocks and freezes", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const demote = mod.demoteUntracedEvidenceFindings as ((result: unknown, ctx?: unknown) => { verdict: string; findings: Array<{ severity: string }> }) | undefined;
+  const derive = mod.deriveFrozenBlockersFromReviews as ((reviews: unknown[], ctx?: unknown) => { blockers: Array<{ fingerprint: string }> }) | undefined;
+  assert.equal(typeof demote, "function", "a demotion step exists in the verdict path");
+  assert.equal(typeof derive, "function");
+  const operatorCtx = {
+    acceptanceCriteria: "- [ ] Operator verifies the real device flow [operator]\n",
+    visualReviewRequired: false,
+  };
+  const operatorResult = demote!({
+    verdict: "changes_requested", baseSha: "b", headSha: "h",
+    acceptanceCriteriaAssessment: "x", evidenceAssessment: "y",
+    findings: [{ ...NOT1939_SCREENSHOT_FINDING, criterionRef: "criterion-1" }], risks: [],
+  }, operatorCtx);
+  assert.equal(operatorResult.findings[0]!.severity, "non_blocking", "evidence behind an [operator] criterion is advice — the operator gate owns it");
+  assert.equal(operatorResult.verdict, "approved");
+
+  const agentResult = demote!({
+    verdict: "changes_requested", baseSha: "b", headSha: "h",
+    acceptanceCriteriaAssessment: "x", evidenceAssessment: "y",
+    findings: [{
+      fingerprint: "fixture-test-fails",
+      severity: "blocking",
+      title: "Fixture test fails",
+      rationale: "The named fixture test still fails at this head.",
+      criterionRef: "criterion-1",
+    }], risks: [],
+  }, NOT1939_CTX);
+  assert.equal(agentResult.findings[0]!.severity, "blocking", "a finding tied to a failing frozen [agent] criterion still blocks");
+  const frozen = derive!([
+    {
+      round: 1,
+      result: {
+        verdict: "changes_requested", baseSha: "b", headSha: "h",
+        acceptanceCriteriaAssessment: "x", evidenceAssessment: "y",
+        findings: [{
+          fingerprint: "fixture-test-fails", severity: "blocking", title: "Fixture test fails",
+          rationale: "The named fixture test still fails at this head.", criterionRef: "criterion-1",
+        }], risks: [],
+      },
+    },
+  ], NOT1939_CTX);
+  assert.deepEqual(frozen.blockers.map((b) => b.fingerprint), ["fixture-test-fails"]);
+});
+
 test("Runner uses the last object in the assistant response and ignores tools and users", () => {
   const fence = "`".repeat(5);
   const text = [JSON.stringify({ ...valid, headSha: "old" }), fence, JSON.stringify(valid), fence].join("\n");
