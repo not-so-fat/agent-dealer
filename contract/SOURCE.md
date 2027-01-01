@@ -7,8 +7,8 @@ below the recorded hash is byte-for-byte the source commit's file, and the
 hash describes this actual copy.
 
 - Source repository: https://github.com/not-so-fat/agent-runner
-- Source commit: `0ca8994dce378d776f8853516443685de74c8614` (agent-runner v0.15.0, the commit agent-box pins as `AGENT_RUNNER_COMMIT`; this is also the `@not-so-fat/agent-runner` dependency pin, moved at NOT-1838 so the in-process status poll speaks the same protocol as the dispatcher the box deploys)
-- Copied: 2026-12-30 (re-copied from the pinned commit above. The delta over the v0.14.0 copy is additive: a node report schema, node-selection vectors and new reject vectors arrive, and the job schema and agent-result notes are updated. Dealer's wire job is unchanged.)
+- Source commit: `105b41ae4b917b742742f37d29365b366bca0dd6` (agent-runner v0.16.0, the commit agent-box pins as `AGENT_RUNNER_COMMIT`; this is also the `@not-so-fat/agent-runner` dependency pin, moved at NOT-1838 so the in-process status poll speaks the same protocol as the dispatcher the box deploys)
+- Copied: 2026-12-30 (re-copied from the pinned commit above. The delta over the v0.14.0 copy is additive: a node report schema, node-selection vectors and new reject vectors arrive, and the job schema and agent-result notes are updated. Dealer's wire job is unchanged. `contract/` is byte-identical at v0.16.0, so the 2027-01-01 pin move re-copied nothing.)
 - Copy hash (sha256): `6acf1cff4ad9dd8e398b8f763b6e6360a283b2299e6c35113f231897f929f56a`
 
 Dealer narrowing note (NOT-1452, extended NOT-1458): the Dealer vectors'
