@@ -178,6 +178,14 @@ test("partial clone: a local commit parented by a fetched promisor child survive
   // without the fix, raw gc dies here with `Could not read <localSha>` /
   // `fatal: unable to parse commit <localSha>` — the incident's steady-state
   // symptom — instead of completing.
+  //
+  // Demonstrated (not just asserted): with non-test code reverted to the
+  // pre-fix base and this test run under a locally built git 2.43.0, this
+  // test fails at the `rev-list --all --reflog` walk below with
+  // `error: Could not read <localSha>` / `fatal: Failed to traverse parents
+  // of commit <childSha>`; at the fixed head under the same git 2.43.0 it
+  // passes. On git >= 2.48 upstream fixed the bug, so a pre-fix run there
+  // instead fails on the gc.auto assertion at the end of this test.
   let maintenanceError: string | null = null;
   try {
     await runDealerMaintenance(dest);
