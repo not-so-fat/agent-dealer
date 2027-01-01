@@ -2082,3 +2082,57 @@ test("NOT-1816: an unchanged closed blocker with no merge and no Linear Done sti
   assert.equal(listHumanActionsForIssue(a.id).length, 1, "no duplicate warnings pile up");
   assert.match(getQueuedEntryForIssue(a.id)?.waitReason ?? "", /Blocked by NOT-1816B/);
 });
+
+test("NOT-1816: a stale warning past the slot-filling entry is still reconciled on the same tick", async () => {
+  const bExternalId = "lin-1816-slot-b";
+  const cExternalId = "lin-1816-slot-c";
+  const aExternalId = "lin-1816-slot-a";
+  const xExternalId = "lin-1816-slot-x";
+  const b = linearIssue("1816slot-b", bExternalId);
+  setIssueStatusRaw(b.id, "closed");
+  const c = linearIssue("1816slot-c", cExternalId);
+  const a = linearIssue("1816slot-a", aExternalId);
+  enqueueIssue(a.id);
+
+  let declared: Array<{ id: string; identifier: string; stateName: string; stateType: string }> = [
+    { id: bExternalId, identifier: "NOT-1816B", stateName: "Canceled", stateType: "canceled" },
+  ];
+  setBlockersProviderForTests(
+    async (issues) =>
+      new Map(issues.map((i) => [i.externalId!, i.externalId === aExternalId ? declared : []]))
+  );
+
+  // A alone parks on dead B with exactly one warning naming it.
+  assert.equal(await admitNext(), null);
+  const opened = openDeadBlockerActions(a.id);
+  assert.equal(opened.length, 1);
+  assert.match(opened[0]!.reason, /NOT-1816B/);
+
+  // Put an eligible X (no blockers) ahead of A in the queue: with the default
+  // single free slot, X's admission fills the tick before the walk reaches A.
+  const x = linearIssue("1816slot-x", xExternalId);
+  enqueueIssue(x.id);
+  dequeueIssue(a.id);
+  enqueueIssue(a.id);
+  assert.deepEqual(
+    listQueuedEntries().map((e) => e.issueId),
+    [x.id, a.id],
+    "X walks before A"
+  );
+
+  // Linear replaces canceled B with active C. One tick admits X into the only
+  // slot, and must still resolve A's obsolete B warning on that same tick —
+  // the exit predicate allows no tick where only the slot-filling prefix was
+  // reconciled.
+  declared = [
+    { id: cExternalId, identifier: "NOT-1816C", stateName: "In Progress", stateType: "started" },
+  ];
+  assert.equal((await admitNext())?.issueId, x.id, "X takes the only slot");
+  assert.equal(getIssue(a.id)!.status, "ready", "A stays queued behind C");
+  assert.equal(
+    listHumanActionsForIssue(a.id).find((act) => act.id === opened[0]!.id)?.status,
+    "resolved",
+    "A's obsolete warning is resolved even though the walk stopped at X"
+  );
+  assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings for A after the tick");
+});

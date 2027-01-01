@@ -1025,6 +1025,20 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
 
   const admitted: AdmittedIssue[] = [];
 
+  // NOT-1465/NOT-1816: reconcile every queued dependent's dead-blocker warning
+  // against this tick's snapshot + completion evidence BEFORE the admission
+  // walk. The walk stops as soon as the free slots fill (and again if capacity
+  // vanishes mid-walk), so reconciling inside it would leave a later entry's
+  // obsolete warning open after a successful tick — e.g. an earlier eligible
+  // issue takes the last slot while a later dependent's blocker was replaced
+  // or satisfied. One pass over the whole queue keeps the exit predicate:
+  // after one tick, only current unsatisfied closed blockers have open
+  // warnings. Missing issues are skipped here; the walk marks them removed.
+  for (const entry of remaining) {
+    const issue = getIssue(entry.issueId);
+    if (issue) ensureDeadBlockerAction(issue, ctx.blockers, externallyMergedBlockerIds);
+  }
+
   for (const entry of remaining) {
     // Slots filled mid-walk — stop. The read-time slot overlay
     // (listQueuedEntriesForRead) already reports the full state; persisting a slot
@@ -1039,12 +1053,8 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       continue;
     }
 
-    // NOT-1465: surface a permanently-dead blocker as one human action on the
-    // dependent, before eligibility parks the entry with its usual wait reason.
-    // NOT-1816: reconcile against this tick's snapshot + completion evidence, so
-    // a warning whose blocker is now satisfied (or no longer declared) resolves.
-    ensureDeadBlockerAction(issue, ctx.blockers, externallyMergedBlockerIds);
-
+    // Dead-blocker warnings were reconciled for the whole queue above, before
+    // the slot-fill break below could skip this entry (NOT-1816).
     const eligibility = await evaluateEligibility(issue, ctx);
     if (!eligibility.ok) {
       setQueueWaitReason(entry.id, eligibility.reason);
