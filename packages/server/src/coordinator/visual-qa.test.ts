@@ -6,12 +6,14 @@
 // visual-qa-collection.test.ts (they need a database + git worktree).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
   BROWSER_TOOL_REQUIREMENT,
   BROWSER_VISUAL_QA_TOOLS,
+  NODE_HEADLESS_SHELL_LOOKUP,
   VISUAL_QA_DIR_NAME,
   browserProviderOffered,
   capableDeveloperVisualQaPromptSection,
@@ -24,6 +26,8 @@ import {
   type VisualQaRecord,
 } from "./visual-qa.js";
 import { checkMuseVisualQa } from "../adapters/muse-visual-qa.js";
+import { buildDeveloperPrompt } from "./prompts.js";
+import { assertSelfContainedPrompt } from "./runner-spawn.js";
 
 const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
@@ -116,14 +120,14 @@ test("NOT-1822: capable section drives the node browser tools instead of a shell
 });
 
 // NOT-1802: capable runtimes reuse the Playwright headless-shell resolver.
-// With a fake cache holding two revisions, the prompt names the newest (1260)
-// binary and its launch flags; with no cache and no override it keeps today's
-// probe / unavailable wording.
-test("NOT-1802: capable prompt names the newest resolved headless shell and its flags", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-visualqa-capable-home-"));
+// The prompt never names the coordinator's binary (it sits under the
+// coordinator home, which the self-contained guard refuses): the node runs a
+// lookup that picks its own newest revision, then the launch flags.
+test("NOT-1802: capable developer prompts resolve the headless shell on the node and pass the guard", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "dealer visualqa's capable home-"));
   try {
     let newest = "";
-    for (const version of ["1255", "1260"]) {
+    for (const version of ["999", "1260"]) {
       const binary = path.join(
         home,
         ".cache",
@@ -139,17 +143,28 @@ test("NOT-1802: capable prompt names the newest resolved headless shell and its 
     const status = checkMuseVisualQa({ env: { HOME: home } });
     assert.equal(status.usable, true);
     assert.equal(status.binary, newest);
+    for (const runtime of ["claude_code", "codex_local"] as const) {
+      const prompt = buildDeveloperPrompt({
+        taskSnapshot: { title: "UI change", description: "Change a page", acceptanceCriteria: "Screenshot", repo: "not-so-fat/agent-dealer", baseBranch: "main" },
+        round: 1,
+        deckId: "deck-1",
+        worktreePath: "/wt",
+        runtime,
+        museVisualQa: status,
+      });
+      assert.ok(prompt.includes(NODE_HEADLESS_SHELL_LOOKUP), runtime);
+      assertSelfContainedPrompt(
+        { role: "developer", runtime, repo: "not-so-fat/agent-dealer", baseSha: HEAD_A, prompt },
+        { homeDir: home, dataDir: path.join(home, ".agent-dealer") }
+      );
+    }
+    // The lookup finds the node's newest revision under its own HOME.
+    const found = execFileSync("sh", ["-c", NODE_HEADLESS_SHELL_LOOKUP], {
+      env: { HOME: home, PATH: process.env.PATH },
+      encoding: "utf8",
+    });
+    assert.equal(found.trim(), newest);
     const text = capableDeveloperVisualQaPromptSection(status).join("\n");
-    assert.ok(text.includes(`'${newest}'`), "prompt shell-quotes the 1260 binary");
-    assert.doesNotMatch(text, /chromium_headless_shell-1255/);
-    // A resolved path containing spaces (or a quote) must be shell-quoted so
-    // the suggested probe command can actually launch it.
-    const spaced = "/tmp/with space/chrome-headless-shell's";
-    const spacedText = capableDeveloperVisualQaPromptSection({ ...status, binary: spaced }).join("\n");
-    assert.ok(
-      spacedText.includes(`'/tmp/with space/chrome-headless-shell'\\''`) && spacedText.includes("' --screenshot="),
-      "prompt shell-quotes a binary path containing spaces/quotes"
-    );
     assert.match(text, /--screenshot=\/tmp\/dealer-visual-probe\.png/);
     assert.match(text, /--window-size=\d+,\d+/);
     assert.match(text, /about:blank/);
@@ -160,7 +175,7 @@ test("NOT-1802: capable prompt names the newest resolved headless shell and its 
     assert.doesNotMatch(text, /Coordinator diagnostic only/);
     assert.doesNotMatch(text, /do not run in the worker/);
     assert.doesNotMatch(text, /Never fall back to a shell launch/);
-    assert.match(text, /fall back to the (?:coordinator-)?resolved headless shell/i);
+    assert.match(text, /fall back to the installed headless shell/i);
     assert.match(text, /run ONE bounded capability probe/);
     assert.ok(
       text.includes("--screenshot=.agent-dealer-visual-qa/<name>.png"),
