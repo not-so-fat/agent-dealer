@@ -2208,3 +2208,57 @@ test("NOT-1816: through the TTL cache, replacing B with C then marking C Done re
   assert.equal(getIssue(a.id)!.status, "developing");
   assert.equal(openDeadBlockerActions(a.id).length, 0, "zero open warnings after admission");
 });
+
+// NOT-1816 (repair): two failure paths the queued-only reconciliation missed.
+// (1) An unreadable external-merge recheck (gh/checkout failure) must fail
+// closed but log its cause — silently reading as "unmerged" every tick hides
+// a GitHub outage behind a genuine-looking dead blocker. (2) A warning whose
+// dependent leaves the queue (dequeued here) must still reconcile on the
+// next tick when the blocker fact changes — the exit predicate covers every
+// open warning, not only queued dependents.
+test("NOT-1816: a failed external-merge recheck logs its cause, and a dequeued dependent's warning still reconciles next tick", async () => {
+  const { dependent, world } = closedBlockerFixture("orphan");
+
+  // The recorded-PR read fails (gh error). Fail closed: A stays blocked with
+  // one warning — but the cause reaches the log naming blocker, pass and PR.
+  setPrStateReaderForTests(async () => {
+    throw new Error("gh auth exploded (fixture)");
+  });
+  const logged: string[] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  try {
+    assert.equal(await admitNext(), null, "unreadable PR state fails closed: A is not admitted");
+  } finally {
+    console.error = originalConsoleError;
+  }
+  assert.ok(
+    logged.some(
+      (line) =>
+        line.includes("external merge recheck") &&
+        line.includes("lin-1816-b-orphan") &&
+        line.includes("PR #42") &&
+        line.includes("gh auth exploded (fixture)")
+    ),
+    "the recheck failure is logged with its cause, blocker, pass and PR"
+  );
+  const opened = openDeadBlockerActions(dependent.id);
+  assert.equal(opened.length, 1, "the still-dead blocker keeps exactly one warning");
+
+  // A leaves the queue (operator dequeue). The PR then merges outside Dealer;
+  // the next tick must resolve A's warning even though A is no longer queued
+  // and this tick admits nothing.
+  dequeueIssue(dependent.id);
+  assert.equal(getQueuedEntryForIssue(dependent.id), null, "A is outside the queue");
+  setPrStateReaderForTests(async () => world.prState);
+  world.prState = "MERGED";
+  assert.equal(await admitNext(), null, "no queued issue on this tick");
+  assert.equal(
+    listHumanActionsForIssue(dependent.id).find((a) => a.id === opened[0]!.id)?.status,
+    "resolved",
+    "the dequeued dependent's obsolete warning is resolved on the next tick"
+  );
+  assert.equal(openDeadBlockerActions(dependent.id).length, 0, "zero open warnings for A");
+});

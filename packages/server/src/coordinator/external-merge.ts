@@ -72,23 +72,49 @@ export function resetExternalMergeForTests(): void {
  * failure mode (no PR, no checkout, `gh` error/timeout, unparsable state) maps to a
  * non-"merged" state, so the caller can only reach `done` on a confirmed MERGED.
  */
+/**
+ * NOT-1816 (repair): the recorded-PR read with its failure cause kept.
+ * `externalMergeStateForIssue` keeps the state-only contract its existing
+ * callers use, but the recheck caller needs the *cause* behind an "unknown"
+ * (unresolvable checkout, `gh` error/timeout, unrecognized state) so a
+ * failure is surfaced with its reason instead of silently reading as an
+ * unmerged PR on every tick.
+ */
+async function externalMergeStateWithError(issue: {
+  prNumber: number | null | undefined;
+  repo: string;
+}): Promise<{ state: ExternalMergeState; error?: string }> {
+  if (issue.prNumber == null) return { state: "no-pr" };
+  const resolvedCwd = resolveAutoMergeCwd(issue.repo);
+  if (!resolvedCwd.ok) return { state: "unknown", error: resolvedCwd.reason };
+  try {
+    const raw = await prStateReader({ cwd: resolvedCwd.cwd, number: issue.prNumber });
+    const state = parsePrState(raw);
+    return state === "unknown"
+      ? {
+          state,
+          error: `gh returned unrecognized PR state ${JSON.stringify(raw) ?? String(raw)} for PR #${issue.prNumber}`,
+        }
+      : { state };
+  } catch (err) {
+    return {
+      state: "unknown",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function externalMergeStateForIssue(issue: {
   prNumber: number | null | undefined;
   repo: string;
 }): Promise<ExternalMergeState> {
-  if (issue.prNumber == null) return "no-pr";
-  const resolvedCwd = resolveAutoMergeCwd(issue.repo);
-  if (!resolvedCwd.ok) return "unknown";
-  try {
-    const raw = await prStateReader({ cwd: resolvedCwd.cwd, number: issue.prNumber });
-    return parsePrState(raw);
-  } catch {
-    return "unknown";
-  }
+  return (await externalMergeStateWithError(issue)).state;
 }
 
 export interface ExternalMergeCheck {
   externalMergeState?: ExternalMergeState;
+  /** NOT-1816 (repair): why the recorded-PR read is unreadable, when it is. */
+  externalMergeError?: string;
   externalMergePrNumber?: number | null;
   discoveredPr?: { repo: string; branch: string; baseBranch: string; prNumber: number; prUrl: string };
 }
@@ -97,13 +123,19 @@ export interface ExternalMergeCheck {
  * history, which survives deletion of the head ref, just as startup recovery does. */
 export async function checkExternalMerge(issue: Issue): Promise<ExternalMergeCheck> {
   if (issue.prNumber != null) {
+    const { state, error } = await externalMergeStateWithError(issue);
     return {
       externalMergePrNumber: issue.prNumber,
-      externalMergeState: await externalMergeStateForIssue(issue),
+      externalMergeState: state,
+      ...(error ? { externalMergeError: error } : {}),
     };
   }
   const remote = await readRemote(issue);
-  if (remote.kind !== "pr") return {};
+  if (remote.kind !== "pr") {
+    // NOT-1816 (repair): an unreadable discovery read keeps today's empty
+    // result for existing callers, but no longer drops its cause.
+    return remote.kind === "unknown" ? { externalMergeError: remote.reason } : {};
+  }
   const { pr } = remote;
   const branch = developerBranchName(issue);
   if (

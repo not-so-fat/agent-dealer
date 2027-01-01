@@ -63,6 +63,7 @@ import { checkExternalMerge } from "./external-merge.js";
 import {
   createHumanAction,
   findOpenHumanAction,
+  listOpenHumanActions,
   resolveHumanAction,
 } from "../repository/human-actions.js";
 import { DEAD_BLOCKER_RESPONSE_OPTIONS } from "./human-resolution.js";
@@ -709,7 +710,8 @@ const EXTERNAL_MERGE_RECHECK_TIMEOUT_MS = 5_000;
  * these snapshots, returning the Linear blocker ids confirmed MERGED. Reuses
  * the existing external-merge detection (`checkExternalMerge`, NOT-196) in
  * its recorded-PR form; only passes `closedBlockerPassesNeedingMergeRecheck`
- * names are read, and anything unreadable stays unmerged (fail closed).
+ * names are read, and anything unreadable stays unmerged (fail closed) —
+ * with the cause logged per pass (NOT-1816 repair), never guessed done.
  */
 async function externallyMergedBlockerIdsForSnapshots(
   snapshots: Iterable<BlockerSnapshot>
@@ -725,14 +727,41 @@ async function externallyMergedBlockerIdsForSnapshots(
   const merged = new Set<string>();
   await Promise.all(
     [...candidates.values()].map(async ({ blockerId, pass }) => {
-      if (await linkedPrMerged(pass)) merged.add(blockerId);
+      if (await linkedPrMerged(blockerId, pass)) merged.add(blockerId);
     })
   );
   return merged;
 }
 
-/** One bounded external-merge read: only a confirmed MERGED counts. */
-async function linkedPrMerged(pass: Issue): Promise<boolean> {
+/**
+ * NOT-1816 (repair): the last failure line logged per blocker pass, so a
+ * GitHub/checkout outage is reported once with its cause per distinct
+ * failure — loudly, but not once per 3s tick — and a later different cause
+ * (or a recovery) is news again. Mirrors the blocker-fetch log discipline
+ * in `dependencies.ts`.
+ */
+const lastExternalMergeRecheckFailureByPass = new Map<string, string>();
+
+function noteExternalMergeRecheckFailure(blockerId: string, pass: Issue, cause: string): void {
+  const text = cause.replace(/\s+/g, " ").trim();
+  const short = text.length > 300 ? `${text.slice(0, 300)}…` : text;
+  const line =
+    `[coordinator] external merge recheck for blocker ${blockerId} ` +
+    `(pass ${pass.id}, PR #${pass.prNumber ?? "none"}) failed: ${short || "unknown cause"} ` +
+    `— treating the PR as unmerged and retrying next tick`;
+  if (lastExternalMergeRecheckFailureByPass.get(pass.id) === line) return;
+  lastExternalMergeRecheckFailureByPass.set(pass.id, line);
+  console.error(line);
+}
+
+/**
+ * One bounded external-merge read: only a confirmed MERGED counts. A read
+ * that cannot answer (timeout, `gh`/checkout failure, unrecognized state)
+ * still fails closed to unmerged — but NOT-1816 (repair) it logs the cause
+ * with the blocker/pass/PR it belongs to instead of silently repeating the
+ * unmerged verdict every tick.
+ */
+async function linkedPrMerged(blockerId: string, pass: Issue): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const check = await Promise.race([
@@ -744,8 +773,27 @@ async function linkedPrMerged(pass: Issue): Promise<boolean> {
         );
       }),
     ]);
-    return check.externalMergeState === "merged";
-  } catch {
+    if (check.externalMergeState === "merged") {
+      lastExternalMergeRecheckFailureByPass.delete(pass.id);
+      return true;
+    }
+    if (check.externalMergeState === "unknown") {
+      noteExternalMergeRecheckFailure(
+        blockerId,
+        pass,
+        check.externalMergeError ?? "GitHub PR state unreadable (unknown)"
+      );
+    } else {
+      // A readable answer (open, closed-unmerged, no PR): no failure to report.
+      lastExternalMergeRecheckFailureByPass.delete(pass.id);
+    }
+    return false;
+  } catch (err) {
+    noteExternalMergeRecheckFailure(
+      blockerId,
+      pass,
+      err instanceof Error ? err.message : String(err)
+    );
     return false;
   } finally {
     if (timer) clearTimeout(timer);
@@ -894,6 +942,45 @@ function blockerRefreshIdsForAdmission(issues: Issue[]): ReadonlySet<string> {
   return refresh;
 }
 
+/**
+ * NOT-1816 (repair): reconcile open dead-blocker warnings whose dependent is
+ * no longer in the queue. The queued reconciliations (full-capacity and
+ * whole-queue passes) only inspect queued entries, so a dependent that was
+ * dequeued or closed after its warning opened would keep a stale warning
+ * forever — even after its blocker reached Linear Done, merged externally,
+ * or was replaced. This pass runs on every tick (after housekeeping, before
+ * either capacity branch returns) over exactly the issues carrying an open
+ * `blocked_by_closed_blocker` action outside the queue, force-refreshing
+ * their Linear facts and applying the same `ensureDeadBlockerAction`
+ * reconciliation: obsolete warnings resolve, a changed dead set is
+ * re-rendered against current blockers, and a missing snapshot (Linear
+ * outage) still neither raises nor clears. Issues with no open warning cost
+ * no Linear traffic here.
+ */
+async function reconcileOpenDeadBlockerWarningsOutsideQueue(): Promise<void> {
+  const open = listOpenHumanActions().filter(
+    (a) => a.actionType === "blocked_by_closed_blocker" && a.issueId
+  );
+  if (open.length === 0) return;
+  const queuedIssueIds = new Set(listQueuedEntries().map((entry) => entry.issueId));
+  const orphanIssueIds = [...new Set(open.map((a) => a.issueId!))].filter(
+    (issueId) => !queuedIssueIds.has(issueId)
+  );
+  if (orphanIssueIds.length === 0) return;
+  const orphanIssues = orphanIssueIds
+    .map((issueId) => getIssue(issueId))
+    .filter((issue): issue is Issue => issue !== null);
+  if (orphanIssues.length === 0) return;
+  const tracked = orphanIssues.filter(isDependencyTracked);
+  const blockers = await blockerSnapshotFor(tracked, {
+    forceRefreshExternalIds: new Set(tracked.map((issue) => issue.externalId)),
+  });
+  const externallyMerged = await externallyMergedBlockerIdsForSnapshots([blockers]);
+  for (const issue of orphanIssues) {
+    ensureDeadBlockerAction(issue, blockers, externallyMerged);
+  }
+}
+
 function blockedByDependency(issue: Issue, ctx: EligibilityContext): EligibilityResult {
   if (!isDependencyTracked(issue)) return { ok: true };
   const blockers = ctx.blockers.get(issue.externalId);
@@ -973,6 +1060,12 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       markQueueEntryAdmitted(entry.issueId);
     }
   }
+
+  // NOT-1816 (repair): after housekeeping (so an entry it just removed counts
+  // as outside the queue), reconcile open dead-blocker warnings on issues no
+  // longer queued. Runs before the full-capacity return and the empty-queue
+  // return below, so every tick inspects every open warning.
+  await reconcileOpenDeadBlockerWarningsOutsideQueue();
 
   // NOT-168: capacity-full time is durable evidence, not just a read-time overlay.
   // Persist the composed reason only where it differs — setQueueWaitReason no-ops on
