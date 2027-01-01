@@ -35,10 +35,19 @@
 // rerun — and any overlap with the marker then held it. Targets now come
 // from the evidence's full-rollup `interruptedRuns`, and the decision is
 // per run: unmarked runs are rerun even when a marked run is also present.
+//
+// NOT-1902: the same once-per-head/run rerun now also covers genuine
+// failures the GitHub adapter confirmed are reproduced identically on the
+// exact base tip (`baseComparison` in the evidence). Those runs are
+// rerunnable exactly like interrupted ones — the marker, the newer-attempt
+// evidence, and the infrastructure hold are shared — and a mixed rollup
+// (some failures inherited, some PR-only) is NOT rerunnable-only: it keeps
+// the repair path for the PR-only failures.
 import {
   classifyChecksFailure,
   extractActionsRunAttempt,
   isInterruptedCheckConclusion,
+  type ChecksBaseComparison,
   type ChecksFailureEvidence,
   type FailedCheckInfo,
   type InterruptedRunSummary,
@@ -99,6 +108,101 @@ export function isInterruptedOnlyEvidence(
   if (!evidence) return false;
   const kind = evidence.failureKind ?? classifyChecksFailure(evidence.failedChecks);
   return kind === "interrupted";
+}
+
+/**
+ * NOT-1902: true when this failed check is one the base tip reproduces
+ * identically, per the evidence's `baseComparison`. A matched entry with a
+ * recorded PR run id must agree on it; a name-only match (hand-built fakes
+ * without a run id) matches on the check name.
+ */
+export function isBaseMatchedCheck(
+  evidence: ChecksFailureEvidence,
+  check: Pick<FailedCheckInfo, "name" | "runId">
+): boolean {
+  const matched = evidence.baseComparison?.matchedChecks ?? [];
+  return matched.some(
+    (m) => m.name === check.name && (m.prRunId == null || check.runId == null || m.prRunId === check.runId)
+  );
+}
+
+/**
+ * NOT-1902: every Actions run in this evidence that may be rerun on the PR
+ * head — interrupted runs (NOT-1845, from the full rollup) plus PR runs
+ * whose genuine failures are confirmed base matches — in first-seen order,
+ * deduped by run id, with the attempt/timestamp evidence the rerun
+ * decision needs. Clones summaries so merging never mutates the evidence.
+ * Repair round 3: base-matched targets union the evidence's full-rollup
+ * `baseMatchedRuns` and `baseComparison.matchedChecks` with the capped
+ * `failedChecks` derivation, so a matched run past the diagnostic cap is
+ * still dispatched.
+ */
+export function rerunnableRunSummaries(evidence: ChecksFailureEvidence): InterruptedRunSummary[] {
+  const summaries: InterruptedRunSummary[] = interruptedRunSummaries(evidence).map((run) => ({ ...run }));
+  const byRunId = new Map<string, InterruptedRunSummary>(summaries.map((run) => [run.runId, run]));
+  const addRun = (runId: string, attempt?: number, completedAt?: string): void => {
+    const existing = byRunId.get(runId);
+    if (!existing) {
+      const summary: InterruptedRunSummary = {
+        runId,
+        ...(attempt != null ? { attempt } : {}),
+        ...(completedAt ? { completedAt } : {}),
+      };
+      byRunId.set(runId, summary);
+      summaries.push(summary);
+      return;
+    }
+    if (attempt != null) existing.attempt = Math.max(existing.attempt ?? 0, attempt);
+    if (completedAt && (!existing.completedAt || Date.parse(completedAt) > Date.parse(existing.completedAt))) {
+      existing.completedAt = completedAt;
+    }
+  };
+  // NOT-1902 repair round 3: matched runs past the ten-check diagnostic cap
+  // never appear in `failedChecks`. Real evidence carries them in
+  // `baseMatchedRuns` (full rollup, with attempt/completion); hand-built
+  // fakes may carry only `baseComparison.matchedChecks` (also full rollup).
+  // Union all three sources so no matched run is missed.
+  for (const run of evidence.baseMatchedRuns ?? []) {
+    if (typeof run.runId === "string" && run.runId.length > 0) addRun(run.runId, run.attempt, run.completedAt);
+  }
+  for (const matched of evidence.baseComparison?.matchedChecks ?? []) {
+    if (matched.prRunId) addRun(matched.prRunId);
+  }
+  for (const check of evidence.failedChecks) {
+    if (!check.runId || isInterruptedCheckConclusion(check.conclusion)) continue;
+    if (!isBaseMatchedCheck(evidence, check)) continue;
+    addRun(check.runId, runAttemptOf(check), check.completedAt);
+  }
+  return summaries;
+}
+
+/** Distinct rerunnable Actions run ids in this evidence (interrupted + base-matched), in first-seen order. */
+export function rerunnableRunIds(evidence: ChecksFailureEvidence): string[] {
+  return rerunnableRunSummaries(evidence).map((run) => run.runId);
+}
+
+/**
+ * NOT-1902: true when every failure in this evidence is rerunnable — either
+ * interrupted-only (NOT-1845) or every genuine failure confirmed reproduced
+ * on the base tip (`baseComparison.status === "all_matched"`, which the
+ * adapter computes over the FULL rollup, not the capped diagnostic slice).
+ * A mixed rollup returns false: its PR-only failures keep the repair path.
+ */
+export function isRerunnableOnlyEvidence(
+  evidence: ChecksFailureEvidence | null | undefined
+): evidence is ChecksFailureEvidence {
+  if (!evidence) return false;
+  const comparison = evidence.baseComparison;
+  if (isInterruptedOnlyEvidence(evidence)) return true;
+  return comparison?.status === "all_matched";
+}
+
+/** NOT-1902: the base comparison carried by this evidence, when it has confirmed matches. */
+export function baseComparisonOf(
+  evidence: ChecksFailureEvidence | null | undefined
+): ChecksBaseComparison | undefined {
+  const comparison = evidence?.baseComparison;
+  return comparison && comparison.matchedChecks.length > 0 ? comparison : undefined;
 }
 
 export interface CiRerunMarker {
@@ -183,7 +287,10 @@ export function ciRerunMarkerPayload(
 ): { headSha: string; runIds: string[]; requestedAt: string; runAttempts: Record<string, number> } {
   const runAttempts: Record<string, number> = {};
   if (evidence) {
-    for (const run of interruptedRunSummaries(evidence)) {
+    // NOT-1902: base-matched genuine runs carry their attempt the same way
+    // interrupted runs do, so a stale pre-rerun report of either waits
+    // instead of holding.
+    for (const run of rerunnableRunSummaries(evidence)) {
       if (runIds.includes(run.runId) && run.attempt != null) runAttempts[run.runId] = run.attempt;
     }
   }
@@ -227,7 +334,30 @@ export function classifyInterruptedRerun(
   headSha: string,
   evidence: ChecksFailureEvidence
 ): InterruptedRerunDecision {
-  const summaries = interruptedRunSummaries(evidence);
+  return classifyRerunSummaries(issueId, headSha, interruptedRunSummaries(evidence));
+}
+
+/**
+ * NOT-1902: classify a rerunnable observation (interrupted and/or
+ * base-matched failures) against the durable rerun markers for this head.
+ * Identical per-run semantics to {@link classifyInterruptedRerun}: unmarked
+ * runs rerun, a still-stale pre-rerun attempt waits, and only a NEWER
+ * attempt's own failure holds as CI infrastructure.
+ */
+export function classifyCiRerun(
+  issueId: string,
+  headSha: string,
+  evidence: ChecksFailureEvidence
+): InterruptedRerunDecision {
+  return classifyRerunSummaries(issueId, headSha, rerunnableRunSummaries(evidence));
+}
+
+/** Shared per-run rerun decision over an explicit run-summary set. */
+function classifyRerunSummaries(
+  issueId: string,
+  headSha: string,
+  summaries: InterruptedRunSummary[]
+): InterruptedRerunDecision {
   const runIds = summaries.map((run) => run.runId);
   if (runIds.length === 0) return { action: "hold", alreadyRerun: false };
 
@@ -299,7 +429,9 @@ export function recordCiRerunMarker(opts: {
     kind: CHECKS_EVIDENCE_ARTIFACT_KIND,
     author: "system",
     content: {
-      snapshot: "interrupted",
+      // NOT-1902: a base-matched genuine failure is a failure snapshot, not
+      // an interrupted one — only cancelled/timed_out conclusions read so.
+      snapshot: opts.failedChecks.every((c) => isInterruptedCheckConclusion(c.conclusion)) ? "interrupted" : "failure",
       headSha: opts.headSha,
       ...(opts.prNumber != null ? { prNumber: opts.prNumber } : {}),
       failedChecks: opts.failedChecks,
@@ -307,6 +439,9 @@ export function recordCiRerunMarker(opts: {
         conclusions: [...new Set(opts.failedChecks.map((c) => c.conclusion))],
         runIds: opts.runIds,
       },
+      // NOT-1902: the base evidence behind a base-matched rerun rides the
+      // same artifact as its marker (both SHAs, run IDs, match reasons).
+      ...(opts.evidence?.baseComparison ? { baseComparison: opts.evidence.baseComparison } : {}),
       ciRerunRequested: ciRerunMarkerPayload(opts.headSha, opts.runIds, opts.evidence),
     },
   });
@@ -316,6 +451,11 @@ export function recordCiRerunMarker(opts: {
  * NOT-1845: the hold reason for an interrupted check that cannot be rerun
  * (again) — names CI infrastructure (never a code failure), the head, and
  * the interrupted run's link when GitHub reported one.
+ *
+ * NOT-1902: when the evidence carries a confirmed base match, the hold
+ * instead names the inherited failure — both SHAs, both run IDs, and the
+ * match reason — because the base tip itself fails identically and another
+ * same-head rerun or repair round cannot change that.
  */
 export function ciInfrastructureHoldReason(opts: {
   headSha: string;
@@ -323,6 +463,7 @@ export function ciInfrastructureHoldReason(opts: {
   failedChecks: ChecksFailureEvidence["failedChecks"];
   alreadyRerun?: boolean;
   rerunError?: string;
+  baseComparison?: ChecksBaseComparison;
 }): string {
   const conclusions = [...new Set(opts.failedChecks.map((c) => c.conclusion))].join(", ");
   const links = [
@@ -333,10 +474,20 @@ export function ciInfrastructureHoldReason(opts: {
     ),
   ];
   const scope = opts.prNumber != null ? `PR #${opts.prNumber} @ ${opts.headSha}` : `head ${opts.headSha}`;
-  const lead = opts.alreadyRerun
-    ? `CI infrastructure: the interrupted check (${conclusions}) on ${scope} was rerun once and cancelled/timed out again on the same head, so it holds here instead of spending a repair round on code CI never judged.`
-    : opts.rerunError
-      ? `CI infrastructure: the interrupted check (${conclusions}) on ${scope} could not be rerun (${opts.rerunError}), so it holds here instead of spending a repair round on code CI never judged.`
-      : `CI infrastructure: the interrupted check (${conclusions}) on ${scope} cannot be rerun, so it holds here instead of spending a repair round on code CI never judged.`;
+  const inherited = opts.baseComparison?.matchedChecks?.[0];
+  const inheritedLead = inherited
+    ? opts.alreadyRerun
+      ? `CI infrastructure: the failure on ${scope} was rerun once on the same head and failed again with the same evidence, and that evidence is reproduced identically on base ${inherited.baseSha} (${inherited.reason}), so it holds here instead of spending a repair round on a failure the base already has.`
+      : opts.rerunError
+        ? `CI infrastructure: the failure on ${scope} is reproduced identically on base ${inherited.baseSha} (${inherited.reason}) and its rerun could not be requested (${opts.rerunError}), so it holds here instead of spending a repair round on a failure the base already has.`
+        : `CI infrastructure: the failure on ${scope} is reproduced identically on base ${inherited.baseSha} (${inherited.reason}) and cannot be rerun, so it holds here instead of spending a repair round on a failure the base already has.`
+    : undefined;
+  const lead =
+    inheritedLead ??
+    (opts.alreadyRerun
+      ? `CI infrastructure: the interrupted check (${conclusions}) on ${scope} was rerun once and cancelled/timed out again on the same head, so it holds here instead of spending a repair round on code CI never judged.`
+      : opts.rerunError
+        ? `CI infrastructure: the interrupted check (${conclusions}) on ${scope} could not be rerun (${opts.rerunError}), so it holds here instead of spending a repair round on code CI never judged.`
+        : `CI infrastructure: the interrupted check (${conclusions}) on ${scope} cannot be rerun, so it holds here instead of spending a repair round on code CI never judged.`);
   return links.length > 0 ? `${lead} Run: ${links.join(", ")}` : lead;
 }
