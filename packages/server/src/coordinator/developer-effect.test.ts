@@ -1379,6 +1379,89 @@ test("a failed existing-PR body update is logged and does not fail the round", a
   }
 });
 
+// NOT-1934: workflow-level proof for the closing line. These run the real
+// developer effect through the coordinator against a real worktree/push and
+// assert on the bodies the effect hands to the GitHub adapter
+// (`createDraftPr` on round 1, `updatePrBody` on the retry round) — not on a
+// formatting helper called directly. The external/Linear rows are seeded by
+// updating a manual row's source columns directly, so on the pre-fix base
+// these fail on the emitted-body assertion itself (no closing line), not on
+// intake/schema rejection of an external create.
+test("NOT-1934: external issue bodies passed to GitHub end with one closing line on creation and rewrite", async () => {
+  const issueId = await makeIssue();
+  getDb()
+    .prepare(
+      "UPDATE issues SET source = 'external', external_id = 'ext-ticket-12', external_label = 'KEY-12', external_url = 'https://example.com/KEY-12', branch = NULL WHERE id = ?"
+    )
+    .run(issueId);
+
+  const createdBodies: string[] = [];
+  const updatedBodies: string[] = [];
+  const roundBodies = ["## Summary\nFirst cut.", "## Summary\nSecond cut.\nFixes KEY-12\ntrailing notes"];
+  let calls = 0;
+  const spawn: SpawnFn = async (input) => {
+    calls++;
+    fs.writeFileSync(path.join(input.cwd, `round${calls}.txt`), `${calls}\n`);
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", `round ${calls}`);
+    return {
+      exitCode: 0,
+      transcript: `Implementation conclusion: round ${calls}.\n\n\`\`\`\`pr-description\n${roundBodies[calls - 1]}\n\`\`\`\``,
+      logPath: "/dev/null",
+      timedOut: false,
+    };
+  };
+  // Round 1 fails checks (retry without a new PR) so round 2 exercises the
+  // existing-PR `updatePrBody` rewrite path, same as runBodyRefreshScenario.
+  const github = fakeGithub({ checks: () => (calls === 1 ? "failure" : "success"), createdBodies, updatedBodies });
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github }));
+  startWorkflow(issueId);
+  await pump(2);
+
+  assert.equal(calls, 2, "both developer rounds must run");
+  assert.equal(createdBodies.length, 1, "round 1 creates the PR");
+  assert.ok(
+    createdBodies[0].endsWith("Fixes KEY-12"),
+    `creation body passed to GitHub ends with the closing line: ${JSON.stringify(createdBodies[0])}`
+  );
+  assert.equal(createdBodies[0].split("Fixes KEY-12").length - 1, 1, "creation body carries exactly one closing line");
+  assert.equal(updatedBodies.length, 1, "round 2 rewrites the existing PR body");
+  assert.ok(
+    updatedBodies[0].endsWith("Fixes KEY-12"),
+    `rewritten body passed to GitHub ends with the closing line: ${JSON.stringify(updatedBodies[0])}`
+  );
+  assert.equal(updatedBodies[0].split("Fixes KEY-12").length - 1, 1, "rewritten body carries exactly one closing line");
+  assert.ok(getIssue(issueId)!.branch?.startsWith("key-12"), `branch starts with the label: ${getIssue(issueId)!.branch}`);
+});
+
+test("NOT-1934: a Linear issue's title, branch and PR body are unchanged through the developer workflow", async () => {
+  const LINEAR_TITLE = "NOT-1934: Existing Linear work";
+  const LINEAR_BRANCH = "not-1934-existing-linear-work";
+  const PR_BODY = "## Summary\nBuilt it.";
+  const issueId = await makeIssue();
+  // Seed the row as the Linear import path leaves it (Linear's own branchName
+  // persisted, external label = identifier), then run the same workflow.
+  getDb()
+    .prepare(
+      "UPDATE issues SET source = 'linear', external_id = 'lin-1934', external_label = 'NOT-1934', external_url = 'https://linear.app/example/issue/NOT-1934', branch = ?, title = ? WHERE id = ?"
+    )
+    .run(LINEAR_BRANCH, LINEAR_TITLE, issueId);
+
+  const createdBodies: string[] = [];
+  const spawn: SpawnFn = async (input) => {
+    const result = await commitingSpawn(input);
+    return { ...result, transcript: `Implementation conclusion: done.\n\n\`\`\`\`pr-description\n${PR_BODY}\n\`\`\`\`` };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn, github: fakeGithub({ createdBodies }) }));
+  startWorkflow(issueId);
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.title, LINEAR_TITLE, "Linear title unchanged");
+  assert.equal(issue.branch, LINEAR_BRANCH, "Linear branch unchanged");
+  assert.deepEqual(createdBodies, [PR_BODY], "Linear PR body passed to GitHub is verbatim — no closing line added");
+});
+
 test("NOT-311: checks_pending — checks still pending at the poll deadline defers, spending no attempt", async () => {
   // Previously this returned `timed_out`, spending an infra attempt on a session that
   // had already ended cleanly. Now the item waits on backoff and re-polls.

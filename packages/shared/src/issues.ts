@@ -25,8 +25,13 @@ export type IssueOwner = z.infer<typeof IssueOwner>;
  */
 export const DEFAULT_MAX_CI_ATTEMPTS = 3;
 
-/** "agent" covers an issue a coding agent created via the API/CLI (PRD §5). */
-export const IssueSource = z.enum(["manual", "linear", "agent"]);
+/** "agent" covers an issue a coding agent created via the API/CLI (PRD §5).
+ * "external" (NOT-1934) covers an issue from a tracker Dealer does not call:
+ * the fields below (`externalId`/`externalLabel`/`externalUrl`) identify it,
+ * live matching is by `(source, externalId)`, and the tracker's own GitHub
+ * integration links/closes via the seeded branch prefix and the closing line
+ * (`Fixes <label>`) — Dealer makes no tracker calls for these issues. */
+export const IssueSource = z.enum(["manual", "linear", "external", "agent"]);
 export type IssueSource = z.infer<typeof IssueSource>;
 
 export const Issue = z.object({
@@ -216,6 +221,75 @@ export const TERMINAL_ISSUE_STATUSES: readonly IssueStatus[] = (
 /** Membership test for {@link TERMINAL_ISSUE_STATUSES} — false means the pass can still move. */
 export function isTerminalIssueStatus(status: IssueStatus): boolean {
   return TERMINAL_ISSUE_STATUSES.includes(status);
+}
+
+/** Git-branch-safe slug: lowercase, every run of non `[a-z0-9]` → one `-`, no edge `-`. */
+function slugifyBranchPart(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .replace(/-+$/, "")
+    .replace(/-{2,}/g, "-");
+}
+
+/**
+ * NOT-1934: the branch name seeded for an `external` issue at creation — the
+ * slugified external label first (`KEY-12` → branch starts `key-12`), then a
+ * slug of the title, so the tracker's GitHub integration can link the branch
+ * even though a title key alone cannot link the PR. `null` when neither label
+ * nor external id yields a slug (the caller then keeps the conventional
+ * `issue-<id>` branch). Pure derivation from the issue's own fields — no
+ * tracker call, and identical on every machine that reads the same row.
+ */
+export function externalIssueBranchName(input: {
+  externalLabel?: string | null;
+  externalId?: string | null;
+  title?: string | null;
+}): string | null {
+  const labelSlug = slugifyBranchPart(input.externalLabel?.trim() || input.externalId?.trim() || "");
+  if (!labelSlug) return null;
+  const titleSlug = slugifyBranchPart(input.title ?? "").slice(0, 48).replace(/-+$/, "");
+  return titleSlug ? `${labelSlug}-${titleSlug}` : labelSlug;
+}
+
+/**
+ * NOT-1934: the closing line an `external` issue's PR body must end with
+ * (`Fixes KEY-12`) so the tracker's GitHub integration closes the ticket on a
+ * default-branch merge. `null` for every non-external source (Linear links
+ * via its own branchName/integration and stays untouched) and for an external
+ * issue carrying neither label nor id.
+ */
+export function externalClosingLine(issue: {
+  source: string;
+  externalLabel?: string | null;
+  externalId?: string | null;
+}): string | null {
+  if (issue.source !== "external") return null;
+  const label = issue.externalLabel?.trim() || issue.externalId?.trim();
+  return label ? `Fixes ${label}` : null;
+}
+
+/**
+ * NOT-1934: end a PR body with the external closing line — on creation and on
+ * every rewrite. Idempotent across rounds: any existing line equal to the
+ * closing phrase (wherever a round left it) is removed first, so the emitted
+ * body always carries exactly one, as its final line. Non-external issues and
+ * external issues without a label/id pass through unchanged (`null`/`undefined`
+ * bodies become the closing line alone for external issues, whose PR must link).
+ */
+export function withExternalClosingLine(
+  issue: { source: string; externalLabel?: string | null; externalId?: string | null },
+  body: string | null | undefined
+): string {
+  const line = externalClosingLine(issue);
+  if (!line) return body ?? "";
+  const kept = (body ?? "")
+    .split("\n")
+    .filter((l) => l.trim().toLowerCase() !== line.toLowerCase())
+    .join("\n")
+    .replace(/\s+$/, "");
+  return kept ? `${kept}\n\n${line}` : line;
 }
 
 /**
