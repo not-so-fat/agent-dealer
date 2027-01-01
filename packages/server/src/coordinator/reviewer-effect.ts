@@ -349,7 +349,15 @@ function checksWaitStartedAtFromPayload(payloadJson: string | null): string | nu
  */
 type ReadyHeadChecksGate =
   | { action: "proceed"; promoted: boolean }
-  | { action: "wait"; reason: string; prNumber: number; waitStartedAt: string };
+  | {
+      action: "wait";
+      reason: string;
+      prNumber: number;
+      waitStartedAt: string;
+      /** NOT-1890: pending phase/anchor when the poll timed out on pending checks. */
+      pendingPhase?: "queued_for_runner" | "running";
+      pendingSince?: string;
+    };
 
 async function awaitReadyHeadChecksForReview(opts: {
   github: GithubAdapter;
@@ -365,7 +373,12 @@ async function awaitReadyHeadChecksForReview(opts: {
   const waitStartedAt = opts.resumeWaitStartedAt ?? new Date().toISOString();
   if (opts.prNumber == null) return { action: "proceed", promoted: false };
   const prNumber = opts.prNumber;
-  const wait = (reason: string): ReadyHeadChecksGate => ({ action: "wait", reason, prNumber, waitStartedAt });
+  const wait = (reason: string): Extract<ReadyHeadChecksGate, { action: "wait" }> => ({
+    action: "wait",
+    reason,
+    prNumber,
+    waitStartedAt,
+  });
   const resumed = opts.resumeWaitStartedAt != null;
 
   let view: Awaited<ReturnType<GithubAdapter["viewPr"]>> = null;
@@ -491,6 +504,36 @@ async function awaitReadyHeadChecksForReview(opts: {
     }
   }
   const last = poll?.lastSnapshot ? ` (last snapshot: ${poll.lastSnapshot})` : "";
+  // NOT-1890: a poll that timed out on pending checks reports whether they
+  // started, so the shared deferral counts running time (or the queued bound)
+  // instead of one wall clock from the first poll.
+  if (poll?.result === "timeout" && poll.lastSnapshot === "pending" && !poll.aborted) {
+    let detail: Awaited<ReturnType<NonNullable<GithubAdapter["checksPendingDetail"]>>> = null;
+    try {
+      detail =
+        (await opts.github.checksPendingDetail?.({
+          cwd: opts.cwd,
+          number: prNumber,
+          expectedHeadSha: opts.headSha,
+        })) ?? null;
+    } catch {
+      detail = null;
+    }
+    if (detail?.phase === "queued_for_runner") {
+      return {
+        ...wait("Waiting for CI (queued for a runner) - no attempt spent"),
+        pendingPhase: detail.phase,
+        pendingSince: waitStartedAt,
+      };
+    }
+    if (detail?.phase === "running") {
+      return {
+        ...wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`),
+        pendingPhase: detail.phase,
+        pendingSince: detail.startedAt ?? waitStartedAt,
+      };
+    }
+  }
   return wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`);
 }
 
@@ -794,6 +837,8 @@ export async function runReviewerEffect(
         prNumber: readyHeadGate.prNumber,
         headSha,
         waitStartedAt: readyHeadGate.waitStartedAt,
+        ...(readyHeadGate.pendingPhase ? { pendingPhase: readyHeadGate.pendingPhase } : {}),
+        ...(readyHeadGate.pendingSince ? { pendingSince: readyHeadGate.pendingSince } : {}),
       };
     }
     if (readyHeadGate.promoted) {

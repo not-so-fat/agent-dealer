@@ -21,6 +21,7 @@ import {
   sanitizeUrl,
   extractActionsRunId,
   classifyChecksFailure,
+  classifyPendingChecks,
   isInterruptedCheckConclusion,
   buildFailureExcerpt,
   formatChecksFailureDetails,
@@ -63,6 +64,44 @@ test("summarizeChecks: empty rollup is none, any failure wins over pending, pend
   assert.equal(summarizeChecks([{ state: "success" }, { status: "in_progress" }]), "pending");
   assert.equal(summarizeChecks([{ conclusion: "failure" }, { status: "in_progress" }]), "failure");
   assert.equal(summarizeChecks([{ conclusion: "cancelled" }]), "interrupted");
+});
+
+test("NOT-1890: classifyPendingChecks separates queued-for-a-runner from started", () => {
+  // The NOT-1870 shape: one required job queued behind a busy self-hosted
+  // runner — status queued, no runner, no started time.
+  assert.deepEqual(classifyPendingChecks([{ name: "real-launchd", status: "queued" }]), {
+    phase: "queued_for_runner",
+    startedAt: null,
+  });
+  assert.deepEqual(
+    classifyPendingChecks([
+      { name: "a", status: "queued" },
+      { name: "b", status: "waiting" },
+      { name: "c", conclusion: "success" },
+    ]),
+    { phase: "queued_for_runner", startedAt: null }
+  );
+  // Started: in_progress carries its start time (earliest wins).
+  assert.deepEqual(
+    classifyPendingChecks([
+      { name: "a", status: "in_progress", startedAt: "2026-12-31T16:41:48Z" },
+      { name: "b", status: "in_progress", startedAt: "2026-12-31T16:30:00Z" },
+    ]),
+    { phase: "running", startedAt: "2026-12-31T16:30:00Z" }
+  );
+  // Mixed queued + running is running — some CI has started.
+  assert.deepEqual(
+    classifyPendingChecks([
+      { name: "a", status: "queued" },
+      { name: "b", status: "in_progress", startedAt: "2026-12-31T16:30:00Z" },
+    ]),
+    { phase: "running", startedAt: "2026-12-31T16:30:00Z" }
+  );
+  // Generic pending stays unclassified-running with no reported start.
+  assert.deepEqual(classifyPendingChecks([{ name: "a", state: "pending" }]), { phase: "running", startedAt: null });
+  // Nothing pending, nothing to classify.
+  assert.equal(classifyPendingChecks([]), null);
+  assert.equal(classifyPendingChecks([{ name: "a", conclusion: "success" }]), null);
 });
 
 test("NOT-1845: cancelled/timed_out read as interrupted, never as a code failure", () => {
@@ -324,6 +363,39 @@ test("checksSnapshot looks up the PR's check rollup by explicit selector (number
   const bare = queuedExec([success]);
   await createGithubAdapter(bare.exec).checksSnapshot({ cwd: "/repo" });
   assert.deepEqual(bare.calls[0], ["pr", "view", "--json", "statusCheckRollup"]);
+});
+
+test("NOT-1890: checksPendingDetail reads the rollup phase by explicit selector and pins the head", async () => {
+  const queued = queuedExec([
+    {
+      stdout: JSON.stringify({
+        statusCheckRollup: [
+          { name: "real-launchd", status: "queued" },
+          { name: "ci", conclusion: "success" },
+        ],
+      }),
+    },
+  ]);
+  assert.deepEqual(await createGithubAdapter(queued.exec).checksPendingDetail!({ cwd: "/repo", number: 42 }), {
+    phase: "queued_for_runner",
+    startedAt: null,
+  });
+  assert.deepEqual(queued.calls[0], ["pr", "view", "42", "--json", "statusCheckRollup"]);
+
+  // A read still reporting the previous head is not this head's pending detail.
+  const stale = queuedExec([
+    {
+      stdout: JSON.stringify({
+        headRefOid: "old-head",
+        statusCheckRollup: [{ name: "a", status: "in_progress", startedAt: "2026-12-31T16:30:00Z" }],
+      }),
+    },
+  ]);
+  assert.equal(
+    await createGithubAdapter(stale.exec).checksPendingDetail!({ cwd: "/repo", number: 42, expectedHeadSha: "new-head" }),
+    null
+  );
+  assert.deepEqual(stale.calls[0], ["pr", "view", "42", "--json", "headRefOid,statusCheckRollup"]);
 });
 
 test("pollPrChecks forwards its selector to checksSnapshot on every poll iteration", async () => {

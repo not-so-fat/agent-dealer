@@ -111,7 +111,12 @@ import {
   type PrMergeableState,
   type PrView,
 } from "../adapters/github.js";
-import { checksWaitCeilingExceeded, checksWaitCeilingMs } from "./checks-wait-config.js";
+import {
+  checksPendingCeiling,
+  checksQueuedWaitCeilingMs,
+  checksWaitCeilingExceeded,
+  checksWaitCeilingMs,
+} from "./checks-wait-config.js";
 import {
   ciInfrastructureHoldReason,
   ciRerunMarkerPayload,
@@ -256,6 +261,10 @@ export const developerEffectConfig = {
   /** NOT-311: overall CI-wait ceiling measured from the first poll, across deferrals. */
   get checksWaitCeilingMs(): number {
     return checksWaitCeilingMs();
+  },
+  /** NOT-1890: bound for time spent only queued for a runner, never started. */
+  get checksQueuedWaitCeilingMs(): number {
+    return checksQueuedWaitCeilingMs();
   },
   /** NOT-197: bound for the pre-branch `git fetch origin <base>` on a fresh issue branch. */
   get baseFetchTimeoutMs(): number {
@@ -927,6 +936,28 @@ function checksWaitStartedAtFromPayload(payloadJson: string | null): string | nu
 }
 
 /**
+ * NOT-1890: the persisted phase anchors of a prior `checks_pending` deferral
+ * (`checksQueuedSince` / `checksRunningSince`), so the queued and running
+ * clocks span re-polls instead of restarting at each poll.
+ */
+function checksWaitAnchorsFromPayload(payloadJson: string | null): {
+  queuedSince: string | null;
+  runningSince: string | null;
+} {
+  const none = { queuedSince: null, runningSince: null };
+  if (!payloadJson) return none;
+  try {
+    const v = JSON.parse(payloadJson) as { checksQueuedSince?: unknown; checksRunningSince?: unknown };
+    return {
+      queuedSince: typeof v.checksQueuedSince === "string" && v.checksQueuedSince ? v.checksQueuedSince : null,
+      runningSince: typeof v.checksRunningSince === "string" && v.checksRunningSince ? v.checksRunningSince : null,
+    };
+  } catch {
+    return none;
+  }
+}
+
+/**
  * NOT-311: decide what a finished checks poll means. Returns a `checks_pending`
  * outcome when CI is still queued/running at the timeout (or reports no checks while
  * the base branch has a `pull_request` workflow — "not yet registered", never "no
@@ -993,10 +1024,57 @@ async function resolveChecksWait(opts: {
     };
   }
   if (opts.poll.result === "timeout" && opts.poll.lastSnapshot === "pending" && !opts.poll.aborted && !opts.signal?.aborted) {
-    const milestoneReason = checksWaitCeilingExceeded(waitStartedAt) ? ("pending_ceiling" as const) : undefined;
+    // NOT-1890: ask whether the pending checks have started at all. Queued-only
+    // time (behind a busy self-hosted runner) runs on its own bound and must
+    // not spend the running ceiling; running time counts from when the checks
+    // started. No detail (legacy fake, unreadable rollup) keeps NOT-311's
+    // wall-clock-from-first-poll behavior exactly.
+    let detail: Awaited<ReturnType<NonNullable<GithubAdapter["checksPendingDetail"]>>> = null;
+    try {
+      detail =
+        (await opts.github.checksPendingDetail?.({
+          cwd: opts.cwd,
+          number: opts.prNumber,
+          expectedHeadSha: opts.headSha,
+        })) ?? null;
+    } catch {
+      detail = null;
+    }
+    if (!detail) {
+      const milestoneReason = checksWaitCeilingExceeded(waitStartedAt) ? ("pending_ceiling" as const) : undefined;
+      return {
+        pending: { ...base, reason: "Waiting for CI (running) - no attempt spent" },
+        ...(milestoneReason ? { milestoneReason } : {}),
+      };
+    }
+    const anchors = checksWaitAnchorsFromPayload(opts.payloadJson);
+    if (detail.phase === "queued_for_runner") {
+      const queuedSince = anchors.queuedSince ?? waitStartedAt;
+      const ceiling = checksPendingCeiling({ phase: detail.phase, queuedSince, waitStartedAt });
+      return {
+        pending: {
+          ...base,
+          reason: "Waiting for CI (queued for a runner) - no attempt spent",
+          pendingPhase: detail.phase,
+          pendingSince: queuedSince,
+        },
+        ...(ceiling.reason ? { milestoneReason: ceiling.reason } : {}),
+      };
+    }
+    // Running: GitHub's reported start wins; without one, the persisted anchor
+    // stands — or, when the wait was queued before, this poll is the first
+    // running observation, so queue time is not retro-counted as running.
+    const runningSince =
+      detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? opts.pollStartedAt : waitStartedAt);
+    const ceiling = checksPendingCeiling({ phase: detail.phase, runningSince, waitStartedAt });
     return {
-      pending: { ...base, reason: "Waiting for CI (running) - no attempt spent" },
-      ...(milestoneReason ? { milestoneReason } : {}),
+      pending: {
+        ...base,
+        reason: "Waiting for CI (running) - no attempt spent",
+        pendingPhase: detail.phase,
+        pendingSince: runningSince,
+      },
+      ...(ceiling.reason ? { milestoneReason: ceiling.reason } : {}),
     };
   }
   // NOT-1403: the poll ran with `acceptSkipped: false` after a draft→ready
