@@ -27,6 +27,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Issue } from "@agent-dealer/shared";
+import {
+  GithubCredentialError,
+  githubCredentialChildEnv,
+  isGithubCredentialRefusal,
+  redactGithubSecrets,
+} from "@agent-dealer/shared";
 import { classifyIssueRepo } from "../adapters/managed-repo.js";
 import { pollPrChecksDetailed, realGithubAdapter } from "../adapters/github.js";
 import { fetchRemoteBase, listChangedFiles } from "../adapters/git-worktree.js";
@@ -126,7 +132,13 @@ export type MergePrResult =
  * production adapter passes it to GitHub as the merge's atomic precondition
  * (`--match-head-commit`), so only that exact head can merge.
  */
-export type MergePr = (opts: { cwd: string; number: number; expectedHeadSha: string }) => Promise<MergePrResult>;
+export type MergePr = (opts: {
+  cwd: string;
+  number: number;
+  expectedHeadSha: string;
+  /** NOT-1933: issue repository identity selecting its GitHub credential. */
+  repo?: string;
+}) => Promise<MergePrResult>;
 
 /** Must match projection.ts's auto_merge currentIntent — recovery keys off this string. */
 export const AUTO_MERGE_INTENT = "Auto-merging approved PR";
@@ -227,15 +239,18 @@ export function ghErrorReason(err: unknown, fallback: string, cwd?: string): str
  */
 async function readPrHead(
   cwd: string,
-  number: number
+  number: number,
+  repo?: string
 ): Promise<
   { ok: true; headRefOid: string; state: string; baseRefName: string | null } | { ok: false; reason: string }
 > {
   try {
+    const { env } = githubCredentialChildEnv(repo ?? null);
     const { stdout } = await run("gh", ["pr", "view", String(number), "--json", "headRefOid,state,baseRefName"], {
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     });
     const parsed = JSON.parse(stdout) as { headRefOid?: unknown; state?: unknown; baseRefName?: unknown };
     if (typeof parsed.headRefOid !== "string" || !parsed.headRefOid || typeof parsed.state !== "string") {
@@ -261,26 +276,59 @@ async function readPrHead(
  * re-review) instead of a generic failure; an unreadable head stays a plain
  * failure — never a merge.
  */
-export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha }) => {
+export const realMergePr: MergePr = async ({ cwd, number, expectedHeadSha, repo }) => {
   if (!expectedHeadSha) {
     return { ok: false, reason: "no approved head SHA to pin the merge to" };
   }
+  // NOT-1933: the merge child carries only this repository's credential.
+  // A configured-but-unusable credential fails the merge closed with the
+  // owner named (the caller parks once) — never an ambient fallback merge.
+  let credentialEnv: Record<string, string> | undefined;
+  let credentialToken: string | undefined;
+  let credentialOwner: string | undefined;
+  let credentialPattern: string | undefined;
+  let credentialSlug: string | undefined;
+  try {
+    const resolved = githubCredentialChildEnv(repo ?? null);
+    credentialEnv = resolved.env;
+    credentialToken = resolved.tokenResolution?.token;
+    credentialOwner = resolved.tokenResolution?.owner;
+    credentialPattern = resolved.tokenResolution?.pattern;
+    credentialSlug = resolved.tokenResolution
+      ? `${resolved.tokenResolution.owner}/${resolved.tokenResolution.repo}`
+      : undefined;
+  } catch (err) {
+    if (err instanceof GithubCredentialError) return { ok: false, reason: err.message };
+    throw err;
+  }
+  const childEnv = credentialEnv ? { env: { ...process.env, ...credentialEnv } } : {};
   try {
     await run("gh", ["pr", "merge", String(number), "--squash", "--match-head-commit", expectedHeadSha], {
       cwd,
       encoding: "utf8",
       timeout: GH_MERGE_TIMEOUT_MS,
+      ...childEnv,
     });
     return { ok: true };
   } catch (err) {
-    const reason = ghErrorReason(err, "gh pr merge failed", cwd);
+    if (err instanceof GithubCredentialError) return { ok: false, reason: err.message };
+    const rawReason = ghErrorReason(err, "gh pr merge failed", cwd);
+    const reason = credentialToken ? redactGithubSecrets(rawReason, [credentialToken]) : rawReason;
+    if (credentialToken && credentialOwner && isGithubCredentialRefusal(rawReason)) {
+      return {
+        ok: false,
+        reason:
+          `GitHub credential for owner ${credentialOwner} (${credentialSlug}, pattern ${credentialPattern}) was refused by GitHub: ${reason}. ` +
+          `Replace the fine-grained PAT for ${credentialOwner} and resume. No other login was tried.`,
+      };
+    }
     // Crash between a successful merge and the done-transition: retry must not escalate.
     if (ALREADY_MERGED.test(reason)) return { ok: true, alreadyMerged: true };
     // The guard refused (or anything else failed): confirm whether the head moved.
     // A timeout is not re-read — the merge may still land, and recovery's
     // already-merged path reconciles it.
     if (!isGhTimeoutError(err)) {
-      const after = await readPrHead(cwd, number);
+      const after = await readPrHead(cwd, number, repo);
       if (after.ok && after.state !== "MERGED" && after.headRefOid !== expectedHeadSha) {
         return { ok: false, reason, headMoved: { currentHeadSha: after.headRefOid } };
       }
@@ -1190,6 +1238,7 @@ async function resumeOperatorCleanSync(
       cwd: cwd.cwd,
       number: issue.prNumber!,
       expectedHeadSha: currentHeadSha,
+      repo: issue.repo,
     });
     if (merged.ok) {
       return { action: "proceed", mergedBySync: true };
@@ -1516,6 +1565,7 @@ function readyOptions(issue: Issue, workflowInstanceId: string, cwd: string, exp
     number: issue.prNumber!,
     expectedHeadSha,
     baseRef: issue.baseBranch,
+    repo: issue.repo,
     ...readyCiConfig,
   };
 }
@@ -1544,7 +1594,7 @@ function checkedSyncRetry(issue: Issue, workflowInstanceId: string): MergePr {
       return { ok: false, reason: ready.reason, headMoved: { currentHeadSha: ready.headSha } };
     }
     if (ready.kind !== "proceed") return { ok: false, reason: ready.reason };
-    const live = await readPrHead(opts.cwd, opts.number);
+    const live = await readPrHead(opts.cwd, opts.number, opts.repo ?? issue.repo);
     if (!live.ok) {
       return {
         ok: false,
@@ -1996,11 +2046,26 @@ async function runSpeculativeStackCiProduction(
 ): Promise<SpeculativeStackCiResult> {
   const branch = `dealer/speculative/${randomUUID()}`;
   let prNumber: number | null = null;
+  // NOT-1933: every scratch-stack child carries this repo's credential only.
+  let credentialEnv: Record<string, string> | undefined;
+  let credentialToken: string | undefined;
+  try {
+    const resolved = githubCredentialChildEnv(opts.repo);
+    credentialEnv = resolved.env;
+    credentialToken = resolved.tokenResolution?.token;
+  } catch (err) {
+    if (err instanceof GithubCredentialError) {
+      return { verdict: "unavailable", reason: err.message };
+    }
+    throw err;
+  }
+  const childEnv = credentialEnv ? { env: { ...process.env, ...credentialEnv } } : {};
   try {
     await run("git", ["push", "-q", "origin", `${opts.scratchSha}:refs/heads/${branch}`], {
       cwd: opts.cwd,
       encoding: "utf8",
       timeout: SPECULATIVE_GIT_TIMEOUT_MS,
+      ...childEnv,
     });
     const created = await run(
       "gh",
@@ -2016,14 +2081,14 @@ async function runSpeculativeStackCiProduction(
         "--body",
         "Ephemeral NOT-1543 scratch PR: one CI run on the stacked integration head of approved batch members. Dealer closes this PR and deletes the scratch branch automatically; no member PR branch was touched.",
       ],
-      { cwd: opts.cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS }
+      { cwd: opts.cwd, encoding: "utf8", timeout: GH_MERGE_TIMEOUT_MS, ...childEnv }
     );
     const match = created.stdout.match(/\/pull\/(\d+)/);
     if (!match) {
       return { verdict: "unavailable", reason: `ephemeral PR create returned no PR number: ${created.stdout.trim()}` };
     }
     prNumber = Number(match[1]);
-    const view = await realReadyCiGh.viewPr({ cwd: opts.cwd, number: prNumber }).catch(() => null);
+    const view = await realReadyCiGh.viewPr({ cwd: opts.cwd, repo: opts.repo, number: prNumber }).catch(() => null);
     if (!view || view.headSha !== opts.scratchSha) {
       return {
         verdict: "unavailable",
@@ -2032,6 +2097,7 @@ async function runSpeculativeStackCiProduction(
     }
     const poll = await pollPrChecksDetailed(realGithubAdapter, {
       cwd: opts.cwd,
+      repo: opts.repo,
       number: prNumber,
       expectedHeadSha: opts.scratchSha,
       timeoutMs: mergeSyncChecksTimeoutMs(opts.repo),
@@ -2045,9 +2111,10 @@ async function runSpeculativeStackCiProduction(
     }
     return { verdict: "unavailable", reason: `stack checks poll ended ${poll.result} for scratch ${opts.scratchSha}` };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     return {
       verdict: "unavailable",
-      reason: `scratch stack CI failed: ${err instanceof Error ? err.message : String(err)}`,
+      reason: `scratch stack CI failed: ${credentialToken ? redactGithubSecrets(message, [credentialToken]) : message}`,
     };
   } finally {
     // Best-effort cleanup on every exit (pass, fail, unavailable): the
@@ -2060,12 +2127,14 @@ async function runSpeculativeStackCiProduction(
         cwd: opts.cwd,
         encoding: "utf8",
         timeout: GH_MERGE_TIMEOUT_MS,
+        ...childEnv,
       }).catch(() => undefined);
     }
     await run("git", ["push", "-q", "origin", "--delete", branch], {
       cwd: opts.cwd,
       encoding: "utf8",
       timeout: SPECULATIVE_GIT_TIMEOUT_MS,
+      ...childEnv,
     }).catch(() => undefined);
   }
 }
@@ -2559,6 +2628,7 @@ async function finalizeAutoMergeOnce(issueId: string): Promise<AutoMergeFinalize
         cwd: resolvedCwd.cwd,
         number: issue.prNumber,
         expectedHeadSha: approval.headSha,
+        repo: issue.repo,
       });
   if (!merge.ok && merge.headMoved) {
     if (mergeLaneCarryOver(issue, instance.id)) {

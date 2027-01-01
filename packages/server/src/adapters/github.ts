@@ -13,6 +13,15 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { parse } from "yaml";
+import {
+  GithubCredentialError,
+  githubCredentialChildEnv,
+  isGithubCredentialRefusal,
+  redactGithubSecrets,
+  resolveGithubRepoCredential,
+} from "@agent-dealer/shared";
+
+export { GithubCredentialError };
 
 const run = promisify(execFile);
 
@@ -120,6 +129,63 @@ function ghErrorText(err: unknown): string {
   const holder = err as { stderr?: unknown; message?: unknown };
   if (typeof holder?.stderr === "string" && holder.stderr) return holder.stderr;
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * NOT-1933: the resolved repository credential for one adapter call.
+ * `ambient` carries no env — today's login behavior is preserved exactly.
+ * A configured-but-unusable credential (missing secret, classic token,
+ * malformed setting) throws {@link GithubCredentialError} before any child
+ * spawns, so no alternate login is ever attempted.
+ */
+export interface GithubCredentialContext {
+  env?: Record<string, string>;
+  token?: string;
+  owner: string | null;
+  pattern: string | null;
+  repoSlug: string | null;
+}
+
+export function githubCredentialContext(repo?: string | null): GithubCredentialContext {
+  const { env, tokenResolution } = githubCredentialChildEnv(repo ?? null);
+  if (!tokenResolution) return { owner: null, pattern: null, repoSlug: null };
+  return {
+    env,
+    token: tokenResolution.token,
+    owner: tokenResolution.owner,
+    pattern: tokenResolution.pattern,
+    repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+  };
+}
+
+/** Redact this call's token (literal + token-shaped) from error text; ambient text is untouched. */
+function scrubCredentialText(text: string, ctx: GithubCredentialContext): string {
+  if (!ctx.token) return text;
+  return sanitizeCiText(redactGithubSecrets(text, [ctx.token]));
+}
+
+/**
+ * Wrap a refusal of this call's configured token as a
+ * {@link GithubCredentialError} (kind `refused`) — the caller parks the
+ * issue once naming the owner. Permission denials are not refusals and
+ * keep their existing handling.
+ */
+function credentialRefusalError(err: unknown, ctx: GithubCredentialContext): unknown {
+  if (!ctx.token || !ctx.owner || err instanceof GithubCredentialError) return err;
+  const text = ghErrorText(err);
+  if (!isGithubCredentialRefusal(text)) return err;
+  const detail = scrubCredentialText(text.trim().split("\n")[0] ?? "", ctx).slice(0, 200);
+  return new GithubCredentialError(
+    "refused",
+    ctx.owner,
+    ctx.pattern,
+    `GitHub credential for owner ${ctx.owner} (${ctx.repoSlug}, pattern ${ctx.pattern}) was refused by GitHub` +
+      `${detail ? `: ${detail}` : ""}. Replace the fine-grained PAT for ${ctx.owner} and resume. No other login was tried.`
+  );
+}
+
+function throwIfCredentialError(err: unknown): void {
+  if (err instanceof GithubCredentialError) throw err;
 }
 
 /**
@@ -982,14 +1048,14 @@ export interface BaseWorkflowScan {
 
 export interface GithubAdapter {
   /** Looks up an existing PR by an explicit selector (see `PrSelector`); null if none exists yet for it. */
-  viewPr(opts: { cwd: string } & PrSelector): Promise<PrView | null>;
+  viewPr(opts: { cwd: string; repo?: string } & PrSelector): Promise<PrView | null>;
   /**
    * Draft by default. Open ready when base CI would skip draft PRs.
    * `head` is always the coordinator-owned issue branch, passed explicitly as `--head` —
    * `gh pr create` refuses to infer it from the current branch when that branch has no
    * configured upstream, even though it was just pushed (NOT-82).
    */
-  createDraftPr(opts: { cwd: string; base: string; head: string; title: string; bodyFilePath: string }): Promise<CreatePrResult>;
+  createDraftPr(opts: { cwd: string; repo?: string; base: string; head: string; title: string; bodyFilePath: string }): Promise<CreatePrResult>;
   /**
    * NOT-1403: mark an existing draft PR ready (`gh pr ready`) — the
    * coordinator-only promotion an already-draft PR needs before review when
@@ -997,9 +1063,9 @@ export interface GithubAdapter {
    * so existing fakes keep compiling — a missing implementation means the
    * coordinator cannot promote and keeps today's skipped-evidence path.
    */
-  markPrReady?(opts: { cwd: string; number: number }): Promise<void>;
+  markPrReady?(opts: { cwd: string; repo?: string; number: number }): Promise<void>;
   /** Replaces the complete coordinator-owned PR body from a file. */
-  updatePrBody?(opts: { cwd: string; number: number; bodyFilePath: string }): Promise<void>;
+  updatePrBody?(opts: { cwd: string; repo?: string; number: number; bodyFilePath: string }): Promise<void>;
   /**
    * One-shot read of the current check rollup for the PR's head, selected the same way as
    * `viewPr` — `pollPrChecks` forwards whichever selector its caller already pinned once
@@ -1009,7 +1075,7 @@ export interface GithubAdapter {
   /** NOT-1373: with `expectedHeadSha`, a PR whose head has not caught up to
    * that SHA yet (just after a push) reads `pending`, never the previous
    * head's verdict. */
-  checksSnapshot(opts: { cwd: string; number?: number; branch?: string; expectedHeadSha?: string }): Promise<ChecksSnapshot>;
+  checksSnapshot(opts: { cwd: string; repo?: string; number?: number; branch?: string; expectedHeadSha?: string }): Promise<ChecksSnapshot>;
   /**
    * NOT-1890: the pending rollup's phase for the same selector/head as
    * `checksSnapshot` — queued-for-a-runner (not started) vs running, plus
@@ -1021,6 +1087,7 @@ export interface GithubAdapter {
    */
   checksPendingDetail?(opts: {
     cwd: string;
+    repo?: string;
     number?: number;
     branch?: string;
     expectedHeadSha?: string;
@@ -1038,6 +1105,7 @@ export interface GithubAdapter {
    */
   fetchChecksFailureEvidence?(opts: {
     cwd: string;
+    repo?: string;
     number?: number;
     branch?: string;
     expectedHeadSha: string;
@@ -1061,7 +1129,7 @@ export interface GithubAdapter {
    * implementation means an interrupted check cannot be rerun and the caller
    * holds it as CI infrastructure instead.
    */
-  rerunWorkflowRun?(opts: { cwd: string; runId: string }): Promise<void>;
+  rerunWorkflowRun?(opts: { cwd: string; repo?: string; runId: string }): Promise<void>;
   /**
    * NOT-311: does the PR base ref carry a workflow triggered by `pull_request`?
    * Lets the coordinator tell "CI not yet registered" (wait) from "no CI configured"
@@ -1072,7 +1140,7 @@ export interface GithubAdapter {
    * Optional so existing fakes keep compiling — a missing implementation reads as
    * null (unknown), never as "no workflow".
    */
-  hasPullRequestWorkflow?(opts: { cwd: string; baseRef: string }): Promise<boolean | null>;
+  hasPullRequestWorkflow?(opts: { cwd: string; repo?: string; baseRef: string }): Promise<boolean | null>;
   /**
    * NOT-1825: one trusted-base workflow scan distinguishing cases
    * `hasPullRequestWorkflow === false` conflates: zero workflow YAML files
@@ -1082,7 +1150,7 @@ export interface GithubAdapter {
    * treating unknown as zero workflows. Optional like the method above: a
    * missing implementation reads as null (unknown), never as empty.
    */
-  baseWorkflowScan?(opts: { cwd: string; baseRef: string }): Promise<BaseWorkflowScan | null>;
+  baseWorkflowScan?(opts: { cwd: string; repo?: string; baseRef: string }): Promise<BaseWorkflowScan | null>;
   /**
    * NOT-354: the PR's mergeable state. GitHub creates no merge ref for a CONFLICTING
    * PR, so its `pull_request` workflow never starts — "no checks" then means "will
@@ -1090,7 +1158,7 @@ export interface GithubAdapter {
    * Optional so existing fakes keep compiling — a missing implementation reads as
    * UNKNOWN (today's wait), never as a conflict.
    */
-  prMergeableState?(opts: { cwd: string; number: number }): Promise<PrMergeableState>;
+  prMergeableState?(opts: { cwd: string; repo?: string; number: number }): Promise<PrMergeableState>;
   /**
    * NOT-575: the PR's live body markdown (what the developer's conclusion and
    * any operator paste wrote there), or null when the PR cannot be read or
@@ -1100,7 +1168,7 @@ export interface GithubAdapter {
    * Optional so existing fakes keep compiling — a missing implementation
    * means the body is unavailable, never "empty".
    */
-  prBody?(opts: { cwd: string; number: number }): Promise<string | null>;
+  prBody?(opts: { cwd: string; repo?: string; number: number }): Promise<string | null>;
   /**
    * NOT-384: workflow runs of `workflow` (file name, e.g. `visual.yml`) for
    * exactly `commitSha`, newest first (`gh run list --workflow --commit`).
@@ -1115,7 +1183,8 @@ export interface GithubAdapter {
     workflow: string;
     commitSha: string;
     /** NOT-1578: scope the lookup to this `owner/repo` (`gh --repo`) so a run
-     * from any other repository can never stand in for the PR repo's run. */
+     * from any other repository can never stand in for the PR repo's run.
+     * NOT-1933: the same slug also selects this repository's credential. */
     repo?: string;
   }): Promise<WorkflowRunInfo[]>;
   /**
@@ -1126,6 +1195,7 @@ export interface GithubAdapter {
    */
   downloadRunArtifact?(opts: {
     cwd: string;
+    repo?: string;
     runId: number;
     name: string;
     destDir: string;
@@ -1146,7 +1216,7 @@ export interface GithubAdapter {
    * its own (over-broad identity matching, then a check-then-publish race either way);
    * the DB claim is the single source of truth instead.
    */
-  publishReview(opts: { cwd: string; number: number; event: ReviewEvent; bodyFilePath: string }): Promise<PublishReviewResult>;
+  publishReview(opts: { cwd: string; repo?: string; number: number; event: ReviewEvent; bodyFilePath: string }): Promise<PublishReviewResult>;
 }
 
 /** The `gh` shell-out, as a seam: production uses `run("gh", ...)`, tests inject a fake that records exact args. */
@@ -1162,12 +1232,39 @@ const defaultExec: GhExec = (args, opts) =>
     ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}),
   });
 
+/**
+ * NOT-1933: bind one call's repository credential to every `gh` child it
+ * spawns. The token rides only this child's env (never process-wide
+ * state); a refusal of that token surfaces as {@link GithubCredentialError}
+ * instead of the raw child error, and ambient calls keep their exact
+ * existing opts shape (no env key added).
+ */
+function credentialExec(exec: GhExec, ctx: GithubCredentialContext): GhExec {
+  if (!ctx.env) {
+    return async (args, opts) => {
+      try {
+        return await exec(args, opts);
+      } catch (err) {
+        throw credentialRefusalError(err, ctx);
+      }
+    };
+  }
+  return async (args, opts) => {
+    try {
+      return await exec(args, { ...opts, env: { ...opts.env, ...ctx.env } });
+    } catch (err) {
+      throw credentialRefusalError(err, ctx);
+    }
+  };
+}
+
 async function ghPrView(exec: GhExec, cwd: string, fields: string, selector?: string): Promise<Record<string, unknown> | null> {
   const args = ["pr", "view", ...(selector != null ? [selector] : []), "--json", fields];
   try {
     const { stdout } = await exec(args, { cwd });
     return JSON.parse(stdout) as Record<string, unknown>;
   } catch (err) {
+    throwIfCredentialError(err);
     const message = (err as { stderr?: string; message: string }).stderr ?? (err as Error).message;
     if (/no pull requests found|no default remote|could not find/i.test(message)) return null;
     throw new Error(`gh pr view failed: ${message}`);
@@ -1396,47 +1493,55 @@ async function checksSnapshotFallback(
 /** Real `gh` adapter, parameterized over the shell-out so tests can assert exact CLI args without a real `gh`. */
 export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
   return {
-    async viewPr({ cwd, number, branch }) {
+    async viewPr({ cwd, repo, number, branch }) {
+      const ctx = githubCredentialContext(repo);
       const selector = number != null ? String(number) : branch;
-      const raw = await ghPrView(exec, cwd, PR_VIEW_FIELDS, selector);
+      const raw = await ghPrView(credentialExec(exec, ctx), cwd, PR_VIEW_FIELDS, selector);
       return raw ? parsePrView(JSON.stringify(raw)) : null;
     },
 
-    async createDraftPr({ cwd, base, head, title, bodyFilePath }) {
+    async createDraftPr({ cwd, repo, base, head, title, bodyFilePath }) {
+      const ctx = githubCredentialContext(repo);
+      const credExec = credentialExec(exec, ctx);
       try {
         // The developer has finished publishing. Open ready in one step when
         // draft jobs would skip, so the poll cannot consume a stale draft run.
-        const ready = await baseWorkflowMatches(cwd, base, skipsDraftPullRequests);
-        const { stdout } = await exec(
+        const ready = await baseWorkflowMatches(cwd, base, skipsDraftPullRequests, ctx);
+        const { stdout } = await credExec(
           ["pr", "create", ...(ready ? [] : ["--draft"]), "--base", base, "--head", head, "--title", title, "--body-file", bodyFilePath],
           { cwd }
         );
         // Re-verified by the same explicit branch — a bare `gh pr view` right after this
         // can hit the identical no-upstream failure `gh pr create` needed `--head` for.
-        const view = await ghPrView(exec, cwd, "number,url", head);
+        const view = await ghPrView(credExec, cwd, "number,url", head);
         if (view) return { ok: true, number: Number(view.number), url: String(view.url) };
         // Fallback: `gh pr create` prints the PR URL on its last stdout line.
         const url = stdout.trim().split("\n").pop() ?? "";
         const match = url.match(/\/pull\/(\d+)/);
         return { ok: true, number: match ? Number(match[1]) : 0, url };
       } catch (err) {
-        const message = (err as { stderr?: string; message: string }).stderr ?? (err as Error).message;
+        throwIfCredentialError(err);
+        const message = scrubCredentialText((err as { stderr?: string; message: string }).stderr ?? (err as Error).message, ctx);
         return { ok: false, reason: message, noCommits: NO_COMMITS_PATTERN.test(message) };
       }
     },
 
-    async markPrReady({ cwd, number }) {
-      await exec(["pr", "ready", String(number)], { cwd });
+    async markPrReady({ cwd, repo, number }) {
+      const ctx = githubCredentialContext(repo);
+      await credentialExec(exec, ctx)(["pr", "ready", String(number)], { cwd });
     },
 
-    async updatePrBody({ cwd, number, bodyFilePath }) {
-      await exec(["pr", "edit", String(number), "--body-file", bodyFilePath], { cwd });
+    async updatePrBody({ cwd, repo, number, bodyFilePath }) {
+      const ctx = githubCredentialContext(repo);
+      await credentialExec(exec, ctx)(["pr", "edit", String(number), "--body-file", bodyFilePath], { cwd });
     },
 
-    async checksSnapshot({ cwd, number, branch, expectedHeadSha }) {
+    async checksSnapshot({ cwd, repo, number, branch, expectedHeadSha }) {
+      const ctx = githubCredentialContext(repo);
+      const credExec = credentialExec(exec, ctx);
       const selector = number != null ? String(number) : branch;
       try {
-        const raw = await readStatusCheckRollup(exec, cwd, selector, Boolean(expectedHeadSha));
+        const raw = await readStatusCheckRollup(credExec, cwd, selector, Boolean(expectedHeadSha));
         // NOT-1373: a PR still reporting the previous head is pending for the pushed one.
         if (expectedHeadSha && raw && raw.headRefOid !== expectedHeadSha) return "pending";
         const rollup = (raw?.statusCheckRollup as RawCheck[] | undefined) ?? [];
@@ -1445,18 +1550,20 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
         // NOT-670: only a permission denial takes the Actions/statuses fallback —
         // every other `gh` failure (network, 5xx) throws exactly as before.
         if (!(err instanceof ChecksPermissionError)) throw err;
-        return checksSnapshotFallback(exec, { cwd, selector, expectedHeadSha });
+        return checksSnapshotFallback(credExec, { cwd, selector, expectedHeadSha });
       }
     },
 
-    async checksPendingDetail({ cwd, number, branch, expectedHeadSha }) {
+    async checksPendingDetail({ cwd, repo, number, branch, expectedHeadSha }) {
+      const ctx = githubCredentialContext(repo);
       const selector = number != null ? String(number) : branch;
       try {
-        const raw = await readStatusCheckRollup(exec, cwd, selector, Boolean(expectedHeadSha));
+        const raw = await readStatusCheckRollup(credentialExec(exec, ctx), cwd, selector, Boolean(expectedHeadSha));
         if (expectedHeadSha && raw && raw.headRefOid !== expectedHeadSha) return null;
         const rollup = (raw?.statusCheckRollup as RawCheck[] | undefined) ?? [];
         return classifyPendingChecks(rollup);
-      } catch {
+      } catch (err) {
+        throwIfCredentialError(err);
         // Best-effort detail: a failed read (including a permission denial,
         // whose Actions/statuses fallback carries no per-check start times)
         // reads as unknown — the caller keeps today's running clock.
@@ -1464,9 +1571,10 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       }
     },
 
-    async fetchChecksFailureEvidence({ cwd, number, branch, expectedHeadSha, prNumber, baseRef, baseSha, expectedBaseSha }) {
+    async fetchChecksFailureEvidence({ cwd, repo, number, branch, expectedHeadSha, prNumber, baseRef, baseSha, expectedBaseSha }) {
+      const ctx = githubCredentialContext(repo);
       try {
-        return await fetchChecksFailureEvidence(exec, {
+        return await fetchChecksFailureEvidence(credentialExec(exec, ctx), {
           cwd,
           number,
           branch,
@@ -1475,50 +1583,61 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
           ...(baseRef != null ? { baseRef } : {}),
           ...(baseSha != null ? { baseSha } : {}),
           ...(expectedBaseSha != null ? { expectedBaseSha } : {}),
+          credentialContext: ctx,
         });
-      } catch {
+      } catch (err) {
+        throwIfCredentialError(err);
         // Best-effort: any unexpected throw degrades to no enrichment, never a lost retry.
         return null;
       }
     },
 
-    async rerunWorkflowRun({ cwd, runId }) {
-      await exec(["run", "rerun", runId], { cwd });
+    async rerunWorkflowRun({ cwd, repo, runId }) {
+      const ctx = githubCredentialContext(repo);
+      await credentialExec(exec, ctx)(["run", "rerun", runId], { cwd });
     },
 
-    async hasPullRequestWorkflow({ cwd, baseRef }) {
+    async hasPullRequestWorkflow({ cwd, repo, baseRef }) {
+      const ctx = githubCredentialContext(repo);
       try {
-        return await baseRefHasPullRequestWorkflow(cwd, baseRef);
-      } catch {
+        return await baseRefHasPullRequestWorkflow(cwd, baseRef, ctx);
+      } catch (err) {
+        throwIfCredentialError(err);
         return null;
       }
     },
 
-    async baseWorkflowScan({ cwd, baseRef }) {
+    async baseWorkflowScan({ cwd, repo, baseRef }) {
+      const ctx = githubCredentialContext(repo);
       try {
-        return await baseWorkflowScan(cwd, baseRef);
-      } catch {
+        return await baseWorkflowScan(cwd, baseRef, ctx);
+      } catch (err) {
+        throwIfCredentialError(err);
         return null;
       }
     },
 
-    async prMergeableState({ cwd, number }) {
+    async prMergeableState({ cwd, repo, number }) {
+      const ctx = githubCredentialContext(repo);
       try {
-        const raw = await ghPrView(exec, cwd, "mergeable", String(number));
+        const raw = await ghPrView(credentialExec(exec, ctx), cwd, "mergeable", String(number));
         return parsePrMergeableState(raw?.mergeable);
-      } catch {
+      } catch (err) {
+        throwIfCredentialError(err);
         return "UNKNOWN";
       }
     },
 
-    async prBody({ cwd, number }) {
-      const raw = await ghPrView(exec, cwd, "body", String(number));
+    async prBody({ cwd, repo, number }) {
+      const ctx = githubCredentialContext(repo);
+      const raw = await ghPrView(credentialExec(exec, ctx), cwd, "body", String(number));
       return parsePrBody(raw?.body);
     },
 
     async listWorkflowRunsForCommit({ cwd, workflow, commitSha, repo }) {
+      const ctx = githubCredentialContext(repo);
       try {
-        const { stdout } = await exec(
+        const { stdout } = await credentialExec(exec, ctx)(
           [
             "run",
             "list",
@@ -1543,26 +1662,31 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
         }
         return runs;
       } catch (err) {
-        const message = (err as { stderr?: string; message: string }).stderr ?? (err as Error).message;
+        throwIfCredentialError(err);
+        const message = scrubCredentialText((err as { stderr?: string; message: string }).stderr ?? (err as Error).message, ctx);
         throw new Error(`gh run list failed: ${message}`);
       }
     },
 
-    async downloadRunArtifact({ cwd, runId, name, destDir }) {
+    async downloadRunArtifact({ cwd, repo, runId, name, destDir }) {
+      const ctx = githubCredentialContext(repo);
       try {
-        await exec(["run", "download", String(runId), "--name", name, "--dir", destDir], { cwd });
+        await credentialExec(exec, ctx)(["run", "download", String(runId), "--name", name, "--dir", destDir], { cwd });
       } catch (err) {
-        const message = (err as { stderr?: string; message: string }).stderr ?? (err as Error).message;
+        throwIfCredentialError(err);
+        const message = scrubCredentialText((err as { stderr?: string; message: string }).stderr ?? (err as Error).message, ctx);
         throw new Error(`gh run download failed: ${message}`);
       }
     },
 
-    async publishReview({ cwd, number, event, bodyFilePath }) {
-      const result = await runReview(exec, cwd, number, event, bodyFilePath);
+    async publishReview({ cwd, repo, number, event, bodyFilePath }) {
+      const ctx = githubCredentialContext(repo);
+      const credExec = credentialExec(exec, ctx);
+      const result = await runReview(credExec, cwd, number, event, bodyFilePath, ctx);
       if (result.ok || event === "COMMENT" || !OWN_PR_REVIEW_PATTERN.test(result.reason)) {
         return result.ok ? { ok: true, event, usedCommentFallback: false } : result;
       }
-      const fallback = await runReview(exec, cwd, number, "COMMENT", bodyFilePath);
+      const fallback = await runReview(credExec, cwd, number, "COMMENT", bodyFilePath, ctx);
       return fallback.ok
         ? { ok: true, event: "COMMENT", usedCommentFallback: true }
         : { ok: false, reason: `${event} rejected as self-review, and comment fallback also failed: ${fallback.reason}` };
@@ -1593,13 +1717,16 @@ export async function fetchChecksFailureEvidence(
     baseSha?: string;
     /** NOT-1902: expected current tip; a resolved mismatch reads as stale. */
     expectedBaseSha?: string;
+    /** NOT-1933: the caller's resolved repository credential (env for the base-tip `git fetch`). */
+    credentialContext?: GithubCredentialContext;
   }
 ): Promise<ChecksFailureEvidence | null> {
   const selector = opts.number != null ? String(opts.number) : opts.branch;
   let raw: Record<string, unknown> | null;
   try {
     raw = await ghPrView(exec, opts.cwd, "headRefOid,statusCheckRollup", selector);
-  } catch {
+  } catch (err) {
+    throwIfCredentialError(err);
     return null;
   }
   if (!raw) return null;
@@ -1704,7 +1831,8 @@ export async function fetchChecksFailureEvidence(
           ? stdout.slice(-CHECKS_EVIDENCE_MAX_RAW_LOG_CHARS_PER_RUN)
           : stdout;
       logsByRun.set(runId, full);
-    } catch {
+    } catch (err) {
+      throwIfCredentialError(err);
       logsUnavailable = true;
       for (const c of allFailedChecks) {
         if (c.runId === runId) c.logUnavailable = true;
@@ -1764,8 +1892,10 @@ export async function fetchChecksFailureEvidence(
         baseRef: opts.baseRef ?? "main",
         baseSha: opts.baseSha,
         expectedBaseSha: opts.expectedBaseSha,
+        credentialContext: opts.credentialContext,
       });
-    } catch {
+    } catch (err) {
+      throwIfCredentialError(err);
       baseComparison = {
         status: "unavailable",
         headSha,
@@ -1859,13 +1989,26 @@ export async function fetchChecksFailureEvidence(
  * fetch resolves null (fail-closed: no match, repair as today) rather than
  * falling back to the possibly stale local ref.
  */
-async function resolveOriginRefSha(cwd: string, baseRef: string): Promise<string | null> {
+/** NOT-1933: env for a `git` child under a resolved credential (full process env plus the token). */
+function gitChildOpts(cwd: string, ctx?: GithubCredentialContext): { cwd: string; env?: Record<string, string> } {
+  return ctx?.env ? { cwd, env: { ...process.env, ...ctx.env } as Record<string, string> } : { cwd };
+}
+
+async function resolveOriginRefSha(
+  cwd: string,
+  baseRef: string,
+  ctx?: GithubCredentialContext
+): Promise<string | null> {
   try {
-    await run("git", ["fetch", "origin", baseRef], { cwd });
-    const { stdout } = await run("git", ["rev-parse", `origin/${baseRef}`], { cwd });
+    await run("git", ["fetch", "origin", baseRef], gitChildOpts(cwd, ctx));
+    const { stdout } = await run("git", ["rev-parse", `origin/${baseRef}`], gitChildOpts(cwd, ctx));
     const sha = stdout.trim();
     return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
-  } catch {
+  } catch (err) {
+    if (ctx) {
+      const wrapped = credentialRefusalError(err, ctx);
+      if (wrapped instanceof GithubCredentialError) throw wrapped;
+    }
     return null;
   }
 }
@@ -1960,7 +2103,8 @@ async function fetchBaseFailedChecks(
       const jobsOut = await exec(["api", `repos/{owner}/{repo}/actions/runs/${runId}/jobs?per_page=100`], { cwd });
       const jobsParsed = JSON.parse(jobsOut.stdout) as { jobs?: unknown };
       jobs = Array.isArray(jobsParsed?.jobs) ? (jobsParsed.jobs as Array<Record<string, unknown>>) : [];
-    } catch {
+    } catch (err) {
+      throwIfCredentialError(err);
       // An unreadable jobs list means this run's failed jobs are unknown —
       // the base read is incomplete, so no match may be established at all.
       complete = false;
@@ -1979,7 +2123,8 @@ async function fetchBaseFailedChecks(
           ? logStdout.slice(-CHECKS_EVIDENCE_MAX_RAW_LOG_CHARS_PER_RUN)
           : logStdout
       );
-    } catch {
+    } catch (err) {
+      throwIfCredentialError(err);
       logByRun.set(runId, "");
     }
     const log = logByRun.get(runId) ?? "";
@@ -2014,6 +2159,7 @@ async function compareFailureRollupWithBaseTip(
     baseRef: string;
     baseSha?: string;
     expectedBaseSha?: string;
+    credentialContext?: GithubCredentialContext;
   }
 ): Promise<ChecksBaseComparison> {
   // Interrupted-only rollups need no base read at all (NOT-1845 reruns them
@@ -2023,7 +2169,7 @@ async function compareFailureRollupWithBaseTip(
     const comparison = compareChecksWithBase({ headSha: opts.headSha, prChecks: opts.prChecks, baseChecks: [] });
     return { ...comparison, baseRef: opts.baseRef };
   }
-  const resolvedSha = opts.baseSha ?? (await resolveOriginRefSha(opts.cwd, opts.baseRef));
+  const resolvedSha = opts.baseSha ?? (await resolveOriginRefSha(opts.cwd, opts.baseRef, opts.credentialContext));
   if (!resolvedSha) {
     const comparison = compareChecksWithBase({ headSha: opts.headSha, prChecks: opts.prChecks, baseChecks: [] });
     return { ...comparison, baseRef: opts.baseRef };
@@ -2041,7 +2187,8 @@ async function compareFailureRollupWithBaseTip(
   let base: { checks: BaseCheckSummary[]; complete: boolean };
   try {
     base = await fetchBaseFailedChecks(exec, opts.cwd, resolvedSha);
-  } catch {
+  } catch (err) {
+    throwIfCredentialError(err);
     const comparison = compareChecksWithBase({
       headSha: opts.headSha,
       baseSha: resolvedSha,
@@ -2066,8 +2213,12 @@ async function compareFailureRollupWithBaseTip(
  * False when the tree has no workflow files at all; null when the tree itself cannot
  * be read (unknown base ref, unparsable git output) so the caller waits fail-closed.
  */
-export async function baseRefHasPullRequestWorkflow(cwd: string, baseRef: string): Promise<boolean | null> {
-  return baseWorkflowMatches(cwd, baseRef, workflowHasPullRequestTrigger);
+export async function baseRefHasPullRequestWorkflow(
+  cwd: string,
+  baseRef: string,
+  ctx?: GithubCredentialContext
+): Promise<boolean | null> {
+  return baseWorkflowMatches(cwd, baseRef, workflowHasPullRequestTrigger, ctx);
 }
 
 // Only the trusted base can opt a repository into ready publication.
@@ -2101,15 +2252,23 @@ function skipsDraftPullRequests(content: string): boolean {
  * `pull_request`). Null when the base tree (or any workflow file in it)
  * cannot be read, so callers fail closed instead of guessing.
  */
-export async function baseWorkflowScan(cwd: string, baseRef: string): Promise<BaseWorkflowScan | null> {
-  const files = await listBaseWorkflowFiles(cwd, baseRef);
+export async function baseWorkflowScan(
+  cwd: string,
+  baseRef: string,
+  ctx?: GithubCredentialContext
+): Promise<BaseWorkflowScan | null> {
+  const files = await listBaseWorkflowFiles(cwd, baseRef, ctx);
   if (files === null) return null;
   let hasPullRequestWorkflow = false;
   for (const file of files) {
     let content: string;
     try {
-      content = (await run("git", ["show", `origin/${baseRef}:${file}`], { cwd })).stdout;
-    } catch {
+      content = (await run("git", ["show", `origin/${baseRef}:${file}`], gitChildOpts(cwd, ctx))).stdout;
+    } catch (err) {
+      if (ctx) {
+        const wrapped = credentialRefusalError(err, ctx);
+        if (wrapped instanceof GithubCredentialError) throw wrapped;
+      }
       return null;
     }
     if (workflowHasPullRequestTrigger(content)) hasPullRequestWorkflow = true;
@@ -2118,13 +2277,21 @@ export async function baseWorkflowScan(cwd: string, baseRef: string): Promise<Ba
 }
 
 /** Workflow YAML paths on `origin/<baseRef>`, or null when the tree cannot be read. */
-async function listBaseWorkflowFiles(cwd: string, baseRef: string): Promise<string[] | null> {
+async function listBaseWorkflowFiles(
+  cwd: string,
+  baseRef: string,
+  ctx?: GithubCredentialContext
+): Promise<string[] | null> {
   let listing: string;
   try {
     // `-r`: without it ls-tree prints the workflows *directory* entry itself rather
     // than the files under it, so the scan would never see a workflow (NOT-311).
-    listing = (await run("git", ["ls-tree", "-r", `origin/${baseRef}`, "--name-only", ".github/workflows"], { cwd })).stdout;
-  } catch {
+    listing = (await run("git", ["ls-tree", "-r", `origin/${baseRef}`, "--name-only", ".github/workflows"], gitChildOpts(cwd, ctx))).stdout;
+  } catch (err) {
+    if (ctx) {
+      const wrapped = credentialRefusalError(err, ctx);
+      if (wrapped instanceof GithubCredentialError) throw wrapped;
+    }
     return null;
   }
   return listing
@@ -2136,16 +2303,21 @@ async function listBaseWorkflowFiles(cwd: string, baseRef: string): Promise<stri
 async function baseWorkflowMatches(
   cwd: string,
   baseRef: string,
-  matches: (content: string) => boolean
+  matches: (content: string) => boolean,
+  ctx?: GithubCredentialContext
 ): Promise<boolean | null> {
-  const files = await listBaseWorkflowFiles(cwd, baseRef);
+  const files = await listBaseWorkflowFiles(cwd, baseRef, ctx);
   if (files === null) return null;
   if (files.length === 0) return false;
   for (const file of files) {
     try {
-      const content = (await run("git", ["show", `origin/${baseRef}:${file}`], { cwd })).stdout;
+      const content = (await run("git", ["show", `origin/${baseRef}:${file}`], gitChildOpts(cwd, ctx))).stdout;
       if (matches(content)) return true;
-    } catch {
+    } catch (err) {
+      if (ctx) {
+        const wrapped = credentialRefusalError(err, ctx);
+        if (wrapped instanceof GithubCredentialError) throw wrapped;
+      }
       return null;
     }
   }
@@ -2175,6 +2347,32 @@ export function workflowHasPullRequestTrigger(content: string): boolean {
 
 export const realGithubAdapter: GithubAdapter = createGithubAdapter();
 
+/**
+ * NOT-1933: bind one issue's repository to an adapter so every GitHub call
+ * that effect makes selects that repository's credential — including calls
+ * in helpers that never learn the repo themselves. When the repository is
+ * ambient (no configured match), the wrapper is transparent: opts pass
+ * through untouched, preserving today's login behavior exactly. The
+ * wrapper is stateless per call, so concurrent issues on different owners
+ * never share credential state.
+ */
+export function githubAdapterForRepo<T extends GithubAdapter>(adapter: T, repo: string | null | undefined): T {
+  if (!repo || resolveGithubRepoCredential(repo).kind === "ambient") return adapter;
+  return new Proxy(adapter, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        const first = args[0];
+        if (first && typeof first === "object" && "cwd" in first && !("repo" in first && (first as { repo?: unknown }).repo != null)) {
+          args[0] = { ...(first as Record<string, unknown>), repo };
+        }
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
+}
+
 const REVIEW_FLAG: Record<ReviewEvent, string> = {
   APPROVE: "--approve",
   REQUEST_CHANGES: "--request-changes",
@@ -2201,16 +2399,22 @@ async function runReview(
   cwd: string,
   number: number,
   event: ReviewEvent,
-  bodyFilePath: string
+  bodyFilePath: string,
+  ctx?: GithubCredentialContext
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
     // The PR is targeted explicitly by number — the reviewer's worktree is a detached-HEAD
     // checkout with no current branch for a bare `gh pr review` to resolve against.
-    await exec(["pr", "review", String(number), REVIEW_FLAG[event], "--body-file", bodyFilePath], reviewerExecOpts(cwd));
+    // NOT-1933: a configured repository credential (already bound by
+    // `credentialExec`) wins over the reviewer-only token, which only
+    // applies when the repository is ambient.
+    const opts = ctx?.token ? { cwd } : reviewerExecOpts(cwd);
+    await exec(["pr", "review", String(number), REVIEW_FLAG[event], "--body-file", bodyFilePath], opts);
     return { ok: true };
   } catch (err) {
+    throwIfCredentialError(err);
     const message = (err as { stderr?: string; message: string }).stderr ?? (err as Error).message;
-    return { ok: false, reason: message };
+    return { ok: false, reason: ctx ? scrubCredentialText(message, ctx) : message };
   }
 }
 
@@ -2252,7 +2456,7 @@ export async function pollPrChecks(
   // NOT-310: narrowed to what the poll actually calls — the merge-conflict sync
   // passes only a checks reader, and full adapters still satisfy this shape.
   adapter: Pick<GithubAdapter, "checksSnapshot">,
-  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean; expectedHeadSha?: string }
+  opts: { cwd: string; repo?: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean; expectedHeadSha?: string }
 ): Promise<PollChecksResult> {
   return (await pollPrChecksDetailed(adapter, opts)).result;
 }
@@ -2271,7 +2475,7 @@ export async function pollPrChecks(
  */
 export async function pollPrChecksDetailed(
   adapter: Pick<GithubAdapter, "checksSnapshot">,
-  opts: { cwd: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean; expectedHeadSha?: string }
+  opts: { cwd: string; repo?: string; timeoutMs: number; intervalMs: number; signal?: AbortSignal; number?: number; branch?: string; acceptSkipped?: boolean; expectedHeadSha?: string }
 ): Promise<PollChecksDetail> {
   const deadline = Date.now() + opts.timeoutMs;
   let noneStreak = 0;
@@ -2280,6 +2484,7 @@ export async function pollPrChecksDetailed(
     if (opts.signal?.aborted) return { result: "timeout", lastSnapshot, aborted: true };
     const snapshot = await adapter.checksSnapshot({
       cwd: opts.cwd,
+      ...(opts.repo ? { repo: opts.repo } : {}),
       number: opts.number,
       branch: opts.branch,
       ...(opts.expectedHeadSha ? { expectedHeadSha: opts.expectedHeadSha } : {}),

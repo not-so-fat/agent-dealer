@@ -133,6 +133,7 @@ import {
 } from "../adapters/managed-repo.js";
 import {
   ChecksUnreadableError,
+  GithubCredentialError,
   formatChecksFailureDetails,
   pollPrChecksDetailed,
   realGithubAdapter,
@@ -1640,6 +1641,7 @@ async function awaitSyncedHeadChecksIn(input: {
   try {
     pollDetail = await pollPrChecksDetailed(githubImpl, {
       cwd,
+      repo: input.repo,
       number: input.prNumber,
       // NOT-1373: pin to the head just pushed; the PR can still report the
       // previous head (and its red checks) for a moment after the push.
@@ -1654,6 +1656,8 @@ async function awaitSyncedHeadChecksIn(input: {
     // NOT-670: surface the missing-permission message as-is so the operator
     // sees what to grant, not a generic poll error.
     if (err instanceof ChecksUnreadableError) return unproven(err.message);
+    // NOT-1933: a refused/missing configured credential escalates naming the owner.
+    if (err instanceof GithubCredentialError) return unproven(err.message);
     const detail = err instanceof Error ? err.message : String(err);
     return unproven(`checks poll errored: ${detail}`);
   }

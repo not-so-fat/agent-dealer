@@ -18,6 +18,8 @@ import {
 } from "@agent-dealer/shared";
 import { getExecutionRoot } from "../paths.js";
 import { withRepoLock } from "../runners/process-registry.js";
+import { GithubCredentialError } from "@agent-dealer/shared";
+import { credentialErrorFromGitFailure, withGithubCredentialEnv } from "./credential-context.js";
 import {
   adoptRunnerAttemptRef,
   cleanupRunnerAttemptRef,
@@ -30,11 +32,15 @@ const run = promisify(execFile);
 
 async function git(cwd: string | undefined, args: string[]): Promise<{ stdout: string; stderr: string }> {
   try {
-    const result = await run("git", args, { ...(cwd ? { cwd } : {}), encoding: "utf8" });
+    // NOT-1933: a flow-bound repository credential rides clone/fetch children.
+    const env = withGithubCredentialEnv(undefined);
+    const result = await run("git", args, { ...(cwd ? { cwd } : {}), ...(env ? { env } : {}), encoding: "utf8" });
     return { stdout: String(result.stdout), stderr: String(result.stderr) };
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string };
-    throw new Error(`git ${args.join(" ")} failed: ${e.stderr?.trim() || e.message}`);
+    if (err instanceof GithubCredentialError) throw err;
+    const detail = e.stderr?.trim() || e.message;
+    throw credentialErrorFromGitFailure(new Error(`git ${args.join(" ")} failed: ${detail}`), detail);
   }
 }
 
@@ -134,7 +140,9 @@ export async function ensureIssueRepoCheckout(
       // Refresh remotes; ignore failure when offline — local objects may still suffice.
       try {
         await git(dest, ["fetch", "--prune", "origin"]);
-      } catch {
+      } catch (err) {
+        // NOT-1933: a refused configured credential parks; only offline/cache misses fall back.
+        if (err instanceof GithubCredentialError) throw err;
         /* keep cached clone */
       }
     }

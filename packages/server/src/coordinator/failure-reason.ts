@@ -279,6 +279,8 @@ function fallbackReasonForKind(outcome: DeveloperOutcome | ReviewerOutcome): str
       return "Git/GitHub verification failed.";
     case "checks_unreadable":
       return "PR checks cannot be read with the current GitHub token."
+    case "github_credential_failed":
+      return "The repository's configured GitHub credential cannot be used."
     case "deck_failure":
       return "Agent Deck preflight failed.";
     case "base_fetch_failed":
@@ -338,6 +340,7 @@ export function outcomeShouldRecordError(outcome: DeveloperOutcome | ReviewerOut
     outcome.kind === "checks_failed" ||
     outcome.kind === "adapter_failure" ||
     outcome.kind === "checks_unreadable" ||
+    outcome.kind === "github_credential_failed" ||
     outcome.kind === "deck_failure" ||
     outcome.kind === "unpushed_commit" ||
     outcome.kind === "worktree_conflict" ||
