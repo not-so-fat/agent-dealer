@@ -1089,6 +1089,213 @@ test("NOT-1902: fetchChecksFailureEvidence compares the full rollup with the exa
   assert.ok(otherJobEvidence);
   assert.equal(otherJobEvidence.baseComparison?.status, "no_match", "another job's diagnostic cannot match this job");
   assert.deepEqual(otherJobEvidence.baseComparison?.prOnlyChecks.map((c) => c.name), ["build"]);
+
+  // NOT-1902 repair round 3: the base tip is fetched fresh at comparison
+  // time. A long CI poll can outlive the last fetch, so a stale local
+  // origin/main must never establish a match for a failure the current tip
+  // no longer (or never did) reproduce — and the advanced tip must match.
+  {
+    const { execFileSync } = await import("node:child_process");
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-gh-fresh-base-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    const remote = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-gh-fresh-remote-"));
+    try {
+      git("init", "-q", "-b", "main");
+      git("config", "user.email", "test@example.com");
+      git("config", "user.name", "Test");
+      fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+      git("add", ".");
+      git("commit", "-q", "-m", "a");
+      const staleSha = git("rev-parse", "HEAD").trim();
+      execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
+      git("remote", "add", "origin", remote);
+      git("push", "-q", "origin", "main");
+      git("fetch", "-q", "origin");
+      // The base advances during the poll; the local remote-tracking ref
+      // stays at the stale tip (no fetch since CI started).
+      fs.writeFileSync(path.join(repo, "b.txt"), "b\n");
+      git("add", ".");
+      git("commit", "-q", "-m", "b");
+      git("push", "-q", "origin", "main");
+      const freshSha = git("rev-parse", "HEAD").trim();
+      git("update-ref", "refs/remotes/origin/main", staleSha);
+      assert.equal(git("rev-parse", "origin/main").trim(), staleSha, "the local base ref is stale before the comparison");
+
+      const freshCalls: string[][] = [];
+      const freshExec: GhExec = async (args) => {
+        freshCalls.push(args);
+        const joined = args.join(" ");
+        if (args[0] === "pr") return { stdout: prViewWithRollup([actionsCheck("build", "FAILURE", "777")]) };
+        if (args[0] === "run" && args[1] === "view") return { stdout: args[2] === "555" ? baseLog : prBuildLog };
+        if (joined.includes("actions/runs?head_sha=")) {
+          return joined.includes(`head_sha=${freshSha}`)
+            ? {
+                stdout: JSON.stringify({
+                  workflow_runs: [
+                    { id: 555, name: "CI", status: "completed", conclusion: "failure", head_sha: freshSha, run_attempt: 1, html_url: "https://github.com/o/r/actions/runs/555" },
+                  ],
+                }),
+              }
+            : { stdout: JSON.stringify({ workflow_runs: [] }) };
+        }
+        if (joined.includes("actions/runs/555/jobs")) {
+          return {
+            stdout: JSON.stringify({
+              jobs: [{ name: "build", status: "completed", conclusion: "failure", html_url: "https://github.com/o/r/actions/runs/555/job/1" }],
+            }),
+          };
+        }
+        return { stdout: "" };
+      };
+      const freshEvidence = await fetchChecksFailureEvidence(freshExec, {
+        cwd: repo,
+        number: 42,
+        expectedHeadSha: HEAD_SHA,
+        prNumber: 42,
+        baseRef: "main",
+      });
+      assert.ok(freshEvidence);
+      assert.ok(
+        freshCalls.some((c) => c.join(" ").includes(`actions/runs?head_sha=${freshSha}`)),
+        "the base comparison reads the freshly fetched tip, not the stale local ref"
+      );
+      assert.equal(freshEvidence.baseComparison?.baseSha, freshSha, "the recorded base SHA is the current tip");
+      assert.equal(freshEvidence.baseComparison?.status, "all_matched", "the identical failure matches the current tip");
+      assert.equal(git("rev-parse", "origin/main").trim(), freshSha, "the comparison fetched origin/main first");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(remote, { recursive: true, force: true });
+    }
+  }
+
+  // NOT-1902 repair round 3: matched and PR-only checks sharing one run —
+  // when the PR-only check yielded no extracted fingerprint, the repair
+  // excerpt/details must still not carry the matched check's diagnostic
+  // from the shared run log.
+  {
+    const sameRunPrLog = [
+      "build\tUnit tests\t2026-12-31T10:00:00.000Z not ok 3 - build widget (run 77777777)",
+      "build\tUnit tests\t2026-12-31T10:00:01.000Z Error: expected 1 got 2",
+      "test\tUnit tests\t2026-12-31T10:00:00.000Z plain step output recorded during the run",
+    ].join("\n");
+    const sameRunExec = queuedExec([
+      { stdout: prViewWithRollup([actionsCheck("build", "FAILURE", "777"), actionsCheck("test", "FAILURE", "777")]) },
+      { stdout: sameRunPrLog },
+      {
+        stdout: JSON.stringify({
+          workflow_runs: [
+            { id: 555, name: "CI", status: "completed", conclusion: "failure", head_sha: BASE_SHA, run_attempt: 1, html_url: "https://github.com/o/r/actions/runs/555" },
+          ],
+        }),
+      },
+      {
+        stdout: JSON.stringify({
+          jobs: [{ name: "build", status: "completed", conclusion: "failure", html_url: "https://github.com/o/r/actions/runs/555/job/1" }],
+        }),
+      },
+      { stdout: baseLog },
+    ]);
+    const sameRunEvidence = await fetchChecksFailureEvidence(sameRunExec.exec, {
+      cwd: "/repo",
+      number: 42,
+      expectedHeadSha: HEAD_SHA,
+      prNumber: 42,
+      baseSha: BASE_SHA,
+    });
+    assert.ok(sameRunEvidence);
+    assert.equal(sameRunEvidence.baseComparison?.status, "mixed");
+    assert.deepEqual(sameRunEvidence.baseComparison?.prOnlyChecks.map((c) => c.name), ["test"]);
+    const testCheck = sameRunEvidence.failedChecks.find((c) => c.name === "test");
+    assert.ok(testCheck, "the PR-only check is retained");
+    assert.ok(!testCheck.failureEvidence, "the PR-only check in this fixture has no extracted fingerprint");
+    assert.doesNotMatch(sameRunEvidence.excerpt, /expected 1 got 2/, "the shared run log must not leak the inherited diagnostic into the excerpt");
+    assert.doesNotMatch(sameRunEvidence.details, /expected 1 got 2/, "the shared run log must not leak the inherited diagnostic into the repair details");
+    assert.match(sameRunEvidence.details, /test/, "the repair details still name the PR-only check");
+  }
+
+  // NOT-1902 repair round 3: eleven matched failures in eleven distinct
+  // runs — the eleventh is past the ten-check diagnostic cap on
+  // failedChecks, so its rerun target (with attempt/completion evidence)
+  // must ride the full-rollup baseMatchedRuns, like interruptedRuns.
+  {
+    const elevenJobs = ["job-a", "job-b", "job-c", "job-d", "job-e", "job-f", "job-g", "job-h", "job-i", "job-j", "job-k"];
+    const elevenRunIds = elevenJobs.map((_, i) => String(101 + i));
+    const elevenPrLogs = new Map(
+      elevenJobs.map((name, i) => [
+        elevenRunIds[i]!,
+        [
+          `${name}\tTests\t2026-12-31T10:00:00.000Z not ok 1 - ${name} boom (run 77777777)`,
+          `${name}\tTests\t2026-12-31T10:00:01.000Z Error: ${name} diagnostic`,
+        ].join("\n"),
+      ])
+    );
+    const elevenBaseLog = elevenJobs
+      .map((name) =>
+        [
+          `${name}\tTests\t2026-12-30T09:00:00.000Z not ok 1 - ${name} boom (run 55555555)`,
+          `${name}\tTests\t2026-12-30T09:00:01.000Z Error: ${name} diagnostic`,
+        ].join("\n")
+      )
+      .join("\n");
+    const elevenExec: GhExec = async (args) => {
+      const joined = args.join(" ");
+      if (args[0] === "pr") {
+        return {
+          stdout: prViewWithRollup(
+            elevenJobs.map((name, i) =>
+              actionsCheck(name, "FAILURE", elevenRunIds[i]!, i === 10 ? { completedAt: "2026-12-31T10:05:00Z" } : {})
+            )
+          ),
+        };
+      }
+      if (args[0] === "run" && args[1] === "view") {
+        const runId = args[2]!;
+        return { stdout: runId === "555" ? elevenBaseLog : (elevenPrLogs.get(runId) ?? "") };
+      }
+      if (joined.includes(`actions/runs?head_sha=${BASE_SHA}`)) {
+        return {
+          stdout: JSON.stringify({
+            workflow_runs: [
+              { id: 555, name: "CI", status: "completed", conclusion: "failure", head_sha: BASE_SHA, run_attempt: 1, html_url: "https://github.com/o/r/actions/runs/555" },
+            ],
+          }),
+        };
+      }
+      if (joined.includes("actions/runs/555/jobs")) {
+        return {
+          stdout: JSON.stringify({
+            jobs: elevenJobs.map((name, i) => ({
+              name,
+              status: "completed",
+              conclusion: "failure",
+              html_url: `https://github.com/o/r/actions/runs/555/job/${i + 1}`,
+            })),
+          }),
+        };
+      }
+      return { stdout: "" };
+    };
+    const elevenEvidence = await fetchChecksFailureEvidence(elevenExec, {
+      cwd: "/repo",
+      number: 42,
+      expectedHeadSha: HEAD_SHA,
+      prNumber: 42,
+      baseSha: BASE_SHA,
+    });
+    assert.ok(elevenEvidence);
+    assert.equal(elevenEvidence.failedChecks.length, 10, "the diagnostic sample stays capped at ten");
+    assert.equal(elevenEvidence.baseComparison?.status, "all_matched", "all eleven distinct-run failures match the base");
+    assert.deepEqual(
+      elevenEvidence.baseMatchedRuns?.map((r) => r.runId),
+      elevenRunIds,
+      "every matched PR run past the diagnostic cap is a rerun target"
+    );
+    assert.deepEqual(
+      elevenEvidence.baseMatchedRuns?.at(-1),
+      { runId: "111", attempt: 1, completedAt: "2026-12-31T10:05:00Z" },
+      "the eleventh run carries its attempt/completion evidence"
+    );
+  }
 });
 
 test("NOT-252: head mismatch yields no enrichment and fetches no logs", async () => {

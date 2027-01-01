@@ -785,12 +785,16 @@ async function checksFailedOutcome(opts: {
   // filtered; this makes hand-built evidence behave the same.
   const mixedComparison =
     evidence?.baseComparison?.status === "mixed" ? evidence.baseComparison : undefined;
-  const evidenceExcerpt = evidence?.excerpt ?? "";
   if (mixedComparison && mixedComparison.prOnlyChecks.length > 0 && !isRerunnableOnlyEvidence(evidence)) {
     const prOnlyChecks = mixedComparison.prOnlyChecks;
-    const prOnlyExcerpt =
-      prOnlyChecks.map((c) => c.failureEvidence).filter((t): t is string => typeof t === "string" && t.trim().length > 0).join("\n") ||
-      evidenceExcerpt;
+    // NOT-1902 repair round 3: no fallback to the whole-rollup excerpt —
+    // matched and PR-only checks can share a run, so that excerpt carries
+    // the inherited diagnostic. A PR-only check with no fingerprint
+    // contributes no excerpt lines; the details still name it.
+    const prOnlyExcerpt = prOnlyChecks
+      .map((c) => c.failureEvidence)
+      .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      .join("\n");
     details = formatChecksFailureDetails({
       headSha: opts.headSha,
       prNumber: opts.prNumber,

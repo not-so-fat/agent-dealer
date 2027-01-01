@@ -417,6 +417,16 @@ export interface ChecksFailureEvidence {
    */
   interruptedRuns?: InterruptedRunSummary[];
   /**
+   * NOT-1902 repair round 3: every PR Actions run carrying a confirmed
+   * base-matched failure in the FULL failed rollup, uncapped — the rerun
+   * targets for base-matched failures, mirroring `interruptedRuns`. The
+   * ten-check diagnostic cap on `failedChecks` otherwise hides a matched
+   * run whose checks all fall past the cap: its dispatch never happens and
+   * the all-matched rollup reads as unrerunnable. Attempt/completion ride
+   * along as the newer-attempt evidence, same as interrupted runs.
+   */
+  baseMatchedRuns?: InterruptedRunSummary[];
+  /**
    * NOT-1902: comparison of this head's full failed rollup against the
    * completed checks on the exact current base tip. Absent when no base
    * comparison was requested (legacy callers/fakes). A check listed in
@@ -1752,15 +1762,22 @@ export async function fetchChecksFailureEvidence(
       };
     }
     if (baseComparison.status === "mixed" && baseComparison.prOnlyChecks.length > 0) {
-      const prOnlyRunIds = [
-        ...new Set(baseComparison.prOnlyChecks.map((c) => c.runId).filter((id): id is string => id != null)),
-      ];
-      const prCombined = prOnlyRunIds
-        .map((id) => logsByRun.get(id) ?? "")
-        .filter((l) => l.trim())
-        .join("\n");
-      const prExcerpt = prCombined.trim()
-        ? buildFailureExcerpt(prCombined)
+      // NOT-1902 repair round 3: the repair excerpt is built from the
+      // PR-only checks' own extracted fingerprints only — never from the
+      // whole shared run log. Matched and PR-only checks can share one run,
+      // and a whole-log excerpt (the fallback when a PR-only check has no
+      // fingerprint) carries the inherited check's diagnostic into the
+      // repair prompt. No fingerprint → no excerpt lines for that check;
+      // the details still name it.
+      const prEvidenceText = [
+        ...new Set(
+          baseComparison.prOnlyChecks
+            .map((c) => c.failureEvidence)
+            .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        ),
+      ].join("\n");
+      const prExcerpt = prEvidenceText.trim()
+        ? buildFailureExcerpt(prEvidenceText)
         : { excerpt: "", truncated: false };
       excerptOut = prExcerpt.excerpt;
       truncatedOut = prExcerpt.truncated;
@@ -1770,6 +1787,33 @@ export async function fetchChecksFailureEvidence(
         failedChecks: baseComparison.prOnlyChecks.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS),
         excerpt: excerptOut,
       });
+    }
+  }
+  // NOT-1902 repair round 3: every distinct PR run carrying a confirmed
+  // base-matched failure, over the FULL rollup — the rerun targets. Derived
+  // from `matchedChecks` (itself full-rollup) with attempt/completion
+  // enriched from `allFailedChecks`, so a matched run past the ten-check
+  // diagnostic cap is still dispatched exactly once.
+  const baseMatchedRuns: InterruptedRunSummary[] = [];
+  if (baseComparison) {
+    const matchedByRunId = new Map<string, InterruptedRunSummary>();
+    for (const matched of baseComparison.matchedChecks) {
+      if (!matched.prRunId) continue;
+      const existing = matchedByRunId.get(matched.prRunId);
+      if (!existing) {
+        const summary: InterruptedRunSummary = { runId: matched.prRunId };
+        matchedByRunId.set(matched.prRunId, summary);
+        baseMatchedRuns.push(summary);
+      }
+    }
+    for (const check of allFailedChecks) {
+      if (!check.runId) continue;
+      const summary = matchedByRunId.get(check.runId);
+      if (!summary) continue;
+      if (check.runAttempt != null) summary.attempt = Math.max(summary.attempt ?? 0, check.runAttempt);
+      if (check.completedAt && (!summary.completedAt || Date.parse(check.completedAt) > Date.parse(summary.completedAt))) {
+        summary.completedAt = check.completedAt;
+      }
     }
   }
   return {
@@ -1782,6 +1826,7 @@ export async function fetchChecksFailureEvidence(
     // the capped diagnostic slice.
     failureKind,
     ...(interruptedRuns.length > 0 ? { interruptedRuns } : {}),
+    ...(baseMatchedRuns.length > 0 ? { baseMatchedRuns } : {}),
     ...(baseComparison ? { baseComparison } : {}),
     excerpt: excerptOut,
     excerptTruncated: truncatedOut,
@@ -1791,13 +1836,18 @@ export async function fetchChecksFailureEvidence(
 }
 
 /**
- * NOT-1902: resolve `origin/<baseRef>` to a commit SHA in `cwd`, or null when
- * the ref cannot be read. The comparison is only valid against the exact
- * tip this resolves at comparison time — never a stale local ref or an
- * ancestor the PR was branched from.
+ * NOT-1902: resolve the exact current tip of `origin/<baseRef>` in `cwd`, or
+ * null when it cannot be read. The remote ref is fetched first: a long CI
+ * poll can outlive the last fetch (the next one otherwise happens only after
+ * checks pass), so resolving the local remote-tracking ref alone could
+ * compare against a base tip that has since advanced — a failure matching
+ * the old tip is not evidence it reproduces on the current one. A failed
+ * fetch resolves null (fail-closed: no match, repair as today) rather than
+ * falling back to the possibly stale local ref.
  */
 async function resolveOriginRefSha(cwd: string, baseRef: string): Promise<string | null> {
   try {
+    await run("git", ["fetch", "origin", baseRef], { cwd });
     const { stdout } = await run("git", ["rev-parse", `origin/${baseRef}`], { cwd });
     const sha = stdout.trim();
     return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;

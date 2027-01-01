@@ -132,29 +132,46 @@ export function isBaseMatchedCheck(
  * whose genuine failures are confirmed base matches — in first-seen order,
  * deduped by run id, with the attempt/timestamp evidence the rerun
  * decision needs. Clones summaries so merging never mutates the evidence.
+ * Repair round 3: base-matched targets union the evidence's full-rollup
+ * `baseMatchedRuns` and `baseComparison.matchedChecks` with the capped
+ * `failedChecks` derivation, so a matched run past the diagnostic cap is
+ * still dispatched.
  */
 export function rerunnableRunSummaries(evidence: ChecksFailureEvidence): InterruptedRunSummary[] {
   const summaries: InterruptedRunSummary[] = interruptedRunSummaries(evidence).map((run) => ({ ...run }));
   const byRunId = new Map<string, InterruptedRunSummary>(summaries.map((run) => [run.runId, run]));
+  const addRun = (runId: string, attempt?: number, completedAt?: string): void => {
+    const existing = byRunId.get(runId);
+    if (!existing) {
+      const summary: InterruptedRunSummary = {
+        runId,
+        ...(attempt != null ? { attempt } : {}),
+        ...(completedAt ? { completedAt } : {}),
+      };
+      byRunId.set(runId, summary);
+      summaries.push(summary);
+      return;
+    }
+    if (attempt != null) existing.attempt = Math.max(existing.attempt ?? 0, attempt);
+    if (completedAt && (!existing.completedAt || Date.parse(completedAt) > Date.parse(existing.completedAt))) {
+      existing.completedAt = completedAt;
+    }
+  };
+  // NOT-1902 repair round 3: matched runs past the ten-check diagnostic cap
+  // never appear in `failedChecks`. Real evidence carries them in
+  // `baseMatchedRuns` (full rollup, with attempt/completion); hand-built
+  // fakes may carry only `baseComparison.matchedChecks` (also full rollup).
+  // Union all three sources so no matched run is missed.
+  for (const run of evidence.baseMatchedRuns ?? []) {
+    if (typeof run.runId === "string" && run.runId.length > 0) addRun(run.runId, run.attempt, run.completedAt);
+  }
+  for (const matched of evidence.baseComparison?.matchedChecks ?? []) {
+    if (matched.prRunId) addRun(matched.prRunId);
+  }
   for (const check of evidence.failedChecks) {
     if (!check.runId || isInterruptedCheckConclusion(check.conclusion)) continue;
     if (!isBaseMatchedCheck(evidence, check)) continue;
-    const attempt = runAttemptOf(check);
-    const existing = byRunId.get(check.runId);
-    if (!existing) {
-      const summary: InterruptedRunSummary = {
-        runId: check.runId,
-        ...(attempt != null ? { attempt } : {}),
-        ...(check.completedAt ? { completedAt: check.completedAt } : {}),
-      };
-      byRunId.set(check.runId, summary);
-      summaries.push(summary);
-      continue;
-    }
-    if (attempt != null) existing.attempt = Math.max(existing.attempt ?? 0, attempt);
-    if (check.completedAt && (!existing.completedAt || Date.parse(check.completedAt) > Date.parse(existing.completedAt))) {
-      existing.completedAt = check.completedAt;
-    }
+    addRun(check.runId, runAttemptOf(check), check.completedAt);
   }
   return summaries;
 }

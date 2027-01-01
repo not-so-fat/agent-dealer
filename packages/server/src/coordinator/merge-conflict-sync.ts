@@ -1688,12 +1688,15 @@ async function awaitSyncedHeadChecksIn(input: {
     // details the same way the ordinary checks path does.
     const mixedComparison =
       evidence?.baseComparison?.status === "mixed" ? evidence.baseComparison : undefined;
-    const evidenceExcerpt = evidence?.excerpt ?? "";
     if (mixedComparison && mixedComparison.prOnlyChecks.length > 0 && !isRerunnableOnlyEvidence(evidence)) {
       const prOnlyChecks = mixedComparison.prOnlyChecks;
-      const prOnlyExcerpt =
-        prOnlyChecks.map((c) => c.failureEvidence).filter((t): t is string => typeof t === "string" && t.trim().length > 0).join("\n") ||
-        evidenceExcerpt;
+      // NOT-1902 repair round 3: no fallback to the whole-rollup excerpt —
+      // matched and PR-only checks can share a run, so that excerpt carries
+      // the inherited diagnostic into the repair prompt.
+      const prOnlyExcerpt = prOnlyChecks
+        .map((c) => c.failureEvidence)
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .join("\n");
       details = formatChecksFailureDetails({
         headSha: headAfterMerge,
         prNumber: input.prNumber,

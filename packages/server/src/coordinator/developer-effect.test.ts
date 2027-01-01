@@ -4786,6 +4786,115 @@ test("NOT-1902: repeated inherited failure holds, a failed rerun dispatch stays 
       assert.match(counter.prompts[1] ?? "", /pr-only boom/, "the repair prompt carries the PR-only diagnostic");
       assert.doesNotMatch(counter.prompts[1] ?? "", /expected 1 got 2/, "the repair prompt does not carry the inherited diagnostic");
     }
+
+    // NOT-1902 repair round 3: the eleventh matched failure sits past the
+    // ten-check diagnostic cap on failedChecks — its run (known only from
+    // the full-rollup matchedChecks) is still dispatched exactly once.
+    {
+      const issueId = await makeIssue();
+      const counter = { spawns: 0, prompts: [] as string[] };
+      const reruns: string[] = [];
+      const elevenJobs = ["job-a", "job-b", "job-c", "job-d", "job-e", "job-f", "job-g", "job-h", "job-i", "job-j", "job-k"];
+      const elevenRunIds = elevenJobs.map((_, i) => String(101 + i));
+      let dGreen = false;
+      const github = fakeGithub({ checks: () => (dGreen ? "success" : "failure") });
+      github.fetchChecksFailureEvidence = async ({ expectedHeadSha, prNumber }) => ({
+        headSha: expectedHeadSha,
+        prNumber,
+        failedChecks: elevenJobs.slice(0, 10).map((name, i) => ({
+          name,
+          workflowName: "CI",
+          conclusion: "failure",
+          detailsUrl: `https://github.com/o/r/actions/runs/${elevenRunIds[i]}`,
+          runId: elevenRunIds[i]!,
+          runAttempt: 1,
+          failureEvidence: `Error: ${name} diagnostic`,
+        })),
+        excerpt: "Error: job-a diagnostic",
+        excerptTruncated: false,
+        logsUnavailable: false,
+        details: `Developer's PR checks failed at ${expectedHeadSha}: ${elevenJobs.join(", ")}.`,
+        baseComparison: {
+          status: "all_matched" as const,
+          baseSha: BASE_SHA,
+          headSha: expectedHeadSha,
+          matchedChecks: elevenJobs.map((name, i) => ({
+            name,
+            workflowName: "CI",
+            prRunId: elevenRunIds[i]!,
+            baseRunId: "555",
+            baseSha: BASE_SHA,
+            headSha: expectedHeadSha,
+            reason: "identical normalized failure evidence",
+          })),
+          prOnlyChecks: [] as never[],
+          reason: "every genuine PR failure is reproduced on the base tip",
+        },
+      });
+      github.rerunWorkflowRun = async ({ runId }) => {
+        reruns.push(runId);
+      };
+      registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawnFor(counter), github }));
+      startWorkflow(issueId);
+      await pump(1);
+      assert.deepEqual(reruns, elevenRunIds, "every matched run past the diagnostic cap is rerun exactly once on the same head");
+      assert.equal(counter.spawns, 1, "the eleventh matched run spends no repair round");
+      assert.equal(getIssue(issueId)!.ciAttempts, 0, "the eleventh matched run leaves ci_attempts unchanged");
+      // Settle this issue green so its deferred re-poll cannot be claimed
+      // under the next block's handler and pollute its spawn counter.
+      dGreen = true;
+      await pumpWhenDeferredDue(issueId);
+      await pump(1);
+      assert.equal(counter.spawns, 1, "green after the reruns spends no repair round");
+      assert.deepEqual(reruns, elevenRunIds, "green after the reruns dispatches nothing further");
+    }
+
+    // NOT-1902 repair round 3: a mixed rollup whose PR-only check has no
+    // extracted fingerprint — the coordinator must not fall back to the
+    // whole excerpt, which carries the inherited diagnostic.
+    {
+      const issueId = await makeIssue();
+      const counter = { spawns: 0, prompts: [] as string[] };
+      const reruns: string[] = [];
+      const github = fakeGithub({ checks: () => (counter.spawns >= 2 ? "success" : "failure") });
+      github.fetchChecksFailureEvidence = async ({ expectedHeadSha, prNumber }) => ({
+        headSha: expectedHeadSha,
+        prNumber,
+        failedChecks: [
+          { name: "build", workflowName: "CI", conclusion: "failure", detailsUrl: "https://github.com/o/r/actions/runs/777", runId: "777", runAttempt: 1, failureEvidence: "Error: expected 1 got 2" },
+          { name: "test", workflowName: "CI", conclusion: "failure", detailsUrl: "https://github.com/o/r/actions/runs/777", runId: "777", runAttempt: 1 },
+        ],
+        excerpt: "Error: expected 1 got 2\nmysterious step output without failure markers",
+        excerptTruncated: false,
+        logsUnavailable: false,
+        details: `Developer's PR checks failed at ${expectedHeadSha}: build, test.\nError: expected 1 got 2\nmysterious step output without failure markers`,
+        baseComparison: {
+          status: "mixed" as const,
+          baseSha: BASE_SHA,
+          headSha: expectedHeadSha,
+          matchedChecks: [
+            { name: "build", workflowName: "CI", prRunId: "777", baseRunId: "555", baseSha: BASE_SHA, headSha: expectedHeadSha, reason: "identical normalized failure evidence" },
+          ],
+          prOnlyChecks: [
+            { name: "test", workflowName: "CI", conclusion: "failure", detailsUrl: "https://github.com/o/r/actions/runs/777", runId: "777", runAttempt: 1 },
+          ],
+          reason: "one failure is reproduced on the base tip; one is PR-only",
+        },
+      });
+      github.rerunWorkflowRun = async ({ runId }) => {
+        reruns.push(runId);
+      };
+      registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: countingSpawnFor(counter), github }));
+      startWorkflow(issueId);
+      await pump(1);
+      await pumpWhenDeferredDue(issueId);
+      await pump(1);
+      assert.equal(counter.spawns, 2, "the PR-only failure enters exactly one repair round");
+      assert.equal(getIssue(issueId)!.ciAttempts, 1, "the PR-only repair consumes its normal ci_attempt");
+      assert.deepEqual(reruns, [], "a mixed rollup is repaired, not rerun");
+      assert.match(counter.prompts[1] ?? "", /test/, "the repair prompt still names the PR-only check");
+      assert.doesNotMatch(counter.prompts[1] ?? "", /expected 1 got 2/, "the repair prompt does not fall back to the excerpt carrying the inherited diagnostic");
+    }
   } finally {
     if (prevBase === undefined) delete process.env.DECK_OUTAGE_BACKOFF_BASE_MS;
     else process.env.DECK_OUTAGE_BACKOFF_BASE_MS = prevBase;
