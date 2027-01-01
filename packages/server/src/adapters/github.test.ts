@@ -892,6 +892,37 @@ test("NOT-1902: base comparison matches identical normalized evidence and reject
   assert.equal(mixed.status, "mixed");
   assert.deepEqual(mixed.matchedChecks.map((c) => c.name), ["build"]);
   assert.deepEqual(mixed.prOnlyChecks.map((c) => c.name), ["test"]);
+
+  // Truncated evidence can never establish a match: two logs whose first
+  // 4,000 fingerprint characters are identical but whose later diagnostics
+  // differ are different failures, not inherited ones.
+  const longPadding = Array.from({ length: 120 }, (_, i) => `Error: padding filler line ${i} ${"x".repeat(40)}`).join("\n");
+  const longPrLog = `build\tTests\t2026-12-31T10:00:00.000Z not ok 3 - build widget\n${longPadding}\nError: pr-only late diagnostic`;
+  const longBaseLog = `build\tTests\t2026-12-30T09:00:00.000Z not ok 3 - build widget\n${longPadding}\nError: different base late diagnostic`;
+  const longPrEvidence = extractFailureDiagnosticEvidence(longPrLog, "build");
+  const longBaseEvidence = extractFailureDiagnosticEvidence(longBaseLog, "build");
+  assert.equal(longPrEvidence, "", "over-cap fingerprint evidence is incomplete, not truncated-and-compared");
+  assert.equal(longBaseEvidence, "", "over-cap fingerprint evidence is incomplete, not truncated-and-compared");
+  const truncatedMatch = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    prChecks: [{ ...prBuild, failureEvidence: longPrEvidence }],
+    baseChecks: [{ ...baseBuild, failureEvidence: longBaseEvidence }],
+  });
+  assert.equal(truncatedMatch.status, "no_match", "a truncated fingerprint hiding a different later diagnostic cannot match");
+  assert.deepEqual(truncatedMatch.prOnlyChecks.map((c) => c.name), ["build"]);
+
+  // Evidence already at the cap (e.g. persisted by an older build) cannot be
+  // proven complete either, even when both sides are byte-identical.
+  const cappedEvidence = `Error:${"x".repeat(3994)}`;
+  assert.equal(cappedEvidence.length, 4000);
+  const cappedMatch = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    prChecks: [{ ...prBuild, failureEvidence: cappedEvidence }],
+    baseChecks: [{ ...baseBuild, failureEvidence: cappedEvidence }],
+  });
+  assert.equal(cappedMatch.status, "no_match", "evidence at the truncation cap is treated as incomplete");
 });
 
 test("NOT-1902: fetchChecksFailureEvidence compares the full rollup with the exact base tip and keeps only the PR-only failure in a mixed repair", async () => {
@@ -1295,6 +1326,54 @@ test("NOT-1902: fetchChecksFailureEvidence compares the full rollup with the exa
       { runId: "111", attempt: 1, completedAt: "2026-12-31T10:05:00Z" },
       "the eleventh run carries its attempt/completion evidence"
     );
+  }
+
+  // A superseded base failure can never establish a match: only the current
+  // (newest) completed run per workflow on the base SHA counts. An older
+  // failed run of the same workflow is shadowed by a newer successful run —
+  // and by a newer still-pending run — on the same tip.
+  for (const newerRun of [
+    { id: 556, status: "completed", conclusion: "success", created_at: "2026-12-30T11:00:00Z", run_started_at: "2026-12-30T11:00:05Z" },
+    { id: 557, status: "in_progress", conclusion: null, created_at: "2026-12-30T11:00:00Z", run_started_at: "2026-12-30T11:00:05Z" },
+  ]) {
+    const supersededExec: GhExec = async (args) => {
+      const joined = args.join(" ");
+      if (args[0] === "pr") return { stdout: prViewWithRollup([actionsCheck("build", "FAILURE", "777")]) };
+      if (args[0] === "run" && args[1] === "view") return { stdout: args[2] === "777" ? prBuildLog : baseLog };
+      if (joined.includes(`actions/runs?head_sha=${BASE_SHA}`)) {
+        return {
+          stdout: JSON.stringify({
+            workflow_runs: [
+              { id: 555, workflow_id: 9001, name: "CI", status: "completed", conclusion: "failure", head_sha: BASE_SHA, run_attempt: 1, created_at: "2026-12-30T09:00:00Z", run_started_at: "2026-12-30T09:00:05Z", html_url: "https://github.com/o/r/actions/runs/555" },
+              { workflow_id: 9001, name: "CI", head_sha: BASE_SHA, run_attempt: 1, html_url: `https://github.com/o/r/actions/runs/${newerRun.id}`, ...newerRun },
+            ],
+          }),
+        };
+      }
+      if (joined.includes("actions/runs/555/jobs")) {
+        return {
+          stdout: JSON.stringify({
+            jobs: [{ name: "build", status: "completed", conclusion: "failure", html_url: "https://github.com/o/r/actions/runs/555/job/1" }],
+          }),
+        };
+      }
+      return { stdout: "" };
+    };
+    const supersededEvidence = await fetchChecksFailureEvidence(supersededExec, {
+      cwd: "/repo",
+      number: 42,
+      expectedHeadSha: HEAD_SHA,
+      prNumber: 42,
+      baseSha: BASE_SHA,
+    });
+    assert.ok(supersededEvidence);
+    assert.equal(
+      supersededEvidence.baseComparison?.status,
+      "no_match",
+      `a newer ${newerRun.conclusion ?? newerRun.status} run of the same workflow supersedes the older failed base run`
+    );
+    assert.deepEqual(supersededEvidence.baseComparison?.prOnlyChecks.map((c) => c.name), ["build"]);
+    assert.ok(!supersededEvidence.baseMatchedRuns?.length, "the superseded base failure produces no rerun target");
   }
 });
 
