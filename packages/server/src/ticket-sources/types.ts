@@ -4,7 +4,8 @@
 // ask the issue's source for a linking decision instead of naming a tracker
 // ("linear" / "external"). Only members with a caller in this ticket live
 // here; later tickets in the series add theirs (readState/markDone,
-// blockers, read) when a caller exists — an unused member cannot be checked.
+// read) when a caller exists — an unused member cannot be checked.
+// NOT-1952 adds `blockers`, read by dependency admission.
 
 /** The tracker-linked ticket a {@link TicketSource.link} decision is made for. */
 export interface TicketLinkTicket {
@@ -34,6 +35,25 @@ export interface TicketLink {
   closingLine: string | null;
 }
 
+/**
+ * One declared blocker of a ticket, as its source reports it. `source` is
+ * the {@link TicketSource.kind} of the source that reported it, so a
+ * consumer holding only the blocker can resolve Dealer passes against the
+ * blocker's own source. It is optional only because blockers constructed
+ * outside a source (test fixtures) may omit it; a source's `blockers`
+ * stamps it, and the dependency snapshot stamps any gap from the fetching
+ * source. `id` joins to `issues.external_id` within that source (empty
+ * when the blocker cannot be read); `stateType` is the tracker workflow
+ * state type (`completed`/`canceled` satisfy an unlinked blocker).
+ */
+export interface Blocker {
+  source?: string;
+  id: string;
+  identifier: string;
+  stateName: string;
+  stateType: string;
+}
+
 export interface TicketSource {
   /** The value stored in `issue.source`. */
   kind: string;
@@ -45,6 +65,16 @@ export interface TicketSource {
    * and the closing line its PR body must end with (or `null` for none).
    */
   link(ticket: TicketLinkTicket, pass: TicketLinkPass): TicketLink;
+  /**
+   * NOT-1952: the declared blockers of each requested ticket id, in one
+   * batched call. A missing key means "unknown", never "none" — the caller
+   * parks fail-closed. Absent on a source means an issue from that source
+   * carries no declared dependencies (never dependency-tracked), exactly
+   * like a manual issue. Implementations throw {@link TicketSourceError}
+   * for tracker failures so the caller can word the park reason from
+   * `displayName` plus the error's fields.
+   */
+  blockers?(ids: string[]): Promise<Map<string, Blocker[]>>;
 }
 
 export type TicketSourceErrorCode =
@@ -59,8 +89,8 @@ export type TicketSourceErrorCode =
  * `kind`/`displayName` plus these fields instead of each tracker's error
  * types. The three optional fields carry what today's Linear wording uses
  * (`coordinator/dependencies.ts` — HTTP status, retry delay, remaining
- * request budget), so a code alone is not enough. Nothing throws this yet
- * in NOT-1950; later tickets' tracker calls will.
+ * request budget), so a code alone is not enough. Linear's `blockers`
+ * throws this from NOT-1952 on; other sources' tracker calls follow.
  */
 export class TicketSourceError extends Error {
   readonly kind: string;

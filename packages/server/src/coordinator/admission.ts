@@ -50,6 +50,7 @@ import {
 import {
   blockerSnapshotFor,
   blockerUnavailableReason,
+  blockerUnavailableReasonsBySource,
   cachedBlockersFor,
   closedBlockerPassesNeedingMergeRecheck,
   deadBlockers,
@@ -513,6 +514,13 @@ export type EligibilityContext = {
   /** NOT-158: operator-facing cause when a Linear-sourced issue has no blocker snapshot. */
   blockersUnavailableReason?: string;
   /**
+   * NOT-1952: per-source unavailable reasons, by source kind. An issue parks
+   * with its own source's reason (a failing second tracker names itself and
+   * never borrows another source's cause); the single string above remains
+   * the fallback for contexts built without the map.
+   */
+  blockersUnavailableReasonsBySource?: ReadonlyMap<string, string>;
+  /**
    * NOT-1816: Linear ids of closed blockers whose linked PR this tick's
    * external-merge recheck confirmed MERGED. Absent (custom test rules) reads
    * as empty — the Linear-Done half of the closed-blocker exception needs no
@@ -936,7 +944,7 @@ function blockerRefreshIdsForAdmission(issues: Issue[]): ReadonlySet<string> {
       refresh.add(issue.externalId);
       continue;
     }
-    const cached = cachedBlockersFor(issue.externalId);
+    const cached = cachedBlockersFor(issue.externalId, issue.source);
     if (cached && deadBlockers(cached).length > 0) refresh.add(issue.externalId);
   }
   return refresh;
@@ -985,7 +993,15 @@ function blockedByDependency(issue: Issue, ctx: EligibilityContext): Eligibility
   if (!isDependencyTracked(issue)) return { ok: true };
   const blockers = ctx.blockers.get(issue.externalId);
   // Absent means unknown, not unblocked (see BlockerSnapshot) — park until the next fetch.
-  if (!blockers) return { ok: false, reason: ctx.blockersUnavailableReason ?? DEPENDENCY_STATE_UNAVAILABLE };
+  if (!blockers) {
+    return {
+      ok: false,
+      reason:
+        ctx.blockersUnavailableReasonsBySource?.get(issue.source) ??
+        ctx.blockersUnavailableReason ??
+        DEPENDENCY_STATE_UNAVAILABLE,
+    };
+  }
   const reason = unsatisfiedBlockerReason(blockers, {
     externallyMergedBlockerIds: ctx.externallyMergedBlockerIds ?? NO_EXTERNALLY_MERGED_BLOCKERS,
   });
@@ -1159,6 +1175,7 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
     deckOnline,
     blockers,
     blockersUnavailableReason: blockerUnavailableReason(),
+    blockersUnavailableReasonsBySource: blockerUnavailableReasonsBySource(),
     externallyMergedBlockerIds,
   };
 
@@ -1485,6 +1502,7 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
     deckOnline,
     blockers,
     blockersUnavailableReason: blockerUnavailableReason(),
+    blockersUnavailableReasonsBySource: blockerUnavailableReasonsBySource(),
     externallyMergedBlockerIds,
   });
   if (!eligibility.ok) return { state: "refused", reason: eligibility.reason };
@@ -1572,6 +1590,7 @@ export async function refreshQueueWaitReasonForIssue(
     deckOnline,
     blockers,
     blockersUnavailableReason: blockerUnavailableReason(),
+    blockersUnavailableReasonsBySource: blockerUnavailableReasonsBySource(),
     externallyMergedBlockerIds: await externallyMergedBlockerIdsForSnapshots([blockers]),
   });
   setQueueWaitReason(entry.id, eligibility.ok ? null : eligibility.reason);

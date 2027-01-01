@@ -1027,3 +1027,81 @@ test("a malformed Linear external id cannot fail the batch: other entries still 
     else process.env.LINEAR_API_KEY = originalKey;
   }
 });
+
+test("NOT-1952: a failing second source leaves the Linear verdict unchanged, parks its own issue fail-closed with its own reason, does not back off Linear, and sources are queried in parallel", async () => {
+  const { blockerSnapshotFor, blockerUnavailableReason } = await import("./dependencies.js");
+  const { registerTicketSourceForTests, resetTicketSourcesForTests } = await import(
+    "../ticket-sources/registry.js"
+  );
+  const { TicketSourceError } = await import("../ticket-sources/types.js");
+  let fakeMode: "reject" | "hang" = "reject";
+  const fakeSource = {
+    kind: "fake-tracker",
+    displayName: "FakeTracker",
+    link: () => ({ branchName: null, closingLine: null }),
+    blockers: async (_ids: string[]) => {
+      if (fakeMode === "hang") return new Promise<never>(() => {});
+      throw new TicketSourceError({
+        kind: "fake-tracker",
+        code: "unavailable",
+        message: "FakeTracker down",
+      });
+    },
+  };
+  registerTicketSourceForTests(fakeSource);
+  try {
+    setCapacityPolicyForTests(() => 2);
+    const linearIssue = seedIssue({ source: "linear", externalId: "lin-a" });
+    const fakeSeed = seedIssue({ source: "linear", externalId: "fake-1" });
+    getDb().prepare("UPDATE issues SET source = 'fake-tracker' WHERE id = ?").run(fakeSeed.id);
+    const fake = getIssue(fakeSeed.id)!;
+    assert.equal(fake.source, "fake-tracker");
+
+    let linearFetches = 0;
+    setLinearBlockerFetcherForTests(async (ids) => {
+      linearFetches++;
+      return new Map(ids.map((id) => [id, []]));
+    });
+
+    // Baseline without the fake source queued: the Linear verdict is present and clean.
+    const baseline = await blockerSnapshotFor([linearIssue]);
+    assert.deepEqual(baseline.get("lin-a"), []);
+
+    enqueueIssue(fake.id);
+    enqueueIssue(linearIssue.id);
+    assert.equal(
+      (await admitNext())?.issueId,
+      linearIssue.id,
+      "Linear verdict unchanged while the fake source is unreachable"
+    );
+    assert.equal(getQueuedEntryForIssue(fake.id)?.state, "queued", "fake issue parks fail-closed");
+    assert.match(waitReason(fake.id) ?? "", /FakeTracker/, "park reason names the fake source");
+    assert.match(waitReason(fake.id) ?? "", /dependency state unavailable/);
+
+    // The fake source's failure must not put the Linear fetcher into backoff: a fresh
+    // Linear issue still fetches and admits on the next tick.
+    const linear2 = seedIssue({ source: "linear", externalId: "lin-b" });
+    enqueueIssue(linear2.id);
+    const fetchesBefore = linearFetches;
+    assert.equal((await admitNext())?.issueId, linear2.id);
+    assert.ok(linearFetches > fetchesBefore, "Linear fetcher was not put into backoff");
+
+    // Parallel inside one budget: with both sources hanging until the fetch timeout,
+    // one snapshot resolves within one timeout plus grace, not two sequential ones.
+    resetDependenciesForTests();
+    registerTicketSourceForTests(fakeSource);
+    fakeMode = "hang";
+    setLinearBlockerFetcherForTests(() => new Promise<never>(() => {}));
+    setBlockerFetchTimeoutForTests(50);
+    const startedAt = Date.now();
+    const snapshot = await blockerSnapshotFor([fake, linearIssue]);
+    const elapsed = Date.now() - startedAt;
+    assert.equal(snapshot.size, 0, "both sources timed out, so both ids stay unknown");
+    assert.ok(elapsed < 550, `sources queried in parallel, not sequentially (took ${elapsed}ms)`);
+    assert.match(blockerUnavailableReason("fake-tracker"), /FakeTracker timed out/);
+    assert.match(blockerUnavailableReason("linear"), /^Linear timed out/);
+  } finally {
+    resetTicketSourcesForTests();
+    resetDependenciesForTests();
+  }
+});

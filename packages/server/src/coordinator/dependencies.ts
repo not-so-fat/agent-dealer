@@ -1,6 +1,9 @@
 // packages/server/src/coordinator/dependencies.ts
 //
 // NOT-104: dependency readiness from *declared* Linear blockers.
+// NOT-1952: the lookup now goes through the ticket-source contract, with
+// cache/backoff/in-flight/reason state held per source kind, so one
+// tracker's outage cannot park another tracker's issues.
 //
 // Dealer never infers a dependency graph — no file overlap, no same-repo ordering. The only
 // edge that gates admission is an explicit `blocks` relation a human wrote in Linear. This
@@ -16,11 +19,19 @@
 // A persisted table can replace the provider later without touching the rule.
 
 import { isTerminalIssueStatus, type Issue } from "@agent-dealer/shared";
-import { fetchLinearBlockers, type LinearBlockerNode } from "../adapters/linear-inbox.js";
 import { LinearApiKeyMissingError, LinearHttpError } from "../adapters/linear-graphql.js";
-import { listIssuesByExternalId } from "../repository/issues.js";
+import { listIssues, listIssuesByExternalId } from "../repository/issues.js";
+import {
+  resetTicketSourcesForTests,
+  setLinearBlockerFetcherForTests as setRegistryLinearBlockerFetcherForTests,
+  ticketSourceFor,
+} from "../ticket-sources/registry.js";
+import { TicketSourceError, type Blocker, type TicketSource } from "../ticket-sources/types.js";
 
-export type BlockerState = LinearBlockerNode;
+export type BlockerState = Blocker;
+
+/** Re-exported: the UUID check (and its filter) belong to Linear's source now. */
+export { isLinearIssueUuid } from "../ticket-sources/registry.js";
 
 /**
  * Declared blockers per Linear issue id, as of this `admitNext()`.
@@ -80,15 +91,44 @@ let cacheTtlMs = DEFAULT_CACHE_TTL_MS;
 let fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS;
 let failureBackoffMs = FAILURE_BACKOFF_MS;
 let blockersProvider: BlockersProvider | null = null;
-let linearFetcher: LinearBlockerFetcher | null = null;
 
-const cache = new Map<string, { at: number; blockers: BlockerState[] }>();
-let backoffUntil = 0;
-let inFlight: Promise<Map<string, BlockerState[]>> | null = null;
-let lastLoggedError: string | null = null;
-let lastUnavailableReason: string | null = null;
+/**
+ * NOT-1952: blocker state is per source kind. A cache row, a backoff window,
+ * an in-flight fetch and the unavailable reason all belong to the source
+ * that produced them, so one tracker's outage cannot park another tracker's
+ * issues (the pre-contract process-wide state did exactly that).
+ */
+interface SourceBlockerState {
+  cache: Map<string, { at: number; blockers: BlockerState[] }>;
+  backoffUntil: number;
+  inFlight: Promise<Map<string, BlockerState[]>> | null;
+  lastLoggedError: string | null;
+  lastUnavailableReason: string | null;
+}
 
-/** No Linear call was made this tick; the cause of the earlier failure still stands. */
+const sourceStates = new Map<string, SourceBlockerState>();
+
+function stateFor(kind: string): SourceBlockerState {
+  let state = sourceStates.get(kind);
+  if (!state) {
+    state = {
+      cache: new Map(),
+      backoffUntil: 0,
+      inFlight: null,
+      lastLoggedError: null,
+      lastUnavailableReason: null,
+    };
+    sourceStates.set(kind, state);
+  }
+  return state;
+}
+
+/** The operator-facing name of a source kind (its stored value when the registry has none). */
+function displayNameFor(kind: string): string {
+  return ticketSourceFor(kind)?.displayName ?? kind;
+}
+
+/** No source call was made this tick; the cause of the earlier failure still stands. */
 class BlockerFetchSkippedError extends Error {}
 
 class BlockerFetchTimeoutError extends Error {
@@ -104,7 +144,7 @@ export function setBlockersProviderForTests(provider: BlockersProvider | null): 
 
 /** Narrower seam: keeps the real caching/TTL policy, replaces only the Linear call. */
 export function setLinearBlockerFetcherForTests(fetcher: LinearBlockerFetcher | null): void {
-  linearFetcher = fetcher;
+  setRegistryLinearBlockerFetcherForTests(fetcher);
 }
 
 export function setBlockerCacheTtlForTests(ms: number | null): void {
@@ -118,71 +158,115 @@ export function setBlockerFetchTimeoutForTests(ms: number | null): void {
 /** Also re-scales a window already running, so a test can lapse one without sleeping it out. */
 export function setBlockerFailureBackoffForTests(ms: number | null): void {
   failureBackoffMs = ms ?? FAILURE_BACKOFF_MS;
-  backoffUntil = Math.min(backoffUntil, Date.now() + failureBackoffMs);
+  for (const state of sourceStates.values()) {
+    state.backoffUntil = Math.min(state.backoffUntil, Date.now() + failureBackoffMs);
+  }
 }
 
 export function clearBlockerCacheForTests(): void {
-  cache.clear();
-  backoffUntil = 0;
-  inFlight = null;
-  lastLoggedError = null;
-  lastUnavailableReason = null;
+  for (const state of sourceStates.values()) {
+    state.cache.clear();
+    state.backoffUntil = 0;
+    state.inFlight = null;
+    state.lastLoggedError = null;
+    state.lastUnavailableReason = null;
+  }
 }
 
 export function resetDependenciesForTests(): void {
   blockersProvider = null;
-  linearFetcher = null;
+  resetTicketSourcesForTests();
   cacheTtlMs = DEFAULT_CACHE_TTL_MS;
   fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS;
   failureBackoffMs = FAILURE_BACKOFF_MS;
   clearBlockerCacheForTests();
+  sourceStates.clear();
 }
 
 /**
- * NOT-1816: TTL-respecting peek at the cached blockers for one Linear issue
- * id — `null` when absent or expired. Never fetches and never serves as a
+ * NOT-1816: TTL-respecting peek at the cached blockers for one issue id —
+ * `null` when absent or expired. Never fetches and never serves as a
  * snapshot: admission uses it only to decide which ids must be force-refreshed
  * this tick (a cached snapshot still naming a dead closed blocker), so the
  * decision rests on the same facts a cached tick would have rendered.
+ * With a source kind it reads only that source's cache; without one it
+ * searches every source's cache (the pre-NOT-1952 single-argument form).
  */
-export function cachedBlockersFor(externalId: string): BlockerState[] | null {
-  const hit = cache.get(externalId);
-  if (!hit) return null;
-  if (Date.now() - hit.at >= cacheTtlMs) {
-    cache.delete(externalId);
-    return null;
+export function cachedBlockersFor(externalId: string, sourceKind?: string): BlockerState[] | null {
+  const states = sourceKind ? [stateFor(sourceKind)] : [...sourceStates.values()];
+  for (const state of states) {
+    const hit = state.cache.get(externalId);
+    if (!hit) continue;
+    if (Date.now() - hit.at >= cacheTtlMs) {
+      state.cache.delete(externalId);
+      return null;
+    }
+    return hit.blockers;
   }
-  return hit.blockers;
-}
-
-/** Only a Linear-sourced issue carries declared dependencies; manual issues are a no-op. */
-export function isDependencyTracked(issue: Issue): issue is Issue & { externalId: string } {
-  return issue.source === "linear" && Boolean(issue.externalId);
+  return null;
 }
 
 /**
- * The default provider: one batched Linear query per `admitNext()` that finds a free slot,
- * memoized per issue id for `cacheTtlMs`.
- *
- * **No stale-while-error.** An entry past its TTL is dropped rather than reused when the
- * refresh fails — a dependency declared *during* a Linear outage would otherwise be
- * invisible for as long as the outage lasts, which is exactly the doomed run this prevents.
+ * An issue is dependency-tracked when its source declares blockers and it
+ * has an external id. A source with no `blockers` (manual, external, a
+ * tracker Dealer does not call) is a no-op, exactly as manual issues were.
  */
-export async function blockersFor(
-  issues: Issue[],
+export function isDependencyTracked(issue: Issue): issue is Issue & { externalId: string } {
+  return Boolean(issue.externalId) && ticketSourceFor(issue.source)?.blockers != null;
+}
+
+interface SourceGroup {
+  kind: string;
+  source: TicketSource;
+  ids: string[];
+}
+
+/** Tracked issues grouped by source kind, ids deduped per group, first-seen order kept. */
+function trackedGroupsBySource(issues: Issue[]): SourceGroup[] {
+  const groups = new Map<string, SourceGroup>();
+  for (const issue of issues) {
+    if (!isDependencyTracked(issue)) continue;
+    const source = ticketSourceFor(issue.source)!;
+    let group = groups.get(issue.source);
+    if (!group) {
+      group = { kind: issue.source, source, ids: [] };
+      groups.set(issue.source, group);
+    }
+    if (!group.ids.includes(issue.externalId)) group.ids.push(issue.externalId);
+  }
+  return [...groups.values()];
+}
+
+/** The retry delay a failure asks for, from either error shape that carries one. */
+function retryAfterMsOf(err: unknown): number {
+  if (err instanceof TicketSourceError && err.retryAfterMs != null) return err.retryAfterMs;
+  if (err instanceof LinearHttpError && err.retryAfterMs != null) return err.retryAfterMs;
+  return 0;
+}
+
+/**
+ * One source's batched fetch under that source's own cache/backoff/in-flight
+ * state — the pre-NOT-1952 `blockersFor` body, scoped to one kind. Throws
+ * the original failure (or a skipped-fetch marker) after recording this
+ * source's backoff, unavailable reason and log-on-change; the caller decides
+ * whether a throw discards the snapshot (`blockersFor`) or only this
+ * source's slice of it (`blockerSnapshotFor`).
+ */
+async function fetchBlockersForSource(
+  group: SourceGroup,
   opts?: BlockerSnapshotOptions
-): Promise<BlockerSnapshot> {
-  const ids = [...new Set(issues.filter(isDependencyTracked).map((i) => i.externalId))];
+): Promise<Map<string, BlockerState[]>> {
+  const state = stateFor(group.kind);
   const snapshot = new Map<string, BlockerState[]>();
   const now = Date.now();
   const stale: string[] = [];
 
-  // Expired rows are never served, so drop them outright — otherwise every Linear issue ever
+  // Expired rows are never served, so drop them outright — otherwise every issue ever
   // queued stays in the map for the life of the process.
-  for (const [id, hit] of cache) if (now - hit.at >= cacheTtlMs) cache.delete(id);
+  for (const [id, hit] of state.cache) if (now - hit.at >= cacheTtlMs) state.cache.delete(id);
 
-  for (const id of ids) {
-    const hit = cache.get(id);
+  for (const id of group.ids) {
+    const hit = state.cache.get(id);
     // NOT-1816: a forced id is re-fetched even inside its TTL; the fresh
     // result below re-caches it, so the bypass costs one query per tick for
     // that id only, never a permanently uncached entry.
@@ -190,70 +274,108 @@ export async function blockersFor(
     else stale.push(id);
   }
   if (stale.length === 0) return snapshot;
-  if (now < backoffUntil) {
+  if (now < state.backoffUntil) {
     throw new BlockerFetchSkippedError("blocker fetch backing off after a recent failure");
   }
   // Ticks overlap (the 3s loop plus a Manual Start): the second one parks rather than opening
   // a second connection to an API that is, by definition, slower than a tick right now.
-  if (inFlight) throw new BlockerFetchSkippedError("blocker fetch already in flight");
+  if (state.inFlight) throw new BlockerFetchSkippedError("blocker fetch already in flight");
 
   // Throwing (rather than falling back to the expired rows) is what makes the TTL a hard
   // edge: the caller turns a throw into "unavailable", never into "no blockers".
   const pending = withTimeout(
-    (linearFetcher ?? defaultLinearFetcher)(stale),
+    group.source.blockers!(stale),
     fetchTimeoutMs + TIMEOUT_GRACE_MS
   );
-  inFlight = pending;
+  state.inFlight = pending;
   let fetched: Map<string, BlockerState[]>;
   try {
     fetched = await pending;
   } catch (err) {
-    // NOT-152: a 429 / exhausted budget must wait for Linear's reset window, not only the
-    // short FAILURE_BACKOFF_MS — otherwise admission re-hammers once that window lapses.
-    const rateLimitMs =
-      err instanceof LinearHttpError && err.retryAfterMs != null ? err.retryAfterMs : 0;
-    backoffUntil = Date.now() + Math.max(failureBackoffMs, rateLimitMs);
-    lastUnavailableReason = describeBlockerFailure(err, Date.now());
+    // NOT-152: a 429 / exhausted budget must wait for the source's reset window, not only
+    // the short FAILURE_BACKOFF_MS — otherwise admission re-hammers once that window lapses.
+    state.backoffUntil = Date.now() + Math.max(failureBackoffMs, retryAfterMsOf(err));
+    state.lastUnavailableReason = describeBlockerFailure(err, displayNameFor(group.kind), Date.now());
+    const message = err instanceof Error ? err.message : String(err);
+    if (message !== state.lastLoggedError) {
+      state.lastLoggedError = message;
+      console.error("[coordinator] blocker fetch", err);
+    }
     throw err;
   } finally {
-    if (inFlight === pending) inFlight = null;
+    if (state.inFlight === pending) state.inFlight = null;
   }
-  backoffUntil = 0;
-  lastLoggedError = null; // a later recurrence is news again
+  state.backoffUntil = 0;
+  state.lastLoggedError = null; // a later recurrence is news again
+  state.lastUnavailableReason = null;
   const fetchedAt = Date.now();
   for (const id of stale) {
     const blockers = fetched.get(id);
-    // An id Linear did not return is unknowable, not unblocked: leave it out of the
+    // An id the source did not return is unknowable, not unblocked: leave it out of the
     // snapshot (→ unavailable) and out of the cache so the next tick retries it.
     if (!blockers) {
-      cache.delete(id);
+      state.cache.delete(id);
       continue;
     }
-    cache.set(id, { at: fetchedAt, blockers });
-    snapshot.set(id, blockers);
+    const stamped = blockers.map((b) => (b.source ? b : { ...b, source: group.kind }));
+    state.cache.set(id, { at: fetchedAt, blockers: stamped });
+    snapshot.set(id, stamped);
   }
   return snapshot;
 }
 
-const LINEAR_ISSUE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** True for a Linear issue UUID — the only form Linear's `issues(filter: { id: { in } })` accepts. */
-export function isLinearIssueUuid(id: string): boolean {
-  return LINEAR_ISSUE_UUID.test(id);
+interface BlockersBySourceResult {
+  snapshot: Map<string, BlockerState[]>;
+  /** The first failure per failed source, in group order (skipped fetches included). */
+  failures: unknown[];
 }
 
 /**
- * Linear validates every value in the batch's `id: { in: $ids }` filter and rejects the *whole*
- * request ("Argument Validation Error" at `issues`) when one is not a UUID. On 2026-12-17 a single
- * queued issue with `externalId: "test"` parked every Linear-sourced entry behind it that way.
- * Malformed ids are never sent: like any id Linear does not return they stay out of the result,
- * so only their own entry is unknown (fail closed) and the rest of the batch still resolves. With
- * nothing valid left to ask about, no request is made at all, so a parked bad id costs no traffic.
+ * Query every tracked source in parallel, each inside the same fetch budget,
+ * so the whole snapshot still fits the ~3s coordinator tick. A source that
+ * fails contributes nothing; the other sources' slices are untouched.
  */
-async function defaultLinearFetcher(issueIds: string[]): Promise<Map<string, BlockerState[]>> {
-  const valid = issueIds.filter(isLinearIssueUuid);
-  if (valid.length === 0) return new Map();
-  return fetchLinearBlockers(valid, { timeoutMs: fetchTimeoutMs });
+async function blockersBySource(
+  issues: Issue[],
+  opts?: BlockerSnapshotOptions
+): Promise<BlockersBySourceResult> {
+  const groups = trackedGroupsBySource(issues);
+  const results = await Promise.all(
+    groups.map(async (group) => {
+      try {
+        return { snapshot: await fetchBlockersForSource(group, opts), failure: null as unknown };
+      } catch (err) {
+        return { snapshot: null as Map<string, BlockerState[]> | null, failure: err as unknown };
+      }
+    })
+  );
+  const snapshot = new Map<string, BlockerState[]>();
+  const failures: unknown[] = [];
+  for (const result of results) {
+    if (result.snapshot) for (const [id, blockers] of result.snapshot) snapshot.set(id, blockers);
+    else failures.push(result.failure);
+  }
+  return { snapshot, failures };
+}
+
+/**
+ * The default provider: one batched query per source per `admitNext()` that
+ * finds a free slot, memoized per issue id for `cacheTtlMs`. Throws the
+ * first source failure (if any) — the pre-NOT-1952 single-source contract
+ * direct callers and tests rely on; `blockerSnapshotFor` is the settled,
+ * per-source-isolating path admission uses.
+ *
+ * **No stale-while-error.** An entry past its TTL is dropped rather than reused when the
+ * refresh fails — a dependency declared *during* an outage would otherwise be
+ * invisible for as long as the outage lasts, which is exactly the doomed run this prevents.
+ */
+export async function blockersFor(
+  issues: Issue[],
+  opts?: BlockerSnapshotOptions
+): Promise<BlockerSnapshot> {
+  const { snapshot, failures } = await blockersBySource(issues, opts);
+  if (failures.length > 0) throw failures[0];
+  return snapshot;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -274,9 +396,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
 /**
  * What `admitNext()` calls: the active provider, hard-bounded in time and guaranteed not to
- * throw into the coordinator tick. Zero Linear traffic when nothing Linear-sourced is queued.
+ * throw into the coordinator tick. Zero traffic when nothing dependency-tracked is queued.
  * NOT-921: full-capacity ticks fetch too, so a blocked issue queued while full still names
- * its unresolved identifiers alongside the slot part.
+ * its unresolved identifiers alongside the slot part. NOT-1952: the default path queries
+ * each source in parallel and returns the successful sources' slices even when another
+ * source failed — a failed source's issues are simply absent (→ that source's unavailable
+ * reason), never a wholesale empty snapshot.
  */
 export async function blockerSnapshotFor(
   issues: Issue[],
@@ -284,46 +409,88 @@ export async function blockerSnapshotFor(
 ): Promise<BlockerSnapshot> {
   const tracked = issues.filter(isDependencyTracked);
   if (tracked.length === 0) return EMPTY_SNAPSHOT;
+  if (!blockersProvider) {
+    const { snapshot } = await blockersBySource(tracked, opts);
+    return snapshot;
+  }
   try {
     // Backstop over the batch's own bound, so an injected provider cannot stall the tick either.
     // NOT-1816: the force-refresh option applies to the default (caching)
     // provider only; an injected provider reads current facts by construction.
-    const provider = blockersProvider ?? ((trackedIssues: Issue[]) => blockersFor(trackedIssues, opts));
     const snapshot = await withTimeout(
-      provider(tracked),
+      blockersProvider(tracked),
       fetchTimeoutMs + 2 * TIMEOUT_GRACE_MS
     );
-    lastUnavailableReason = null;
-    return snapshot;
+    for (const kind of new Set(tracked.map((i) => i.source))) {
+      stateFor(kind).lastUnavailableReason = null;
+    }
+    return stampProviderSnapshot(snapshot, tracked);
   } catch (err) {
     // A skipped tick (backoff / in flight) has no new cause: keep the reason the real failure
     // wrote, so a rate-limit ETA survives the ticks that wait it out.
     if (!(err instanceof BlockerFetchSkippedError)) {
-      lastUnavailableReason = describeBlockerFailure(err, Date.now());
+      for (const kind of new Set(tracked.map((i) => i.source))) {
+        stateFor(kind).lastUnavailableReason = describeBlockerFailure(
+          err,
+          displayNameFor(kind),
+          Date.now()
+        );
+      }
     }
-    // The operator only ever sees the one constant reason, so the *cause* — missing API key,
-    // an id Linear does not know, HTTP 500, timeout — has to reach the log or a permanent
+    // The operator only ever sees the per-source reason, so the *cause* — missing API key,
+    // an id the source does not know, HTTP 500, timeout — has to reach the log or a permanent
     // misconfiguration is indistinguishable from a passing blip. Logged on change only, the
     // same discipline wait_reason uses: an outage is one line, not one per 3s tick.
+    const firstState = stateFor(tracked[0]!.source);
     const message = err instanceof Error ? err.message : String(err);
-    if (message !== lastLoggedError) {
-      lastLoggedError = message;
+    if (message !== firstState.lastLoggedError) {
+      firstState.lastLoggedError = message;
       console.error("[coordinator] blocker fetch", err);
     }
-    // Fail closed *and* park: an empty snapshot marks every Linear-sourced entry unavailable,
+    // Fail closed *and* park: an empty snapshot marks every tracked entry unavailable,
     // which writes a wait reason and leaves the entry `queued`. Nothing is dequeued, failed
     // or canceled, and the next successful fetch admits it with no operator action.
     return EMPTY_SNAPSHOT;
   }
 }
 
+/** Fill a provider-supplied blocker's missing source kind from its issue's source. */
+function stampProviderSnapshot(snapshot: BlockerSnapshot, tracked: Issue[]): BlockerSnapshot {
+  const stamped = new Map<string, BlockerState[]>();
+  for (const [id, blockers] of snapshot) {
+    const kind = tracked.find((i) => i.externalId === id)?.source;
+    stamped.set(
+      id,
+      blockers.map((b) => (b.source || !kind ? b : { ...b, source: kind }))
+    );
+  }
+  return stamped;
+}
+
 /**
  * NOT-158: why the queue is parked on a missing snapshot. Still fail-closed — this only names
  * the cause (and, for a rate limit, the reset time) so an operator is not left guessing.
- * Falls back to the bare constant when the snapshot is merely missing an id Linear did not return.
+ * Falls back to the bare constant when the snapshot is merely missing an id the source did not return.
+ * With a source kind, that source's reason; without, the first recorded one (the
+ * pre-NOT-1952 single-global form).
  */
-export function blockerUnavailableReason(): string {
-  return lastUnavailableReason ?? DEPENDENCY_STATE_UNAVAILABLE;
+export function blockerUnavailableReason(sourceKind?: string): string {
+  if (sourceKind) {
+    return sourceStates.get(sourceKind)?.lastUnavailableReason ?? DEPENDENCY_STATE_UNAVAILABLE;
+  }
+  for (const state of sourceStates.values()) {
+    if (state.lastUnavailableReason) return state.lastUnavailableReason;
+  }
+  return DEPENDENCY_STATE_UNAVAILABLE;
+}
+
+/** NOT-1952: every source's currently recorded unavailable reason, by source kind. */
+export function blockerUnavailableReasonsBySource(): ReadonlyMap<string, string> {
+  const reasons = new Map<string, string>();
+  for (const [kind, state] of sourceStates) {
+    if (state.lastUnavailableReason) reasons.set(kind, state.lastUnavailableReason);
+  }
+  return reasons;
 }
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
@@ -334,32 +501,60 @@ function formatLocalMinute(ms: number): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-function describeBlockerFailure(err: unknown, nowMs: number): string {
-  if (err instanceof LinearHttpError) {
-    if (err.retryAfterMs != null) {
-      const resetAtMs = nowMs + err.retryAfterMs;
-      const detail = [
-        err.rateLimit.requestsRemaining != null
-          ? `requests-remaining=${err.rateLimit.requestsRemaining}`
-          : null,
-        `resets ${new Date(resetAtMs).toISOString()}`,
-      ].filter(Boolean);
-      return `Linear rate limited — retry ~${formatLocalMinute(resetAtMs)} local (${detail.join(", ")})`;
-    }
-    return `Linear HTTP ${err.status} — ${DEPENDENCY_STATE_UNAVAILABLE}, retrying automatically`;
+/**
+ * NOT-1952: word a blocker-fetch failure from the failing source's
+ * `displayName` plus the failure's structured fields. A `TicketSourceError`
+ * (the contract shape every real source throws) carries `status`,
+ * `retryAfterMs` and `requestsRemaining`; a raw Linear HTTP error —
+ * reachable only through the test fetcher seam, which propagates errors
+ * untouched — carries the same fields in its own shape and is worded
+ * identically. A not-configured source names its own message (for Linear,
+ * `LINEAR_API_KEY not set`), byte-identical to the pre-contract wording.
+ */
+function describeBlockerFailure(err: unknown, displayName: string, nowMs: number): string {
+  const isSourceError = err instanceof TicketSourceError;
+  const status = isSourceError
+    ? err.status
+    : err instanceof LinearHttpError
+      ? err.status
+      : undefined;
+  const retryAfterMs = isSourceError
+    ? err.retryAfterMs
+    : err instanceof LinearHttpError
+      ? err.retryAfterMs
+      : undefined;
+  const requestsRemaining = isSourceError
+    ? err.requestsRemaining
+    : err instanceof LinearHttpError
+      ? err.rateLimit.requestsRemaining
+      : undefined;
+
+  if (isSourceError && err.code === "not_configured") {
+    return `${err.message} — ${DEPENDENCY_STATE_UNAVAILABLE}`;
   }
   if (err instanceof LinearApiKeyMissingError) {
-    return `LINEAR_API_KEY not set — ${DEPENDENCY_STATE_UNAVAILABLE}`;
+    return `${err.message} — ${DEPENDENCY_STATE_UNAVAILABLE}`;
+  }
+  if (retryAfterMs != null) {
+    const resetAtMs = nowMs + retryAfterMs;
+    const detail = [
+      requestsRemaining != null ? `requests-remaining=${requestsRemaining}` : null,
+      `resets ${new Date(resetAtMs).toISOString()}`,
+    ].filter(Boolean);
+    return `${displayName} rate limited — retry ~${formatLocalMinute(resetAtMs)} local (${detail.join(", ")})`;
+  }
+  if (status != null) {
+    return `${displayName} HTTP ${status} — ${DEPENDENCY_STATE_UNAVAILABLE}, retrying automatically`;
   }
   if (
     err instanceof BlockerFetchTimeoutError ||
     (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"))
   ) {
-    return `Linear timed out — ${DEPENDENCY_STATE_UNAVAILABLE}, retrying automatically`;
+    return `${displayName} timed out — ${DEPENDENCY_STATE_UNAVAILABLE}, retrying automatically`;
   }
   const message = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim();
   const short = message.length > 120 ? `${message.slice(0, 120)}…` : message;
-  return `Linear fetch failed — ${DEPENDENCY_STATE_UNAVAILABLE}${short ? ` (${short})` : ""}`;
+  return `${displayName} fetch failed — ${DEPENDENCY_STATE_UNAVAILABLE}${short ? ` (${short})` : ""}`;
 }
 
 /** Linear state types that mean "this work will never land in a form we must wait for". */
@@ -406,6 +601,19 @@ export function isLinearDone(blocker: BlockerState): boolean {
  * is. Active passes are unchanged — Linear Done still never releases a live pass — and
  * a Linear `canceled` still never satisfies a dealer-linked blocker.
  */
+/**
+ * NOT-1952: the Dealer passes a blocker resolves to, looked up under the
+ * blocker's own source kind. A blocker carrying no source kind (hand-built
+ * outside a source fetch — test fixtures, direct verdict calls) resolves
+ * against any source's passes for that external id; snapshot blockers are
+ * always stamped, so this fallback never decides a production verdict.
+ */
+function dealerPassesForBlocker(blocker: BlockerState): Issue[] {
+  if (!blocker.id) return [];
+  if (blocker.source) return listIssuesByExternalId(blocker.source, blocker.id);
+  return listIssues().filter((issue) => issue.externalId === blocker.id);
+}
+
 export function blockerVerdict(blocker: BlockerState, opts?: BlockerVerdictOptions): BlockerVerdict {
   // NOT-141: a ticket may have several dealer passes (newest first) once a terminal one no
   // longer blocks a re-import. The *live* pass is authoritative whenever there is one: a
@@ -413,7 +621,7 @@ export function blockerVerdict(blocker: BlockerState, opts?: BlockerVerdictOptio
   // still wait for, exactly as for a first pass. Only when every pass has ended do the
   // historical ones answer — and a merged one stays merged, so an abandoned follow-up
   // (`closed`, never landed) cannot un-satisfy a blocker whose code is already in.
-  const dealerPasses = blocker.id ? listIssuesByExternalId("linear", blocker.id) : [];
+  const dealerPasses = dealerPassesForBlocker(blocker);
   if (dealerPasses.length > 0) {
     const active = dealerPasses.find((issue) => !isTerminalIssueStatus(issue.status));
     // The dealer status decides satisfaction — an active pass is never `done`, so it is
@@ -490,7 +698,7 @@ export function deadBlockers(
   const dead: DeadBlockerRef[] = [];
   for (const blocker of blockers) {
     if (!blocker.id) continue;
-    const dealerPasses = listIssuesByExternalId("linear", blocker.id);
+    const dealerPasses = dealerPassesForBlocker(blocker);
     if (dealerPasses.length === 0) continue;
     if (dealerPasses.some((issue) => !isTerminalIssueStatus(issue.status))) continue;
     if (dealerPasses.some((issue) => issue.status === "done")) continue;
@@ -521,7 +729,7 @@ export function closedBlockerPassesNeedingMergeRecheck(
   const seenPassIds = new Set<string>();
   for (const blocker of blockers) {
     if (!blocker.id || isLinearDone(blocker)) continue;
-    const dealerPasses = listIssuesByExternalId("linear", blocker.id);
+    const dealerPasses = dealerPassesForBlocker(blocker);
     if (dealerPasses.length === 0) continue;
     if (dealerPasses.some((issue) => !isTerminalIssueStatus(issue.status))) continue;
     if (dealerPasses.some((issue) => issue.status === "done")) continue;
