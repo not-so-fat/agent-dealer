@@ -5,6 +5,13 @@
 // ticket registers. Workflow code resolves the source here and asks it for
 // linking decisions; it never names a tracker itself.
 import { externalIssueBranchName } from "@agent-dealer/shared";
+import { linearGraphqlRequest } from "../adapters/linear-graphql.js";
+import {
+  postLinearIssueComment,
+  resolveCompletedStateId,
+  setLinearIssueState,
+} from "../adapters/linear-sync.js";
+import { getLinearIntakeConfig } from "../repository/intake-settings.js";
 import type { TicketLink, TicketLinkPass, TicketLinkTicket, TicketSource } from "./types.js";
 
 /**
@@ -55,6 +62,79 @@ const linearTicketSource: TicketSource = {
       return { branchName: `issue-${ticket.issueId}`, closingLine: null };
     }
     return { branchName: null, closingLine: null };
+  },
+  // NOT-1951: the after-merge check's own read — the same PostMergeState
+  // query the check made inline before this contract existed (state type,
+  // team id and attachment URLs, not the ticket-text read's state name
+  // only). The team id rides back in `context` so markDone below never
+  // re-reads the ticket to learn it.
+  async readState(id) {
+    const data = (await linearGraphqlRequest({
+      operation: "readLinearPostMergeState",
+      query: `query PostMergeState($id: String!) {
+        issue(id: $id) {
+          identifier
+          url
+          state { name type }
+          team { id }
+          attachments(first: 50) { nodes { url } }
+        }
+      }`,
+      variables: { id },
+      timeoutMs: 15_000,
+    })) as {
+      issue: {
+        identifier?: string | null;
+        url?: string | null;
+        state?: { name?: string | null; type?: string | null } | null;
+        team?: { id?: string | null } | null;
+        attachments?: { nodes?: Array<{ url?: string | null } | null> | null } | null;
+      } | null;
+    };
+    if (!data.issue) throw new Error(`Linear issue not found: ${id}`);
+    // Raw observed values, exactly as the pre-contract reader returned them:
+    // a missing state type stays `null` and an unfamiliar or differently
+    // cased type stays verbatim. The verifier stores these in artifacts and
+    // stale-action evidence and quotes the type in its notice, so coercing
+    // missing → "unstarted" or unknown → "started" (or lowercasing) would
+    // rewrite stored values in a pure refactor. Staleness is decided by the
+    // verifier's case-insensitive comparison, not by normalizing here.
+    return {
+      label: data.issue.identifier ?? null,
+      url: data.issue.url ?? null,
+      state: {
+        name: data.issue.state?.name ?? null,
+        category: data.issue.state?.type ?? null,
+      },
+      linkedUrls: (data.issue.attachments?.nodes ?? [])
+        .map((n) => n?.url)
+        .filter((u): u is string => typeof u === "string" && u.length > 0),
+      context: { teamId: data.issue.team?.id ?? null },
+    };
+  },
+  // NOT-1951: wraps the fallback writer the check ran inline — same sync
+  // switch, same completed-state lookup, same state-then-comment order,
+  // same outcome strings. The team comes from readState's `context`.
+  async markDone(id, input) {
+    const syncEnabled = getLinearIntakeConfig().syncEnabled && Boolean(process.env.LINEAR_API_KEY);
+    if (!syncEnabled) return { written: false, reason: "unavailable:sync-disabled" };
+    const context = input.context as { teamId?: unknown } | undefined;
+    const teamId = typeof context?.teamId === "string" && context.teamId.length > 0 ? context.teamId : null;
+    if (!teamId) return { written: false, reason: "unavailable:no-team" };
+    try {
+      const stateId = await resolveCompletedStateId(teamId);
+      if (!stateId) return { written: false, reason: "unavailable:no-completed-state" };
+      // State first, comment second: a rejected state write then posts no
+      // comment, so re-runs do not stack "marked done" comments that were
+      // never true. (A comment failure after a successful state write
+      // still records `failed:…` and the re-run rewrites the same state —
+      // idempotent — before retrying the comment.)
+      await setLinearIssueState(id, stateId);
+      await postLinearIssueComment(id, input.comment);
+      return { written: true };
+    } catch (err) {
+      return { written: false, reason: `failed:${err instanceof Error ? err.message : String(err)}` };
+    }
   },
 };
 
