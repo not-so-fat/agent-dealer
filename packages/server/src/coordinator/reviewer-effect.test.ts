@@ -58,7 +58,7 @@ function stubUnknownLiveProbe(): void {
   }));
 }
 const { runDeveloperEffect } = await import("./developer-effect.js");
-const { runReviewerEffect } = await import("./reviewer-effect.js");
+const { runReviewerEffect, buildReviewerVerdictFollowUpPrompt } = await import("./reviewer-effect.js");
 const { routeReviewerOutcome } = await import("./routing.js");
 const { realDeveloperSpawn, localReviewerSpawn } = await import("./spawn.js");
 const { realGithubAdapter } = await import("../adapters/github.js");
@@ -230,7 +230,22 @@ type Verdict = "approved" | "changes_requested" | "escalated";
 
 interface VerdictOpts {
   verdict: Verdict;
-  findings?: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
+  findings?: Array<{
+    fingerprint: string;
+    severity: "blocking" | "non_blocking";
+    title: string;
+    rationale: string;
+    basis?: "regression" | "mandatory_gate";
+    diffEvidence?: string;
+    failedBehavior?: string;
+    contractGate?: string;
+  }>;
+  frozenDispositions?: Array<{
+    fingerprint: string;
+    disposition: "resolved" | "unresolved";
+    evidence: string;
+    failedBehavior?: string;
+  }>;
   productScopeQuestion?: string;
 }
 
@@ -243,6 +258,7 @@ function reviewerTranscript(opts: VerdictOpts & { baseSha: string; headSha: stri
     evidenceAssessment: "Evidence checked.",
     findings: opts.findings ?? [],
     risks: [],
+    ...(opts.frozenDispositions ? { frozenDispositions: opts.frozenDispositions } : {}),
     ...(opts.productScopeQuestion ? { productScopeQuestion: opts.productScopeQuestion } : {})};
   return `Some preamble.\n\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 }
@@ -2723,4 +2739,170 @@ test("NOT-1578: corrupt Tack bundles reach the reviewer as unavailable evidence,
     assert.match(content.reason ?? "", variant.reason, `${variant.name}: recorded reason`);
     assert.equal(readVisualEvidenceHold(issueId, headSha), null, `${variant.name}: no legacy 375px hold from Tack evidence`);
   }
+});
+
+// NOT-1901: the first blocking set A is frozen from the persisted round-1
+// review and recovered by the round-2 reviewer (whichever reviewer that is).
+// The round-2 prompt and the one corrected-verdict follow-up both carry A,
+// the last reviewed SHA, and the full verdict schema. A new nit B after A is
+// fixed is corrected to advisory in the same round — zero developer rounds.
+const FROZEN_A_FINDING = {
+  fingerprint: "a-blocker",
+  severity: "blocking" as const,
+  title: "Widget drops input",
+  rationale: "Empty input throws instead of rendering the placeholder.",
+};
+const A_RESOLVED_DISPOSITION = {
+  fingerprint: "a-blocker",
+  disposition: "resolved" as const,
+  evidence: "empty input renders the placeholder; repair.txt covers the regression test",
+};
+
+async function seedFrozenRound(issueId: string, github: GithubFn): Promise<{ firstHeadSha: string }> {
+  await advanceToReviewing(issueId, github);
+  const firstHeadSha = getIssue(issueId)!.headSha!;
+  registerEffectHandler("reviewer", (ctx) =>
+    runReviewerEffect(ctx, {
+      spawn: verdictSpawn({ verdict: "changes_requested", findings: [FROZEN_A_FINDING] }),
+      github,
+    })
+  );
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "repairing", "setup: round-1 changes_requested queues repair");
+  assert.equal(getIssue(issueId)!.currentRound, 2);
+  const repairSpawn: SpawnFn = async (input) => {
+    fs.appendFileSync(path.join(input.cwd, "repair.txt"), `repair ${input.sessionId}\n`);
+    git(input.cwd, "add", ".");
+    git(input.cwd, "-c", "user.email=agent@test", "-c", "user.name=Agent", "commit", "-q", "-m", "repair A");
+    return { exitCode: 0, transcript: "Repair conclusion: fixed A.", logPath: "/dev/null", timedOut: false };
+  };
+  registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: repairSpawn, github }));
+  await pump(1);
+  assert.equal(getIssue(issueId)!.status, "reviewing", "setup: repair hands off to round-2 review");
+  return { firstHeadSha };
+}
+
+test("NOT-1901: frozen A and the verdict schema appear on the round-2 prompt and the corrected-verdict follow-up; B corrected to advisory approves with zero developer rounds", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  const { firstHeadSha } = await seedFrozenRound(issueId, github);
+
+  const prompts: string[] = [];
+  let turn = 0;
+  const spawn: ReviewerSpawnFn = async (input) => {
+    prompts.push(input.prompt);
+    turn += 1;
+    const { baseSha, headSha } = shasFromPrompt(input.prompt);
+    if (turn === 1) {
+      // Round-2 first turn: A fixed (dispositioned), but a brand-new nit B
+      // raised as blocking with no regression/mandatory-gate evidence.
+      return {
+        exitCode: 0,
+        timedOut: false,
+        logPath: "/dev/null",
+        transcript: reviewerTranscript({
+          baseSha,
+          headSha,
+          verdict: "changes_requested",
+          frozenDispositions: [A_RESOLVED_DISPOSITION],
+          findings: [{ fingerprint: "b-nit", severity: "blocking", title: "Rename variable", rationale: "nicer name please" }],
+        }),
+      };
+    }
+    // Corrected verdict: explicit valid approval on the current head, B advisory.
+    return {
+      exitCode: 0,
+      timedOut: false,
+      logPath: "/dev/null",
+      transcript: reviewerTranscript({
+        baseSha,
+        headSha,
+        verdict: "approved",
+        frozenDispositions: [A_RESOLVED_DISPOSITION],
+        findings: [{ fingerprint: "b-nit", severity: "non_blocking", title: "Rename variable", rationale: "nicer name please" }],
+      }),
+    };
+  };
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "final_review", "corrected approval on round two reaches final review");
+  assert.equal(issue.currentRound, 2, "no further developer round was spent");
+  assert.equal(
+    listWorkItemsForIssue(issueId).filter((i) => i.kind === "developer" && i.round > 2).length,
+    0,
+    "zero developer rounds beyond the A repair"
+  );
+  assert.equal(prompts.length, 2, "round-2 turn plus exactly one corrected-verdict follow-up");
+  for (const [label, prompt] of [["round-2 initial", prompts[0]!], ["corrected follow-up", prompts[1]!]] as const) {
+    assert.match(prompt, /`a-blocker`/, `${label}: frozen fingerprint A shown`);
+    assert.match(prompt, /Widget drops input/, `${label}: frozen requirement A shown`);
+    assert.ok(prompt.includes(firstHeadSha), `${label}: last reviewed SHA shown`);
+    assert.match(prompt, /"frozenDispositions"/, `${label}: verdict schema reused`);
+    assert.match(prompt, /"diffEvidence"/, `${label}: regression evidence fields in schema`);
+  }
+  assert.match(prompts[1]!, /corrected/i, "follow-up is the corrected-verdict request");
+  const findings = listFindingsForIssue(issueId);
+  const a = findings.find((f) => f.fingerprint === "a-blocker")!;
+  const b = findings.find((f) => f.fingerprint === "b-nit")!;
+  assert.equal(a.status, "resolved", "A resolved by the valid approval");
+  assert.equal(b.severity, "non_blocking", "B stays visible as advisory, never blocking");
+  assert.equal(github.publishCallCount(), 2, "round-1 changes and round-2 approval published; the contradictory verdict never published");
+});
+
+test("NOT-1901: a corrected verdict that stays contradictory fails closed as session_failed — no approval synthesized, freeze not reset", async () => {
+  const issueId = await makeIssue();
+  const github = fakeGithub();
+  await seedFrozenRound(issueId, github);
+
+  const outcomes: unknown[] = [];
+  const spawn: ReviewerSpawnFn = async (input) => {
+    const { baseSha, headSha } = shasFromPrompt(input.prompt);
+    return {
+      exitCode: 0,
+      timedOut: false,
+      logPath: "/dev/null",
+      transcript: reviewerTranscript({
+        baseSha,
+        headSha,
+        verdict: "changes_requested",
+        frozenDispositions: [A_RESOLVED_DISPOSITION],
+        findings: [{ fingerprint: "b-nit", severity: "blocking", title: "Rename variable", rationale: "nicer name please" }],
+      }),
+    };
+  };
+  registerEffectHandler("reviewer", async (ctx) => {
+    const outcome = await runReviewerEffect(ctx, { spawn, github });
+    outcomes.push(outcome);
+    return outcome;
+  });
+  await pump(1);
+
+  const failed = outcomes.find((o) => (o as { kind?: string }).kind === "session_failed") as { reason?: string } | undefined;
+  assert.ok(failed, "repeated contradiction ends as session_failed (existing invalid-review handling)");
+  assert.match(failed!.reason ?? "", /reviewer_contradictory_verdict/);
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "reviewing", "no approval synthesized and no developer round spent");
+  assert.equal(issue.currentRound, 2);
+  assert.equal(github.publishCallCount(), 1, "only the round-1 verdict was ever published");
+  assert.ok(
+    listWorkItemsForIssue(issueId).some((i) => i.kind === "reviewer" && i.status === "pending"),
+    "the invalid verdict re-queues the reviewer; the frozen set (from persisted reviews) is unchanged"
+  );
+});
+
+test("NOT-1901: the verdict follow-up prompt reuses the JSON verdict schema and shows the frozen set", () => {
+  const prompt = buildReviewerVerdictFollowUpPrompt({
+    baseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    priorTranscript: "prose without a verdict",
+    frozenBlockers: [{ ...FROZEN_A_FINDING, firstHeadSha: "c".repeat(40), firstRound: 1 }],
+    lastReviewedSha: "c".repeat(40),
+  });
+  assert.match(prompt, /"baseSha" to exactly "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
+  assert.match(prompt, /"headSha" to exactly "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/);
+  assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
+  assert.match(prompt, /`a-blocker`/);
+  assert.ok(prompt.includes("c".repeat(40)), "last reviewed SHA shown");
 });

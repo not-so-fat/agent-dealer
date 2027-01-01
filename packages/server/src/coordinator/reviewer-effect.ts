@@ -26,7 +26,7 @@ import type { EffectContext } from "./effect-registry.js";
 import { REVIEWER_NO_VERDICT_REASON, type ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, redFirstGateApplies, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
+import { buildReviewerPrompt, frozenBlockersSection, redFirstGateApplies, REVIEWER_VERDICT_SCHEMA, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
   collectStagedVisualInputFiles,
@@ -62,10 +62,14 @@ import {
   incompleteReviewReason,
   parseReviewerResult,
   normalizeReviewerResult,
+  REVIEWER_CONTRADICTORY_VERDICT_REASON,
+  validateFrozenReview,
   ReviewerResult as ReviewerResultSchema,
+  type FrozenBlocker,
   type ReviewerResult,
   type ReviewerVerdict,
 } from "./reviewer-result.js";
+import { frozenStateFromEvents } from "./review-freeze.js";
 import { renderReviewScopeDisclosure } from "./review-scope.js";
 import {
   createRoleWorktree,
@@ -92,6 +96,7 @@ import {
 } from "../repository/worker-sessions.js";
 import { sessionIdleTimeoutMs } from "./session-timeouts.js";
 import { getWorkItem } from "../repository/work-items.js";
+import { listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 import { listFindingsForIssue } from "../repository/findings.js";
 import { createIssueArtifact, latestIssueArtifact } from "../repository/artifacts.js";
 import { recordUsageEvent } from "../repository/usage-events.js";
@@ -617,6 +622,16 @@ function renderReviewBody(result: ReviewerResult, marker: string, changedFiles: 
       lines.push(`- [${f.severity}] ${f.title}${loc}: ${f.rationale}`);
     }
   }
+  // NOT-1901: the frozen-set dispositions ride with the published review so
+  // the original blockers' resolution evidence is visible on the PR.
+  if (result.frozenDispositions?.length) {
+    lines.push(``, `**Frozen blocker dispositions**`);
+    for (const d of result.frozenDispositions) {
+      lines.push(
+        `- [${d.disposition}] ${d.fingerprint}: ${d.evidence}${d.failedBehavior ? ` Failed behavior: ${d.failedBehavior}` : ""}`
+      );
+    }
+  }
   if (result.risks.length) {
     lines.push(``, `**Risks**`, ...result.risks.map((r) => `- ${r}`));
   }
@@ -646,19 +661,29 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
   baseSha: string;
   headSha: string;
   priorTranscript: string;
+  /** NOT-1901: frozen set shown on the follow-up too (same schema, same set). */
+  frozenBlockers?: readonly FrozenBlocker[] | null;
+  lastReviewedSha?: string | null;
+  /** NOT-1901: when set, this follow-up is the corrected-verdict request and names why the prior verdict was rejected. */
+  correctionReason?: string;
 }): string {
   const prior = opts.priorTranscript.slice(-6000);
-  return [
-    `Your previous review turn ended without the required JSON verdict.`,
+  const lines = [
+    opts.correctionReason
+      ? `Your previous review turn returned a contradictory verdict for this same revision: ${opts.correctionReason}. This is the one corrected-verdict request on the same head — do not re-review from scratch and do not create a plan. Return one valid corrected verdict based on the work you already did.`
+      : `Your previous review turn ended without the required JSON verdict.`,
     `Do not re-review from scratch and do not create a plan. Based on the work you already did, end this turn with exactly one JSON verdict object for the same revision:`,
     ``,
     `Set "baseSha" to exactly "${opts.baseSha}" and "headSha" to exactly "${opts.headSha}".`,
-    `The JSON object must carry: verdict ("approved" | "changes_requested" | "escalated"), baseSha, headSha, acceptanceCriteriaAssessment, evidenceAssessment, findings, and risks — the same reviewer verdict shape as the original task.`,
+    `The JSON object must match the reviewer verdict schema reused on every reviewer turn:`,
+    REVIEWER_VERDICT_SCHEMA,
     `Reply with the JSON verdict only.`,
-    ``,
-    `## Your previous turn's output (bounded tail)`,
-    prior,
-  ].join("\n");
+  ];
+  if (opts.frozenBlockers?.length) {
+    lines.push(``, ...frozenBlockersSection(opts.frozenBlockers, opts.lastReviewedSha));
+  }
+  lines.push(``, `## Your previous turn's output (bounded tail)`, prior);
+  return lines.join("\n");
 }
 
 export async function runReviewerEffect(
@@ -700,6 +725,8 @@ export async function runReviewerEffect(
 
   let payload: {
     inputSha?: string | null;
+    /** NOT-1901: this attempt is the one corrected-verdict request after a contradictory verdict. */
+    reviewerCorrectedVerdict?: boolean;
     /** NOT-1302: recovery resume of a succeeded Runner job — adopt, don't resubmit. */
     runnerResume?: { jobId: string; cursor?: number | null; priorLogPath?: string | null; sawQueued?: boolean } | null;
   } = {};
@@ -957,6 +984,10 @@ export async function runReviewerEffect(
     const openFindings = listFindingsForIssue(issue.id).filter(
       (f) => f.status === "open" || f.status === "recurring"
     );
+    // NOT-1901: recover the frozen first-blocking set from this instance's
+    // persisted reviews — identical after a restart or a reviewer change,
+    // and untouched by any invalid response (never persisted as a review).
+    const frozenState = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
     const guidance = guidanceForNextSession(issue.id, sessionId);
     // NOT-314: the frozen snapshot's operator criteria — the reviewer must not
     // treat missing operator evidence as a defect (Dealer gates the merge), but
@@ -1063,6 +1094,11 @@ export async function runReviewerEffect(
       // NOT-1548: cursor_local reviewers get the no-plan instruction in
       // their prompt (see prompts.ts); every other runtime is unchanged.
       runtime,
+      // NOT-1901: frozen set + last reviewed SHA on initial and retry turns
+      // alike; a corrected-verdict retry says so explicitly.
+      frozenBlockers: frozenState.blockers.length ? frozenState.blockers : undefined,
+      lastReviewedSha: frozenState.lastReviewedSha,
+      correctedVerdict: payload.reviewerCorrectedVerdict === true,
     });
 
     // NOT-83 review finding — see developer-effect.ts's identical check for the full
@@ -1342,6 +1378,8 @@ export async function runReviewerEffect(
             baseSha,
             headSha,
             priorTranscript: spawned.transcript,
+            frozenBlockers: frozenState.blockers.length ? frozenState.blockers : undefined,
+            lastReviewedSha: frozenState.lastReviewedSha,
           }),
           logPath: followUpLogPath,
           runnerJobId: null,
@@ -1403,6 +1441,95 @@ export async function runReviewerEffect(
     if (parsed.baseSha !== baseSha || parsed.headSha !== headSha) {
       await bestEffortRemove(repoPath, worktreePath);
       return { kind: "session_failed" };
+    }
+
+    // NOT-1901: a verdict against a frozen set must disposition every
+    // original blocker with evidence on this exact base/head. A
+    // contradictory verdict gets exactly one corrected-verdict request on
+    // the same head (same schema, same frozen set); if it stays
+    // contradictory the attempt fails closed through the existing
+    // invalid-review handling (session_failed, bounded infra retry) —
+    // approval is never synthesized and no developer round is spent on
+    // unsupported findings. Incomplete/bootstrap reports and genuine
+    // escalations keep their existing routes.
+    if (
+      frozenState.blockers.length > 0 &&
+      !incompleteReviewReason(parsed) &&
+      normalizeReviewerResult(parsed).verdict !== "escalated"
+    ) {
+      const validation = validateFrozenReview(parsed, frozenState.blockers, { baseSha, headSha });
+      if (!validation.valid) {
+        const correctionReason = validation.reasons.join("; ");
+        const correctedLogPath = reviewerSessionLogPath(`${sessionId}-corrected-verdict`);
+        let correctedSpawned: Awaited<ReturnType<typeof deps.spawn>> | null = null;
+        try {
+          correctedSpawned = await deps.spawn({
+            ...spawnInput,
+            sessionId: `${sessionId}-corrected-verdict`,
+            prompt: buildReviewerVerdictFollowUpPrompt({
+              baseSha,
+              headSha,
+              priorTranscript: JSON.stringify(parsed),
+              frozenBlockers: frozenState.blockers,
+              lastReviewedSha: frozenState.lastReviewedSha,
+              correctionReason,
+            }),
+            logPath: correctedLogPath,
+            runnerJobId: null,
+            runnerCursor: null,
+            runnerPriorLogPath: null,
+            runnerSawQueued: null,
+            onSpawn: undefined,
+          });
+        } catch {
+          correctedSpawned = null;
+        } finally {
+          flushSessionActivity({
+            issueId: issue.id,
+            role: "reviewer",
+            round,
+            logPath: correctedLogPath,
+            workerSessionId: sessionId,
+          });
+        }
+        const corrected =
+          correctedSpawned && !correctedSpawned.timedOut && correctedSpawned.exitCode === 0
+            ? parseReviewerResult(correctedSpawned.transcript)
+            : null;
+        if (correctedSpawned) {
+          recordUsageEvent({
+            issueId: issue.id,
+            workerSessionId: sessionId,
+            role: "reviewer",
+            runtime,
+            durationMs: Date.now() - spawnStartedAt,
+            ...extractSpawnUsage(correctedSpawned.logPath, runtime, agentModel),
+          });
+          createIssueArtifact({
+            issueId: issue.id,
+            workerSessionId: sessionId,
+            kind: "reviewer_transcript",
+            author: "system",
+            blobPath: correctedSpawned.logPath,
+          });
+        }
+        const correctedValid =
+          corrected !== null &&
+          corrected.baseSha === baseSha &&
+          corrected.headSha === headSha &&
+          !incompleteReviewReason(corrected) &&
+          (normalizeReviewerResult(corrected).verdict === "escalated" ||
+            validateFrozenReview(corrected, frozenState.blockers, { baseSha, headSha }).valid);
+        if (!correctedValid) {
+          await bestEffortRemove(repoPath, worktreePath);
+          return {
+            kind: "session_failed",
+            reason: `${REVIEWER_CONTRADICTORY_VERDICT_REASON}: verdict stayed contradictory after one corrected-verdict request on the same head: ${correctionReason}`,
+          };
+        }
+        markReviewerVerdict();
+        parsed = corrected;
+      }
     }
     result = parsed;
 
