@@ -5,14 +5,26 @@
 // ticket registers. Workflow code resolves the source here and asks it for
 // linking decisions; it never names a tracker itself.
 import { externalIssueBranchName } from "@agent-dealer/shared";
-import { linearGraphqlRequest } from "../adapters/linear-graphql.js";
+import { fetchLinearBlockers, type LinearBlockerNode } from "../adapters/linear-inbox.js";
+import {
+  LinearApiKeyMissingError,
+  LinearHttpError,
+  linearGraphqlRequest,
+} from "../adapters/linear-graphql.js";
 import {
   postLinearIssueComment,
   resolveCompletedStateId,
   setLinearIssueState,
 } from "../adapters/linear-sync.js";
 import { getLinearIntakeConfig } from "../repository/intake-settings.js";
-import type { TicketLink, TicketLinkPass, TicketLinkTicket, TicketSource } from "./types.js";
+import {
+  TicketSourceError,
+  type Blocker,
+  type TicketLink,
+  type TicketLinkPass,
+  type TicketLinkTicket,
+  type TicketSource,
+} from "./types.js";
 
 /**
  * The default linking convention for a tracker Dealer does not call (and
@@ -51,9 +63,130 @@ export function keyPrefixedLink(ticket: TicketLinkTicket, pass: TicketLinkPass):
  * pre-empting that read with a conventional seed. Linear needs no closing
  * line: it links/closes via its own branch-name integration.
  */
+const LINEAR_SOURCE_KIND = "linear";
+
+/**
+ * Deadline for one batched Linear blocker read. The coordinator wraps the
+ * call in its own (test-configurable) budget timer as well; this bounds the
+ * underlying requests so a timed-out tick does not leave paging running in
+ * the background.
+ */
+const LINEAR_BLOCKER_FETCH_TIMEOUT_MS = 1_500;
+
+const LINEAR_ISSUE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** True for a Linear issue UUID — the only form Linear's `issues(filter: { id: { in } })` accepts. */
+export function isLinearIssueUuid(id: string): boolean {
+  return LINEAR_ISSUE_UUID.test(id);
+}
+
+/**
+ * Test seam (driven from `coordinator/dependencies.ts`): replaces only the
+ * Linear call inside {@link linearTicketSource}`.blockers`, keeping every
+ * other policy (cache, backoff, timeouts, error wording) on the real path.
+ * Errors from the override propagate unchanged — it *is* the call.
+ */
+let linearBlockerFetchOverride: ((ids: string[]) => Promise<Map<string, LinearBlockerNode[]>>) | null =
+  null;
+
+export function setLinearBlockerFetchOverrideForTests(
+  fetcher: ((ids: string[]) => Promise<Map<string, LinearBlockerNode[]>>) | null
+): void {
+  linearBlockerFetchOverride = fetcher;
+}
+
+function stampLinearBlockers(
+  fetched: Map<string, LinearBlockerNode[]>
+): Map<string, Blocker[]> {
+  return new Map(
+    [...fetched].map(([id, blockers]) => [
+      id,
+      blockers.map((blocker) => ({ ...blocker, sourceKind: LINEAR_SOURCE_KIND })),
+    ])
+  );
+}
+
+/** True for an abort/timeout rejection (`AbortSignal.timeout()` → a `TimeoutError` DOMException). */
+function isTimeoutFailure(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    ((err as { name: unknown }).name === "TimeoutError" ||
+      (err as { name: unknown }).name === "AbortError")
+  );
+}
+
+/** Normalize a Linear failure to the contract error, preserving what operator wording needs. */
+function toLinearTicketSourceError(err: unknown): TicketSourceError {
+  if (err instanceof TicketSourceError) return err;
+  if (err instanceof LinearApiKeyMissingError) {
+    return new TicketSourceError({ kind: LINEAR_SOURCE_KIND, code: "not_configured", message: err.message });
+  }
+  if (err instanceof LinearHttpError) {
+    const remaining = err.rateLimit.requestsRemaining;
+    const requestsRemaining =
+      remaining != null && Number.isFinite(Number(remaining)) ? Number(remaining) : undefined;
+    return new TicketSourceError({
+      kind: LINEAR_SOURCE_KIND,
+      code:
+        err.retryAfterMs != null || err.status === 429
+          ? "rate_limited"
+          : err.status === 401 || err.status === 403
+            ? "unauthorized"
+            : "unavailable",
+      message: err.message,
+      status: err.status,
+      retryAfterMs: err.retryAfterMs ?? undefined,
+      requestsRemaining,
+    });
+  }
+  if (isTimeoutFailure(err)) {
+    // Keep the timeout distinguishable through the contract: wrapping it as
+    // a generic "unavailable" would lose the name the coordinator's wording
+    // keys off and degrade "Linear timed out" to "Linear fetch failed".
+    return new TicketSourceError({
+      kind: LINEAR_SOURCE_KIND,
+      code: "timeout",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return new TicketSourceError({
+    kind: LINEAR_SOURCE_KIND,
+    code: "unavailable",
+    message: err instanceof Error ? err.message : String(err),
+  });
+}
+
+/**
+ * Linear's declared-blocker read. Linear validates every value in the
+ * batch's `id: { in: $ids }` filter and rejects the *whole* request when one
+ * is not a UUID, so malformed ids are never sent: like any id Linear does
+ * not return they stay out of the result (unknown → fail closed for that
+ * entry only), and with nothing valid left no request is made at all. This
+ * filter is Linear's own — the shared path must never apply it to another
+ * tracker's ids. Ids Linear does not return stay absent from the map.
+ */
+async function linearBlockers(ids: string[]): Promise<Map<string, Blocker[]>> {
+  if (linearBlockerFetchOverride) {
+    return stampLinearBlockers(await linearBlockerFetchOverride(ids));
+  }
+  const valid = ids.filter(isLinearIssueUuid);
+  if (valid.length === 0) return new Map();
+  try {
+    const fetched = await fetchLinearBlockers(valid, {
+      timeoutMs: LINEAR_BLOCKER_FETCH_TIMEOUT_MS,
+    });
+    return stampLinearBlockers(fetched);
+  } catch (err) {
+    throw toLinearTicketSourceError(err);
+  }
+}
+
 const linearTicketSource: TicketSource = {
-  kind: "linear",
+  kind: LINEAR_SOURCE_KIND,
   displayName: "Linear",
+  blockers: linearBlockers,
   link(ticket, pass) {
     if (pass.prior > 0) return { branchName: `issue-${ticket.issueId}`, closingLine: null };
     const branchName = ticket.branchName?.trim();
@@ -147,10 +280,30 @@ const externalTicketSource: TicketSource = {
   },
 };
 
-const REGISTRY: ReadonlyMap<string, TicketSource> = new Map([
+const REGISTRY: Map<string, TicketSource> = new Map([
   [linearTicketSource.kind, linearTicketSource],
   [externalTicketSource.kind, externalTicketSource],
 ]);
+
+/**
+ * Register (or replace) the implementation for a stored `issue.source`.
+ * Production sources are the two built in above; this exists so a later
+ * tracker — and tests proving source isolation with a fake one — can plug
+ * in without touching the registry's own entries.
+ */
+export function registerTicketSource(source: TicketSource): void {
+  REGISTRY.set(source.kind, source);
+}
+
+/** Remove a registered implementation (test cleanup for {@link registerTicketSource}). */
+export function unregisterTicketSource(kind: string): void {
+  REGISTRY.delete(kind);
+}
+
+/** Every registered source kind, in registration order. */
+export function ticketSourceKinds(): string[] {
+  return [...REGISTRY.keys()];
+}
 
 /**
  * The implementation for a stored `issue.source`, or `undefined` when Dealer

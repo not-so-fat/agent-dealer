@@ -49,7 +49,8 @@ import {
 } from "./commands.js";
 import {
   blockerSnapshotFor,
-  blockerUnavailableReason,
+  blockersForIssue,
+  blockerUnavailableReasonForSource,
   cachedBlockersFor,
   closedBlockerPassesNeedingMergeRecheck,
   deadBlockers,
@@ -510,8 +511,6 @@ export type EligibilityResult = { ok: true } | { ok: false; reason: string };
 export type EligibilityContext = {
   deckOnline: boolean;
   blockers: BlockerSnapshot;
-  /** NOT-158: operator-facing cause when a Linear-sourced issue has no blocker snapshot. */
-  blockersUnavailableReason?: string;
   /**
    * NOT-1816: Linear ids of closed blockers whose linked PR this tick's
    * external-merge recheck confirmed MERGED. Absent (custom test rules) reads
@@ -867,7 +866,7 @@ export function ensureDeadBlockerAction(
   externallyMergedBlockerIds: ReadonlySet<string> = NO_EXTERNALLY_MERGED_BLOCKERS
 ): void {
   if (!isDependencyTracked(issue)) return;
-  const snapshot = blockers.get(issue.externalId);
+  const snapshot = blockersForIssue(blockers, issue);
   if (!snapshot) return;
   const dead = deadBlockers(snapshot, { externallyMergedBlockerIds });
   const open = findOpenHumanAction(issue.id, "blocked_by_closed_blocker");
@@ -936,7 +935,7 @@ function blockerRefreshIdsForAdmission(issues: Issue[]): ReadonlySet<string> {
       refresh.add(issue.externalId);
       continue;
     }
-    const cached = cachedBlockersFor(issue.externalId);
+    const cached = cachedBlockersFor(issue.externalId, issue.source);
     if (cached && deadBlockers(cached).length > 0) refresh.add(issue.externalId);
   }
   return refresh;
@@ -983,9 +982,17 @@ async function reconcileOpenDeadBlockerWarningsOutsideQueue(): Promise<void> {
 
 function blockedByDependency(issue: Issue, ctx: EligibilityContext): EligibilityResult {
   if (!isDependencyTracked(issue)) return { ok: true };
-  const blockers = ctx.blockers.get(issue.externalId);
+  const blockers = blockersForIssue(ctx.blockers, issue);
   // Absent means unknown, not unblocked (see BlockerSnapshot) — park until the next fetch.
-  if (!blockers) return { ok: false, reason: ctx.blockersUnavailableReason ?? DEPENDENCY_STATE_UNAVAILABLE };
+  // The reason is scoped to this issue's source: another source's recorded
+  // failure must never be shown for this issue, so there is no
+  // cross-source fallback here (the context carries no shared reason).
+  if (!blockers)
+    return {
+      ok: false,
+      reason:
+        blockerUnavailableReasonForSource(issue.source) ?? DEPENDENCY_STATE_UNAVAILABLE,
+    };
   const reason = unsatisfiedBlockerReason(blockers, {
     externallyMergedBlockerIds: ctx.externallyMergedBlockerIds ?? NO_EXTERNALLY_MERGED_BLOCKERS,
   });
@@ -1111,7 +1118,7 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       if (issue) ensureDeadBlockerAction(issue, fullBlockers, fullExternallyMerged);
       let blockedByIds: string[] = [];
       if (issue && isDependencyTracked(issue)) {
-        const snapshot = fullBlockers.get(issue.externalId);
+        const snapshot = blockersForIssue(fullBlockers, issue);
         // Missing snapshot means unknown, not unblocked — but when full the slot part
         // is the durable evidence; the unavailable diagnostic surfaces once a slot frees.
         if (snapshot) {
@@ -1158,7 +1165,8 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
   const ctx: EligibilityContext = {
     deckOnline,
     blockers,
-    blockersUnavailableReason: blockerUnavailableReason(),
+    // No shared blockersUnavailableReason: the queue can span sources, and
+    // blockedByDependency reads the reason scoped to each issue's source.
     externallyMergedBlockerIds,
   };
 
@@ -1465,7 +1473,7 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
     const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     let blockedByIds: string[] = [];
     if (isDependencyTracked(issue)) {
-      const snapshot = fullBlockers.get(issue.externalId);
+      const snapshot = blockersForIssue(fullBlockers, issue);
       if (snapshot) {
         blockedByIds = unsatisfiedBlockerIds(snapshot, {
           externallyMergedBlockerIds: fullExternallyMerged,
@@ -1484,7 +1492,6 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
   const eligibility = await evaluateEligibility(issue, {
     deckOnline,
     blockers,
-    blockersUnavailableReason: blockerUnavailableReason(),
     externallyMergedBlockerIds,
   });
   if (!eligibility.ok) return { state: "refused", reason: eligibility.reason };
@@ -1553,7 +1560,7 @@ export async function refreshQueueWaitReasonForIssue(
     const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     let blockedByIds: string[] = [];
     if (isDependencyTracked(issue)) {
-      const snapshot = fullBlockers.get(issue.externalId);
+      const snapshot = blockersForIssue(fullBlockers, issue);
       if (snapshot) {
         blockedByIds = unsatisfiedBlockerIds(snapshot, {
           externallyMergedBlockerIds: fullExternallyMerged,
@@ -1571,7 +1578,6 @@ export async function refreshQueueWaitReasonForIssue(
   const eligibility = await evaluateEligibility(issue, {
     deckOnline,
     blockers,
-    blockersUnavailableReason: blockerUnavailableReason(),
     externallyMergedBlockerIds: await externallyMergedBlockerIdsForSnapshots([blockers]),
   });
   setQueueWaitReason(entry.id, eligibility.ok ? null : eligibility.reason);
