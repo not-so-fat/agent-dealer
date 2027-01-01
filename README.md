@@ -17,17 +17,17 @@ Your calendar is full; your backlog does not care. Small, well-specified issues 
 
 **Follow the pull request.** Review the diff, check CI results and see which findings went back to the developer for repair.
 
-**You are asked only for real decisions.** Missing acceptance criteria, a policy escalation, an exhausted retry budget, a final review when auto-merge is off — these become human actions, surfaced at the top of the Issues home with the exact choices the server will accept.
+**You are asked only for real decisions.** Missing acceptance criteria, a policy escalation, an exhausted retry budget, a final review when auto-merge is off — these become human actions, surfaced at the top of the Issues home with the exact choices the server will accept. What each [human-action type](CONTEXT.md#human-action-types) means and who acts first is defined in [CONTEXT.md](CONTEXT.md#human-action-types).
 
 **Look back at a decision.** Open the issue timeline to see the review findings, evidence and approval history.
 
 ## How it works
 
 1. **File** — new issue from Linear (lookup or inbox) or by hand: repo, base branch, acceptance criteria, developer + reviewer agents, and auto-merge (on by default for every surface — web, API, CLI, agents; opt out with `autoMerge: false` / `--no-auto-merge` to keep final human review)
-2. **Admission** — the issue queues; the coordinator admits the head entry when a slot is free and shows the wait reason when it cannot
+2. **Admission** — the issue queues (see [queued](CONTEXT.md#queued) in CONTEXT.md); the coordinator admits the head entry when a slot is free and shows the wait reason when it cannot
 3. **Develop** — a worker session runs the coding CLI in a dedicated worktree, pushes a branch, and opens a PR
 4. **Review** — a read-only reviewer session assesses the diff against the acceptance criteria and returns findings; changes route back to the developer
-5. **Finish** — approve → auto-merge (the default), or, for an issue that opted out, park a final-review human action for you; blockers become human actions on the Issues home
+5. **Finish** — approve → auto-merge (the default), or, for an issue that opted out, park a final-review human action for you (see [hold](CONTEXT.md#hold) and [human-action types](CONTEXT.md#human-action-types) in CONTEXT.md); blockers become human actions on the Issues home
 
 Developer and reviewer workers require [Agent Deck](https://github.com/not-so-fat/agent-deck). Both profiles must have a `deckId`. If Agent Deck is unreachable, Dealer defers the launch. See the [agent-operated Dev-review guide](docs/AGENT_OPERATED_DEV_REVIEW.md) for profile setup and an end-to-end CLI walkthrough.
 
@@ -94,7 +94,7 @@ See [agent profiles](docs/AGENT_PROFILES.md) for session configuration and
 
 `mcp__agent-deck__call_service_tool` — the outbound write tool — is denied unless the profile's permission policy grants outbound mutation, and can never be granted to a reviewer. An agent profile may only *tighten* its role's ceiling, never loosen it.
 
-**You gate what matters:** acceptance criteria before a workflow starts, a final review before done on issues created with auto-merge off (an explicit opt-out — omitting the choice means auto-merge), and every human action the workflow raises.
+**You gate what matters:** acceptance criteria before a workflow starts, a final review before done on issues created with auto-merge off (an explicit opt-out — omitting the choice means auto-merge), and every human action the workflow raises (see [issue statuses](CONTEXT.md#issue-statuses) and [human-action types](CONTEXT.md#human-action-types) in CONTEXT.md for what each means and who acts first).
 
 ---
 
