@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.13.4 — 2026-12-31
+
+Developer prompts no longer name the coordinator headless-shell path, so claude_code developers start
+
+### Changes
+
+- agent-dealer: Resolve the headless shell on the node, not in developer prompts (#492)
+
 ## 1.13.3 — 2026-12-31
 
 Agent branches: no conflict-marker main merges, resume salvage of stale or ahead developer worktrees, builder screenshots, and a kept operator merge choice
