@@ -1946,6 +1946,8 @@ test("NOT-1939: initial and retry reviewer prompts show frozen criteria to cite 
     buildReviewerPrompt({ ...reviewerBase, taskSnapshot: snapshot, round: 2, changedFiles: ["src/widget.ts"] }),
   ]) {
     assert.match(prompt, /criterionRef/);
+    assert.match(prompt, /exact text only/);
+    assert.match(prompt, /live run logs/);
     assert.match(prompt, /Fixture tests replay the review-round routing shape/);
     assert.match(prompt, /visual QA: not run/);
     assert.match(prompt, /non_blocking/);
@@ -1963,6 +1965,8 @@ test("NOT-1939: verdict follow-up prompt shows frozen criteria to cite and visua
     visualReviewRequired: false,
   } as never);
   assert.match(prompt, /criterionRef/);
+  assert.match(prompt, /exact text only/);
+  assert.match(prompt, /live run logs/);
   assert.match(prompt, /Fixture tests replay the review-round routing shape/);
   assert.match(prompt, /visual QA: not run/);
   assert.match(prompt, /missing rendered evidence is advice/i);

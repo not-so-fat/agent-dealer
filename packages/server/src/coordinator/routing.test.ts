@@ -24,7 +24,7 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
-import { demoteUntracedBlockingFindings, parseReviewerResult, type BlockingTraceContext, type ReviewerResult } from "./reviewer-result.js";
+import { deriveFrozenBlockersFromReviews, parseReviewerResult, type BlockingTraceContext, type ReviewerResult } from "./reviewer-result.js";
 import { extractOperatorCriteria } from "./operator-criteria.js";
 import { projectReviewerRoute } from "./projection.js";
 
@@ -2148,9 +2148,46 @@ test("NOT-1939 replay: only blocking finding asks for rendered screenshots the [
     title: "Missing real rendered Orca Sessions screenshots",
     rationale: "Provide real rendered screenshots; synthetic screenshot pages are not evidence.",
   }]);
-  const demoted = demoteUntracedBlockingFindings((outcome as { result: ReviewerResult }).result, NOT1939_TRACE);
-  assert.equal(demoted.findings[0]?.severity, "non_blocking", "the finding is recorded non_blocking");
-  assert.equal(demoted.verdict, "approved");
+  // Severity via the pre-existing freeze entry point: an advisory finding
+  // is never frozen (recorded non_blocking), a blocking one would be.
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
+    NOT1939_TRACE
+  );
+  assert.deepEqual(frozen.blockers, [], "the finding is recorded non_blocking (never frozen)");
+  assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
+    "approved outcome with zero further developer rounds");
+});
+
+test("NOT-1939 repair: only blocking finding asks for live Orca run logs (no visual words) — advisory, zero developer rounds, approved", () => {
+  const outcome = not1939Verdict([{
+    fingerprint: "live-orca-run-logs-missing",
+    severity: "blocking",
+    title: "Provide live Orca run logs",
+    rationale: "Provide live Orca run logs from a live Sessions run.",
+  }]);
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
+    NOT1939_TRACE
+  );
+  assert.deepEqual(frozen.blockers, [], "the logs request is recorded non_blocking (never frozen)");
+  assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
+    "approved outcome with zero further developer rounds");
+});
+
+test("NOT-1939 repair: a criterionRef appending a screenshot demand to a frozen criterion starts no developer round", () => {
+  const outcome = not1939Verdict([{
+    fingerprint: "fixture-plus-screenshots",
+    severity: "blocking",
+    title: "Fixture replay plus screenshots",
+    rationale: "Provide screenshots alongside the fixture replay.",
+    criterionRef: `${NOT1939_AGENT_CRITERION}; provide screenshots`,
+  }]);
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
+    NOT1939_TRACE
+  );
+  assert.deepEqual(frozen.blockers, [], "the appended-demand reference traces nothing");
   assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
     "approved outcome with zero further developer rounds");
 });
@@ -2163,8 +2200,11 @@ test("NOT-1939: an evidence request behind an [operator] criterion is advisory a
     rationale: "Provide the recording as evidence for the operator-verified result.",
     criterionRef: NOT1939_OPERATOR_CRITERION,
   }]);
-  const demoted = demoteUntracedBlockingFindings((outcome as { result: ReviewerResult }).result, NOT1939_TRACE);
-  assert.equal(demoted.findings[0]?.severity, "non_blocking");
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
+    NOT1939_TRACE
+  );
+  assert.deepEqual(frozen.blockers, [], "gate-owned evidence is recorded non_blocking (never frozen)");
   assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
     "no developer round starts for gate-owned evidence");
   // The operator_verification gate source is untouched: the [operator]
@@ -2181,7 +2221,11 @@ test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion st
     rationale: "The replayed fixture test fails against the frozen criterion.",
     criterionRef: NOT1939_AGENT_CRITERION,
   }]);
-  const demoted = demoteUntracedBlockingFindings((outcome as { result: ReviewerResult }).result, NOT1939_TRACE);
-  assert.equal(demoted.findings[0]?.severity, "blocking");
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
+    NOT1939_TRACE
+  );
+  assert.deepEqual(frozen.blockers.map((b) => b.fingerprint), ["fixture-replay-fails"],
+    "a finding tied to a failing frozen [agent] criterion stays blocking");
   assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "retry_developer_with_findings" });
 });

@@ -3,7 +3,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   deriveFrozenBlockersFromReviews,
-  demoteUntracedBlockingFindings,
   parseReviewerResult,
   validateFrozenReview,
   type BlockingTraceContext,
@@ -173,10 +172,75 @@ test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion st
 });
 
 test("NOT-1939: demoteUntracedBlockingFindings turns the only screenshot blocker advisory and approves", () => {
-  const demoted = demoteUntracedBlockingFindings(resultWith({ findings: [screenshotFinding] }), TRACE);
-  assert.equal(demoted.verdict, "approved");
-  assert.equal(demoted.findings[0]?.severity, "non_blocking");
-  assert.equal(demoted.findings[0]?.fingerprint, screenshotFinding.fingerprint);
+  // Exercised through the pre-existing validation entry point (not the new
+  // demote helper) so this case fails on its assertion against pre-fix
+  // code: with no frozen set, the screenshot finding must be advisory.
+  const validation = validateFrozenReview(resultWith({ findings: [screenshotFinding] }), [], {}, TRACE);
+  assert.equal(validation.valid, true, validation.reasons.join("; "));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
+  assert.ok(validation.advisoryFingerprints.includes(screenshotFinding.fingerprint));
+});
+
+test("NOT-1939 repair: an untraced request for live run logs (no visual words) is never frozen", () => {
+  const logsFinding = {
+    fingerprint: "live-orca-run-logs-missing",
+    severity: "blocking" as const,
+    title: "Provide live Orca run logs",
+    rationale: "Provide live Orca run logs from a live Sessions run; the frozen fixture criteria require none.",
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [logsFinding] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers, []);
+  const validation = validateFrozenReview(resultWith({ findings: [logsFinding] }), [], {}, TRACE);
+  assert.ok(validation.advisoryFingerprints.includes("live-orca-run-logs-missing"));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
+});
+
+test("NOT-1939 repair: a criterionRef that appends another demand to a frozen criterion traces nothing", () => {
+  const appended = {
+    fingerprint: "fixture-plus-screenshots",
+    severity: "blocking" as const,
+    title: "Fixture replay plus screenshots",
+    rationale: "Provide screenshots alongside the fixture replay.",
+    criterionRef: `${AGENT_CRITERION}; provide screenshots`,
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [appended] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers, []);
+});
+
+test("NOT-1939 repair: a mandatory_gate contractGate that appends a demand to a frozen criterion traces nothing", () => {
+  const appendedGate = {
+    fingerprint: "gate-plus-screenshots",
+    severity: "blocking" as const,
+    title: "Gate plus screenshots",
+    rationale: "Provide screenshots for the gated criterion.",
+    basis: "mandatory_gate" as const,
+    contractGate: `${AGENT_CRITERION}; provide screenshots`,
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [appendedGate] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers, []);
+});
+
+test("NOT-1939 repair: a missing regression test stays blocking (repo-producible evidence is a code blocker)", () => {
+  const missingTest = {
+    fingerprint: "missing-regression-test",
+    severity: "blocking" as const,
+    title: "Missing regression test",
+    rationale: "No test evidence was provided for the refresh path.",
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [missingTest] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers.map((b) => b.fingerprint), ["missing-regression-test"]);
 });
 
 test("NOT-1939: validateFrozenReview demotes a mandatory_gate blocker whose contractGate names no frozen criterion or Dealer gate", () => {

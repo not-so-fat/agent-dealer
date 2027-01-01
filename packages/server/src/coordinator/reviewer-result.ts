@@ -158,7 +158,14 @@ export function frozenCriteriaFromSnapshot(snapshot: {
   return texts;
 }
 
-/** The frozen criterion a reference names (exact, tag-stripped, or substring), or undefined. */
+/**
+ * The frozen criterion a reference names, or undefined. Exact only
+ * (tag-stripped, trailing punctuation ignored): the prompt requires the
+ * criterion's exact text in `criterionRef`, so a reference that merely
+ * contains a criterion plus an unrelated demand (e.g. the criterion
+ * followed by "; provide screenshots") names no criterion and traces
+ * nothing — substring matching would let that demand block.
+ */
 export function matchFrozenCriterion(
   ref: string,
   criteria: readonly string[] | undefined
@@ -166,16 +173,13 @@ export function matchFrozenCriterion(
   const needle = normalizeCriterionText(ref);
   if (!needle || !criteria?.length) return undefined;
   const stripTag = (normalized: string) =>
-    normalized.replace(/\s*\\?\[(agent|ci|operator)\\?\]\s*$/, "").trim();
+    normalized
+      .replace(/\s*\\?\[(agent|ci|operator)\\?\]\s*$/, "")
+      .replace(/[.;:]\s*$/, "")
+      .trim();
   for (const criterion of criteria) {
     const candidate = normalizeCriterionText(criterion);
     if (candidate === needle || stripTag(candidate) === stripTag(needle)) return criterion;
-  }
-  if (needle.length >= 12) {
-    for (const criterion of criteria) {
-      const candidate = normalizeCriterionText(criterion);
-      if (candidate.includes(needle) || needle.includes(candidate)) return criterion;
-    }
   }
   return undefined;
 }
@@ -198,24 +202,53 @@ export function recognizedDealerGate(
   return null;
 }
 
-// Rendered-visual nouns only, mirroring rendered-ui-routing's
-// EVIDENCE_BLOCKER_NOUN_RE: bare "evidence"/"proof" with no visual noun is
-// a code blocker (a missing regression test, missing CLI output), never a
-// demotable evidence request — those keep blocking unless they cite a
-// bogus/gate-owned criterion or a mandatory_gate naming no gate, which
-// shouldDemoteBlockingFinding handles on the cite branches above.
+// Two demotable shapes, both untraced (traced findings never reach here):
+// 1. Rendered-visual evidence requests (screenshot/rendered/visual/
+//    capture/viewport + a request/absence marker), mirroring
+//    rendered-ui-routing's EVIDENCE_BLOCKER_NOUN_RE.
+// 2. Non-visual evidence requests for artifacts produced by running the
+//    system rather than by editing the diff — live run logs, recordings,
+//    videos, transcripts, live-session output — phrased as a supply
+//    request or an absence ("Provide live Orca run logs"). Frozen
+//    criteria that require no such artifact cannot be blocked on it.
+//    Repo-producible artifacts stay code blockers (a missing regression
+//    test, missing CLI/command output — see rendered-ui-routing repair
+//    round 3), as do demonstrated defects in the diff; those block
+//    uncited exactly as before.
 const EVIDENCE_NOUN_RE = /screenshot|rendered|visual|capture|viewport/i;
 const EVIDENCE_REQUEST_RE =
   /\b(missing|unavailable|pending|needed|needs|need|provide|supply|request|please|without|lack|absent|absence|synthetic|must show|not provided|no usable|no real)\b/i;
+const RUN_ARTIFACT_RE =
+  /\b(logs?|recordings?|videos?|transcripts?|live\s+(run|session|output|demo|demonstration|evidence|logs?)|run\s+logs?|session\s+logs?|terminal\s+(output|transcript|logs?)|console\s+output|screen\s+recordings?)\b/i;
+const EVIDENCE_ARTIFACT_RE = /\b(evidence|proof|demonstration|logs?|recordings?|videos?|transcripts?)\b/i;
+const SUPPLY_REQUEST_RE =
+  /\b(provide|supply|attach|include|produce|paste|share|upload|record|capture)\w*/i;
+const ABSENCE_REQUEST_RE =
+  /\b(missing|unavailable|pending|needed|needs|need|lack\w*|absent|absence|without|not\s+provided|no\s+usable|no\s+real)\b/i;
+const REPO_ARTIFACT_RE =
+  /\b(regression\s+tests?|unit\s+tests?|tests?|cli\s+output|command\s+output)\b/i;
+const DEMONSTRATED_DEFECT_RE =
+  /\b(crash\w*|throws?|throwing|broken|overflow\w*|overlap\w*|misalign\w*|truncat\w*|null\s+check|does\s+not\s+render|not\s+rendering|blank\s+(page|screen)|fails?\s+to\s+render)\b/i;
 
 /**
- * NOT-1939: a finding that asks for rendered evidence (a screenshot, a
- * capture, a rendered view) rather than demonstrating a defect in the
- * diff itself.
+ * NOT-1939: a finding that asks for evidence (rendered or run-produced:
+ * a screenshot, a capture, live run logs, a recording) rather than
+ * demonstrating a defect in the diff itself.
  */
 export function isEvidenceRequestFinding(f: ReviewerFinding): boolean {
   const text = `${f.fingerprint} ${f.title} ${f.rationale}`;
-  return EVIDENCE_NOUN_RE.test(text) && EVIDENCE_REQUEST_RE.test(text);
+  if (EVIDENCE_NOUN_RE.test(text) && EVIDENCE_REQUEST_RE.test(text)) return true;
+  if (REPO_ARTIFACT_RE.test(text)) return false;
+  const asksForArtifact =
+    (RUN_ARTIFACT_RE.test(text) || EVIDENCE_ARTIFACT_RE.test(text)) &&
+    (SUPPLY_REQUEST_RE.test(text) || ABSENCE_REQUEST_RE.test(text) || EVIDENCE_REQUEST_RE.test(text));
+  if (!asksForArtifact) return false;
+  // A demonstrated defect that merely mentions the artifact ("logs show
+  // the handler crashes") keeps blocking; an imperative supply request
+  // for the artifact ("provide live run logs") is advice even when it
+  // names the failure it wants evidenced.
+  if (DEMONSTRATED_DEFECT_RE.test(text) && !SUPPLY_REQUEST_RE.test(text)) return false;
+  return true;
 }
 
 /**

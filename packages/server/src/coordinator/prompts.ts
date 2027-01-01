@@ -1017,11 +1017,11 @@ export function blockingTraceSection(
     `A "blocking" finding may block only when it traces to a frozen acceptance criterion the Builder can satisfy (cite its exact text in "criterionRef"), or to a Dealer-computed gate (cite it in "contractGate": "red-first", "visual-review", or "ci").`,
   ];
   if (criteria.length) {
-    lines.push(`Cited criteria (copy the exact text into "criterionRef"):`);
+    lines.push(`Cited criteria (copy the exact text into "criterionRef" — the exact text only; a reference that adds any other demand beyond the criterion text traces nothing):`);
     for (const criterion of criteria) lines.push(`- \`${redactCoordinatorLocalPaths(criterion)}\``);
   }
   lines.push(
-    `Evidence requests tied to no frozen criterion or Dealer gate are advice: keep them visible as "non_blocking" findings, never "blocking". Evidence behind an \`[operator]\` or \`[ci]\` criterion is also advice — the operator_verification and CI gates already own those criteria, so the request starts no developer round.`,
+    `Evidence requests tied to no frozen criterion or Dealer gate are advice: keep them visible as "non_blocking" findings, never "blocking". That includes non-visual evidence requests — live run logs, recordings, videos, transcripts, and live-session output the frozen criteria do not require. Evidence behind an \`[operator]\` or \`[ci]\` criterion is also advice — the operator_verification and CI gates already own those criteria, so the request starts no developer round.`,
     visualReviewRequired
       ? `Dealer's visual review IS required for this head: "contractGate":"visual-review" is a traced Dealer gate — a genuine visual defect blocks, while merely unavailable evidence still does not start a coding round (Dealer holds the merge for it).`
       : `When Dealer's visual review is not required, missing rendered evidence is advice: record \`visual QA: not run\` in "evidenceAssessment" and raise no blocking finding for the missing screenshots or captures.`,
@@ -1046,7 +1046,7 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     `- "acceptanceCriteriaAssessment" judges the acceptance criteria; "evidenceAssessment" must judge EACH criterion's stated evidence (where to look, action/command, expected result) one by one — never a blanket "evidence looks good".`,
     `- When the task carries an execution contract, set "exitPredicateAssessment" to whether the frozen exit predicate observably holds at this tip, and "approved" additionally requires the exit predicate to hold (AC met alone is not enough). Tasks without a contract omit "exitPredicateAssessment".`,
     `- "approved": AC met for this tip and no finding is "blocking" (non_blocking nits allowed).`,
-    `- A "blocking" finding must trace: cite the exact frozen criterion text in "criterionRef", or a Dealer gate in "contractGate" ("red-first", "visual-review", "ci"), or regression evidence ("basis":"regression" with "diffEvidence" + "failedBehavior"). An evidence request tied to no frozen criterion or gate — or behind an \`[operator]\`/\`[ci]\` criterion — stays visible as "non_blocking" advice and never blocks.`,
+    `- A "blocking" finding must trace: cite the exact frozen criterion text in "criterionRef" (exact text only — adding any other demand to the reference traces nothing), or a Dealer gate in "contractGate" ("red-first", "visual-review", "ci"), or regression evidence ("basis":"regression" with "diffEvidence" + "failedBehavior"). An evidence request tied to no frozen criterion or gate — including non-visual requests for live run logs, recordings, or transcripts — or behind an \`[operator]\`/\`[ci]\` criterion stays visible as "non_blocking" advice and never blocks.`,
     // NOT-1901: frozen-set rules ride with the verdict contract on every
     // review after the freeze (initial, retry, and corrected alike).
     ...(frozen?.length
