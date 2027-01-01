@@ -193,6 +193,51 @@ export function classifyChecksFailure(
   return failedChecks.every((c) => isInterruptedCheckConclusion(c.conclusion)) ? "interrupted" : "genuine";
 }
 const PENDING_STATES = new Set(["pending", "queued", "in_progress", "expected", "waiting", "requested"]);
+/**
+ * NOT-1890: pending states that mean no runner has picked the job up yet —
+ * the check has not started. `in_progress` is the only pending state that
+ * proves a runner started it; the generic `pending`/`expected` stay
+ * unclassified (callers fall back to the running clock, today's behavior).
+ */
+const QUEUED_STATES = new Set(["queued", "waiting", "requested"]);
+
+/** NOT-1890: which side of "started" a pending rollup is on. */
+export type ChecksPendingPhase = "queued_for_runner" | "running";
+
+/** NOT-1890: the pending rollup's phase plus when its running check(s) started. */
+export interface ChecksPendingDetail {
+  phase: ChecksPendingPhase;
+  /** Earliest parseable `startedAt` among the started pending checks; null when none reports one. */
+  startedAt: string | null;
+}
+
+/**
+ * NOT-1890: classify a rollup's pending checks. `"queued_for_runner"` only
+ * when every pending check sits in a not-started state (queued/waiting/
+ * requested — e.g. behind a busy self-hosted runner, NOT-1870); any started
+ * check (`in_progress`, or an unclassified pending state) makes the wait
+ * `"running"`, carrying the earliest reported start so the wait ceiling can
+ * count from when CI actually started. Null when nothing is pending.
+ */
+export function classifyPendingChecks(rollup: RawCheck[]): ChecksPendingDetail | null {
+  const pending = newestChecks(rollup).filter((c) => PENDING_STATES.has(rawCheckState(c)));
+  if (pending.length === 0) return null;
+  if (pending.every((c) => QUEUED_STATES.has(rawCheckState(c)))) {
+    return { phase: "queued_for_runner", startedAt: null };
+  }
+  let startedAt: string | null = null;
+  let startedMs = Number.POSITIVE_INFINITY;
+  for (const check of pending) {
+    if (rawCheckState(check) !== "in_progress") continue;
+    if (typeof check.startedAt !== "string" || !check.startedAt) continue;
+    const ms = Date.parse(check.startedAt);
+    if (Number.isFinite(ms) && ms < startedMs) {
+      startedMs = ms;
+      startedAt = check.startedAt;
+    }
+  }
+  return { phase: "running", startedAt };
+}
 /** Every terminal-and-genuinely-ok conclusion `gh` can report — anything else fails closed. */
 const SUCCESS_STATES = new Set(["success", "neutral", "skipped"]);
 
@@ -724,6 +769,21 @@ export interface GithubAdapter {
    * head's verdict. */
   checksSnapshot(opts: { cwd: string; number?: number; branch?: string; expectedHeadSha?: string }): Promise<ChecksSnapshot>;
   /**
+   * NOT-1890: the pending rollup's phase for the same selector/head as
+   * `checksSnapshot` — queued-for-a-runner (not started) vs running, plus
+   * when the running check(s) started. Lets the CI-wait ceiling count only
+   * running time and gives queue time its own bound. Null when nothing is
+   * pending or the detail cannot be read. Optional so existing fakes keep
+   * compiling — a missing implementation reads as unknown, and callers fall
+   * back to today's running-clock behavior, never as queued.
+   */
+  checksPendingDetail?(opts: {
+    cwd: string;
+    number?: number;
+    branch?: string;
+    expectedHeadSha?: string;
+  }): Promise<ChecksPendingDetail | null>;
+  /**
    * NOT-252 terminal-failure enrichment: re-reads `headRefOid,statusCheckRollup` and
    * builds bounded, sanitized failure evidence for a poll that already returned
    * `failure`. Returns null when the PR cannot be re-read, the head no longer matches
@@ -1134,6 +1194,21 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
         // every other `gh` failure (network, 5xx) throws exactly as before.
         if (!(err instanceof ChecksPermissionError)) throw err;
         return checksSnapshotFallback(exec, { cwd, selector, expectedHeadSha });
+      }
+    },
+
+    async checksPendingDetail({ cwd, number, branch, expectedHeadSha }) {
+      const selector = number != null ? String(number) : branch;
+      try {
+        const raw = await readStatusCheckRollup(exec, cwd, selector, Boolean(expectedHeadSha));
+        if (expectedHeadSha && raw && raw.headRefOid !== expectedHeadSha) return null;
+        const rollup = (raw?.statusCheckRollup as RawCheck[] | undefined) ?? [];
+        return classifyPendingChecks(rollup);
+      } catch {
+        // Best-effort detail: a failed read (including a permission denial,
+        // whose Actions/statuses fallback carries no per-check start times)
+        // reads as unknown — the caller keeps today's running clock.
+        return null;
       }
     },
 

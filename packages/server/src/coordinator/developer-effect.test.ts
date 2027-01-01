@@ -262,6 +262,10 @@ function fakeGithub(opts: {
   pullRequestWorkflow?: boolean | null;
   /** NOT-354: PR mergeable state; absent = no adapter method (reads as UNKNOWN). */
   mergeable?: "CONFLICTING" | "MERGEABLE" | "UNKNOWN" | (() => "CONFLICTING" | "MERGEABLE" | "UNKNOWN");
+  /** NOT-1890: pending-check phase detail; absent = no adapter method (reads as unknown/running). */
+  pendingDetail?:
+    | { phase: "queued_for_runner" | "running"; startedAt: string | null }
+    | (() => { phase: "queued_for_runner" | "running"; startedAt: string | null } | null);
 } = {}): GithubFn {
   const prs = new Map<string, { number: number; url: string; base: string; isDraft: boolean }>();
   let nextNumber = 100;
@@ -323,6 +327,11 @@ function fakeGithub(opts: {
       if (number == null) throw new Error("fakeGithub.prMergeableState requires an explicit PR number");
       return typeof mergeable === "function" ? mergeable() : mergeable;
     };
+  }
+  if (opts.pendingDetail !== undefined) {
+    const pendingDetail = opts.pendingDetail;
+    adapter.checksPendingDetail = async () =>
+      typeof pendingDetail === "function" ? pendingDetail() : pendingDetail;
   }
   return adapter;
 }
@@ -1921,6 +1930,231 @@ test("NOT-311: past CHECKS_WAIT_CEILING_MS the wait escalates naming the PR and 
   } finally {
     if (prev === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
     else process.env.CHECKS_WAIT_CEILING_MS = prev;
+  }
+});
+
+/** NOT-1890: backdate a deferred CI wait's persisted anchors and make it due now. */
+function backdateChecksWait(
+  issueId: string,
+  anchors: { waitAgoMs: number; queuedAgoMs?: number; runningSince?: string }
+): void {
+  const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending")!;
+  const payload = JSON.parse(pending.payloadJson ?? "{}") as Record<string, unknown>;
+  const now = Date.now();
+  payload.checksWaitStartedAt = new Date(now - anchors.waitAgoMs).toISOString();
+  if (anchors.queuedAgoMs !== undefined) {
+    payload.checksQueuedSince = new Date(now - anchors.queuedAgoMs).toISOString();
+  }
+  if (anchors.runningSince !== undefined) payload.checksRunningSince = anchors.runningSince;
+  getDb().prepare("UPDATE work_items SET payload_json = ?, available_at = ? WHERE id = ?").run(
+    JSON.stringify(payload),
+    new Date(0).toISOString(),
+    pending.id
+  );
+}
+
+function latestChecksCompletedReason(issueId: string): string | undefined {
+  const completed = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "checks.completed");
+  const payload = JSON.parse(completed[completed.length - 1]!.payloadJson ?? "{}");
+  return payload.reason as string | undefined;
+}
+
+test("NOT-1890: a check queued for a runner past the 2h running ceiling keeps waiting, no human action", async () => {
+  const prevCeiling = process.env.CHECKS_WAIT_CEILING_MS;
+  const prevQueued = process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = String(2 * 60 * 60_000);
+  process.env.CHECKS_QUEUED_WAIT_CEILING_MS = String(6 * 60 * 60_000);
+  try {
+    const issueId = await makeIssue();
+    const github = fakeGithub({ checks: "pending", pendingDetail: { phase: "queued_for_runner", startedAt: null } });
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "developing", "the first poll defers the queued wait");
+
+    // The wait (and the queue) have been going 2 h 10 min — past the 2 h running ceiling.
+    backdateChecksWait(issueId, { waitAgoMs: 130 * 60_000, queuedAgoMs: 130 * 60_000 });
+    await pump(1);
+
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.status, "developing", "queued-only time must not spend the running ceiling");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, "no human action while queued");
+    assert.match(issue.currentIntent ?? "", /Waiting for CI \(queued for a runner\) - no attempt spent/);
+    assert.notEqual(latestChecksCompletedReason(issueId), "pending_ceiling");
+    const deferred = listWorkflowEventsForIssue(issueId).filter((e) => e.type === "worker.deferred");
+    assert.equal(JSON.parse(deferred[deferred.length - 1]!.payloadJson ?? "{}").outcome, "checks_pending");
+    const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending")!;
+    assert.ok(JSON.parse(pending.payloadJson ?? "{}").checksQueuedSince, "the queued anchor persists across deferrals");
+  } finally {
+    if (prevCeiling === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prevCeiling;
+    if (prevQueued === undefined) delete process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+    else process.env.CHECKS_QUEUED_WAIT_CEILING_MS = prevQueued;
+  }
+});
+
+test("NOT-1890: a check running past the 2h ceiling (from its started time) still escalates pending_ceiling", async () => {
+  const prevCeiling = process.env.CHECKS_WAIT_CEILING_MS;
+  const prevQueued = process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = String(2 * 60 * 60_000);
+  process.env.CHECKS_QUEUED_WAIT_CEILING_MS = String(6 * 60 * 60_000);
+  try {
+    let startedAt: string | null = new Date().toISOString();
+    const issueId = await makeIssue();
+    const github = fakeGithub({ checks: "pending", pendingDetail: () => ({ phase: "running", startedAt }) });
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "developing", "a just-started check defers");
+
+    // The check itself started 2 h 10 min ago (the wait anchor is only 30 min old);
+    // the running ceiling counts from the started time, so this still escalates.
+    startedAt = new Date(Date.now() - 130 * 60_000).toISOString();
+    backdateChecksWait(issueId, { waitAgoMs: 30 * 60_000 });
+    await pump(1);
+
+    assert.equal(getIssue(issueId)!.status, "needs_human");
+    assert.equal(latestChecksCompletedReason(issueId), "pending_ceiling");
+    const actions = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]!.actionType, "policy_escalation");
+    assert.match(actions[0]!.reason, /CI did not complete on /);
+    assert.match(actions[0]!.reason, /Waiting for CI \(running\)/);
+  } finally {
+    if (prevCeiling === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prevCeiling;
+    if (prevQueued === undefined) delete process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+    else process.env.CHECKS_QUEUED_WAIT_CEILING_MS = prevQueued;
+  }
+});
+
+test("NOT-1890: a check queued past the queued bound escalates with a never-started reason", async () => {
+  const prevCeiling = process.env.CHECKS_WAIT_CEILING_MS;
+  const prevQueued = process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = String(2 * 60 * 60_000);
+  process.env.CHECKS_QUEUED_WAIT_CEILING_MS = String(60 * 60_000);
+  try {
+    const issueId = await makeIssue();
+    const github = fakeGithub({ checks: "pending", pendingDetail: { phase: "queued_for_runner", startedAt: null } });
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "developing", "the first poll defers the queued wait");
+
+    backdateChecksWait(issueId, { waitAgoMs: 130 * 60_000, queuedAgoMs: 130 * 60_000 });
+    await pump(1);
+
+    assert.equal(getIssue(issueId)!.status, "needs_human", "queued past its own bound escalates");
+    assert.equal(latestChecksCompletedReason(issueId), "queued_ceiling");
+    const actions = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+    assert.equal(actions.length, 1);
+    assert.match(actions[0]!.reason, /never started/);
+    assert.match(actions[0]!.reason, /queued for a runner/);
+  } finally {
+    if (prevCeiling === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prevCeiling;
+    if (prevQueued === undefined) delete process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+    else process.env.CHECKS_QUEUED_WAIT_CEILING_MS = prevQueued;
+  }
+});
+
+test("NOT-1890 repair: a queued developer wait first seen running late in a poll anchors running time at the detail observation, not the poll start", async () => {
+  // Same queued→running transition as the reviewer repair, on the developer
+  // path: the wait was deferred while queued (anchors 2 h 10 min ago — past
+  // the 2 h running ceiling). This poll runs long (800 ms here for the
+  // production 10 min poll bound) and the job leaves the queue near its end,
+  // so the running detail is only observed after the delay and reports no
+  // started time. Anchoring running time at the poll start would charge the
+  // in-poll queue interval to the running ceiling and escalate up to a poll
+  // early; the anchor must be the detail observation.
+  const prevCeiling = process.env.CHECKS_WAIT_CEILING_MS;
+  const prevQueued = process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = String(2 * 60 * 60_000);
+  process.env.CHECKS_QUEUED_WAIT_CEILING_MS = String(6 * 60 * 60_000);
+  try {
+    let runningDetail = false;
+    let detailObservedMs = 0;
+    const issueId = await makeIssue();
+    const github = fakeGithub({ checks: "pending", pendingDetail: { phase: "queued_for_runner", startedAt: null } });
+    github.checksPendingDetail = async () => {
+      if (!runningDetail) return { phase: "queued_for_runner" as const, startedAt: null };
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      detailObservedMs = Date.now();
+      return { phase: "running" as const, startedAt: null };
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+    assert.equal(getIssue(issueId)!.status, "developing", "the first poll defers the queued wait");
+
+    backdateChecksWait(issueId, { waitAgoMs: 130 * 60_000, queuedAgoMs: 130 * 60_000 });
+    runningDetail = true;
+    await pump(1);
+
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.status, "developing", "a just-started check keeps waiting, no human action");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, "no human action on the queued→running transition");
+    assert.notEqual(latestChecksCompletedReason(issueId), "pending_ceiling");
+    const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending")!;
+    const runningSince = (JSON.parse(pending.payloadJson ?? "{}") as Record<string, unknown>).checksRunningSince;
+    const runningSinceMs = Date.parse(String(runningSince ?? ""));
+    assert.ok(Number.isFinite(runningSinceMs), "the running anchor persists across the deferral");
+    assert.ok(
+      detailObservedMs > 0 && runningSinceMs >= detailObservedMs - 50,
+      `checksRunningSince ${String(runningSince)} must be at/after the running-detail observation ` +
+        `(${new Date(detailObservedMs).toISOString()}), not the poll start`
+    );
+  } finally {
+    if (prevCeiling === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prevCeiling;
+    if (prevQueued === undefined) delete process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+    else process.env.CHECKS_QUEUED_WAIT_CEILING_MS = prevQueued;
+  }
+});
+
+test("NOT-1890 repair: a developer wait first seen running on its FIRST poll anchors running time at the detail observation, not the poll start", async () => {
+  // The first-poll case of the queued→running anchor: no prior deferral, so
+  // no queued/running anchor exists and `waitStartedAt` is only the poll
+  // start. The poll runs long (800 ms here for the production 10 min bound;
+  // the job leaves the queue near its end) and the running detail reports
+  // no started time. Anchoring at the poll start would charge the in-poll
+  // queue interval to the running ceiling, escalating up to one poll before
+  // two hours of actual running; the anchor must be the detail observation.
+  const prevCeiling = process.env.CHECKS_WAIT_CEILING_MS;
+  const prevQueued = process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+  process.env.CHECKS_WAIT_CEILING_MS = String(2 * 60 * 60_000);
+  process.env.CHECKS_QUEUED_WAIT_CEILING_MS = String(6 * 60 * 60_000);
+  try {
+    let detailObservedMs = 0;
+    const issueId = await makeIssue();
+    const github = fakeGithub({ checks: "pending", pendingDetail: { phase: "running", startedAt: null } });
+    github.checksPendingDetail = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      detailObservedMs = Date.now();
+      return { phase: "running" as const, startedAt: null };
+    };
+    registerEffectHandler("developer", (ctx) => runDeveloperEffect(ctx, { spawn: commitingSpawn, github }));
+    startWorkflow(issueId);
+    await pump(1);
+
+    const issue = getIssue(issueId)!;
+    assert.equal(issue.status, "developing", "a just-started check keeps waiting, no human action");
+    assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0, "no human action on the first running observation");
+    assert.notEqual(latestChecksCompletedReason(issueId), "pending_ceiling");
+    const pending = listWorkItemsForIssue(issueId).find((i) => i.status === "pending")!;
+    const runningSince = (JSON.parse(pending.payloadJson ?? "{}") as Record<string, unknown>).checksRunningSince;
+    const runningSinceMs = Date.parse(String(runningSince ?? ""));
+    assert.ok(Number.isFinite(runningSinceMs), "the running anchor persists across the deferral");
+    assert.ok(
+      detailObservedMs > 0 && runningSinceMs >= detailObservedMs - 50,
+      `checksRunningSince ${String(runningSince)} must be at/after the running-detail observation ` +
+        `(${new Date(detailObservedMs).toISOString()}), not the first poll's start`
+    );
+  } finally {
+    if (prevCeiling === undefined) delete process.env.CHECKS_WAIT_CEILING_MS;
+    else process.env.CHECKS_WAIT_CEILING_MS = prevCeiling;
+    if (prevQueued === undefined) delete process.env.CHECKS_QUEUED_WAIT_CEILING_MS;
+    else process.env.CHECKS_QUEUED_WAIT_CEILING_MS = prevQueued;
   }
 });
 

@@ -11,7 +11,7 @@ import { deferWorkItem, getWorkItem, type WorkItem, type WorkItemKind } from "..
 import { getWorkerSession } from "../repository/worker-sessions.js";
 import { deckOutageBackoffMs, deckOutageProlongedAfterMs } from "./deck-outage-config.js";
 import { usageCapDeferralCeilingMs } from "./usage-cap-config.js";
-import { checksWaitCeilingExceeded } from "./checks-wait-config.js";
+import { checksPendingCeiling, type ChecksWaitPhase } from "./checks-wait-config.js";
 import { workerSessionPayload } from "./session-progress.js";
 
 export interface UsageCappedOutcome {
@@ -73,11 +73,26 @@ export interface ChecksPendingOutcome {
   prNumber: number;
   headSha: string;
   waitStartedAt: string;
+  /**
+   * NOT-1890: whether the pending checks have started running or are only
+   * queued for a runner. Absent = unknown — the deferral keeps the NOT-311
+   * wall-clock running ceiling from `waitStartedAt`.
+   */
+  pendingPhase?: ChecksWaitPhase;
+  /**
+   * NOT-1890: this phase's anchor — for `queued_for_runner`, when the wait was
+   * first observed queued-only; for `running`, when the checks started
+   * running (GitHub-reported start, else first observed running). Persisted
+   * across deferrals as `checksQueuedSince`/`checksRunningSince`.
+   */
+  pendingSince?: string;
 }
 
 /** Reason values carried on the `checks.completed` milestone when CI was not proven. */
 export type ChecksCompletedWaitReason =
   | "pending_ceiling"
+  /** NOT-1890: queued-only past its own bound — the check never started. */
+  | "queued_ceiling"
   | "none_with_workflow"
   | "none_no_workflow"
   /** NOT-354: no checks because the PR conflicts with its base — never a queued wait. */
@@ -346,6 +361,18 @@ export function checksWaitDeferralStartedAt(payload: Record<string, unknown>): s
   return typeof v === "string" && v ? v : null;
 }
 
+/** NOT-1890: when this wait was first observed queued-only for a runner. */
+export function checksQueuedDeferralStartedAt(payload: Record<string, unknown>): string | null {
+  const v = payload.checksQueuedSince;
+  return typeof v === "string" && v ? v : null;
+}
+
+/** NOT-1890: when the pending checks started running (the running ceiling's anchor). */
+export function checksRunningDeferralStartedAt(payload: Record<string, unknown>): string | null {
+  const v = payload.checksRunningSince;
+  return typeof v === "string" && v ? v : null;
+}
+
 /** How many times this item has already waited on CI — drives the backoff curve. */
 export function checksWaitDeferralCount(payload: Record<string, unknown>): number {
   const v = payload.checksWaitDeferrals;
@@ -378,7 +405,24 @@ export function deferLeasedWorkItemForChecksPending(
     const payload = parsePayload(live.payloadJson);
     const firstDeferredAt =
       checksWaitDeferralStartedAt(payload) ?? pending.waitStartedAt ?? new Date(nowMs).toISOString();
-    if (checksWaitCeilingExceeded(firstDeferredAt, nowMs)) {
+    // NOT-1890: the ceiling that applies depends on whether CI has started.
+    // This poll's phase anchor (when the effect reported one) wins over the
+    // persisted anchor; the persisted anchor is frozen on first deferral so
+    // it spans re-polls. No phase reported keeps the NOT-311 wall clock.
+    const queuedSince =
+      pending.pendingPhase === "queued_for_runner"
+        ? (pending.pendingSince ?? checksQueuedDeferralStartedAt(payload) ?? firstDeferredAt)
+        : checksQueuedDeferralStartedAt(payload);
+    const runningSince =
+      pending.pendingPhase === "running"
+        ? (pending.pendingSince ?? checksRunningDeferralStartedAt(payload) ?? firstDeferredAt)
+        : checksRunningDeferralStartedAt(payload);
+    if (
+      checksPendingCeiling(
+        { phase: pending.pendingPhase, queuedSince, runningSince, waitStartedAt: firstDeferredAt },
+        nowMs
+      ).exceeded
+    ) {
       return { deferred: false, escalated: true };
     }
     const priorDeferrals = checksWaitDeferralCount(payload);
@@ -405,6 +449,11 @@ export function deferLeasedWorkItemForChecksPending(
         ...(live.kind === "developer" ? { publishOnly: true, branch: pending.branch } : {}),
         checksWaitStartedAt: firstDeferredAt,
         checksWaitDeferrals: priorDeferrals + 1,
+        // NOT-1890: freeze this phase's anchor across deferrals (the computed
+        // anchor above already prefers this poll's report, then the persisted
+        // value). The other phase's anchor, once seen, is kept as history.
+        ...(queuedSince ? { checksQueuedSince: queuedSince } : {}),
+        ...(runningSince ? { checksRunningSince: runningSince } : {}),
       }),
       intent: (_role, untilLabel) => `${pending.reason} (retrying ${untilLabel})`,
     });
@@ -477,7 +526,20 @@ export function deferLeasedWorkItemForRunnerVersionBelowMinimum(
 }
 
 /** NOT-311: ceiling escalation reason — names the PR and the head SHA CI never proved. */
-export function formatChecksWaitEscalationReason(pending: ChecksPendingOutcome, firstDeferredAt: string): string {
+export function formatChecksWaitEscalationReason(
+  pending: ChecksPendingOutcome,
+  firstDeferredAt: string,
+  queuedSince?: string | null
+): string {
+  // NOT-1890: a queued-only wait escalated on its own bound — say the check
+  // never started, so the human looks at the runner queue, not the job.
+  if (pending.pendingPhase === "queued_for_runner") {
+    return (
+      `CI did not complete on ${pending.headSha} (PR #${pending.prNumber}, branch ${pending.branch}): ` +
+      `the pending check(s) never started — still queued for a runner since ${queuedSince ?? pending.pendingSince ?? firstDeferredAt} ` +
+      `(waiting since ${firstDeferredAt}). ${pending.reason}`
+    );
+  }
   return (
     `CI did not complete on ${pending.headSha} (PR #${pending.prNumber}, branch ${pending.branch}) — ` +
     `waiting since ${firstDeferredAt}. ${pending.reason}`
