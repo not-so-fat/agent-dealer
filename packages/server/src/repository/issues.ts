@@ -3,7 +3,6 @@ import {
   compileExecutionContract,
   CreateIssueInput,
   DEFAULT_MAX_CI_ATTEMPTS,
-  externalIssueBranchName,
   looksLikeLocalRepoPath,
   parseGitHubRepoInput,
   resolveIssueContractFields,
@@ -17,6 +16,7 @@ import { v4 as uuid } from "uuid";
 import { getDb } from "../db/index.js";
 import { getAgent } from "./agents.js";
 import { appendWorkflowEvent } from "./workflow-events.js";
+import { ticketSourceFor } from "../ticket-sources/registry.js";
 import {
   intakeDeveloperRouting,
   INTAKE_RENDERED_UI_SWITCH,
@@ -161,19 +161,30 @@ export function createIssue(raw: CreateIssueRaw, opts?: { id?: string }): Issue 
   const db = getDb();
   const now = new Date().toISOString();
   const id = opts?.id ?? uuid();
-  // NOT-1934: seed an external issue's branch at creation (before admission
-  // ever reads it) from its label, so the tracker's GitHub integration links
-  // the branch. A later pass on the same ticket gets a distinct branch (the
-  // short issue id suffix) rather than reusing the first pass's branch — the
-  // same hazard NOT-362 guards for Linear branchNames. No tracker call: the
-  // name derives purely from the create payload.
+  // NOT-1950: seed the branch at creation (before admission ever reads it)
+  // from the issue's own source through the ticket-source registry — an
+  // `external` issue gets its label-prefixed name, a later pass on the same
+  // ticket a distinct one, and a source with no registry entry (manual,
+  // agent, unknown) seeds nothing, exactly as before. Linear's branch name
+  // is not known at create (its one read happens after creation, in
+  // `persistLinearBranchForIssue`), so its `link()` defers here rather than
+  // seeding a conventional branch that would pre-empt that read. No tracker
+  // call: the name derives purely from the create payload.
   let seededBranch: string | null = null;
-  if (input.source === "external") {
-    seededBranch = externalIssueBranchName(input);
-    if (seededBranch && input.externalId) {
-      const priorPasses = listIssuesByExternalId(input.source, input.externalId).length;
-      if (priorPasses > 0) seededBranch = `${seededBranch}-${id.slice(0, 8)}`;
-    }
+  const ticketSource = ticketSourceFor(input.source);
+  if (ticketSource) {
+    const priorPasses = input.externalId
+      ? listIssuesByExternalId(input.source, input.externalId).length
+      : 0;
+    seededBranch = ticketSource.link(
+      {
+        issueId: id,
+        externalId: input.externalId ?? null,
+        label: input.externalLabel ?? null,
+        title: input.title,
+      },
+      { prior: priorPasses }
+    ).branchName;
   }
   const row: IssueRow = {
     id,
