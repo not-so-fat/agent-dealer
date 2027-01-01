@@ -3,8 +3,9 @@
 // NOT-1950: the one ticket-source contract workflow code talks to. Callers
 // ask the issue's source for a linking decision instead of naming a tracker
 // ("linear" / "external"). Only members with a caller in this ticket live
-// here; later tickets in the series add theirs (readState/markDone,
-// blockers, read) when a caller exists — an unused member cannot be checked.
+// here; later tickets in the series add theirs (blockers, read) when a
+// caller exists — an unused member cannot be checked. NOT-1951 adds the
+// after-merge check's read/write pair (`readState`/`markDone`).
 
 /** The tracker-linked ticket a {@link TicketSource.link} decision is made for. */
 export interface TicketLinkTicket {
@@ -45,6 +46,35 @@ export interface TicketSource {
    * and the closing line its PR body must end with (or `null` for none).
    */
   link(ticket: TicketLinkTicket, pass: TicketLinkPass): TicketLink;
+  /**
+   * A separate, light state read used only by the after-merge check — not
+   * the ticket-text read. `null` when the source has no such ticket.
+   * `handle` is opaque to callers: whatever private context the read
+   * gathered (e.g. the team a fallback write must target) is handed back
+   * to {@link TicketSource.markDone} unchanged, so the write never has to
+   * re-read the ticket to learn it.
+   */
+  readState?(id: string): Promise<{
+    label: string;
+    url: string | null;
+    state: {
+      name: string;
+      category: "backlog" | "unstarted" | "started" | "completed" | "canceled";
+    };
+    linkedUrls: string[];
+    handle?: unknown;
+  } | null>;
+  /**
+   * The one fallback write after merge: move the ticket to its completed
+   * state and post `comment`. `handle` is the opaque value this source's
+   * `readState` returned for the same ticket. On failure `reason` is the
+   * caller-recorded outcome string (the Linear implementation keeps its
+   * historical `unavailable:…` / `failed:…` values).
+   */
+  markDone?(
+    id: string,
+    input: { label: string; comment: string; handle?: unknown }
+  ): Promise<{ written: true } | { written: false; reason: string }>;
 }
 
 export type TicketSourceErrorCode =
