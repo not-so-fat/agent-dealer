@@ -11,6 +11,7 @@
 import type {
   AdmissionStatus,
   AgentProfile,
+  HumanAction,
   Issue,
   IssueStatus,
   WorkflowInstance,
@@ -49,6 +50,7 @@ import {
 import {
   blockerSnapshotFor,
   blockerUnavailableReason,
+  closedBlockerPassesNeedingMergeRecheck,
   deadBlockers,
   DEPENDENCY_STATE_UNAVAILABLE,
   isDependencyTracked,
@@ -56,7 +58,12 @@ import {
   unsatisfiedBlockerReason,
   type BlockerSnapshot,
 } from "./dependencies.js";
-import { createHumanAction, findOpenHumanAction } from "../repository/human-actions.js";
+import { checkExternalMerge } from "./external-merge.js";
+import {
+  createHumanAction,
+  findOpenHumanAction,
+  resolveHumanAction,
+} from "../repository/human-actions.js";
 import { DEAD_BLOCKER_RESPONSE_OPTIONS } from "./human-resolution.js";
 
 /**
@@ -503,6 +510,13 @@ export type EligibilityContext = {
   blockers: BlockerSnapshot;
   /** NOT-158: operator-facing cause when a Linear-sourced issue has no blocker snapshot. */
   blockersUnavailableReason?: string;
+  /**
+   * NOT-1816: Linear ids of closed blockers whose linked PR this tick's
+   * external-merge recheck confirmed MERGED. Absent (custom test rules) reads
+   * as empty — the Linear-Done half of the closed-blocker exception needs no
+   * async evidence and still applies.
+   */
+  externallyMergedBlockerIds?: ReadonlySet<string>;
 };
 
 export type EligibilityRule = (
@@ -678,6 +692,100 @@ function runtimeAvailableRule(issue: Issue): EligibilityResult {
  * not detected — both entries simply park pointing at each other, which is a stalled pair
  * the operator can see and fix, never a wrong run.
  */
+/** NOT-1816: shared empty evidence set — no external merge confirmed this tick. */
+const NO_EXTERNALLY_MERGED_BLOCKERS: ReadonlySet<string> = new Set();
+
+/**
+ * NOT-1816: bound for one linked-PR recheck. The recorded-PR read reuses the
+ * merge path's 20s `gh` timeout; admission ticks are ~3s, so a hung read must
+ * fail closed (still blocked, retried next tick) rather than stall the tick
+ * behind it. Checks for distinct passes run in parallel.
+ */
+const EXTERNAL_MERGE_RECHECK_TIMEOUT_MS = 5_000;
+
+/**
+ * NOT-1816: recheck, against GitHub, the recorded PRs of closed blockers in
+ * these snapshots, returning the Linear blocker ids confirmed MERGED. Reuses
+ * the existing external-merge detection (`checkExternalMerge`, NOT-196) in
+ * its recorded-PR form; only passes `closedBlockerPassesNeedingMergeRecheck`
+ * names are read, and anything unreadable stays unmerged (fail closed).
+ */
+async function externallyMergedBlockerIdsForSnapshots(
+  snapshots: Iterable<BlockerSnapshot>
+): Promise<Set<string>> {
+  const candidates = new Map<string, { blockerId: string; pass: Issue }>();
+  for (const snapshot of snapshots) {
+    for (const blockers of snapshot.values()) {
+      for (const candidate of closedBlockerPassesNeedingMergeRecheck(blockers)) {
+        if (!candidates.has(candidate.pass.id)) candidates.set(candidate.pass.id, candidate);
+      }
+    }
+  }
+  const merged = new Set<string>();
+  await Promise.all(
+    [...candidates.values()].map(async ({ blockerId, pass }) => {
+      if (await linkedPrMerged(pass)) merged.add(blockerId);
+    })
+  );
+  return merged;
+}
+
+/** One bounded external-merge read: only a confirmed MERGED counts. */
+async function linkedPrMerged(pass: Issue): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const check = await Promise.race([
+      checkExternalMerge(pass),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("external merge recheck timed out")),
+          EXTERNAL_MERGE_RECHECK_TIMEOUT_MS
+        );
+      }),
+    ]);
+    return check.externalMergeState === "merged";
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** NOT-1816: resolve a dead-blocker warning the current snapshot no longer justifies. */
+function resolveStaleDeadBlockerAction(action: HumanAction, note: string): void {
+  try {
+    resolveHumanAction(action.id, "system", { choice: "dismissed", note });
+  } catch (err) {
+    console.error("[coordinator] stale dead-blocker human action", err);
+  }
+}
+
+/** NOT-1816: blocker identifiers an open warning's evidence names, or null when unreadable. */
+function deadBlockerIdentifiersFromEvidence(evidenceJson: string | null): string[] | null {
+  if (!evidenceJson) return null;
+  try {
+    const parsed = JSON.parse(evidenceJson) as { deadBlockers?: unknown };
+    if (!Array.isArray(parsed.deadBlockers)) return null;
+    const identifiers: string[] = [];
+    for (const entry of parsed.deadBlockers) {
+      if (!entry || typeof entry !== "object") return null;
+      const identifier = (entry as { identifier?: unknown }).identifier;
+      if (typeof identifier !== "string") return null;
+      identifiers.push(identifier);
+    }
+    return identifiers;
+  } catch {
+    return null;
+  }
+}
+
+function sameIdentifiers(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((id, i) => id === sortedB[i]);
+}
+
 /**
  * NOT-1465: a queued issue whose dealer-linked blocker ended `closed` without merging
  * can never be admitted (`blockerVerdict` releases a dealer-linked blocker only on
@@ -688,14 +796,50 @@ function runtimeAvailableRule(issue: Issue): EligibilityResult {
  * type is open on the issue no second is raised, however many ticks re-observe the
  * same dead blocker. Best-effort like the muse-capability escalation — a failed raise
  * must never stall the tick (the entry simply stays parked and the next tick retries).
+ *
+ * NOT-1816: this is now a reconciliation, not just a raise. Each tick recomputes
+ * the dead set from the *current* snapshot plus this tick's completion evidence
+ * (`externallyMergedBlockerIds`, and Linear Done inside `deadBlockers`):
+ *
+ * - no dead blocker remains → an open warning is obsolete (its blocker merged
+ *   outside Dealer, reached Linear Done, or Linear no longer declares it — e.g.
+ *   canceled B replaced by active C) and is resolved by system, never reopened
+ *   by a later tick while the facts still say so;
+ * - the dead set changed identity → the stale warning is resolved and a fresh
+ *   one names the current dead blockers, so the open warning always names a
+ *   current unsatisfied closed blocker;
+ * - the dead set is unchanged → the one open warning stands, whatever the tick
+ *   count. A missing snapshot (unknown, e.g. a Linear outage) neither raises
+ *   nor clears: missing evidence proves nothing either way.
  */
-export function ensureDeadBlockerAction(issue: Issue, blockers: BlockerSnapshot): void {
+export function ensureDeadBlockerAction(
+  issue: Issue,
+  blockers: BlockerSnapshot,
+  externallyMergedBlockerIds: ReadonlySet<string> = NO_EXTERNALLY_MERGED_BLOCKERS
+): void {
   if (!isDependencyTracked(issue)) return;
   const snapshot = blockers.get(issue.externalId);
   if (!snapshot) return;
-  const dead = deadBlockers(snapshot);
-  if (dead.length === 0) return;
-  if (findOpenHumanAction(issue.id, "blocked_by_closed_blocker")) return;
+  const dead = deadBlockers(snapshot, { externallyMergedBlockerIds });
+  const open = findOpenHumanAction(issue.id, "blocked_by_closed_blocker");
+  if (dead.length === 0) {
+    if (open) {
+      resolveStaleDeadBlockerAction(
+        open,
+        "No current closed blocker names this warning — resolved by admission (NOT-1816)"
+      );
+    }
+    return;
+  }
+  if (open) {
+    const named = deadBlockerIdentifiersFromEvidence(open.evidenceJson);
+    const current = dead.map((b) => b.identifier);
+    if (!named || sameIdentifiers(named, current)) return;
+    resolveStaleDeadBlockerAction(
+      open,
+      `Warning named ${named.join(", ")}, but the current dead blockers are ${current.join(", ")} — resolved by admission (NOT-1816)`
+    );
+  }
   const named = dead.map((b) => `${b.identifier} (Dealer status: ${b.dealerStatus})`).join(", ");
   const reason = `Blocked by ${named} — closed without merging, so this issue can never start`;
   try {
@@ -719,7 +863,9 @@ function blockedByDependency(issue: Issue, ctx: EligibilityContext): Eligibility
   const blockers = ctx.blockers.get(issue.externalId);
   // Absent means unknown, not unblocked (see BlockerSnapshot) — park until the next fetch.
   if (!blockers) return { ok: false, reason: ctx.blockersUnavailableReason ?? DEPENDENCY_STATE_UNAVAILABLE };
-  const reason = unsatisfiedBlockerReason(blockers);
+  const reason = unsatisfiedBlockerReason(blockers, {
+    externallyMergedBlockerIds: ctx.externallyMergedBlockerIds ?? NO_EXTERNALLY_MERGED_BLOCKERS,
+  });
   return reason ? { ok: false, reason } : { ok: true };
 }
 
@@ -821,17 +967,25 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
       .map((entry) => getIssue(entry.issueId))
       .filter((issue): issue is Issue => issue !== null);
     const fullBlockers = await blockerSnapshotFor(fullIssues);
+    // NOT-1816: the full tick recomputes closed-blocker satisfaction too, so a
+    // stale warning clears (and the composed reason drops the satisfied
+    // blocker) even while the system is full.
+    const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     for (const entry of fullEntries) {
       const issue = getIssue(entry.issueId);
       // NOT-1465: a dead blocker is surfaced even while the system is full — the
       // snapshot this tick already fetched is the same evidence the wait reason uses.
-      if (issue) ensureDeadBlockerAction(issue, fullBlockers);
+      if (issue) ensureDeadBlockerAction(issue, fullBlockers, fullExternallyMerged);
       let blockedByIds: string[] = [];
       if (issue && isDependencyTracked(issue)) {
         const snapshot = fullBlockers.get(issue.externalId);
         // Missing snapshot means unknown, not unblocked — but when full the slot part
         // is the durable evidence; the unavailable diagnostic surfaces once a slot frees.
-        if (snapshot) blockedByIds = unsatisfiedBlockerIds(snapshot);
+        if (snapshot) {
+          blockedByIds = unsatisfiedBlockerIds(snapshot, {
+            externallyMergedBlockerIds: fullExternallyMerged,
+          });
+        }
       }
       const combined = formatQueueWaitReason({ waitingForSlot: true, blockedByIds });
       if (combined) setQueueWaitReason(entry.id, combined);
@@ -858,10 +1012,15 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
     checkAgentDeckHealth(),
     blockerSnapshotFor(queuedIssues),
   ]);
+  // NOT-1816: recheck closed blockers' linked PRs against current GitHub state
+  // once per tick, so the verdict and the warning reconciliation below read
+  // today's facts — not the pass that recorded `closed`.
+  const externallyMergedBlockerIds = await externallyMergedBlockerIdsForSnapshots([blockers]);
   const ctx: EligibilityContext = {
     deckOnline,
     blockers,
     blockersUnavailableReason: blockerUnavailableReason(),
+    externallyMergedBlockerIds,
   };
 
   const admitted: AdmittedIssue[] = [];
@@ -882,7 +1041,9 @@ async function admitNextLocked(): Promise<AdmittedIssue | null> {
 
     // NOT-1465: surface a permanently-dead blocker as one human action on the
     // dependent, before eligibility parks the entry with its usual wait reason.
-    ensureDeadBlockerAction(issue, ctx.blockers);
+    // NOT-1816: reconcile against this tick's snapshot + completion evidence, so
+    // a warning whose blocker is now satisfied (or no longer declared) resolves.
+    ensureDeadBlockerAction(issue, ctx.blockers, externallyMergedBlockerIds);
 
     const eligibility = await evaluateEligibility(issue, ctx);
     if (!eligibility.ok) {
@@ -1152,10 +1313,15 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
       : capacityPolicy(listOccupyingIssues()) <= 0;
   if (slotExhausted) {
     const fullBlockers = await blockerSnapshotFor([issue]);
+    const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     let blockedByIds: string[] = [];
     if (isDependencyTracked(issue)) {
       const snapshot = fullBlockers.get(issue.externalId);
-      if (snapshot) blockedByIds = unsatisfiedBlockerIds(snapshot);
+      if (snapshot) {
+        blockedByIds = unsatisfiedBlockerIds(snapshot, {
+          externallyMergedBlockerIds: fullExternallyMerged,
+        });
+      }
     }
     const reason =
       formatQueueWaitReason({ waitingForSlot: true, blockedByIds }) ?? SLOT_WAIT_REASON;
@@ -1165,10 +1331,12 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
     checkAgentDeckHealth(),
     blockerSnapshotFor([issue]),
   ]);
+  const externallyMergedBlockerIds = await externallyMergedBlockerIdsForSnapshots([blockers]);
   const eligibility = await evaluateEligibility(issue, {
     deckOnline,
     blockers,
     blockersUnavailableReason: blockerUnavailableReason(),
+    externallyMergedBlockerIds,
   });
   if (!eligibility.ok) return { state: "refused", reason: eligibility.reason };
 
@@ -1233,10 +1401,15 @@ export async function refreshQueueWaitReasonForIssue(
     // NOT-921: same composed full-capacity reason as admitNext — slot plus any
     // unresolved Linear identifiers, each part refreshing independently.
     const fullBlockers = await blockerSnapshotFor([issue]);
+    const fullExternallyMerged = await externallyMergedBlockerIdsForSnapshots([fullBlockers]);
     let blockedByIds: string[] = [];
     if (isDependencyTracked(issue)) {
       const snapshot = fullBlockers.get(issue.externalId);
-      if (snapshot) blockedByIds = unsatisfiedBlockerIds(snapshot);
+      if (snapshot) {
+        blockedByIds = unsatisfiedBlockerIds(snapshot, {
+          externallyMergedBlockerIds: fullExternallyMerged,
+        });
+      }
     }
     const combined = formatQueueWaitReason({ waitingForSlot: true, blockedByIds });
     if (combined) setQueueWaitReason(entry.id, combined);
@@ -1250,6 +1423,7 @@ export async function refreshQueueWaitReasonForIssue(
     deckOnline,
     blockers,
     blockersUnavailableReason: blockerUnavailableReason(),
+    externallyMergedBlockerIds: await externallyMergedBlockerIdsForSnapshots([blockers]),
   });
   setQueueWaitReason(entry.id, eligibility.ok ? null : eligibility.reason);
   return queueStatusForIssue(issueId);
