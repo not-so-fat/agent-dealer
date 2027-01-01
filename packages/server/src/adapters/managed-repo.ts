@@ -108,15 +108,34 @@ export async function applyManagedCloneGcSafety(dest: string): Promise<void> {
   await git(dest, ["config", "maintenance.auto", "false"]);
 }
 
-/** True when the clone carries a promisor remote (`--filter=blob:none` clone). */
-async function isPartialClone(dest: string): Promise<boolean> {
+/**
+ * Whether the clone carries a promisor remote (`--filter=blob:none` clone):
+ * `true`/`false` when the config query establishes it, `null` when the query
+ * itself fails. `git config --get-regexp` exits 1 for "no match" — an
+ * established full clone — but any other failure (128 fatal, spawn error, a
+ * refused bound credential) means the clone type is unknown and must not be
+ * reported as a full clone: on git older than the 2.48 repack fix that sent
+ * `maintainManagedClone` down the repacking `git gc` path on a partial clone,
+ * which is exactly how local commits were lost. Runs the raw child rather
+ * than the `git()` wrapper so the exit code survives (the wrapper rewrites
+ * the error and drops it).
+ */
+async function isPartialClone(dest: string): Promise<boolean | null> {
   try {
-    const { stdout } = await git(dest, ["config", "--get-regexp", String.raw`^remote\..*\.promisor$`]);
-    return stdout
+    const env = withGithubCredentialEnv(undefined);
+    const result = await run("git", ["config", "--get-regexp", String.raw`^remote\..*\.promisor$`], {
+      cwd: dest,
+      ...(env ? { env } : {}),
+      encoding: "utf8",
+    });
+    return String(result.stdout)
       .split("\n")
       .some((line) => line.trim().endsWith("true"));
-  } catch {
-    return false;
+  } catch (err) {
+    if (err instanceof GithubCredentialError) return null;
+    const code = (err as { code?: unknown }).code;
+    // Exit 1 is the no-match case: the clone type is established (full clone).
+    return code === 1 ? false : null;
   }
 }
 
@@ -125,11 +144,19 @@ async function isPartialClone(dest: string): Promise<boolean> {
  * to run there. A partial clone on git older than the 2.48 repack fix gets
  * prune-only maintenance (no repack walk can drop a local commit); on fixed
  * git, and for full clones on any git, an explicit gc is safe. An
- * unparseable git version fails safe to prune-only for partial clones.
+ * unparseable git version fails safe to prune-only for partial clones, and
+ * so does an unestablishable clone type (`isPartialClone` returns null):
+ * never repack a clone whose promisor status is unknown.
  */
 export async function maintainManagedClone(dest: string): Promise<void> {
   if (!(await isGitRepository(dest))) return;
-  if (await isPartialClone(dest)) {
+  const partial = await isPartialClone(dest);
+  if (partial === null) {
+    // Clone type could not be established — fail closed: prune-only, no gc.
+    await git(dest, ["prune", "--expire", "2.weeks.ago"]);
+    return;
+  }
+  if (partial) {
     const version = await gitVersion();
     if (!version || compareVersion(version, PARTIAL_CLONE_REPACK_FIX_VERSION) < 0) {
       await git(dest, ["prune", "--expire", "2.weeks.ago"]);
