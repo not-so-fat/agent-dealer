@@ -1033,7 +1033,7 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
     "../ticket-sources/registry.js"
   );
   const { TicketSourceError } = await import("../ticket-sources/types.js");
-  const { blockerSnapshotFor, blockerUnavailableReasonForSource, blockersForIssue, cachedBlockersFor } =
+  const { blockerSnapshotFor, blockerSnapshotKey, blockerUnavailableReason, blockerUnavailableReasonForSource, blockersForIssue, cachedBlockersFor } =
     await import("./dependencies.js");
 
   let fakeMode: "reject" | "hang" | "blocked" = "reject";
@@ -1148,6 +1148,29 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
       undefined,
       "the failing source's shared ID is unknown, not Linear's []"
     );
+    // An unscoped cache peek must never guess which source answered:
+    // Linear's cached [] for the shared ID is not the fake source's verdict.
+    assert.equal(
+      cachedBlockersFor("shared-1952"),
+      null,
+      "unscoped cache peek never attributes one source's cached verdict to another"
+    );
+    // A bare entry in a snapshot that also carries source-keyed entries
+    // must never answer for a different source.
+    const mixedSnapshot: Parameters<typeof blockersForIssue>[0] = new Map([
+      ["shared-1952", []],
+      [blockerSnapshotKey("linear", "shared-1952"), []],
+    ]);
+    assert.deepEqual(
+      blockersForIssue(mixedSnapshot, linearShared),
+      [],
+      "Linear reads its own source-keyed verdict"
+    );
+    assert.equal(
+      blockersForIssue(mixedSnapshot, fakeShared),
+      undefined,
+      "the bare entry never answers for the fake source when source-keyed entries exist"
+    );
 
     // Both succeed with different verdicts for the shared ID: neither
     // overwrites the other in the snapshot or the per-source cache.
@@ -1186,6 +1209,13 @@ test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backo
     enqueueIssue(linearUnknown.id);
     assert.equal(await admitNext(), null, "fake issues park and the unknown Linear ID parks");
     assert.equal(waitReason(linearUnknown.id), "dependency state unavailable");
+    // The unscoped reason must not surface FakeTracker's recorded outage
+    // either: with no source named there is no failure to attribute.
+    assert.equal(
+      blockerUnavailableReason(),
+      "dependency state unavailable",
+      "unscoped unavailable reason never names another source's failure"
+    );
     linearOmitId = null;
 
     // Parallel budget: both sources hang until the fetch timeout; one

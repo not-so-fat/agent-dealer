@@ -90,18 +90,25 @@ function snapshotKeyFor(
 /**
  * One issue's blockers from a snapshot, resolved under the issue's own
  * source. The bare-id fallback serves hand-built snapshots (injected test
- * providers and fixtures construct bare-keyed maps); snapshots this module
- * produces key a colliding id only under its source, so the fallback can
- * never return another source's verdict for a colliding id.
+ * providers and fixtures construct bare-keyed maps) — but only while it is
+ * unambiguous: when the snapshot carries a source-keyed entry for this id
+ * under any other source, the bare entry (if any) can never be attributed
+ * to this issue's source, so the verdict is unknown rather than another
+ * source's. Snapshots this module produces key a colliding id only under
+ * its source, so the fallback never fires for them either way.
  */
 export function blockersForIssue(
   snapshot: BlockerSnapshot,
   issue: Pick<Issue, "source" | "externalId">
 ): BlockerState[] | undefined {
   if (!issue.externalId) return undefined;
-  return (
-    snapshot.get(blockerSnapshotKey(issue.source, issue.externalId)) ?? snapshot.get(issue.externalId)
-  );
+  const keyed = snapshot.get(blockerSnapshotKey(issue.source, issue.externalId));
+  if (keyed !== undefined) return keyed;
+  const keyedSuffix = `${SNAPSHOT_KEY_SEPARATOR}${issue.externalId}`;
+  for (const key of snapshot.keys()) {
+    if (key !== issue.externalId && key.endsWith(keyedSuffix)) return undefined;
+  }
+  return snapshot.get(issue.externalId);
 }
 
 /** Injectable for tests, mirroring `setAdmissionHealthCheckerForTests`. May throw / hang. */
@@ -247,33 +254,24 @@ export function resetDependenciesForTests(): void {
  * this tick (a cached snapshot still naming a dead closed blocker), so the
  * decision rests on the same facts a cached tick would have rendered.
  *
- * Scoped to `sourceKind`'s own cache when given — external ids are only
- * unique within a source, so another source's cached verdict for the same
- * id must never answer for this issue. Without a source, the hit is
- * returned only when exactly one source's cache holds the id (unambiguous);
- * a colliding id with no source named reads as a miss rather than guessing
- * a source.
+ * Scoped to `sourceKind`'s own cache — external ids are only unique within
+ * a source, so another source's cached verdict for the same id must never
+ * answer for this issue. Without a source the peek is a miss: guessing a
+ * source (even the only one currently caching the id) could attribute one
+ * tracker's verdict to another's issue, so callers that know the issue
+ * always pass its source.
  */
 export function cachedBlockersFor(externalId: string, sourceKind?: string): BlockerState[] | null {
-  const freshHit = (state: SourceBlockerState): BlockerState[] | null => {
-    const hit = state.cache.get(externalId);
-    if (!hit) return null;
-    if (Date.now() - hit.at >= cacheTtlMs) {
-      state.cache.delete(externalId);
-      return null;
-    }
-    return hit.blockers;
-  };
-  if (sourceKind !== undefined) {
-    const state = sourceStates.get(sourceKind);
-    return state ? freshHit(state) : null;
+  if (sourceKind === undefined) return null;
+  const state = sourceStates.get(sourceKind);
+  if (!state) return null;
+  const hit = state.cache.get(externalId);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= cacheTtlMs) {
+    state.cache.delete(externalId);
+    return null;
   }
-  const hits: BlockerState[][] = [];
-  for (const state of sourceStates.values()) {
-    const hit = freshHit(state);
-    if (hit) hits.push(hit);
-  }
-  return hits.length === 1 ? hits[0]! : null;
+  return hit.blockers;
 }
 
 /**
@@ -566,27 +564,21 @@ function logBlockerFailure(kinds: string[], err: unknown): void {
 /**
  * NOT-158: why the queue is parked on a missing snapshot. Still fail-closed — this only names
  * the cause (and, for a rate limit, the reset time) so an operator is not left guessing.
- * Falls back to the bare constant when the snapshot is merely missing an id the source did
- * not return. With a `sourceKind`, the reason is that source's own; without, the first
- * recorded reason (the pre-contract single-source behaviour).
+ * Scoped to the issue's own source: with a `sourceKind`, the reason is that
+ * source's own (or the bare constant when it has recorded none); without a
+ * source there is no failure to attribute, so the bare constant is returned
+ * — never another source's recorded reason.
  */
 export function blockerUnavailableReason(sourceKind?: string): string {
   if (sourceKind !== undefined) {
     return blockerUnavailableReasonForSource(sourceKind) ?? DEPENDENCY_STATE_UNAVAILABLE;
   }
-  return firstUnavailableReason();
+  return DEPENDENCY_STATE_UNAVAILABLE;
 }
 
 /** The recorded unavailable reason for one source, or `null` when it has none. */
 export function blockerUnavailableReasonForSource(sourceKind: string): string | null {
   return sourceStates.get(sourceKind)?.lastUnavailableReason ?? null;
-}
-
-function firstUnavailableReason(): string {
-  for (const state of sourceStates.values()) {
-    if (state.lastUnavailableReason) return state.lastUnavailableReason;
-  }
-  return DEPENDENCY_STATE_UNAVAILABLE;
 }
 
 const pad2 = (n: number) => String(n).padStart(2, "0");

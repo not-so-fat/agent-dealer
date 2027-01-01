@@ -50,7 +50,6 @@ import {
 import {
   blockerSnapshotFor,
   blockersForIssue,
-  blockerUnavailableReason,
   blockerUnavailableReasonForSource,
   cachedBlockersFor,
   closedBlockerPassesNeedingMergeRecheck,
@@ -512,8 +511,6 @@ export type EligibilityResult = { ok: true } | { ok: false; reason: string };
 export type EligibilityContext = {
   deckOnline: boolean;
   blockers: BlockerSnapshot;
-  /** NOT-158: operator-facing cause when a Linear-sourced issue has no blocker snapshot. */
-  blockersUnavailableReason?: string;
   /**
    * NOT-1816: Linear ids of closed blockers whose linked PR this tick's
    * external-merge recheck confirmed MERGED. Absent (custom test rules) reads
@@ -988,8 +985,8 @@ function blockedByDependency(issue: Issue, ctx: EligibilityContext): Eligibility
   const blockers = blockersForIssue(ctx.blockers, issue);
   // Absent means unknown, not unblocked (see BlockerSnapshot) — park until the next fetch.
   // The reason is scoped to this issue's source: another source's recorded
-  // failure (or a shared context reason built from it) must never be shown
-  // for this issue, so there is no cross-source fallback here.
+  // failure must never be shown for this issue, so there is no
+  // cross-source fallback here (the context carries no shared reason).
   if (!blockers)
     return {
       ok: false,
@@ -1495,7 +1492,6 @@ async function executeIssueNowLocked(issueId: string): Promise<ExecuteIssueOutco
   const eligibility = await evaluateEligibility(issue, {
     deckOnline,
     blockers,
-    blockersUnavailableReason: blockerUnavailableReason(issue.source),
     externallyMergedBlockerIds,
   });
   if (!eligibility.ok) return { state: "refused", reason: eligibility.reason };
@@ -1582,7 +1578,6 @@ export async function refreshQueueWaitReasonForIssue(
   const eligibility = await evaluateEligibility(issue, {
     deckOnline,
     blockers,
-    blockersUnavailableReason: blockerUnavailableReason(issue.source),
     externallyMergedBlockerIds: await externallyMergedBlockerIdsForSnapshots([blockers]),
   });
   setQueueWaitReason(entry.id, eligibility.ok ? null : eligibility.reason);
