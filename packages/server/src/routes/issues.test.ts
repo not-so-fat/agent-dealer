@@ -2722,6 +2722,38 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       "unreadable: one stale notice"
     );
 
+    // Unresolved column: the ticket's columnId matches no project column,
+    // so its state cannot be resolved. Even though the project has a
+    // completed column, the check must not write Done — no PATCH, an
+    // unavailable: fallback, and the one stale notice.
+    issueReply = columnIssue(999);
+    patchesBefore = patchCount();
+    rowId = seedDone();
+    result = await verifyLinearPostMerge(rowId);
+    assert.equal(result.checked, true);
+    if (result.checked) assert.equal(result.advanced, false);
+    assert.equal(patchCount() - patchesBefore, 0, "unresolved column: no PATCH");
+    const unresolvedArtifact = artifactsOf(rowId).find((c) => c.outcome === "stale");
+    assert.ok(
+      String(unresolvedArtifact?.fallback).startsWith("unavailable:"),
+      `unresolved column records unavailable:: ${unresolvedArtifact?.fallback}`
+    );
+    assert.equal(
+      listHumanActionsForIssue(rowId).filter((a) => a.status === "open").length,
+      1,
+      "unresolved column: one stale notice"
+    );
+
+    // Unresolved column but the PR URL is linked → still advanced (the
+    // tracker's integration demonstrably acted), and still no PATCH.
+    issueReply = { ...developmentIssue, columnId: 999 };
+    patchesBefore = patchCount();
+    rowId = seedDone();
+    result = await verifyLinearPostMerge(rowId);
+    assert.equal(result.checked, true);
+    if (result.checked) assert.equal(result.advanced, true);
+    assert.equal(patchCount() - patchesBefore, 0, "unresolved column with linked PR: no PATCH");
+
     // Broken settings never affect Linear or startup (this app is already up).
     const linearConfiguredBefore = Boolean(process.env.LINEAR_API_KEY?.trim());
     const brokenCases: Array<{ name: string; setting: string | null; secret: string | null; reason: string }> = [

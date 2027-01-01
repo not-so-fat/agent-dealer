@@ -256,6 +256,9 @@ export function parseItsaplanKey(ref: string): { projectKey: string; sequenceNum
   return match ? { projectKey: match[1]!, sequenceNumber: match[2]! } : null;
 }
 
+/** The five contract state categories a resolved column may carry. */
+const STATE_TYPES = new Set(["backlog", "unstarted", "started", "completed", "canceled"]);
+
 interface ItsaplanColumn {
   id?: unknown;
   name?: unknown;
@@ -334,6 +337,18 @@ export function createItsaplanTicketSource(
       const column = columnsOf(project).find(
         (c) => String(c?.id) === String(columnId) && columnId != null
       );
+      // The column is resolved only when the ticket's columnId matches a
+      // project column carrying one of the five contract categories. An
+      // unresolved column (dangling columnId, missing/unknown stateType)
+      // is an unreadable state: category stays null and no usable
+      // completed column is handed to markDone, so the after-merge check
+      // can still record "advanced" from a linked PR URL but can never
+      // write Done on a state it could not resolve.
+      const rawStateType = column && typeof column.stateType === "string" ? column.stateType : null;
+      const stateResolved =
+        column !== undefined &&
+        rawStateType !== null &&
+        STATE_TYPES.has(rawStateType.toLowerCase());
       const development = Array.isArray(issue.development) ? issue.development : [];
       const linkedUrls = development
         .map((entry) => (entry && typeof entry === "object" ? (entry as { kind?: unknown; url?: unknown }) : null))
@@ -345,12 +360,15 @@ export function createItsaplanTicketSource(
         url: null,
         state: {
           name: column && typeof column.name === "string" ? column.name : null,
-          category: column && typeof column.stateType === "string" ? column.stateType : null,
+          category: stateResolved ? rawStateType : null,
         },
         linkedUrls,
         context: {
           projectKey: key.projectKey,
-          completedColumnId: completedColumnIdOf(project),
+          // Only a resolved state may carry a usable completed column;
+          // markDone refuses without `stateResolved: true` regardless.
+          completedColumnId: stateResolved ? completedColumnIdOf(project) : null,
+          stateResolved,
         },
       };
     },
@@ -371,9 +389,18 @@ export function createItsaplanTicketSource(
         }
         throw err;
       }
-      const context = input.context as { completedColumnId?: unknown; projectKey?: unknown } | undefined;
+      const context = input.context as
+        | { completedColumnId?: unknown; projectKey?: unknown; stateResolved?: unknown }
+        | undefined;
       let completedColumnId: string | number | null;
       if (context && "completedColumnId" in context) {
+        // Defense in depth: a context from an unresolved readState (the
+        // ticket's column matched no project column, or carried no known
+        // category) must never permit the write, even if it happens to
+        // carry a completed column id.
+        if (context.stateResolved !== true) {
+          return { written: false, reason: "unavailable:state-unresolved" };
+        }
         completedColumnId =
           typeof context.completedColumnId === "string" || typeof context.completedColumnId === "number"
             ? context.completedColumnId
