@@ -21,7 +21,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { capacityAccountKey, isMetaClaudeCodeSession, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
+import { capacityAccountKey, githubCredentialChildEnv, isMetaClaudeCodeSession, parseProfileSnapshot, roleCeiling } from "@agent-dealer/shared";
+import { runWithGithubCredential, type BoundGithubCredential } from "../adapters/credential-context.js";
 import type { EffectContext } from "./effect-registry.js";
 import { REVIEWER_NO_VERDICT_REASON, type ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
@@ -85,7 +86,7 @@ import {
   roleWorktreePathForResolution,
   resolveCheckoutBaseBranch,
 } from "../adapters/managed-repo.js";
-import { pollPrChecksDetailed, realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
+import { GithubCredentialError, githubAdapterForRepo, pollPrChecksDetailed, realGithubAdapter, type GithubAdapter, type ReviewEvent } from "../adapters/github.js";
 import {
   getOrAssignSessionCorrelationId,
   getWorkerSession,
@@ -415,7 +416,8 @@ async function awaitReadyHeadChecksForReview(opts: {
   let viewFailed = false;
   try {
     view = await opts.github.viewPr({ cwd: opts.cwd, number: prNumber });
-  } catch {
+  } catch (err) {
+    if (err instanceof GithubCredentialError) throw err;
     viewFailed = true;
   }
   // A moved head is the stale outcome's business, not a CI wait: the
@@ -453,6 +455,7 @@ async function awaitReadyHeadChecksForReview(opts: {
         await opts.github.markPrReady({ cwd: opts.cwd, number: prNumber });
         promoted = true;
       } catch (err) {
+        if (err instanceof GithubCredentialError) throw err;
         const detail = err instanceof Error ? err.message : String(err);
         return wait(
           `Waiting for CI (could not mark draft PR #${prNumber} ready before review: ${detail.slice(0, 200)}) - no attempt spent`
@@ -473,6 +476,7 @@ async function awaitReadyHeadChecksForReview(opts: {
       acceptSkipped: false,
     });
   } catch (err) {
+    if (err instanceof GithubCredentialError) throw err;
     pollError = err instanceof Error ? err.message : String(err);
   }
   if (poll && (poll.result === "success" || poll.result === "failure")) {
@@ -512,7 +516,8 @@ async function awaitReadyHeadChecksForReview(opts: {
     let scan: Awaited<ReturnType<NonNullable<GithubAdapter["baseWorkflowScan"]>>> = null;
     try {
       scan = (await opts.github.baseWorkflowScan?.({ cwd: opts.cwd, baseRef })) ?? null;
-    } catch {
+    } catch (err) {
+      if (err instanceof GithubCredentialError) throw err;
       scan = null;
     }
     if (scan?.workflowCount === 0) {
@@ -546,7 +551,8 @@ async function awaitReadyHeadChecksForReview(opts: {
           number: prNumber,
           expectedHeadSha: opts.headSha,
         })) ?? null;
-    } catch {
+    } catch (err) {
+      if (err instanceof GithubCredentialError) throw err;
       detail = null;
     }
     // NOT-1890 repair: when the running detail was observed — after the poll
@@ -688,7 +694,38 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
 
 export async function runReviewerEffect(
   ctx: EffectContext,
-  deps: ReviewerEffectDeps = defaultDeps
+  rawDeps: ReviewerEffectDeps = defaultDeps
+): Promise<ReviewerOutcome> {
+  const { issue } = ctx;
+  // NOT-1933: resolve this issue's repository credential once, before any
+  // session spend. A configured-but-unusable credential parks here, once,
+  // naming the owner; a matched token binds every git/gh child below.
+  let bound: BoundGithubCredential | undefined;
+  try {
+    const { env, tokenResolution, secretEnvNames } = githubCredentialChildEnv(issue.repo);
+    if (tokenResolution && env) {
+      bound = {
+        env,
+        token: tokenResolution.token,
+        owner: tokenResolution.owner,
+        pattern: tokenResolution.pattern,
+        repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+        secretEnvNames: secretEnvNames ?? [],
+      };
+    }
+  } catch (err) {
+    if (err instanceof GithubCredentialError) {
+      return { kind: "github_credential_failed", reason: err.message };
+    }
+    throw err;
+  }
+  const deps: ReviewerEffectDeps = { ...rawDeps, github: githubAdapterForRepo(rawDeps.github, issue.repo) };
+  return runWithGithubCredential(bound, () => runReviewerEffectInner(ctx, deps));
+}
+
+async function runReviewerEffectInner(
+  ctx: EffectContext,
+  deps: ReviewerEffectDeps
 ): Promise<ReviewerOutcome> {
   const { issue, workItem, instance } = ctx;
   const sessionId = workItem.workerSessionId;
@@ -1556,6 +1593,10 @@ export async function runReviewerEffect(
     // after publish, and `republishAuthoritativeVisualReviewRecord` on the
     // loser path below.
    } catch (err) {
+    // NOT-1933: a credential failure parks before could-not-start routing.
+    if (err instanceof GithubCredentialError) {
+      return { kind: "github_credential_failed", reason: err.message };
+    }
     // NOT-225: this catch covers worktree setup, change-set/prompt build, and deps.spawn —
     // a synchronous spawn throw (e.g. a NUL byte in argv pre-sanitize) used to be
     // swallowed here as a reason-less session_failed ("Worker session failed or
@@ -1677,8 +1718,13 @@ export async function runReviewerEffect(
       kind: "verdict",
       result,
     };
-  } catch {
+  } catch (err) {
     await bestEffortRemove(repoPath, worktreePath);
+    // NOT-1933: a refused/missing configured credential parks once naming
+    // the owner — never a publish_failed retry on another login.
+    if (err instanceof GithubCredentialError) {
+      return { kind: "github_credential_failed", reason: err.message };
+    }
     return { kind: "publish_failed" };
   }
 }

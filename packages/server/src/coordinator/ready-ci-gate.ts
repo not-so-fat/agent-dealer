@@ -113,7 +113,20 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { parseAllDocuments } from "yaml";
+import {
+  GithubCredentialError,
+  githubCredentialChildEnv,
+  isGithubCredentialRefusal,
+  mergeGithubCredentialChildEnv,
+  redactGithubSecrets,
+  resolveGithubRepoCredential,
+} from "@agent-dealer/shared";
 import { fetchRemoteBase } from "../adapters/git-worktree.js";
+import {
+  boundGithubCredentialForRepo,
+  runWithGithubCredential,
+  withGithubCredentialEnv,
+} from "../adapters/credential-context.js";
 import { appendWorkflowEvent, listWorkflowEventsForIssue } from "../repository/workflow-events.js";
 
 const run = promisify(execFile);
@@ -185,20 +198,20 @@ function jobsSignatureOf(jobs: ReadyCiJob[]): string {
 /** The `gh`/git reads the gate needs — a seam so tests never shell out. */
 export interface ReadyCiGh {
   /** Throws on any `gh` failure. */
-  viewPr(opts: { cwd: string; number: number }): Promise<ReadyCiPrView>;
+  viewPr(opts: { cwd: string; repo?: string; number: number }): Promise<ReadyCiPrView>;
   /** Throws on any `gh` failure (callers decide which are fatal). */
-  markReady(opts: { cwd: string; number: number }): Promise<void>;
+  markReady(opts: { cwd: string; repo?: string; number: number }): Promise<void>;
   /** Actions runs for exactly `headSha`. Throws on any `gh` failure. */
-  listRunsForHead(opts: { cwd: string; headSha: string }): Promise<ReadyCiRun[]>;
+  listRunsForHead(opts: { cwd: string; repo?: string; headSha: string }): Promise<ReadyCiRun[]>;
   /**
    * Jobs of one run, for stall-progress detection. Optional: implementations
    * without it fall back to run-level status/conclusion progress only.
    * Throws on any `gh` failure (the gate then keeps the last known jobs
    * signature — a failed read is neither progress nor a change).
    */
-  listJobsForRun?(opts: { cwd: string; runId: number }): Promise<ReadyCiJob[]>;
+  listJobsForRun?(opts: { cwd: string; repo?: string; runId: number }): Promise<ReadyCiJob[]>;
   /** Base-ref workflows that run on `ready_for_review`. null = unknown. */
-  readyWorkflows(opts: { cwd: string; baseSha: string | null }): Promise<ReadyWorkflow[] | null>;
+  readyWorkflows(opts: { cwd: string; repo?: string; baseSha: string | null }): Promise<ReadyWorkflow[] | null>;
   /**
    * NOT-1050: the latest observed base tip for `baseRef`, or null when it
    * cannot be observed (unknown ancestry — the gate then fails closed).
@@ -206,13 +219,13 @@ export interface ReadyCiGh {
    * adapter always implements it, and an absent pair skips the ancestry
    * check exactly like those fakes did before this gate existed.
    */
-  latestBaseTip?(opts: { cwd: string; baseRef: string }): Promise<string | null>;
+  latestBaseTip?(opts: { cwd: string; repo?: string; baseRef: string }): Promise<string | null>;
   /**
    * NOT-1050: whether `ancestor` is an ancestor of `descendant` — true/false,
    * or null when ancestry cannot be determined (unknown — fail closed).
    * Throws are treated by the gate as unknown as well.
    */
-  isAncestor?(opts: { cwd: string; ancestor: string; descendant: string }): Promise<boolean | null>;
+  isAncestor?(opts: { cwd: string; repo?: string; ancestor: string; descendant: string }): Promise<boolean | null>;
   /**
    * NOT-1543: whether merging `baseSha` into `headSha` produces exactly
    * `headSha`'s tree — true/false, or null when it cannot be determined
@@ -223,6 +236,7 @@ export interface ReadyCiGh {
    */
   mergeResultTreeMatchesHead?(opts: {
     cwd: string;
+    repo?: string;
     baseSha: string;
     headSha: string;
   }): Promise<boolean | null>;
@@ -268,8 +282,10 @@ const NEUTRAL_CONCLUSIONS = new Set(["skipped"]);
 function errText(err: unknown): string {
   const e = err as { stderr?: unknown; message?: unknown; killed?: boolean; signal?: string | null };
   if (e?.killed || e?.signal === "SIGTERM") return `gh timed out after ${READY_CI_GH_TIMEOUT_MS}ms`;
-  if (typeof e?.stderr === "string" && e.stderr.trim()) return e.stderr.trim();
-  return err instanceof Error ? err.message : String(err);
+  // NOT-1933 repair: token-shaped material never rides child stderr into a
+  // persisted hold reason, whatever seam produced the error.
+  if (typeof e?.stderr === "string" && e.stderr.trim()) return redactGithubSecrets(e.stderr.trim(), []);
+  return redactGithubSecrets(err instanceof Error ? err.message : String(err), []);
 }
 
 /** NOT-1059: YAML comment-only lines carry no indentation and never end a block. */
@@ -397,13 +413,45 @@ export function workflowPullRequestPathFiltered(content: string): boolean {
   return false;
 }
 
-async function baseRefReadyWorkflows(cwd: string, baseSha: string): Promise<ReadyWorkflow[] | null> {
+/**
+ * NOT-1933 repair: the gate's own `git` children (ls-tree/show, merge-base,
+ * merge-tree, rev-parse) must carry the selected repository credential too.
+ * An explicit `repo` resolves here (a configured-but-unusable credential
+ * throws before any child spawns); otherwise a flow-bound credential from
+ * the async context applies. Ambient repositories spawn exactly as before.
+ */
+function gateGitEnv(repo?: string): Record<string, string> | undefined {
+  if (repo) {
+    const { env } = githubCredentialChildEnv(repo);
+    return env ? mergeGithubCredentialChildEnv(process.env, env) : undefined;
+  }
+  return withGithubCredentialEnv(undefined);
+}
+
+/** Run `fn` with `repo`'s credential bound to every git child beneath it. */
+async function withRepoCredential<T>(repo: string | undefined, fn: () => Promise<T>): Promise<T> {
+  return runWithGithubCredential(boundGithubCredentialForRepo(repo), fn);
+}
+
+/** Scrub the selected token (literal + token-shaped) from a gate child error in place. */
+function scrubGateError(err: unknown, token?: string): unknown {
+  if (!(err instanceof Error)) return err;
+  const secrets = token ? [token] : [];
+  err.message = redactGithubSecrets(err.message, secrets);
+  const holder = err as { stderr?: unknown; stdout?: unknown };
+  if (typeof holder.stderr === "string") holder.stderr = redactGithubSecrets(holder.stderr, secrets);
+  if (typeof holder.stdout === "string") holder.stdout = redactGithubSecrets(holder.stdout, secrets);
+  return err;
+}
+
+async function baseRefReadyWorkflows(cwd: string, baseSha: string, repo?: string): Promise<ReadyWorkflow[] | null> {
   let listing: string;
   try {
     listing = (
       await run("git", ["ls-tree", "-r", baseSha, "--name-only", ".github/workflows"], {
         cwd,
         timeout: READY_CI_GH_TIMEOUT_MS,
+        env: gateGitEnv(repo),
       })
     ).stdout;
   } catch {
@@ -417,7 +465,7 @@ async function baseRefReadyWorkflows(cwd: string, baseSha: string): Promise<Read
   for (const file of files) {
     let content: string;
     try {
-      content = (await run("git", ["show", `${baseSha}:${file}`], { cwd, timeout: READY_CI_GH_TIMEOUT_MS }))
+      content = (await run("git", ["show", `${baseSha}:${file}`], { cwd, timeout: READY_CI_GH_TIMEOUT_MS, env: gateGitEnv(repo) }))
         .stdout;
     } catch {
       return null;
@@ -492,8 +540,10 @@ export async function mergeTreeMatchesHeadTree(opts: {
   baseSha: string;
   headSha: string;
   timeoutMs?: number;
+  /** NOT-1933 repair: repository identity selecting the credential for these git children. */
+  repo?: string;
 }): Promise<boolean | null> {
-  const headTree = await revParseTree(opts.cwd, opts.headSha, opts.timeoutMs).catch(() => null);
+  const headTree = await revParseTree(opts.cwd, opts.headSha, opts.timeoutMs, opts.repo).catch(() => null);
   if (headTree === null) return null;
   return mergeTreeEqualsTree({ ...opts, expectedTreeSha: headTree });
 }
@@ -513,6 +563,8 @@ export async function mergeTreeEqualsTree(opts: {
   headSha: string;
   expectedTreeSha: string;
   timeoutMs?: number;
+  /** NOT-1933 repair: repository identity selecting the credential for these git children. */
+  repo?: string;
 }): Promise<boolean | null> {
   const timeoutMs = opts.timeoutMs ?? READY_CI_GH_TIMEOUT_MS;
   let stdout: string;
@@ -522,6 +574,7 @@ export async function mergeTreeEqualsTree(opts: {
         cwd: opts.cwd,
         encoding: "utf8",
         timeout: timeoutMs,
+        env: gateGitEnv(opts.repo),
       })
     ).stdout;
   } catch (err) {
@@ -536,25 +589,91 @@ export async function mergeTreeEqualsTree(opts: {
   return resultTree === opts.expectedTreeSha;
 }
 
-async function revParseTree(cwd: string, sha: string, timeoutMs?: number): Promise<string> {
+async function revParseTree(cwd: string, sha: string, timeoutMs?: number, repo?: string): Promise<string> {
   const { stdout } = await run("git", ["rev-parse", `${sha}^{tree}`], {
     cwd,
     encoding: "utf8",
     timeout: timeoutMs ?? READY_CI_GH_TIMEOUT_MS,
+    env: gateGitEnv(repo),
   });
   return stdout.trim();
 }
 
-export const realReadyCiGh: ReadyCiGh = {
-  async viewPr({ cwd, number }) {
-    const { stdout } = await run(
-      "gh",
-      ["pr", "view", String(number), "--json", "isDraft,headRefOid,state,baseRefName"],
-      {
-        cwd,
-        encoding: "utf8",
-        timeout: READY_CI_GH_TIMEOUT_MS,
+/**
+ * NOT-1933: bind one repository's credential to a gate `gh` seam — every
+ * method receives `repo` only when a credential is actually configured for
+ * it (ambient repositories pass through untouched). The bound call then
+ * spawns its `gh` children with that repository's `GH_TOKEN` only.
+ */
+export function readyCiGhForRepo(gh: ReadyCiGh, repo: string | undefined): ReadyCiGh {
+  if (!repo || resolveGithubRepoCredential(repo).kind === "ambient") return gh;
+  const bind = <T extends object>(fn: ((opts: T) => Promise<unknown>) | undefined) =>
+    fn
+      ? async (opts: T) => fn({ ...opts, repo })
+      : undefined;
+  return {
+    viewPr: bind(gh.viewPr) as ReadyCiGh["viewPr"],
+    markReady: bind(gh.markReady) as ReadyCiGh["markReady"],
+    listRunsForHead: bind(gh.listRunsForHead) as ReadyCiGh["listRunsForHead"],
+    ...(gh.listJobsForRun
+      ? { listJobsForRun: bind(gh.listJobsForRun) as NonNullable<ReadyCiGh["listJobsForRun"]> }
+      : {}),
+    readyWorkflows: bind(gh.readyWorkflows) as ReadyCiGh["readyWorkflows"],
+    ...(gh.latestBaseTip
+      ? { latestBaseTip: bind(gh.latestBaseTip) as NonNullable<ReadyCiGh["latestBaseTip"]> }
+      : {}),
+    ...(gh.isAncestor ? { isAncestor: bind(gh.isAncestor) as NonNullable<ReadyCiGh["isAncestor"]> } : {}),
+    ...(gh.mergeResultTreeMatchesHead
+      ? {
+          mergeResultTreeMatchesHead: bind(gh.mergeResultTreeMatchesHead) as NonNullable<
+            ReadyCiGh["mergeResultTreeMatchesHead"]
+          >,
+        }
+      : {}),
+  };
+}
+
+/**
+ * NOT-1933: run one gate `gh` child under `repo`'s credential. A configured
+ * refusal surfaces as {@link GithubCredentialError} (the gate's hold reason
+ * names the owner, redacted); ambient repositories spawn exactly as before.
+ */
+async function runGateGh(
+  args: string[],
+  opts: { cwd: string; repo?: string; timeout?: number }
+): Promise<{ stdout: string }> {
+  const { env, tokenResolution } = githubCredentialChildEnv(opts.repo ?? null);
+  try {
+    const result = await run("gh", args, {
+      cwd: opts.cwd,
+      encoding: "utf8",
+      timeout: opts.timeout ?? READY_CI_GH_TIMEOUT_MS,
+      ...(env ? { env: mergeGithubCredentialChildEnv(process.env, env) } : {}),
+    });
+    return { stdout: String(result.stdout) };
+  } catch (err) {
+    if (tokenResolution) {
+      const text = errText(err);
+      if (isGithubCredentialRefusal(text)) {
+        throw new GithubCredentialError(
+          "refused",
+          tokenResolution.owner,
+          tokenResolution.pattern,
+          `GitHub credential for owner ${tokenResolution.owner} (${tokenResolution.owner}/${tokenResolution.repo}, pattern ${tokenResolution.pattern}) was refused by GitHub: ${redactGithubSecrets(text.trim().split("\n")[0] ?? "", [tokenResolution.token]).slice(0, 200)}. No other login was tried.`
+        );
       }
+    }
+    // NOT-1933 repair: a permission/transport error that echoes the selected
+    // token must be scrubbed before it leaves this seam into a hold reason.
+    throw scrubGateError(err, tokenResolution?.token);
+  }
+}
+
+export const realReadyCiGh: ReadyCiGh = {
+  async viewPr({ cwd, repo, number }) {
+    const { stdout } = await runGateGh(
+      ["pr", "view", String(number), "--json", "isDraft,headRefOid,state,baseRefName"],
+      { cwd, repo }
     );
     const raw = JSON.parse(stdout) as { isDraft?: unknown; headRefOid?: unknown; state?: unknown; baseRefName?: unknown };
     if (typeof raw.headRefOid !== "string" || !raw.headRefOid) throw new Error("gh pr view returned no headRefOid");
@@ -563,42 +682,48 @@ export const realReadyCiGh: ReadyCiGh = {
     const baseRefName = typeof raw.baseRefName === "string" && raw.baseRefName ? raw.baseRefName : null;
     return { isDraft: raw.isDraft === true, headSha: raw.headRefOid, state: String(raw.state ?? ""), baseRefName };
   },
-  async markReady({ cwd, number }) {
-    await run("gh", ["pr", "ready", String(number)], { cwd, encoding: "utf8", timeout: READY_CI_GH_TIMEOUT_MS });
+  async markReady({ cwd, repo, number }) {
+    await runGateGh(["pr", "ready", String(number)], { cwd, repo });
   },
-  async listRunsForHead({ cwd, headSha }) {
-    const { stdout } = await run(
-      "gh",
+  async listRunsForHead({ cwd, repo, headSha }) {
+    const { stdout } = await runGateGh(
       ["run", "list", "--commit", headSha, "--limit", "50", "--json", "databaseId,status,conclusion,event,workflowName"],
-      { cwd, encoding: "utf8", timeout: READY_CI_GH_TIMEOUT_MS }
+      { cwd, repo }
     );
     return parseRuns(stdout);
   },
-  async listJobsForRun({ cwd, runId }) {
-    const { stdout } = await run("gh", ["run", "view", String(runId), "--json", "jobs"], {
-      cwd,
-      encoding: "utf8",
-      timeout: READY_CI_GH_TIMEOUT_MS,
-    });
+  async listJobsForRun({ cwd, repo, runId }) {
+    const { stdout } = await runGateGh(["run", "view", String(runId), "--json", "jobs"], { cwd, repo });
     return parseJobs(stdout);
   },
-  readyWorkflows: async ({ cwd, baseSha }) => baseSha ? baseRefReadyWorkflows(cwd, baseSha) : null,
+  readyWorkflows: async ({ cwd, repo, baseSha }) =>
+    baseSha ? withRepoCredential(repo, () => baseRefReadyWorkflows(cwd, baseSha, repo)) : null,
   // NOT-1050: latest base tip via the shared fresh-fetch (bounded, never a
   // stale local ref when an origin exists); null = unknown (fail closed).
-  async latestBaseTip({ cwd, baseRef }) {
-    const fresh = await fetchRemoteBase(cwd, baseRef, READY_CI_GH_TIMEOUT_MS).catch(() => null);
+  // NOT-1933 repair: the fetch runs inside this repo's credential context —
+  // `fetchRemoteBase` spawns through the worktree adapter, which only sees
+  // a credential bound to the async flow. A refused/missing configured
+  // credential propagates (the gate parks naming the owner), never null.
+  async latestBaseTip({ cwd, repo, baseRef }) {
+    const fresh = await withRepoCredential(repo, () => fetchRemoteBase(cwd, baseRef, READY_CI_GH_TIMEOUT_MS)).catch(
+      (err) => {
+        if (err instanceof GithubCredentialError) throw err;
+        return null;
+      }
+    );
     return fresh?.ok ? fresh.sha : null;
   },
   // NOT-1050: tri-state ancestry. `git merge-base --is-ancestor` exits 0
   // (ancestor) or 1 (not an ancestor); any other failure (unknown object,
   // unreadable repo) is unknown, never a silent "not an ancestor" — the
   // adapter-level `isAncestor` collapses those, so read the exit code here.
-  async isAncestor({ cwd, ancestor, descendant }) {
+  async isAncestor({ cwd, repo, ancestor, descendant }) {
     try {
       await run("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
         cwd,
         encoding: "utf8",
         timeout: READY_CI_GH_TIMEOUT_MS,
+        env: gateGitEnv(repo),
       });
       return true;
     } catch (err) {
@@ -608,8 +733,8 @@ export const realReadyCiGh: ReadyCiGh = {
   },
   // NOT-1543: tree equivalence via `git merge-tree --write-tree` (see
   // mergeTreeMatchesHeadTree). null = unknown (fail closed).
-  async mergeResultTreeMatchesHead({ cwd, baseSha, headSha }) {
-    return mergeTreeMatchesHeadTree({ cwd, baseSha, headSha, timeoutMs: READY_CI_GH_TIMEOUT_MS });
+  async mergeResultTreeMatchesHead({ cwd, repo, baseSha, headSha }) {
+    return mergeTreeMatchesHeadTree({ cwd, repo, baseSha, headSha, timeoutMs: READY_CI_GH_TIMEOUT_MS });
   },
 };
 
@@ -645,6 +770,8 @@ export interface ReadyCiGateOpts {
   /** The reviewed head. null = no recorded head; the live head is used. */
   expectedHeadSha: string | null;
   baseRef: string;
+  /** NOT-1933: issue repository identity selecting its GitHub credential. */
+  repo?: string;
   timeoutMs: number;
   /**
    * NOT-1044: past-window stall bound for a tracked pending required run.
@@ -714,7 +841,7 @@ export function formatReadyCiElapsed(ms: number): string {
  * head. See the module header for the full contract.
  */
 export async function promoteAndAwaitReadyCi(opts: ReadyCiGateOpts): Promise<ReadyCiOutcome> {
-  const gh = opts.gh ?? realReadyCiGh;
+  const gh = readyCiGhForRepo(opts.gh ?? realReadyCiGh, opts.repo);
   let view: ReadyCiPrView;
   try {
     view = await gh.viewPr({ cwd: opts.cwd, number: opts.number });

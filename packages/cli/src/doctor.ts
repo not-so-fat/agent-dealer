@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cursorAuthIssueFromOutput } from "@agent-dealer/shared";
+import { cursorAuthIssueFromOutput, formatGithubRepoCredentialHealthLines } from "@agent-dealer/shared";
 import { claudeAvailable, cursorAvailable } from "./cli-check.js";
 import {
   loadProdEnvFile,
@@ -157,6 +157,17 @@ export async function runDoctor(): Promise<number> {
     }
   } else {
     console.warn(`⚠ no config — run: agent-dealer setup`);
+  }
+
+  // NOT-1933: one line per configured GitHub credential owner — owner and
+  // status only, never secret material. A missing/classic credential fails
+  // doctor so the operator fixes it before issues park on it.
+  for (const line of formatGithubRepoCredentialHealthLines()) {
+    if (line.startsWith("✓")) console.log(line);
+    else {
+      console.error(line);
+      failed = true;
+    }
   }
 
   const home = prodHomeDir();

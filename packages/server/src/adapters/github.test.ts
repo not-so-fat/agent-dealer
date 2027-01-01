@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { formatGithubRepoCredentialHealthLines } from "@agent-dealer/shared";
 import {
   ChecksPermissionError,
   ChecksUnreadableError,
+  GithubCredentialError,
   isChecksPermissionMessage,
   parsePrView,
   summarizeChecks,
@@ -2311,4 +2313,402 @@ test("NOT-1373: a pinned poll waits out the lagging head and returns the pushed 
     intervalMs: 1,
   });
   assert.equal(result, "success");
+});
+
+// --- NOT-1933: per-repository-owner GitHub credentials (real spawn path) ---
+
+const CRED_TOKEN_ALPHA = "github_pat_sentinelAlpha111";
+const CRED_TOKEN_BETA = "github_pat_sentinelBeta222";
+const CRED_TOKEN_SPECIAL = "github_pat_sentinelSpecial333";
+const CRED_TOKEN_CLASSIC = "ghp_sentinelClassic444";
+
+interface RecordedChild {
+  tool: string;
+  cwd: string;
+  args: string;
+  token: string;
+  /** Values of the configured PAT-bearing env vars as seen by the child. */
+  alphaEnv: string;
+  betaEnv: string;
+  specialEnv: string;
+}
+
+/**
+ * Recording `gh`/`git` executables on PATH: every child the adapter spawns
+ * through the real exec path appends one JSON line (tool, cwd, args,
+ * GH_TOKEN) to $RECORD_FILE. Set FAKE_GH_REFUSE=1 to make `gh` reject the
+ * presented token the way GitHub does (401, echoing the token back).
+ */
+function makeRecordingBinSpawn(): { dirs: string[]; recordFile: string; read: () => RecordedChild[] } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-cred-bin-"));
+  const recordFile = path.join(root, "records.jsonl");
+  const gh = [
+    "#!/bin/sh",
+    `printf '{"tool":"gh","cwd":"%s","args":"%s","token":"%s","alphaEnv":"%s","betaEnv":"%s","specialEnv":"%s"}\\n' "$(pwd)" "$*" "\${GH_TOKEN:-}" "\${DEALER_TOKEN_ALPHA:-}" "\${DEALER_TOKEN_BETA:-}" "\${DEALER_TOKEN_SPECIAL:-}" >> "$RECORD_FILE"`,
+    'if [ -n "${FAKE_GH_REFUSE:-}" ]; then echo "HTTP 401: Bad credentials (token=${GH_TOKEN:-})" >&2; exit 1; fi',
+    'if [ -n "${FAKE_GH_PERMISSION:-}" ]; then echo "HTTP 403: permission denied for token=${GH_TOKEN:-} (resource not accessible by integration)" >&2; exit 1; fi',
+    'case "$1 $2" in',
+    '  "pr create") echo "https://github.com/acme/app/pull/42" ;;',
+    '  "pr view") case "$*" in *statusCheckRollup*) echo \'{"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","statusCheckRollup":[{"name":"ci","conclusion":"success","status":"completed"}]}\' ;; *number,url*) echo \'{"number":42,"url":"https://github.com/acme/app/pull/42"}\' ;; *) echo \'{"number":42,"url":"https://github.com/acme/app/pull/42","baseRefName":"main","headRefName":"issue-1","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","isDraft":true}\' ;; esac ;;',
+    '  *) : ;;',
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  const git = [
+    "#!/bin/sh",
+    `printf '{"tool":"git","cwd":"%s","args":"%s","token":"%s","alphaEnv":"%s","betaEnv":"%s","specialEnv":"%s"}\\n' "$(pwd)" "$*" "\${GH_TOKEN:-}" "\${DEALER_TOKEN_ALPHA:-}" "\${DEALER_TOKEN_BETA:-}" "\${DEALER_TOKEN_SPECIAL:-}" >> "$RECORD_FILE"`,
+    'case "$1" in',
+    '  rev-parse) echo "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ;;',
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(root, "gh"), gh, { mode: 0o755 });
+  fs.writeFileSync(path.join(root, "git"), git, { mode: 0o755 });
+  const dirs = [root, root, root].map((d, i) => {
+    const cwd = path.join(d, `cwd${i}`);
+    fs.mkdirSync(cwd, { recursive: true });
+    // `pwd` in the recording scripts is physical (/private/var/...); match it.
+    return fs.realpathSync(cwd);
+  });
+  return {
+    dirs,
+    recordFile,
+    read: () =>
+      fs.existsSync(recordFile)
+        ? fs
+            .readFileSync(recordFile, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as RecordedChild)
+        : [],
+  };
+}
+
+async function withCredentialEnv<T>(
+  vars: Record<string, string | undefined>,
+  fn: () => Promise<T>
+): Promise<T> {
+  const keys = ["AGENT_DEALER_GITHUB_REPO_CREDENTIALS", "DEALER_TOKEN_ALPHA", "DEALER_TOKEN_BETA", "DEALER_TOKEN_SPECIAL", "DEALER_TOKEN_CLASSIC", "GH_TOKEN", "RECORD_FILE", "FAKE_GH_REFUSE", "FAKE_GH_PERMISSION", "PATH"];
+  const prev = new Map(keys.map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const k of keys) {
+      const v = prev.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+function credentialSetting(): string {
+  return JSON.stringify({
+    "acme/*": "DEALER_TOKEN_ALPHA",
+    "beta/*": "DEALER_TOKEN_BETA",
+    "acme/special": "DEALER_TOKEN_SPECIAL",
+  });
+}
+
+async function ownerWorkflow(repo: string, cwd: string, bodyFilePath: string): Promise<void> {
+  const adapter = createGithubAdapter();
+  const created = await adapter.createDraftPr({
+    cwd,
+    repo,
+    base: "main",
+    head: "issue-1",
+    title: "NOT-1933 probe",
+    bodyFilePath,
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const poll = await pollPrChecksDetailed(adapter, {
+    cwd,
+    repo,
+    number: 42,
+    timeoutMs: 5_000,
+    intervalMs: 10,
+  });
+  assert.equal(poll.result, "success");
+  const published = await adapter.publishReview({
+    cwd,
+    repo,
+    number: 42,
+    event: "APPROVE",
+    bodyFilePath,
+  });
+  assert.equal(published.ok, true, JSON.stringify(published));
+}
+
+test("NOT-1933: two owners interleaved through the real spawn path each child carries only its owner's token (exact repo override wins)", async () => {
+  const rec = makeRecordingBinSpawn();
+  const bodyFilePath = path.join(rec.dirs[0], "body.md");
+  fs.writeFileSync(bodyFilePath, "body");
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: credentialSetting(),
+      DEALER_TOKEN_ALPHA: CRED_TOKEN_ALPHA,
+      DEALER_TOKEN_BETA: CRED_TOKEN_BETA,
+      DEALER_TOKEN_SPECIAL: CRED_TOKEN_SPECIAL,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+    },
+    async () => {
+      // Capture everything the workflows log: no sentinel may reach a log.
+      const logged: string[] = [];
+      const originals = new Map<string, unknown>();
+      for (const level of ["log", "info", "warn", "error"] as const) {
+        originals.set(level, console[level]);
+        console[level] = (...args: unknown[]) => {
+          logged.push(args.map((a) => String(a)).join(" "));
+        };
+      }
+      try {
+        // Interleave all three workflows in parallel through the real spawn path.
+        await Promise.all([
+          ownerWorkflow("github.com/acme/app", rec.dirs[0], bodyFilePath),
+          ownerWorkflow("github.com/beta/app", rec.dirs[1], bodyFilePath),
+          ownerWorkflow("github.com/acme/special", rec.dirs[2], bodyFilePath),
+        ]);
+      } finally {
+        for (const [level, fn] of originals) console[level as "log"] = fn as typeof console.log;
+      }
+      const logText = logged.join("\n");
+      assert.ok(!logText.includes(CRED_TOKEN_ALPHA) && !logText.includes(CRED_TOKEN_BETA) && !logText.includes(CRED_TOKEN_SPECIAL), "no sentinel in captured logs after success");
+    }
+  );
+  const rows = rec.read();
+  const expectOnly = (cwd: string, token: string) => {
+    const mine = rows.filter((r) => r.cwd === cwd);
+    assert.ok(mine.length >= 4, `expected git+gh children for ${cwd}, got ${mine.length}`);
+    assert.ok(mine.some((r) => r.tool === "git" && r.args.startsWith("ls-tree")), "git child recorded");
+    assert.ok(mine.some((r) => r.tool === "gh" && r.args.startsWith("pr create")), "gh pr create recorded");
+    assert.ok(mine.some((r) => r.tool === "gh" && r.args.includes("statusCheckRollup")), "gh checks read recorded");
+    assert.ok(mine.some((r) => r.tool === "gh" && r.args.startsWith("pr review")), "gh review recorded");
+    for (const row of mine) {
+      assert.equal(row.token, token, `${row.tool} ${row.args} in ${cwd}`);
+      // Isolation: no child carries any owner's PAT under its original env
+      // var name — the selected token rides GH_TOKEN only, other owners'
+      // PAT variables never enter the child environment at all.
+      assert.equal(row.alphaEnv, "", `${row.tool} ${row.args} in ${cwd} must not carry DEALER_TOKEN_ALPHA`);
+      assert.equal(row.betaEnv, "", `${row.tool} ${row.args} in ${cwd} must not carry DEALER_TOKEN_BETA`);
+      assert.equal(row.specialEnv, "", `${row.tool} ${row.args} in ${cwd} must not carry DEALER_TOKEN_SPECIAL`);
+    }
+  };
+  expectOnly(rec.dirs[0], CRED_TOKEN_ALPHA);
+  expectOnly(rec.dirs[1], CRED_TOKEN_BETA);
+  expectOnly(rec.dirs[2], CRED_TOKEN_SPECIAL);
+  // No process-wide state: the parent env never gained a token.
+  assert.equal(process.env.GH_TOKEN, undefined);
+});
+
+test("NOT-1933: an unmatched owner behaves exactly as with the setting absent", async () => {
+  const rec = makeRecordingBinSpawn();
+  const cwd = rec.dirs[0];
+  const runOnce = async (setting: string | undefined) => {
+    const before = rec.read().length;
+    await withCredentialEnv(
+      {
+        AGENT_DEALER_GITHUB_REPO_CREDENTIALS: setting,
+        DEALER_TOKEN_ALPHA: CRED_TOKEN_ALPHA,
+        GH_TOKEN: undefined,
+        RECORD_FILE: rec.recordFile,
+        PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+      },
+      async () => {
+        const view = await createGithubAdapter().viewPr({ cwd, repo: "github.com/other/app", branch: "issue-1" });
+        assert.equal(view?.number, 42);
+      }
+    );
+    return rec.read().slice(before);
+  };
+  const unmatched = await runOnce(credentialSetting());
+  const absent = await runOnce(undefined);
+  assert.deepEqual(unmatched, absent);
+  assert.ok(unmatched.length > 0 && unmatched.every((r) => r.token === ""), "no GH_TOKEN injected for ambient owner");
+});
+
+test("NOT-1933: a configured owner with a missing secret spawns nothing and parks naming the owner", async () => {
+  const rec = makeRecordingBinSpawn();
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "acme/*": "DEALER_TOKEN_ALPHA" }),
+      DEALER_TOKEN_ALPHA: undefined,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+    },
+    async () => {
+      await assert.rejects(
+        createGithubAdapter().viewPr({ cwd: rec.dirs[0], repo: "github.com/acme/app", branch: "issue-1" }),
+        (err: unknown) => {
+          assert.ok(err instanceof GithubCredentialError);
+          assert.equal(err.kind, "missing");
+          assert.equal(err.owner, "acme");
+          assert.match(err.message, /acme/);
+          return true;
+        }
+      );
+    }
+  );
+  assert.deepEqual(rec.read(), [], "no child spawned, no fallback login attempted");
+});
+
+test("NOT-1933: a classic token for a configured owner spawns nothing and parks naming the owner", async () => {
+  const rec = makeRecordingBinSpawn();
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "acme/*": "DEALER_TOKEN_CLASSIC" }),
+      DEALER_TOKEN_CLASSIC: CRED_TOKEN_CLASSIC,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+    },
+    async () => {
+      await assert.rejects(
+        createGithubAdapter().createDraftPr({
+          cwd: rec.dirs[0],
+          repo: "github.com/acme/app",
+          base: "main",
+          head: "issue-1",
+          title: "x",
+          bodyFilePath: path.join(rec.dirs[0], "body.md"),
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof GithubCredentialError);
+          assert.equal(err.kind, "classic");
+          assert.equal(err.owner, "acme");
+          assert.ok(!err.message.includes(CRED_TOKEN_CLASSIC));
+          return true;
+        }
+      );
+    }
+  );
+  assert.deepEqual(rec.read(), [], "no child spawned, no fallback login attempted");
+});
+
+test("NOT-1933: a refused credential parks once with the owner named, no sentinel in the reason, no alternate login", async () => {
+  const rec = makeRecordingBinSpawn();
+  const bodyFilePath = path.join(rec.dirs[0], "body.md");
+  fs.writeFileSync(bodyFilePath, "body");
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "acme/*": "DEALER_TOKEN_ALPHA" }),
+      DEALER_TOKEN_ALPHA: CRED_TOKEN_ALPHA,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      FAKE_GH_REFUSE: "1",
+      PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+    },
+    async () => {
+      await assert.rejects(
+        createGithubAdapter().publishReview({
+          cwd: rec.dirs[0],
+          repo: "github.com/acme/app",
+          number: 42,
+          event: "APPROVE",
+          bodyFilePath,
+        }),
+        (err: unknown) => {
+          assert.ok(err instanceof GithubCredentialError);
+          assert.equal(err.kind, "refused");
+          assert.equal(err.owner, "acme");
+          assert.match(err.message, /acme/);
+          assert.ok(!err.message.includes(CRED_TOKEN_ALPHA), "reason must not carry the token");
+          return true;
+        }
+      );
+    }
+  );
+  const rows = rec.read();
+  assert.equal(rows.length, 1, "exactly one attempt — no retry, no fallback login");
+  assert.equal(rows[0]!.token, CRED_TOKEN_ALPHA);
+  assert.ok(rows[0]!.args.startsWith("pr review"));
+});
+
+test("NOT-1933: the merge child carries only its repository owner's token", async () => {
+  const rec = makeRecordingBinSpawn();
+  const { realMergePr } = await import("../coordinator/auto-merge.js");
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "beta/*": "DEALER_TOKEN_BETA" }),
+      DEALER_TOKEN_BETA: CRED_TOKEN_BETA,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+    },
+    async () => {
+      const merged = await realMergePr({
+        cwd: rec.dirs[1],
+        number: 42,
+        expectedHeadSha: "a".repeat(40),
+        repo: "github.com/beta/app",
+      });
+      assert.deepEqual(merged, { ok: true });
+    }
+  );
+  const rows = rec.read();
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0]!.args.startsWith("pr merge"));
+  assert.equal(rows[0]!.token, CRED_TOKEN_BETA);
+  assert.equal(rows[0]!.betaEnv, "", "merge child must not carry the PAT under its original env var name");
+  assert.equal(rows[0]!.alphaEnv, "", "merge child must not carry another owner's PAT env var");
+});
+
+test("NOT-1933: a non-refusal child error echoing the token is redacted before it leaves the adapter", async () => {
+  const rec = makeRecordingBinSpawn();
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "acme/*": "DEALER_TOKEN_ALPHA" }),
+      DEALER_TOKEN_ALPHA: CRED_TOKEN_ALPHA,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      FAKE_GH_PERMISSION: "1",
+      PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
+    },
+    async () => {
+      await assert.rejects(
+        createGithubAdapter().viewPr({ cwd: rec.dirs[0], repo: "github.com/acme/app", branch: "issue-1" }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.ok(!(err instanceof GithubCredentialError), "a permission denial is not a credential refusal");
+          assert.match(err.message, /403/);
+          assert.ok(!err.message.includes(CRED_TOKEN_ALPHA), "the selected token must not reach the error text");
+          assert.ok(!String((err as { stderr?: unknown }).stderr ?? "").includes(CRED_TOKEN_ALPHA));
+          return true;
+        }
+      );
+    }
+  );
+  const rows = rec.read();
+  assert.equal(rows.length, 1, "exactly one child attempt — no retry on another login");
+  assert.equal(rows[0]!.token, CRED_TOKEN_ALPHA);
+});
+
+test("NOT-1933: health lines show one row per configured owner with owner and status only", async () => {
+  await withCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({
+        "acme/*": "DEALER_TOKEN_ALPHA",
+        "beta/*": "DEALER_TOKEN_BETA",
+      }),
+      DEALER_TOKEN_ALPHA: CRED_TOKEN_ALPHA,
+      DEALER_TOKEN_BETA: undefined,
+    },
+    async () => {
+      const lines = formatGithubRepoCredentialHealthLines();
+      assert.equal(lines.length, 2);
+      assert.ok(lines.some((l) => l.includes("acme") && l.includes("configured")));
+      assert.ok(lines.some((l) => l.includes("beta") && l.includes("missing")));
+      for (const line of lines) {
+        assert.ok(!line.includes(CRED_TOKEN_ALPHA) && !line.includes(CRED_TOKEN_BETA), "no credential material");
+        assert.ok(!line.includes("DEALER_TOKEN"), "no secret env names");
+      }
+    }
+  );
 });

@@ -13,6 +13,7 @@ export * from "./outbound-draft.js";
 export * from "./playbook-reflect.js";
 export * from "./issues.js";
 export * from "./github-repo.js";
+export * from "./github-credentials.js";
 export * from "./linear-intake.js";
 export * from "./worker-sessions.js";
 export * from "./failure-cause.js";

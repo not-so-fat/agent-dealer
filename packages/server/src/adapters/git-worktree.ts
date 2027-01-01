@@ -14,7 +14,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { WorkerSessionRole } from "@agent-dealer/shared";
+import { GithubCredentialError } from "@agent-dealer/shared";
 import { withRepoLock } from "../runners/process-registry.js";
+import { credentialErrorFromGitFailure, scrubBoundGithubCredential, withGithubCredentialEnv } from "./credential-context.js";
 
 /** Directory name under the issue repo for coordinator-managed role worktrees.
  * Kept inside the repo (not `$AGENT_DEALER_HOME`) so `agent-deck use` grants cover the
@@ -52,7 +54,12 @@ function run(
   opts: { cwd: string; timeout?: number; maxBuffer?: number; env?: Record<string, string> }
 ): Promise<{ stdout: string; stderr: string }> {
   for (const observer of gitCommandObservers) observer(args, opts.cwd);
-  return execFileAsync(file, args, { ...opts, encoding: "utf8" });
+  // NOT-1933: the flow-bound repository credential (if any) rides every
+  // git child — fetch, push, ls-remote included — without touching
+  // process.env. Refusals of that credential surface to the caller, whose
+  // effect keys park on them; scrub the token out of the rethrown message.
+  const env = withGithubCredentialEnv(opts.env);
+  return execFileAsync(file, args, { ...opts, env, encoding: "utf8" });
 }
 
 async function git(
@@ -68,7 +75,9 @@ async function git(
     });
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string };
-    throw new Error(`git ${args.join(" ")} failed: ${e.stderr?.trim() || e.message}`);
+    if (err instanceof GithubCredentialError) throw err;
+    const detail = e.stderr?.trim() || e.message;
+    throw credentialErrorFromGitFailure(new Error(`git ${args.join(" ")} failed: ${detail}`), detail);
   }
 }
 
@@ -141,11 +150,17 @@ export async function fetchRemoteBase(
     const e = err as { message?: string; stderr?: string; killed?: boolean };
     const timedOut = e?.killed === true;
     const detail = typeof e?.stderr === "string" && e.stderr.trim() ? e.stderr.trim() : e?.message;
+    // NOT-1933: a refused configured credential parks (thrown), never a deferral.
+    const wrapped = credentialErrorFromGitFailure(err, detail ?? "");
+    if (wrapped instanceof GithubCredentialError) throw wrapped;
+    // NOT-1933 repair: the reason below carries the raw child detail — scrub
+    // the bound token out of it before it can reach an issue reason or log.
+    const safeDetail = detail ? scrubBoundGithubCredential(detail) : detail;
     return {
       ok: false,
       reason: timedOut
         ? `git fetch origin ${baseBranch} timed out after ${boundMs}ms — network or VPN may be down`
-        : `git fetch origin ${baseBranch} failed: ${detail}`,
+        : `git fetch origin ${baseBranch} failed: ${safeDetail}`,
     };
   }
   try {
@@ -207,6 +222,9 @@ export async function fetchReusedBranch(
   } catch (err) {
     const e = err as { killed?: boolean };
     const detail = fetchErrorDetail(err);
+    // NOT-1933: a refused configured credential parks (thrown), never a deferral.
+    const wrapped = credentialErrorFromGitFailure(err, detail);
+    if (wrapped instanceof GithubCredentialError) throw wrapped;
     if (NO_REMOTE_REF_PATTERNS.test(detail)) {
       return { ok: true, remoteSha: null };
     }
@@ -215,7 +233,7 @@ export async function fetchReusedBranch(
       ok: false,
       reason: timedOut
         ? `git fetch ${remote} ${branch} timed out after ${boundMs}ms — network or VPN may be down`
-        : `git fetch ${remote} ${branch} failed: ${detail}`,
+        : `git fetch ${remote} ${branch} failed: ${scrubBoundGithubCredential(detail)}`,
     };
   }
   try {

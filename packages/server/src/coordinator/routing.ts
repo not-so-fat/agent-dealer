@@ -133,6 +133,9 @@ export type DeveloperOutcome =
    * straight to one human policy_escalation with the missing-permission
    * message; never spends an infra attempt. */
   | { kind: "checks_unreadable"; reason: string }
+  /** NOT-1933: the repository's configured GitHub credential is missing,
+   * classic, or refused — park once naming the owner; no retry, no fallback. */
+  | { kind: "github_credential_failed"; reason: string }
   /** Agent Deck config, connection, bound-deck, or required-playbook preflight failed. */
   | { kind: "deck_failure"; reason: string }
   /** NOT-197: the pre-branch `git fetch origin <base>` failed or timed out — nothing
@@ -180,6 +183,8 @@ export type ReviewerOutcome =
   | { kind: "session_failed"; reason?: string; runnerSetupFailed?: boolean }
   | { kind: "deck_failure"; reason: string }
   | { kind: "publish_failed"; reason?: string }
+  /** NOT-1933: same credential park as the developer route, for review-time GitHub calls. */
+  | { kind: "github_credential_failed"; reason: string }
   /** NOT-1403 repair: a draft was promoted (or a prior ready-head wait is
    * being resumed) but required checks never completed on the pinned head —
    * persistent skipped snapshot, poll timeout/abort/read failure, or a
@@ -598,6 +603,11 @@ export function routeDeveloperOutcome(outcome: DeveloperOutcome, limits: RouteLi
       // NOT-670: a missing GitHub permission — retrying the developer (or the
       // poll) cannot grant it, so escalate once with the exact message: no
       // infra attempt spent, no retry, no limit-reached suffix.
+      return { next: "human_action", actionType: "policy_escalation", reason: outcome.reason };
+    case "github_credential_failed":
+      // NOT-1933: the configured per-owner credential is missing/classic/refused.
+      // Retrying cannot fix it and any other login is forbidden, so park once
+      // naming the owner — no infra attempt spent, no retry.
       return { next: "human_action", actionType: "policy_escalation", reason: outcome.reason };
     case "no_pr":
     case "deck_failure": {
@@ -1094,6 +1104,10 @@ export function routeReviewerOutcome(
       // deferral before routing (same as the developer kind); reaching routing
       // directly (unit callers) must still read as a wait, never a review.
       return { next: "defer_work", reason: outcome.reason };
+    case "github_credential_failed":
+      // NOT-1933: park once naming the credential owner; never fail over to
+      // another reviewer or login for a GitHub-side credential problem.
+      return { next: "human_action", actionType: "policy_escalation", reason: outcome.reason };
     case "verdict":
       return routeVerdict(outcome.result, limits, pinnedHeadSha);
   }

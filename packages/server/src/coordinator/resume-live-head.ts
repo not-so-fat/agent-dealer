@@ -49,7 +49,7 @@ async function defaultReader(issue: ResumeLiveHeadIssue): Promise<string | null>
   if (issue.prNumber == null) return null;
   // NOT-151: issue.repo is a portable identity, never a cwd — resolve the managed clone first.
   const cwd = classifyIssueRepo(issue.repo).repoPath;
-  const view = await createGithubAdapter().viewPr({ cwd, number: issue.prNumber });
+  const view = await createGithubAdapter().viewPr({ cwd, repo: issue.repo, number: issue.prNumber });
   return view?.headRefOid ?? null;
 }
 

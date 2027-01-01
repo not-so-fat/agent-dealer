@@ -1684,3 +1684,167 @@ test("NOT-1060: missing base identity at the sync-retry re-read holds with zero 
   assert.equal(getIssue(issueId)!.status, "needs_human");
   assert.match(getIssue(issueId)!.currentIntent ?? "", /baseRefName missing/);
 });
+
+// NOT-1933 (repair): the ready-to-merge gate must carry the selected
+// repository credential on EVERY child it spawns — the `gh` reads/promotion
+// and the direct `git` children behind latestBaseTip (fetch), workflow
+// discovery (ls-tree/show), ancestry (merge-base) and tree equivalence
+// (merge-tree/rev-parse). Recording executables on the real spawn path
+// prove each child received only acme's token; a permission error echoing
+// the token must be redacted before it becomes the gate's hold reason.
+const GATE_TOKEN_ACME = "github_pat_gateSentinelAcme555";
+
+function makeGateRecordingBin(): { dir: string; recordFile: string; read: () => Array<{ tool: string; args: string; token: string }> } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dealer-gate-cred-bin-"));
+  const recordFile = path.join(dir, "records.jsonl");
+  const workflow = [
+    "name: CI",
+    "on:",
+    "  pull_request:",
+    "    types:",
+    "      - ready_for_review",
+    "jobs:",
+    "  test:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    '      - run: "true"',
+    "",
+  ].join("\n");
+  const gh = [
+    "#!/bin/sh",
+    `printf '{"tool":"gh","args":"%s","token":"%s"}\\n' "$*" "\${GH_TOKEN:-}" >> "$RECORD_FILE"`,
+    'if [ -n "${FAKE_GH_PERMISSION:-}" ]; then echo "HTTP 403: permission denied for token=${GH_TOKEN:-}" >&2; exit 1; fi',
+    'case "$1 $2" in',
+    '  "pr view") echo \'{"isDraft":true,"headRefOid":"' + "a".repeat(40) + '","state":"OPEN","baseRefName":"main"}\' ;;',
+    `  "pr ready") touch "$(dirname "$RECORD_FILE")/ready-marker" ;;`,
+    '  "run list") if [ -f "$(dirname "$RECORD_FILE")/ready-marker" ]; then echo \'[{"databaseId":99,"status":"completed","conclusion":"success","event":"pull_request","workflowName":"CI"}]\'; else echo \'[]\'; fi ;;',
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  const gitLines = [
+    "#!/bin/sh",
+    `printf '{"tool":"git","args":"%s","token":"%s"}\\n' "$*" "\${GH_TOKEN:-}" >> "$RECORD_FILE"`,
+    'case "$1" in',
+    "  fetch) exit 0 ;;",
+    `  rev-parse) case "$*" in *'^{tree}'*) echo '${"c".repeat(40)}' ;; *) echo '${"b".repeat(40)}' ;; esac ;;`,
+    "  ls-tree) echo '.github/workflows/ci.yml' ;;",
+    "  show) cat <<'EOF_WORKFLOW'",
+    ...workflow.split("\n"),
+    "EOF_WORKFLOW",
+    "    ;;",
+    "  merge-base) exit 1 ;;",
+    `  merge-tree) echo '${"c".repeat(40)}' ;;`,
+    "esac",
+    "exit 0",
+    "",
+  ];
+  fs.writeFileSync(path.join(dir, "gh"), gh, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, "git"), gitLines.join("\n"), { mode: 0o755 });
+  return {
+    dir,
+    recordFile,
+    read: () =>
+      fs.existsSync(recordFile)
+        ? fs.readFileSync(recordFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { tool: string; args: string; token: string })
+        : [],
+  };
+}
+
+async function withGateCredentialEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
+  const keys = ["AGENT_DEALER_GITHUB_REPO_CREDENTIALS", "DEALER_TOKEN_GATE", "GH_TOKEN", "RECORD_FILE", "FAKE_GH_PERMISSION", "PATH"];
+  const prev = new Map(keys.map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const k of keys) {
+      const v = prev.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test("NOT-1933: every ready-gate child (gh reads, promotion, fetch, ls-tree/show, merge-base, merge-tree) carries only the repo owner's token", async () => {
+  const rec = makeGateRecordingBin();
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+  const instance = getActiveWorkflowInstance(issueId)!;
+  const outcome = await withGateCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "acme/*": "DEALER_TOKEN_GATE" }),
+      DEALER_TOKEN_GATE: GATE_TOKEN_ACME,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      FAKE_GH_PERMISSION: undefined,
+      PATH: `${rec.dir}:${process.env.PATH ?? ""}`,
+    },
+    () =>
+      promoteAndAwaitReadyCi({
+        issueId,
+        workflowInstanceId: instance.id,
+        round: 1,
+        cwd: fixtureRepo,
+        number: 42,
+        expectedHeadSha: "a".repeat(40),
+        baseRef: "main",
+        repo: "github.com/acme/app",
+        timeoutMs: 5_000,
+        intervalMs: 10,
+      })
+  );
+  assert.equal(outcome.kind, "proceed", JSON.stringify(outcome));
+  const rows = rec.read();
+  const seen = rows.map((r) => `${r.tool} ${r.args.split(" ")[0]}`);
+  for (const expected of ["gh pr", "gh run", "git fetch", "git ls-tree", "git show", "git merge-base", "git merge-tree", "git rev-parse"]) {
+    assert.ok(seen.includes(expected), `expected a ${expected} child, saw: ${seen.join(" | ")}`);
+  }
+  assert.ok(rows.some((r) => r.tool === "gh" && r.args.startsWith("pr ready")), "promotion child recorded");
+  for (const row of rows) {
+    assert.equal(row.token, GATE_TOKEN_ACME, `${row.tool} ${row.args} must carry only acme's token`);
+  }
+});
+
+test("NOT-1933: a non-refusal gate error echoing the selected token is redacted from the hold reason", async () => {
+  const rec = makeGateRecordingBin();
+  const issueId = newIssue();
+  startWorkflow(issueId);
+  const { getActiveWorkflowInstance } = await import("../repository/workflow-events.js");
+  const instance = getActiveWorkflowInstance(issueId)!;
+  const outcome = await withGateCredentialEnv(
+    {
+      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({ "acme/*": "DEALER_TOKEN_GATE" }),
+      DEALER_TOKEN_GATE: GATE_TOKEN_ACME,
+      GH_TOKEN: undefined,
+      RECORD_FILE: rec.recordFile,
+      FAKE_GH_PERMISSION: "1",
+      PATH: `${rec.dir}:${process.env.PATH ?? ""}`,
+    },
+    () =>
+      promoteAndAwaitReadyCi({
+        issueId,
+        workflowInstanceId: instance.id,
+        round: 1,
+        cwd: fixtureRepo,
+        number: 42,
+        expectedHeadSha: "a".repeat(40),
+        baseRef: "main",
+        repo: "github.com/acme/app",
+        timeoutMs: 5_000,
+        intervalMs: 10,
+      })
+  );
+  assert.equal(outcome.kind, "gh_failed", JSON.stringify(outcome));
+  if (outcome.kind === "gh_failed") {
+    assert.match(outcome.reason, /403/);
+    assert.ok(!outcome.reason.includes(GATE_TOKEN_ACME), "gate hold reason must not carry the selected token");
+  }
+  const rows = rec.read();
+  assert.equal(rows.length, 1, "exactly one attempt — no fallback login");
+  assert.equal(rows[0]!.token, GATE_TOKEN_ACME);
+});

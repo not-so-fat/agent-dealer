@@ -20,11 +20,16 @@ import path from "node:path";
 import {
   capacityAccountKey,
   externalIssueBranchName,
+  githubCredentialChildEnv,
   isMetaClaudeCodeSession,
   parseProfileSnapshot,
   roleCeiling,
   withExternalClosingLine,
 } from "@agent-dealer/shared";
+import {
+  runWithGithubCredential,
+  type BoundGithubCredential,
+} from "../adapters/credential-context.js";
 import type { EffectContext } from "./effect-registry.js";
 import type { DeveloperOutcome } from "./routing.js";
 import {
@@ -104,7 +109,9 @@ import {
 import { baseRefCandidates, inspectBranchProgress } from "./branch-progress.js";
 import {
   ChecksUnreadableError,
+  GithubCredentialError,
   formatChecksFailureDetails,
+  githubAdapterForRepo,
   realGithubAdapter,
   pollPrChecksDetailed,
   type GithubAdapter,
@@ -1898,6 +1905,11 @@ async function runPublishOnlyHandoff(
     if (err instanceof ChecksUnreadableError) {
       return { kind: "checks_unreadable", reason: err.message };
     }
+    // NOT-1933: a configured credential that is missing/classic/refused parks
+    // once naming the owner — no retry, no fallback login.
+    if (err instanceof GithubCredentialError) {
+      return { kind: "github_credential_failed", reason: err.message };
+    }
     return {
       kind: "adapter_failure",
       reason: String(err),
@@ -1908,7 +1920,40 @@ async function runPublishOnlyHandoff(
 
 export async function runDeveloperEffect(
   ctx: EffectContext,
-  deps: DeveloperEffectDeps = defaultDeps
+  rawDeps: DeveloperEffectDeps = defaultDeps
+): Promise<DeveloperOutcome> {
+  const { issue } = ctx;
+  // NOT-1933: resolve this issue's repository credential once, before any
+  // session spend. A configured-but-unusable credential parks here, once,
+  // naming the owner — no child spawns and no other login is tried. A
+  // matched token is bound to every git/gh child below (adapter env for
+  // `gh`, async context for `git`); ambient owners behave exactly as today.
+  let bound: BoundGithubCredential | undefined;
+  try {
+    const { env, tokenResolution, secretEnvNames } = githubCredentialChildEnv(issue.repo);
+    if (tokenResolution && env) {
+      bound = {
+        env,
+        token: tokenResolution.token,
+        owner: tokenResolution.owner,
+        pattern: tokenResolution.pattern,
+        repoSlug: `${tokenResolution.owner}/${tokenResolution.repo}`,
+        secretEnvNames: secretEnvNames ?? [],
+      };
+    }
+  } catch (err) {
+    if (err instanceof GithubCredentialError) {
+      return { kind: "github_credential_failed", reason: err.message };
+    }
+    throw err;
+  }
+  const deps: DeveloperEffectDeps = { ...rawDeps, github: githubAdapterForRepo(rawDeps.github, issue.repo) };
+  return runWithGithubCredential(bound, () => runDeveloperEffectInner(ctx, deps));
+}
+
+async function runDeveloperEffectInner(
+  ctx: EffectContext,
+  deps: DeveloperEffectDeps
 ): Promise<DeveloperOutcome> {
   const { issue, workItem, instance } = ctx;
   const sessionId = workItem.workerSessionId;
@@ -3634,6 +3679,11 @@ export async function runDeveloperEffect(
     // spawn (transient git fetch, PR-checks poll, gh verify) keeps the pre-existing
     // adapter_failure: the session did start, run, and possibly commit, so calling
     // it "could not start" would feed a false reason into the retry prompt.
+    // NOT-1933: a credential failure parks before any of that routing — it
+    // is neither a could-not-start nor an adapter_failure retry.
+    if (err instanceof GithubCredentialError) {
+      return { kind: "github_credential_failed", reason: err.message };
+    }
     if (!sessionStarted) {
       // NOT-1414: a Runner `unschedulable` submit rejection holds the issue
       // (routing) with Runner's reason instead of retrying the same job.
