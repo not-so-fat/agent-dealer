@@ -1,7 +1,14 @@
 // packages/server/src/coordinator/reviewer-result.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReviewerResult } from "./reviewer-result.js";
+import {
+  deriveFrozenBlockersFromReviews,
+  demoteUntracedBlockingFindings,
+  parseReviewerResult,
+  validateFrozenReview,
+  type BlockingTraceContext,
+  type ReviewerResult,
+} from "./reviewer-result.js";
 
 const valid = {
   verdict: "approved",
@@ -112,4 +119,101 @@ test("Runner uses the last object in the assistant response and ignores tools an
   ];
   assert.deepEqual(parseReviewerResult(records.map(r => JSON.stringify(r)).join("\n")), valid);
   assert.equal(parseReviewerResult(JSON.stringify(records[2])), null);
+});
+
+// NOT-1939: an evidence request the frozen criteria do not require is advice,
+// never a frozen blocker — even in the first substantive review.
+const AGENT_CRITERION = "Fixture tests replay the review-round routing shape [agent]";
+const OPERATOR_CRITERION = "Operator records the live Orca Sessions result [operator]";
+const TRACE: BlockingTraceContext = {
+  criteria: [AGENT_CRITERION, OPERATOR_CRITERION],
+  visualReviewRequired: false,
+  redFirstGateApplies: false,
+};
+const screenshotFinding = {
+  fingerprint: "real-orca-sessions-visual-evidence-pending",
+  severity: "blocking" as const,
+  title: "Missing rendered Orca Sessions screenshots",
+  rationale: "Provide real rendered app screenshots of the Sessions screen; synthetic pages do not count as evidence.",
+};
+function resultWith(overrides: Record<string, unknown> = {}): ReviewerResult {
+  return {
+    verdict: "changes_requested",
+    baseSha: "b",
+    headSha: "h1",
+    acceptanceCriteriaAssessment: "partial",
+    evidenceAssessment: "visual QA: not run",
+    findings: [],
+    risks: [],
+    ...overrides,
+  } as ReviewerResult;
+}
+
+test("NOT-1939: deriveFrozenBlockersFromReviews never freezes an untraced screenshot-evidence request from the first review", () => {
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [screenshotFinding] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers, []);
+});
+
+test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still freezes", () => {
+  const tied = {
+    fingerprint: "fixture-replay-fails",
+    severity: "blocking" as const,
+    title: "Fixture replay fails",
+    rationale: "The replayed fixture test fails: empty input throws instead of rendering.",
+    criterionRef: AGENT_CRITERION,
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [tied] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers.map((b) => b.fingerprint), ["fixture-replay-fails"]);
+});
+
+test("NOT-1939: demoteUntracedBlockingFindings turns the only screenshot blocker advisory and approves", () => {
+  const demoted = demoteUntracedBlockingFindings(resultWith({ findings: [screenshotFinding] }), TRACE);
+  assert.equal(demoted.verdict, "approved");
+  assert.equal(demoted.findings[0]?.severity, "non_blocking");
+  assert.equal(demoted.findings[0]?.fingerprint, screenshotFinding.fingerprint);
+});
+
+test("NOT-1939: validateFrozenReview demotes a mandatory_gate blocker whose contractGate names no frozen criterion or Dealer gate", () => {
+  const frozen = [{
+    fingerprint: "a-blocker", severity: "blocking" as const, title: "A", rationale: "broken",
+    firstHeadSha: "h0", firstRound: 1,
+  }];
+  const result = resultWith({
+    headSha: "h1",
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "fixed (widget.test.ts)" }],
+    findings: [{ ...screenshotFinding, basis: "mandatory_gate", contractGate: "real rendered Orca screenshots" }],
+  });
+  const validation = validateFrozenReview(result, frozen, {}, TRACE);
+  assert.equal(validation.valid, true, validation.reasons.join("; "));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
+  assert.deepEqual(validation.unsupportedBlockingFingerprints, []);
+  assert.ok(validation.advisoryFingerprints.includes(screenshotFinding.fingerprint));
+});
+
+test("NOT-1939: validateFrozenReview demotes an evidence request behind an [operator] criterion (the operator gate owns it)", () => {
+  const frozen = [{
+    fingerprint: "a-blocker", severity: "blocking" as const, title: "A", rationale: "broken",
+    firstHeadSha: "h0", firstRound: 1,
+  }];
+  const result = resultWith({
+    headSha: "h1",
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "fixed (widget.test.ts)" }],
+    findings: [{
+      fingerprint: "operator-evidence-missing",
+      severity: "blocking",
+      title: "Missing live evidence",
+      rationale: "Provide the recording as evidence for the operator-verified result.",
+      criterionRef: OPERATOR_CRITERION,
+    }],
+  });
+  const validation = validateFrozenReview(result, frozen, {}, TRACE);
+  assert.equal(validation.valid, true, validation.reasons.join("; "));
+  assert.ok(validation.advisoryFingerprints.includes("operator-evidence-missing"));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
 });
