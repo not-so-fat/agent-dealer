@@ -144,6 +144,10 @@ function reviewerTranscript(verdict: "changes_requested" | "approved", baseSha: 
     acceptanceCriteriaAssessment: verdict === "approved" ? "Met." : "Not yet — missing test coverage.",
     evidenceAssessment: "Evidence checked.",
     findings: verdict === "changes_requested" ? [ROUND1_FINDING] : [],
+    // NOT-1901: round 2 dispositions the frozen round-1 blocker with evidence.
+    ...(verdict === "approved"
+      ? { frozenDispositions: [{ fingerprint: ROUND1_FINDING.fingerprint, disposition: "resolved", evidence: "round-2 commit adds the missing test (feature.txt)" }] }
+      : {}),
     risks: []};
   return `\`\`\`json\n${JSON.stringify(body)}\n\`\`\`\n`;
 }
