@@ -220,7 +220,7 @@ const cleanHandoff = {
 } as const;
 
 test("autoMerge off: reviewer approve opens final_review and does not merge yet", async () => {
-  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -239,7 +239,7 @@ test("autoMerge off: reviewer approve opens final_review and does not merge yet"
 
 test("autoMerge off: final_review complete undrafts+merges then marks done", async () => {
   const { resolveHumanActionAndAdvanceAsync } = await import("./commands.js");
-  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -258,7 +258,7 @@ test("autoMerge off: final_review complete undrafts+merges then marks done", asy
     assert.equal(resolved.instanceCompleted, true);
     assert.equal(resolved.triggerReflect, true);
   }
-  assert.deepEqual(calls, [{ cwd: fixtureRepo, number: 42, expectedHeadSha: "abc123" }]);
+  assert.deepEqual(calls, [{ cwd: fixtureRepo, number: 42, expectedHeadSha: "abc123", repo: fixtureRepo }]);
   assert.equal(getIssue(issueId)!.status, "done");
   assert.equal(getActiveWorkflowInstance(issueId), null);
   assert.equal(listHumanActionsForIssue(issueId).filter((a) => a.status === "open").length, 0);
@@ -464,7 +464,7 @@ test("operator merge choice: a previously Dealer-synced SHA restored after a rep
 });
 
 test("autoMerge on: reviewer approve merges PR, marks done, skips final_review human action", async () => {
-  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -487,7 +487,7 @@ test("autoMerge on: reviewer approve merges PR, marks done, skips final_review h
     listHumanActionsForIssue(issueId).filter((a) => a.actionType === "final_review").length,
     0
   );
-  assert.deepEqual(calls, [{ cwd: fixtureRepo, number: 42, expectedHeadSha: "abc123" }]);
+  assert.deepEqual(calls, [{ cwd: fixtureRepo, number: 42, expectedHeadSha: "abc123", repo: fixtureRepo }]);
   assert.ok(listWorkflowEventsForIssue(issueId).some((e) => e.type === "issue.completed"));
 });
 
@@ -496,7 +496,7 @@ test("NOT-151: portable github.com repo merges via managed clone path, not ident
   const managed = managedRepoPath(identity);
   fs.mkdirSync(path.join(managed, ".git"), { recursive: true });
 
-  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const calls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(async (opts) => {
     calls.push(opts);
     return { ok: true };
@@ -508,7 +508,7 @@ test("NOT-151: portable github.com repo merges via managed clone path, not ident
   await complete(issueId, { kind: "verdict", result: okReview("approved") });
 
   assert.equal(getIssue(issueId)!.status, "done");
-  assert.deepEqual(calls, [{ cwd: managed, number: 42, expectedHeadSha: "abc123" }]);
+  assert.deepEqual(calls, [{ cwd: managed, number: 42, expectedHeadSha: "abc123", repo: identity }]);
   assert.notEqual(calls[0]?.cwd, identity);
 });
 
@@ -930,7 +930,7 @@ test("NOT-310/NOT-747: clean base sync pushes without force, polls checks, then 
       return "success";
     },
   });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   let merges = 0;
   setMergePrForTests(async (opts) => {
     mergeCalls.push(opts);
@@ -959,8 +959,8 @@ test("NOT-310/NOT-747: clean base sync pushes without force, polls checks, then 
   await complete(issueId, { kind: "verdict", result: okReview("approved") });
   assert.equal(merges, 2);
   assert.deepEqual(mergeCalls, [
-    { cwd: local, number: 42, expectedHeadSha: handoff.headSha },
-    { cwd: local, number: 42, expectedHeadSha: syncedSha },
+    { cwd: local, number: 42, expectedHeadSha: handoff.headSha, repo: local },
+    { cwd: local, number: 42, expectedHeadSha: syncedSha, repo: local },
   ]);
   assert.equal(getIssue(issueId)!.status, "done");
   assert.equal(getActiveWorkflowInstance(issueId), null);
@@ -1011,7 +1011,7 @@ function postSyncCiScenario() {
       details: "CI failed: unit — boom",
     }),
   });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   let merges = 0;
   let mergeShouldFail = true;
   setMergePrForTests(async (opts) => {
@@ -1854,7 +1854,7 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
         return "success";
       },
     });
-    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
 
     // Second PR first: handed off at B, Dealer's push on record, then parked
     // and operator-validated on the old tip — before anything merges.
@@ -1883,7 +1883,8 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
 
     assert.equal(getIssue(firstIssueId)!.status, "done");
     assert.equal(getActiveWorkflowInstance(firstIssueId), null);
-    assert.deepEqual(mergeCalls, [{ cwd: local, number: 42, expectedHeadSha: "abc123" }]);
+    const firstMergeCalls: typeof mergeCalls = [{ cwd: local, number: 42, expectedHeadSha: "abc123", repo: local }];
+    assert.deepEqual(mergeCalls, firstMergeCalls);
     assert.notEqual(landedSha, "", "the first merge landed a new main tip");
     assert.equal(originTip(origin, "main"), landedSha);
     // The scan the first merge started probed the operator-validated second
@@ -1936,8 +1937,8 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
       "a clean base sync does not force a re-review round"
     );
     assert.deepEqual(mergeCalls, [
-      { cwd: local, number: 42, expectedHeadSha: "abc123" },
-      { cwd: local, number: 43, expectedHeadSha: syncedSha },
+      { cwd: local, number: 42, expectedHeadSha: "abc123", repo: local },
+      { cwd: local, number: 43, expectedHeadSha: syncedSha, repo: local },
     ]);
     assert.equal(
       getIssue(issueId)!.headSha,
@@ -2062,7 +2063,7 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
   {
     const { origin, local, heads, landMergedPr } = initSiblingRepos([{ branch: "pr-crash", conflict: false }]);
     const B = heads["pr-crash"]!;
-    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
     setMergePrForTests(async (opts) => {
       mergeCalls.push(opts);
       return { ok: true };
@@ -2119,7 +2120,7 @@ test("NOT-1323: operator-validated PR auto-syncs a stale base, merges clean, rep
       0,
       "recovery carries the approval over without a re-review round"
     );
-    assert.deepEqual(mergeCalls, [{ cwd: local, number: 43, expectedHeadSha: syncedSha }]);
+    assert.deepEqual(mergeCalls, [{ cwd: local, number: 43, expectedHeadSha: syncedSha, repo: local }]);
     assert.equal(
       getIssue(issueId)!.headSha,
       syncedSha,
@@ -2221,7 +2222,7 @@ test("NOT-1800: restart after base_update_pushed — green checks on the synced 
           return "success";
         },
       });
-      const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+      const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
       setMergePrForTests(async (opts) => {
         mergeCalls.push(opts);
         return { ok: true };
@@ -2232,7 +2233,7 @@ test("NOT-1800: restart after base_update_pushed — green checks on the synced 
       assert.deepEqual(holds.map((e) => e.payloadJson), [], `${vouch}: no human action`);
       assert.equal(result.issueStatus, "done", `${vouch}: ${getIssue(s.issueId)!.currentIntent ?? ""}`);
       assert.deepEqual(polled, [s.syncedSha], `${vouch}: one checks wait pinned to the synced head`);
-      assert.deepEqual(mergeCalls, [{ cwd: s.local, number: 51, expectedHeadSha: s.syncedSha }]);
+      assert.deepEqual(mergeCalls, [{ cwd: s.local, number: 51, expectedHeadSha: s.syncedSha, repo: s.local }]);
       assert.deepEqual(readMergeApproval(s.issueId, s.instanceId), { headSha: s.syncedSha });
       const approvals = listWorkflowEventsForIssue(s.issueId)
         .filter((e) => e.type === "auto_merge.approved")
@@ -6210,7 +6211,7 @@ test("NOT-1739: land request syncs a stale base, re-syncs when main advances dur
       return "success";
     },
   });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(ancestryMerge1739(mergeCalls));
   setLandingPrLookupForTests?.(async () => ({
     state: "OPEN",
@@ -6254,7 +6255,7 @@ test("NOT-1739: operator-approved head re-syncs in the same turn when main advan
       return "success";
     },
   });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(ancestryMerge1739(mergeCalls));
   const gate = makeGate1050({
     head: B,
@@ -6298,7 +6299,7 @@ test("NOT-1739: operator-approved head re-syncs in the same turn when main advan
 test("NOT-1739: conflicting sync on a land request holds on needs_human naming the files and pushes nothing", async () => {
   const { origin, local, handoff } = initNot310Repos({ conflict: true });
   setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(ancestryMerge1739(mergeCalls));
   setLandingPrLookupForTests?.(async () => ({
     state: "OPEN",
@@ -6346,7 +6347,7 @@ test("NOT-1739: one lane per repository — a landing does no base work behind a
   const { local: local2, handoff: handoff2 } = repo2;
 
   setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   let release!: () => void;
   const blocked = new Promise<void>((r) => {
     release = r;
@@ -6444,7 +6445,7 @@ test("NOT-1739: bound — stops after the AUTO_MERGE_LANE_RESYNC_LIMIT syncs (3 
         return "success";
       },
     });
-    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+    const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
     setMergePrForTests(ancestryMerge1739(mergeCalls));
     setLandingPrLookupForTests?.(async () => ({
       state: "OPEN",
@@ -6519,7 +6520,7 @@ test("NOT-1739 (repair round 2): fork PR land request resolves the head reposito
   git1739(origin, "branch", "fork-feature", decoyTip);
 
   setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(ancestryMerge1739(mergeCalls));
   setLandingPrLookupForTests?.(async () => ({
     state: "OPEN",
@@ -6576,7 +6577,7 @@ test("NOT-1739 (repair round 2): bound hold lists EVERY base commit that landed 
       return "success";
     },
   });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   setMergePrForTests(ancestryMerge1739(mergeCalls));
   const gate = makeGate1050({
     head: B,
@@ -6645,7 +6646,7 @@ test("NOT-1739 (repair round 3): a concurrent fork landing never repoints the fi
   git1739(origin, "branch", "fork-b", decoyTip);
 
   setConflictSyncGithubForTests({ checksSnapshot: async () => "success" });
-  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string }> = [];
+  const mergeCalls: Array<{ cwd: string; number: number; expectedHeadSha: string; repo?: string }> = [];
   let release!: () => void;
   const blocked = new Promise<void>((r) => {
     release = r;
