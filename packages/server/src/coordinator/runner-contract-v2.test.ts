@@ -400,7 +400,7 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   assert.ok(validate(bare), "attachment-free wire job validates against the schema");
 
   // NOT-1822/NOT-18xx: a capability requirement rides the wire only when the
-  // job carries one. The pinned Runner 0.15.0 contract (contract/SOURCE.md)
+  // job carries one. The pinned Runner contract (contract/SOURCE.md)
   // ships a top-level `requires` field — the field Runner 0.15.0 reads for
   // node selection and browser attach — so a gated UI developer job sends
   // `tool:browser` top-level (the audit copy stays for traceability). The
@@ -447,7 +447,7 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   );
   const nodeForEligibility = (nodeId: string, report: any): any => ({
     nodeId,
-    runnerVersion: "0.15.0",
+    runnerVersion: "0.16.0",
     runtimeCapabilities: {
       ...structuredClone(report),
       clients: { claude: { state: "unknown" } },
