@@ -990,7 +990,8 @@ async function resolveChecksWait(opts: {
   milestoneReason?: ChecksCompletedWaitReason;
   conflicting?: { waitStartedAt: string };
 }> {
-  const waitStartedAt = checksWaitStartedAtFromPayload(opts.payloadJson) ?? opts.pollStartedAt;
+  const resumedWaitStartedAt = checksWaitStartedAtFromPayload(opts.payloadJson);
+  const waitStartedAt = resumedWaitStartedAt ?? opts.pollStartedAt;
   const base = {
     kind: "checks_pending" as const,
     branch: opts.branch,
@@ -1070,9 +1071,18 @@ async function resolveChecksWait(opts: {
     // stands — or, when the wait was queued before, this poll is the first
     // running observation, so queue time is not retro-counted as running. The
     // anchor is the detail observation time, never the poll start (which
-    // would charge in-poll queue time) nor the queued anchor.
+    // would charge in-poll queue time) nor the queued anchor. That also
+    // covers a FIRST poll with no persisted anchor at all (`waitStartedAt`
+    // there is just the poll start): the check may have left the queue near
+    // the end of a poll lasting up to CHECKS_POLL_TIMEOUT_MS, and anchoring
+    // at the poll start would charge that same in-poll queue interval here.
+    // A resumed wait with a persisted `waitStartedAt` but no phase anchor
+    // (prior polls read as unknown-phase) keeps that anchor instead: its
+    // pending time was proven, just never proven queued.
     const runningSince =
-      detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? detailObservedAt : waitStartedAt);
+      detail.startedAt ??
+      anchors.runningSince ??
+      (anchors.queuedSince || resumedWaitStartedAt == null ? detailObservedAt : waitStartedAt);
     const ceiling = checksPendingCeiling({ phase: detail.phase, runningSince, waitStartedAt });
     return {
       pending: {

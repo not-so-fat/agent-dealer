@@ -564,11 +564,20 @@ async function awaitReadyHeadChecksForReview(opts: {
       // retro-counted as running (the resumed `waitStartedAt` is still the
       // original queued anchor and must never be reused here). The anchor is
       // the detail observation time, never the poll start (which would
-      // charge in-poll queue time).
+      // charge in-poll queue time). That also covers a FIRST poll with no
+      // persisted anchor at all (`waitStartedAt` there is just the gate-entry
+      // time): the check may have left the queue near the end of a poll
+      // lasting up to CHECKS_POLL_TIMEOUT_MS. A resumed wait whose
+      // `waitStartedAt` exists but no phase anchor does (prior polls read as
+      // unknown-phase) keeps that anchor: its pending time was proven, just
+      // never proven queued.
       return {
         ...wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`),
         pendingPhase: detail.phase,
-        pendingSince: detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? detailObservedAt : waitStartedAt),
+        pendingSince:
+          detail.startedAt ??
+          anchors.runningSince ??
+          (anchors.queuedSince || !resumed ? detailObservedAt : waitStartedAt),
       };
     }
   }

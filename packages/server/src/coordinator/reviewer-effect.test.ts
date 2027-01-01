@@ -1249,6 +1249,69 @@ test("NOT-1890 repair: a resumed queued reviewer wait first seen running anchors
   }
 });
 
+test("NOT-1890 repair: a reviewer wait first seen running on its FIRST poll anchors running time at the detail observation, not the poll start", async () => {
+  // The first-poll case, reviewer side: no resumed payload, so no queued or
+  // running anchor exists and `waitStartedAt` is only the gate-entry time.
+  // The poll runs long (800 ms here for the production 10 min bound; the job
+  // leaves the queue near its end) and the running detail reports no started
+  // time. Anchoring at the gate-entry/poll-start time would charge the
+  // in-poll queue interval to the running ceiling, escalating up to one poll
+  // before two hours of actual running; the anchor must be the detail
+  // observation.
+  const issueId = await makeIssue();
+  let detailObservedMs = 0;
+  const github = fakeGithub({ pendingDetail: { phase: "running", startedAt: null } });
+  await advanceToReviewing(issueId, github);
+  github.checksPendingDetail = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    detailObservedMs = Date.now();
+    return { phase: "running" as const, startedAt: null };
+  };
+  github.checksSnapshot = async () => "pending";
+  // The fake PR is a draft; with a promotion method present the gate engages
+  // the ready-head poll on this first wait (a legacy adapter without
+  // `markPrReady` and no resumed wait would proceed exactly as before).
+  github.markPrReady = async () => {};
+  // Pinned `none` evidence is non-terminal, so the ready-head gate polls on
+  // this first wait (no resumed payload anchors to fall back on).
+  const headSha = getIssue(issueId)!.headSha!;
+  createIssueArtifact({
+    issueId,
+    kind: "checks_evidence",
+    author: "system",
+    content: { snapshot: "none", prNumber: getIssue(issueId)!.prNumber, headSha },
+  });
+  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxFactory = reviewerCtxFactory(issueId);
+  setWorkItemLease(item.id, "token-first-poll-running");
+
+  let spawnCalls = 0;
+  const spySpawn: ReviewerSpawnFn = async (input) => {
+    spawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const ctx = ctxFactory("token-first-poll-running");
+  const payload = JSON.parse(ctx.workItem.payloadJson ?? "{}") as Record<string, unknown>;
+  delete payload.checksWaitStartedAt;
+  delete payload.checksQueuedSince;
+  delete payload.checksRunningSince;
+  ctx.workItem = { ...ctx.workItem, payloadJson: JSON.stringify(payload) };
+  const beforeMs = Date.now();
+  const outcome = await runReviewerEffect(ctx, { spawn: spySpawn, github });
+  assert.equal(outcome.kind, "checks_pending", "a just-started check defers the review, no spawn");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn while ready-head checks are running");
+  if (outcome.kind === "checks_pending") {
+    assert.equal(outcome.pendingPhase, "running");
+    const pendingSinceMs = Date.parse(outcome.pendingSince ?? "");
+    assert.ok(Number.isFinite(pendingSinceMs), "the running outcome carries a parseable pendingSince");
+    assert.ok(
+      detailObservedMs > 0 && pendingSinceMs >= detailObservedMs - 50,
+      `pendingSince ${outcome.pendingSince} must be at/after the running-detail observation ` +
+        `(${new Date(detailObservedMs).toISOString()}), not the first poll's start (~${new Date(beforeMs).toISOString()})`
+    );
+  }
+});
+
 test("NOT-1825: at the checks-wait ceiling the policy_escalation action names why checks cannot arrive, the PR and the head", async () => {
   // A zero ceiling makes the very first checks wait already past the cap
   // (the NOT-311 developer pattern): the deferral reports escalated and
