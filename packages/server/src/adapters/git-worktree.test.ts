@@ -389,6 +389,10 @@ test("push refused by a pre-push hook while strictly ahead reports the redacted 
     ].join("\n")
   );
   fs.chmodSync(hookPath, 0o755);
+  // A machine-level core.hooksPath (e.g. an operator's push guard) overrides
+  // repo-local hooks entirely, which would silently disarm this test's hook;
+  // pin the repo-local hooks dir for the duration of the test.
+  execFileSync("git", ["config", "core.hooksPath", path.join(repo, ".git", "hooks")], { cwd: repo });
   try {
     const refused = await pushBranch({ worktreePath: dev.path, branch });
     assert.equal(refused.ok, false);
@@ -411,6 +415,7 @@ test("push refused by a pre-push hook while strictly ahead reports the redacted 
     }
   } finally {
     fs.rmSync(hookPath, { force: true });
+    execFileSync("git", ["config", "--unset", "core.hooksPath"], { cwd: repo });
   }
 
   // A plain transport failure is never dressed up as a hook refusal.
