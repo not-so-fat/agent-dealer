@@ -772,7 +772,12 @@ export function extractFailureDiagnosticEvidence(log: string, checkName?: string
     seen.add(normalized);
     out.push(normalized);
   }
-  return out.join("\n").slice(0, CHECKS_EVIDENCE_MAX_EXCERPT_CHARS);
+  const joined = out.join("\n");
+  // Fail closed on over-cap evidence: fingerprints are compared for exact
+  // equality, so a truncated prefix could hide a different later diagnostic
+  // and falsely mark a PR-only failure as inherited. Evidence that does not
+  // fit whole is incomplete evidence — no fingerprint, no match.
+  return joined.length > CHECKS_EVIDENCE_MAX_EXCERPT_CHARS ? "" : joined;
 }
 
 /** NOT-1902: one PR failure confirmed identical on the base tip, with the evidence that proves it. */
@@ -864,8 +869,16 @@ export function compareChecksWithBase(opts: {
   });
   const matchedChecks: BaseMatchedCheck[] = [];
   const prOnlyChecks: FailedCheckInfo[] = [];
+  // Evidence at (or over) the excerpt cap cannot be proven complete — it may
+  // be a truncated prefix hiding a different later diagnostic (e.g. persisted
+  // by an older build) — so it is incomplete evidence and never matches.
+  const usableEvidence = (raw?: string): string => {
+    if (!raw) return "";
+    const normalized = normalizeCiFailureEvidence(raw);
+    return normalized.length >= CHECKS_EVIDENCE_MAX_EXCERPT_CHARS ? "" : normalized;
+  };
   for (const pr of genuinePr) {
-    const prEvidence = !pr.logUnavailable && pr.failureEvidence ? normalizeCiFailureEvidence(pr.failureEvidence) : "";
+    const prEvidence = pr.logUnavailable ? "" : usableEvidence(pr.failureEvidence);
     const match = prEvidence
       ? genuineBase.find((base) => {
           if (base.name !== pr.name) return false;
@@ -876,7 +889,8 @@ export function compareChecksWithBase(opts: {
           // identity and can never establish a match.
           if (!prWorkflow || !baseWorkflow || prWorkflow !== baseWorkflow) return false;
           if (base.logUnavailable || !base.failureEvidence) return false;
-          return normalizeCiFailureEvidence(base.failureEvidence) === prEvidence;
+          const baseEvidence = usableEvidence(base.failureEvidence);
+          return baseEvidence !== "" && baseEvidence === prEvidence;
         })
       : undefined;
     if (match) {
@@ -1869,7 +1883,10 @@ function isGenuineFailureConclusion(conclusion: unknown): conclusion is string {
  * NOT-1902: the completed failed jobs on exactly `baseSha` — Actions runs for
  * that SHA (workflow identity + run id), their jobs (job/matrix identity),
  * and each failed run's normalized diagnostic fingerprint via the same
- * `gh run view --log-failed` fetch the PR side uses. `complete: false` when
+ * `gh run view --log-failed` fetch the PR side uses. Only the current
+ * (newest) run per workflow is considered: a run superseded by a newer
+ * successful or pending run of the same workflow on this SHA never matches.
+ * `complete: false` when
  * the base read itself is missing/incomplete (no runs for the SHA, every run
  * for another SHA, or a jobs read that failed): no match may be established
  * from it. A run whose log fetch fails stays listed with `logUnavailable`,
@@ -1892,10 +1909,42 @@ async function fetchBaseFailedChecks(
   // nothing about the resolved base tip and is dropped, never retained.
   const exactRuns = runs.filter((r) => r.head_sha === baseSha);
   if (exactRuns.length === 0) return { checks: [], complete: false };
+  // Current run per workflow only: re-runs share a workflow, so an older
+  // failed run superseded by a newer successful or still-pending run of the
+  // same workflow on this SHA must never establish a match. Newest wins by
+  // run_started_at/created_at (ties go to the later-listed run, as in
+  // newestRunsPerWorkflow); with no parseable times the API's
+  // most-recent-first order stands. Runs with no workflow identity at all
+  // stay ungrouped — the comparator still requires a workflow name to match.
+  const currentByWorkflow = new Map<string, { run: Record<string, unknown>; time: number | null }>();
+  const unkeyedRuns: Array<Record<string, unknown>> = [];
+  for (const runRow of exactRuns) {
+    const workflowId = runRow.workflow_id;
+    const workflowKey =
+      typeof workflowId === "number"
+        ? `workflow-id:${workflowId}`
+        : typeof runRow.name === "string" && runRow.name.trim()
+          ? `workflow-name:${runRow.name.trim()}`
+          : null;
+    if (!workflowKey) {
+      unkeyedRuns.push(runRow);
+      continue;
+    }
+    const time = actionsRunTime(runRow as ActionsWorkflowRun);
+    const current = currentByWorkflow.get(workflowKey);
+    if (
+      !current ||
+      (time != null && current.time != null && time >= current.time) ||
+      (time != null && current.time == null)
+    ) {
+      currentByWorkflow.set(workflowKey, { run: runRow, time });
+    }
+  }
+  const currentRuns = [...currentByWorkflow.values()].map((v) => v.run).concat(unkeyedRuns);
   // No arbitrary run cap here either: the runs query above is bounded by
   // per_page=100, and capping the base side would reintroduce the same
   // sixth-run miss the PR side just removed.
-  const failedRuns = exactRuns.filter((r) => isGenuineFailureConclusion(r.conclusion));
+  const failedRuns = currentRuns.filter((r) => isGenuineFailureConclusion(r.conclusion));
   const checks: BaseCheckSummary[] = [];
   let complete = true;
   const logByRun = new Map<string, string>();

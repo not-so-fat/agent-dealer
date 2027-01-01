@@ -896,9 +896,12 @@ test("NOT-1902: base comparison matches identical normalized evidence and reject
   // Truncated evidence can never establish a match: two logs whose first
   // 4,000 fingerprint characters are identical but whose later diagnostics
   // differ are different failures, not inherited ones.
-  const longPadding = Array.from({ length: 120 }, (_, i) => `Error: padding filler line ${i} ${"x".repeat(40)}`).join("\n");
-  const longPrLog = `build\tTests\t2026-12-31T10:00:00.000Z not ok 3 - build widget\n${longPadding}\nError: pr-only late diagnostic`;
-  const longBaseLog = `build\tTests\t2026-12-30T09:00:00.000Z not ok 3 - build widget\n${longPadding}\nError: different base late diagnostic`;
+  const longPadding = Array.from(
+    { length: 120 },
+    (_, i) => `build\tTests\t2026-12-31T10:00:00.000Z Error: padding filler line ${i} ${"x".repeat(40)}`
+  ).join("\n");
+  const longPrLog = `build\tTests\t2026-12-31T10:00:00.000Z not ok 3 - build widget\n${longPadding}\nbuild\tTests\t2026-12-31T10:00:02.000Z Error: pr-only late diagnostic`;
+  const longBaseLog = `build\tTests\t2026-12-30T09:00:00.000Z not ok 3 - build widget\n${longPadding}\nbuild\tTests\t2026-12-30T09:00:02.000Z Error: different base late diagnostic`;
   const longPrEvidence = extractFailureDiagnosticEvidence(longPrLog, "build");
   const longBaseEvidence = extractFailureDiagnosticEvidence(longBaseLog, "build");
   assert.equal(longPrEvidence, "", "over-cap fingerprint evidence is incomplete, not truncated-and-compared");
