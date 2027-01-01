@@ -373,6 +373,13 @@ export interface FailedCheckInfo {
   /** Check-run completion time (or start, when no completion is reported) — the attempt's timeline stamp. */
   completedAt?: string;
   logUnavailable?: boolean;
+  /**
+   * NOT-1902: normalized diagnostic evidence extracted from this check's run
+   * log (failure lines only, timestamps and run IDs stripped). This is the
+   * fingerprint a base-tip comparison matches on; absent when the run log
+   * could not be fetched, which can never establish a base match.
+   */
+  failureEvidence?: string;
 }
 
 /**
@@ -409,6 +416,14 @@ export interface ChecksFailureEvidence {
    * derive from `failedChecks`).
    */
   interruptedRuns?: InterruptedRunSummary[];
+  /**
+   * NOT-1902: comparison of this head's full failed rollup against the
+   * completed checks on the exact current base tip. Absent when no base
+   * comparison was requested (legacy callers/fakes). A check listed in
+   * `matchedChecks` failed identically on the base, so rerunning the PR run
+   * — not repairing code — is the way to re-judge it.
+   */
+  baseComparison?: ChecksBaseComparison;
   excerpt: string;
   excerptTruncated: boolean;
   logsUnavailable: boolean;
@@ -686,6 +701,200 @@ export function formatChecksFailureDetails(opts: {
 }
 
 /**
+ * NOT-1902: normalize CI diagnostic text for cross-run comparison — sanitize,
+ * then strip timestamps and run IDs (the volatile parts that differ between
+ * the base run and the PR run of the same failure) and collapse whitespace
+ * line by line. Idempotent.
+ */
+export function normalizeCiFailureEvidence(text: string): string {
+  return sanitizeCiText(text)
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<timestamp>")
+        .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "<timestamp>")
+        .replace(/\/actions\/runs\/\d+(?:\/attempts\/\d+)?/gi, "/actions/runs/<run-id>")
+        .replace(/\brun[\s-]*id[:\s]*\d+/gi, "run <run-id>")
+        .replace(/\brun\s+\d{5,}\b/gi, "run <run-id>")
+        .replace(/\b\d{10,}\b/g, "<run-id>")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter((line) => line.length > 0)
+    .join("\n");
+}
+
+/**
+ * NOT-1902: extract one check's normalized diagnostic fingerprint from a run
+ * log: the failure lines (explicit `not ok`/`##[error]` markers and the
+ * failure vocabulary of {@link buildFailureExcerpt}), restricted to that
+ * job's tab-prefixed log lines when the log carries them (`gh run view
+ * --log-failed` prefixes `<job>\t<step>\t<timestamp> `), with the step kept
+ * so the same test/step must match on both sides. Empty when the log has no
+ * failure lines — incomplete evidence, which can never establish a match.
+ */
+export function extractFailureDiagnosticEvidence(log: string, checkName?: string): string {
+  const lines = sanitizeCiText(log).split("\n");
+  const forJob = checkName ? lines.filter((l) => l.split("\t")[0]?.trim() === checkName) : [];
+  const pool = forJob.length > 0 ? forJob : lines;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of pool) {
+    const parts = raw.split("\t");
+    let text = raw;
+    if (parts.length >= 3) {
+      const step = parts[1]?.trim();
+      const rest = parts.slice(2).join("\t");
+      text = step ? `${step}: ${rest}` : rest;
+    } else if (parts.length === 2) {
+      text = parts.slice(1).join("\t");
+    }
+    const normalized = normalizeCiFailureEvidence(text);
+    if (!normalized) continue;
+    if (!STRONG_FAILURE_LINE_PATTERN.test(normalized) && !FAILURE_LINE_PATTERN.test(normalized)) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out.join("\n").slice(0, CHECKS_EVIDENCE_MAX_EXCERPT_CHARS);
+}
+
+/** NOT-1902: one PR failure confirmed identical on the base tip, with the evidence that proves it. */
+export interface BaseMatchedCheck {
+  name: string;
+  workflowName?: string;
+  prRunId?: string | null;
+  baseRunId?: string | null;
+  baseSha: string;
+  headSha: string;
+  reason: string;
+}
+
+export type ChecksBaseComparisonStatus = "all_matched" | "mixed" | "no_match" | "unavailable" | "stale";
+
+/**
+ * NOT-1902: the verdict of comparing a PR head's full failed rollup with the
+ * completed checks on the exact current base tip. `matchedChecks` are the
+ * failures the base reproduces identically; `prOnlyChecks` are the genuine
+ * failures the base does not reproduce (the only ones a repair round may
+ * chase). `unavailable`/`stale` mean no match could be established at all —
+ * missing, incomplete, or wrong-tip base results never count as a match.
+ */
+export interface ChecksBaseComparison {
+  status: ChecksBaseComparisonStatus;
+  headSha: string;
+  baseSha?: string;
+  baseRef?: string;
+  matchedChecks: BaseMatchedCheck[];
+  prOnlyChecks: FailedCheckInfo[];
+  reason: string;
+}
+
+/** NOT-1902: one completed check on the base tip, as the comparison consumes it. */
+export interface BaseCheckSummary {
+  name: string;
+  workflowName?: string;
+  conclusion: string;
+  runId?: string | null;
+  failureEvidence?: string;
+  logUnavailable?: boolean;
+}
+
+/**
+ * NOT-1902: compare the PR head's genuine failures with the completed checks
+ * on the exact base tip. A match requires the same workflow, the same
+ * job/matrix (check name), and identical normalized failure evidence (same
+ * test/step diagnostic after stripping timestamps and run IDs) — a job name
+ * alone, stale base results, or inaccessible logs on either side can never
+ * establish one. Interrupted (cancelled/timed_out) PR checks are excluded:
+ * they are rerun under NOT-1845, not matched against the base.
+ */
+export function compareChecksWithBase(opts: {
+  headSha: string;
+  baseSha?: string | null;
+  expectedBaseSha?: string | null;
+  /** False when the base read was missing or incomplete — no match is possible. */
+  baseChecksComplete?: boolean;
+  prChecks: ReadonlyArray<FailedCheckInfo>;
+  baseChecks: ReadonlyArray<BaseCheckSummary>;
+}): ChecksBaseComparison {
+  const baseSha = typeof opts.baseSha === "string" && opts.baseSha.trim() ? opts.baseSha.trim() : undefined;
+  const genuinePr = opts.prChecks.filter((c) => !isInterruptedCheckConclusion(c.conclusion));
+  const unavailable = (reason: string): ChecksBaseComparison => ({
+    status: "unavailable",
+    headSha: opts.headSha,
+    ...(baseSha ? { baseSha } : {}),
+    matchedChecks: [],
+    prOnlyChecks: [...genuinePr],
+    reason,
+  });
+  if (!baseSha) return unavailable("no base tip SHA was resolved, so no base match can be established");
+  if (opts.expectedBaseSha && opts.expectedBaseSha !== baseSha) {
+    return {
+      status: "stale",
+      headSha: opts.headSha,
+      baseSha,
+      matchedChecks: [],
+      prOnlyChecks: [...genuinePr],
+      reason: `base checks are for ${baseSha}, not the expected current tip ${opts.expectedBaseSha}, so they are stale`,
+    };
+  }
+  if (opts.baseChecksComplete === false) {
+    return unavailable(`base checks on ${baseSha} are missing or incomplete, so no base match can be established`);
+  }
+  const genuineBase = opts.baseChecks.filter((c) => {
+    const conclusion = (c.conclusion ?? "").toLowerCase();
+    return FAILURE_STATES.has(conclusion) && !INTERRUPTED_STATES.has(conclusion);
+  });
+  const matchedChecks: BaseMatchedCheck[] = [];
+  const prOnlyChecks: FailedCheckInfo[] = [];
+  for (const pr of genuinePr) {
+    const prEvidence = !pr.logUnavailable && pr.failureEvidence ? normalizeCiFailureEvidence(pr.failureEvidence) : "";
+    const match = prEvidence
+      ? genuineBase.find((base) => {
+          if (base.name !== pr.name) return false;
+          const prWorkflow = pr.workflowName?.trim() ?? "";
+          const baseWorkflow = base.workflowName?.trim() ?? "";
+          if ((prWorkflow || baseWorkflow) && prWorkflow !== baseWorkflow) return false;
+          if (base.logUnavailable || !base.failureEvidence) return false;
+          return normalizeCiFailureEvidence(base.failureEvidence) === prEvidence;
+        })
+      : undefined;
+    if (match) {
+      const workflow = (pr.workflowName ?? match.workflowName ?? "").trim();
+      matchedChecks.push({
+        name: pr.name,
+        ...(workflow ? { workflowName: workflow } : {}),
+        prRunId: pr.runId ?? null,
+        baseRunId: match.runId ?? null,
+        baseSha,
+        headSha: opts.headSha,
+        reason:
+          `identical normalized failure evidence in workflow ${workflow || "(unknown)"} job ${pr.name} ` +
+          `on base ${baseSha} run ${match.runId ?? "(unknown)"} and PR head ${opts.headSha} run ${pr.runId ?? "(unknown)"}`,
+      });
+    } else {
+      prOnlyChecks.push(pr);
+    }
+  }
+  const status: ChecksBaseComparisonStatus =
+    genuinePr.length > 0 && prOnlyChecks.length === 0 ? "all_matched" : matchedChecks.length > 0 ? "mixed" : "no_match";
+  return {
+    status,
+    headSha: opts.headSha,
+    baseSha,
+    matchedChecks,
+    prOnlyChecks,
+    reason:
+      status === "all_matched"
+        ? `every genuine PR failure (${genuinePr.map((c) => c.name).join(", ")}) is reproduced identically on base ${baseSha}`
+        : status === "mixed"
+          ? `${matchedChecks.length} failure(s) reproduced on base ${baseSha}; ${prOnlyChecks.length} PR-only failure(s) retained for repair: ${prOnlyChecks.map((c) => c.name).join(", ")}`
+          : `no genuine PR failure is reproduced identically on base ${baseSha}`,
+  };
+}
+
+/**
  * NOT-384: one GitHub Actions workflow run, as `gh run list --json
  * databaseId,headSha,conclusion,status` reports it. `conclusion` is null until
  * the run completes; `status` is one of queued / in_progress / completed (plus
@@ -800,6 +1009,16 @@ export interface GithubAdapter {
     branch?: string;
     expectedHeadSha: string;
     prNumber?: number;
+    /**
+     * NOT-1902: compare the failed rollup with completed checks on this base
+     * ref's exact current tip (`origin/<baseRef>`, resolved in `cwd`).
+     * Defaults to `main` when a comparison is requested without a ref.
+     */
+    baseRef?: string;
+    /** NOT-1902: explicit base-tip SHA to read checks for (skips resolution). */
+    baseSha?: string;
+    /** NOT-1902: the SHA the caller believes is the current tip; a mismatch is stale. */
+    expectedBaseSha?: string;
   }): Promise<ChecksFailureEvidence | null>;
   /**
    * NOT-1845: rerun one interrupted (cancelled/timed-out) Actions run on the
@@ -1212,9 +1431,18 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
       }
     },
 
-    async fetchChecksFailureEvidence({ cwd, number, branch, expectedHeadSha, prNumber }) {
+    async fetchChecksFailureEvidence({ cwd, number, branch, expectedHeadSha, prNumber, baseRef, baseSha, expectedBaseSha }) {
       try {
-        return await fetchChecksFailureEvidence(exec, { cwd, number, branch, expectedHeadSha, prNumber });
+        return await fetchChecksFailureEvidence(exec, {
+          cwd,
+          number,
+          branch,
+          expectedHeadSha,
+          prNumber,
+          ...(baseRef != null ? { baseRef } : {}),
+          ...(baseSha != null ? { baseSha } : {}),
+          ...(expectedBaseSha != null ? { expectedBaseSha } : {}),
+        });
       } catch {
         // Best-effort: any unexpected throw degrades to no enrichment, never a lost retry.
         return null;
@@ -1320,7 +1548,19 @@ export function createGithubAdapter(exec: GhExec = defaultExec): GithubAdapter {
  */
 export async function fetchChecksFailureEvidence(
   exec: GhExec,
-  opts: { cwd: string; number?: number; branch?: string; expectedHeadSha: string; prNumber?: number }
+  opts: {
+    cwd: string;
+    number?: number;
+    branch?: string;
+    expectedHeadSha: string;
+    prNumber?: number;
+    /** NOT-1902: base ref whose exact current tip (`origin/<baseRef>`) is compared against. */
+    baseRef?: string;
+    /** NOT-1902: explicit base-tip SHA whose checks are read (skips git resolution). */
+    baseSha?: string;
+    /** NOT-1902: expected current tip; a resolved mismatch reads as stale. */
+    expectedBaseSha?: string;
+  }
 ): Promise<ChecksFailureEvidence | null> {
   const selector = opts.number != null ? String(opts.number) : opts.branch;
   let raw: Record<string, unknown> | null;
@@ -1435,15 +1675,79 @@ export async function fetchChecksFailureEvidence(
   const unfetched = failedChecks.some((c) => c.runId != null && !logsByRun.has(c.runId) && !c.logUnavailable);
   if (unfetched) logsUnavailable = true;
 
+  // NOT-1902: per-check normalized diagnostic fingerprints from the fetched
+  // run logs — the evidence a base-tip comparison matches on. Checks whose
+  // run log was not fetched (past the run cap, or fetch failed) keep no
+  // fingerprint and therefore can never match the base.
+  for (const check of allFailedChecks) {
+    if (!check.runId) continue;
+    const log = logsByRun.get(check.runId);
+    if (!log) continue;
+    const fingerprint = extractFailureDiagnosticEvidence(log, check.name);
+    if (fingerprint) check.failureEvidence = fingerprint;
+  }
+
   const combined = runIds.map((id) => logsByRun.get(id) ?? "").filter((l) => l.trim()).join("\n");
   const { excerpt, truncated } = combined.trim() ? buildFailureExcerpt(combined) : { excerpt: "", truncated: false };
   if (!excerpt.trim()) logsUnavailable = logsUnavailable || runIds.length > 0;
-  const details = formatChecksFailureDetails({
+  let excerptOut = excerpt;
+  let truncatedOut = truncated;
+  let details = formatChecksFailureDetails({
     headSha,
     prNumber: opts.prNumber,
     failedChecks,
     excerpt,
   });
+
+  // NOT-1902: compare the FULL failed rollup (before the diagnostic cap)
+  // with the completed checks on the exact current base tip. Best-effort in
+  // the same way as the log fetch: an unreadable base degrades to an
+  // `unavailable` comparison (no match, repair as today), never a throw or
+  // a silently dropped failure. In a mixed rollup the repair evidence is
+  // rebuilt from the PR-only failures alone — the developer must not chase
+  // a failure the base already reproduces.
+  let baseComparison: ChecksBaseComparison | undefined;
+  if (opts.baseRef != null || opts.baseSha != null || opts.expectedBaseSha != null) {
+    try {
+      baseComparison = await compareFailureRollupWithBaseTip(exec, {
+        cwd: opts.cwd,
+        headSha,
+        prChecks: allFailedChecks,
+        baseRef: opts.baseRef ?? "main",
+        baseSha: opts.baseSha,
+        expectedBaseSha: opts.expectedBaseSha,
+      });
+    } catch {
+      baseComparison = {
+        status: "unavailable",
+        headSha,
+        baseRef: opts.baseRef ?? "main",
+        matchedChecks: [],
+        prOnlyChecks: allFailedChecks.filter((c) => !isInterruptedCheckConclusion(c.conclusion)),
+        reason: "the base-tip comparison failed, so no base match can be established",
+      };
+    }
+    if (baseComparison.status === "mixed" && baseComparison.prOnlyChecks.length > 0) {
+      const prOnlyRunIds = [
+        ...new Set(baseComparison.prOnlyChecks.map((c) => c.runId).filter((id): id is string => id != null)),
+      ];
+      const prCombined = prOnlyRunIds
+        .map((id) => logsByRun.get(id) ?? "")
+        .filter((l) => l.trim())
+        .join("\n");
+      const prExcerpt = prCombined.trim()
+        ? buildFailureExcerpt(prCombined)
+        : { excerpt: "", truncated: false };
+      excerptOut = prExcerpt.excerpt;
+      truncatedOut = prExcerpt.truncated;
+      details = formatChecksFailureDetails({
+        headSha,
+        prNumber: opts.prNumber,
+        failedChecks: baseComparison.prOnlyChecks.slice(0, CHECKS_EVIDENCE_MAX_FAILED_CHECKS),
+        excerpt: excerptOut,
+      });
+    }
+  }
   return {
     headSha,
     ...(opts.prNumber != null ? { prNumber: opts.prNumber } : {}),
@@ -1454,11 +1758,175 @@ export async function fetchChecksFailureEvidence(
     // the capped diagnostic slice.
     failureKind,
     ...(interruptedRuns.length > 0 ? { interruptedRuns } : {}),
-    excerpt,
-    excerptTruncated: truncated,
+    ...(baseComparison ? { baseComparison } : {}),
+    excerpt: excerptOut,
+    excerptTruncated: truncatedOut,
     logsUnavailable,
     details,
   };
+}
+
+/**
+ * NOT-1902: resolve `origin/<baseRef>` to a commit SHA in `cwd`, or null when
+ * the ref cannot be read. The comparison is only valid against the exact
+ * tip this resolves at comparison time — never a stale local ref or an
+ * ancestor the PR was branched from.
+ */
+async function resolveOriginRefSha(cwd: string, baseRef: string): Promise<string | null> {
+  try {
+    const { stdout } = await run("git", ["rev-parse", `origin/${baseRef}`], { cwd });
+    const sha = stdout.trim();
+    return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+/** NOT-1902: fail-closed genuine-failure test for a base run/job conclusion. */
+function isGenuineFailureConclusion(conclusion: unknown): conclusion is string {
+  return (
+    typeof conclusion === "string" &&
+    FAILURE_STATES.has(conclusion.toLowerCase()) &&
+    !INTERRUPTED_STATES.has(conclusion.toLowerCase())
+  );
+}
+
+/**
+ * NOT-1902: the completed failed jobs on exactly `baseSha` — Actions runs for
+ * that SHA (workflow identity + run id), their jobs (job/matrix identity),
+ * and each failed run's normalized diagnostic fingerprint via the same
+ * `gh run view --log-failed` fetch the PR side uses. `complete: false` when
+ * the base read itself is missing/incomplete (no runs for the SHA, every run
+ * for another SHA, or a jobs read that failed): no match may be established
+ * from it. A run whose log fetch fails stays listed with `logUnavailable`,
+ * which blocks only its own checks from matching.
+ */
+async function fetchBaseFailedChecks(
+  exec: GhExec,
+  cwd: string,
+  baseSha: string
+): Promise<{ checks: BaseCheckSummary[]; complete: boolean }> {
+  const { stdout } = await exec(
+    ["api", `repos/{owner}/{repo}/actions/runs?head_sha=${baseSha}&per_page=100`],
+    { cwd }
+  );
+  const parsed = JSON.parse(stdout) as { workflow_runs?: unknown };
+  const runs = Array.isArray(parsed?.workflow_runs) ? (parsed.workflow_runs as Array<Record<string, unknown>>) : [];
+  if (runs.length === 0) return { checks: [], complete: false };
+  // Defensive exact-tip filter: a run that reports a different head SHA can
+  // never stand in for this tip's checks.
+  const exactRuns = runs.filter((r) => typeof r.head_sha !== "string" || r.head_sha === baseSha);
+  if (exactRuns.length === 0) return { checks: [], complete: false };
+  const failedRuns = exactRuns
+    .filter((r) => isGenuineFailureConclusion(r.conclusion))
+    .slice(0, CHECKS_EVIDENCE_MAX_RUNS * 2);
+  const checks: BaseCheckSummary[] = [];
+  let complete = true;
+  const logByRun = new Map<string, string>();
+  for (const runRow of failedRuns) {
+    const runId = typeof runRow.id === "number" ? String(runRow.id) : typeof runRow.id === "string" ? runRow.id : null;
+    if (!runId) {
+      complete = false;
+      continue;
+    }
+    const workflowName = typeof runRow.name === "string" && runRow.name.trim() ? runRow.name.trim().slice(0, 200) : undefined;
+    let jobs: Array<Record<string, unknown>> = [];
+    try {
+      const jobsOut = await exec(["api", `repos/{owner}/{repo}/actions/runs/${runId}/jobs?per_page=100`], { cwd });
+      const jobsParsed = JSON.parse(jobsOut.stdout) as { jobs?: unknown };
+      jobs = Array.isArray(jobsParsed?.jobs) ? (jobsParsed.jobs as Array<Record<string, unknown>>) : [];
+    } catch {
+      // An unreadable jobs list means this run's failed jobs are unknown —
+      // the base read is incomplete, so no match may be established at all.
+      complete = false;
+      continue;
+    }
+    const failedJobs = jobs.filter((j) => isGenuineFailureConclusion(j.conclusion));
+    if (failedJobs.length === 0) continue;
+    try {
+      const { stdout: logStdout } = await exec(["run", "view", runId, "--log-failed"], {
+        cwd,
+        maxBuffer: CHECKS_EVIDENCE_GH_LOG_MAX_BUFFER,
+      });
+      logByRun.set(
+        runId,
+        logStdout.length > CHECKS_EVIDENCE_MAX_RAW_LOG_CHARS_PER_RUN
+          ? logStdout.slice(-CHECKS_EVIDENCE_MAX_RAW_LOG_CHARS_PER_RUN)
+          : logStdout
+      );
+    } catch {
+      logByRun.set(runId, "");
+    }
+    const log = logByRun.get(runId) ?? "";
+    for (const job of failedJobs) {
+      const name = typeof job.name === "string" && job.name.trim() ? job.name.trim().slice(0, 200) : "unknown check";
+      const fingerprint = log ? extractFailureDiagnosticEvidence(log, name) : "";
+      checks.push({
+        name,
+        ...(workflowName ? { workflowName } : {}),
+        conclusion: String(job.conclusion).toLowerCase(),
+        runId,
+        ...(fingerprint ? { failureEvidence: fingerprint } : {}),
+        ...(!log ? { logUnavailable: true } : {}),
+      });
+    }
+  }
+  return { checks, complete };
+}
+
+/**
+ * NOT-1902: resolve the exact current base tip and compare the PR rollup
+ * against its completed checks. Resolution failure, a stale tip (expected ≠
+ * resolved), or an incomplete base read all degrade to `unavailable`/`stale`
+ * inside {@link compareChecksWithBase} — never to a match.
+ */
+async function compareFailureRollupWithBaseTip(
+  exec: GhExec,
+  opts: {
+    cwd: string;
+    headSha: string;
+    prChecks: FailedCheckInfo[];
+    baseRef: string;
+    baseSha?: string;
+    expectedBaseSha?: string;
+  }
+): Promise<ChecksBaseComparison> {
+  const resolvedSha = opts.baseSha ?? (await resolveOriginRefSha(opts.cwd, opts.baseRef));
+  if (!resolvedSha) {
+    const comparison = compareChecksWithBase({ headSha: opts.headSha, prChecks: opts.prChecks, baseChecks: [] });
+    return { ...comparison, baseRef: opts.baseRef };
+  }
+  if (opts.expectedBaseSha && opts.expectedBaseSha !== resolvedSha) {
+    const comparison = compareChecksWithBase({
+      headSha: opts.headSha,
+      baseSha: resolvedSha,
+      expectedBaseSha: opts.expectedBaseSha,
+      prChecks: opts.prChecks,
+      baseChecks: [],
+    });
+    return { ...comparison, baseRef: opts.baseRef };
+  }
+  let base: { checks: BaseCheckSummary[]; complete: boolean };
+  try {
+    base = await fetchBaseFailedChecks(exec, opts.cwd, resolvedSha);
+  } catch {
+    const comparison = compareChecksWithBase({
+      headSha: opts.headSha,
+      baseSha: resolvedSha,
+      baseChecksComplete: false,
+      prChecks: opts.prChecks,
+      baseChecks: [],
+    });
+    return { ...comparison, baseRef: opts.baseRef };
+  }
+  const comparison = compareChecksWithBase({
+    headSha: opts.headSha,
+    baseSha: resolvedSha,
+    baseChecksComplete: base.complete,
+    prChecks: opts.prChecks,
+    baseChecks: base.checks,
+  });
+  return { ...comparison, baseRef: opts.baseRef };
 }
 
 /**

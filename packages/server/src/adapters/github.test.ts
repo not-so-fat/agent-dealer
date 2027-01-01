@@ -22,6 +22,8 @@ import {
   extractActionsRunId,
   classifyChecksFailure,
   classifyPendingChecks,
+  compareChecksWithBase,
+  normalizeCiFailureEvidence,
   isInterruptedCheckConclusion,
   buildFailureExcerpt,
   formatChecksFailureDetails,
@@ -770,6 +772,157 @@ test("NOT-1845: interrupted runs beyond the ten-check diagnostic cap still surfa
   );
   const lateCheck = evidence.failedChecks.find((c) => c.runId === "888");
   assert.equal(lateCheck, undefined, "the eleventh check is diagnostic-capped out of failedChecks");
+});
+
+test("NOT-1902: base comparison matches identical normalized evidence and rejects different, stale, or incomplete evidence", () => {
+  const BASE_SHA = "1111111111111111111111111111111111111111";
+  const HEAD = "2222222222222222222222222222222222222222";
+  const prBuild = {
+    name: "build",
+    workflowName: "CI",
+    conclusion: "failure",
+    runId: "777",
+    runAttempt: 1,
+    failureEvidence: "2026-12-31T10:00:00.000Z not ok 3 - build widget (run 77777777)\nError: expected 1 got 2 at 10:11:12",
+  };
+  const baseBuild = {
+    name: "build",
+    workflowName: "CI",
+    conclusion: "failure",
+    runId: "555",
+    failureEvidence: "2026-12-30T09:00:00.000Z not ok 3 - build widget (run 55555555)\nError: expected 1 got 2 at 23:59:59",
+  };
+  // Identical diagnostic modulo timestamps and run IDs matches, with both
+  // SHAs, both run IDs, and the match reason recorded.
+  const matched = compareChecksWithBase({ headSha: HEAD, baseSha: BASE_SHA, prChecks: [prBuild], baseChecks: [baseBuild] });
+  assert.equal(matched.status, "all_matched");
+  assert.equal(matched.matchedChecks.length, 1);
+  assert.equal(matched.matchedChecks[0]!.baseSha, BASE_SHA);
+  assert.equal(matched.matchedChecks[0]!.headSha, HEAD);
+  assert.equal(matched.matchedChecks[0]!.prRunId, "777");
+  assert.equal(matched.matchedChecks[0]!.baseRunId, "555");
+  assert.match(matched.matchedChecks[0]!.reason, /identical normalized failure evidence/);
+  assert.deepEqual(matched.prOnlyChecks, []);
+  assert.equal(normalizeCiFailureEvidence(prBuild.failureEvidence), normalizeCiFailureEvidence(baseBuild.failureEvidence));
+
+  // A different diagnostic under the same job name never matches.
+  const different = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    prChecks: [prBuild],
+    baseChecks: [{ ...baseBuild, failureEvidence: "not ok 3 - build widget\nError: expected 1 got 3" }],
+  });
+  assert.equal(different.status, "no_match");
+  assert.deepEqual(different.prOnlyChecks.map((c) => c.name), ["build"]);
+
+  // Stale base results (checks not from the exact expected tip) never match.
+  const stale = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    expectedBaseSha: "3333333333333333333333333333333333333333",
+    prChecks: [prBuild],
+    baseChecks: [baseBuild],
+  });
+  assert.equal(stale.status, "stale");
+  assert.deepEqual(stale.matchedChecks, []);
+
+  // Missing base tip is unavailable, never a match.
+  assert.equal(compareChecksWithBase({ headSha: HEAD, prChecks: [prBuild], baseChecks: [baseBuild] }).status, "unavailable");
+
+  // Incomplete evidence on either side cannot establish a match — job name
+  // alone is not enough.
+  const noPrEvidence = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    prChecks: [{ ...prBuild, failureEvidence: undefined, logUnavailable: true }],
+    baseChecks: [baseBuild],
+  });
+  assert.equal(noPrEvidence.status, "no_match");
+  const noBaseEvidence = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    prChecks: [prBuild],
+    baseChecks: [{ ...baseBuild, failureEvidence: undefined, logUnavailable: true }],
+  });
+  assert.equal(noBaseEvidence.status, "no_match");
+
+  // Mixed rollup: the matched failure is identified, the PR-only failure is retained.
+  const prTest = {
+    name: "test",
+    workflowName: "CI",
+    conclusion: "failure",
+    runId: "888",
+    failureEvidence: "not ok 9 - pr only test\nError: pr-only boom",
+  };
+  const mixed = compareChecksWithBase({
+    headSha: HEAD,
+    baseSha: BASE_SHA,
+    prChecks: [prBuild, prTest],
+    baseChecks: [baseBuild, { name: "test", workflowName: "CI", conclusion: "failure", runId: "555", failureEvidence: "not ok 9 - pr only test\nError: different base boom" }],
+  });
+  assert.equal(mixed.status, "mixed");
+  assert.deepEqual(mixed.matchedChecks.map((c) => c.name), ["build"]);
+  assert.deepEqual(mixed.prOnlyChecks.map((c) => c.name), ["test"]);
+});
+
+test("NOT-1902: fetchChecksFailureEvidence compares the full rollup with the exact base tip and keeps only the PR-only failure in a mixed repair", async () => {
+  const BASE_SHA = "1111111111111111111111111111111111111111";
+  const prBuildLog = [
+    "build\tUnit tests\t2026-12-31T10:00:00.000Z not ok 3 - build widget (run 77777777)",
+    "build\tUnit tests\t2026-12-31T10:00:01.000Z Error: expected 1 got 2",
+  ].join("\n");
+  const prTestLog = [
+    "test\tUnit tests\t2026-12-31T10:00:00.000Z not ok 9 - pr only test (run 88888888)",
+    "test\tUnit tests\t2026-12-31T10:00:01.000Z Error: pr-only boom",
+  ].join("\n");
+  const baseLog = [
+    "build\tUnit tests\t2026-12-30T09:00:00.000Z not ok 3 - build widget (run 55555555)",
+    "build\tUnit tests\t2026-12-30T09:00:01.000Z Error: expected 1 got 2",
+    "test\tUnit tests\t2026-12-30T09:00:00.000Z not ok 9 - pr only test (run 55555555)",
+    "test\tUnit tests\t2026-12-30T09:00:01.000Z Error: different base boom",
+  ].join("\n");
+  const { exec, calls } = queuedExec([
+    { stdout: prViewWithRollup([actionsCheck("build", "FAILURE", "777"), actionsCheck("test", "FAILURE", "888")]) },
+    { stdout: prBuildLog },
+    { stdout: prTestLog },
+    {
+      stdout: JSON.stringify({
+        workflow_runs: [
+          { id: 555, name: "CI", status: "completed", conclusion: "failure", head_sha: BASE_SHA, run_attempt: 1, html_url: "https://github.com/o/r/actions/runs/555" },
+        ],
+      }),
+    },
+    {
+      stdout: JSON.stringify({
+        jobs: [
+          { name: "build", status: "completed", conclusion: "failure", html_url: "https://github.com/o/r/actions/runs/555/job/1" },
+          { name: "test", status: "completed", conclusion: "failure", html_url: "https://github.com/o/r/actions/runs/555/job/2" },
+        ],
+      }),
+    },
+    { stdout: baseLog },
+  ]);
+  const evidence = await fetchChecksFailureEvidence(exec, {
+    cwd: "/repo",
+    number: 42,
+    expectedHeadSha: HEAD_SHA,
+    prNumber: 42,
+    baseSha: BASE_SHA,
+  });
+  assert.ok(evidence);
+  assert.ok(calls.some((c) => c.join(" ").includes(`actions/runs?head_sha=${BASE_SHA}`)), "base runs are read for the exact base SHA");
+  assert.ok(calls.some((c) => c.join(" ").includes("actions/runs/555/jobs")), "base jobs are read for the base run");
+  assert.equal(evidence.baseComparison?.status, "mixed");
+  assert.equal(evidence.baseComparison?.baseSha, BASE_SHA);
+  assert.equal(evidence.baseComparison?.headSha, HEAD_SHA);
+  assert.deepEqual(evidence.baseComparison?.matchedChecks.map((c) => [c.name, c.prRunId, c.baseRunId]), [["build", "777", "555"]]);
+  assert.match(evidence.baseComparison?.matchedChecks[0]?.reason ?? "", /identical normalized failure evidence/);
+  assert.deepEqual(evidence.baseComparison?.prOnlyChecks.map((c) => c.name), ["test"], "the PR-only failure is retained for repair");
+  assert.match(evidence.details, /pr-only boom/, "the repair details carry the PR-only diagnostic");
+  assert.doesNotMatch(evidence.details, /expected 1 got 2/, "the inherited diagnostic is not sent to repair");
+  const buildCheck = evidence.failedChecks.find((c) => c.name === "build");
+  assert.ok(buildCheck?.failureEvidence, "per-check normalized evidence is recorded");
+  assert.doesNotMatch(buildCheck!.failureEvidence!, /77777777|2026-12-31T/, "timestamps and run IDs are stripped from the recorded evidence");
 });
 
 test("NOT-252: head mismatch yields no enrichment and fetches no logs", async () => {
