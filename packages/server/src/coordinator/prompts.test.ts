@@ -1879,3 +1879,53 @@ test("NOT-1458: developer prompt attachment section for a two-file fixture is by
   ].join("\n");
   assert.ok(prompt.includes(expectedSection), "the two-file attachment section is byte-identical to the pre-change prompt");
 });
+
+// NOT-1901: the first valid substantive blocking set is frozen for the pass.
+// The retry (round >= 2) prompt must show that frozen set A, the last
+// reviewed SHA, and the full verdict schema (including frozenDispositions),
+// and must require an explicit disposition + evidence per original blocker.
+test("NOT-1901: reviewer retry prompt shows frozen blocker A, last reviewed SHA, dispositions and the verdict schema", () => {
+  const frozen = {
+    fingerprint: "a-blocker",
+    severity: "blocking" as const,
+    title: "Widget drops input",
+    rationale: "Empty input throws instead of rendering the placeholder.",
+    file: "src/widget.ts",
+    line: 12,
+    firstHeadSha: "c".repeat(40),
+    firstRound: 1,
+  };
+  const prompt = buildReviewerPrompt({
+    ...reviewerBase,
+    round: 2,
+    headSha: "d".repeat(40),
+    frozenBlockers: [frozen],
+    lastReviewedSha: "c".repeat(40),
+  });
+  // Frozen requirement A is visible verbatim with its fingerprint.
+  assert.match(prompt, /Frozen blocking findings/);
+  assert.match(prompt, /`a-blocker`/);
+  assert.match(prompt, /Widget drops input/);
+  assert.match(prompt, /Empty input throws instead of rendering the placeholder\./);
+  // Last reviewed SHA is shown beside the current head.
+  assert.match(prompt, new RegExp(`Last reviewed SHA: ${"c".repeat(40)}`));
+  // One explicit disposition and evidence per original blocker.
+  assert.match(prompt, /"frozenDispositions"/);
+  assert.match(prompt, /disposition/);
+  assert.match(prompt, /evidence/);
+  // A repeated slug alone proves nothing; new blockers need regression or
+  // mandatory-gate evidence, everything else is advisory.
+  assert.match(prompt, /repeated slug alone proves nothing/i);
+  assert.match(prompt, /"basis":"regression"\|"mandatory_gate"/);
+  assert.match(prompt, /"diffEvidence"/);
+  assert.match(prompt, /"failedBehavior"/);
+  assert.match(prompt, /"contractGate"/);
+  assert.match(prompt, /advisory/);
+});
+
+test("NOT-1901: reviewer initial prompt carries the same verdict schema; round 1 without a freeze shows no frozen section", () => {
+  const prompt = buildReviewerPrompt(reviewerBase);
+  assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
+  assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\."/);
+  assert.doesNotMatch(prompt, /## Frozen blocking findings/);
+});

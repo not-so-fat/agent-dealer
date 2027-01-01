@@ -328,7 +328,16 @@ test("a later completed review resolves findings it no longer reports and keeps 
   await complete(issueId, cleanHandoff);
   await complete(issueId, {
     kind: "verdict",
-    result: { ...okReview("changes_requested"), findings: [finding("f2"), finding("f3")] }});
+    result: {
+      ...okReview("changes_requested"),
+      headSha: "abc123",
+      findings: [finding("f2"), { ...finding("f3"), basis: "regression" as const, diffEvidence: "repair diff introduced f3", failedBehavior: "f3 behavior fails at this head" }],
+      // NOT-1901: round 2 dispositions the frozen round-1 set (f1 resolved, f2 unresolved).
+      frozenDispositions: [
+        { fingerprint: "f1", disposition: "resolved", evidence: "f1 no longer reported at this head" },
+        { fingerprint: "f2", disposition: "unresolved", evidence: "f2 still present at this head", failedBehavior: "f2 still fails" },
+      ],
+    }});
 
   const byFp = Object.fromEntries(listFindingsForIssue(issueId).map((f) => [f.fingerprint, f]));
   assert.equal(byFp.f1.status, "resolved");
@@ -1446,12 +1455,35 @@ let findingSeq = 0;
 /** One developer handoff + one reviewer changes_requested verdict carrying `findings`. */
 async function reviewRound(issueId: string, findings: TestFinding[]) {
   await complete(issueId, cleanHandoff);
+  // Fresh fingerprints every round, like the real loop — `recurring` must not be what fires.
+  const roundFindings = findings.map((f) => ({ ...f, fingerprint: `fp-${findingSeq++}`, rationale: "why" }));
+  // NOT-1901: a compliant reviewer dispositions the frozen first-round set and
+  // evidences each new blocker as a demonstrated regression — the NOT-184
+  // non-convergence pattern under the frozen contract.
+  const currentByFp = new Set(roundFindings.map((f) => f.fingerprint));
+  const priorBlocking = listFindingsForIssue(issueId).filter((f) => f.severity === "blocking");
+  const firstRound = priorBlocking.length ? Math.min(...priorBlocking.map((f) => f.firstRound)) : null;
+  const frozen = firstRound == null ? [] : priorBlocking.filter((f) => f.firstRound === firstRound);
   return complete(issueId, {
     kind: "verdict",
     result: {
       ...okReview("changes_requested"),
-      // Fresh fingerprints every round, like the real loop — `recurring` must not be what fires.
-      findings: findings.map((f) => ({ ...f, fingerprint: `fp-${findingSeq++}`, rationale: "why" })),
+      // NOT-1901: the verdict must echo the exact pinned head (cleanHandoff's SHA).
+      headSha: getIssue(issueId)!.headSha ?? "h",
+      findings: roundFindings.map((f) =>
+        f.severity === "blocking"
+          ? { ...f, basis: "regression" as const, diffEvidence: "repair diff reintroduces the failure", failedBehavior: "the reported behavior still fails" }
+          : f
+      ),
+      ...(frozen.length
+        ? {
+            frozenDispositions: frozen.map((f) =>
+              currentByFp.has(f.fingerprint)
+                ? { fingerprint: f.fingerprint, disposition: "unresolved" as const, evidence: "still present at this head", failedBehavior: "still fails" }
+                : { fingerprint: f.fingerprint, disposition: "resolved" as const, evidence: "no longer reported at this head" }
+            ),
+          }
+        : {}),
     },
   });
 }

@@ -1889,3 +1889,226 @@ test("NOT-1714 repair: in-flight usage-cap reroute charges one infra attempt and
     h.cleanup();
   }
 });
+
+// --- NOT-1901: frozen first-blocking set / convergence of repeat reviews ---
+
+const FROZEN_A = {
+  fingerprint: "a-blocker",
+  severity: "blocking" as const,
+  title: "Widget drops input",
+  rationale: "Empty input throws instead of rendering the placeholder.",
+  firstHeadSha: "first-head-sha",
+  firstRound: 1,
+};
+
+function frozenLimits(overrides: Record<string, unknown> = {}): RouteLimits {
+  return {
+    ...REVIEW_ROUNDS_LEFT,
+    frozenBlockers: [FROZEN_A],
+    lastReviewedSha: "first-head-sha",
+    ...overrides,
+  } as unknown as RouteLimits;
+}
+
+function frozenVerdict(result: Record<string, unknown>): ReviewerOutcome {
+  return {
+    kind: "verdict",
+    result: {
+      verdict: "changes_requested",
+      baseSha: "b",
+      headSha: PINNED_HEAD,
+      acceptanceCriteriaAssessment: "partial",
+      evidenceAssessment: "ok",
+      findings: [],
+      risks: [],
+      ...result,
+    },
+  } as unknown as ReviewerOutcome;
+}
+
+const A_RESOLVED = [{ fingerprint: "a-blocker", disposition: "resolved", evidence: "empty input now renders the placeholder (widget.test.ts)" }];
+
+test("NOT-1901: freeze derives once from the first valid substantive review and survives later/invalid reviews and reviewer change", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const derive = mod.deriveFrozenBlockersFromReviews as
+    | ((reviews: Array<{ round?: number; result: unknown }>) => { blockers: Array<{ fingerprint: string; firstHeadSha: string }>; lastReviewedSha: string | null })
+    | undefined;
+  assert.equal(typeof derive, "function", "a frozen-set derivation from persisted reviews exists");
+  if (!derive) return;
+  const review = (verdict: string, findings: unknown[], headSha = "first-head-sha") => ({
+    verdict, baseSha: "b", headSha, acceptanceCriteriaAssessment: "x", evidenceAssessment: "y", findings, risks: [],
+  });
+  const a = { fingerprint: "a-blocker", severity: "blocking", title: "A", rationale: "broken" };
+  const b = { fingerprint: "b-nit", severity: "blocking", title: "B", rationale: "late nit" };
+  // First valid substantive review freezes A; a later blocking B and an
+  // invalid (incomplete) response never reset or extend the set. The same
+  // derivation runs regardless of which reviewer produced the reviews
+  // (persisted reviews carry no reviewer identity), so a reviewer change
+  // after a restart recovers the identical set.
+  const frozen = derive([
+    { round: 1, result: review("changes_requested", [a]) },
+    { round: 2, result: review("changes_requested", [b], "second-head-sha") },
+    { round: 2, result: { verdict: "changes_requested", baseSha: "b", headSha: "second-head-sha", acceptanceCriteriaAssessment: "not reviewed: incomplete review — truncated", evidenceAssessment: "x", findings: [], risks: [] } },
+  ]);
+  assert.deepEqual(frozen.blockers.map((x) => x.fingerprint), ["a-blocker"]);
+  assert.equal(frozen.blockers[0].firstHeadSha, "first-head-sha");
+  assert.equal(frozen.lastReviewedSha, "second-head-sha");
+  // A valid approval closes the pass: the next pass may freeze afresh.
+  const cleared = derive([
+    { round: 1, result: review("changes_requested", [a]) },
+    { round: 2, result: { ...review("approved", [], "second-head-sha"), frozenDispositions: A_RESOLVED } },
+    { round: 1, result: review("changes_requested", [b], "third-head-sha") },
+  ]);
+  assert.deepEqual(cleared.blockers.map((x) => x.fingerprint), ["b-nit"]);
+});
+
+test("NOT-1901: after A is fixed a new nit B spends zero developer rounds — one corrected verdict, then approval on round two", () => {
+  const nitB = frozenVerdict({
+    frozenDispositions: A_RESOLVED,
+    findings: [{ fingerprint: "b-nit", severity: "blocking", title: "Rename variable", rationale: "nicer name please" }],
+  });
+  const corrected = routeReviewerOutcome(nitB, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(corrected.next, "retry_reviewer", "unsupported new blocker asks for a corrected verdict, not a developer round");
+  assert.equal(corrected.correctedVerdict, true);
+  assert.equal(corrected.headSha, PINNED_HEAD, "corrected request stays on the same head");
+
+  // The corrected verdict on round 2: A resolved with evidence, B advisory.
+  const approval = frozenVerdict({
+    verdict: "approved",
+    frozenDispositions: A_RESOLVED,
+    findings: [{ fingerprint: "b-nit", severity: "non_blocking", title: "Rename variable", rationale: "nicer name please" }],
+  });
+  assert.deepEqual(
+    routeReviewerOutcome(approval, frozenLimits({ correctedVerdictSpent: true }), PINNED_HEAD),
+    { next: "final_review" }
+  );
+});
+
+test("NOT-1901: a request to undo A without regression evidence spends zero developer rounds", () => {
+  const undo = frozenVerdict({
+    frozenDispositions: [{ fingerprint: "a-blocker", disposition: "unresolved", evidence: "the previous behavior was clearer" }],
+    findings: [{ fingerprint: "a-blocker", severity: "blocking", title: "Undo the A fix", rationale: "revert to the old behavior" }],
+  });
+  const route = routeReviewerOutcome(undo, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(route.next, "retry_reviewer");
+  assert.equal(route.correctedVerdict, true);
+  assert.match(String(route.reason), /failedBehavior|undo|regression/i);
+});
+
+test("NOT-1901: repeated contradiction after the one corrected verdict fails closed — never synthesizes approval or a developer round", () => {
+  const nitB = frozenVerdict({
+    frozenDispositions: A_RESOLVED,
+    findings: [{ fingerprint: "b-nit", severity: "blocking", title: "Rename variable", rationale: "nicer name please" }],
+  });
+  const route = routeReviewerOutcome(
+    nitB,
+    frozenLimits({ correctedVerdictSpent: true }),
+    PINNED_HEAD
+  ) as unknown as Record<string, unknown>;
+  assert.equal(route.next, "human_action");
+  assert.equal(route.actionType, "policy_escalation");
+  assert.match(String(route.reason), /corrected verdict/i);
+});
+
+test("NOT-1901: unresolved A still blocks and the review-round limit is preserved for it", () => {
+  const unresolved = frozenVerdict({
+    frozenDispositions: [
+      { fingerprint: "a-blocker", disposition: "unresolved", evidence: "widget.ts still throws on empty input", failedBehavior: "empty input throws TypeError at render" },
+    ],
+    findings: [{ fingerprint: "a-blocker", severity: "blocking", title: "Widget drops input", rationale: "still throws" }],
+  });
+  assert.deepEqual(routeReviewerOutcome(unresolved, frozenLimits(), PINNED_HEAD), { next: "retry_developer_with_findings" });
+  const atLimit = routeReviewerOutcome(
+    unresolved,
+    frozenLimits({ currentRound: 3, maxReviewRounds: 3 }),
+    PINNED_HEAD
+  ) as unknown as Record<string, unknown>;
+  assert.equal(atLimit.next, "human_action");
+  assert.equal(atLimit.actionType, "attempts_exhausted");
+});
+
+test("NOT-1901: a demonstrated regression introduced by the repair and a missing mandatory gate still block", () => {
+  const regression = frozenVerdict({
+    frozenDispositions: A_RESOLVED,
+    findings: [{
+      fingerprint: "regression-empty-list",
+      severity: "blocking",
+      title: "Empty list now crashes",
+      rationale: "repair broke the empty-list path",
+      basis: "regression",
+      diffEvidence: "git diff first-head-sha..pinned-head-sha shows widget.ts:40 now dereferences items[0] unguarded",
+      failedBehavior: "rendering an empty list throws (widget.test.ts > empty list)",
+    }],
+  });
+  assert.deepEqual(routeReviewerOutcome(regression, frozenLimits(), PINNED_HEAD), { next: "retry_developer_with_findings" });
+
+  const missingProof = frozenVerdict({
+    frozenDispositions: A_RESOLVED,
+    findings: [{
+      fingerprint: "red-first-proof-missing",
+      severity: "blocking",
+      title: "Red-first proof missing",
+      rationale: "no recorded pre-fix failure for this contract",
+      basis: "mandatory_gate",
+      contractGate: "red-first",
+    }],
+  });
+  assert.deepEqual(routeReviewerOutcome(missingProof, frozenLimits(), PINNED_HEAD), { next: "retry_developer_with_findings" });
+
+  // The same regression claim without diff/failed-behavior evidence proves nothing.
+  const bareClaim = frozenVerdict({
+    frozenDispositions: A_RESOLVED,
+    findings: [{ fingerprint: "regression-empty-list", severity: "blocking", title: "Empty list now crashes", rationale: "repair broke it", basis: "regression" }],
+  });
+  const bareRoute = routeReviewerOutcome(bareClaim, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(bareRoute.next, "retry_reviewer");
+  assert.equal(bareRoute.correctedVerdict, true);
+});
+
+test("NOT-1901 repair: a raw approved verdict carrying unresolved A as blocking is contradictory at routing — corrected verdict, never a repair round", () => {
+  const rawContradiction = frozenVerdict({
+    verdict: "approved",
+    frozenDispositions: [
+      { fingerprint: "a-blocker", disposition: "unresolved", evidence: "widget.ts still throws on empty input", failedBehavior: "empty input throws TypeError at render" },
+    ],
+    findings: [{ fingerprint: "a-blocker", severity: "blocking", title: "Widget drops input", rationale: "still throws" }],
+  });
+  const route = routeReviewerOutcome(rawContradiction, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(route.next, "retry_reviewer", "normalization must not launder the raw approval into a legitimate changes_requested");
+  assert.equal(route.correctedVerdict, true);
+  assert.match(String(route.reason), /approved verdict contradicts/);
+
+  const repeated = routeReviewerOutcome(
+    rawContradiction,
+    frozenLimits({ correctedVerdictSpent: true }),
+    PINNED_HEAD
+  ) as unknown as Record<string, unknown>;
+  assert.equal(repeated.next, "human_action");
+  assert.equal(repeated.actionType, "policy_escalation");
+});
+
+test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approval requires explicit approval on current base/head", () => {
+  // Missing disposition for A (approval-shaped) is contradictory.
+  const missing = frozenVerdict({ verdict: "approved", findings: [] });
+  const missingRoute = routeReviewerOutcome(missing, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(missingRoute.next, "retry_reviewer");
+  assert.equal(missingRoute.correctedVerdict, true);
+
+  // Stale head: the verdict was produced for another SHA than the pinned one.
+  const stale = frozenVerdict({ verdict: "approved", headSha: "some-other-head", frozenDispositions: A_RESOLVED, findings: [] });
+  const staleRoute = routeReviewerOutcome(stale, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.notEqual(staleRoute.next, "final_review");
+  assert.equal(staleRoute.correctedVerdict, true);
+
+  // Approved while A is unresolved is contradictory, never an approval.
+  const falseApproval = frozenVerdict({
+    verdict: "approved",
+    frozenDispositions: [
+      { fingerprint: "a-blocker", disposition: "unresolved", evidence: "still throws", failedBehavior: "empty input throws" },
+    ],
+    findings: [],
+  });
+  const falseRoute = routeReviewerOutcome(falseApproval, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
+  assert.equal(falseRoute.next, "retry_reviewer");
+  assert.equal(falseRoute.correctedVerdict, true);
+});

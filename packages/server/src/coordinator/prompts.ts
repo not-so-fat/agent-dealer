@@ -36,6 +36,7 @@ import {
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput, TackVisualPromptInput } from "./reviewer-visual-evidence.js";
 import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
+import type { FrozenBlocker } from "./reviewer-result.js";
 import { REVIEW_READ_CHUNK_LINES } from "./review-scope.js";
 
 export interface TaskSnapshot {
@@ -811,6 +812,16 @@ export interface ReviewerPromptInput {
    * plan-creation tools and must end with the JSON verdict); every other
    * runtime — and absent — keeps the prompt byte-for-byte. */
   runtime?: Runtime | string | null;
+  /** NOT-1901: the frozen first-blocking set recovered from persisted reviews
+   * of this pass. When non-empty, the prompt shows every frozen blocker and
+   * requires an explicit disposition + evidence per blocker. Absent/empty
+   * renders no frozen section. */
+  frozenBlockers?: readonly FrozenBlocker[] | null;
+  /** NOT-1901: head SHA of the most recent valid review before this one. */
+  lastReviewedSha?: string | null;
+  /** NOT-1901: this attempt is the one corrected-verdict request after a
+   * contradictory verdict; the prompt says so and repeats the same rules. */
+  correctedVerdict?: boolean;
 }
 
 /** NOT-1251: the red-first approval gate applies only to feature and
@@ -944,10 +955,50 @@ function redFirstProofSection(
   return lines;
 }
 
-const REVIEWER_RESULT_SHAPE =
-  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0}],"risks":["..."],"productScopeQuestion":"..."}';
+/**
+ * NOT-1901: the one JSON verdict schema, reused verbatim in the initial
+ * reviewer prompt, infra retries, verdict follow-ups, and corrected-verdict
+ * requests — every turn asks for exactly the same shape.
+ */
+export const REVIEWER_VERDICT_SCHEMA =
+  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0,"basis":"regression"|"mandatory_gate","diffEvidence":"...","failedBehavior":"...","contractGate":"..."}],"frozenDispositions":[{"fingerprint":"...","disposition":"resolved"|"unresolved","evidence":"...","failedBehavior":"..."}],"risks":["..."],"productScopeQuestion":"..."}';
 
-function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false, redFirstGate = false): string[] {
+const REVIEWER_RESULT_SHAPE = REVIEWER_VERDICT_SCHEMA;
+
+/**
+ * NOT-1901: the frozen first-blocking set, rendered identically in initial,
+ * retry, follow-up, and corrected-verdict prompts. The set comes from the
+ * coordinator's persisted reviews — never from this session — so it is the
+ * same after a restart or a reviewer change.
+ */
+export function frozenBlockersSection(
+  frozen: readonly FrozenBlocker[] | null | undefined,
+  lastReviewedSha: string | null | undefined
+): string[] {
+  if (!frozen?.length) return [];
+  const lines = [
+    `## Frozen blocking findings (first valid review of this pass — the repair target does not move)`,
+    `These blockers were frozen from the first valid substantive review of this pass and recovered from the coordinator's persisted reviews. They are the repair target: do not replace them with new requests.`,
+  ];
+  if (lastReviewedSha) lines.push(`Last reviewed SHA: ${lastReviewedSha}`);
+  lines.push(``);
+  for (const b of frozen) {
+    const loc = b.file ? ` (${redactCoordinatorLocalPaths(b.file)}${b.line ? `:${b.line}` : ""})` : "";
+    lines.push(
+      `- \`${b.fingerprint}\` [blocking] ${redactCoordinatorLocalPaths(b.title)}${loc} (first reviewed at ${b.firstHeadSha}): ${redactCoordinatorLocalPaths(b.rationale)}`
+    );
+  }
+  lines.push(
+    ``,
+    `For EVERY frozen blocker above, set exactly one entry in "frozenDispositions" with a non-empty "evidence": "resolved" only when this head demonstrably fixes it (cite the behavior/test you checked), or "unresolved" with "failedBehavior" naming the behavior that still fails at this head. A repeated slug alone proves nothing — re-listing a frozen fingerprint without that evidence is not a blocker.`,
+    `A new blocking finding may block only when it is a demonstrated regression introduced by the repair ("basis":"regression" with "diffEvidence" citing the repair diff and "failedBehavior" naming what now fails) or an unmet mandatory contract gate ("basis":"mandatory_gate" with "contractGate"). Any other late suggestion — including a request to undo a frozen fix without that regression evidence — is advisory: keep it visible as a "non_blocking" finding, never "blocking".`,
+    `Approve only with explicit valid approval on the current base/head: every frozen blocker dispositioned "resolved" with evidence and no blocking finding.`,
+    ``
+  );
+  return lines;
+}
+
+function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false, redFirstGate = false, frozen: readonly FrozenBlocker[] | null | undefined = undefined): string[] {
   // Verdict table matches docs/PRD_ISSUE_COORDINATION.md §6.4 / design NOT-150 — do not drift.
   return [
     `## Required final JSON block`,
@@ -963,6 +1014,14 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     `- "acceptanceCriteriaAssessment" judges the acceptance criteria; "evidenceAssessment" must judge EACH criterion's stated evidence (where to look, action/command, expected result) one by one — never a blanket "evidence looks good".`,
     `- When the task carries an execution contract, set "exitPredicateAssessment" to whether the frozen exit predicate observably holds at this tip, and "approved" additionally requires the exit predicate to hold (AC met alone is not enough). Tasks without a contract omit "exitPredicateAssessment".`,
     `- "approved": AC met for this tip and no finding is "blocking" (non_blocking nits allowed).`,
+    // NOT-1901: frozen-set rules ride with the verdict contract on every
+    // review after the freeze (initial, retry, and corrected alike).
+    ...(frozen?.length
+      ? [
+          `- Frozen blockers (see "## Frozen blocking findings" above): disposition EVERY frozen fingerprint exactly once in "frozenDispositions" with evidence; "unresolved" requires "failedBehavior". A repeated slug alone proves nothing.`,
+          `- New blockers block only as "basis":"regression" (with "diffEvidence" + "failedBehavior") or "basis":"mandatory_gate" (with "contractGate"); every other late suggestion stays visible as advisory "non_blocking".`,
+        ]
+      : []),
     `- "changes_requested": any "blocking" finding a coding pass can address.`,
     `- "escalated": only when acceptance criteria / product scope are ambiguous, contradictory, or need a human product call — not ordinary code defects, not "diff too large". You MUST set non-empty "productScopeQuestion"; omit the field otherwise.`,
     // NOT-1087: the UI visual-review gate rides with the verdict rules. Only
@@ -1556,6 +1615,17 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   parts.push(...prBodyEvidenceSection(input.prBody));
   parts.push(...operatorAttestationsSection(input.operatorAttestations, input.headSha));
 
+  // NOT-1901: the frozen set leads the prior-findings list — it is the
+  // repair target for this pass, recovered from persisted reviews.
+  parts.push(...frozenBlockersSection(input.frozenBlockers, input.lastReviewedSha));
+  if (input.correctedVerdict) {
+    parts.push(
+      `## Corrected verdict request`,
+      `Your previous verdict on this same head was contradictory against the frozen findings above (missing dispositions, a stale SHA, or an unsupported blocker). This is the one corrected-verdict request on the same head: keep every late suggestion advisory unless it carries regression or mandatory-gate evidence, and return one valid verdict in the exact schema below.`,
+      ``
+    );
+  }
+
   if (input.findings?.length) {
     parts.push(`## Findings from prior rounds (verify each is actually resolved)`);
     for (const f of input.findings) {
@@ -1600,7 +1670,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
       `End your turn with the JSON verdict described below — prose alone is not a verdict and the coordinator will ask once for the missing verdict.`
     );
   }
-  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract)));
+  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract), input.frozenBlockers));
 
   return parts.join("\n");
 }
