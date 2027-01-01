@@ -647,6 +647,7 @@ function describeBlockerFailure(err: unknown, displayName: string, nowMs: number
     return `${displayName.toUpperCase()}_API_KEY not set — ${DEPENDENCY_STATE_UNAVAILABLE}`;
   }
   if (
+    fields.code === "timeout" ||
     err instanceof BlockerFetchTimeoutError ||
     (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError"))
   ) {

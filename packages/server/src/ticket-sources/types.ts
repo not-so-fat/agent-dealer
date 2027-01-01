@@ -114,6 +114,7 @@ export type TicketSourceErrorCode =
   | "unauthorized"
   | "not_found"
   | "rate_limited"
+  | "timeout"
   | "unavailable";
 
 /**

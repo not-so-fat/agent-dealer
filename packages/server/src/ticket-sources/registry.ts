@@ -106,6 +106,17 @@ function stampLinearBlockers(
   );
 }
 
+/** True for an abort/timeout rejection (`AbortSignal.timeout()` → a `TimeoutError` DOMException). */
+function isTimeoutFailure(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    ((err as { name: unknown }).name === "TimeoutError" ||
+      (err as { name: unknown }).name === "AbortError")
+  );
+}
+
 /** Normalize a Linear failure to the contract error, preserving what operator wording needs. */
 function toLinearTicketSourceError(err: unknown): TicketSourceError {
   if (err instanceof TicketSourceError) return err;
@@ -128,6 +139,16 @@ function toLinearTicketSourceError(err: unknown): TicketSourceError {
       status: err.status,
       retryAfterMs: err.retryAfterMs ?? undefined,
       requestsRemaining,
+    });
+  }
+  if (isTimeoutFailure(err)) {
+    // Keep the timeout distinguishable through the contract: wrapping it as
+    // a generic "unavailable" would lose the name the coordinator's wording
+    // keys off and degrade "Linear timed out" to "Linear fetch failed".
+    return new TicketSourceError({
+      kind: LINEAR_SOURCE_KIND,
+      code: "timeout",
+      message: err instanceof Error ? err.message : String(err),
     });
   }
   return new TicketSourceError({
