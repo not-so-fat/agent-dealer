@@ -356,11 +356,18 @@ export function createItsaplanTicketSource(
     },
     async markDone(id, input) {
       let config: { baseUrl: string; secret: string };
+      const resolved = resolveConfig();
       try {
-        config = configuredOrThrow(resolveConfig());
+        config = configuredOrThrow(resolved);
       } catch (err) {
         if (err instanceof TicketSourceError) {
-          return { written: false, reason: `unavailable:${err.code === "invalid_setting" ? "invalid-setting" : err.code}` };
+          const reason =
+            resolved.state === "invalid_setting"
+              ? "invalid-setting"
+              : resolved.state === "missing_secret"
+                ? "missing-secret"
+                : "not-configured";
+          return { written: false, reason: `unavailable:${reason}` };
         }
         throw err;
       }
