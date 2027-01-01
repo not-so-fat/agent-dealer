@@ -218,6 +218,9 @@ export interface IssueListRow {
   id: string;
   title: string;
   status: IssueStatus;
+  /** NOT-1953: present on list rows so an itsaplan/external key shows without a detail fetch. */
+  source?: string | null;
+  externalLabel?: string | null;
   currentOwner: string;
   currentIntent: string | null;
   /** NOT-1780: operator hold reason while paused, else null/absent. */

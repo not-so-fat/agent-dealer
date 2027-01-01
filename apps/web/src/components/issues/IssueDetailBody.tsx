@@ -831,6 +831,7 @@ export default function IssueDetailBody({ issueId, detail, agents, onHumanAction
             <div className="flex flex-wrap gap-3 mt-2 text-xs text-white/40">
               {issue.prUrl && <a href={issue.prUrl} target="_blank" rel="noreferrer" className="text-cyber-teal hover:underline">PR #{issue.prNumber}</a>}
               {issue.externalUrl && <a href={issue.externalUrl} target="_blank" rel="noreferrer" className="text-cyber-teal hover:underline">{issue.externalLabel ?? "External link"}</a>}
+              {!issue.externalUrl && issue.externalLabel && (issue.source === "itsaplan" || issue.source === "external") && <span className="text-white/60">{issue.externalLabel}</span>}
               <span>Round {issue.currentRound}/{issue.maxReviewRounds}</span>
               <span>Infra attempts {issue.infraAttempts}/{issue.maxInfraAttempts}</span>
               <span title="Wall-clock time from workflow start to completion (or now)">{fmtDuration(durationMs)} elapsed</span>

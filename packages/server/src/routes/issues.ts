@@ -111,6 +111,8 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       id: string;
       title: string;
       status: IssueStatus;
+      source?: string;
+      externalLabel?: string | null;
       currentOwner: string;
       currentIntent: string | null;
       operatorPauseReason?: string | null;
@@ -119,6 +121,10 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
       id: issue.id,
       title: issue.title,
       status: issue.status,
+      // NOT-1953: the list shows an itsaplan/external ticket's key from the
+      // row alone (no detail fetch); absent on legacy row shapes.
+      source: issue.source ?? null,
+      externalLabel: issue.externalLabel ?? null,
       currentOwner: issue.currentOwner,
       currentIntent: issue.currentIntent,
       operatorPauseReason: issue.operatorPauseReason ?? null,

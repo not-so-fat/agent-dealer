@@ -379,16 +379,13 @@ export function createItsaplanTicketSource(
             ? context.completedColumnId
             : null;
       } else {
-        // No readState context (the ticket was unreadable): learn the
-        // completed column from the project named by the ticket key.
-        const key = parseItsaplanKey(input.label ?? "");
-        if (!key) return { written: false, reason: "unavailable:no-completed-state" };
-        try {
-          const project = await getJson(config, `/projects/${encodeURIComponent(key.projectKey)}`);
-          completedColumnId = completedColumnIdOf(project);
-        } catch (err) {
-          return { written: false, reason: `failed:${err instanceof Error ? err.message : String(err)}` };
-        }
+        // No readState context: the verifier calls markDone with no context
+        // when the ticket could not be read (every read attempt failed).
+        // Never write then — a transient read failure must not permit the
+        // move when the tracker's own integration may already have advanced
+        // the ticket but the read could not observe it. The verifier raises
+        // its stale notice for this refusal instead.
+        return { written: false, reason: "unavailable:state-unread" };
       }
       if (completedColumnId == null) {
         return { written: false, reason: "unavailable:no-completed-state" };

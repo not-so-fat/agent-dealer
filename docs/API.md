@@ -313,7 +313,10 @@ Queueing an It's a Plan ticket is `POST /api/issues` with only
 `source: "itsaplan"`, `externalLabel: "KEY-12"`, a repository and agents —
 title, description and `externalId` may be omitted and are read from the
 tracker once at create. A failed read creates nothing and answers `404`
-for `not_found`, `503` otherwise, with `{ error, code, source }`.
+for `not_found`, `503` otherwise, with `{ error, code, source }`. Issue
+list rows carry `source` and `externalLabel`, and the issue list and page
+show an `itsaplan`/`external` ticket's key even when the create supplied
+no `externalUrl` (the issue page links it when a URL was supplied).
 
 ## Agents and their Deck (NOT-1442)
 

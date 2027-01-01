@@ -2394,6 +2394,8 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
   let readStatus: number | null = null;
   let readHeaders: Record<string, string> = {};
   let patchReply: { status: number; body: unknown } = { status: 200, body: updateReply };
+  let timeoutNextRead = false;
+  let issueReadFails = false;
   const PR_URL = "https://github.com/acme/app/pull/42";
   const jsonResponse = (status: number, body: unknown, headers: Record<string, string> = {}) => ({
     ok: status >= 200 && status < 300,
@@ -2426,6 +2428,14 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       body: init?.body ? JSON.parse(String(init.body)) : null,
     });
     const path = new URL(url).pathname;
+    if (timeoutNextRead && method === "GET" && path === "/api/projects/KEY/issues/1") {
+      const abort = new Error("The operation was aborted");
+      abort.name = "AbortError";
+      throw abort;
+    }
+    if (issueReadFails && method === "GET" && path === "/api/issues/10") {
+      return jsonResponse(503, { error: "down" });
+    }
     if (method === "GET" && path === "/api/projects/KEY/issues/1") {
       return readStatus != null
         ? jsonResponse(readStatus, { error: "nope" }, readHeaders)
@@ -2437,6 +2447,19 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     if (method === "GET" && path === "/api/issues/10") return jsonResponse(200, issueReply);
     if (method === "GET" && path === "/api/projects/KEY") return jsonResponse(200, projectReply);
     if (method === "PATCH" && path === "/api/issues/10") return jsonResponse(patchReply.status, patchReply.body);
+    if (hostname === "api.linear.app") {
+      return jsonResponse(200, {
+        data: {
+          issue: {
+            identifier: "LIN-1",
+            url: "https://linear.app/example/LIN-1",
+            state: { name: "In Progress", type: "started" },
+            team: { id: "team-1" },
+            attachments: { nodes: [] },
+          },
+        },
+      });
+    }
     throw new Error(`unexpected fetch ${method} ${url}`);
   }) as typeof fetch;
 
@@ -2512,6 +2535,19 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       assert.equal(listIssuesByExternalId("itsaplan", "10").length, 0, `${row.name} creates nothing`);
       if (row.unsetSetting) assert.equal(calls.length, 0, "not_configured makes no tracker call");
     }
+    // A request that times out (the client aborts it) maps to unavailable
+    // and creates nothing, like the 503 row above.
+    timeoutNextRead = true;
+    process.env.AGENT_DEALER_TICKET_SOURCES = SETTING;
+    {
+      const timeoutRes = await app.inject({ method: "POST", url: "/api/issues", payload: itsaplanPayload() });
+      assert.equal(timeoutRes.statusCode, 503, `timeout: ${timeoutRes.body}`);
+      const timeoutBody = timeoutRes.json() as { error: string; code: string; source: string };
+      assert.equal(timeoutBody.code, "unavailable", "timeout");
+      assert.equal(timeoutBody.source, "itsaplan", "timeout");
+      assert.equal(listIssuesByExternalId("itsaplan", "10").length, 0, "timeout creates nothing");
+    }
+    timeoutNextRead = false;
     readStatus = null;
     readHeaders = {};
     process.env.AGENT_DEALER_TICKET_SOURCES = SETTING;
@@ -2658,6 +2694,34 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.match(openActions[0]!.reason, /KEY-1/);
     patchReply = { status: 200, body: updateReply };
 
+    // Unreadable ticket: readState fails, so markDone is called with no
+    // context and must not write — no PATCH, and no project re-read to
+    // learn the completed column. The stale notice still opens.
+    issueReply = columnIssue(11);
+    issueReadFails = true;
+    patchesBefore = patchCount();
+    const callsBeforeUnreadable = calls.length;
+    rowId = seedDone();
+    result = await verifyLinearPostMerge(rowId);
+    issueReadFails = false;
+    assert.equal(result.checked, true);
+    assert.equal(patchCount() - patchesBefore, 0, "unreadable: no PATCH");
+    assert.equal(
+      calls.slice(callsBeforeUnreadable).filter((c) => c.method === "GET" && c.url.includes("/projects/")).length,
+      0,
+      "unreadable: markDone does not re-read the project"
+    );
+    const unreadableArtifact = artifactsOf(rowId).find((c) => c.outcome === "stale");
+    assert.ok(
+      String(unreadableArtifact?.fallback).startsWith("unavailable:"),
+      `unreadable records unavailable:: ${unreadableArtifact?.fallback}`
+    );
+    assert.equal(
+      listHumanActionsForIssue(rowId).filter((a) => a.status === "open").length,
+      1,
+      "unreadable: one stale notice"
+    );
+
     // Broken settings never affect Linear or startup (this app is already up).
     const linearConfiguredBefore = Boolean(process.env.LINEAR_API_KEY?.trim());
     const brokenCases: Array<{ name: string; setting: string | null; secret: string | null; reason: string }> = [
@@ -2693,6 +2757,25 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
         },
       });
       assert.equal(linRes.statusCode, 200, `Linear create passes (${row.name}): ${linRes.body}`);
+      // The Linear after-merge check also passes under the broken setting:
+      // the stubbed Linear GraphQL read reports the ticket started, so the
+      // check records advanced against the hand-shaped Linear reply.
+      const linId = (linRes.json() as { id: string }).id;
+      const savedLinearKey = process.env.LINEAR_API_KEY;
+      process.env.LINEAR_API_KEY = "test-linear-key";
+      try {
+        transitionIssue(linId, "done", { prUrl: PR_URL });
+        const linResult = await verifyLinearPostMerge(linId);
+        assert.equal(linResult.checked, true, `${row.name}: linear after-merge checked`);
+        if (linResult.checked) assert.equal(linResult.advanced, true, `${row.name}: linear after-merge advanced`);
+        assert.ok(
+          artifactsOf(linId).some((c) => c.outcome === "advanced"),
+          `${row.name}: linear after-merge records advanced`
+        );
+      } finally {
+        if (savedLinearKey === undefined) delete process.env.LINEAR_API_KEY;
+        else process.env.LINEAR_API_KEY = savedLinearKey;
+      }
     }
     process.env.AGENT_DEALER_TICKET_SOURCES = SETTING;
     process.env.ITSAPLAN_API_KEY = SECRET;

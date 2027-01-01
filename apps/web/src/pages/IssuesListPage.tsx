@@ -1052,7 +1052,12 @@ export default function IssuesListPage({
               >
                 {issue.hasOpenHumanAction && <AlertIcon className="w-4 h-4 shrink-0 text-red-400" />}
                 <div className="flex-1 min-w-0">
-                  <p className="text-sm font-medium text-white/90 truncate">{issue.title}</p>
+                  <p className="text-sm font-medium text-white/90 truncate">
+                    {(issue.source === "itsaplan" || issue.source === "external") && issue.externalLabel
+                      ? `${issue.externalLabel}: `
+                      : ""}
+                    {issue.title}
+                  </p>
                   {entry?.waitReason ? (
                     <p className="text-xs text-amber-200/80 truncate" title={entry.waitReason}>
                       {entry.waitReason}
