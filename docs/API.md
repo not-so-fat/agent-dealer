@@ -288,6 +288,33 @@ Only once the round is spent does the limit park on `attempts_exhausted`.
 always an array (possibly empty) and excludes a spec-exception replacement.
 `issue.operatorParentId` is set on the detail of a filed child as well.
 
+## Ticket sources (NOT-1953) — `GET /api/ticket-sources`
+
+One entry per known ticket-source kind — `linear`, `external`, `itsaplan` —
+read from configuration only: the route makes no network call and never
+returns a secret (the `AGENT_DEALER_TICKET_SOURCES` setting names secret
+env vars, never values).
+
+```json
+[
+  { "kind": "linear", "displayName": "Linear", "configured": true, "capabilities": ["link", "readState", "markDone"] },
+  { "kind": "external", "displayName": "External", "configured": true, "capabilities": ["link"] },
+  { "kind": "itsaplan", "displayName": "It's a Plan", "configured": false, "capabilities": ["link", "read", "readState", "markDone"], "reason": "not_configured" }
+]
+```
+
+`configured` is `false` only with a `reason` of `not_configured` (no
+setting / no `LINEAR_API_KEY` for Linear), `invalid_setting` (malformed
+`AGENT_DEALER_TICKET_SOURCES`, or an entry missing `secretEnv`/`baseUrl`),
+or `missing_secret` (the named secret env var is unset or empty). A broken
+It's a Plan setting disables only that source; Linear is unaffected.
+
+Queueing an It's a Plan ticket is `POST /api/issues` with only
+`source: "itsaplan"`, `externalLabel: "KEY-12"`, a repository and agents —
+title, description and `externalId` may be omitted and are read from the
+tracker once at create. A failed read creates nothing and answers `404`
+for `not_found`, `503` otherwise, with `{ error, code, source }`.
+
 ## Agents and their Deck (NOT-1442)
 
 An agent's deck is identified by its UUID and is set by an admin (box setup,

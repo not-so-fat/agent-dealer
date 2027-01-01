@@ -140,14 +140,17 @@ function staleReasonText(opts: {
   prUrl: string | null;
   stateName: string | null;
   stateType: string | null;
+  /** NOT-1953: the source's display name — "Linear" keeps the original wording. */
+  displayName?: string;
   unreadable?: string | null;
 }): string {
+  const displayName = opts.displayName ?? "Linear";
   const observed = opts.unreadable
     ? `could not be re-read (${opts.unreadable})`
     : `still ${opts.stateName ?? "unknown state"}${opts.stateType ? ` (${opts.stateType})` : ""}`;
   return (
-    `Linear ${opts.identifier} ${observed} after the merged PR ${opts.prUrl ?? "(no PR URL recorded)"}. ` +
-    `Linear's GitHub integration did not advance it, so advance it by hand. ` +
+    `${displayName} ${opts.identifier} ${observed} after the merged PR ${opts.prUrl ?? "(no PR URL recorded)"}. ` +
+    `${displayName}'s GitHub integration did not advance it, so advance it by hand. ` +
     `The Dealer issue itself is done and stays done — this action is a notice, not a gate.`
   );
 }
@@ -260,7 +263,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
         advancedVia,
       },
     });
-    dismissOpenStaleAction(issueId, `Linear ${identifier} advanced (${advancedVia}); notice cleared.`);
+    dismissOpenStaleAction(issueId, `${source.displayName} ${identifier} advanced (${advancedVia}); notice cleared.`);
     return { checked: true, advanced: true, advancedVia };
   }
 
@@ -283,7 +286,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
       });
       if (result.written) {
         fallback = "written";
-        dismissOpenStaleAction(issueId, `Dealer fallback advanced Linear ${identifier}; notice cleared.`);
+        dismissOpenStaleAction(issueId, `Dealer fallback advanced ${source.displayName} ${identifier}; notice cleared.`);
       } else {
         fallback = result.reason;
       }
@@ -299,6 +302,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
       prUrl,
       stateName: observation?.stateName ?? null,
       stateType: observation?.stateType ?? null,
+      displayName: source.displayName,
       unreadable: observation ? null : readError,
     });
     const requestId = linearMergeStaleRequestId(issueId);
@@ -327,7 +331,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
         // resolveLinearMergeStaleAction, never the workflow state machine.
         responseOptions: [
           { choice: "acknowledge", label: "Acknowledge" },
-          { choice: "recheck", label: "Re-check Linear" },
+          { choice: "recheck", label: `Re-check ${source.displayName}` },
         ],
         requestId,
       });

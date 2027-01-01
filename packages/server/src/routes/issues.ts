@@ -60,6 +60,8 @@ import { getSourceAttachmentsDir } from "../paths.js";
 import { persistLinearBranchForIssue } from "../adapters/linear-inbox.js";
 import { deriveLiveProgressFromLog } from "../coordinator/session-progress.js";
 import { branchTipStatusForIssue } from "../coordinator/branch-tip-status.js";
+import { describeTicketSources, ticketSourceFor } from "../ticket-sources/registry.js";
+import { TicketSourceError } from "../ticket-sources/types.js";
 
 const TRACE_DEFAULT_MAX_CHARS = 50_000;
 const TRACE_HARD_MAX_CHARS = 200_000;
@@ -309,8 +311,53 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
     return { content: readTraceTail(artifact.blobPath, max), path: artifact.blobPath, kind: artifact.kind };
   });
 
+  /**
+   * NOT-1953: one entry per known ticket-source kind (`linear`, `external`,
+   * `itsaplan`) — configuration only, no network call, never any secret.
+   */
+  app.get("/api/ticket-sources", async () => describeTicketSources());
+
   app.post("/api/issues", async (req, reply) => {
-    const parsed = CreateIssueInput.safeParse(req.body);
+    // NOT-1953: an `itsaplan` create may name only the ticket key — Dealer
+    // reads the ticket once here (before the live-issue match below), fills
+    // `externalId` from the tracker's stable id, and fills title/description
+    // only where the request omitted them. A failed read creates nothing.
+    // Every other source keeps the schema's required title and no tracker
+    // call is added.
+    let body: unknown = req.body;
+    if (
+      body !== null &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      (body as { source?: unknown }).source === "itsaplan" &&
+      typeof (body as { externalLabel?: unknown }).externalLabel === "string" &&
+      ((body as { externalLabel: string }).externalLabel.trim() !== "")
+    ) {
+      const rawBody = body as Record<string, unknown>;
+      const label = (rawBody.externalLabel as string).trim();
+      try {
+        const source = ticketSourceFor("itsaplan");
+        if (!source?.read) throw new TicketSourceError({ kind: "itsaplan", code: "not_configured" });
+        const ticket = await source.read(label);
+        const omitted = (value: unknown) => typeof value !== "string" || value.trim() === "";
+        body = {
+          ...rawBody,
+          externalId: ticket.id,
+          ...(omitted(rawBody.title) ? { title: ticket.title } : {}),
+          ...(omitted(rawBody.description) && ticket.description != null
+            ? { description: ticket.description }
+            : {}),
+        };
+      } catch (err) {
+        if (err instanceof TicketSourceError) {
+          return reply
+            .status(err.code === "not_found" ? 404 : 503)
+            .send({ error: err.message, code: err.code, source: "itsaplan" });
+        }
+        throw err;
+      }
+    }
+    const parsed = CreateIssueInput.safeParse(body);
     if (!parsed.success) return reply.status(400).send({ error: parsed.error.message });
     const input = parsed.data;
     // Terminal passes already on record for this ticket — 0 for a manual create. Reported

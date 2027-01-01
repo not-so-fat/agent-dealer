@@ -29,6 +29,7 @@ import { registerEffectHandler } from "./coordinator/effect-registry.js";
 import { runDeveloperEffect } from "./coordinator/developer-effect.js";
 import { runReviewerEffect } from "./coordinator/reviewer-effect.js";
 import { registerStaticUi } from "./static-ui.js";
+import { logTicketSourceSettingProblems } from "./ticket-sources/registry.js";
 import { cleanupOrphanedWorkerMcpConfig } from "./paths.js";
 import { getWorkerSession } from "./repository/worker-sessions.js";
 import { sweepSessionScratchDirs } from "./session-scratch.js";
@@ -104,6 +105,9 @@ async function main(): Promise<void> {
   });
 
   migrate();
+  // NOT-1953: a broken AGENT_DEALER_TICKET_SOURCES entry disables only its
+  // named source — log it once here and start anyway.
+  logTicketSourceSettingProblems();
   cleanupOrphanedWorkerMcpConfig();
   // NOT-728: crash orphans of per-session scratch roots (`completeSession` removes
   // its own on every clean terminal transition; this only sees unclean exits).
