@@ -1,6 +1,6 @@
 // packages/server/src/coordinator/routing.ts
 import { DEFAULT_MAX_CI_ATTEMPTS, type OperatorRoundReport } from "@agent-dealer/shared";
-import { incompleteReviewReason, normalizeReviewerResult, validateFrozenReview, type FrozenBlocker, type ReviewerResult } from "./reviewer-result.js";
+import { demoteUntracedBlockingFindings, incompleteReviewReason, normalizeReviewerResult, validateFrozenReview, type BlockingTraceContext, type FrozenBlocker, type ReviewerResult } from "./reviewer-result.js";
 import type { PushDivergenceEvidence } from "./human-resolution.js";
 import type { PushRejectionFacts } from "../adapters/git-worktree.js";
 import {
@@ -293,6 +293,15 @@ export interface RouteLimits {
    * then fails closed as a policy escalation — approval is never synthesized.
    */
   correctedVerdictSpent?: boolean;
+  /**
+   * NOT-1939: the trace context (frozen criteria + applicable Dealer gates)
+   * a blocking finding must trace to. Prepared by commands.ts from the task
+   * snapshot and the effective visual-review requirement. When present,
+   * untraced evidence requests demote to advisory before the freeze check
+   * and before routing — they never start a developer round. Absent keeps
+   * every legacy route byte-identical.
+   */
+  blockingTraceContext?: BlockingTraceContext | null;
 }
 
 /** NOT-1714: one health-refreshed reviewer candidate offered to routing. */
@@ -1259,7 +1268,10 @@ function routeVerdict(
   pinnedHeadSha: string
 ): ReviewerRouteResult {
   // Defense in depth: same invariants as parseReviewerResult / PRD §6.4 (NOT-150).
-  const normalized = normalizeReviewerResult(result);
+  // NOT-1939: demote untraced evidence blockers to advisory before routing —
+  // a changes_requested verdict left with no traced blocker approves below
+  // instead of spending a developer round.
+  const normalized = normalizeReviewerResult(demoteUntracedBlockingFindings(result, limits.blockingTraceContext));
   // Checkout failures share the ordinary infrastructure budget. They must
   // neither spend the special Deck retry nor resolve earlier findings.
   const reason = incompleteReviewReason(result);
@@ -1324,7 +1336,7 @@ function routeVerdict(
   // the same head, then fail closed. A genuine escalated product question
   // keeps its route below.
   if (limits.frozenBlockers?.length && normalized.verdict !== "escalated") {
-    const validation = validateFrozenReview(result, limits.frozenBlockers, { headSha: pinnedHeadSha });
+    const validation = validateFrozenReview(result, limits.frozenBlockers, { headSha: pinnedHeadSha }, limits.blockingTraceContext);
     if (!validation.valid) {
       const detail = validation.reasons.join("; ");
       if (limits.correctedVerdictSpent) {

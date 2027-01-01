@@ -24,7 +24,8 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
-import { parseReviewerResult } from "./reviewer-result.js";
+import { demoteUntracedBlockingFindings, parseReviewerResult, type BlockingTraceContext, type ReviewerResult } from "./reviewer-result.js";
+import { extractOperatorCriteria } from "./operator-criteria.js";
 import { projectReviewerRoute } from "./projection.js";
 
 const FIXTURE_DIR = join(
@@ -2111,4 +2112,76 @@ test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approva
   const falseRoute = routeReviewerOutcome(falseApproval, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
   assert.equal(falseRoute.next, "retry_reviewer");
   assert.equal(falseRoute.correctedVerdict, true);
+});
+
+// --- NOT-1939: evidence requests the frozen criteria do not require are advice ---
+
+const NOT1939_AGENT_CRITERION = "Fixture tests replay the review-round routing shape [agent]";
+const NOT1939_OPERATOR_CRITERION = "Operator records the live Orca Sessions result [operator]";
+const NOT1939_TRACE: BlockingTraceContext = {
+  criteria: [NOT1939_AGENT_CRITERION, NOT1939_OPERATOR_CRITERION],
+  visualReviewRequired: false,
+  redFirstGateApplies: false,
+};
+function not1939Limits(overrides: Record<string, unknown> = {}): RouteLimits {
+  return { ...REVIEW_ROUNDS_LEFT, blockingTraceContext: NOT1939_TRACE, ...overrides } as unknown as RouteLimits;
+}
+function not1939Verdict(findings: unknown[]): ReviewerOutcome {
+  return {
+    kind: "verdict",
+    result: {
+      verdict: "changes_requested",
+      baseSha: "b",
+      headSha: PINNED_HEAD,
+      acceptanceCriteriaAssessment: "partial",
+      evidenceAssessment: "visual QA: not run",
+      findings,
+      risks: [],
+    },
+  } as unknown as ReviewerOutcome;
+}
+
+test("NOT-1939 replay: only blocking finding asks for rendered screenshots the [agent] criteria do not require — advisory, zero developer rounds, approved", () => {
+  const outcome = not1939Verdict([{
+    fingerprint: "orca-sessions-visual-evidence-missing",
+    severity: "blocking",
+    title: "Missing real rendered Orca Sessions screenshots",
+    rationale: "Provide real rendered screenshots; synthetic screenshot pages are not evidence.",
+  }]);
+  const demoted = demoteUntracedBlockingFindings((outcome as { result: ReviewerResult }).result, NOT1939_TRACE);
+  assert.equal(demoted.findings[0]?.severity, "non_blocking", "the finding is recorded non_blocking");
+  assert.equal(demoted.verdict, "approved");
+  assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
+    "approved outcome with zero further developer rounds");
+});
+
+test("NOT-1939: an evidence request behind an [operator] criterion is advisory and starts no developer round; the operator gate still holds", () => {
+  const outcome = not1939Verdict([{
+    fingerprint: "operator-evidence-missing",
+    severity: "blocking",
+    title: "Missing live evidence",
+    rationale: "Provide the recording as evidence for the operator-verified result.",
+    criterionRef: NOT1939_OPERATOR_CRITERION,
+  }]);
+  const demoted = demoteUntracedBlockingFindings((outcome as { result: ReviewerResult }).result, NOT1939_TRACE);
+  assert.equal(demoted.findings[0]?.severity, "non_blocking");
+  assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
+    "no developer round starts for gate-owned evidence");
+  // The operator_verification gate source is untouched: the [operator]
+  // criterion still extracts as a gate criterion, so finalize still holds.
+  const ac = `- [ ] ${NOT1939_AGENT_CRITERION}\n- [ ] ${NOT1939_OPERATOR_CRITERION}\n  Evidence: operator runs the live check`;
+  assert.deepEqual(extractOperatorCriteria(ac).map((c) => c.text), [NOT1939_OPERATOR_CRITERION]);
+});
+
+test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still blocks", () => {
+  const outcome = not1939Verdict([{
+    fingerprint: "fixture-replay-fails",
+    severity: "blocking",
+    title: "Fixture replay fails",
+    rationale: "The replayed fixture test fails against the frozen criterion.",
+    criterionRef: NOT1939_AGENT_CRITERION,
+  }]);
+  const demoted = demoteUntracedBlockingFindings((outcome as { result: ReviewerResult }).result, NOT1939_TRACE);
+  assert.equal(demoted.findings[0]?.severity, "blocking");
+  assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "retry_developer_with_findings" });
 });

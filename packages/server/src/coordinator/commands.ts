@@ -73,7 +73,7 @@ import {
 import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
-import { normalizeReviewerResult } from "./reviewer-result.js";
+import { demoteUntracedBlockingFindings, frozenCriteriaFromSnapshot, normalizeReviewerResult, type BlockingTraceContext } from "./reviewer-result.js";
 import {
   coordinatorLocalPathOffenseInTaskText,
   formatCoordinatorLocalPathError,
@@ -243,7 +243,8 @@ import {
   RENDERED_UI_DEVELOPER_SWITCH_KEY,
   textIsVisualEvidenceBlockerText,
 } from "./rendered-ui-routing.js";
-import { evidenceAssessmentRecordsVisualNotRun, readVisualEvidenceHold } from "./reviewer-visual-evidence.js";
+import { redFirstGateApplies } from "./prompts.js";
+import { VISUAL_EVIDENCE_ARTIFACT_KIND, evidenceAssessmentRecordsVisualNotRun, readVisualEvidenceHold } from "./reviewer-visual-evidence.js";
 import { readLatestVisualQa } from "./visual-qa.js";
 
 /** Default start template — resolved through the workflow registry (NOT-70). */
@@ -3146,6 +3147,29 @@ function applyReviewer(
     });
     failoverCtx = { ...failoverCtx, candidates };
   }
+  // NOT-1939: the trace context routing and finding-recording check every
+  // blocking finding against — frozen criteria from the task snapshot, the
+  // effective visual-review requirement as recorded for this head (a
+  // `not_applicable` record releases it; only a required record sets it),
+  // and the red-first gate's applicability. Untraced evidence requests
+  // demote to advisory here exactly as in the reviewer effect.
+  const traceSnapshot = getTaskSnapshot(issue);
+  let traceVisualReviewRequired = false;
+  try {
+    const visualArtifact = latestIssueArtifact(issue.id, VISUAL_EVIDENCE_ARTIFACT_KIND);
+    if (visualArtifact?.contentJson) {
+      const record = JSON.parse(visualArtifact.contentJson) as { state?: string; visualReviewRequired?: boolean };
+      traceVisualReviewRequired = record.state !== "not_applicable" && record.visualReviewRequired === true;
+    }
+  } catch {
+    traceVisualReviewRequired = false;
+  }
+  const blockingTraceContext: BlockingTraceContext = {
+    criteria: frozenCriteriaFromSnapshot(traceSnapshot),
+    acceptanceCriteria: traceSnapshot.acceptanceCriteria,
+    visualReviewRequired: traceVisualReviewRequired,
+    redFirstGateApplies: redFirstGateApplies(traceSnapshot.executionContract),
+  };
   let route: ReturnType<typeof routeReviewerOutcome> = routeReviewerOutcome(
     outcome,
     {
@@ -3178,10 +3202,11 @@ function applyReviewer(
       // response never persisted as review.submitted cannot reset it), and
       // whether this attempt already spent the one corrected-verdict request.
       ...(() => {
-        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, blockingTraceContext);
         return {
           frozenBlockers: frozen.blockers,
           lastReviewedSha: frozen.lastReviewedSha,
+          blockingTraceContext,
           correctedVerdictSpent:
             parseWorkItemPayload(item.payloadJson)[REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY] === true,
         };
@@ -3207,7 +3232,9 @@ function applyReviewer(
   }
   // Infrastructure reports in verdict envelopes must never resolve open findings.
   const hasVerdict = outcome.kind === "verdict" && !isReviewerNotReviewedRoute(route);
-  const verdictResult = hasVerdict ? normalizeReviewerResult(outcome.result) : null;
+  const verdictResult = hasVerdict && outcome.kind === "verdict"
+    ? normalizeReviewerResult(demoteUntracedBlockingFindings(outcome.result, blockingTraceContext))
+    : null;
   const { projection, effect, advance } = projectReviewerRoute(route, issue.currentRound, hasVerdict);
 
   const ev = eventEmitter(issue, instance, item.workerSessionId, projection.issueStatus, issue.currentRound);
