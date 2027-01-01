@@ -59,7 +59,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { PermissionPolicy, ReasoningEffort, Runtime } from "@agent-dealer/shared";
-import { pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
+import { PushHookRefusedError, pushCommitToRef, runnerAttemptRef } from "../adapters/git-worktree.js";
 import { getDataDir } from "../db/index.js";
 import { coordinatorLocalPaths, SELF_CONTAINED_PROMPT_LOCAL_PATH_CODE } from "./coordinator-local-paths.js";
 import {
@@ -2363,7 +2363,13 @@ export async function publishRunnerBasePin(
     throw new Error(`runner base pin ref is not a fenced temp ref: ${job.ref}`);
   }
   const pushed = await pushCommitToRef({ cwd, sha: baseSha, ref: job.ref });
-  if (!pushed.ok) throw new Error(`runner base pin publish failed for ${job.ref}`);
+  if (!pushed.ok) {
+    // A pre-push hook refusal is deterministic: surface its redacted line as
+    // a typed error the effect parks once, instead of the fixed message
+    // that read as infra and burned four retries on the same verdict.
+    if (pushed.hookRefused && pushed.hookReason) throw new PushHookRefusedError(pushed.hookReason);
+    throw new Error(`runner base pin publish failed for ${job.ref}`);
+  }
 }
 
 /**

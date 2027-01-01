@@ -23,6 +23,8 @@ const {
   isWorktreeClean,
   withRepoLock,
   pushBranch,
+  pushCommitToRef,
+  extractPushHookRefusal,
   pushWithLease,
   commitsAhead,
   diffShortstat,
@@ -359,6 +361,65 @@ test("pushBranch pushes a clean commit and reports a real rejection distinctly f
   fs.rmSync(other, { recursive: true, force: true });
   await withRepoLock(repo, async () => execFileSync("git", ["worktree", "prune"], { cwd: repo }));
   execFileSync("git", ["branch", "-D", "issue-push"], { cwd: repo });
+});
+
+test("push refused by a pre-push hook while strictly ahead reports the redacted hook line, never divergence", async () => {
+  const branch = "issue-push-hook";
+  const dev = await createRoleWorktree({ repo, role: "developer", sessionId: "s-dev-push-hook", ref: "main", newBranch: branch });
+  fs.writeFileSync(path.join(dev.path, "feature.txt"), "work\n");
+  git(dev.path, "add", ".");
+  git(dev.path, "commit", "-m", "feature");
+  assert.deepEqual(await pushBranch({ worktreePath: dev.path, branch }), { ok: true });
+
+  // One more local commit: local is now strictly ahead (a pure fast-forward).
+  fs.writeFileSync(path.join(dev.path, "feature2.txt"), "more\n");
+  git(dev.path, "add", ".");
+  git(dev.path, "commit", "-m", "feature2");
+  const localSha = git(dev.path, "rev-parse", "HEAD");
+
+  const hookPath = path.join(repo, ".git", "hooks", "pre-push");
+  fs.writeFileSync(
+    hookPath,
+    [
+      "#!/bin/sh",
+      'echo "push-guard: secret detected in HEAD; push rejected."',
+      'echo "Authorization: Bearer hook-test-token-value" >&2',
+      "exit 1",
+      "",
+    ].join("\n")
+  );
+  fs.chmodSync(hookPath, 0o755);
+  try {
+    const refused = await pushBranch({ worktreePath: dev.path, branch });
+    assert.equal(refused.ok, false);
+    if (!refused.ok) {
+      assert.equal(refused.hookRefused, true);
+      assert.equal(refused.facts, undefined, "a hook refusal must not carry divergence facts");
+      assert.match(refused.reason, /push-guard: secret detected in HEAD; push rejected\./);
+      assert.doesNotMatch(refused.reason, /hook-test-token-value/, "hook output is redacted before it surfaces");
+      assert.doesNotMatch(refused.reason, /behind|diverged/i);
+      assert.match(refused.hookReason ?? "", /push-guard/);
+    }
+
+    // The base-pin push path sees the same refusal, redacted the same way.
+    const pin = await pushCommitToRef({ cwd: dev.path, sha: localSha, ref: "refs/heads/runner/hook-test/x" });
+    assert.equal(pin.ok, false);
+    if (!pin.ok) {
+      assert.equal(pin.hookRefused, true);
+      assert.match(pin.hookReason ?? "", /push-guard: secret detected/);
+      assert.doesNotMatch(pin.hookReason ?? "", /hook-test-token-value/);
+    }
+  } finally {
+    fs.rmSync(hookPath, { force: true });
+  }
+
+  // A plain transport failure is never dressed up as a hook refusal.
+  assert.equal(extractPushHookRefusal("git push origin main failed: fatal: unable to access 'https://example.invalid/repo.git/': Could not resolve host"), null);
+  assert.equal(extractPushHookRefusal("error: failed to push some refs to 'origin'"), null);
+
+  fs.rmSync(dev.path, { recursive: true, force: true });
+  await withRepoLock(repo, async () => execFileSync("git", ["worktree", "prune"], { cwd: repo }));
+  execFileSync("git", ["branch", "-D", branch], { cwd: repo });
 });
 
 test("NOT-137: pushBranch rejection when local is strictly behind reports behind + rebase recovery, not force-with-lease", async () => {

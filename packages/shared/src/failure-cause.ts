@@ -19,6 +19,9 @@ export const FailureCauseCode = z.enum([
   "coordinator_crash",
   "validation_failure",
   "publish_git_failure",
+  // Deterministic pre-push hook refusal: the hook's redacted verdict stands,
+  // never an infra retry and never a divergence diagnosis.
+  "push_hook_refused",
   "agent_deck_unavailable",
   "host_sleep_liveness",
   "unknown",
@@ -80,6 +83,7 @@ export const FAILURE_CAUSE_DEFAULT_DOMAIN: Record<FailureCauseCode, FailureCause
   coordinator_crash: "infrastructure",
   validation_failure: "task",
   publish_git_failure: "infrastructure",
+  push_hook_refused: "task",
   agent_deck_unavailable: "infrastructure",
   host_sleep_liveness: "infrastructure",
   unknown: "unknown",

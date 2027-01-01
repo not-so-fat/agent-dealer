@@ -269,6 +269,8 @@ function fallbackReasonForKind(outcome: DeveloperOutcome | ReviewerOutcome): str
       return "Review publication to GitHub failed.";
     case "unpushed_commit":
       return "Developer's commits could not be pushed.";
+    case "push_hook_refused":
+      return "Pre-push hook refused the push.";
     case "worktree_conflict":
       return "Developer worktree conflict.";
     case "live_owner":
@@ -343,6 +345,7 @@ export function outcomeShouldRecordError(outcome: DeveloperOutcome | ReviewerOut
     outcome.kind === "github_credential_failed" ||
     outcome.kind === "deck_failure" ||
     outcome.kind === "unpushed_commit" ||
+    outcome.kind === "push_hook_refused" ||
     outcome.kind === "worktree_conflict" ||
     outcome.kind === "live_owner" ||
     outcome.kind === "muse_cron_used"
