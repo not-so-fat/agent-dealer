@@ -1926,6 +1926,50 @@ test("NOT-1901: reviewer retry prompt shows frozen blocker A, last reviewed SHA,
 test("NOT-1901: reviewer initial prompt carries the same verdict schema; round 1 without a freeze shows no frozen section", () => {
   const prompt = buildReviewerPrompt(reviewerBase);
   assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
-  assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\."/);
+  assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\.","criterionRef":"\.\.\."/);
   assert.doesNotMatch(prompt, /## Frozen blocking findings/);
+});
+
+// NOT-1939: every reviewer prompt (initial, retry, follow-up) shows the frozen
+// criteria a blocking finding must cite, and says missing rendered evidence is
+// advice when Dealer's visual review is not required.
+test("NOT-1939: initial and retry reviewer prompts show frozen criteria to cite and visual-not-required advice", () => {
+  const snapshot = {
+    ...taskSnapshot,
+    acceptanceCriteria: [
+      "- [ ] Fixture tests replay the review-round routing shape [agent]",
+      "- [ ] Operator records the live result [operator]",
+    ].join("\n"),
+  };
+  for (const prompt of [
+    buildReviewerPrompt({ ...reviewerBase, taskSnapshot: snapshot, round: 1, changedFiles: ["src/widget.ts"] }),
+    buildReviewerPrompt({ ...reviewerBase, taskSnapshot: snapshot, round: 2, changedFiles: ["src/widget.ts"] }),
+  ]) {
+    assert.match(prompt, /criterionRef/);
+    assert.match(prompt, /exact text only/);
+    assert.match(prompt, /live run logs/);
+    assert.match(prompt, /Fixture tests replay the review-round routing shape/);
+    assert.match(prompt, /visual QA: not run/);
+    assert.match(prompt, /non_blocking/);
+    assert.match(prompt, /missing rendered evidence is advice/i);
+    assert.match(prompt, /does not trace an evidence request that criterion does not require/);
+  }
+});
+
+test("NOT-1939: verdict follow-up prompt shows frozen criteria to cite and visual-not-required advice", async () => {
+  const { buildReviewerVerdictFollowUpPrompt } = await import("./reviewer-effect.js");
+  const prompt = buildReviewerVerdictFollowUpPrompt({
+    baseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    priorTranscript: "work done",
+    criteria: ["Fixture tests replay the review-round routing shape [agent]"],
+    visualReviewRequired: false,
+  } as never);
+  assert.match(prompt, /criterionRef/);
+  assert.match(prompt, /exact text only/);
+  assert.match(prompt, /live run logs/);
+  assert.match(prompt, /Fixture tests replay the review-round routing shape/);
+  assert.match(prompt, /visual QA: not run/);
+  assert.match(prompt, /missing rendered evidence is advice/i);
+  assert.match(prompt, /does not trace an evidence request that criterion does not require/);
 });

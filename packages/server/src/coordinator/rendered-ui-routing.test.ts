@@ -107,7 +107,7 @@ const CLEAN_HANDOFF = {
 } as const;
 
 function changesRequested(opts: {
-  findings: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string }>;
+  findings: Array<{ fingerprint: string; severity: "blocking" | "non_blocking"; title: string; rationale: string; criterionRef?: string }>;
   evidenceAssessment?: string;
   // NOT-1901: a repeat review dispositions each frozen blocker; unresolved
   // requires failedBehavior (a repeated slug alone is unsupported).
@@ -576,8 +576,15 @@ test("assessEvidenceOnlyReview: bare/non-visual evidence wordings are code block
 
 // ── Evidence-only switch through applyCompletion ───────────────────────────
 
+// NOT-1939: the evidence-only switch now fires for a TRACED visual-evidence
+// blocker — a finding citing a frozen criterion that requires the 375px
+// screenshots. An untraced screenshot request demotes to advisory instead
+// (see the NOT-1939 routing/reviewer-result cases).
+const SCREENSHOT_CRITERION = "Screenshots of the running app at 375px are attached [agent]";
+const tracedVisualFinding = { ...visualFinding, criterionRef: SCREENSHOT_CRITERION };
+
 test("evidence-only review switches the next developer attempt to Claude Dev (same branch/PR, reviewer unchanged)", async () => {
-  const issueId = newIssue();
+  const issueId = newIssue({ acceptanceCriteria: `- [ ] ${SCREENSHOT_CRITERION}`, keepDeveloper: true });
   startWorkflow(issueId);
   await complete(issueId, CLEAN_HANDOFF);
   assert.equal(getIssue(issueId)!.developerAgentId, museDev(), "starts on Muse");
@@ -585,7 +592,7 @@ test("evidence-only review switches the next developer attempt to Claude Dev (sa
   await complete(issueId, {
     kind: "verdict",
     result: changesRequested({
-      findings: [visualFinding],
+      findings: [tracedVisualFinding],
       evidenceAssessment: "visual QA: not run (375px screenshots missing)",
     }),
   });
@@ -728,13 +735,13 @@ test("a bare escalate over only missing visual evidence also switches (no synthe
 });
 
 test("the evidence-only switch happens at most once per issue, even after a manual swap back to Muse", async () => {
-  const issueId = newIssue();
+  const issueId = newIssue({ acceptanceCriteria: `- [ ] ${SCREENSHOT_CRITERION}`, keepDeveloper: true });
   startWorkflow(issueId);
   await complete(issueId, CLEAN_HANDOFF);
   await complete(issueId, {
     kind: "verdict",
     result: changesRequested({
-      findings: [visualFinding],
+      findings: [tracedVisualFinding],
       evidenceAssessment: "visual QA: not run (375px screenshots missing)",
     }),
   });
@@ -745,7 +752,7 @@ test("the evidence-only switch happens at most once per issue, even after a manu
   await complete(issueId, {
     kind: "verdict",
     result: changesRequested({
-      findings: [visualFinding],
+      findings: [tracedVisualFinding],
       evidenceAssessment: "visual QA: not run (375px screenshots missing)",
       // NOT-1901: the frozen round-1 visual blocker is still unresolved on
       // the repaired head, dispositioned with the failed behavior.
