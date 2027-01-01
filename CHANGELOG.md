@@ -4,6 +4,14 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.14.1 — 2027-01-01
+
+Bundle agent-runner 0.16.0 so Dealer can poll the deployed dispatcher
+
+### Changes
+
+- Move the agent-runner pin to v0.16.0 so the status poll matches the dispatcher (#501)
+
 ## 1.14.0 — 2027-01-01
 
 Repeat reviews converge on the first blocking findings, external-tracker issues, per-owner GitHub credentials, and CI base-failure and closed-blocker fixes
