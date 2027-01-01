@@ -49,6 +49,97 @@ export function managedRepoPath(identity: GitHubRepoIdentity): string {
 }
 
 /**
+ * Git 2.48 fixed the partial-clone repack bug (repack now packs objects
+ * reachable only through a promisor pack into the promisor pack instead of
+ * dropping locally created commits whose ref moved to a fetched child).
+ * Dealer must not let automatic gc/repack run over a `--filter=blob:none`
+ * managed clone on an older git: on 2.43 a single successful `git gc --auto`
+ * deleted live local commits (observed 2027-01-01), after which every walk
+ * failed with `Could not read <sha>` / `fatal: bad tree object`.
+ */
+export const PARTIAL_CLONE_REPACK_FIX_VERSION: readonly [number, number, number] = [2, 48, 0];
+
+/** Parse `git version 2.43.0` (also `git version 2.54.0 (Apple Git-157)`). */
+export function parseGitVersion(output: string): readonly [number, number, number] | null {
+  const m = output.match(/git version (\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+}
+
+function compareVersion(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number]
+): number {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+async function gitVersion(): Promise<readonly [number, number, number] | null> {
+  try {
+    const { stdout } = await git(undefined, ["--version"]);
+    return parseGitVersion(stdout);
+  } catch {
+    return null;
+  }
+}
+
+/** True when `dest` is a real git repo (Dealer test stubs create a bare `.git` dir). */
+async function isGitRepository(dest: string): Promise<boolean> {
+  try {
+    await git(dest, ["rev-parse", "--git-dir"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Disable automatic gc/maintenance in a Dealer-managed clone. Auto gc is the
+ * trigger for the partial-clone repack bug above, and `git fetch`/`commit`
+ * can run it in the background, so this is applied to pre-existing clones on
+ * next use (before the fetch) as well as to fresh clones (via `clone -c`).
+ * Idempotent; a non-repo path (test stub) is left alone.
+ */
+export async function applyManagedCloneGcSafety(dest: string): Promise<void> {
+  if (!(await isGitRepository(dest))) return;
+  await git(dest, ["config", "gc.auto", "0"]);
+  await git(dest, ["config", "maintenance.auto", "false"]);
+}
+
+/** True when the clone carries a promisor remote (`--filter=blob:none` clone). */
+async function isPartialClone(dest: string): Promise<boolean> {
+  try {
+    const { stdout } = await git(dest, ["config", "--get-regexp", String.raw`^remote\..*\.promisor$`]);
+    return stdout
+      .split("\n")
+      .some((line) => line.trim().endsWith("true"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dealer's own maintenance for a managed clone — the only gc/repack allowed
+ * to run there. A partial clone on git older than the 2.48 repack fix gets
+ * prune-only maintenance (no repack walk can drop a local commit); on fixed
+ * git, and for full clones on any git, an explicit gc is safe. An
+ * unparseable git version fails safe to prune-only for partial clones.
+ */
+export async function maintainManagedClone(dest: string): Promise<void> {
+  if (!(await isGitRepository(dest))) return;
+  if (await isPartialClone(dest)) {
+    const version = await gitVersion();
+    if (!version || compareVersion(version, PARTIAL_CLONE_REPACK_FIX_VERSION) < 0) {
+      await git(dest, ["prune", "--expire", "2.weeks.ago"]);
+      return;
+    }
+  }
+  await git(dest, ["gc", "--prune=2.weeks.ago"]);
+}
+
+/**
  * Test helper: mark a managed identity as having a local clone so merge cwd resolution
  * (and similar) does not fail closed. Does not create a real git repo.
  */
@@ -135,8 +226,21 @@ export async function ensureIssueRepoCheckout(
     if (!fs.existsSync(path.join(dest, ".git")) && !fs.existsSync(path.join(dest, "HEAD"))) {
       // Prefer a regular clone (not bare) so existing worktree helpers that expect a
       // working tree + .git directory keep working; worktrees still hang off this repo.
-      await git(undefined, ["clone", "--filter=blob:none", cloneUrl, dest]);
+      // `-c gc.auto=0 -c maintenance.auto=false` lands in the new clone's config so no
+      // automatic maintenance can repack it before Dealer applies its own (see
+      // applyManagedCloneGcSafety — the 2.43 partial-clone repack bug deletes local commits).
+      await git(undefined, [
+        "clone",
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
+        "--filter=blob:none",
+        cloneUrl,
+        dest,
+      ]);
     } else {
+      // Existing clones get the safe setting on next use, before the fetch below
+      // can trigger background auto-gc/maintenance.
+      await applyManagedCloneGcSafety(dest);
       // Refresh remotes; ignore failure when offline — local objects may still suffice.
       try {
         await git(dest, ["fetch", "--prune", "origin"]);
@@ -146,6 +250,11 @@ export async function ensureIssueRepoCheckout(
         /* keep cached clone */
       }
     }
+
+    await applyManagedCloneGcSafety(dest);
+    // Dealer's own safe maintenance (prune-only for a partial clone on git
+    // older than the 2.48 repack fix) replaces automatic gc in managed clones.
+    await maintainManagedClone(dest);
 
     let defaultBranch: string | undefined;
     if (opts?.fetchDefaultBranch !== false) {

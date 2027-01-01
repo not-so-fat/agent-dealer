@@ -11,8 +11,10 @@ const { migrate } = await import("../db/index.js");
 migrate();
 
 const {
+  applyManagedCloneGcSafety,
   classifyIssueRepo,
   ensureIssueRepoCheckout,
+  maintainManagedClone,
   managedRepoPath,
   managedWorktreePath,
   resolveRemoteDefaultBranch,
@@ -91,4 +93,94 @@ test("tryResolveOriginGitHubIdentity returns null when origin is not GitHub", as
     cwd: fixture,
   });
   assert.equal(await tryResolveOriginGitHubIdentity(fixture), "github.com/acme/from-origin");
+});
+
+/// Bare origin for the partial-clone gc tests: `file://` so `--filter=blob:none` applies.
+function initBareOriginWithMain(): string {
+  const seed = initFixtureRepo();
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-bare-"));
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", bare]);
+  // A local bare origin must opt in or upload-pack ignores the clone filter.
+  execFileSync("git", ["config", "uploadpack.allowFilter", "true"], { cwd: bare });
+  execFileSync("git", ["push", "-q", bare, "main"], { cwd: seed });
+  return bare;
+}
+
+function gitOut(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+test("partial clone: a local commit parented by a fetched promisor child survives Dealer maintenance, and auto-gc is off", async () => {
+  const bare = initBareOriginWithMain();
+  const resolved = await ensureIssueRepoCheckout("test-org/partial-app", {
+    cloneUrlOverride: `file://${bare}`,
+  });
+  assert.equal(resolved.kind, "managed");
+  const dest = resolved.repoPath;
+  assert.equal(gitOut(dest, "config", "--get", "gc.auto"), "0");
+  assert.equal(gitOut(dest, "config", "--get", "maintenance.auto"), "false");
+  // The clone really is partial (promisor remote), like the managed cache clone.
+  assert.match(gitOut(dest, "config", "--get", "remote.origin.promisor"), /^true$/);
+
+  // A developer commit made locally in the partial clone.
+  gitOut(dest, "config", "user.email", "test@example.com");
+  gitOut(dest, "config", "user.name", "Test");
+  fs.writeFileSync(path.join(dest, "local.txt"), "local work\n");
+  gitOut(dest, "add", ".");
+  gitOut(dest, "commit", "-m", "local commit");
+  const localSha = gitOut(dest, "rev-parse", "HEAD");
+  gitOut(dest, "push", "-q", "origin", `HEAD:refs/heads/feature`);
+
+  // A fetched child commit of that local commit (made in a second clone, pushed to origin).
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-other-"));
+  execFileSync("git", ["clone", "-q", bare, other]);
+  gitOut(other, "config", "user.email", "test@example.com");
+  gitOut(other, "config", "user.name", "Test");
+  gitOut(other, "fetch", "-q", "origin", "feature");
+  gitOut(other, "checkout", "-q", "feature");
+  fs.writeFileSync(path.join(other, "child.txt"), "child\n");
+  gitOut(other, "add", ".");
+  gitOut(other, "commit", "-m", "child of local");
+  const childSha = gitOut(other, "rev-parse", "HEAD");
+  gitOut(other, "push", "-q", "origin", "feature");
+
+  // Move the branch ref in the partial clone to the fetched child: the local
+  // commit is now reachable only as its parent (and via reflog) — the exact
+  // shape git 2.43 repack dropped under `--exclude-promisor-objects`.
+  gitOut(dest, "fetch", "-q", "origin", "feature");
+  gitOut(dest, "update-ref", "refs/heads/feature", childSha);
+  assert.equal(gitOut(dest, "rev-parse", "refs/heads/feature^"), localSha);
+
+  await maintainManagedClone(dest);
+
+  // Both walks the incident broke must exit 0 and still reach the local commit.
+  const all = gitOut(dest, "rev-list", "--all", "--reflog");
+  assert.ok(all.split("\n").includes(localSha), "local commit must survive maintenance");
+  // Exit 0 is the assertion (execFileSync throws otherwise): on git 2.43 this
+  // walk is the one that died with `Could not read <localSha>` after repack.
+  gitOut(
+    dest,
+    "rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--exclude-promisor-objects"
+  );
+  assert.equal(gitOut(dest, "cat-file", "-t", localSha), "commit");
+});
+
+test("existing managed clone gets gc.auto=0 / maintenance.auto=false on next use, no manual step", async () => {
+  const bare = initBareOriginWithMain();
+  const classified = classifyIssueRepo("test-org/existing-app");
+  assert.equal(classified.kind, "managed");
+  if (classified.kind !== "managed") return;
+  // A pre-existing clone created outside Dealer's current path (no safe settings).
+  fs.mkdirSync(path.dirname(classified.repoPath), { recursive: true });
+  execFileSync("git", ["clone", "-q", "--filter=blob:none", `file://${bare}`, classified.repoPath]);
+  assert.throws(() => gitOut(classified.repoPath, "config", "--get", "gc.auto"));
+  assert.throws(() => gitOut(classified.repoPath, "config", "--get", "maintenance.auto"));
+
+  await ensureIssueRepoCheckout("test-org/existing-app", { cloneUrlOverride: `file://${bare}` });
+
+  assert.equal(gitOut(classified.repoPath, "config", "--get", "gc.auto"), "0");
+  assert.equal(gitOut(classified.repoPath, "config", "--get", "maintenance.auto"), "false");
+  // The standalone applicator is idempotent on the same clone.
+  await applyManagedCloneGcSafety(classified.repoPath);
+  assert.equal(gitOut(classified.repoPath, "config", "--get", "gc.auto"), "0");
 });
