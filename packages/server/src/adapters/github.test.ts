@@ -2327,6 +2327,10 @@ interface RecordedChild {
   cwd: string;
   args: string;
   token: string;
+  /** Values of the configured PAT-bearing env vars as seen by the child. */
+  alphaEnv: string;
+  betaEnv: string;
+  specialEnv: string;
 }
 
 /**
@@ -2340,7 +2344,7 @@ function makeRecordingBinSpawn(): { dirs: string[]; recordFile: string; read: ()
   const recordFile = path.join(root, "records.jsonl");
   const gh = [
     "#!/bin/sh",
-    `printf '{"tool":"gh","cwd":"%s","args":"%s","token":"%s"}\\n' "$(pwd)" "$*" "\${GH_TOKEN:-}" >> "$RECORD_FILE"`,
+    `printf '{"tool":"gh","cwd":"%s","args":"%s","token":"%s","alphaEnv":"%s","betaEnv":"%s","specialEnv":"%s"}\\n' "$(pwd)" "$*" "\${GH_TOKEN:-}" "\${DEALER_TOKEN_ALPHA:-}" "\${DEALER_TOKEN_BETA:-}" "\${DEALER_TOKEN_SPECIAL:-}" >> "$RECORD_FILE"`,
     'if [ -n "${FAKE_GH_REFUSE:-}" ]; then echo "HTTP 401: Bad credentials (token=${GH_TOKEN:-})" >&2; exit 1; fi',
     'if [ -n "${FAKE_GH_PERMISSION:-}" ]; then echo "HTTP 403: permission denied for token=${GH_TOKEN:-} (resource not accessible by integration)" >&2; exit 1; fi',
     'case "$1 $2" in',
@@ -2353,7 +2357,7 @@ function makeRecordingBinSpawn(): { dirs: string[]; recordFile: string; read: ()
   ].join("\n");
   const git = [
     "#!/bin/sh",
-    `printf '{"tool":"git","cwd":"%s","args":"%s","token":"%s"}\\n' "$(pwd)" "$*" "\${GH_TOKEN:-}" >> "$RECORD_FILE"`,
+    `printf '{"tool":"git","cwd":"%s","args":"%s","token":"%s","alphaEnv":"%s","betaEnv":"%s","specialEnv":"%s"}\\n' "$(pwd)" "$*" "\${GH_TOKEN:-}" "\${DEALER_TOKEN_ALPHA:-}" "\${DEALER_TOKEN_BETA:-}" "\${DEALER_TOKEN_SPECIAL:-}" >> "$RECORD_FILE"`,
     'case "$1" in',
     '  rev-parse) echo "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ;;',
     "esac",
@@ -2455,12 +2459,27 @@ test("NOT-1933: two owners interleaved through the real spawn path each child ca
       PATH: `${path.dirname(rec.recordFile)}:${process.env.PATH ?? ""}`,
     },
     async () => {
-      // Interleave all three workflows in parallel through the real spawn path.
-      await Promise.all([
-        ownerWorkflow("github.com/acme/app", rec.dirs[0], bodyFilePath),
-        ownerWorkflow("github.com/beta/app", rec.dirs[1], bodyFilePath),
-        ownerWorkflow("github.com/acme/special", rec.dirs[2], bodyFilePath),
-      ]);
+      // Capture everything the workflows log: no sentinel may reach a log.
+      const logged: string[] = [];
+      const originals = new Map<string, unknown>();
+      for (const level of ["log", "info", "warn", "error"] as const) {
+        originals.set(level, console[level]);
+        console[level] = (...args: unknown[]) => {
+          logged.push(args.map((a) => String(a)).join(" "));
+        };
+      }
+      try {
+        // Interleave all three workflows in parallel through the real spawn path.
+        await Promise.all([
+          ownerWorkflow("github.com/acme/app", rec.dirs[0], bodyFilePath),
+          ownerWorkflow("github.com/beta/app", rec.dirs[1], bodyFilePath),
+          ownerWorkflow("github.com/acme/special", rec.dirs[2], bodyFilePath),
+        ]);
+      } finally {
+        for (const [level, fn] of originals) console[level as "log"] = fn as typeof console.log;
+      }
+      const logText = logged.join("\n");
+      assert.ok(!logText.includes(CRED_TOKEN_ALPHA) && !logText.includes(CRED_TOKEN_BETA) && !logText.includes(CRED_TOKEN_SPECIAL), "no sentinel in captured logs after success");
     }
   );
   const rows = rec.read();
@@ -2471,7 +2490,15 @@ test("NOT-1933: two owners interleaved through the real spawn path each child ca
     assert.ok(mine.some((r) => r.tool === "gh" && r.args.startsWith("pr create")), "gh pr create recorded");
     assert.ok(mine.some((r) => r.tool === "gh" && r.args.includes("statusCheckRollup")), "gh checks read recorded");
     assert.ok(mine.some((r) => r.tool === "gh" && r.args.startsWith("pr review")), "gh review recorded");
-    for (const row of mine) assert.equal(row.token, token, `${row.tool} ${row.args} in ${cwd}`);
+    for (const row of mine) {
+      assert.equal(row.token, token, `${row.tool} ${row.args} in ${cwd}`);
+      // Isolation: no child carries any owner's PAT under its original env
+      // var name — the selected token rides GH_TOKEN only, other owners'
+      // PAT variables never enter the child environment at all.
+      assert.equal(row.alphaEnv, "", `${row.tool} ${row.args} in ${cwd} must not carry DEALER_TOKEN_ALPHA`);
+      assert.equal(row.betaEnv, "", `${row.tool} ${row.args} in ${cwd} must not carry DEALER_TOKEN_BETA`);
+      assert.equal(row.specialEnv, "", `${row.tool} ${row.args} in ${cwd} must not carry DEALER_TOKEN_SPECIAL`);
+    }
   };
   expectOnly(rec.dirs[0], CRED_TOKEN_ALPHA);
   expectOnly(rec.dirs[1], CRED_TOKEN_BETA);
@@ -2629,6 +2656,8 @@ test("NOT-1933: the merge child carries only its repository owner's token", asyn
   assert.equal(rows.length, 1);
   assert.ok(rows[0]!.args.startsWith("pr merge"));
   assert.equal(rows[0]!.token, CRED_TOKEN_BETA);
+  assert.equal(rows[0]!.betaEnv, "", "merge child must not carry the PAT under its original env var name");
+  assert.equal(rows[0]!.alphaEnv, "", "merge child must not carry another owner's PAT env var");
 });
 
 test("NOT-1933: a non-refusal child error echoing the token is redacted before it leaves the adapter", async () => {

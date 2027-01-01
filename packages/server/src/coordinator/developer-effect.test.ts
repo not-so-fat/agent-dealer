@@ -5794,7 +5794,7 @@ test("NOT-1933: a missing secret parks the issue once through the coordinator, n
   assert.ok(!persisted.includes(COORD_TOKEN_BETA), "beta sentinel must not persist");
 });
 
-test("NOT-1933: a refused credential parks once through routing with the owner named and no sentinel persisted", async () => {
+test("NOT-1933: a refused credential parks once through the coordinator with the owner named and no sentinel persisted or logged", async () => {
   const issueId = await makeIssue();
   const branch = issueBranchName(issueId);
   // A pushed branch the publish-only retry can verify against the remote.
@@ -5834,7 +5834,7 @@ test("NOT-1933: a refused credential parks once through routing with the owner n
     path.join(binDir, "gh"),
     [
       "#!/bin/sh",
-      `printf '{"args":"%s","token":"%s"}\\n' "$*" "\${GH_TOKEN:-}" >> "$RECORD_FILE"`,
+      `printf '{"args":"%s","token":"%s","alphaEnv":"%s","betaEnv":"%s"}\\n' "$*" "\${GH_TOKEN:-}" "\${DEALER_TOKEN_ALPHA1933:-}" "\${DEALER_TOKEN_BETA1933:-}" >> "$RECORD_FILE"`,
       'echo "HTTP 401: Bad credentials (token=${GH_TOKEN:-})" >&2',
       "exit 1",
       "",
@@ -5846,57 +5846,87 @@ test("NOT-1933: a refused credential parks once through routing with the owner n
     spawnCalls++;
     return commitingSpawn(input);
   };
-  const outcome = await withCoordCredEnv(
-    {
-      AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({
-        "acme/*": "DEALER_TOKEN_ALPHA1933",
-        "beta/*": "DEALER_TOKEN_BETA1933",
-      }),
-      DEALER_TOKEN_ALPHA1933: COORD_TOKEN_ALPHA,
-      DEALER_TOKEN_BETA1933: COORD_TOKEN_BETA,
-      GH_TOKEN: undefined,
-      PATH: `${binDir}:${process.env.PATH ?? ""}`,
-      RECORD_FILE: recordFile,
-    },
-    () =>
-      runDeveloperEffect(
-        {
-          workItem: {
-            ...claimed,
-            workerSessionId: session.id,
-            payloadJson: JSON.stringify({ publishOnly: true, branch }),
+  // Capture everything logged while the effect runs and its outcome is
+  // applied: no sentinel may reach a log on the failure path either.
+  const logged: string[] = [];
+  const originals = new Map<string, unknown>();
+  for (const level of ["log", "info", "warn", "error"] as const) {
+    originals.set(level, console[level]);
+    console[level] = (...args: unknown[]) => {
+      logged.push(args.map((a) => String(a)).join(" "));
+    };
+  }
+  let outcome: Awaited<ReturnType<typeof runDeveloperEffect>>;
+  let applied: Awaited<ReturnType<typeof import("./commands.js").applyCompletion>>;
+  try {
+    ({ outcome, applied } = await withCoordCredEnv(
+      {
+        AGENT_DEALER_GITHUB_REPO_CREDENTIALS: JSON.stringify({
+          "acme/*": "DEALER_TOKEN_ALPHA1933",
+          "beta/*": "DEALER_TOKEN_BETA1933",
+        }),
+        DEALER_TOKEN_ALPHA1933: COORD_TOKEN_ALPHA,
+        DEALER_TOKEN_BETA1933: COORD_TOKEN_BETA,
+        GH_TOKEN: undefined,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        RECORD_FILE: recordFile,
+      },
+      async () => {
+        const effectOutcome = await runDeveloperEffect(
+          {
+            workItem: {
+              ...claimed,
+              workerSessionId: session.id,
+              payloadJson: JSON.stringify({ publishOnly: true, branch }),
+            },
+            issue: getIssue(issueId)!,
+            instance: getActiveWorkflowInstance(issueId)!,
+            signal: new AbortController().signal,
           },
-          issue: getIssue(issueId)!,
-          instance: getActiveWorkflowInstance(issueId)!,
-          signal: new AbortController().signal,
-        },
-        { spawn, github: realGithubAdapter }
-      )
-  );
+          { spawn, github: realGithubAdapter }
+        );
+        // Apply the outcome through the real coordinator completion path so
+        // the park is persisted (one open human action), not merely routed
+        // in-memory — the assertions below read that persisted state back.
+        const { applyCompletion } = await import("./commands.js");
+        const applyResult = await applyCompletion(claimed.id, claimed.leaseToken!, effectOutcome);
+        return { outcome: effectOutcome, applied: applyResult };
+      }
+    ));
+  } finally {
+    for (const [level, fn] of originals) console[level as "log"] = fn as typeof console.log;
+  }
   assert.equal(spawnCalls, 0, "publish-only retry spends no session");
   assert.equal(outcome.kind, "github_credential_failed", JSON.stringify(outcome));
   if (outcome.kind === "github_credential_failed") {
     assert.match(outcome.reason, /acme/);
     assert.ok(!outcome.reason.includes(COORD_TOKEN_ALPHA), "park reason must not carry the refused token");
   }
-  const { routeDeveloperOutcome } = await import("./routing.js");
-  const current = getIssue(issueId)!;
-  const route = routeDeveloperOutcome(outcome, {
-    currentRound: current.currentRound,
-    maxReviewRounds: current.maxReviewRounds,
-    infraAttempts: current.infraAttempts,
-    maxInfraAttempts: current.maxInfraAttempts,
-    ciAttempts: current.ciAttempts,
-    maxCiAttempts: current.maxCiAttempts,
-  });
-  assert.equal(route.next, "human_action", "routing parks the issue once");
-  assert.match(route.reason ?? "", /acme/);
+  assert.equal(applied.applied, true, JSON.stringify(applied));
+  const parked = getIssue(issueId)!;
+  assert.equal(parked.status, "needs_human", "the issue parks for a human");
+  const open = listHumanActionsForIssue(issueId).filter((a) => a.status === "open");
+  assert.equal(open.length, 1, "exactly one persisted park");
+  assert.match(open[0]!.reason ?? "", /acme/);
+  assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, 0, "nothing retries on another login");
   const rows = fs.existsSync(recordFile)
-    ? fs.readFileSync(recordFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { args: string; token: string })
+    ? fs.readFileSync(recordFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { args: string; token: string; alphaEnv: string; betaEnv: string })
     : [];
   assert.equal(rows.length, 1, "exactly one refused attempt — no retry, no fallback login");
   assert.equal(rows[0]!.token, COORD_TOKEN_ALPHA);
+  assert.equal(rows[0]!.alphaEnv, "", "refused child must not carry the PAT under its original env var name");
+  assert.equal(rows[0]!.betaEnv, "", "refused child must not carry another owner's PAT env var");
+  // Persisted rows, events and captured logs — scanned only now that the
+  // park above has actually been persisted — carry neither sentinel.
   const persisted = issueDbText(issueId);
   assert.ok(!persisted.includes(COORD_TOKEN_ALPHA), "alpha sentinel must not persist");
   assert.ok(!persisted.includes(COORD_TOKEN_BETA), "beta sentinel must not persist");
+  const sessionLogPath = listWorkerSessionsForIssue(issueId).find((s) => s.id === session.id)?.logPath;
+  const logText = [
+    logged.join("\n"),
+    sessionLogPath && fs.existsSync(sessionLogPath) ? fs.readFileSync(sessionLogPath, "utf8") : "",
+    ...listArtifactsForIssue(issueId).flatMap((a) => (a.blobPath && fs.existsSync(a.blobPath) ? [fs.readFileSync(a.blobPath, "utf8")] : [])),
+  ].join("\n");
+  assert.ok(!logText.includes(COORD_TOKEN_ALPHA), "alpha sentinel must not be logged");
+  assert.ok(!logText.includes(COORD_TOKEN_BETA), "beta sentinel must not be logged");
 });
