@@ -1027,3 +1027,99 @@ test("a malformed Linear external id cannot fail the batch: other entries still 
     else process.env.LINEAR_API_KEY = originalKey;
   }
 });
+
+test("NOT-1952: a failing/hanging second source leaves Linear verdicts and backoff untouched, sources queried in parallel", async () => {
+  const { registerTicketSource, unregisterTicketSource } = await import(
+    "../ticket-sources/registry.js"
+  );
+  const { TicketSourceError } = await import("../ticket-sources/types.js");
+  const { blockerSnapshotFor, blockerUnavailableReasonForSource } = await import(
+    "./dependencies.js"
+  );
+
+  let fakeMode: "reject" | "hang" = "reject";
+  let fakeCalls = 0;
+  registerTicketSource({
+    kind: "fake-tracker",
+    displayName: "FakeTracker",
+    link: () => ({ branchName: null, closingLine: null }),
+    blockers: async (ids) => {
+      fakeCalls++;
+      if (fakeMode === "hang") return new Promise<never>(() => {});
+      throw new TicketSourceError({
+        kind: "fake-tracker",
+        code: "unavailable",
+        message: "FakeTracker unreachable",
+      });
+    },
+  });
+
+  let linearHang = false;
+  let linearCalls = 0;
+  setLinearBlockerFetcherForTests(async (ids) => {
+    linearCalls++;
+    if (linearHang) return new Promise<never>(() => {});
+    return new Map(ids.map((id) => [id, []]));
+  });
+
+  try {
+    const linear = seedIssue({ source: "linear", externalId: "lin-1952", title: "Linear verdict" });
+    // A stored source value outside the product enum, inserted the way a
+    // future tracker would arrive: the row carries it, the registry owns it.
+    const fakeSeed = seedIssue({ source: "linear", externalId: "fake-1952", title: "Fake source" });
+    getDb().prepare("UPDATE issues SET source = 'fake-tracker' WHERE id = ?").run(fakeSeed.id);
+    const fake = getIssue(fakeSeed.id)!;
+    assert.equal(fake.source, "fake-tracker");
+
+    // Baseline: the Linear verdict with no second source anywhere near.
+    const baseline = await blockerSnapshotFor([linear]);
+    assert.deepEqual(baseline.get("lin-1952"), []);
+    assert.equal(linearCalls, 1);
+
+    // The second source rejects: Linear's verdict is byte-for-byte the
+    // baseline, and the fake source's ids stay unknown (fail closed).
+    const mixed = await blockerSnapshotFor([fake, linear]);
+    assert.deepEqual(mixed.get("lin-1952"), baseline.get("lin-1952"), "Linear verdict unchanged while the fake source is down");
+    assert.equal(mixed.has("fake-1952"), false, "the failing source's ids are unknown, not unblocked");
+
+    // At the admission boundary the fake issue parks fail-closed with a
+    // reason naming its own source, while the Linear issue admits.
+    setCapacityPolicyForTests(() => 2);
+    enqueueIssue(linear.id);
+    enqueueIssue(fake.id);
+    assert.equal((await admitNext())?.issueId, linear.id);
+    assert.equal(getQueuedEntryForIssue(fake.id)?.state, "queued", "the fake issue parks, never dequeues");
+    assert.match(waitReason(fake.id) ?? "", /^FakeTracker fetch failed — dependency state unavailable/);
+    assert.equal(getIssue(fake.id)!.status, "ready");
+
+    // The fake outage must not have put the Linear fetcher into backoff:
+    // with the cache lapsed, the next Linear-only read fetches again.
+    setBlockerCacheTtlForTests(0);
+    const before = linearCalls;
+    const after = await blockerSnapshotFor([linear]);
+    assert.equal(linearCalls, before + 1, "Linear is fetched again, not skipped by its own backoff");
+    assert.deepEqual(after.get("lin-1952"), []);
+
+    // Parallel budget: both sources hang until the fetch timeout; one
+    // snapshot for both resolves within a single timeout window (250ms
+    // budget + 250ms grace), not two sequential windows.
+    clearBlockerCacheForTests();
+    fakeMode = "hang";
+    linearHang = true;
+    setBlockerFetchTimeoutForTests(250);
+    const fakeCallsBefore = fakeCalls;
+    const startedAt = Date.now();
+    const hung = await blockerSnapshotFor([fake, linear]);
+    const elapsed = Date.now() - startedAt;
+    assert.ok(fakeCalls > fakeCallsBefore, "the hanging source was actually queried");
+    assert.equal(hung.size, 0, "both timed-out sources stay unknown");
+    assert.ok(elapsed < 800, `both sources resolve within one timeout window, took ${elapsed}ms`);
+    assert.match(blockerUnavailableReasonForSource("fake-tracker") ?? "", /^FakeTracker timed out/);
+    assert.match(blockerUnavailableReasonForSource("linear") ?? "", /^Linear timed out/);
+  } finally {
+    unregisterTicketSource("fake-tracker");
+    linearHang = false;
+    setBlockerFetchTimeoutForTests(null);
+    resetDependenciesForTests();
+  }
+});
