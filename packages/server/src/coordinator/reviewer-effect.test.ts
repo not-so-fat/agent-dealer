@@ -281,6 +281,8 @@ interface FakeGithubOpts {
   rejectSelfReview?: boolean;
   /** NOT-1825: trusted-base workflow scan for the reviewer ready-head gate. */
   baseWorkflowScan?: { workflowCount: number; hasPullRequestWorkflow: boolean } | null;
+  /** NOT-1890: pending-check phase detail for the reviewer ready-head gate. */
+  pendingDetail?: { phase: "queued_for_runner" | "running"; startedAt: string | null } | null;
 }
 
 /**
@@ -321,6 +323,9 @@ function fakeGithub(opts: FakeGithubOpts = {}): GithubFn & { publishCallCount():
     },
     async checksSnapshot() {
       return opts.checks ?? "success";
+    },
+    async checksPendingDetail() {
+      return opts.pendingDetail ?? null;
     },
     async baseWorkflowScan() {
       return opts.baseWorkflowScan ?? null;
@@ -1181,6 +1186,53 @@ test("NOT-1403 repair: ready-head checks that never complete defer review instea
   if (unknownOutcome.kind === "checks_pending") {
     assert.match(unknownOutcome.reason, /last snapshot: none/, "unknown scan reports the last observation");
     assert.doesNotMatch(unknownOutcome.reason, /none trigger on pull_request|zero workflows|no workflows/i, "unknown scan never guesses a cause");
+  }
+});
+
+test("NOT-1890 repair: a resumed queued reviewer wait first seen running anchors running time at first observation, not the queued anchor", async () => {
+  // The wait was deferred while queued for a runner (persisted
+  // checksWaitStartedAt/checksQueuedSince anchors, 2 h 10 min ago — past the
+  // 2 h running ceiling). Now the check is running but reports no started
+  // time. The running anchor must be this first running observation (~now),
+  // never the resumed queued anchor: reusing it would let the shared
+  // deferral escalate `pending_ceiling` moments after the check started,
+  // counting the whole queue as running time.
+  const issueId = await makeIssue();
+  const github = fakeGithub({ pendingDetail: { phase: "running", startedAt: null } });
+  await advanceToReviewing(issueId, github);
+  github.checksSnapshot = async () => "pending";
+  const item = listWorkItemsForIssue(issueId).find((i) => i.kind === "reviewer" && i.status === "pending")!;
+  const ctxFactory = reviewerCtxFactory(issueId);
+  setWorkItemLease(item.id, "token-queued-then-running");
+
+  let spawnCalls = 0;
+  const spySpawn: ReviewerSpawnFn = async (input) => {
+    spawnCalls++;
+    return verdictSpawn({ verdict: "approved" })(input);
+  };
+  const queuedSince = new Date(Date.now() - 130 * 60_000).toISOString();
+  const ctx = ctxFactory("token-queued-then-running");
+  ctx.workItem = {
+    ...ctx.workItem,
+    payloadJson: JSON.stringify({
+      ...(JSON.parse(ctx.workItem.payloadJson ?? "{}") as Record<string, unknown>),
+      checksWaitStartedAt: queuedSince,
+      checksQueuedSince: queuedSince,
+    }),
+  };
+  const beforeMs = Date.now();
+  const outcome = await runReviewerEffect(ctx, { spawn: spySpawn, github });
+  assert.equal(outcome.kind, "checks_pending", "a just-started check defers the review again, no spawn");
+  assert.equal(spawnCalls, 0, "reviewer must not spawn while ready-head checks are running");
+  if (outcome.kind === "checks_pending") {
+    assert.equal(outcome.pendingPhase, "running");
+    const pendingSinceMs = Date.parse(outcome.pendingSince ?? "");
+    assert.ok(Number.isFinite(pendingSinceMs), "the running outcome carries a parseable pendingSince");
+    assert.ok(
+      pendingSinceMs >= beforeMs - 60_000 && pendingSinceMs <= Date.now() + 60_000,
+      `pendingSince ${outcome.pendingSince} must be ~now (first running observation), not the queued anchor ${queuedSince}`
+    );
+    assert.notEqual(outcome.pendingSince, queuedSince, "queue time is not retro-counted as running time");
   }
 });
 

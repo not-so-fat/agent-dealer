@@ -309,6 +309,29 @@ function checksWaitStartedAtFromPayload(payloadJson: string | null): string | nu
 }
 
 /**
+ * NOT-1890: the persisted phase anchors of a prior `checks_pending` deferral
+ * (`checksQueuedSince` / `checksRunningSince`), so the queued and running
+ * clocks span re-polls instead of restarting at each poll — mirrors
+ * developer-effect.ts's helper of the same name.
+ */
+function checksWaitAnchorsFromPayload(payloadJson: string | null): {
+  queuedSince: string | null;
+  runningSince: string | null;
+} {
+  const none = { queuedSince: null, runningSince: null };
+  if (!payloadJson) return none;
+  try {
+    const v = JSON.parse(payloadJson) as { checksQueuedSince?: unknown; checksRunningSince?: unknown };
+    return {
+      queuedSince: typeof v.checksQueuedSince === "string" && v.checksQueuedSince ? v.checksQueuedSince : null,
+      runningSince: typeof v.checksRunningSince === "string" && v.checksRunningSince ? v.checksRunningSince : null,
+    };
+  } catch {
+    return none;
+  }
+}
+
+/**
  * NOT-1403: backstop promotion before final review. The developer poll
  * normally promotes an existing draft at publish; a draft that still reaches
  * review (a head pushed by a repair/sync path, a PR re-drafted by hand, an
@@ -369,8 +392,13 @@ async function awaitReadyHeadChecksForReview(opts: {
   sessionId: string;
   signal?: AbortSignal;
   resumeWaitStartedAt: string | null;
+  /** NOT-1890: persisted phase anchors of the wait being resumed (if any). */
+  resumePhaseAnchors?: { queuedSince: string | null; runningSince: string | null };
 }): Promise<ReadyHeadChecksGate> {
   const waitStartedAt = opts.resumeWaitStartedAt ?? new Date().toISOString();
+  // NOT-1890: this poll's start — the first-running-observation anchor when a
+  // resumed queued wait is first seen running (mirrors developer-effect.ts).
+  const pollStartedAt = new Date().toISOString();
   if (opts.prNumber == null) return { action: "proceed", promoted: false };
   const prNumber = opts.prNumber;
   const wait = (reason: string): Extract<ReadyHeadChecksGate, { action: "wait" }> => ({
@@ -519,18 +547,24 @@ async function awaitReadyHeadChecksForReview(opts: {
     } catch {
       detail = null;
     }
+    const anchors = opts.resumePhaseAnchors ?? { queuedSince: null, runningSince: null };
     if (detail?.phase === "queued_for_runner") {
       return {
         ...wait("Waiting for CI (queued for a runner) - no attempt spent"),
         pendingPhase: detail.phase,
-        pendingSince: waitStartedAt,
+        pendingSince: anchors.queuedSince ?? waitStartedAt,
       };
     }
     if (detail?.phase === "running") {
+      // Running: GitHub's reported start wins; without one, the persisted
+      // running anchor stands — or, when the wait was queued before, this
+      // poll is the first running observation, so queue time is not
+      // retro-counted as running (the resumed `waitStartedAt` is still the
+      // original queued anchor and must never be reused here).
       return {
         ...wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`),
         pendingPhase: detail.phase,
-        pendingSince: detail.startedAt ?? waitStartedAt,
+        pendingSince: detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? pollStartedAt : waitStartedAt),
       };
     }
   }
@@ -827,6 +861,7 @@ export async function runReviewerEffect(
       sessionId,
       signal: ctx.signal,
       resumeWaitStartedAt: checksWaitStartedAtFromPayload(workItem.payloadJson),
+      resumePhaseAnchors: checksWaitAnchorsFromPayload(workItem.payloadJson),
     });
     if (readyHeadGate.action === "wait") {
       await bestEffortRemove(repoPath, worktreePath);
