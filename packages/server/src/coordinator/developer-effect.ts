@@ -1048,6 +1048,11 @@ async function resolveChecksWait(opts: {
       };
     }
     const anchors = checksWaitAnchorsFromPayload(opts.payloadJson);
+    // NOT-1890 repair: when the running detail was observed — after the poll
+    // finished. A poll can run up to CHECKS_POLL_TIMEOUT_MS and the job may
+    // leave the runner queue near its end; anchoring at poll start would
+    // charge that queued interval to the running ceiling.
+    const detailObservedAt = new Date().toISOString();
     if (detail.phase === "queued_for_runner") {
       const queuedSince = anchors.queuedSince ?? waitStartedAt;
       const ceiling = checksPendingCeiling({ phase: detail.phase, queuedSince, waitStartedAt });
@@ -1063,9 +1068,11 @@ async function resolveChecksWait(opts: {
     }
     // Running: GitHub's reported start wins; without one, the persisted anchor
     // stands — or, when the wait was queued before, this poll is the first
-    // running observation, so queue time is not retro-counted as running.
+    // running observation, so queue time is not retro-counted as running. The
+    // anchor is the detail observation time, never the poll start (which
+    // would charge in-poll queue time) nor the queued anchor.
     const runningSince =
-      detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? opts.pollStartedAt : waitStartedAt);
+      detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? detailObservedAt : waitStartedAt);
     const ceiling = checksPendingCeiling({ phase: detail.phase, runningSince, waitStartedAt });
     return {
       pending: {

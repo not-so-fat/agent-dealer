@@ -396,9 +396,6 @@ async function awaitReadyHeadChecksForReview(opts: {
   resumePhaseAnchors?: { queuedSince: string | null; runningSince: string | null };
 }): Promise<ReadyHeadChecksGate> {
   const waitStartedAt = opts.resumeWaitStartedAt ?? new Date().toISOString();
-  // NOT-1890: this poll's start — the first-running-observation anchor when a
-  // resumed queued wait is first seen running (mirrors developer-effect.ts).
-  const pollStartedAt = new Date().toISOString();
   if (opts.prNumber == null) return { action: "proceed", promoted: false };
   const prNumber = opts.prNumber;
   const wait = (reason: string): Extract<ReadyHeadChecksGate, { action: "wait" }> => ({
@@ -547,6 +544,11 @@ async function awaitReadyHeadChecksForReview(opts: {
     } catch {
       detail = null;
     }
+    // NOT-1890 repair: when the running detail was observed — after the poll
+    // finished. A poll can run up to CHECKS_POLL_TIMEOUT_MS and the job may
+    // leave the runner queue near its end; anchoring at poll start would
+    // charge that queued interval to the running ceiling.
+    const detailObservedAt = new Date().toISOString();
     const anchors = opts.resumePhaseAnchors ?? { queuedSince: null, runningSince: null };
     if (detail?.phase === "queued_for_runner") {
       return {
@@ -560,11 +562,13 @@ async function awaitReadyHeadChecksForReview(opts: {
       // running anchor stands — or, when the wait was queued before, this
       // poll is the first running observation, so queue time is not
       // retro-counted as running (the resumed `waitStartedAt` is still the
-      // original queued anchor and must never be reused here).
+      // original queued anchor and must never be reused here). The anchor is
+      // the detail observation time, never the poll start (which would
+      // charge in-poll queue time).
       return {
         ...wait(`Waiting for CI (ready-head checks did not complete for PR #${prNumber}${last}) - no attempt spent`),
         pendingPhase: detail.phase,
-        pendingSince: detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? pollStartedAt : waitStartedAt),
+        pendingSince: detail.startedAt ?? anchors.runningSince ?? (anchors.queuedSince ? detailObservedAt : waitStartedAt),
       };
     }
   }
