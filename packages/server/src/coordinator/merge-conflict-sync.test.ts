@@ -1626,6 +1626,152 @@ test("NOT-1845: a partial multi-run post-sync rerun persists each successful run
   }
 });
 
+test("NOT-1902: a post-sync failure reproduced on the base tip reruns once on the synced head, then green reaches re-review; repeated inherited failure holds without merging", async () => {
+  const BASE_SHA = "1111111111111111111111111111111111111111";
+  const matchedEvidence = (expectedHeadSha: string, attempt: number) => ({
+    headSha: expectedHeadSha,
+    prNumber: 7,
+    failedChecks: [
+      {
+        name: "build",
+        workflowName: "CI",
+        conclusion: "failure",
+        detailsUrl: attempt > 1 ? `https://github.com/o/r/actions/runs/777/attempts/${attempt}` : "https://github.com/o/r/actions/runs/777",
+        runId: "777",
+        runAttempt: attempt,
+        failureEvidence: "Error: expected 1 got 2",
+      },
+    ],
+    excerpt: "Error: expected 1 got 2",
+    excerptTruncated: false,
+    logsUnavailable: false,
+    details: "Developer's PR checks failed: build (CI · failure).",
+    baseComparison: {
+      status: "all_matched" as const,
+      baseSha: BASE_SHA,
+      headSha: expectedHeadSha,
+      matchedChecks: [
+        {
+          name: "build",
+          workflowName: "CI",
+          prRunId: "777",
+          baseRunId: "555",
+          baseSha: BASE_SHA,
+          headSha: expectedHeadSha,
+          reason: `identical normalized failure evidence on base ${BASE_SHA} run 555 and PR head ${expectedHeadSha} run 777`,
+        },
+      ],
+      prOnlyChecks: [] as never[],
+      reason: "every genuine PR failure is reproduced on the base tip",
+    },
+  });
+
+  // Green after the one rerun: the recursive wait passes to re-review.
+  {
+    const { origin, local } = initChecksWaitRepos(false);
+    const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+    const { issueId, instanceId } = developingIssueIn(local);
+    recordGit();
+    const pendingBefore = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length;
+    const reruns: string[] = [];
+    let mergeCalls = 0;
+    let rerunDone = false;
+    setConflictSyncGithubForTests({
+      checksSnapshot: async () => (rerunDone ? "success" : "failure"),
+      fetchChecksFailureEvidence: async ({ expectedHeadSha }) => matchedEvidence(expectedHeadSha, 1),
+      rerunWorkflowRun: async ({ runId }) => {
+        reruns.push(runId);
+        rerunDone = true;
+      },
+    });
+    const restoreEnv = withNot1467Env({ CHECKS_POLL_INTERVAL_MS: "5" });
+    try {
+      const result = await runMergeConflictSync({
+        issueId,
+        instanceId,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: "Pull request #7 is not mergeable",
+        mergePr: async () => {
+          mergeCalls++;
+          return { ok: true };
+        },
+        approvedHeadSha,
+      });
+      assert.deepEqual(reruns, ["777"], "the base-matched synced run is rerun exactly once");
+      assert.equal(result.outcome, "head_moved", `green after the rerun reaches re-review, got ${JSON.stringify(result)}`);
+      assert.equal(mergeCalls, 0, "the sync itself does not merge before re-review");
+      assert.equal(getIssue(issueId)!.ciAttempts, 0, "the post-sync inherited rerun spends no ci_attempt");
+      assert.equal(
+        listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length,
+        pendingBefore,
+        "green queues no repair round (the caller routes head_moved to re-review)"
+      );
+    } finally {
+      restoreEnv();
+      setConflictSyncGitExecForTests(null);
+      setConflictSyncGithubForTests(null);
+    }
+  }
+
+  // Repeated inherited failure on the newer attempt: hold, never merge.
+  {
+    const { origin, local } = initChecksWaitRepos(false);
+    const g = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    const approvedHeadSha = g(origin, "rev-parse", "issue-1");
+    const { issueId, instanceId } = developingIssueIn(local);
+    recordGit();
+    const pendingBefore = listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length;
+    const reruns: string[] = [];
+    let attempt = 1;
+    let mergeCalls = 0;
+    setConflictSyncGithubForTests({
+      checksSnapshot: async () => "failure",
+      fetchChecksFailureEvidence: async ({ expectedHeadSha }) => {
+        const evidence = matchedEvidence(expectedHeadSha, attempt);
+        attempt = 2;
+        return evidence;
+      },
+      rerunWorkflowRun: async ({ runId }) => {
+        reruns.push(runId);
+      },
+    });
+    const restoreEnv = withNot1467Env({ CHECKS_POLL_INTERVAL_MS: "5" });
+    try {
+      const result = await runMergeConflictSync({
+        issueId,
+        instanceId,
+        repo: local,
+        branch: "issue-1",
+        baseBranch: "main",
+        prNumber: 7,
+        mergeReason: "Pull request #7 is not mergeable",
+        mergePr: async () => {
+          mergeCalls++;
+          return { ok: true };
+        },
+        approvedHeadSha,
+      });
+      assert.deepEqual(reruns, ["777"], "the repeated inherited failure is not rerun a second time");
+      assert.equal(result.outcome, "escalate", "the repeated inherited failure holds instead of merging");
+      const reason = result.outcome === "escalate" ? result.reason : "";
+      assert.match(reason, /CI infrastructure/);
+      assert.match(reason, new RegExp(BASE_SHA), "the hold records the base SHA");
+      assert.match(reason, /555/, "the hold records the base run ID");
+      assert.equal(mergeCalls, 0, "nothing merges on a repeated inherited failure");
+      assert.equal(getIssue(issueId)!.ciAttempts, 0, "the repeated inherited failure spends no ci_attempt");
+      assert.equal(listWorkItemsForIssue(issueId).filter((i) => i.status === "pending").length, pendingBefore, "no repair round is queued");
+    } finally {
+      restoreEnv();
+      setConflictSyncGitExecForTests(null);
+      setConflictSyncGithubForTests(null);
+    }
+  }
+});
+
 test("NOT-1467: per-repo bounds differ by repo, no-entry default is at least 30 min, and pending past the bound times out", async () => {
   const restoreEnv = withNot1467Env({});
   try {
