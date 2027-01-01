@@ -135,6 +135,23 @@ test("unpushed commit always escalates immediately — never retried, regardless
   assert.equal((result as { actionType: string }).actionType, "policy_escalation");
 });
 
+test("push_hook_refused parks once naming the hook line — no infra retry even with attempts left, no divergence recovery", () => {
+  const outcome: DeveloperOutcome = {
+    kind: "push_hook_refused",
+    reason: "Pre-push hook refused the push: push-guard: secret detected in HEAD; push rejected.",
+    branch: "issue-1",
+  };
+  for (const limits of [REVIEW_ROUNDS_LEFT, INFRA_ATTEMPTS_LEFT, INFRA_AT_LIMIT]) {
+    const result = routeDeveloperOutcome(outcome, limits);
+    assert.equal(result.next, "human_action");
+    assert.equal((result as { actionType: string }).actionType, "policy_escalation");
+    const reason = (result as { reason: string }).reason;
+    assert.match(reason, /push-guard: secret detected/);
+    assert.doesNotMatch(reason, /infra-attempt limit|diverged|behind|force-with-lease|rebase/i);
+    assert.equal((result as { pushDivergence?: unknown }).pushDivergence, undefined);
+  }
+});
+
 test("NOT-137: unpushed_commit escalation folds divergence facts and recovery like worktree_conflict", () => {
   const localSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const remoteSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

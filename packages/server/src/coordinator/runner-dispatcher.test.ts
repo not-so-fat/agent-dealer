@@ -82,6 +82,7 @@ const {
   toRunnerWireJob,
 } = await import("./runner-spawn.js");
 const { runVerificationCommands, getVerificationRunnerClient } = await import("./verification-runner.js");
+const { PushHookRefusedError } = await import("../adapters/git-worktree.js");
 
 let BASE_SHA = "a".repeat(40);
 const OWNER_ID = "owner-dealer-fixture-1";
@@ -607,6 +608,39 @@ function remoteSpawn(opts: Record<string, unknown> = {}) {
     ...opts,
   } as any);
 }
+
+test("publishRunnerBasePin surfaces a pre-push hook refusal by its redacted line, not the fixed infra message", async () => {
+  const hookPath = path.join(cloneCwd, ".git", "hooks", "pre-push");
+  fs.writeFileSync(
+    hookPath,
+    [
+      "#!/bin/sh",
+      'echo "push-guard: secret detected in HEAD; push rejected."',
+      'echo "Authorization: Bearer hook-test-token-value" >&2',
+      "exit 1",
+      "",
+    ].join("\n")
+  );
+  fs.chmodSync(hookPath, 0o755);
+  try {
+    await assert.rejects(
+      publishRunnerBasePin(
+        { baseSha: BASE_SHA, ref: "refs/heads/runner/issue-hook/attempt-hook" } as never,
+        cloneCwd
+      ),
+      (err: unknown) => {
+        assert.ok(err instanceof PushHookRefusedError, `expected PushHookRefusedError, got ${String(err)}`);
+        assert.equal(err.code, "push_hook_refused");
+        assert.match(err.hookReason, /push-guard: secret detected in HEAD; push rejected\./);
+        assert.doesNotMatch(err.hookReason, /hook-test-token-value/, "hook output is redacted");
+        assert.doesNotMatch(err.message, /runner base pin publish failed for/);
+        return true;
+      }
+    );
+  } finally {
+    fs.rmSync(hookPath, { force: true });
+  }
+});
 
 test("submit, cursor poll and success drive the production adapter with stable identity", async () => {
   const { issue, session } = attemptSession();

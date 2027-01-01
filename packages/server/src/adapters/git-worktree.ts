@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { WorkerSessionRole } from "@agent-dealer/shared";
-import { GithubCredentialError } from "@agent-dealer/shared";
+import { GithubCredentialError, redactGithubSecrets } from "@agent-dealer/shared";
 import { withRepoLock } from "../runners/process-registry.js";
 import { credentialErrorFromGitFailure, scrubBoundGithubCredential, withGithubCredentialEnv } from "./credential-context.js";
 
@@ -76,7 +76,12 @@ async function git(
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string };
     if (err instanceof GithubCredentialError) throw err;
-    const detail = e.stderr?.trim() || e.message;
+    // A failed push's pre-push hook may verdict on stdout (git keeps the
+    // streams separate); include it so the refusal can be surfaced by name.
+    const detail =
+      args[0] === "push"
+        ? [e.stderr?.trim(), e.stdout?.trim()].filter(Boolean).join("\n") || e.message
+        : e.stderr?.trim() || e.message;
     throw credentialErrorFromGitFailure(new Error(`git ${args.join(" ")} failed: ${detail}`), detail);
   }
 }
@@ -2231,9 +2236,119 @@ export type PushRejectionFacts = {
 
 export type PushResult =
   | { ok: true; leasePush?: { oldSha: string; newSha: string } }
-  | { ok: false; reason: string; rejected: boolean; facts?: PushRejectionFacts };
+  | {
+      ok: false;
+      reason: string;
+      rejected: boolean;
+      facts?: PushRejectionFacts;
+      /** A pre-push/pre-receive hook deterministically refused the push: never
+       * divergence, never an infra retry — `hookReason` is the redacted line. */
+      hookRefused?: boolean;
+      hookReason?: string;
+    };
 
 const PUSH_REJECTION_PATTERNS = /rejected|non-fast-forward|fetch first|stale info/i;
+
+/**
+ * A pre-push hook refusal is deterministic: retrying it as infrastructure
+ * burns the attempt budget on a verdict that will not change, and the push
+ * never reached the transport, so divergence facts are meaningless. Thrown
+ * by `publishRunnerBasePin` (instead of its fixed failure message) and
+ * recognised by the developer effect, which parks it as a human action
+ * naming the redacted hook line.
+ */
+export class PushHookRefusedError extends Error {
+  readonly code = "push_hook_refused" as const;
+  readonly hookReason: string;
+  constructor(hookReason: string) {
+    super(`push_hook_refused: ${hookReason}`);
+    this.name = "PushHookRefusedError";
+    this.hookReason = hookReason;
+  }
+}
+
+export function isPushHookRefusedError(err: unknown): err is PushHookRefusedError {
+  return err instanceof PushHookRefusedError;
+}
+
+/** Lines that name a hook as the refusing party (client or server side). */
+const PUSH_HOOK_MARKER =
+  /pre-push hook|pre-receive hook|hook (?:declined|refused|rejected|failed)|push-guard|gitleaks|secret detected/i;
+
+/** Transport/refusal failures that are never hook output (unless a hook marker also appears). */
+const PUSH_TRANSPORT_FAILURE =
+  /cannot lock ref|stale info|fetch first|non-fast-forward|\[rejected\]|rpc failed|unable to access|could not resolve host|connection (?:refused|reset|timed out)|network is unreachable|timed out/i;
+
+/** git's own push chatter, never hook output. */
+const PUSH_BOILERPLATE = [
+  /^error: failed to push some refs\b/i,
+  /^hint:/i,
+  /^To \S+$/,
+  /^(?:\*|!|>|<|\+|=|-)\s*\[/,
+  /^[0-9a-f]{7,40}(?:\.\.\.?[0-9a-f]{7,40})?\s+\S+\s+->\s+\S+$/,
+  /^fatal:/i,
+  /^error: (?:src refspec|failed to (?:push|connect|fetch)|unexpected disconnect|remote end hung)/i,
+  /^(?:Counting|Writing|Compressing) objects/i,
+  /^Total \d+/,
+];
+
+function redactPushHookLine(line: string): string {
+  let out = scrubBoundGithubCredential(line);
+  out = redactGithubSecrets(out, []);
+  out = out.replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]");
+  out = out.replace(/\b(password|passwd|token|secret|api[_-]?key)\s*[:=]\s*\S+/gi, "$1=[REDACTED]");
+  return out.slice(0, 300);
+}
+
+/**
+ * Extract the redacted pre-push hook line(s) from a failed push's stderr.
+ * Returns null when nothing hook-shaped is present. Unmarked lines (a hook
+ * that prints no recognisable marker) only count when `strictlyAhead` is
+ * set — the caller has proven local is a strict fast-forward of the remote,
+ * so a local refusal with no transport failure is the hook. Transport
+ * failures are never reported as hook refusals without an explicit marker.
+ */
+export function extractPushHookRefusal(
+  message: string,
+  opts?: { strictlyAhead?: boolean }
+): string | null {
+  const scrubbed = scrubBoundGithubCredential(message);
+  // Our `git()` wrapper glues the first stderr line onto `git push … failed: `.
+  const text = scrubbed.replace(/^git .*? failed: /, "");
+  const lines: string[] = [];
+  for (const raw of text.split("\n")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const candidate = trimmed.replace(/^remote:\s*/, "");
+    if (!PUSH_HOOK_MARKER.test(candidate)) {
+      if (PUSH_BOILERPLATE.some((re) => re.test(candidate))) continue;
+      // Generic `remote:` chatter without a hook marker is server progress, not a verdict.
+      if (candidate !== trimmed) continue;
+    }
+    lines.push(redactPushHookLine(candidate));
+  }
+  if (lines.length === 0) return null;
+  const firstExplicit = lines.findIndex((l) => PUSH_HOOK_MARKER.test(l));
+  if (firstExplicit >= 0) {
+    // The explicit verdict leads: earlier diagnostics (e.g. object-read errors
+    // from the hook's own git walk) must not crowd it out of the line limit.
+    // Lines after the verdict (file:line, rule detail) are kept after it.
+    return lines.slice(firstExplicit, firstExplicit + 3).join(" ");
+  }
+  if (!opts?.strictlyAhead) return null;
+  if (PUSH_TRANSPORT_FAILURE.test(scrubbed)) return null;
+  return lines.slice(0, 3).join(" ");
+}
+
+function hookRefusedResult(hookReason: string): Extract<PushResult, { ok: false }> {
+  return {
+    ok: false,
+    reason: `Pre-push hook refused the push: ${hookReason}`,
+    rejected: false,
+    hookRefused: true,
+    hookReason,
+  };
+}
 
 function shortSha(sha: string): string {
   return sha.length > 12 ? sha.slice(0, 12) : sha;
@@ -2387,10 +2502,31 @@ async function pushFailureResult(
   message: string,
   lastKnownHeadSha?: string | null
 ): Promise<PushResult> {
+  // A hook refusal never reached the transport: surface its redacted line
+  // verbatim instead of classifying the (unchanged) remote as divergence.
+  const explicitHook = extractPushHookRefusal(message);
+  if (explicitHook) return hookRefusedResult(explicitHook);
   const rejected = PUSH_REJECTION_PATTERNS.test(message);
-  if (!rejected) return { ok: false, reason: message, rejected: false };
+  if (!rejected) {
+    // Not a transport rejection either — but a strictly-ahead local branch
+    // whose push failed locally is a hook refusal even when the hook prints
+    // no recognisable marker. Prove the fast-forward before claiming that.
+    const facts = await gatherPushRejectionFacts({ cwd, branch, localRef }).catch(() => null);
+    if (facts && facts.ahead > 0 && facts.behind === 0) {
+      const hook = extractPushHookRefusal(message, { strictlyAhead: true });
+      if (hook) return hookRefusedResult(hook);
+    }
+    return { ok: false, reason: message, rejected: false };
+  }
   const facts = await gatherPushRejectionFacts({ cwd, branch, localRef });
   if (!facts) return { ok: false, reason: message, rejected: true };
+  if (facts.ahead > 0 && facts.behind === 0) {
+    // A strict fast-forward cannot be a divergence rejection ("behind" with
+    // 0 behind): the refusal happened before the transport — the hook.
+    const hook = extractPushHookRefusal(message, { strictlyAhead: true });
+    if (hook) return hookRefusedResult(hook);
+    return { ok: false, reason: message, rejected: true };
+  }
   // NOT-220: a divergence Dealer can prove safe to resolve (remote tip is the
   // last verified head, every remote-only commit patch-equivalent locally) is
   // retried once with the lease pin — no human action needed.
@@ -2493,7 +2629,7 @@ export async function pushCommitToRef(opts: {
   cwd: string;
   sha: string;
   ref: string;
-}): Promise<{ ok: true } | { ok: false; reason: string }> {
+}): Promise<{ ok: true } | { ok: false; reason: string; hookRefused?: boolean; hookReason?: string }> {
   const sha = opts.sha.trim().toLowerCase();
   const ref = opts.ref.trim();
   if (!/^[0-9a-f]{40}$/.test(sha)) return { ok: false, reason: `invalid SHA: ${opts.sha}` };
@@ -2502,7 +2638,12 @@ export async function pushCommitToRef(opts: {
     await git(opts.cwd, ["push", "--force", "origin", `${sha}:${ref}`]);
     return { ok: true };
   } catch (err) {
-    return { ok: false, reason: (err as Error).message };
+    const reason = (err as Error).message;
+    const hookReason = extractPushHookRefusal(reason, { strictlyAhead: true });
+    if (hookReason) {
+      return { ok: false, reason: `Pre-push hook refused the push: ${hookReason}`, hookRefused: true, hookReason };
+    }
+    return { ok: false, reason };
   }
 }
 

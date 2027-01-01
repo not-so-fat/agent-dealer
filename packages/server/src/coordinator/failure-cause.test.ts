@@ -130,6 +130,15 @@ test("taxonomy fixtures: each code classifies, each near-miss stays unknown", ()
       nearMiss: { outcomeKind: "session_failed", outcomeReason: "host clock jumped 300s during poll" },
     },
     {
+      code: "push_hook_refused",
+      positive: {
+        outcomeKind: "push_hook_refused",
+        outcomeReason: "Pre-push hook refused the push: push-guard: secret detected in HEAD; push rejected.",
+      },
+      // A timeout is not a hook verdict.
+      nearMiss: { outcomeKind: "timed_out", outcomeReason: "Developer session timed out." },
+    },
+    {
       code: "unknown",
       positive: {},
       nearMiss: { outcomeKind: "timed_out", outcomeReason: "Developer session timed out." },

@@ -95,6 +95,7 @@ import {
   fetchFreshBase,
   findUnresolvedConflictMarkers,
   isAncestor,
+  isPushHookRefusedError,
   probeBaseConflict,
   refExists,
   type ProbeGitExec,
@@ -1570,6 +1571,19 @@ async function runPublishOnlyHandoff(
           lastKnownHeadSha: issue.headSha,
         });
         if (!recovered.ok) {
+          // A hook refusal is deterministic and never reached the transport:
+          // park naming its redacted line instead of the publish-only infra
+          // retry (which would re-run the same hook verdict).
+          if (recovered.hookRefused) {
+            return {
+              kind: "early",
+              outcome: {
+                kind: "push_hook_refused",
+                reason: recovered.reason,
+                branch: branchName,
+              },
+            };
+          }
           // Same policy as a live attempt's push: a clean rejection is a human decision, a
           // tooling error is a bounded infra retry. Either way the commits stay on the branch.
           //
@@ -3315,6 +3329,17 @@ async function runDeveloperEffectInner(
       lastKnownHeadSha: issue.headSha,
     });
     if (!pushed.ok) {
+      // A hook refusal is deterministic and never reached the transport: park
+      // naming its redacted line — not divergence, no lease/rebase recovery,
+      // no infra attempt. The worktree stays preserved either way.
+      if (pushed.hookRefused) {
+        return {
+          kind: "push_hook_refused",
+          reason: pushed.reason,
+          branch: branchName,
+          worktreePath,
+        };
+      }
       // Local commits preserved either way — never discarded, never force-retried
       // beyond the proven-equivalent lease recovery inside pushBranch. The worktree is
       // deliberately NOT removed here: it is the preserved checkout a later
@@ -3683,6 +3708,12 @@ async function runDeveloperEffectInner(
     // is neither a could-not-start nor an adapter_failure retry.
     if (err instanceof GithubCredentialError) {
       return { kind: "github_credential_failed", reason: err.message };
+    }
+    // A refused runner base pin never spawned the session, but it is not an
+    // infra failure either: the pre-push hook's verdict will not change on
+    // retry. Park once naming the redacted hook line.
+    if (isPushHookRefusedError(err)) {
+      return { kind: "push_hook_refused", reason: `Pre-push hook refused the push: ${err.hookReason}` };
     }
     if (!sessionStarted) {
       // NOT-1414: a Runner `unschedulable` submit rejection holds the issue
