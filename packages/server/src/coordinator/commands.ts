@@ -73,7 +73,7 @@ import {
 import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
-import { normalizeReviewerResult } from "./reviewer-result.js";
+import { blockingTraceContextForSnapshot, normalizeReviewerResult } from "./reviewer-result.js";
 import {
   coordinatorLocalPathOffenseInTaskText,
   formatCoordinatorLocalPathError,
@@ -3178,9 +3178,15 @@ function applyReviewer(
       // response never persisted as review.submitted cannot reset it), and
       // whether this attempt already spent the one corrected-verdict request.
       ...(() => {
-        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+        // NOT-1939: the trace context (frozen criteria + red-first gate)
+        // demotes untraced evidence requests before freeze recovery and
+        // routing. The effective visual flag is reviewer-effect's; absent
+        // here, recognised visual gates keep their legacy legitimacy.
+        const blockingTrace = blockingTraceContextForSnapshot(getTaskSnapshot(issue));
+        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, blockingTrace);
         return {
           frozenBlockers: frozen.blockers,
+          blockingTrace,
           lastReviewedSha: frozen.lastReviewedSha,
           correctedVerdictSpent:
             parseWorkItemPayload(item.payloadJson)[REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY] === true,

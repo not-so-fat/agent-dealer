@@ -27,7 +27,7 @@ import type { EffectContext } from "./effect-registry.js";
 import { REVIEWER_NO_VERDICT_REASON, type ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, frozenBlockersSection, redFirstGateApplies, REVIEWER_VERDICT_SCHEMA, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
+import { blockingTraceSection, buildReviewerPrompt, frozenBlockersSection, redFirstGateApplies, REVIEWER_VERDICT_SCHEMA, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
   collectStagedVisualInputFiles,
@@ -60,6 +60,8 @@ import {
 } from "./runner-spawn.js";
 import { redactSensitive } from "./operator-redact.js";
 import {
+  blockingTraceContextForSnapshot,
+  demoteUnsupportedEvidenceFindings,
   incompleteReviewReason,
   parseReviewerResult,
   normalizeReviewerResult,
@@ -67,6 +69,7 @@ import {
   validateFrozenReview,
   ReviewerResult as ReviewerResultSchema,
   type FrozenBlocker,
+  type FrozenCriterionRef,
   type ReviewerResult,
   type ReviewerVerdict,
 } from "./reviewer-result.js";
@@ -672,6 +675,10 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
   lastReviewedSha?: string | null;
   /** NOT-1901: when set, this follow-up is the corrected-verdict request and names why the prior verdict was rejected. */
   correctionReason?: string;
+  /** NOT-1939: frozen criteria a blocking finding may cite on this follow-up. */
+  criteria?: readonly FrozenCriterionRef[] | null;
+  /** NOT-1939: whether Dealer's effective visual review is required here. */
+  visualReviewRequired?: boolean;
 }): string {
   const prior = opts.priorTranscript.slice(-6000);
   const lines = [
@@ -687,6 +694,10 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
   ];
   if (opts.frozenBlockers?.length) {
     lines.push(``, ...frozenBlockersSection(opts.frozenBlockers, opts.lastReviewedSha));
+  }
+  // NOT-1939: the follow-up carries the same trace rules as the main prompt.
+  if (opts.criteria?.length || opts.visualReviewRequired === false) {
+    lines.push(``, ...blockingTraceSection(opts.criteria, opts.visualReviewRequired ?? false));
   }
   lines.push(``, `## Your previous turn's output (bounded tail)`, prior);
   return lines.join("\n");
@@ -999,6 +1010,13 @@ async function runReviewerEffectInner(
     if (visualReview) {
       visualReview = effectiveReviewerVisualReviewRequirement(visualReview, resolvedVisualEvidence);
     }
+    // NOT-1939: the trace context for this review — frozen snapshot criteria
+    // plus the effective (applicability-gated) visual requirement and the
+    // red-first gate. Used to demote untraced evidence requests before the
+    // freeze, validation, publication, and routing.
+    const blockingTrace = blockingTraceContextForSnapshot(taskSnapshot, {
+      visualReviewRequired: visualReview?.required ?? false,
+    });
     const visualEvidence = toReviewerVisualEvidenceInput(resolvedVisualEvidence);
     // NOT-1578: supplemental Tack exact-head bundle from ci.yml (no
     // visual.yml in Tack). Resolved AFTER the legacy staging above (its
@@ -1024,7 +1042,7 @@ async function runReviewerEffectInner(
     // NOT-1901: recover the frozen first-blocking set from this instance's
     // persisted reviews — identical after a restart or a reviewer change,
     // and untouched by any invalid response (never persisted as a review).
-    const frozenState = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+    const frozenState = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, blockingTrace);
     const guidance = guidanceForNextSession(issue.id, sessionId);
     // NOT-314: the frozen snapshot's operator criteria — the reviewer must not
     // treat missing operator evidence as a defect (Dealer gates the merge), but
@@ -1424,6 +1442,8 @@ async function runReviewerEffectInner(
             priorTranscript: spawned.transcript,
             frozenBlockers: frozenState.blockers.length ? frozenState.blockers : undefined,
             lastReviewedSha: frozenState.lastReviewedSha,
+            criteria: blockingTrace.criteria,
+            visualReviewRequired: visualReview?.required ?? false,
           }),
           logPath: followUpLogPath,
           runnerJobId: null,
@@ -1477,6 +1497,15 @@ async function runReviewerEffectInner(
       }
     }
     markReviewerVerdict();
+    // NOT-1939: demote untraced evidence requests to advisory before the
+    // frozen-set check, publication, and routing — in first-pass and later
+    // reviews alike. Frozen originals keep their severity here; their
+    // dispositions decide in validateFrozenReview.
+    parsed = demoteUnsupportedEvidenceFindings(
+      parsed,
+      blockingTrace,
+      new Set(frozenState.blockers.map((b) => b.fingerprint))
+    ).result;
     // The reviewer is told to echo these exact values (prompts.ts's reviewer contract);
     // a result that doesn't cannot be trusted to have actually reviewed the pinned
     // revision — reject it rather than let a wrong-SHA verdict approve or advance the
@@ -1505,7 +1534,7 @@ async function runReviewerEffectInner(
       (staleSha ||
         (!incompleteReviewReason(parsed) && normalizeReviewerResult(parsed).verdict !== "escalated"))
     ) {
-      const validation = validateFrozenReview(parsed, frozenState.blockers, { baseSha, headSha });
+      const validation = validateFrozenReview(parsed, frozenState.blockers, { baseSha, headSha }, blockingTrace);
       if (!validation.valid) {
         const correctionReason = validation.reasons.join("; ");
         const correctedLogPath = reviewerSessionLogPath(`${sessionId}-corrected-verdict`);
@@ -1521,6 +1550,8 @@ async function runReviewerEffectInner(
               frozenBlockers: frozenState.blockers,
               lastReviewedSha: frozenState.lastReviewedSha,
               correctionReason,
+              criteria: blockingTrace.criteria,
+              visualReviewRequired: visualReview?.required ?? false,
             }),
             logPath: correctedLogPath,
             runnerJobId: null,
@@ -1567,7 +1598,7 @@ async function runReviewerEffectInner(
           corrected.headSha === headSha &&
           !incompleteReviewReason(corrected) &&
           (normalizeReviewerResult(corrected).verdict === "escalated" ||
-            validateFrozenReview(corrected, frozenState.blockers, { baseSha, headSha }).valid);
+            validateFrozenReview(corrected, frozenState.blockers, { baseSha, headSha }, blockingTrace).valid);
         if (!correctedValid) {
           await bestEffortRemove(repoPath, worktreePath);
           return {
@@ -1576,7 +1607,11 @@ async function runReviewerEffectInner(
           };
         }
         markReviewerVerdict();
-        parsed = corrected;
+        parsed = demoteUnsupportedEvidenceFindings(
+          corrected,
+          blockingTrace,
+          new Set(frozenState.blockers.map((b) => b.fingerprint))
+        ).result;
       }
     }
     // Normalization happens only now, after the raw verdict has passed the

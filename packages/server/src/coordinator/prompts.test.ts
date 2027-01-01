@@ -12,6 +12,7 @@ import {
   reviewerVisualReviewRequirement,
 } from "./prompts.js";
 import { capableDeveloperVisualQaPromptSection } from "./visual-qa.js";
+import { buildReviewerVerdictFollowUpPrompt } from "./reviewer-effect.js";
 
 const taskSnapshot = {
   title: "Add widget",
@@ -1928,4 +1929,46 @@ test("NOT-1901: reviewer initial prompt carries the same verdict schema; round 1
   assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
   assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\."/);
   assert.doesNotMatch(prompt, /## Frozen blocking findings/);
+});
+
+// NOT-1939: every reviewer prompt (initial, retry, follow-up) shows the
+// frozen criteria a blocking finding must cite via criterionRef, names the
+// Dealer gates a mandatory_gate may name, and says missing rendered
+// evidence is advice when visual review is not required.
+test("NOT-1939: initial, retry and follow-up reviewer prompts show citable frozen criteria and the not-required visual rule", () => {
+  const snapshot = {
+    ...taskSnapshot,
+    acceptanceCriteria: [
+      "- [ ] [agent] Fixture tests pass for the widget change.",
+      "- [ ] [operator] Operator verifies the real login flow.",
+    ].join("\n"),
+  };
+  const initial = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: snapshot,
+    visualReviewRequirement: { required: false, visualChangedPaths: [], screenshotMention: false },
+  });
+  const retry = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: snapshot,
+    round: 2,
+    visualReviewRequirement: { required: false, visualChangedPaths: [], screenshotMention: false },
+  });
+  const followUp = buildReviewerVerdictFollowUpPrompt({
+    baseSha: reviewerBase.baseSha,
+    headSha: reviewerBase.headSha,
+    priorTranscript: "prose without a verdict",
+    criteria: [
+      { ref: "ac-1", text: "[agent] Fixture tests pass for the widget change.", tag: "agent" as const },
+      { ref: "ac-2", text: "[operator] Operator verifies the real login flow.", tag: "operator" as const },
+    ],
+    visualReviewRequired: false,
+  });
+  for (const [name, prompt] of [["initial", initial], ["retry", retry], ["follow-up", followUp]] as const) {
+    assert.match(prompt, /ac-1/, `${name} prompt cites the [agent] criterion ref`);
+    assert.match(prompt, /"criterionRef"/, `${name} prompt schema carries criterionRef`);
+    assert.match(prompt, /"red-first-proof"/, `${name} prompt names the recognised Dealer gates`);
+    assert.match(prompt, /visual QA: not run/, `${name} prompt records missing rendered evidence as visual QA: not run`);
+    assert.match(prompt, /NO "blocking" finding/, `${name} prompt forbids a blocking finding for it`);
+  }
 });

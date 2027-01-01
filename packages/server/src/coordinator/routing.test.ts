@@ -24,7 +24,7 @@ import {
   type RouteLimits,
 } from "./routing.js";
 import { MAX_CONSECUTIVE_AUTH_PARKS, type AuthFailureRouting } from "./runtime-auth-park.js";
-import { parseReviewerResult } from "./reviewer-result.js";
+import { blockingTraceContextForSnapshot, demoteUnsupportedEvidenceFindings, parseReviewerResult } from "./reviewer-result.js";
 import { projectReviewerRoute } from "./projection.js";
 
 const FIXTURE_DIR = join(
@@ -2111,4 +2111,87 @@ test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approva
   const falseRoute = routeReviewerOutcome(falseApproval, frozenLimits(), PINNED_HEAD) as unknown as Record<string, unknown>;
   assert.equal(falseRoute.next, "retry_reviewer");
   assert.equal(falseRoute.correctedVerdict, true);
+});
+
+// NOT-1939 (NOT-1921 replay): frozen criteria are [agent] fixture tests only
+// and Dealer's visual review is not required. The reviewer's only blocking
+// finding asks for rendered app screenshots the Builder cannot produce.
+// It is recorded non_blocking, starts zero developer rounds, and the
+// review ends approved.
+test("NOT-1939: NOT-1921 replay — screenshot-evidence blocker with [agent]-only criteria ends approved with zero developer rounds", () => {
+  const trace = blockingTraceContextForSnapshot(
+    { acceptanceCriteria: "- [ ] [agent] Fixture tests pass for the widget change." },
+    { visualReviewRequired: false }
+  );
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "orca-visible-change-no-visual-evidence",
+      severity: "blocking",
+      title: "Real rendered Orca screenshots required",
+      rationale: "Provide rendered screenshots of the changed surface; no visual evidence was supplied.",
+    }],
+  });
+  assert.equal(outcome.kind, "verdict");
+  const demoted = demoteUnsupportedEvidenceFindings(
+    outcome.kind === "verdict" ? outcome.result : assert.fail("verdict outcome expected"),
+    trace
+  );
+  assert.equal(demoted.result.findings[0]?.severity, "non_blocking", "the finding is recorded as advice");
+  assert.equal(demoted.result.verdict, "approved");
+  assert.deepEqual(demoted.demotedFingerprints, ["orca-visible-change-no-visual-evidence"]);
+  const route = routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, blockingTrace: trace } as RouteLimits, PINNED_HEAD);
+  assert.deepEqual(route, { next: "final_review" }, "approved outcome, zero developer rounds");
+});
+
+test("NOT-1939: evidence behind an [operator] criterion is advisory, starts no developer round, and the operator gate still owns the criterion", () => {
+  const trace = blockingTraceContextForSnapshot(
+    {
+      acceptanceCriteria: [
+        "- [ ] [agent] Fixture tests pass for the widget change.",
+        "- [ ] [operator] Operator verifies the real login flow.",
+      ].join("\n"),
+    },
+    { visualReviewRequired: false }
+  );
+  assert.deepEqual(
+    trace.criteria?.map((c) => [c.ref, c.tag]),
+    [["ac-1", "agent"], ["ac-2", "operator"]],
+    "the trace context still carries the operator criterion the gate owns"
+  );
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "operator-login-screenshot-evidence-missing",
+      severity: "blocking",
+      title: "Provide screenshot evidence for the login flow",
+      rationale: "Screenshot evidence is required to prove the operator criterion.",
+      criterionRef: "ac-2",
+    }],
+  });
+  const demoted = demoteUnsupportedEvidenceFindings(
+    outcome.kind === "verdict" ? outcome.result : assert.fail("verdict outcome expected"),
+    trace
+  );
+  assert.equal(demoted.result.findings[0]?.severity, "non_blocking");
+  const route = routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, blockingTrace: trace } as RouteLimits, PINNED_HEAD);
+  assert.deepEqual(route, { next: "final_review" }, "no developer round; the operator_verification gate still holds the merge");
+});
+
+test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still blocks", () => {
+  const trace = blockingTraceContextForSnapshot(
+    { acceptanceCriteria: "- [ ] [agent] Fixture tests pass for the widget change." },
+    { visualReviewRequired: false }
+  );
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "fixture-test-failing",
+      severity: "blocking",
+      title: "Fixture test fails for the widget change",
+      rationale: "The fixture test named by this criterion fails at head.",
+      criterionRef: "ac-1",
+    }],
+  });
+  assert.deepEqual(
+    routeReviewerOutcome(outcome, { ...REVIEW_ROUNDS_LEFT, blockingTrace: trace } as RouteLimits, PINNED_HEAD),
+    { next: "retry_developer_with_findings" }
+  );
 });

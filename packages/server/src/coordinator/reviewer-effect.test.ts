@@ -236,6 +236,7 @@ interface VerdictOpts {
     title: string;
     rationale: string;
     basis?: "regression" | "mandatory_gate";
+    criterionRef?: string;
     diffEvidence?: string;
     failedBehavior?: string;
     contractGate?: string;
@@ -3024,4 +3025,44 @@ test("NOT-1901: the verdict follow-up prompt reuses the JSON verdict schema and 
   assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
   assert.match(prompt, /`a-blocker`/);
   assert.ok(prompt.includes("c".repeat(40)), "last reviewed SHA shown");
+});
+
+// NOT-1939 (NOT-1921 replay, real reviewer path): frozen criteria are
+// [agent] fixture tests only and Dealer's visual review is not required.
+// The reviewer's only blocking finding asks for rendered app screenshots.
+// It is recorded non_blocking, no developer round starts, and the review
+// ends approved (final_review).
+test("NOT-1939: NOT-1921 replay — screenshot-evidence blocker is advisory on the real path, zero developer rounds, ends approved", async () => {
+  const issueId = await makeIssue({
+    acceptanceCriteria: "- [ ] [agent] Fixture tests pass for the widget change.",
+  });
+  const github = fakeGithub();
+  await advanceToReviewing(issueId, github);
+  const roundBefore = getIssue(issueId)!.currentRound;
+  const spawn = verdictSpawn({
+    verdict: "changes_requested",
+    findings: [{
+      fingerprint: "orca-sessions-visual-evidence-missing",
+      severity: "blocking",
+      title: "Real rendered Orca / Sessions screenshots required",
+      rationale: "Provide rendered app screenshots proving the Sessions surface renders correctly.",
+    }],
+  });
+  registerEffectHandler("reviewer", (ctx) => runReviewerEffect(ctx, { spawn, github }));
+  await pump(1);
+
+  const issue = getIssue(issueId)!;
+  assert.equal(issue.status, "final_review", "the review ends approved");
+  assert.equal(issue.currentRound, roundBefore, "no review round spent");
+  assert.equal(
+    listWorkItemsForIssue(issueId).filter((i) => i.kind === "developer" && i.round > roundBefore).length,
+    0,
+    "zero developer rounds started"
+  );
+  const finding = listFindingsForIssue(issueId).find((f) => f.fingerprint === "orca-sessions-visual-evidence-missing");
+  assert.ok(finding, "the finding stays visible");
+  assert.equal(finding.severity, "non_blocking", "recorded as advice, not a blocker");
+  const published = listArtifactsForIssue(issueId).find((a) => a.kind === "review_published");
+  assert.ok(published);
+  assert.equal(JSON.parse(published!.contentJson!).event, "APPROVE");
 });
