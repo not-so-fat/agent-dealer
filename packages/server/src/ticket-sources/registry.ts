@@ -67,18 +67,20 @@ const externalTicketSource: TicketSource = {
   },
 };
 
-const REGISTRY: Readonly<Record<string, TicketSource>> = {
-  [linearTicketSource.kind]: linearTicketSource,
-  [externalTicketSource.kind]: externalTicketSource,
-};
+const REGISTRY: ReadonlyMap<string, TicketSource> = new Map([
+  [linearTicketSource.kind, linearTicketSource],
+  [externalTicketSource.kind, externalTicketSource],
+]);
 
 /**
  * The implementation for a stored `issue.source`, or `undefined` when Dealer
  * has no tracker for it — `manual`, `agent`, and any unknown stored value.
  * Never throws: the caller treats "no implementation" as a manual issue.
+ * A `Map` (not a plain object) so inherited property names such as
+ * `toString` or `constructor` also resolve to no implementation.
  */
 export function ticketSourceFor(source: string): TicketSource | undefined {
-  return REGISTRY[source];
+  return REGISTRY.get(source);
 }
 
 /**
