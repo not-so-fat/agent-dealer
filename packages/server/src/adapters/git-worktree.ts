@@ -2328,11 +2328,15 @@ export function extractPushHookRefusal(
     lines.push(redactPushHookLine(candidate));
   }
   if (lines.length === 0) return null;
-  const explicit = lines.some((l) => PUSH_HOOK_MARKER.test(l));
-  if (!explicit) {
-    if (!opts?.strictlyAhead) return null;
-    if (PUSH_TRANSPORT_FAILURE.test(scrubbed)) return null;
+  const firstExplicit = lines.findIndex((l) => PUSH_HOOK_MARKER.test(l));
+  if (firstExplicit >= 0) {
+    // The explicit verdict leads: earlier diagnostics (e.g. object-read errors
+    // from the hook's own git walk) must not crowd it out of the line limit.
+    // Lines after the verdict (file:line, rule detail) are kept after it.
+    return lines.slice(firstExplicit, firstExplicit + 3).join(" ");
   }
+  if (!opts?.strictlyAhead) return null;
+  if (PUSH_TRANSPORT_FAILURE.test(scrubbed)) return null;
   return lines.slice(0, 3).join(" ");
 }
 

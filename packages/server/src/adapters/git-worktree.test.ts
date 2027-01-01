@@ -417,6 +417,20 @@ test("push refused by a pre-push hook while strictly ahead reports the redacted 
   assert.equal(extractPushHookRefusal("git push origin main failed: fatal: unable to access 'https://example.invalid/repo.git/': Could not resolve host"), null);
   assert.equal(extractPushHookRefusal("error: failed to push some refs to 'origin'"), null);
 
+  // Earlier diagnostics must not crowd out the hook verdict: three object-read
+  // lines from the hook's own git walk precede the push-guard line.
+  const noisyHook = extractPushHookRefusal(
+    [
+      "error: Could not read 1111111111111111111111111111111111111111",
+      "error: Could not read 2222222222222222222222222222222222222222",
+      "error: Could not read 3333333333333333333333333333333333333333",
+      "push-guard: secret detected in HEAD; push rejected.",
+      "error: failed to push some refs to 'origin'",
+    ].join("\n")
+  );
+  assert.match(noisyHook ?? "", /push-guard: secret detected in HEAD; push rejected\./);
+  assert.doesNotMatch(noisyHook ?? "", /Could not read/);
+
   fs.rmSync(dev.path, { recursive: true, force: true });
   await withRepoLock(repo, async () => execFileSync("git", ["worktree", "prune"], { cwd: repo }));
   execFileSync("git", ["branch", "-D", branch], { cwd: repo });
