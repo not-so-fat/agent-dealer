@@ -4,6 +4,18 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.13.3 — 2026-12-31
+
+Agent branches: no conflict-marker main merges, resume salvage of stale or ahead developer worktrees, builder screenshots, and a kept operator merge choice
+
+### Changes
+
+- agent-dealer: Keep an operator's merge choice through Dealer's own base-sync re-review (#489)
+- NOT-1889: agent-dealer: Resolve or abort main merges before committing conflict markers (#487)
+- agent-dealer: push a simply-ahead developer worktree instead of reporting a remote rewrite (#488)
+- NOT-1882: agent-dealer: Release a stale-index developer checkout that Dealer's own branch advance left behind (#486)
+- NOT-1802: agent-dealer: Let Claude and Codex builders capture screenshots with the installed headless browser (#467)
+
 ## 1.13.2 — 2026-12-31
 
 Runner jobs get the node browser, and a below-minimum runnerVersion during a rollout keeps the issue queued
