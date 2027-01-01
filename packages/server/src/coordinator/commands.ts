@@ -73,7 +73,7 @@ import {
 import { pushLeaseToSha, readRemoteTip } from "../adapters/git-worktree.js";
 import { ensureIssueRepoCheckout } from "../adapters/managed-repo.js";
 import { reconcileFinding, resolveFindingsAbsentFromRound } from "../repository/findings.js";
-import { normalizeReviewerResult } from "./reviewer-result.js";
+import { demoteUntracedBlockingFindings, normalizeReviewerResult } from "./reviewer-result.js";
 import {
   coordinatorLocalPathOffenseInTaskText,
   formatCoordinatorLocalPathError,
@@ -191,6 +191,7 @@ import {
   type NonConvergence,
 } from "./non-convergence.js";
 import { frozenStateFromEvents } from "./review-freeze.js";
+import { blockingTraceContextForSnapshot } from "./prompts.js";
 import {
   capEscalationEvents,
   checksQueuedDeferralStartedAt,
@@ -3178,10 +3179,16 @@ function applyReviewer(
       // response never persisted as review.submitted cannot reset it), and
       // whether this attempt already spent the one corrected-verdict request.
       ...(() => {
-        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+        // NOT-1939: the trace context from the frozen snapshot (visual flag
+        // unset here — the reviewer effect already demoted with the
+        // effective requirement for the head). It demotes evidence the
+        // frozen criteria do not require before the freeze and routing.
+        const traceCtx = blockingTraceContextForSnapshot(getTaskSnapshot(issue));
+        const frozen = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, traceCtx);
         return {
           frozenBlockers: frozen.blockers,
           lastReviewedSha: frozen.lastReviewedSha,
+          blockingTraceContext: traceCtx,
           correctedVerdictSpent:
             parseWorkItemPayload(item.payloadJson)[REVIEWER_CORRECTED_VERDICT_PAYLOAD_KEY] === true,
         };
@@ -3207,7 +3214,13 @@ function applyReviewer(
   }
   // Infrastructure reports in verdict envelopes must never resolve open findings.
   const hasVerdict = outcome.kind === "verdict" && !isReviewerNotReviewedRoute(route);
-  const verdictResult = hasVerdict ? normalizeReviewerResult(outcome.result) : null;
+  const verdictResult = hasVerdict
+    ? normalizeReviewerResult(
+        // NOT-1939: record advisory-demoted findings at their demoted
+        // severity in the persisted review, matching the routed verdict.
+        demoteUntracedBlockingFindings(outcome.result, blockingTraceContextForSnapshot(getTaskSnapshot(issue)))
+      )
+    : null;
   const { projection, effect, advance } = projectReviewerRoute(route, issue.currentRound, hasVerdict);
 
   const ev = eventEmitter(issue, instance, item.workerSessionId, projection.issueStatus, issue.currentRound);

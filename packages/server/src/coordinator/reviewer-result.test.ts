@@ -1,7 +1,12 @@
 // packages/server/src/coordinator/reviewer-result.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReviewerResult } from "./reviewer-result.js";
+import {
+  deriveFrozenBlockersFromReviews,
+  parseReviewerResult,
+  validateFrozenReview,
+  type ReviewerResult,
+} from "./reviewer-result.js";
 
 const valid = {
   verdict: "approved",
@@ -112,4 +117,126 @@ test("Runner uses the last object in the assistant response and ignores tools an
   ];
   assert.deepEqual(parseReviewerResult(records.map(r => JSON.stringify(r)).join("\n")), valid);
   assert.equal(parseReviewerResult(JSON.stringify(records[2])), null);
+});
+
+// --- NOT-1939: evidence the frozen criteria do not require is advice ---
+
+const AGENT_CRITERION = "Fixture tests cover the widget placeholder [agent]";
+const OPERATOR_CRITERION = "Operator confirms the widget in the real app [operator]";
+
+/** NOT-1939 trace context: one frozen [agent] criterion, visual review not required. */
+const TRACE_CTX = {
+  criteria: [AGENT_CRITERION, OPERATOR_CRITERION],
+  visualReviewRequired: false,
+  redFirstGateApplies: true,
+  ciGateRequired: false,
+};
+
+function not1921ScreenshotFinding(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    fingerprint: "orca-sessions-visual-evidence-missing",
+    severity: "blocking",
+    title: "Real rendered Orca / Sessions screenshots required",
+    rationale: "Attach screenshots of the running Sessions screen; fixture tests are not enough.",
+    ...extra,
+  };
+}
+
+function reviewResult(overrides: Record<string, unknown>): ReviewerResult {
+  return {
+    verdict: "changes_requested",
+    baseSha: "base-sha",
+    headSha: "head-sha",
+    acceptanceCriteriaAssessment: "criteria assessed",
+    evidenceAssessment: "evidence assessed",
+    findings: [],
+    risks: [],
+    ...overrides,
+  } as unknown as ReviewerResult;
+}
+
+test("NOT-1939: a first-review screenshot request the frozen [agent] criteria do not require is not frozen", () => {
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: reviewResult({ findings: [not1921ScreenshotFinding()] }) }],
+    TRACE_CTX
+  );
+  assert.deepEqual(frozen.blockers, [], "an untraced visual-evidence request never freezes as a blocker");
+});
+
+test("NOT-1939: the same request sent as a bogus mandatory_gate is not frozen either", () => {
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{
+      round: 1,
+      result: reviewResult({
+        findings: [not1921ScreenshotFinding({ basis: "mandatory_gate", contractGate: "Orca screenshot evidence" })],
+      }),
+    }],
+    TRACE_CTX
+  );
+  assert.deepEqual(frozen.blockers, [], "a contractGate naming no frozen criterion or Dealer gate cannot freeze");
+});
+
+test("NOT-1939: validateFrozenReview demotes a bogus mandatory_gate screenshot request to advisory", () => {
+  const frozenA = {
+    fingerprint: "a-blocker",
+    severity: "blocking" as const,
+    title: "Widget drops input",
+    rationale: "Empty input throws",
+    firstHeadSha: "first-head-sha",
+    firstRound: 1,
+  };
+  const result = reviewResult({
+    frozenDispositions: [
+      { fingerprint: "a-blocker", disposition: "resolved", evidence: "placeholder renders (widget.test.ts)" },
+    ],
+    findings: [not1921ScreenshotFinding({ basis: "mandatory_gate", contractGate: "Orca screenshot evidence" })],
+  });
+  const validation = validateFrozenReview(result, [frozenA], {}, TRACE_CTX);
+  assert.deepEqual(validation.unsupportedBlockingFingerprints, [], "the bogus-gate request is not an unsupported blocker");
+  assert.deepEqual(validation.legitimateBlockingFingerprints, [], "the bogus-gate request is not legitimate");
+  assert.ok(
+    validation.advisoryFingerprints.includes("orca-sessions-visual-evidence-missing"),
+    "the request stays visible as advisory"
+  );
+  assert.equal(validation.valid, true, "with A resolved and only advisory findings, the verdict stands");
+});
+
+test("NOT-1939: a blocking finding citing a frozen [agent] criterion still freezes and blocks", () => {
+  const tied = {
+    fingerprint: "widget-placeholder-not-covered",
+    severity: "blocking",
+    title: "Placeholder behavior untested",
+    rationale: "No fixture test covers the empty-input placeholder the criterion requires.",
+    criterionRef: AGENT_CRITERION,
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: reviewResult({ findings: [tied] }) }],
+    TRACE_CTX
+  );
+  assert.deepEqual(frozen.blockers.map((b) => b.fingerprint), ["widget-placeholder-not-covered"]);
+
+  const validation = validateFrozenReview(
+    reviewResult({ findings: [tied] }),
+    [],
+    {},
+    TRACE_CTX
+  );
+  // With no frozen set the trace classification still records the finding as
+  // blocking-capable (never advisory) — freezing above is the blocking proof.
+  assert.equal(validation.advisoryFingerprints.includes("widget-placeholder-not-covered"), false);
+});
+
+test("NOT-1939: evidence behind an [operator] criterion is advisory, never frozen", () => {
+  const operatorEvidence = {
+    fingerprint: "real-app-operator-evidence-missing",
+    severity: "blocking",
+    title: "Evidence from the real running app required",
+    rationale: "Show the widget working in the real app.",
+    criterionRef: OPERATOR_CRITERION,
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: reviewResult({ findings: [operatorEvidence] }) }],
+    TRACE_CTX
+  );
+  assert.deepEqual(frozen.blockers, [], "the operator_verification gate owns [operator] evidence");
 });

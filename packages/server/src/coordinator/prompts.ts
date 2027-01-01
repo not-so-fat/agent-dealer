@@ -31,12 +31,14 @@ import {
 } from "./verification-receipt.js";
 import {
   formatOperatorCriteria,
+  hasCiTag,
+  hasTrailingOperatorTag,
   type OperatorAttestation,
   type OperatorCriterion,
 } from "./operator-criteria.js";
 import type { ReviewerVisualEvidenceInput, TackVisualPromptInput } from "./reviewer-visual-evidence.js";
 import { redactCoordinatorLocalPaths } from "./coordinator-local-paths.js";
-import type { FrozenBlocker } from "./reviewer-result.js";
+import type { BlockingTraceContext, FrozenBlocker } from "./reviewer-result.js";
 import { REVIEW_READ_CHUNK_LINES } from "./review-scope.js";
 
 export interface TaskSnapshot {
@@ -833,6 +835,94 @@ export function redFirstGateApplies(
   return contract?.executionMode === "feature" || contract?.executionMode === "bug fix";
 }
 
+/**
+ * NOT-1939: the frozen criterion texts a blocking finding may cite in
+ * `criterionRef` — the structured contract's criteria when the snapshot
+ * carries one (authoritative), else the top-level checkbox lines of the
+ * frozen acceptance-criteria text, tags included. One home for the parsing:
+ * the prompt trace list, the verdict follow-up, and the coordinator's
+ * trace context all read the same frozen list.
+ */
+export function frozenCriterionTexts(snapshot: {
+  acceptanceCriteria: string;
+  executionContract?: ExecutionContractV1 | null;
+}): string[] {
+  const contractCriteria = snapshot.executionContract?.acceptanceCriteria ?? [];
+  if (contractCriteria.length > 0) {
+    return contractCriteria.map((criterion) => criterion.text.trim()).filter(Boolean);
+  }
+  const texts: string[] = [];
+  for (const line of snapshot.acceptanceCriteria.split("\n")) {
+    const match = line.match(/^[-*]\s*\[[ xX]?\]\s*(.*)$/);
+    const text = match?.[1]?.trim();
+    if (text) texts.push(text);
+  }
+  return texts;
+}
+
+/**
+ * NOT-1939: the coordinator's trace context for one issue, from the frozen
+ * snapshot plus caller-known gate facts. `ciGateRequired` is true only when
+ * the snapshot carries `[ci]` criteria; the visual flag stays unset here —
+ * only the reviewer effect knows the effective requirement for the head.
+ */
+export function blockingTraceContextForSnapshot(
+  snapshot: {
+    acceptanceCriteria: string;
+    executionContract?: ExecutionContractV1 | null;
+  },
+  opts: { visualReviewRequired?: boolean } = {}
+): BlockingTraceContext {
+  const criteria = frozenCriterionTexts(snapshot);
+  return {
+    criteria,
+    ...(opts.visualReviewRequired !== undefined ? { visualReviewRequired: opts.visualReviewRequired } : {}),
+    redFirstGateApplies: redFirstGateApplies(snapshot.executionContract),
+    ciGateRequired: criteria.some((text) => hasCiTag(text)),
+  };
+}
+
+/**
+ * NOT-1939: the trace rules rendered identically in the initial reviewer
+ * prompt, the retry prompt (round > 1), and the verdict follow-up: a
+ * blocking finding must cite a frozen `[agent]` criterion by its exact
+ * text (`criterionRef`), demonstrate a regression, or name an applicable
+ * Dealer gate. Evidence the frozen criteria do not require — and evidence
+ * behind `[operator]`/`[ci]` criteria, which Dealer's gates own — is
+ * advice (`non_blocking`), and when visual review is not required missing
+ * rendered evidence is `visual QA: not run` advice, never a blocker.
+ */
+export function blockingTraceLines(
+  visualReviewRequired: boolean | undefined,
+  criteria: readonly string[] | undefined
+): string[] {
+  const lines: string[] = [];
+  if (criteria?.length) {
+    lines.push(`Frozen criteria a blocking finding may cite in "criterionRef" (exact text, copied verbatim):`);
+    for (const criterion of criteria) {
+      const owner = hasTrailingOperatorTag(criterion)
+        ? "an [operator] criterion — the operator_verification gate owns its evidence, so a request for it is advice only"
+        : hasCiTag(criterion)
+          ? "a [ci] criterion — the CI gate owns its evidence, so a request for it is advice only"
+          : "a Builder-satisfiable criterion — a blocking finding may cite it";
+      lines.push(`- \`${redactCoordinatorLocalPaths(criterion)}\` — ${owner}`);
+    }
+  }
+  lines.push(
+    `- A "blocking" finding must trace to exactly one of: (1) a frozen acceptance criterion the Builder can satisfy ([agent]), cited by setting "criterionRef" to that criterion's exact text; (2) a demonstrated regression ("basis":"regression" with "diffEvidence" and "failedBehavior"); or (3) an unmet Dealer mandatory gate ("basis":"mandatory_gate" with "contractGate" naming the gate exactly: "red-first", "required-visual-review", or "required-ci-checks"). A blocking finding tracing to none of these — including a request for evidence the frozen criteria do not require, and evidence behind an [operator] or [ci] criterion (Dealer's operator_verification and CI gates own those) — is advice: keep it visible as "non_blocking", never "blocking".`
+  );
+  if (visualReviewRequired === false) {
+    lines.push(
+      `- Dealer visual review is NOT required for this head: missing rendered/screenshot evidence is advice only — record \`visual QA: not run\` in "evidenceAssessment" and add NO "blocking" finding for it; keep any such request "non_blocking".`
+    );
+  } else if (visualReviewRequired === undefined) {
+    lines.push(
+      `- When Dealer visual review is not required for this head, missing rendered evidence is reported as \`visual QA: not run\` in "evidenceAssessment" with no blocking finding — it is advice ("non_blocking"), never a blocker.`
+    );
+  }
+  return lines;
+}
+
 /** NOT-1251: the test file an entry proves — canonical entries record
  * `<test file>::<test name>`; a bare name without `::` is its own file part. */
 function redFirstTestFile(test: string): string {
@@ -961,7 +1051,7 @@ function redFirstProofSection(
  * requests — every turn asks for exactly the same shape.
  */
 export const REVIEWER_VERDICT_SCHEMA =
-  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0,"basis":"regression"|"mandatory_gate","diffEvidence":"...","failedBehavior":"...","contractGate":"..."}],"frozenDispositions":[{"fingerprint":"...","disposition":"resolved"|"unresolved","evidence":"...","failedBehavior":"..."}],"risks":["..."],"productScopeQuestion":"..."}';
+  '{"verdict":"approved"|"changes_requested"|"escalated","baseSha":"...","headSha":"...","acceptanceCriteriaAssessment":"...","evidenceAssessment":"...","exitPredicateAssessment":"...","findings":[{"fingerprint":"stable-slug","severity":"blocking"|"non_blocking","title":"...","rationale":"...","file":"...","line":0,"basis":"regression"|"mandatory_gate","diffEvidence":"...","failedBehavior":"...","contractGate":"...","criterionRef":"..."}],"frozenDispositions":[{"fingerprint":"...","disposition":"resolved"|"unresolved","evidence":"...","failedBehavior":"..."}],"risks":["..."],"productScopeQuestion":"..."}';
 
 const REVIEWER_RESULT_SHAPE = REVIEWER_VERDICT_SCHEMA;
 
@@ -991,14 +1081,14 @@ export function frozenBlockersSection(
   lines.push(
     ``,
     `For EVERY frozen blocker above, set exactly one entry in "frozenDispositions" with a non-empty "evidence": "resolved" only when this head demonstrably fixes it (cite the behavior/test you checked), or "unresolved" with "failedBehavior" naming the behavior that still fails at this head. A repeated slug alone proves nothing — re-listing a frozen fingerprint without that evidence is not a blocker.`,
-    `A new blocking finding may block only when it is a demonstrated regression introduced by the repair ("basis":"regression" with "diffEvidence" citing the repair diff and "failedBehavior" naming what now fails) or an unmet mandatory contract gate ("basis":"mandatory_gate" with "contractGate"). Any other late suggestion — including a request to undo a frozen fix without that regression evidence — is advisory: keep it visible as a "non_blocking" finding, never "blocking".`,
+    `A new blocking finding may block only when it is a demonstrated regression introduced by the repair ("basis":"regression" with "diffEvidence" citing the repair diff and "failedBehavior" naming what now fails), a frozen [agent] criterion cited by its exact text in "criterionRef", or an unmet mandatory Dealer gate ("basis":"mandatory_gate" with "contractGate" naming "red-first", "required-visual-review", or "required-ci-checks"). Any other late suggestion — including a request to undo a frozen fix without that regression evidence, evidence the frozen criteria do not require, or evidence behind an [operator]/[ci] criterion — is advisory: keep it visible as a "non_blocking" finding, never "blocking".`,
     `Approve only with explicit valid approval on the current base/head: every frozen blocker dispositioned "resolved" with evidence and no blocking finding.`,
     ``
   );
   return lines;
 }
 
-function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired = false, redFirstGate = false, frozen: readonly FrozenBlocker[] | null | undefined = undefined): string[] {
+function reviewerContractSection(baseSha: string, headSha: string, visualReviewRequired: boolean | undefined = false, redFirstGate = false, frozen: readonly FrozenBlocker[] | null | undefined = undefined, criteria: readonly string[] | undefined = undefined): string[] {
   // Verdict table matches docs/PRD_ISSUE_COORDINATION.md §6.4 / design NOT-150 — do not drift.
   return [
     `## Required final JSON block`,
@@ -1019,9 +1109,12 @@ function reviewerContractSection(baseSha: string, headSha: string, visualReviewR
     ...(frozen?.length
       ? [
           `- Frozen blockers (see "## Frozen blocking findings" above): disposition EVERY frozen fingerprint exactly once in "frozenDispositions" with evidence; "unresolved" requires "failedBehavior". A repeated slug alone proves nothing.`,
-          `- New blockers block only as "basis":"regression" (with "diffEvidence" + "failedBehavior") or "basis":"mandatory_gate" (with "contractGate"); every other late suggestion stays visible as advisory "non_blocking".`,
+          `- New blockers block only as "basis":"regression" (with "diffEvidence" + "failedBehavior"), a frozen [agent] criterion cited in "criterionRef", or "basis":"mandatory_gate" (with "contractGate" naming "red-first", "required-visual-review", or "required-ci-checks"); every other late suggestion stays visible as advisory "non_blocking".`,
         ]
       : []),
+    // NOT-1939: the trace every blocking finding must cite, on the initial,
+    // retry, and follow-up prompts alike.
+    ...blockingTraceLines(visualReviewRequired, criteria),
     `- "changes_requested": any "blocking" finding a coding pass can address.`,
     `- "escalated": only when acceptance criteria / product scope are ambiguous, contradictory, or need a human product call — not ordinary code defects, not "diff too large". You MUST set non-empty "productScopeQuestion"; omit the field otherwise.`,
     // NOT-1087: the UI visual-review gate rides with the verdict rules. Only
@@ -1621,7 +1714,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
   if (input.correctedVerdict) {
     parts.push(
       `## Corrected verdict request`,
-      `Your previous verdict on this same head was contradictory against the frozen findings above (missing dispositions, a stale SHA, or an unsupported blocker). This is the one corrected-verdict request on the same head: keep every late suggestion advisory unless it carries regression or mandatory-gate evidence, and return one valid verdict in the exact schema below.`,
+      `Your previous verdict on this same head was contradictory against the frozen findings above (missing dispositions, a stale SHA, or an unsupported blocker). This is the one corrected-verdict request on the same head: keep every late suggestion advisory unless it traces to a frozen [agent] criterion ("criterionRef"), carries regression evidence, or names an applicable mandatory Dealer gate, and return one valid verdict in the exact schema below.`,
       ``
     );
   }
@@ -1670,7 +1763,7 @@ export function buildReviewerPrompt(input: ReviewerPromptInput): string {
       `End your turn with the JSON verdict described below — prose alone is not a verdict and the coordinator will ask once for the missing verdict.`
     );
   }
-  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract), input.frozenBlockers));
+  parts.push(``, ...reviewerContractSection(input.baseSha, input.headSha, visualReview.required, redFirstGateApplies(input.taskSnapshot.executionContract), input.frozenBlockers, frozenCriterionTexts(input.taskSnapshot)));
 
   return parts.join("\n");
 }

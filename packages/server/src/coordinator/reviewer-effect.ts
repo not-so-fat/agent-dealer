@@ -27,7 +27,7 @@ import type { EffectContext } from "./effect-registry.js";
 import { REVIEWER_NO_VERDICT_REASON, type ReviewerOutcome } from "./routing.js";
 import { getTaskSnapshot } from "./commands.js";
 import { listOperatorAttestations, operatorCriteriaForSnapshot } from "./operator-criteria.js";
-import { buildReviewerPrompt, frozenBlockersSection, redFirstGateApplies, REVIEWER_VERDICT_SCHEMA, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
+import { buildReviewerPrompt, blockingTraceContextForSnapshot, blockingTraceLines, frozenBlockersSection, redFirstGateApplies, REVIEWER_VERDICT_SCHEMA, reviewerVisualReviewRequirement, type ReviewerVisualReviewRequirement } from "./prompts.js";
 import {
   cleanupStagedVisualArtifacts,
   collectStagedVisualInputFiles,
@@ -63,6 +63,7 @@ import {
   incompleteReviewReason,
   parseReviewerResult,
   normalizeReviewerResult,
+  demoteUntracedBlockingFindings,
   REVIEWER_CONTRADICTORY_VERDICT_REASON,
   validateFrozenReview,
   ReviewerResult as ReviewerResultSchema,
@@ -672,6 +673,10 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
   lastReviewedSha?: string | null;
   /** NOT-1901: when set, this follow-up is the corrected-verdict request and names why the prior verdict was rejected. */
   correctionReason?: string;
+  /** NOT-1939: frozen criterion texts a blocking finding may cite in "criterionRef" (same list as the initial prompt). */
+  frozenCriteria?: readonly string[];
+  /** NOT-1939: effective required-visual-review flag for this head. */
+  visualReviewRequired?: boolean;
 }): string {
   const prior = opts.priorTranscript.slice(-6000);
   const lines = [
@@ -685,6 +690,10 @@ export function buildReviewerVerdictFollowUpPrompt(opts: {
     REVIEWER_VERDICT_SCHEMA,
     `Reply with the JSON verdict only.`,
   ];
+  // NOT-1939: the same trace rules as the initial/retry prompts — a blocking
+  // finding must cite a frozen [agent] criterion, a regression, or a named
+  // Dealer gate; untraced evidence requests stay non_blocking advice.
+  lines.push(``, ...blockingTraceLines(opts.visualReviewRequired, opts.frozenCriteria));
   if (opts.frozenBlockers?.length) {
     lines.push(``, ...frozenBlockersSection(opts.frozenBlockers, opts.lastReviewedSha));
   }
@@ -1024,7 +1033,14 @@ async function runReviewerEffectInner(
     // NOT-1901: recover the frozen first-blocking set from this instance's
     // persisted reviews — identical after a restart or a reviewer change,
     // and untouched by any invalid response (never persisted as a review).
-    const frozenState = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id);
+    // NOT-1939: the trace context (frozen criteria + applicable Dealer
+    // gates, visual flag from the effective requirement above) demotes
+    // evidence-beyond-criteria requests before the freeze recovers, so a
+    // persisted untraced visual blocker never re-freezes.
+    const traceCtx = blockingTraceContextForSnapshot(taskSnapshot, {
+      visualReviewRequired: visualReview?.required === true,
+    });
+    const frozenState = frozenStateFromEvents(listWorkflowEventsForIssue(issue.id), instance.id, traceCtx);
     const guidance = guidanceForNextSession(issue.id, sessionId);
     // NOT-314: the frozen snapshot's operator criteria — the reviewer must not
     // treat missing operator evidence as a defect (Dealer gates the merge), but
@@ -1424,6 +1440,8 @@ async function runReviewerEffectInner(
             priorTranscript: spawned.transcript,
             frozenBlockers: frozenState.blockers.length ? frozenState.blockers : undefined,
             lastReviewedSha: frozenState.lastReviewedSha,
+            frozenCriteria: traceCtx.criteria,
+            visualReviewRequired: traceCtx.visualReviewRequired,
           }),
           logPath: followUpLogPath,
           runnerJobId: null,
@@ -1505,7 +1523,7 @@ async function runReviewerEffectInner(
       (staleSha ||
         (!incompleteReviewReason(parsed) && normalizeReviewerResult(parsed).verdict !== "escalated"))
     ) {
-      const validation = validateFrozenReview(parsed, frozenState.blockers, { baseSha, headSha });
+      const validation = validateFrozenReview(parsed, frozenState.blockers, { baseSha, headSha }, traceCtx);
       if (!validation.valid) {
         const correctionReason = validation.reasons.join("; ");
         const correctedLogPath = reviewerSessionLogPath(`${sessionId}-corrected-verdict`);
@@ -1521,6 +1539,8 @@ async function runReviewerEffectInner(
               frozenBlockers: frozenState.blockers,
               lastReviewedSha: frozenState.lastReviewedSha,
               correctionReason,
+              frozenCriteria: traceCtx.criteria,
+              visualReviewRequired: traceCtx.visualReviewRequired,
             }),
             logPath: correctedLogPath,
             runnerJobId: null,
@@ -1567,7 +1587,7 @@ async function runReviewerEffectInner(
           corrected.headSha === headSha &&
           !incompleteReviewReason(corrected) &&
           (normalizeReviewerResult(corrected).verdict === "escalated" ||
-            validateFrozenReview(corrected, frozenState.blockers, { baseSha, headSha }).valid);
+            validateFrozenReview(corrected, frozenState.blockers, { baseSha, headSha }, traceCtx).valid);
         if (!correctedValid) {
           await bestEffortRemove(repoPath, worktreePath);
           return {
@@ -1582,7 +1602,15 @@ async function runReviewerEffectInner(
     // Normalization happens only now, after the raw verdict has passed the
     // frozen-set check: a valid approval carries no blocking finding and a
     // valid changes_requested already names its legitimate blockers.
-    result = normalizeReviewerResult(parsed);
+    // NOT-1939: demote untraced evidence requests before normalization so
+    // the published/persisted verdict records them non_blocking and an
+    // otherwise-approved review ends approved with no developer round.
+    // Frozen fingerprints stay exempt — their dispositions decide.
+    result = normalizeReviewerResult(
+      demoteUntracedBlockingFindings(parsed, traceCtx, {
+        exemptFingerprints: frozenState.blockers.map((b) => b.fingerprint),
+      })
+    );
 
     // NOT-1087 operator round: the post-verdict hold/judged record used to
     // persist here, BEFORE publication ownership was resolved — a losing

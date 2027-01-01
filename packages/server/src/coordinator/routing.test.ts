@@ -2112,3 +2112,92 @@ test("NOT-1901: stale SHA and missing dispositions are rejected; a valid approva
   assert.equal(falseRoute.next, "retry_reviewer");
   assert.equal(falseRoute.correctedVerdict, true);
 });
+
+// --- NOT-1939: evidence beyond the frozen criteria is advice, not a blocker ---
+
+const NOT1939_AGENT_CRITERION = "Fixture tests cover the widget placeholder [agent]";
+const NOT1939_OPERATOR_CRITERION = "Operator confirms the widget in the real app [operator]";
+const NOT1939_TRACE_CTX = {
+  criteria: [NOT1939_AGENT_CRITERION, NOT1939_OPERATOR_CRITERION],
+  visualReviewRequired: false,
+  redFirstGateApplies: true,
+  ciGateRequired: false,
+};
+
+function tracedLimits(overrides: Record<string, unknown> = {}): RouteLimits {
+  return { ...REVIEW_ROUNDS_LEFT, blockingTraceContext: NOT1939_TRACE_CTX, ...overrides } as unknown as RouteLimits;
+}
+
+test("NOT-1939 replay: the only blocking finding asks for screenshots the frozen [agent] criteria do not require — approved, zero developer rounds", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const demote = mod.demoteUntracedBlockingFindings as
+    | ((result: unknown, ctx: unknown) => { verdict: string; findings: Array<{ fingerprint: string; severity: string }> })
+    | undefined;
+  assert.equal(typeof demote, "function", "a verdict-path demotion for untraced evidence requests exists");
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "orca-sessions-visual-evidence-missing",
+      severity: "blocking",
+      title: "Real rendered Orca / Sessions screenshots required",
+      rationale: "Attach screenshots of the running Sessions screen; fixture tests are not enough.",
+    }],
+  });
+  if (demote) {
+    const demoted = demote((outcome as { result: unknown }).result, NOT1939_TRACE_CTX);
+    assert.equal(demoted.findings[0]?.severity, "non_blocking", "the screenshot request is recorded non_blocking");
+    assert.equal(demoted.verdict, "approved", "with no traced blocker left the verdict is approved");
+  }
+  assert.deepEqual(routeReviewerOutcome(outcome, tracedLimits(), PINNED_HEAD), { next: "final_review" },
+    "no developer round starts and the review ends approved");
+});
+
+test("NOT-1939: evidence behind an [operator] criterion is advisory — no developer round, operator hold source intact", async () => {
+  const mod = (await import("./reviewer-result.js")) as unknown as Record<string, unknown>;
+  const demote = mod.demoteUntracedBlockingFindings as
+    | ((result: unknown, ctx: unknown) => { verdict: string; findings: Array<{ fingerprint: string; severity: string }> })
+    | undefined;
+  assert.equal(typeof demote, "function", "a verdict-path demotion for untraced evidence requests exists");
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "real-app-operator-evidence-missing",
+      severity: "blocking",
+      title: "Evidence from the real running app required",
+      rationale: "Show the widget working in the real app.",
+      criterionRef: NOT1939_OPERATOR_CRITERION,
+    }],
+  });
+  if (demote) {
+    const demoted = demote((outcome as { result: unknown }).result, NOT1939_TRACE_CTX);
+    assert.equal(demoted.findings[0]?.severity, "non_blocking", "the [operator] evidence request is advisory");
+  }
+  assert.deepEqual(routeReviewerOutcome(outcome, tracedLimits(), PINNED_HEAD), { next: "final_review" },
+    "no developer round starts; the operator_verification gate downstream still holds the merge");
+});
+
+test("NOT-1939: a blocking finding tied to a failing frozen [agent] criterion still blocks", () => {
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "widget-placeholder-not-covered",
+      severity: "blocking",
+      title: "Placeholder behavior untested",
+      rationale: "No fixture test covers the empty-input placeholder the criterion requires.",
+      criterionRef: NOT1939_AGENT_CRITERION,
+    }],
+  });
+  assert.deepEqual(routeReviewerOutcome(outcome, tracedLimits(), PINNED_HEAD), { next: "retry_developer_with_findings" });
+});
+
+test("NOT-1939: a mandatory_gate naming the required visual-review gate still blocks when visual review is required", () => {
+  const outcome = frozenVerdict({
+    findings: [{
+      fingerprint: "visual-defect-375px",
+      severity: "blocking",
+      title: "Panel overflows at 375px",
+      rationale: "The rendered panel clips at the required 375px width.",
+      basis: "mandatory_gate",
+      contractGate: "required-visual-review",
+    }],
+  });
+  const limits = tracedLimits({ blockingTraceContext: { ...NOT1939_TRACE_CTX, visualReviewRequired: true } });
+  assert.deepEqual(routeReviewerOutcome(outcome, limits, PINNED_HEAD), { next: "retry_developer_with_findings" });
+});

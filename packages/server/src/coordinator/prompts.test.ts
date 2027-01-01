@@ -11,6 +11,7 @@ import {
   isVisualReviewChangedPath,
   reviewerVisualReviewRequirement,
 } from "./prompts.js";
+import { buildReviewerVerdictFollowUpPrompt } from "./reviewer-effect.js";
 import { capableDeveloperVisualQaPromptSection } from "./visual-qa.js";
 
 const taskSnapshot = {
@@ -1928,4 +1929,63 @@ test("NOT-1901: reviewer initial prompt carries the same verdict schema; round 1
   assert.match(prompt, /"frozenDispositions":\[\{"fingerprint":"\.\.\.","disposition":"resolved"\|"unresolved","evidence":"\.\.\.","failedBehavior":"\.\.\."\}\]/);
   assert.match(prompt, /"basis":"regression"\|"mandatory_gate","diffEvidence":"\.\.\.","failedBehavior":"\.\.\.","contractGate":"\.\.\."/);
   assert.doesNotMatch(prompt, /## Frozen blocking findings/);
+});
+
+// --- NOT-1939: the reviewer prompt names the trace a blocker must cite ---
+
+const NOT1939_CRITERIA = [
+  "Fixture tests cover the widget placeholder [agent]",
+  "Operator confirms the widget in the real app [operator]",
+];
+
+function assertNot1939TraceLines(prompt: string, label: string): void {
+  // The frozen criteria a blocking finding must cite are shown verbatim.
+  assert.match(prompt, /Fixture tests cover the widget placeholder \[agent\]/, `${label}: frozen [agent] criterion shown`);
+  assert.match(prompt, /"criterionRef"/, `${label}: criterionRef is in the verdict schema`);
+  assert.match(prompt, /exact text/i, `${label}: criterionRef names the criterion's exact text`);
+  // Dealer gates a mandatory_gate finding may name.
+  assert.match(prompt, /"red-first"/, `${label}: red-first gate named`);
+  assert.match(prompt, /"required-visual-review"/, `${label}: visual-review gate named`);
+  assert.match(prompt, /"required-ci-checks"/, `${label}: ci gate named`);
+  // Evidence beyond the frozen criteria is advice, and when visual review is
+  // not required missing rendered evidence is `visual QA: not run` advice.
+  assert.match(prompt, /visual QA: not run/, `${label}: visual QA not run line shown`);
+  assert.match(prompt, /NOT required/i, `${label}: visual review not required stated`);
+  assert.match(prompt, /"non_blocking"/, `${label}: untraced evidence stays non_blocking advice`);
+}
+
+test("NOT-1939: initial and retry reviewer prompts show the frozen criteria a blocker must cite", () => {
+  const snapshot = {
+    ...taskSnapshot,
+    acceptanceCriteria: NOT1939_CRITERIA.map((c) => `- [ ] ${c}`).join("\n"),
+  };
+  const notRequired = { required: false, visualChangedPaths: [], screenshotMention: false };
+  const initial = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: snapshot,
+    round: 1,
+    changedFiles: ["src/widget.ts"],
+    visualReviewRequirement: notRequired,
+  });
+  assertNot1939TraceLines(initial, "initial prompt");
+  const retry = buildReviewerPrompt({
+    ...reviewerBase,
+    taskSnapshot: snapshot,
+    round: 2,
+    changedFiles: ["src/widget.ts"],
+    visualReviewRequirement: notRequired,
+  });
+  assertNot1939TraceLines(retry, "retry prompt");
+});
+
+test("NOT-1939: the verdict follow-up prompt shows the same trace rules", () => {
+  const prompt = buildReviewerVerdictFollowUpPrompt({
+    baseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    priorTranscript: "previous turn output",
+    frozenCriteria: NOT1939_CRITERIA,
+    visualReviewRequired: false,
+  });
+  assertNot1939TraceLines(prompt, "follow-up prompt");
+  assert.match(prompt, /"criterionRef":"\.\.\."/, "follow-up prompt reuses the verdict schema with criterionRef");
 });
