@@ -3,8 +3,9 @@
 // NOT-1950: the one ticket-source contract workflow code talks to. Callers
 // ask the issue's source for a linking decision instead of naming a tracker
 // ("linear" / "external"). Only members with a caller in this ticket live
-// here; later tickets in the series add theirs (readState/markDone,
-// blockers, read) when a caller exists — an unused member cannot be checked.
+// here; later tickets in the series add theirs (blockers, read) when a
+// caller exists — an unused member cannot be checked. NOT-1951 added
+// readState/markDone for the after-merge check.
 
 /** The tracker-linked ticket a {@link TicketSource.link} decision is made for. */
 export interface TicketLinkTicket {
@@ -45,6 +46,33 @@ export interface TicketSource {
    * and the closing line its PR body must end with (or `null` for none).
    */
   link(ticket: TicketLinkTicket, pass: TicketLinkPass): TicketLink;
+  /**
+   * Light state read used only by the after-merge check — a separate read
+   * from any ticket-text read, because the check needs the state category
+   * and the tracker's linked URLs. `null` when the ticket is not there.
+   * `context` is an opaque carry-over the source may hand back to
+   * `markDone` (e.g. the team a completed-state lookup needs), so the
+   * fallback write never re-reads the ticket to learn it.
+   */
+  readState?(id: string): Promise<{
+    label: string;
+    url: string | null;
+    state: {
+      name: string;
+      category: "backlog" | "unstarted" | "started" | "completed" | "canceled";
+    };
+    linkedUrls: string[];
+    context?: unknown;
+  } | null>;
+  /**
+   * The one fallback write after merge: move the ticket to the source's
+   * completed state and post `comment`. A refusal is data, not an
+   * exception — `reason` is the exact outcome string the caller records.
+   */
+  markDone?(
+    id: string,
+    input: { label: string; comment: string; context?: unknown }
+  ): Promise<{ written: true } | { written: false; reason: string }>;
 }
 
 export type TicketSourceErrorCode =
