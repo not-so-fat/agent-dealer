@@ -53,13 +53,20 @@ export interface TicketSource {
    * `context` is an opaque carry-over the source may hand back to
    * `markDone` (e.g. the team a completed-state lookup needs), so the
    * fallback write never re-reads the ticket to learn it.
+   *
+   * `label`, `state.name` and `state.category` are the tracker's raw
+   * observed values, verbatim — `null` when the tracker returned none,
+   * never coerced to a default or a neighbouring category. The check
+   * stores them in artifacts/evidence and quotes them in its notice, and
+   * decides staleness by comparing case-insensitively at decision time.
+   * Normalizing here would silently rewrite those stored values.
    */
   readState?(id: string): Promise<{
-    label: string;
+    label: string | null;
     url: string | null;
     state: {
-      name: string;
-      category: "backlog" | "unstarted" | "started" | "completed" | "canceled";
+      name: string | null;
+      category: string | null;
     };
     linkedUrls: string[];
     context?: unknown;

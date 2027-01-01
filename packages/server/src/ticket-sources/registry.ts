@@ -92,17 +92,20 @@ const linearTicketSource: TicketSource = {
       } | null;
     };
     if (!data.issue) throw new Error(`Linear issue not found: ${id}`);
-    const rawType = (data.issue.state?.type ?? "").toLowerCase();
-    const categories = ["backlog", "unstarted", "started", "completed", "canceled"] as const;
-    const category = (categories as readonly string[]).includes(rawType)
-      ? (rawType as (typeof categories)[number])
-      : rawType === ""
-        ? "unstarted"
-        : "started";
+    // Raw observed values, exactly as the pre-contract reader returned them:
+    // a missing state type stays `null` and an unfamiliar or differently
+    // cased type stays verbatim. The verifier stores these in artifacts and
+    // stale-action evidence and quotes the type in its notice, so coercing
+    // missing → "unstarted" or unknown → "started" (or lowercasing) would
+    // rewrite stored values in a pure refactor. Staleness is decided by the
+    // verifier's case-insensitive comparison, not by normalizing here.
     return {
-      label: data.issue.identifier ?? "",
+      label: data.issue.identifier ?? null,
       url: data.issue.url ?? null,
-      state: { name: data.issue.state?.name ?? "", category },
+      state: {
+        name: data.issue.state?.name ?? null,
+        category: data.issue.state?.type ?? null,
+      },
       linkedUrls: (data.issue.attachments?.nodes ?? [])
         .map((n) => n?.url)
         .filter((u): u is string => typeof u === "string" && u.length > 0),

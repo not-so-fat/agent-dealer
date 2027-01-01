@@ -217,7 +217,10 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
         read = {
           label: state.label,
           url: state.url,
-          stateName: state.state.name || null,
+          // Verbatim: the raw observed name/type are stored in the artifact
+          // reads, the stale-action evidence and the notice text exactly as
+          // the source returned them (null stays null, "" stays "").
+          stateName: state.state.name,
           stateType: state.state.category,
           linkedUrls: state.linkedUrls,
           context: state.context,
@@ -232,7 +235,7 @@ async function verifyLinearPostMergeInner(issueId: string): Promise<LinearPostMe
     }
   }
 
-  const identifier = observation?.label || issue.externalLabel || linearId;
+  const identifier = observation?.label ?? issue.externalLabel ?? linearId;
   const reads = observation
     ? {
         stateName: observation.stateName,
