@@ -260,6 +260,36 @@ export function isEvidenceRequestFinding(f: ReviewerFinding): boolean {
 }
 
 /**
+ * NOT-1939 repair round 4: the evidence kinds a text asks for or requires.
+ * Specific kinds (visual, run-produced) must match specifically; a bare
+ * generic "evidence/proof" ask is satisfied by any kind the criterion
+ * itself requires.
+ */
+function evidenceKindsOf(text: string): Set<"visual" | "run" | "evidence"> {
+  const kinds = new Set<"visual" | "run" | "evidence">();
+  if (EVIDENCE_NOUN_RE.test(text)) kinds.add("visual");
+  if (RUN_ARTIFACT_RE.test(text)) kinds.add("run");
+  if (EVIDENCE_ARTIFACT_RE.test(text)) kinds.add("evidence");
+  return kinds;
+}
+
+/**
+ * NOT-1939 repair round 4: an exact criterion cite traces an evidence
+ * request only when the cited criterion itself requires that evidence.
+ * A finding asking for "real rendered Orca screenshots" beside an exact
+ * cite of a fixture-test criterion demands evidence the criterion never
+ * required — the cite is accurate but the demand is unrelated, so the
+ * finding is advice, exactly as if it were uncited.
+ */
+function criterionRequiresRequestedEvidence(criterion: string, f: ReviewerFinding): boolean {
+  const needed = evidenceKindsOf(`${f.fingerprint} ${f.title} ${f.rationale}`);
+  const offered = evidenceKindsOf(criterion);
+  const specific = [...needed].filter((kind) => kind !== "evidence");
+  if (specific.length > 0) return specific.every((kind) => offered.has(kind));
+  return offered.size > 0;
+}
+
+/**
  * NOT-1939: true when a blocking finding traces to a frozen `[agent]` (or
  * untagged) criterion the Builder can satisfy, a demonstrated regression,
  * or a Dealer-computed gate that actually applies (red-first, required
@@ -279,11 +309,17 @@ export function isTracedBlockingFinding(f: ReviewerFinding, context: BlockingTra
     : context.acceptanceCriteria
       ? frozenCriteriaFromSnapshot({ acceptanceCriteria: context.acceptanceCriteria })
       : undefined;
+  const tracedByCriterion = (matched: string): boolean => {
+    const tag = criterionTagOf(matched);
+    if (tag === "ci" || tag === "operator") return false;
+    // Repair round 4: an evidence request traces only when the cited
+    // criterion itself requires that evidence (see above).
+    return !(isEvidenceRequestFinding(f) && !criterionRequiresRequestedEvidence(matched, f));
+  };
   if (f.criterionRef?.trim()) {
     const matched = matchFrozenCriterion(f.criterionRef, criteria);
     if (!matched) return false;
-    const tag = criterionTagOf(matched);
-    return tag !== "ci" && tag !== "operator";
+    return tracedByCriterion(matched);
   }
   if (f.basis === "mandatory_gate") {
     const gate = recognizedDealerGate(f.contractGate);
@@ -294,10 +330,7 @@ export function isTracedBlockingFinding(f: ReviewerFinding, context: BlockingTra
     // criterionRef does; anything else is free text naming no gate.
     if (f.contractGate?.trim()) {
       const matched = matchFrozenCriterion(f.contractGate, criteria);
-      if (matched) {
-        const tag = criterionTagOf(matched);
-        return tag !== "ci" && tag !== "operator";
-      }
+      if (matched) return tracedByCriterion(matched);
     }
     return false;
   }

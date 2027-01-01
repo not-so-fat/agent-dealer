@@ -230,6 +230,25 @@ test("NOT-1939 repair: a criterionRef that appends another demand to a frozen cr
   assert.deepEqual(frozen.blockers, []);
 });
 
+test("NOT-1939 repair round 4: an exact criterionRef does not trace an unrelated screenshot demand in the finding", () => {
+  const unrelated = {
+    fingerprint: "real-rendered-orca-screenshots",
+    severity: "blocking" as const,
+    title: "Provide real rendered Orca screenshots",
+    rationale: "Provide real rendered app screenshots of the Sessions screen; the frozen fixture tests require none.",
+    criterionRef: AGENT_CRITERION,
+  };
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: resultWith({ findings: [unrelated] }) }],
+    TRACE
+  );
+  assert.deepEqual(frozen.blockers, []);
+  const validation = validateFrozenReview(resultWith({ findings: [unrelated] }), [], {}, TRACE);
+  assert.equal(validation.valid, true, validation.reasons.join("; "));
+  assert.deepEqual(validation.legitimateBlockingFingerprints, []);
+  assert.ok(validation.advisoryFingerprints.includes("real-rendered-orca-screenshots"));
+});
+
 test("NOT-1939 repair: a mandatory_gate contractGate that appends a demand to a frozen criterion traces nothing", () => {
   const appendedGate = {
     fingerprint: "gate-plus-screenshots",

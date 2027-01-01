@@ -2209,6 +2209,23 @@ test("NOT-1939 repair: a criterionRef appending a screenshot demand to a frozen 
     "approved outcome with zero further developer rounds");
 });
 
+test("NOT-1939 repair round 4: an exact criterionRef paired with an unrelated screenshot demand starts no developer round", () => {
+  const outcome = not1939Verdict([{
+    fingerprint: "real-rendered-orca-screenshots",
+    severity: "blocking",
+    title: "Provide real rendered Orca screenshots",
+    rationale: "Provide real rendered app screenshots of the Sessions screen; the frozen fixture tests require none.",
+    criterionRef: NOT1939_AGENT_CRITERION,
+  }]);
+  const frozen = deriveFrozenBlockersFromReviews(
+    [{ round: 1, result: (outcome as { result: ReviewerResult }).result }],
+    NOT1939_TRACE
+  );
+  assert.deepEqual(frozen.blockers, [], "the exact cite does not freeze an unrelated evidence demand");
+  assert.deepEqual(routeReviewerOutcome(outcome, not1939Limits(), PINNED_HEAD), { next: "final_review" },
+    "approved outcome with zero further developer rounds");
+});
+
 test("NOT-1939: an evidence request behind an [operator] criterion is advisory and starts no developer round; the operator gate still holds", async () => {
   const outcome = not1939Verdict([{
     fingerprint: "operator-evidence-missing",

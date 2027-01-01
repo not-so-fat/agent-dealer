@@ -1952,6 +1952,7 @@ test("NOT-1939: initial and retry reviewer prompts show frozen criteria to cite 
     assert.match(prompt, /visual QA: not run/);
     assert.match(prompt, /non_blocking/);
     assert.match(prompt, /missing rendered evidence is advice/i);
+    assert.match(prompt, /does not trace an evidence request that criterion does not require/);
   }
 });
 
@@ -1970,4 +1971,5 @@ test("NOT-1939: verdict follow-up prompt shows frozen criteria to cite and visua
   assert.match(prompt, /Fixture tests replay the review-round routing shape/);
   assert.match(prompt, /visual QA: not run/);
   assert.match(prompt, /missing rendered evidence is advice/i);
+  assert.match(prompt, /does not trace an evidence request that criterion does not require/);
 });
