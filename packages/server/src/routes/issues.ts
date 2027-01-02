@@ -345,7 +345,9 @@ export async function registerIssueRoutes(app: FastifyInstance): Promise<void> {
         const source = ticketSourceFor("itsaplan");
         if (!source?.read) throw new TicketSourceError({ kind: "itsaplan", code: "not_configured" });
         const ticket = await source.read(label);
-        const omitted = (value: unknown) => typeof value !== "string" || value.trim() === "";
+        // Only a missing/non-string field counts as omitted: a supplied
+        // empty string is the caller's explicit value and is kept verbatim.
+        const omitted = (value: unknown) => typeof value !== "string";
         body = {
           ...rawBody,
           externalId: ticket.id,

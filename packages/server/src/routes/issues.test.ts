@@ -2852,3 +2852,272 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     await app.close();
   }
 });
+
+// NOT-1953 red-first rows (operator round): each block reaches its own
+// behavior's first assertion without depending on an earlier row's create —
+// payloads supply a title (no title-validation masking) and prerequisites
+// are seeded directly in the repository, so a pre-fix run fails at the
+// behavior under test, not on an earlier validation/route/missing-issue step.
+test("NOT-1953: a 401 refusal maps to unauthorized and creates nothing", async () => {
+  const SECRET = "test-itsaplan-secret";
+  const saved = {
+    AGENT_DEALER_TICKET_SOURCES: process.env.AGENT_DEALER_TICKET_SOURCES,
+    ITSAPLAN_API_KEY: process.env.ITSAPLAN_API_KEY,
+  };
+  const realFetch = globalThis.fetch;
+  let trackerCalls = 0;
+  globalThis.fetch = (async () => {
+    trackerCalls += 1;
+    return {
+      ok: false,
+      status: 401,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ error: "bad key" }),
+      json: async () => ({ error: "bad key" }),
+    };
+  }) as typeof fetch;
+  const app = await buildApp();
+  try {
+    process.env.AGENT_DEALER_TICKET_SOURCES = JSON.stringify({
+      itsaplan: { secretEnv: "ITSAPLAN_API_KEY", baseUrl: "https://plan.example.invalid/api" },
+    });
+    process.env.ITSAPLAN_API_KEY = SECRET;
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        source: "itsaplan",
+        externalLabel: "KEY-1",
+        title: "Supplied title",
+        description: "Supplied description",
+        repo: "acme/app",
+        baseBranch: "main",
+        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+      },
+    });
+    // Code is asserted before status: on pre-fix code the refusal mapping
+    // itself is absent, so this is the first failing assertion.
+    const body = res.json() as { code?: string; source?: string };
+    assert.equal(body.code, "unauthorized", "401 refusal maps to unauthorized");
+    assert.equal(body.source, "itsaplan", "401 refusal names the source");
+    assert.equal(res.statusCode, 503, "401 refusal answers 503");
+    assert.equal(listIssuesByExternalId("itsaplan", "10").length, 0, "401 refusal creates nothing");
+    assert.ok(trackerCalls > 0, "the tracker was actually asked");
+  } finally {
+    if (saved.AGENT_DEALER_TICKET_SOURCES === undefined) delete process.env.AGENT_DEALER_TICKET_SOURCES;
+    else process.env.AGENT_DEALER_TICKET_SOURCES = saved.AGENT_DEALER_TICKET_SOURCES;
+    if (saved.ITSAPLAN_API_KEY === undefined) delete process.env.ITSAPLAN_API_KEY;
+    else process.env.ITSAPLAN_API_KEY = saved.ITSAPLAN_API_KEY;
+    globalThis.fetch = realFetch;
+    await app.close();
+  }
+});
+
+test("NOT-1953: a supplied empty description is kept, not overwritten from the tracker", async () => {
+  const saved = {
+    AGENT_DEALER_TICKET_SOURCES: process.env.AGENT_DEALER_TICKET_SOURCES,
+    ITSAPLAN_API_KEY: process.env.ITSAPLAN_API_KEY,
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    text: async () =>
+      JSON.stringify({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
+    json: async () => ({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
+  })) as typeof fetch;
+  const app = await buildApp();
+  try {
+    process.env.AGENT_DEALER_TICKET_SOURCES = JSON.stringify({
+      itsaplan: { secretEnv: "ITSAPLAN_API_KEY", baseUrl: "https://plan.example.invalid/api" },
+    });
+    process.env.ITSAPLAN_API_KEY = "test-itsaplan-secret";
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        source: "itsaplan",
+        externalLabel: "KEY-1",
+        title: "Supplied title",
+        description: "",
+        repo: "acme/app",
+        baseBranch: "main",
+        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+      },
+    });
+    assert.equal(res.statusCode, 200, `empty-description create: ${res.body}`);
+    const created = res.json() as { description: string | null; title: string };
+    assert.equal(created.description, "", "a supplied empty description is kept verbatim");
+    assert.equal(created.title, "Supplied title", "a supplied title is kept");
+  } finally {
+    if (saved.AGENT_DEALER_TICKET_SOURCES === undefined) delete process.env.AGENT_DEALER_TICKET_SOURCES;
+    else process.env.AGENT_DEALER_TICKET_SOURCES = saved.AGENT_DEALER_TICKET_SOURCES;
+    if (saved.ITSAPLAN_API_KEY === undefined) delete process.env.ITSAPLAN_API_KEY;
+    else process.env.ITSAPLAN_API_KEY = saved.ITSAPLAN_API_KEY;
+    globalThis.fetch = realFetch;
+    await app.close();
+  }
+});
+
+test("NOT-1953: a second create for the same live ticket returns the existing issue", async () => {
+  const saved = {
+    AGENT_DEALER_TICKET_SOURCES: process.env.AGENT_DEALER_TICKET_SOURCES,
+    ITSAPLAN_API_KEY: process.env.ITSAPLAN_API_KEY,
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    text: async () =>
+      JSON.stringify({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
+    json: async () => ({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
+  })) as typeof fetch;
+  // Seed the live ticket directly (bypassing the create route), so this row
+  // reaches duplicate matching even when the route create itself is absent.
+  const seeded = createIssue({
+    title: "Seeded ticket",
+    description: "d",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    source: "external",
+    externalId: "10",
+    externalLabel: "KEY-1",
+  });
+  getDb().prepare(`UPDATE issues SET source = 'itsaplan' WHERE id = ?`).run(seeded.id);
+  const app = await buildApp();
+  try {
+    process.env.AGENT_DEALER_TICKET_SOURCES = JSON.stringify({
+      itsaplan: { secretEnv: "ITSAPLAN_API_KEY", baseUrl: "https://plan.example.invalid/api" },
+    });
+    process.env.ITSAPLAN_API_KEY = "test-itsaplan-secret";
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        source: "itsaplan",
+        externalLabel: "KEY-1",
+        title: "Supplied title",
+        repo: "acme/app",
+        baseBranch: "main",
+        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+      },
+    });
+    assert.equal(res.statusCode, 200, `duplicate itsaplan create returns the existing issue: ${res.body}`);
+    const body = res.json() as { id: string; created: boolean };
+    assert.equal(body.id, seeded.id, "duplicate matched by the stable id");
+    assert.equal(body.created, false, "duplicate reports created:false");
+    assert.equal(listIssuesByExternalId("itsaplan", "10").length, 1, "no duplicate row");
+  } finally {
+    if (saved.AGENT_DEALER_TICKET_SOURCES === undefined) delete process.env.AGENT_DEALER_TICKET_SOURCES;
+    else process.env.AGENT_DEALER_TICKET_SOURCES = saved.AGENT_DEALER_TICKET_SOURCES;
+    if (saved.ITSAPLAN_API_KEY === undefined) delete process.env.ITSAPLAN_API_KEY;
+    else process.env.ITSAPLAN_API_KEY = saved.ITSAPLAN_API_KEY;
+    globalThis.fetch = realFetch;
+    await app.close();
+  }
+});
+
+test("NOT-1953: a malformed setting lists itsaplan unconfigured and Linear still creates", async () => {
+  const saved = {
+    AGENT_DEALER_TICKET_SOURCES: process.env.AGENT_DEALER_TICKET_SOURCES,
+    ITSAPLAN_API_KEY: process.env.ITSAPLAN_API_KEY,
+  };
+  const linearConfiguredBefore = Boolean(process.env.LINEAR_API_KEY?.trim());
+  const app = await buildApp();
+  try {
+    process.env.AGENT_DEALER_TICKET_SOURCES = "{not json";
+    process.env.ITSAPLAN_API_KEY = "test-itsaplan-secret";
+    const res = await app.inject({ method: "GET", url: "/api/ticket-sources" });
+    const rows = (Array.isArray(res.json()) ? res.json() : []) as Array<{
+      kind: string;
+      configured: boolean;
+      reason?: string;
+    }>;
+    const itsa = rows.find((r) => r.kind === "itsaplan");
+    assert.ok(itsa, "malformed setting: itsaplan status row is listed");
+    assert.equal(itsa!.configured, false, "malformed setting: itsaplan not configured");
+    assert.equal(itsa!.reason, "invalid_setting", "malformed setting: itsaplan reason");
+    const lin = rows.find((r) => r.kind === "linear");
+    assert.equal(lin?.configured, linearConfiguredBefore, "malformed setting: linear unchanged");
+    const linRes = await app.inject({
+      method: "POST",
+      url: "/api/issues",
+      payload: {
+        title: "Linear under broken setting",
+        description: "d",
+        repo: "acme/app",
+        developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+        reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+        source: "linear",
+        externalId: "lin-broken-setting",
+        externalLabel: "LIN-1",
+      },
+    });
+    assert.equal(linRes.statusCode, 200, `malformed setting: Linear create still passes: ${linRes.body}`);
+  } finally {
+    if (saved.AGENT_DEALER_TICKET_SOURCES === undefined) delete process.env.AGENT_DEALER_TICKET_SOURCES;
+    else process.env.AGENT_DEALER_TICKET_SOURCES = saved.AGENT_DEALER_TICKET_SOURCES;
+    if (saved.ITSAPLAN_API_KEY === undefined) delete process.env.ITSAPLAN_API_KEY;
+    else process.env.ITSAPLAN_API_KEY = saved.ITSAPLAN_API_KEY;
+    await app.close();
+  }
+});
+
+test("NOT-1953: reload of an itsaplan issue is a clean skip with zero tracker calls", async () => {
+  const { blockersFor, setLinearBlockerFetcherForTests } = await import("../coordinator/dependencies.js");
+  const { realOperatorIntake } = await import("../coordinator/operator-intake.js");
+  const seeded = createIssue({
+    title: "Seeded ticket",
+    description: "d",
+    repo: "acme/app",
+    developerAgentId: BUILTIN_AGENT_CLAUDE_ID,
+    reviewerAgentId: BUILTIN_AGENT_CURSOR_ID,
+    source: "external",
+    externalId: "10",
+    externalLabel: "KEY-1",
+  });
+  getDb().prepare(`UPDATE issues SET source = 'itsaplan' WHERE id = ?`).run(seeded.id);
+  const realFetch = globalThis.fetch;
+  let trackerCalls = 0;
+  globalThis.fetch = (async () => {
+    trackerCalls += 1;
+    throw new Error("tracker fetch trapped");
+  }) as typeof fetch;
+  const app = await buildApp();
+  try {
+    const reloadRes = await app.inject({ method: "POST", url: `/api/issues/${seeded.id}/reload-source` });
+    assert.equal(reloadRes.statusCode, 200, `itsaplan reload is a clean skip: ${reloadRes.body}`);
+    assert.equal(getIssue(seeded.id)!.title, "Seeded ticket", "reload left the issue unchanged");
+    let blockerCalls = 0;
+    setLinearBlockerFetcherForTests(async () => {
+      blockerCalls += 1;
+      throw new Error("blocker fetch trapped");
+    });
+    try {
+      const snapshot = await blockersFor([getIssue(seeded.id)!]);
+      assert.equal(snapshot.size, 0, "itsaplan issue is not dependency-tracked");
+      assert.equal(blockerCalls, 0, "blockers skip itsaplan without a tracker call");
+    } finally {
+      setLinearBlockerFetcherForTests(null);
+    }
+    const { issueId: childId } = await realOperatorIntake.file({
+      parent: getIssue(seeded.id)!,
+      findingKey: "itsaplan-absence-follow-up",
+      proposal: { title: "Follow up", description: "", acceptanceCriteria: "- [ ] done" },
+      evidence: "evidence",
+      kind: "follow_up",
+      idempotencyKey: randomUUID(),
+    });
+    assert.equal(getIssue(childId)!.source, "agent", "follow-up child is Dealer-native");
+    assert.equal(trackerCalls, 0, "zero tracker calls across reload/blockers/follow-up");
+  } finally {
+    globalThis.fetch = realFetch;
+    await app.close();
+  }
+});
