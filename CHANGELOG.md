@@ -4,6 +4,20 @@ Releases ship as **git tags** (`vX.Y.Z`) and **`npm install -g agent-dealer`** /
 
 ## Unreleased
 
+## 1.15.0 — 2027-01-01
+
+One ticket-source contract, with It's a Plan as a new ticket source
+
+### Changes
+
+- NOT-1953: agent-dealer: It's a Plan ticket source — queue by key, link the PR, confirm Done after merge (#508)
+- NOT-1952: agent-dealer: Read declared blockers through the ticket source, isolated per source (#506)
+- NOT-1958: agent-dealer: Define hold, parked, closed unmerged and queued in CONTEXT.md (#507)
+- NOT-1951: agent-dealer: Run the after-merge ticket check through the ticket source (readState, markDone) (#505)
+- NOT-1950: agent-dealer: One ticket-source contract with a registry and link(); Linear and external unchanged (#504)
+- NOT-1939: agent-dealer: Keep reviewer requests for evidence the frozen criteria don't require as advice (#503)
+- Dealer: stop git 2.43 partial-clone gc deleting local commits in managed clones, and surface pre-push hook refusals on base-pin push (#500)
+
 ## 1.14.1 — 2027-01-01
 
 Bundle agent-runner 0.16.0 so Dealer can poll the deployed dispatcher
