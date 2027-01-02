@@ -2866,16 +2866,10 @@ test("NOT-1953: a 401 refusal maps to unauthorized and creates nothing", async (
   };
   const realFetch = globalThis.fetch;
   let trackerCalls = 0;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = async () => {
     trackerCalls += 1;
-    return {
-      ok: false,
-      status: 401,
-      headers: new Headers(),
-      text: async () => JSON.stringify({ error: "bad key" }),
-      json: async () => ({ error: "bad key" }),
-    };
-  }) as typeof fetch;
+    return Response.json({ error: "bad key" }, { status: 401 });
+  };
   const app = await buildApp();
   try {
     process.env.AGENT_DEALER_TICKET_SOURCES = JSON.stringify({
@@ -2920,14 +2914,8 @@ test("NOT-1953: a supplied empty description is kept, not overwritten from the t
     ITSAPLAN_API_KEY: process.env.ITSAPLAN_API_KEY,
   };
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (async () => ({
-    ok: true,
-    status: 200,
-    headers: new Headers(),
-    text: async () =>
-      JSON.stringify({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
-    json: async () => ({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
-  })) as typeof fetch;
+  globalThis.fetch = async () =>
+    Response.json({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" });
   const app = await buildApp();
   try {
     process.env.AGENT_DEALER_TICKET_SOURCES = JSON.stringify({
@@ -2968,14 +2956,8 @@ test("NOT-1953: a second create for the same live ticket returns the existing is
     ITSAPLAN_API_KEY: process.env.ITSAPLAN_API_KEY,
   };
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (async () => ({
-    ok: true,
-    status: 200,
-    headers: new Headers(),
-    text: async () =>
-      JSON.stringify({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
-    json: async () => ({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" }),
-  })) as typeof fetch;
+  globalThis.fetch = async () =>
+    Response.json({ id: 10, identifier: "KEY-1", title: "Tracker title", description: "tracker description" });
   // Seed the live ticket directly (bypassing the create route), so this row
   // reaches duplicate matching even when the route create itself is absent.
   const seeded = createIssue({
