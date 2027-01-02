@@ -447,7 +447,7 @@ test("NOT-1458: a developer job lists its frozen files as inputFiles in manifest
   );
   const nodeForEligibility = (nodeId: string, report: any): any => ({
     nodeId,
-    runnerVersion: "0.16.0",
+    runnerVersion: "0.16.1",
     runtimeCapabilities: {
       ...structuredClone(report),
       clients: { claude: { state: "unknown" } },

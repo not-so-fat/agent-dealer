@@ -1252,8 +1252,8 @@ async function enrichRunnerView(
  * and `cancel` stay on the CLI (once per job).
  *
  * This is only sound because Dealer's `@not-so-fat/agent-runner`
- * dependency is pinned to the same commit the box deploys (v0.16.0,
- * `105b41a…`): the in-process client validates snapshots/events with
+ * dependency is pinned to the same commit the box deploys (v0.16.1,
+ * `f22f106…`): the in-process client validates snapshots/events with
  * its own protocol schemas, so a stale pin would speak a dead
  * protocol. A dispatcher whose envelope version still differs fails
  * with `RunnerProtocolMismatchError`, never a silent queue wait.
