@@ -138,7 +138,8 @@ function prepare(level, summary) {
   // Fail before any mutation: the changelog range is prevTag..HEAD, so a missing tag means the last release was never finished.
   if (!out("git", ["tag", "--list", prevTag])) die(`tag ${prevTag} is missing; the ${current} release was not finished. Tag the ${current} merge commit and create its GitHub release first, then re-run prepare`);
   console.log(`[release] ${current} -> ${version}`);
-  run("git", ["checkout", "-b", `release/${version}`]);
+  const branch = `release/${version}`;
+  run("git", ["checkout", "-b", branch]);
   setVersion(version);
   stubChangelog(version, summary, prevTag);
   check();
@@ -147,8 +148,8 @@ function prepare(level, summary) {
   run("npm", ["run", "install:smoke"]);
   run("git", ["add", "CHANGELOG.md", "package-lock.json", ...manifestPaths()]);
   run("git", ["commit", "-q", "-m", `Ship ${version}: ${summary}`]);
-  run("git", ["push", "-q", "-u", "origin", `release/${version}`]);
-  run("gh", ["pr", "create", "--base", "main", "--title", `Ship ${version}: ${summary}`, "--body", `Release ${version}. Version/pins/lockfile synced, build:release and install:smoke pass.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`]);
+  run("git", ["push", "-q", "-u", "origin", branch]);
+  run("gh", ["pr", "create", "--base", "main", "--head", branch, "--title", `Ship ${version}: ${summary}`, "--body", `Release ${version}. Version/pins/lockfile synced, build:release and install:smoke pass.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`]);
   console.log(`[release] PR opened. Next: npm run release:finish`);
 }
 
