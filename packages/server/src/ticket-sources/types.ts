@@ -35,6 +35,16 @@ export interface TicketLink {
   closingLine: string | null;
 }
 
+/** One ticket read by its operator-facing key (`KEY-12`) — the create-time
+ * fill for sources Dealer reads (NOT-1953). `id` is the tracker's stable id
+ * (stored in `issue.externalId`), `label` its key (`issue.externalLabel`). */
+export interface TicketReadResult {
+  id: string;
+  label: string;
+  title: string;
+  description: string | null;
+}
+
 /**
  * One declared blocker of a ticket, as served by the ticket's own source.
  * `sourceKind` is the serving source's `kind` (the stored `issue.source`
@@ -73,6 +83,13 @@ export interface TicketSource {
    * and the closing line its PR body must end with (or `null` for none).
    */
   link(ticket: TicketLinkTicket, pass: TicketLinkPass): TicketLink;
+  /**
+   * Read one ticket by its operator-facing key — used at create time to
+   * fill the stable id and any omitted title/description. Refusals throw
+   * {@link TicketSourceError}; a source that is not configured throws
+   * `not_configured` (never a network call).
+   */
+  read?(ref: string): Promise<TicketReadResult>;
   /**
    * Light state read used only by the after-merge check — a separate read
    * from any ticket-text read, because the check needs the state category

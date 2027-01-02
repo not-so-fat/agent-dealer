@@ -166,11 +166,11 @@ export async function reloadIssueSourceFromLinear(
 ): Promise<ReloadSourceResult> {
   const issue = getIssue(issueId);
   if (!issue) return { ok: false, code: 404, error: "Not found" };
-  // NOT-1934: an external issue's tracker is never called by Dealer, so there
-  // is nothing to reload from — a clean skip: the issue returns unchanged, no
-  // fetch, no write, no reload event. (Manual/agent issues keep the 400 below:
-  // they carry no linked ticket at all, external or otherwise.)
-  if (issue.source === "external") {
+  // NOT-1934/NOT-1953: an external issue's tracker is never called by Dealer,
+  // and an itsaplan issue's ticket text is never reloaded — a clean skip:
+  // the issue returns unchanged, no fetch, no write, no reload event.
+  // (Manual/agent issues keep the 400 below: they carry no linked ticket.)
+  if (issue.source === "external" || issue.source === "itsaplan") {
     return { ok: true, issue };
   }
   if (issue.source !== "linear") {

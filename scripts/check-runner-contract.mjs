@@ -25,7 +25,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const COPY_DIR = join(repoRoot, "contract");
 const SOURCE_FILE = "SOURCE.md";
 
-/** sha256 over sorted relative paths + NUL + bytes + NUL (SOURCE.md excluded). */
+/** sha256 over sorted relative paths + NUL + bytes + NUL (SOURCE.md and the Dealer-owned itsaplan/ replies excluded). */
 export function hashContractDir(dir) {
   const files = [];
   const walk = (current) => {
@@ -38,7 +38,9 @@ export function hashContractDir(dir) {
   walk(dir);
   const rels = files
     .map((f) => relative(dir, f).split("\\").join("/"))
-    .filter((rel) => rel !== SOURCE_FILE)
+    // SOURCE.md is this note; itsaplan/ holds Dealer's own NOT-1953 saved
+    // replies (not part of the Runner copy) — both sit outside the hash.
+    .filter((rel) => rel !== SOURCE_FILE && !rel.startsWith("itsaplan/"))
     .sort();
   const hash = createHash("sha256");
   for (const rel of rels) {

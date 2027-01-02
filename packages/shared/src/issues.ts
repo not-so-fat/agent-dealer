@@ -30,8 +30,11 @@ export const DEFAULT_MAX_CI_ATTEMPTS = 3;
  * the fields below (`externalId`/`externalLabel`/`externalUrl`) identify it,
  * live matching is by `(source, externalId)`, and the tracker's own GitHub
  * integration links/closes via the seeded branch prefix and the closing line
- * (`Fixes <label>`) — Dealer makes no tracker calls for these issues. */
-export const IssueSource = z.enum(["manual", "linear", "external", "agent"]);
+ * (`Fixes <label>`) — Dealer makes no tracker calls for these issues.
+ * "itsaplan" (NOT-1953) is a tracker Dealer does call: `externalId` holds its
+ * stable numeric id (as a string), `externalLabel` its key (`KEY-1`), and the
+ * same seeded branch / closing line let its GitHub integration link and close. */
+export const IssueSource = z.enum(["manual", "linear", "external", "agent", "itsaplan"]);
 export type IssueSource = z.infer<typeof IssueSource>;
 
 export const Issue = z.object({

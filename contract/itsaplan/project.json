@@ -1,0 +1,10 @@
+{
+  "id": 2,
+  "key": "KEY",
+  "name": "Example project",
+  "columns": [
+    { "id": 11, "name": "Triage", "stateType": "backlog" },
+    { "id": 12, "name": "In Progress", "stateType": "started" },
+    { "id": 13, "name": "Done", "stateType": "completed" }
+  ]
+}

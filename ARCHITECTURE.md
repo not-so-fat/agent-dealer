@@ -57,6 +57,7 @@ These references describe the current entry points.
 | Agent Deck MCP | Unpinned [adapter](packages/server/src/adapters/agent-deck.ts) | Bind profiles and access playbooks |
 | GitHub CLI | Host installation, unpinned | Manage pull requests and checks |
 | Linear GraphQL | Unpinned [adapter](packages/server/src/adapters/linear-graphql.ts) | Import issues and synchronize status |
+| It's a Plan HTTP | Unpinned [adapter](packages/server/src/ticket-sources/itsaplan.ts) | Queue tickets by key and confirm them after merge |
 
 ## Data and secrets
 
@@ -72,6 +73,11 @@ These references describe the current entry points.
   `AGENT_DEALER_GITHUB_REPO_CREDENTIALS` (a JSON map of `owner/repo` or
   `owner/*` patterns to the name of the secret env var holding one
   fine-grained PAT per owner); unmatched repositories keep the ambient login.
+  `AGENT_DEALER_TICKET_SOURCES` is a JSON map of ticket-source kind to
+  `{ "secretEnv": "<env var holding the key>", "baseUrl": "<API base URL>" }`
+  for the sources Dealer calls by setting (currently `itsaplan`); it names
+  secret env vars, never secrets, and a broken entry disables only its
+  named source.
 - The standalone dispatcher uses `AGENT_DEALER_DECK_KEY` for local binding.
   Jobs, prompts and job events never carry that key.
 

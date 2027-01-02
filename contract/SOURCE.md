@@ -34,11 +34,12 @@ express Dealer's exact shape, re-copy verbatim, update this hash, and drop
 the narrowing derivation — do not re-align the copy by hand.
 
 The copy hash is sha256 over, for every file in this directory except this
-`SOURCE.md` (sorted by relative path): the relative path, a NUL byte, the
-file bytes, and a NUL byte. `scripts/check-runner-contract.mjs` recomputes
-it and compares it with the pinned Runner package
-(`AGENT_DEALER_RUNNER_PACKAGE_DIR`, else `node_modules/@not-so-fat/agent-runner`,
-else the package root of the `agent-runner` binary on `PATH`).
+`SOURCE.md` and the Dealer-owned `itsaplan/` saved replies below (sorted by
+relative path): the relative path, a NUL byte, the file bytes, and a NUL
+byte. `scripts/check-runner-contract.mjs` recomputes it and compares it with
+the pinned Runner package (`AGENT_DEALER_RUNNER_PACKAGE_DIR`, else
+`node_modules/@not-so-fat/agent-runner`, else the package root of the
+`agent-runner` binary on `PATH`).
 
 The pinned dependency (`@not-so-fat/agent-runner` at the commit above,
 NOT-1838) ships `contract/`, so `npm run check:runner-contract` compares
@@ -56,3 +57,39 @@ agent-runner from git on install, so `npm install -g agent-dealer`
 needs git plus GitHub access until agent-runner ships a registry
 release — switch this pin to that release version as soon as one
 exists, and re-copy `contract/` from it per the rule above.
+
+## It's a Plan saved replies (NOT-1953) — Dealer-owned, not Runner's copy
+
+`itsaplan/` saves the It's a Plan HTTP replies the `itsaplan` ticket source
+(`packages/server/src/ticket-sources/itsaplan.ts`) is built and tested
+against. These files are Dealer's own fixtures: they sit outside the Runner
+copy hash above (`scripts/check-runner-contract.mjs` excludes `itsaplan/`).
+
+- `itsaplan/issue.json` — **recorded**: one real reply recorded on
+  2027-01-01 from the owner's It's a Plan instance through its Deck card,
+  with the project key replaced by `KEY` and account fields masked
+  (`[REDACTED]`). The free text of `title` and `description` is neutral
+  placeholder text of the same form; every field name, type and value shape
+  is as recorded. Observed on the same instance: the ticket carries no
+  state name, state type or URL field — column 11 of project `KEY` is named
+  `Triage` with `stateType` `backlog`, read from the project's `columns[]`.
+- `itsaplan/project.json` — **shaped from public source, not recorded**:
+  built by hand from `croffasia/itsaplan` at commit
+  `727fb8e656390f1c9f9fa1f3c13ad6197526ef90` (route paths in
+  `apps/api/src/modules/projects/index.ts`; `columns[]` entries carry `id`,
+  `name`, `stateType`).
+- `itsaplan/issue-development.json` — **shaped from public source, not
+  recorded**: the recorded ticket with a populated `development[]` (entry
+  shape from `apps/api/src/modules/git/development.ts`: `kind` `branch` or
+  `pull_request`, `repository`, `number`, `sourceBranch`, `targetBranch`,
+  `state`, nullable `url`). `links` and `development` were empty on every
+  ticket of the recording instance and the HTTP routes were not called
+  directly, so this reply was never observed live.
+- `itsaplan/issue-update.json` — **shaped from public source, not
+  recorded**: the reply to the `PATCH /issues/:issueId` move by `columnId`
+  (`apps/api/src/modules/issues/index.ts`; 409 refusals include
+  `checklist_open` and `wip_limit_exceeded`), shown after the move to the
+  completed column.
+
+A real-instance check against a live It's a Plan is an operator step after
+merge (with the agent-box wiring ticket), not a merge criterion here.

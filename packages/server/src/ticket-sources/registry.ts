@@ -17,6 +17,7 @@ import {
   setLinearIssueState,
 } from "../adapters/linear-sync.js";
 import { getLinearIntakeConfig } from "../repository/intake-settings.js";
+import { itsaplanTicketSource, resolveItsaplanConfig } from "./itsaplan.js";
 import {
   TicketSourceError,
   type Blocker,
@@ -25,6 +26,8 @@ import {
   type TicketLinkTicket,
   type TicketSource,
 } from "./types.js";
+
+export { logTicketSourceSettingProblems } from "./itsaplan.js";
 
 /**
  * The default linking convention for a tracker Dealer does not call (and
@@ -283,6 +286,10 @@ const externalTicketSource: TicketSource = {
 const REGISTRY: Map<string, TicketSource> = new Map([
   [linearTicketSource.kind, linearTicketSource],
   [externalTicketSource.kind, externalTicketSource],
+  // NOT-1953: always registered so `link()` keeps working for an itsaplan
+  // issue even while the tracker setting is broken; its tracker methods
+  // resolve the setting per call and refuse `not_configured` until then.
+  [itsaplanTicketSource.kind, itsaplanTicketSource],
 ]);
 
 /**
@@ -314,6 +321,50 @@ export function ticketSourceKinds(): string[] {
  */
 export function ticketSourceFor(source: string): TicketSource | undefined {
   return REGISTRY.get(source);
+}
+
+export interface TicketSourceStatus {
+  kind: string;
+  displayName: string;
+  configured: boolean;
+  capabilities: string[];
+  reason?: "not_configured" | "invalid_setting" | "missing_secret";
+}
+
+/**
+ * NOT-1953: the status route's read model — configuration only, no network
+ * call, no secret material. Linear is configured exactly when
+ * `LINEAR_API_KEY` is set (a `linear` entry in `AGENT_DEALER_TICKET_SOURCES`
+ * is ignored); `external` is always configured; `itsaplan` follows the
+ * setting resolver, whose disabled reason is reported verbatim.
+ */
+export function describeTicketSources(
+  env: Record<string, string | undefined> = process.env
+): TicketSourceStatus[] {
+  const linearConfigured = Boolean(env.LINEAR_API_KEY?.trim());
+  const itsaplan = resolveItsaplanConfig(env);
+  return [
+    {
+      kind: "linear",
+      displayName: linearTicketSource.displayName,
+      configured: linearConfigured,
+      capabilities: ["link", "blockers", "readState", "markDone"],
+      ...(linearConfigured ? {} : { reason: "not_configured" as const }),
+    },
+    {
+      kind: "external",
+      displayName: externalTicketSource.displayName,
+      configured: true,
+      capabilities: ["link"],
+    },
+    {
+      kind: "itsaplan",
+      displayName: itsaplanTicketSource.displayName,
+      configured: itsaplan.state === "configured",
+      capabilities: ["link", "read", "readState", "markDone"],
+      ...(itsaplan.state === "configured" ? {} : { reason: itsaplan.state }),
+    },
+  ];
 }
 
 /**

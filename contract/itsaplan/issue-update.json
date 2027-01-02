@@ -1,0 +1,60 @@
+{
+  "id": 10,
+  "projectId": 2,
+  "sequenceNumber": 1,
+  "identifier": "KEY-1",
+  "typeId": 4,
+  "initiative": null,
+  "cycle": null,
+  "assigneeUserId": "[REDACTED]",
+  "delegateUserId": null,
+  "createdByUserId": "[REDACTED]",
+  "columnId": 13,
+  "parentId": null,
+  "title": "Example ticket title.",
+  "description": "**Reason** \u00b7 Example reason.\n\n**Source** \u00b7 [Example document](https://plan.example.invalid/docs/9)",
+  "priority": null,
+  "estimatePoints": null,
+  "estimateMinutes": null,
+  "loggedMinutes": 0,
+  "startDate": null,
+  "dueDate": null,
+  "position": 1000,
+  "createdAt": "2026-12-31T09:27:54.320Z",
+  "updatedAt": "2026-12-31T09:27:54.331Z",
+  "archivedAt": null,
+  "statusSince": "2026-12-31T09:27:54.320Z",
+  "shareToken": null,
+  "shareExtended": false,
+  "shareExpiresAt": null,
+  "labelIds": [
+    1
+  ],
+  "fieldValues": [],
+  "source": null,
+  "fields": [],
+  "links": [],
+  "watchers": [
+    {
+      "userId": "[REDACTED]",
+      "name": "[REDACTED]",
+      "image": null
+    }
+  ],
+  "parent": null,
+  "subtasks": [],
+  "ancestors": [],
+  "checklists": [],
+  "development": [
+    {
+      "kind": "pull_request",
+      "repository": "acme/app",
+      "number": 42,
+      "sourceBranch": "key-1-example-ticket-title",
+      "targetBranch": "main",
+      "state": "open",
+      "url": "https://github.com/acme/app/pull/42"
+    }
+  ],
+  "repositoryIssue": null
+}
