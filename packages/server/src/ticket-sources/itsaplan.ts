@@ -206,7 +206,7 @@ async function send(
       code: "unavailable",
       message: timedOut
         ? `itsaplan request timed out after ${REQUEST_TIMEOUT_MS}ms`
-        : `itsaplan request failed: ${err instanceof Error ? err.message : String(err)}`,
+        : `itsaplan request failed: ${redactSecret(err instanceof Error ? err.message : String(err), config.secret)}`,
     });
   } finally {
     clearTimeout(timer);
@@ -279,16 +279,24 @@ function completedColumnIdOf(project: Record<string, unknown>): string | number 
   return null;
 }
 
+/** Replace every occurrence of the API key in tracker-derived text. A
+ * refusal may echo the credential back in an error field; the `failed:`
+ * reason built from it is persisted in the after-merge artifact and shown
+ * to operators, so the secret must never survive into it. */
+function redactSecret(value: string, secret: string): string {
+  return secret ? value.split(secret).join("[REDACTED]") : value;
+}
+
 /** Short, secret-free detail from a tracker refusal body. */
-function refusalDetail(reply: RawReply): string {
+function refusalDetail(reply: RawReply, secret: string): string {
   const json = reply.json;
   if (json && typeof json === "object" && !Array.isArray(json)) {
     for (const field of ["code", "error", "message"]) {
       const value = (json as Record<string, unknown>)[field];
-      if (typeof value === "string" && value.trim()) return value.trim();
+      if (typeof value === "string" && value.trim()) return redactSecret(value.trim(), secret);
     }
   }
-  return reply.text.trim().slice(0, 200);
+  return redactSecret(reply.text.trim().slice(0, 200), secret);
 }
 
 export function createItsaplanTicketSource(
@@ -432,10 +440,13 @@ export function createItsaplanTicketSource(
       try {
         const reply = await send(config, "PATCH", `/issues/${encodeURIComponent(id)}`, { columnId: completedColumnId });
         if (reply.status >= 200 && reply.status < 300) return { written: true };
-        const detail = refusalDetail(reply);
+        const detail = refusalDetail(reply, config.secret);
         return { written: false, reason: `failed:${detail || `HTTP ${reply.status}`}` };
       } catch (err) {
-        return { written: false, reason: `failed:${err instanceof Error ? err.message : String(err)}` };
+        return {
+          written: false,
+          reason: `failed:${redactSecret(err instanceof Error ? err.message : String(err), config.secret)}`,
+        };
       }
     },
   };

@@ -2480,6 +2480,41 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     });
     const patchCount = () => calls.filter((c) => c.method === "PATCH").length;
 
+    // Each row is a step: a failure is recorded and the next row still
+    // runs, so a pre-fix run reaches (and names) every behavior instead of
+    // stopping at the first assertion. The final assertion fails the
+    // scenario if any step failed.
+    const stepFailures: string[] = [];
+    const step = async (name: string, fn: () => Promise<void> | void) => {
+      try {
+        await fn();
+      } catch (err) {
+        stepFailures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+    let created: {
+      id: string;
+      externalId: string | null;
+      externalLabel: string | null;
+      title: string;
+      description: string | null;
+      source: string;
+      branch: string | null;
+      created: boolean;
+    } = { id: "", externalId: null, externalLabel: null, title: "", description: null, source: "", branch: null, created: false };
+    let patchesBefore = 0;
+    let rowId = "";
+    let result: Awaited<ReturnType<typeof verifyLinearPostMerge>>;
+    // State reset before steps that depend on a healthy tracker reply, so
+    // one failed step cannot poison the next on a pre-fix run.
+    timeoutNextRead = false;
+    readStatus = null;
+    readHeaders = {};
+    patchReply = { status: 200, body: updateReply };
+    process.env.AGENT_DEALER_TICKET_SOURCES = SETTING;
+    process.env.ITSAPLAN_API_KEY = SECRET;
+
+    await step("status-route", async () => {
     // Status route: configured, no network call, no secret in the reply.
     calls.length = 0;
     const statusRes = await app.inject({ method: "GET", url: "/api/ticket-sources" });
@@ -2506,7 +2541,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
         itsaStatus.capabilities.includes("markDone"),
       "itsaplan capabilities listed"
     );
+    });
 
+    await step("refusals", async () => {
     // Each refusal gives its code and creates nothing.
     const refusals: Array<{
       name: string;
@@ -2551,11 +2588,13 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     readStatus = null;
     readHeaders = {};
     process.env.AGENT_DEALER_TICKET_SOURCES = SETTING;
+    });
 
+    await step("create-key-only-and-link", async () => {
     // Key-only create: title/description/externalId filled from the ticket.
     const createRes = await app.inject({ method: "POST", url: "/api/issues", payload: itsaplanPayload() });
     assert.equal(createRes.statusCode, 200, `itsaplan create: ${createRes.body}`);
-    const created = createRes.json() as {
+    created = createRes.json() as {
       id: string;
       source: string;
       externalId: string | null;
@@ -2589,7 +2628,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     prBody = withClosingLine(prBody, link.closingLine);
     assert.equal(prBody.split("Fixes KEY-1").length - 1, 1, "exactly one closing line");
     assert.ok(prBody.endsWith("Fixes KEY-1"));
+    });
 
+    await step("create-duplicate", async () => {
     // Second create for the same live ticket returns the existing issue.
     const secondRes = await app.inject({ method: "POST", url: "/api/issues", payload: itsaplanPayload() });
     assert.equal(secondRes.statusCode, 200, secondRes.body);
@@ -2597,7 +2638,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.equal(second.id, created.id);
     assert.equal(second.created, false);
     assert.equal(listIssuesByExternalId("itsaplan", "10").length, 1, "no duplicate row");
+    });
 
+    await step("create-supplied-title", async () => {
     // A request-supplied title is kept (fresh ticket KEY-2).
     const suppliedRes = await app.inject({
       method: "POST",
@@ -2609,6 +2652,7 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.equal(supplied.title, "Supplied title");
     assert.equal(supplied.description, "", "a supplied empty description is kept verbatim");
     assert.equal(supplied.externalId, "11");
+    });
 
     // After-merge rows against the hand-shaped replies.
     const seedDone = (): string => {
@@ -2635,16 +2679,19 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
         JSON.parse(a.contentJson!)
       );
 
+    await step("after-merge-started", async () => {
     // started → advanced, no PATCH.
     issueReply = columnIssue(12);
-    let patchesBefore = patchCount();
-    let rowId = seedDone();
-    let result = await verifyLinearPostMerge(rowId);
+    patchesBefore = patchCount();
+    rowId = seedDone();
+    result = await verifyLinearPostMerge(rowId);
     assert.equal(result.checked, true);
     if (result.checked) assert.equal(result.advanced, true);
     assert.equal(patchCount() - patchesBefore, 0, "started: no PATCH");
     assert.ok(artifactsOf(rowId).some((c) => c.outcome === "advanced"), "started records advanced");
+    });
 
+    await step("after-merge-completed", async () => {
     // completed → advanced, no PATCH.
     issueReply = columnIssue(13);
     patchesBefore = patchCount();
@@ -2653,7 +2700,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.equal(result.checked, true);
     if (result.checked) assert.equal(result.advanced, true);
     assert.equal(patchCount() - patchesBefore, 0, "completed: no PATCH");
+    });
 
+    await step("after-merge-linked-pr", async () => {
     // backlog but the PR URL is in development → advanced, no PATCH.
     issueReply = { ...developmentIssue, columnId: 11 };
     patchesBefore = patchCount();
@@ -2662,8 +2711,11 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.equal(result.checked, true);
     if (result.checked) assert.equal(result.advanced, true);
     assert.equal(patchCount() - patchesBefore, 0, "linked PR: no PATCH");
+    });
 
+    await step("after-merge-written", async () => {
     // backlog, nothing linked → exactly one PATCH, records written.
+    patchReply = { status: 200, body: updateReply };
     issueReply = columnIssue(11);
     patchesBefore = patchCount();
     rowId = seedDone();
@@ -2675,7 +2727,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       "records written"
     );
     assert.deepEqual(calls.filter((c) => c.method === "PATCH").at(-1)!.body, { columnId: 13 });
+    });
 
+    await step("after-merge-409", async () => {
     // 409 from the update → failed: and one stale notice naming the source + key.
     issueReply = columnIssue(11);
     patchReply = { status: 409, body: { code: "checklist_open", error: "checklist_open" } };
@@ -2695,6 +2749,32 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.match(openActions[0]!.reason, /KEY-1/);
     patchReply = { status: 200, body: updateReply };
 
+    });
+    // A refusal body that echoes the API key must never persist it: the
+    // failed: reason lands in the artifact and the human-action evidence.
+    await step("after-merge-409-secret-not-persisted", async () => {
+      issueReply = columnIssue(11);
+      patchReply = { status: 409, body: { error: `checklist_open rejected key ${SECRET}` } };
+      try {
+        patchesBefore = patchCount();
+        rowId = seedDone();
+        result = await verifyLinearPostMerge(rowId);
+        assert.equal(result.checked, true);
+        assert.equal(patchCount() - patchesBefore, 1, "secret row: exactly one PATCH");
+        const secretArtifact = artifactsOf(rowId).find((c) => c.outcome === "stale");
+        assert.ok(
+          String(secretArtifact?.fallback).startsWith("failed:"),
+          `secret row records failed:: ${secretArtifact?.fallback}`
+        );
+        assert.ok(!String(secretArtifact?.fallback).includes(SECRET), "failed: reason carries no API key");
+        const secretActions = listHumanActionsForIssue(rowId).filter((a) => a.status === "open");
+        assert.equal(secretActions.length, 1, "secret row: one stale notice");
+        assert.ok(!secretActions[0]!.reason.includes(SECRET), "stale notice carries no API key");
+      } finally {
+        patchReply = { status: 200, body: updateReply };
+      }
+    });
+    await step("after-merge-unreadable", async () => {
     // Unreadable ticket: readState fails, so markDone is called with no
     // context and must not write — no PATCH, and no project re-read to
     // learn the completed column. The stale notice still opens.
@@ -2722,7 +2802,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       1,
       "unreadable: one stale notice"
     );
+    });
 
+    await step("after-merge-unresolved", async () => {
     // Unresolved column: the ticket's columnId matches no project column,
     // so its state cannot be resolved. Even though the project has a
     // completed column, the check must not write Done — no PATCH, an
@@ -2744,7 +2826,9 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       1,
       "unresolved column: one stale notice"
     );
+    });
 
+    await step("after-merge-unresolved-linked-pr", async () => {
     // Unresolved column but the PR URL is linked → still advanced (the
     // tracker's integration demonstrably acted), and still no PATCH.
     issueReply = { ...developmentIssue, columnId: 999 };
@@ -2754,6 +2838,7 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.equal(result.checked, true);
     if (result.checked) assert.equal(result.advanced, true);
     assert.equal(patchCount() - patchesBefore, 0, "unresolved column with linked PR: no PATCH");
+    });
 
     // Broken settings never affect Linear or startup (this app is already up).
     const linearConfiguredBefore = Boolean(process.env.LINEAR_API_KEY?.trim());
@@ -2763,6 +2848,7 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
       { name: "absent", setting: null, secret: SECRET, reason: "not_configured" },
     ];
     for (const row of brokenCases) {
+      await step(`broken-settings-${row.name}`, async () => {
       if (row.setting === null) delete process.env.AGENT_DEALER_TICKET_SOURCES;
       else process.env.AGENT_DEALER_TICKET_SOURCES = row.setting;
       if (row.secret === null) delete process.env.ITSAPLAN_API_KEY;
@@ -2809,18 +2895,22 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
         if (savedLinearKey === undefined) delete process.env.LINEAR_API_KEY;
         else process.env.LINEAR_API_KEY = savedLinearKey;
       }
+      });
     }
     process.env.AGENT_DEALER_TICKET_SOURCES = SETTING;
     process.env.ITSAPLAN_API_KEY = SECRET;
 
     // Defined absences: reload is a clean skip, no blockers, a follow-up
     // child is Dealer-native — each with zero tracker calls.
+    await step("absences-reload", async () => {
     calls.length = 0;
     const beforeReload = getIssue(created.id)!;
     const reloadRes = await app.inject({ method: "POST", url: `/api/issues/${created.id}/reload-source` });
     assert.equal(reloadRes.statusCode, 200, `reload skips: ${reloadRes.body}`);
     assert.equal(getIssue(created.id)!.title, beforeReload.title);
     assert.equal(getIssue(created.id)!.description, beforeReload.description);
+    });
+    await step("absences-blockers", async () => {
     let blockerCalls = 0;
     setLinearBlockerFetcherForTests(async () => {
       blockerCalls += 1;
@@ -2833,6 +2923,8 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     } finally {
       setLinearBlockerFetcherForTests(null);
     }
+    });
+    await step("absences-followup", async () => {
     const { issueId: childId } = await realOperatorIntake.file({
       parent: getIssue(created.id)!,
       findingKey: "itsaplan-follow-up",
@@ -2845,6 +2937,8 @@ test("NOT-1953: an itsaplan ticket goes from key-only create to the after-merge 
     assert.equal(child.source, "agent", "follow-up of an itsaplan parent is Dealer-native");
     assert.equal(child.externalId, null);
     assert.equal(calls.length, 0, `zero tracker calls across reload/blockers/follow-up: ${JSON.stringify(calls)}`);
+    });
+    assert.deepEqual(stepFailures, [], "itsaplan scenario steps");
   } finally {
     setPostMergeDelaysForTests(null);
     restoreEnv("AGENT_DEALER_TICKET_SOURCES", savedEnv.AGENT_DEALER_TICKET_SOURCES);
